@@ -8,7 +8,6 @@ use mandacaru_core::{
         numerov,
         relativity::{self, Treatment},
         selection,
-        xc_scheme::AtomSolver,
     },
     Context,
 };
@@ -60,12 +59,13 @@ fn nan_max(a: f64, b: f64) -> f64 {
 
 /// Frozen cases: eigenvalues, `(2j+1)`-resolved levels and total energy against the Python
 /// solver, with the largest relative difference per case printed (`--nocapture`). The frozen
-/// numbers are the Python atom-solver radial scheme's, so a PBE case is the parity gate of the
-/// legacy seam (`AtomSolver`); the production atom (the variational scheme, XC-SW) is compared
-/// with the same numbers in `the_production_pbe_atoms_move_by_the_scheme_difference`, and LDA,
-/// whose schemes differ only in the far tail, equals them through both.
+/// numbers are the Python atom-solver radial scheme's, which the production atom (the
+/// variational scheme, XC-SW) does not reproduce for PBE: those cases are skipped here and
+/// compared, with the size of the scheme difference, in
+/// `the_production_pbe_atoms_move_by_the_scheme_difference`. LDA, whose schemes differ only in
+/// the far tail, is the parity gate.
 #[test]
-#[ignore = "slow: 100 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test atom_solver -- --ignored matches_the_frozen_python_atoms"]
+#[ignore = "slow: 56 s (measured 2026-11-22, LDA cases only); run: cargo test --profile release-test -p mandacaru-core --test atom_solver -- --ignored matches_the_frozen_python_atoms"]
 fn matches_the_frozen_python_atoms() {
     let frozen = reference();
     let ctx = context();
@@ -83,6 +83,9 @@ fn matches_the_frozen_python_atoms() {
             continue;
         }
         let parts = key.split('/').collect::<Vec<_>>();
+        if parts[1] == "pbe" {
+            continue;
+        }
         let z: u8 = parts[0].parse().unwrap();
         let model = AtomModel {
             functional: parts[1].to_string(),
@@ -90,13 +93,7 @@ fn matches_the_frozen_python_atoms() {
             polish: frozen["polish"].as_u64().unwrap() as usize,
             j_shares: configuration::JShares::LowerFirst,
         };
-        // PBE through the legacy seam (the scheme of the Python freeze), the rest through the
-        // production entry point.
-        let atom = if parts[1] == "pbe" {
-            atom::solve_model_with(&ctx, z, &options, &model, None, None, &AtomSolver).unwrap()
-        } else {
-            atom::solve_model(&ctx, z, &options, &model, None, None).unwrap()
-        };
+        let atom = atom::solve_model(&ctx, z, &options, &model, None, None).unwrap();
         assert_eq!(
             atom.converged,
             case["converged"].as_bool().unwrap(),
@@ -123,10 +120,9 @@ fn matches_the_frozen_python_atoms() {
 
 /// XC-SW: the production PBE atoms (variational scheme) against the frozen Python ones. The
 /// scheme changes the atom (the eigenvalues by 1e-5 to 1e-3 relative, the energy by up to a few
-/// 1e-4), every case converges, and the legacy seam, run beside it, is the frozen number to the
-/// parity gate of `matches_the_frozen_python_atoms`. The control is the seam itself: the change
-/// is 40 to 260 times the parity gate (energy 4.0e-5 to 6.2e-5, eigenvalues 1.0e-4 to 2.6e-4
-/// relative, against 1e-6), so the gate can tell the schemes apart.
+/// 1e-4) and every case converges. The control: the change is 40 to 260 times the parity gate of
+/// `matches_the_frozen_python_atoms` (energy 4.0e-5 to 6.2e-5, eigenvalues 1.0e-4 to 2.6e-4
+/// relative, against 1e-6), so that gate can tell the schemes apart.
 #[test]
 fn the_production_pbe_atoms_move_by_the_scheme_difference() {
     const PARITY_GATE: f64 = 1e-6;
@@ -578,15 +574,13 @@ fn roughness(r: &[f64], v: &[f64], lo: f64, hi: f64) -> f64 {
 /// swung by +-6 Ha at 4.7 Bohr (roughness 1.5e8 against 0.35 on 40000 points), the total energy
 /// sat 111 Ha above the LDA one, and the relaxed-configuration path did not converge in 600
 /// iterations (11.7 min). Smoothed over `min(0.01 r, 1e-3 Bohr)`, the gradient leaves the [2, 6)
-/// Bohr potential as smooth as the legacy scheme's (measured Ce 0.35 against 0.38, Gd 0.50
-/// against 0.54), the SCF converges in 31-38 iterations, PBE - LDA is -5.77 Ha for cerium as
-/// 40000 points give (-5.89), and the valence levels are the legacy ones to 1e-5 Ha.
-/// The legacy atom-solver scheme (derivatives on subset nodes) is the independent check on the
-/// same grid: the valence eigenvalues agree to the size of the scheme difference.
+/// Bohr potential as smooth as the earlier scheme's (measured Ce 0.35 against 0.38, Gd 0.50
+/// against 0.54), the SCF converges in 31-38 iterations, and PBE - LDA is -5.77 Ha for cerium as
+/// 40000 points give (-5.89).
 #[test]
 #[ignore = "slow: 618 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test atom_solver -- --ignored heavy_pbe_atoms_converge_on_the_generation_grid --nocapture"]
 fn heavy_pbe_atoms_converge_on_the_generation_grid() {
-    use mandacaru_core::{models::xc_scheme::Variational, paw::generate::tables_elements};
+    use mandacaru_core::paw::generate::tables_elements;
     let ctx = context();
     for z in [58u8, 64, 70] {
         let points = tables_elements::generation_points(z);
@@ -598,45 +592,30 @@ fn heavy_pbe_atoms_converge_on_the_generation_grid() {
             mixing: 0.25,
         };
         let aufbau = configuration::ground_state(z).unwrap();
-        let solve = |functional: &str, scheme: &dyn mandacaru_core::models::xc_scheme::XcSource| {
+        let solve = |functional: &str| {
             let started = std::time::Instant::now();
-            let atom = atom::solve_model_with(
+            let atom = atom::solve_model(
                 &ctx,
                 z,
                 &opts,
                 &model(functional, Treatment::Scalar),
                 Some(&aufbau),
                 None,
-                scheme,
             )
             .unwrap();
             (atom, started.elapsed().as_secs_f64())
         };
-        let (pbe, t_pbe) = solve("pbe", &Variational);
-        let (lda, _) = solve("lda", &Variational);
-        let (legacy, t_legacy) = solve("pbe", &AtomSolver);
+        let (pbe, t_pbe) = solve("pbe");
+        let (lda, _) = solve("lda");
         let r = pbe.r.as_slice();
         let rough = roughness(r, pbe.xc.as_slice(), 2., 6.);
         let rough_lda = roughness(r, lda.xc.as_slice(), 2., 6.);
-        let rough_legacy = roughness(r, legacy.xc.as_slice(), 2., 6.);
-        let valence = configuration::valence_subshells(&pbe.occupations);
-        let mut worst = 0f64;
-        for (i, s) in pbe.occupations.iter().enumerate() {
-            if valence.contains(&(s.0, s.1)) {
-                worst = nan_max(worst, (pbe.eigenvalues[i] - legacy.eigenvalues[i]).abs());
-                println!(
-                    "Z={z} {}{}: production {:.6} legacy {:.6}",
-                    s.0, s.1, pbe.eigenvalues[i], legacy.eigenvalues[i]
-                );
-            }
-        }
         println!(
-            "Z={z} points={points}: converged {} in {} it ({t_pbe:.0} s; legacy {} in {} it, {t_legacy:.0} s); E_pbe - E_lda = {:.4} Ha, E_pbe - E_legacy = {:.2e} Ha; roughness [2,6) pbe {rough:.3e} legacy {rough_legacy:.3e} lda {rough_lda:.3e}; worst valence level vs legacy {worst:.2e} Ha",
-            pbe.converged, pbe.iterations, legacy.converged, legacy.iterations,
-            pbe.energy - lda.energy, pbe.energy - legacy.energy
+            "Z={z} points={points}: converged {} in {} it ({t_pbe:.0} s); E_pbe - E_lda = {:.4} Ha; roughness [2,6) pbe {rough:.3e} lda {rough_lda:.3e}",
+            pbe.converged, pbe.iterations,
+            pbe.energy - lda.energy
         );
         assert!(pbe.converged && pbe.iterations < 150, "Z={z}");
         assert!(rough < 100. * rough_lda.max(1.), "Z={z}: {rough:e}");
-        assert!(worst < 2e-3, "Z={z}: {worst:e}");
     }
 }

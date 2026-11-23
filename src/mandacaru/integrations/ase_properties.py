@@ -308,11 +308,11 @@ class ASEProperties:
         the finite basis's static deficit ``N - N_dia`` (both reported). ``gauge="length"`` and
         ``kick="spin"`` raise ``ValueError`` on a crystal.
 
-        For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is
-        measured first by self-consistency at a static field (``diamagnetic_source``). rVV10,
-        spinor crystals (spin-orbit datasets), fractional occupations, metals, hybrid crystals
-        and ``precision="float32"`` raise. Each call appends a ``[REAL TIME]`` block to
-        the run log.
+        For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is measured first
+        by self-consistency at a static field (``diamagnetic_source``; ``kernel="adiabatic"`` or ``"hartree"``).
+        r2SCAN with ``kernel="hartree"``, rVV10, spinor meta-GGA crystals, fractional occupations, metals,
+        charged cells, hybrid crystals and ``precision="float32"`` raise; DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
+        and +U Fock derivative (its spectrum differs from the dielectric function's by the on-site remainder, a model difference). Each call appends a ``[REAL TIME]`` block to the run log.
         """
         from .real_time import real_time
 
@@ -351,9 +351,10 @@ class ASEProperties:
         ``NotImplementedError`` naming the largest that fits.
 
         A spinor crystal's momentum matrix carries the velocity ``i [h_SO, r]`` of its
-        spin-orbit term. Metals, fractional occupations, hybrid, DFT+U and meta-GGA crystals
-        (the velocity of their nonlocal or ``tau`` terms is not in the momentum
-        matrix), ``precision="float32"``,
+        spin-orbit term, and a DFT+U crystal's the velocity ``i [V_U, r]`` of its +U operator
+        (every kernel but ``"independent"`` adds the adiabatic +U kernel; no test gates DFT+U here).
+        Metals, fractional occupations, hybrid and meta-GGA crystals (the velocity of their
+        nonlocal exchange or ``tau`` terms is not in the momentum matrix), ``precision="float32"``,
         a mesh not closed under ``k -> -k`` and a molecule raise; so do ``kernel="adiabatic"``,
         which is not built. Each call appends a ``[DIELECTRIC FUNCTION]`` block to the run log.
         """

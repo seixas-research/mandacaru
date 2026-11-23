@@ -425,6 +425,13 @@ pub fn create_setup(
 
     // Symmetry operations
     let magnetic = input.atoms.iter().any(|a| a.moment != 0.);
+    let spins = if input.spinor {
+        1
+    } else if input.spin || magnetic {
+        2
+    } else {
+        1
+    };
     // A collinear moment pattern keeps the operations that map every atom onto an atom of the SAME
     // element and the SAME signed moment. A nonmagnetic spinor crystal keeps the full space group
     // (carries charge alone). A magnetic spinor crystal keeps the magnetic little group: unitary
@@ -527,6 +534,19 @@ pub fn create_setup(
         };
         input.kpoints_frac = reduced.points.clone();
         input.weights = reduced.weights.clone();
+    }
+    // A hybrid keeps its operations only when they reduce the mesh beyond time reversal, so
+    // `symmetry` is set exactly for a reduced mesh. A hybrid + U crystal outside the gated cases
+    // (spin-polarized or reduced mesh, spinor) is refused by name.
+    if input.hubbard_u.is_some() {
+        crate::models::hubbard_request::check_crystal_case(
+            &input.functional,
+            crate::models::hubbard_request::CrystalCase {
+                spinor: input.spinor,
+                spins,
+                reduced_mesh: hybrid && symmetry.is_some(),
+            },
+        )?;
     }
 
     // Convert fractional k-points to Cartesian k-points: k = 2 pi (lattice^-1)^T f
@@ -683,13 +703,7 @@ pub fn create_setup(
         functional: input.functional,
         precision,
         relativistic,
-        spins: if input.spinor {
-            1
-        } else if input.spin || magnetic {
-            2
-        } else {
-            1
-        },
+        spins,
         moments,
         spinor: input.spinor,
         time_reversal: input.spinor && !input.spin && !magnetic,

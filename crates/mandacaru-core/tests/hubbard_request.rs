@@ -1,7 +1,9 @@
 //! The `hubbard_u` option as Rust reads it: the typed request, its units, its form field and
 //! every refusal (each names `hubbard_u`, and the element when there is one).
 use mandacaru_core::models::hubbard::{shell_l, shell_letter, Form};
-use mandacaru_core::models::hubbard_request::Request;
+use mandacaru_core::models::hubbard_request::{
+    check_crystal_case, check_scope, CrystalCase, Request, Use,
+};
 use mandacaru_core::units::HARTREE_TO_EV;
 use mandacaru_core::Error;
 
@@ -206,30 +208,129 @@ fn the_non_finite_tokens_inside_strings_are_left_alone() {
     assert!(m.contains(r#"a\"NaN"#), "{m}");
 }
 
+/// The uses whose hybrid arm is lifted: the molecule SCF and force, the crystal SCF, force and
+/// stress, and the crystal post-processing frames. An arm flips in the change whose gates pass.
+const LIFTED: [Use; 6] = [
+    Use::MolecularScf,
+    Use::MolecularForce,
+    Use::CrystalScf,
+    Use::CrystalForce,
+    Use::CrystalStress,
+    Use::Postprocess,
+];
+
 #[test]
-fn the_scope_refuses_a_hybrid_and_a_precision_other_than_float64() {
+fn every_use_takes_a_semilocal_functional_and_only_the_lifted_ones_a_hybrid() {
+    for scope in Use::ALL {
+        for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10"] {
+            check_scope(xc, "float64", scope).unwrap();
+        }
+        match check_scope("hse06", "float64", scope) {
+            Ok(()) => assert!(LIFTED.contains(&scope), "{scope:?} takes a hybrid unlifted"),
+            Err(Error::Unsupported(m)) => {
+                assert!(
+                    !LIFTED.contains(&scope),
+                    "{scope:?} refuses a lifted hybrid: {m}"
+                );
+                assert!(
+                    m.contains("hubbard_u")
+                        && m.contains("hybrid functional 'hse06'")
+                        && m.contains(scope.name()),
+                    "{m}"
+                );
+            }
+            other => panic!("{scope:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn every_use_names_itself_and_no_two_share_a_name() {
+    let mut names: Vec<_> = Use::ALL.iter().map(|scope| scope.name()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), Use::ALL.len());
+}
+
+#[test]
+fn the_precision_branch_is_the_same_for_every_use() {
+    for scope in Use::ALL {
+        match check_scope("lda", "float32", scope) {
+            Err(Error::Invalid(m)) => {
+                assert!(m.contains("hubbard_u needs precision='float64'"), "{m}")
+            }
+            other => panic!("{scope:?}: {other:?}"),
+        }
+        // A hybrid the use refuses is refused as a hybrid first; a lifted one reaches the
+        // precision.
+        let expected_hybrid = !LIFTED.contains(&scope);
+        assert_eq!(
+            matches!(
+                check_scope("hse06", "float32", scope),
+                Err(Error::Unsupported(_))
+            ),
+            expected_hybrid,
+            "{scope:?}"
+        );
+    }
+}
+
+#[test]
+fn the_request_checks_the_scope_of_a_crystal_and_takes_a_hybrid_there() {
     let request = Request::parse(r#"{"Ni": {"l": "d", "U": 3.0}}"#).unwrap();
-    for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10"] {
+    for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10", "hse06"] {
         request.require_scope(xc, "float64").unwrap();
     }
-    match request.require_scope("hse06", "float64") {
-        Err(Error::Unsupported(m)) => {
-            assert!(
-                m.contains("hubbard_u") && m.contains("hybrid functional 'hse06'"),
-                "{m}"
-            )
+    for xc in ["lda", "hse06"] {
+        match request.require_scope(xc, "float32") {
+            Err(Error::Invalid(m)) => {
+                assert!(m.contains("hubbard_u needs precision='float64'"), "{m}")
+            }
+            other => panic!("{xc}: {other:?}"),
         }
+    }
+}
+
+fn case(spinor: bool, spins: usize, reduced_mesh: bool) -> CrystalCase {
+    CrystalCase {
+        spinor,
+        spins,
+        reduced_mesh,
+    }
+}
+
+#[test]
+fn a_hybrid_crystal_is_gated_for_one_unpolarized_block_on_the_whole_or_halved_mesh() {
+    // The cases the hybrid arms of the crystal SCF, force and stress take: one block, the mesh as
+    // listed.
+    check_crystal_case("hse06", case(false, 1, false)).unwrap();
+    // Each case it leaves out is refused by name, with the cause.
+    for (what, cause) in [
+        (case(true, 1, false), Use::Spinor.name()),
+        (case(false, 2, false), "two spin channels"),
+        (case(false, 1, true), "beyond time reversal"),
+    ] {
+        match check_crystal_case("hse06", what) {
+            Err(Error::Unsupported(m)) => assert!(
+                m.contains("hubbard_u")
+                    && m.contains("hybrid functional 'hse06'")
+                    && m.contains(cause),
+                "{what:?}: {m}"
+            ),
+            other => panic!("{what:?}: {other:?}"),
+        }
+    }
+    // A spinor takes the spinor arm of the table first, whatever else it is.
+    match check_crystal_case("hse06", case(true, 2, true)) {
+        Err(Error::Unsupported(m)) => assert!(m.contains(Use::Spinor.name()), "{m}"),
         other => panic!("{other:?}"),
     }
-    match request.require_scope("lda", "float32") {
-        Err(Error::Invalid(m)) => assert!(m.contains("hubbard_u needs precision='float64'"), "{m}"),
-        other => panic!("{other:?}"),
+    // A semilocal functional has no such case: every crystal the options allow is in scope.
+    for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10"] {
+        for what in [case(true, 1, true), case(false, 2, true)] {
+            check_crystal_case(xc, what).unwrap();
+        }
     }
-    // The hybrid is refused first, as the options are read.
-    assert!(matches!(
-        request.require_scope("hse06", "float32"),
-        Err(Error::Unsupported(_))
-    ));
 }
 
 #[test]

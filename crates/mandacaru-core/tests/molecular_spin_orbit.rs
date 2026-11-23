@@ -564,9 +564,10 @@ fn a_gold_dimer_r2scan_force_with_spin_orbit_is_the_fixed_density_finite_differe
 
 /// [`a_gold_dimer_lda_force_with_spin_orbit_is_the_fixed_density_finite_difference`] with HSE06
 /// (F2c): the screened exchange of the spinors, spin-flip pairs and the spheres' vector
-/// polarization included.
+/// polarization included, in the one spin axis of the grid (RD3.17d; the converged state's
+/// off-axis fraction and gap are printed: f 1.6e-5, g 0.99999).
 #[test]
-#[ignore = "slow: 1059 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored a_gold_dimer_hse06"]
+#[ignore = "slow: 981 s, 0.41 GB (measured 2026-11-22 with the spheres on the grid's one spin axis, RD3.17d: dE/dz miss 2.0e-7 eV/A; 1189 s with the pointwise |m| in the spheres, 1755 s at load 8; 1059 s on 2026-11-09, and an SCF that never converged between 2026-11-18 and the one spin axis of RD3.17b); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored a_gold_dimer_hse06"]
 fn a_gold_dimer_hse06_force_with_spin_orbit_is_the_fixed_density_finite_difference() {
     gold_dimer_force_gate("hse06", 2e-5);
 }
@@ -642,8 +643,8 @@ fn gold_dimer_oracle_sweep(functional: &str) {
 }
 
 /// `tolerance` (eV/A): the ordered 5e-7 for LDA and r2SCAN, met under the two-level oracle
-/// (2.0e-7, 2.1e-7, measured 2026-11-15); 2e-5 for PBE, PBE+rVV10 and HSE06, whose gates have not
-/// been rerun with this oracle.
+/// (2.0e-7, 2.1e-7, measured 2026-11-15); 2e-5 for PBE, PBE+rVV10 and HSE06 (misses of 4.4e-7 for
+/// PBE and 2.2e-7 for HSE06, measured 2026-11-22 under this oracle).
 fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
     use mandacaru_core::{models::noncollinear::component, molecular::ScfOptions};
     use paw_molecular_support::dataset;
@@ -671,6 +672,17 @@ fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
         let magnetization = (1..4)
             .map(|a| component(&state.densities[0], m, a).map(|v| v.re).norm())
             .fold(0f64, f64::max);
+        // The scope of the one spin axis of a gradient functional (RD3.17d): the off-axis
+        // fraction f and the relative gap g of the converged state's magnetization.
+        {
+            use mandacaru_core::molecular::spinor_dft::{spin_orbit_term, spinor_response};
+            let h = spin_orbit_term(&base).unwrap();
+            let evaluation = spinor_response(&base, &state.densities[0], functional, h.as_ref());
+            match evaluation.map(|e| e.axis_scope) {
+                Ok(scope) => eprintln!("Au-Be SOC {functional}: one-axis scope {scope:?}"),
+                Err(refusal) => eprintln!("Au-Be SOC {functional}: {refusal}"),
+            }
+        }
         let gradient = base.spinor_gradient(&state).unwrap();
         let so = gradient
             .terms
@@ -754,8 +766,8 @@ fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
 /// The spinor deriver on a 60-electron heavy core: the converged UKS LDA state of Au-Be
 /// (`pbe-sr`, no spin-orbit term) embedded as `diag(D_up, D_dn)` is a stationary spinor state, and
 /// its spinor gradient is the UKS gradient, which `paw_forces_dataset::multi_shell_core_terms`
-/// anchors term by term. LDA: a GGA's local frame need not keep an embedded collinear state
-/// stationary where the polarization changes sign.
+/// anchors term by term. LDA: it keeps the local frame, which an embedded collinear state fills
+/// with the unrestricted fields (a gradient functional's one spin axis does too, RD3.17b).
 #[test]
 #[ignore = "slow: 10 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored an_embedded_collinear"]
 fn an_embedded_collinear_heavy_state_has_the_unrestricted_gradient() {
@@ -1991,6 +2003,123 @@ fn spin_orbit_ghf_and_variational_solver_carry_the_spin_orbit_term() {
             "ADAPT-VQE {0:.8} vs exact spin-orbit FCI {exact:.8}",
             adapt.energy
         );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// RD3.17b: the spinor Fock of a screened hybrid is the Fock the gradient reads. A gold atom
+/// (19 electrons, magnetized, spin-orbit term on), PBE as the control and HSE06 as the subject,
+/// at the SCF state of each: two builds of the Fock matrix at one density are the same to the last
+/// bit (the SCF's evaluation and `spinor_gradient_of`'s are one function, `spinor_parts`), it is
+/// Hermitian, the state is stationary, and `dE/de = Re tr(F dD)` along the charge, `m_z`, `m_x` and
+/// `m_y` directions to the step's rounding. Printed, not asserted: the second difference of the
+/// Fock matrix along each direction. PBE's is flat (the molecule's one spin axis, `models::
+/// noncollinear`); HSE06's `m_z` shows a jump within `1e-4` of the state (1e4 at that step, 7 at
+/// 1e-5): the spheres' polarization uses `|m(r)|` of the radial magnetization, which changes sign
+/// ten times inside the gold sphere, so each node is a ridge of that term (RD3.17b, measured, left
+/// as it is: the dimer's SCF does not stall on it).
+#[test]
+#[ignore = "slow: 299 s, 0.37 GB (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored --nocapture the_spinor_fock_of_a_screened_hybrid"]
+fn the_spinor_fock_of_a_screened_hybrid_is_hermitian_and_variational() {
+    use mandacaru_core::molecular::{
+        spinor_dft::{spin_orbit_term, spinor_response},
+        ScfOptions,
+    };
+    use paw_molecular_support::dataset;
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        let integrals = gold(&ctx);
+        let electrons = dataset::read(&ctx, "pbe-fr", "Au").valence_charge.round() as usize;
+        let h = spin_orbit_term(&integrals).unwrap();
+        let m = integrals.m();
+        let options = ScfOptions {
+            tolerance: 1e-11,
+            max_iterations: 60,
+            ..Default::default()
+        };
+        let symmetric = DMatrix::<C64>::from_fn(m, m, |i, j| {
+            let (a, b) = (i.min(j), i.max(j));
+            C64::new(((a * 7 + b * 3) % 11) as f64 / 11. - 0.5, 0.)
+        });
+        let zero = DMatrix::<C64>::zeros(m, m);
+        let place = |blocks: [&DMatrix<C64>; 4]| {
+            let mut out = DMatrix::<C64>::zeros(2 * m, 2 * m);
+            for (k, block) in blocks.iter().enumerate() {
+                out.view_mut(((k / 2) * m, (k % 2) * m), (m, m))
+                    .copy_from(block);
+            }
+            out
+        };
+        let negative = symmetric.map(|v| -v);
+        let mut skew = DMatrix::<C64>::zeros(m, m);
+        for r in 0..m {
+            for c in 0..m {
+                let value = C64::new(0., ((r * 5 + c * 3 + 1) % 7) as f64 / 7. - 0.5);
+                skew[(r, c)] = if r < c { value } else { -value };
+            }
+        }
+        let skew_adjoint = skew.adjoint();
+        let directions = [
+            ("charge", place([&symmetric, &zero, &zero, &symmetric])),
+            ("m_z", place([&symmetric, &zero, &zero, &negative])),
+            ("m_x", place([&zero, &symmetric, &symmetric, &zero])),
+            ("m_y", place([&zero, &skew, &skew_adjoint, &zero])),
+        ];
+        for functional in ["pbe", "hse06"] {
+            let state = integrals
+                .spinor_kohn_sham(functional, electrons, &options)
+                .unwrap();
+            assert!(
+                state.converged,
+                "{functional}: the gold atom did not converge"
+            );
+            let d = state.densities[0].clone();
+            let at = spinor_response(&integrals, &d, functional, h.as_ref()).unwrap();
+            let again = spinor_response(&integrals, &d, functional, h.as_ref()).unwrap();
+            let rebuilt = (&at.fock - &again.fock)
+                .iter()
+                .fold(0f64, |a, v| a.max(v.norm()));
+            let hermitian = (&at.fock - at.fock.adjoint()).norm();
+            let stationarity = ((DMatrix::<C64>::identity(2 * m, 2 * m) - &d) * &at.fock * &d)
+                .iter()
+                .fold(0f64, |a, v| a.max(v.norm()));
+            eprintln!(
+                "{functional}: {} iterations; two builds differ by {rebuilt:.2e}; ||F - F^dag|| {hermitian:.2e}; (1 - D) F D {stationarity:.2e}",
+                state.iterations.len()
+            );
+            assert!(rebuilt == 0. && at.energy == again.energy);
+            assert!(hermitian < 1e-12 && stationarity < 1e-9);
+            for (name, direction) in &directions {
+                let analytic = (&at.fock * direction).trace().re;
+                for step in [1e-4, 1e-5] {
+                    let at_step = |e: f64| {
+                        spinor_response(
+                            &integrals,
+                            &(&d + direction * C64::new(e, 0.)),
+                            functional,
+                            h.as_ref(),
+                        )
+                        .unwrap()
+                    };
+                    let (plus, minus) = (at_step(step), at_step(-step));
+                    let fd = (plus.energy - minus.energy) / (2. * step);
+                    let second = (&plus.fock + &minus.fock - &at.fock * C64::new(2., 0.))
+                        .iter()
+                        .fold(0f64, |a, v| a.max(v.norm()));
+                    eprintln!(
+                        "{functional} {name} step {step:.0e}: dE/de {fd:+.10e}, Re tr(F dD) {analytic:+.10e}, diff {:+.2e}; |F(+) + F(-) - 2F|/e^2 {:.3e}",
+                        fd - analytic,
+                        second / (step * step)
+                    );
+                    if step == 1e-5 {
+                        assert!(
+                            (fd - analytic).abs() < 1e-7 * (1. + analytic.abs()),
+                            "{functional} {name}: {fd} vs {analytic}"
+                        );
+                    }
+                }
+            }
+        }
     }
     assert_eq!(ctx.memory_used(), 0);
 }

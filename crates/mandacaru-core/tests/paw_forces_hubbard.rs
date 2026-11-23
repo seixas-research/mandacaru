@@ -122,6 +122,11 @@ fn gate(
 ) -> (f64, f64) {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(request));
+    assert_eq!(
+        base.neutral_electrons(),
+        2,
+        "synthetic H2 is two valence electrons"
+    );
     let state = solve(&base, method, particles);
     let gradient = base.gradient(&state).unwrap();
     let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
@@ -141,29 +146,40 @@ fn gate(
     (worst, size)
 }
 
+/// The scope table (`models::hubbard_request::Use`) takes a screened hybrid for the molecular SCF
+/// (`tests/molecular_hubbard_hybrid.rs`); a spinor calculation still refuses it by name.
 #[test]
-fn direct_rust_molecular_dft_refuses_hubbard_u_with_screened_hybrid() {
+fn direct_rust_spinor_dft_refuses_hubbard_u_with_screened_hybrid() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(&dudarev()));
     let opts = Default::default();
-    for msg in [
-        base.kohn_sham("hse06", [1, 1], false, &opts)
-            .err()
-            .expect("must refuse")
-            .to_string(),
-        base.spinor_kohn_sham("hse06", 2, &opts)
-            .err()
-            .expect("must refuse")
-            .to_string(),
-        base.kohn_sham_energy("hse06", &[nalgebra::DMatrix::zeros(base.m(), base.m())])
-            .unwrap_err()
-            .to_string(),
-    ] {
-        assert!(msg.contains("hubbard_u") && msg.contains("hse06"), "{msg}");
-    }
+    let msg = base
+        .spinor_kohn_sham("hse06", 2, &opts)
+        .err()
+        .expect("must refuse")
+        .to_string();
+    assert!(
+        msg.contains("hubbard_u") && msg.contains("hse06") && msg.contains("spinor"),
+        "{msg}"
+    );
+}
+
+/// The spinor route has no precision check of its own: `Use::Spinor` of the scope table decides,
+/// so a single-precision `+U` spinor calculation refuses with the table's message.
+#[test]
+fn direct_rust_spinor_dft_refuses_hubbard_u_in_single_precision_by_name() {
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    let base = integrals_with(&ctx, &H2, "lda", Precision::Float32, 2, Some(&dudarev()));
+    let msg = base
+        .spinor_kohn_sham("lda", 2, &Default::default())
+        .err()
+        .expect("must refuse")
+        .to_string();
+    assert!(msg.contains("hubbard_u needs precision='float64'"), "{msg}");
 }
 
 #[test]
+#[ignore = "slow: 117-149 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard -- --ignored --exact spinor_noncollinear_magnetized_hubbard_force_matches_collinear_and_fd"]
 fn spinor_noncollinear_magnetized_hubbard_force_matches_collinear_and_fd() {
     use mandacaru_core::{molecular::ScfOptions, Geometry, LengthUnit};
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
@@ -174,6 +190,8 @@ fn spinor_noncollinear_magnetized_hubbard_force_matches_collinear_and_fd() {
         max_iterations: 300,
         ..Default::default()
     };
+    // Thirteen electrons on the two one-electron sites: H2 with charge -11. The count is kept as
+    // found (see `the_hubbard_force_follows_total_energies_...` below).
     let uks = base.kohn_sham("lda", [7, 6], true, &opts).unwrap();
     assert!(uks.converged);
     let uks_grad = base.gradient(&uks).unwrap();
@@ -376,17 +394,92 @@ fn spinor_noncollinear_magnetized_hubbard_force_matches_collinear_and_fd() {
         .map(|(i, &t)| ((run_p.along[i] - run_m.along[i]) / (2.0 * kappa) - alpha_casida(t)).abs())
         .fold(0.0f64, f64::max);
     let rel_v9 = max_diff / max_alpha.max(1e-12);
+    println!(
+        "spinor +U RT: drift {:.17e}, max_alpha {max_alpha:.17e}, V9 error {rel_v9:.17e}, \
+         sum along {:.17e}, last along {:.17e}",
+        run_p.energy_drift,
+        run_p.along.iter().sum::<f64>(),
+        run_p.along[run_p.along.len() - 1]
+    );
     assert!(rel_v9 < 2e-3, "spinor +U V9 error {rel_v9:.3e} (max_alpha {max_alpha:.3e})");
 }
 
 #[test]
-#[ignore = "slow: 47 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard -- --ignored"]
+fn real_time_propagation_refuses_an_unconverged_spinor_reference_by_name() {
+    use mandacaru_core::molecular::{
+        realtime::{fock_matrices, propagate, Request},
+        ScfOptions,
+    };
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, None);
+    // One iteration cannot reach the tolerance: the reference is a spinor state that is not
+    // converged, the case the shared checks of `check_reference` must see for `ghf` too.
+    let opts = ScfOptions {
+        max_iterations: 1,
+        ..Default::default()
+    };
+    let spinor = base.spinor_kohn_sham("lda", 2, &opts).unwrap();
+    assert_eq!(spinor.method, "ghf");
+    assert!(
+        !spinor.converged,
+        "a one-iteration SCF must not report converged"
+    );
+    let request = Request::new([0.0, 0.0, 1.0], 1e-4, 0.02, 2);
+    let message = propagate(&base, &spinor, &request).unwrap_err().to_string();
+    assert!(message.contains("needs a converged reference"), "{message}");
+    let message = fock_matrices(
+        &base,
+        &spinor,
+        std::slice::from_ref(&spinor.densities[0]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(message.contains("needs a converged reference"), "{message}");
+}
+
+#[test]
+fn real_time_propagation_refuses_a_float32_spinor_reference_by_name() {
+    use mandacaru_core::molecular::realtime::{propagate, Request};
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    let base = integrals_with(&ctx, &H2, "lda", Precision::Float32, 2, None);
+    let spinor = base
+        .spinor_kohn_sham("lda", 2, &Default::default())
+        .unwrap();
+    let request = Request::new([0.0, 0.0, 1.0], 1e-4, 0.02, 2);
+    let message = propagate(&base, &spinor, &request).unwrap_err().to_string();
+    assert!(
+        message.contains("precision='float32' is not supported"),
+        "{message}"
+    );
+}
+
+#[test]
+#[ignore = "slow: 58.9 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard -- --ignored --exact the_hubbard_force_follows_total_energies_for_both_forms_restricted_and_unrestricted"]
 fn the_hubbard_force_follows_total_energies_for_both_forms_restricted_and_unrestricted() {
+    // The first four cases are NOT neutral H2 (two one-electron sites: `neutral_electrons()` = 2,
+    // asserted in `gate`): twelve electrons on the two synthetic sites, H2 with a charge of -10.
+    // Kept, labeled, as a charged test system: the counts are neither the nuclear charge nor the
+    // valence (so not the slip that gave water the count `[5, 5]`, the dianion of charge -2), the
+    // species is a test species whose d function is compact "where its shell occupation is felt",
+    // and the spinor test above uses 13 electrons in the same way. The history of these lines is
+    // one squashed commit, so the
+    // author's reason is not recorded; the measured effect is: the +U term is 3.1e-3 to 4.4e-3
+    // eV/A at twelve electrons and 1.0e-3 eV/A for the neutral triplet of the last case
+    // (2026-11-22), so the neutral case is gated too (above the 1e-4 floor).
     for (label, request, particles) in [
-        ("Dudarev restricted", dudarev(), [6, 6]),
-        ("Liechtenstein restricted", liechtenstein(), [6, 6]),
-        ("Dudarev unrestricted", dudarev(), [7, 5]),
-        ("Liechtenstein unrestricted", liechtenstein(), [7, 5]),
+        ("Dudarev restricted (charge -10)", dudarev(), [6, 6]),
+        (
+            "Liechtenstein restricted (charge -10)",
+            liechtenstein(),
+            [6, 6],
+        ),
+        ("Dudarev unrestricted (charge -10)", dudarev(), [7, 5]),
+        (
+            "Liechtenstein unrestricted (charge -10)",
+            liechtenstein(),
+            [7, 5],
+        ),
         ("Dudarev unrestricted, no beta electron", dudarev(), [2, 0]),
     ] {
         let (worst, size) = gate(

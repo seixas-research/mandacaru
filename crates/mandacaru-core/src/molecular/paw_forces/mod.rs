@@ -15,10 +15,17 @@
 //!   centered on an atom (long-range ionic, partial core) are differentiated
 //!   in `paw::molecular::gradient`, which owns the setup's quadrature rules;
 //! * the ion-ion repulsion is added here.
+//!
+//! A screened hybrid adds its exact-exchange terms (`hybrid_*`) and a DFT+U shell its
+//! `hubbard/projection` term; the two are independent terms of one sum (`E = E_hybrid[D] +
+//! E_U[n(D)]`, each with its own projection derivatives), so the combination needs no term of its
+//! own. [`Use::MolecularForce`] owns whether a request with a hybrid reaches this contraction
+//! (`models::hubbard_request::check_scope`).
 use super::{
     dft, forces::Gradient, integrals::laplacian_of, invalid, scf, MeanField, MolecularIntegrals,
 };
 use crate::math::fft::Poisson;
+use crate::models::hubbard_request::Use;
 use crate::models::xc;
 use crate::paw::molecular::gradient::{GridState, Occupied};
 use crate::{product, quantum::C64, Buffer, Result};
@@ -56,7 +63,10 @@ impl MolecularIntegrals {
     /// weight of the overlap derivative, `-tr[W dS]`, in the gradient.
     pub fn energy_weighted_density(&self, state: &MeanField) -> Result<DMatrix<f64>> {
         let fock = match state.functional.as_deref() {
-            Some(name) => dft::response(self, &state.densities, name)?.0,
+            Some(name) => {
+                self.require_hubbard_scope(name, Use::MolecularForce)?;
+                dft::response(self, &state.densities, name)?.0
+            }
             None => {
                 self.hartree_fock_operators(&state.method, &state.densities)?
                     .1
@@ -73,9 +83,19 @@ impl MolecularIntegrals {
     }
     /// A test seam: the gradient of `state` with every occupied orbital carried as two entries, its
     /// density role (`w_weight = 0`) and its W role (`weight = 0`). It equals [`Self::gradient`] when
-    /// the contraction keeps the two roles apart, as a spinor state's pseudo-orbitals need.
+    /// the contraction keeps the two roles apart, as a spinor state's pseudo-orbitals need. It is
+    /// gated on semilocal states only: on a screened hybrid it differs from [`Self::gradient`] by
+    /// 8.6e-2 Ha/Bohr (measured 2026-11-22, with and without a +U shell), so it refuses one by name.
     #[doc(hidden)]
     pub fn gradient_with_split_roles(&self, state: &MeanField) -> Result<Gradient> {
+        if let Some(name) = state.functional.as_deref() {
+            if crate::models::functional(name)?.screened_exchange.is_some() {
+                return Err(crate::Error::Unsupported(format!(
+                    "gradient_with_split_roles is a test seam for semilocal states: it does not \
+                     match the gradient of the screened hybrid functional '{name}'"
+                )));
+            }
+        }
         let setup = self
             .paw_setup
             .as_ref()
@@ -149,6 +169,9 @@ impl MolecularIntegrals {
     /// stationarity. A spinor state builds the same description its own way
     /// (`molecular::spinor_dft`).
     fn freeze(&self, state: &MeanField) -> Result<Frozen> {
+        if let Some(name) = state.functional.as_deref() {
+            self.require_hubbard_scope(name, Use::MolecularForce)?;
+        }
         let ctx = &self.context;
         let n = self.grid.index.points();
         let atoms = self.geometry.numbers().len();

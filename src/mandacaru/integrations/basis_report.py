@@ -31,7 +31,7 @@ def _option_text(value):
 
 
 def _functions(driver, symbols):
-    """``basis_functions`` and the ``functions`` table, from the native report."""
+    """``basis_functions``, ``s_min`` and the ``functions`` table, from the native report."""
     from .. import _native
 
     report = _native.integrals_report(driver.integrals)
@@ -42,7 +42,7 @@ def _functions(driver, symbols):
         per_element.setdefault(symbol, per_atom[index])
     rows = [("symbol", "atoms", "functions_per_atom")]
     rows += [(symbol, symbols.count(symbol), count) for symbol, count in per_element.items()]
-    return len(owners), rows
+    return len(owners), f"{report['overlap_min']:.3e}", rows
 
 
 def _zeta_text(options):
@@ -102,11 +102,14 @@ def _dataset_row(symbol, pp):
 
 
 def _orbital_rows(symbol, pp, report):
-    """One row per basis state, and one per channel without one.
+    """One row per basis state, and only per basis state.
 
-    A semicore channel has two states; an empty channel keeps its row,
-    unconfined, because the dataset has it. The zetas of a state and the polarization shells
-    are those the engine built (``_native.paw_basis`` shells), not a restatement of the recipe.
+    A semicore channel has two states; a dataset channel that holds no state (the 2p of H, Li
+    and Be) is not a basis function and has no row. The zetas of a state and the polarization
+    shells are those the engine built (``_native.paw_basis`` shells), not a restatement of the
+    recipe: the polarization count sits on the row of the valence state the shells are built from,
+    the ``base_l`` the engine reports for a Gaussian shell, the outermost valence ``l`` for the
+    ``r^k R_outer`` shells.
     """
     from ..pseudopotentials.confinement import free_energy
     from ..pseudopotentials.orbitals import basis_states
@@ -117,26 +120,23 @@ def _orbital_rows(symbol, pp, report):
     zetas = Counter((shell.n, shell.l) for shell in shells
                     if not shell.polarization and not shell.diffuse)
     states = basis_states(pp)
-    held = {state.l for state in states}
-    channels = sorted(pp.channels.items())
-    rows = [(state.n, state.l, state.index, state.semicore) for state in states] + [
-        (int(channel.n), int(l), 0, False) for l, channel in channels if l not in held]
     valence = [state for state in states if not state.semicore]
-    outer = max(valence, key=lambda state: state.l) if valence else None
+    gaussian = report["polarization"].get(symbol)
+    base_l = gaussian.base_l if gaussian else max(state.l for state in valence)
+    base = max((state for state in valence if state.l == base_l), key=lambda state: state.index)
     table = []
-    for n, l, index, semicore in rows:
-        orbital = confined.get(symbol, {}).get((int(l), int(index)))
-        polarization = (n_polarization if outer is not None
-                        and (l, index) == (outer.l, outer.index) else 0)
+    for state in states:
+        orbital = confined.get(symbol, {}).get((int(state.l), int(state.index)))
+        count = n_polarization if state is base else 0
         if orbital is None:
-            free = from_hartree(float(free_energy(pp, l, index)), "eV")
+            free = from_hartree(float(free_energy(pp, state.l, state.index)), "eV")
             cells = ("unconfined", "unconfined", f"{free:.6f}", f"{free:.6f}", "0.000000")
         else:
             cells = (f"{orbital.r_c:.4f}", f"{to_angstrom(orbital.r_c):.4f}",
                      f"{from_hartree(float(orbital.free_energy), 'eV'):.6f}",
                      f"{from_hartree(float(orbital.energy), 'eV'):.6f}",
                      f"{orbital.achieved_shift:.6f}")
-        table.append((symbol, n, l, zetas.get((n, l), 0), polarization) + cells)
+        table.append((symbol, state.n, state.l, zetas.get((state.n, state.l), 0), count) + cells)
     return table
 
 
@@ -217,7 +217,7 @@ def basis_report(driver, geometry):
             options = {key: value for key, value in spec.items() if key != "name"}
             if options:
                 fields["options"] = _option_text(options)
-        fields["basis_functions"], rows = _functions(driver, symbols)
+        fields["basis_functions"], fields["s_min"], rows = _functions(driver, symbols)
         tables["functions"] = rows
     # The one owner of the storage precision: no other block repeats it.
     fields["precision"] = driver._precision

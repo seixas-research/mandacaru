@@ -288,6 +288,28 @@ pub fn xenon(library: &'static str, spinor: bool) -> Cell {
     }
 }
 
+/// Zn with a closed 3d shell (`U = 3 eV`) and an H2 molecule in an 8 Bohr cube.
+pub fn zinc_dihydrogen() -> Cell {
+    Cell {
+        library: "lda-sr",
+        symbols: vec!["Zn", "H", "H"],
+        lattice: Matrix3::from_diagonal(&Vector3::new(8., 8., 8.)),
+        grid: [32, 32, 32],
+        fractional: vec![
+            [0.5, 0.5, 0.5],
+            [0.25 - 0.0875, 0.28, 0.31],
+            [0.25 + 0.0875, 0.28, 0.31],
+        ],
+        moments: vec![0.; 3],
+        spin: false,
+        spinor: false,
+        functional: "lda",
+        mesh: [1, 1, 1],
+        hubbard: Some(r#"{"Zn": {"l": "d", "U": 3.0}}"#),
+        width: 1e-3,
+    }
+}
+
 /// `cell` with every atom moved by `steps` grid steps along the three lattice vectors.
 pub fn shifted(cell: &Cell, steps: [i64; 3]) -> Cell {
     let mut out = cell.clone();

@@ -181,8 +181,11 @@ axis, averaged; it scales the bare integrals' own `G = 0` term, and the wings ar
   fragment that fits inside the plain radius the two boxes agree within meV.
 - The functions of a fragment are the ones the localization returned: a different guess or window
   is a different model.
-- Absolute numbers of this implementation, the gates they pass and the literature ranges they are
-  compared with only as a sanity check are recorded in `dev_plan/PLAN5.md`.
+- The Rust tests `wannier_downfold.rs` and `wannier_screening.rs` (in
+  `crates/mandacaru-core/tests/`) hold the gates of the downfold: the Fourier grid assembly
+  against a real-space double sum, the sum rules of the pair densities, translation invariance,
+  the Fock identity, the transition density at zero wave vector, the Hermiticity and
+  time-reversal symmetry of the polarizability and the limits of the screened interaction.
 
 ## References
 

@@ -84,8 +84,11 @@ energy is the lowest level, while the gradient screens the weighted objective.
 
 * Subspace methods do not execute circuits, write a checkpoint or resume from
   one: circuit execution (`shots`, a non-default `device`), `checkpoint=` and
-  `resume=` raise `NotImplementedError`. They have no forces, and a force request
-  raises. Subspace checkpoint continuation is listed in the
+  `resume=` raise `NotImplementedError`. A force is that of one eigenstate of the
+  subspace, `result.forces(root=k)` on a PAW-LCAO basis, and `get_forces()` returns
+  root 0. `subspace-vqe` and `subspace-adapt-vqe` refuse a periodic structure;
+  `subspace-vasqa` and `subspace-valsqa` solve a crystal's Born-von Karman supercell
+  ([crystals](../guide/bloch.md)). Subspace checkpoint continuation is listed in the
   [native coverage](../development/native_cutover.md).
 * A spin-adapted subspace search with the Hamiltonian variational ansatz, with
   a named spin multiplicity, is not available. See

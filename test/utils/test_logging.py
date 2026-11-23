@@ -547,6 +547,11 @@ class TestBasisBlock:
         # The folder is stated once, by name and path; the table names files.
         assert block["paw_dataset"].startswith("lda-sr (")
         assert block["basis_functions"] == "4"
+        # The smallest eigenvalue of the overlap that the Lowdin frame inverts: the engine's
+        # `overlap_min`, stated here and nowhere else.
+        s_min = block["s_min"]
+        assert 0.0 < float(s_min) <= 1.0 and s_min == f"{float(s_min):.3e}"
+        assert s_min == f"{_native.integrals_report(_calc.integrals)['overlap_min']:.3e}"
 
     def test_the_tables_read_back_typed(self, paw):
         from mandacaru.pseudopotentials import get_paw
@@ -562,13 +567,10 @@ class TestBasisBlock:
         from mandacaru.pseudopotentials.native_context import context
         assert dataset["content_sha256"] == _native.paw_content_sha256(
             context(), get_paw("H").source)
-        # One entry per channel of the dataset: since 2026-10-25 hydrogen has
-        # an (empty, unconfined) 2p channel beside the 1s.  The basis itself
-        # is still the 1s alone: the function count below does not move.
-        orbital, p_channel = block["orbitals"]
-        assert p_channel["symbol"] == "H" and p_channel["l"] == 1
-        assert p_channel["r_c_Bohr"] == "unconfined"
-        assert p_channel["shift_eV"] == 0.0
+        # One row per basis state: the 2p channel of hydrogen holds no state, so it is
+        # not a basis function and has no row (the function count below is the 1s alone).
+        (orbital,) = block["orbitals"]
+        assert orbital["symbol"] == "H"
         expected = confined_orbital(get_paw("H"), 0, 0.1)
         assert orbital["l"] == 0 and orbital["zetas"] == 2
         assert orbital["r_c_Bohr"] == pytest.approx(expected.r_c, abs=1e-4)
@@ -612,6 +614,7 @@ class TestBasisBlock:
         assert block["name"] == "HAO" and block["family"] == "all-electron"
         assert "virtual_orbitals" in block["options"]
         assert block["basis_functions"] == "4"
+        assert 0.0 < float(block["s_min"]) <= 1.0
         assert block["functions"] == [
             {"symbol": "H", "atoms": 2, "functions_per_atom": 2}]
 
@@ -1699,6 +1702,67 @@ class TestIterationColumns:
         assert [row["selected_operator"] for row in parse_output(str(path))["iterations"]] == [
             "pool[0]", "pool[1]"]
         assert pool[0].label == label + "0"  # display never changes the full label
+
+    def test_a_coupled_label_of_the_widest_size_is_printed_whole(self, tmp_path):
+        label = "CEO[o0,o1,o2,o3,o4,o5,o6,o7,o8,o9]{D(0,2->1,3)+D(0,3->1,2)}"[:53]
+        assert len(label) == 53
+        path = tmp_path / "coupled.txt"
+        pool = [SimpleNamespace(label="S(0->1)"), SimpleNamespace(label=label)]
+        with Logger(str(path), n_qubits=20) as logger:
+            logger.write_iteration(1, pool, [0.1, 0.2], 1, None, -1.0, 1)
+        table = path.read_text().split("[ITERATIONS]\n")[1].splitlines()
+        assert table[2].split()[-1] == label
+        assert [row["selected_operator"]
+                for row in parse_output(str(path))["iterations"]] == [label]
+
+    @pytest.mark.parametrize("size", [54, 80])
+    def test_a_label_up_to_the_bound_is_printed_whole(self, tmp_path, size):
+        label = "CEO[" + "o" * (size - 5) + "]"
+        assert len(label) == size
+        path = tmp_path / "wide.txt"
+        with Logger(str(path), n_qubits=20) as logger:
+            logger.write_iteration(1, [SimpleNamespace(label=label)], [0.1], 0, None, -1.0, 1)
+        assert [row["selected_operator"]
+                for row in parse_output(str(path))["iterations"]] == [label]
+
+    def test_a_label_that_cannot_be_shown_names_the_true_pool_index(self, tmp_path):
+        path = tmp_path / "index.txt"
+        pool = [SimpleNamespace(label="x" * 300)]
+        with Logger(str(path), n_qubits=4) as logger:
+            logger.write_iteration(1, pool, [0.1], 0, None, -1.0, 1, pool_index=7)
+            logger.write_iteration(2, pool, [0.1], 0, None, -1.5, 2)
+        assert [row["selected_operator"]
+                for row in parse_output(str(path))["iterations"]] == ["pool[7]", "pool[0]"]
+
+    def test_a_zero_energy_change_prints_without_a_minus_sign(self, tmp_path):
+        path = tmp_path / "zero.txt"
+        pool = [SimpleNamespace(label="S(0->1)")]
+        with Logger(str(path), n_qubits=4) as logger:
+            logger.write_optimizer_setup("BFGS", reference_energy=-1.0)
+            logger.write_iteration(1, pool, [0.1], 0, None, -1.0 - 1e-13, 1)
+            logger.write_iteration(2, pool, [0.1], 0, None, -1.0 - 1e-13, 2)
+        rows = path.read_text().split("[ITERATIONS]\n")[1].splitlines()[2:]
+        assert all("+0.0000000000" in row and "-0.0000000000" not in row for row in rows)
+
+
+class TestTheTableNamesTheSelectedOperator:
+    """The ``operator`` column of a real ``ceo`` run is the operator the result
+    reports, not the name of another pool entry."""
+
+    def test_a_ceo_run_prints_every_selected_label_whole(self, tmp_path):
+        out = str(tmp_path / "ceo.txt")
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+        atoms.center(vacuum=3.0)
+        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.4,
+                               pool="ceo", max_iterations=2,
+                               txt=out, trace=False, profile=False)
+        atoms.get_potential_energy()
+        labels = [row.operator_label for row in atoms.calc.result.iterations]
+        assert labels and any(len(label) > 40 for label in labels)
+        assert [row["selected_operator"]
+                for row in parse_output(out)["iterations"]] == labels
+        table = open(out, encoding="utf-8").read().split("[ITERATIONS]\n")[1]
+        assert "-0.0000000000" not in table.split("\n\n")[0]
 
 
 def test_the_difference_the_ratio_and_the_threshold_are_plain_arithmetic_once():

@@ -1,112 +1,104 @@
-"""Silicon diamond crystal: ADAPT-VQE band structure and spectral function, saved as PNG.
+"""Silicon diamond crystal: ADAPT-VQE spectral function along the Gamma-L line, saved as a PNG.
 
-Calculates the correlated band structure along the high-symmetry path L -> Gamma -> X -> W -> K -> Gamma
-and the interacting Lehmann spectral function A(E, k) using ADAPT-VQE on the supercell with multiple k-points
-(2x1x1 Monkhorst-Pack mesh), PAW-LCAO DZP basis, an active space of 12 orbitals (24 qubits)
-selected via MP2 natural orbitals with threshold 0.003, CEO operator pool, and matrix-free
-Cholesky decomposition. Saves the resulting figure as a PNG.
+ADAPT-VQE runs on the Born-von Karman supercell of a 2x1x1 Gamma-centered mesh (2 cells), PAW-LCAO
+single-zeta basis (4 orbitals per atom, 16 spatial orbitals = 32 qubits in the supercell), CEO
+operator pool and Cholesky two-body factors. There is no active space: `get_spectral_function`
+expands the Bloch operators over every supercell orbital, so the register is the whole valence
+space.
+
+Does not finish today: a band path needs at least two mesh points, hence two cells, and the 16
+electrons then sit in 16 orbitals with no frozen shell, so the particle sector holds
+C(16, 8)^2 = 1.7e8 amplitudes (2.7 GB as one complex vector). Measured on the 16 GB development
+machine, the run held 1.5 GB of resident memory and had not printed the ground-state energy after
+30 minutes. Copper (example 04) fits because its filled 3s, 3p and 3d shells shrink the sector. The
+example stays as the acceptance test of a spectral function on a sector this size (an active space or
+a compressed sector) and is listed in `PENDING` of `scripts/check_examples.py` until then.
+
+Three panels share the energy axis (zero at the Fermi level or chemical potential):
+  * the mean-field band structure along L-Gamma-X-W-K-Gamma (the Hartree-Fock reference of the
+    supercell unfolded onto the primitive cell and Fourier-interpolated between the mesh points);
+  * the correlated Lehmann spectral function A(k, E) of the ADAPT-VQE state at the mesh points that
+    lie on the Gamma-L line (the supercell resolves its commensurate k-points only);
+  * the mean-field tetrahedron density of states.
 """
 import os
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from ase.build import bulk
-import numpy as np
 from mandacaru import Mandacaru
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-try:
-    os.makedirs(DATA, exist_ok=True)
-except OSError:
-    pass
+os.makedirs(DATA, exist_ok=True)
 
-# 1. Silicon diamond structure (primitive cell: 2 atoms)
-# Supercell with 2 k-points (2x1x1 Monkhorst-Pack, Gamma-centered) = 4 atoms.
-# PAW-LCAO DZP basis with active space of 12 spatial orbitals = 24 qubits via MP2 (threshold 0.003).
+# 1. Silicon diamond structure (primitive cell: 2 atoms). The 2x1x1 mesh holds Gamma and b1/2,
+# half of the first reciprocal vector, which is a point L of the Brillouin zone.
 si = bulk("Si", "diamond", a=5.43)
 
-calc = Mandacaru(
+si.calc = Mandacaru(
     method="adapt-vqe",
     crystal_orbitals="real-space",
-    basis={"name": "PAW-LCAO", "size": "DZP"},
+    basis="PAW-LCAO",
     two_body="cholesky",
     pool="ceo",
-    active_space={"orbitals": 12, "method": "mp2", "threshold": 0.003},
     kpts={"size": (2, 1, 1), "gamma": True},
     max_iterations=2,
 )
-si.calc = calc
 
 # 2. Total ground-state energy per cell
 energy = si.get_potential_energy()
 print(f"Silicon total energy per cell: {energy:.6f} eV")
 
-# 3. Continuous band structure along the appropriate FCC/diamond high-symmetry path L -> Gamma -> X -> W -> K -> Gamma
+# 3. Mean-field band structure along the FCC/diamond high-symmetry path L -> Gamma -> X -> W -> K -> Gamma
 path = "LGXWKG"
-bs = calc.band_structure(path=path, npoints=60)
-print(f"Interpolated band structure generated along path '{path}' with {bs.energies.shape[1]} k-points.")
+bs = si.calc.band_structure(path=path, npoints=60)
 e_fermi = float(bs.reference)
-energies = bs.energies[0] - e_fermi
-vbm = np.max(energies[energies <= 0.0])
-cbm = np.min(energies[energies > 0.0])
-print(f"Fermi level reference: {e_fermi:.3f} eV | VBM: {vbm:.3f} eV | CBM: {cbm:.3f} eV | Fundamental Gap: {cbm - vbm:.3f} eV")
+print(f"Band structure along '{path}': {bs.energies.shape[1]} k-points, Fermi level {e_fermi:.3f} eV")
 
-# 4. Interacting Lehmann spectral function A(E, k) along the path
-spec = bs.spectral_function
-print(f"Spectral function A(E, k) computed: shape {spec.weights.shape}, max weight = {np.max(spec.weights):.4f} eV^-1")
+# 4. Correlated spectral function A(k, E) at the mesh points of the Gamma-L line
+line = [("G", (0.0, 0.0, 0.0)), ("L", (0.5, 0.0, 0.0))]
+spectral = si.calc.get_spectral_function(eta=0.3, path=line)
+print(spectral.kpath.summary())
+print(f"Removal edge {spectral.removal_edge:+.3f} eV, addition edge {spectral.addition_edge:+.3f} eV, "
+      f"gap {spectral.gap:.3f} eV")
 
-# 5. Plot correlated bands, 2D spectral function map along the path, and Integrated Density of States (DOS)
+# 5. Plot the mean-field bands, the spectral function map and the density of states
+window = (-14.0, 8.0)
 fig, (ax_bands, ax_spec_map, ax_dos) = plt.subplots(
     1, 3, figsize=(14, 5), sharey=True, gridspec_kw={"width_ratios": [2.2, 2.2, 1.0]}
 )
 
-# Panel 1: Quasiparticle bands
-bs.subtract_reference().plot(ax=ax_bands, emin=-14.0, emax=8.0)
+# Panel 1: mean-field bands
+bs.subtract_reference().plot(ax=ax_bands, emin=window[0], emax=window[1])
 ax_bands.axhline(0.0, color="k", linestyle="--", alpha=0.6)
-ax_bands.set_title("Silicon Diamond: Correlated Bands")
+ax_bands.set_title("Silicon Diamond: mean-field bands")
 
-# Panel 2: Spectral function A(E, k) intensity map along the path
-_x, X, labels = bs.path.get_linear_kpoint_axis()
-mesh = ax_spec_map.pcolormesh(
-    spec.distances,
-    spec.energies,
-    spec.weights.T,
+# Panel 2: spectral function A(E, k) intensity map along the Gamma-L line
+ax_spec_map.pcolormesh(
+    spectral.kpath.distances,
+    spectral.energies - spectral.chemical_potential,
+    spectral.values.T,
     cmap="Blues",
-    shading="gouraud",
+    shading="nearest",
 )
-ax_spec_map.axhline(0.0, color="k", linestyle="--", alpha=0.6, label=r"$E_F$ (VBM)")
-ax_spec_map.set_xticks(X)
-ax_spec_map.set_xticklabels([r"$\Gamma$" if l == "G" else l for l in labels])
-for d in X:
-    ax_spec_map.axvline(d, color="grey", linestyle=":", alpha=0.5)
-ax_spec_map.set_xlim(spec.distances[0], spec.distances[-1])
-ax_spec_map.set_ylim(-14.0, 8.0)
-ax_spec_map.set_title(r"Spectral Function $A(E, k)$")
+ax_spec_map.axhline(0.0, color="k", linestyle="--", alpha=0.6)
+ax_spec_map.set_xticks(spectral.kpath.label_distances)
+ax_spec_map.set_xticklabels([r"$\Gamma$" if label == "G" else label for label in spectral.kpath.labels])
+ax_spec_map.set_ylim(*window)
+ax_spec_map.set_title(r"Spectral function $A(E, k)$")
 ax_spec_map.set_xlabel("Wavevector")
 
-# Panel 3: Density of States (DOS) via linear tetrahedron method
-if getattr(bs, "tetrahedral_dos", None) is not None:
-    e_dos, dos = bs.tetrahedral_dos
-else:
-    e_dos, dos = calc.dos(kpts={"size": (6, 6, 6), "gamma": True}, integration="tetrahedron")
-    e_dos = e_dos - e_fermi
-
-ax_dos.plot(dos, e_dos, color="#d62728", lw=1.5, label="Tetrahedral DOS")
-ax_dos.axhline(0.0, color="k", linestyle="--", alpha=0.6, label=r"$E_F$ (VBM)")
-ax_dos.set_xlabel(r"DOS (states / eV)")
+# Panel 3: density of states by the linear tetrahedron method
+e_dos, dos = si.calc.dos(kpts={"size": (6, 6, 6), "gamma": True}, integration="tetrahedron")
+ax_dos.plot(dos, e_dos - e_fermi, color="#d62728", lw=1.5, label="Tetrahedron DOS")
+ax_dos.axhline(0.0, color="k", linestyle="--", alpha=0.6)
+ax_dos.set_xlabel("DOS (states / eV)")
 ax_dos.set_title("Density of States")
-ax_dos.set_ylim(-14.0, 8.0)
+ax_dos.set_ylim(*window)
 ax_dos.grid(True, linestyle="--", alpha=0.5)
 ax_dos.legend(loc="upper right")
 
 plt.tight_layout()
-png_name = "si_bloch_adapt_vqe_bands.png"
-artifact_dir = os.environ.get("MANDACARU_ARTIFACT_DIR", DATA)
-for target_dir in dict.fromkeys((DATA, artifact_dir, "/tmp")):
-    try:
-        os.makedirs(target_dir, exist_ok=True)
-        dest = os.path.join(target_dir, png_name)
-        fig.savefig(dest, dpi=150)
-        print(f"Saved band structure figure to {dest}")
-    except OSError:
-        pass
+png_path = os.path.join(DATA, "si_bloch_adapt_vqe_bands.png")
+fig.savefig(png_path, dpi=150)
+print(f"Saved the figure to {png_path}")

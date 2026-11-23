@@ -16,12 +16,11 @@
 //! 5. **Densities, unscreening and the frozen one-center constant** ([`core`], [`finish`],
 //!    [`energies`]).
 //!
-//! The entry points are [`generate`] and the seam [`generate_with`]: the first is the production
-//! path and is wired to the variational radial exchange-correlation scheme (the scheme of the
-//! molecular PAW path); the second takes the scheme as a parameter so a test can reproduce the
-//! numbers of the atom-solver scheme the shipped datasets were produced with. There is no
-//! user-visible selector. A [`recipe::Recipe`] is fully resolved from the policy tables of the
-//! dataset ([`tables_cutoffs`], [`tables_elements`], [`tables_repairs`], [`tables_upaw`]).
+//! The entry point is [`generate`], wired to the variational radial exchange-correlation scheme
+//! (the scheme of the molecular PAW path); there is no selector, and [`generate_with_atom`] takes
+//! a reference atom already solved with it. A [`recipe::Recipe`] is fully resolved from the
+//! policy tables of the dataset ([`tables_cutoffs`], [`tables_elements`], [`tables_repairs`],
+//! [`tables_upaw`]).
 //!
 //! This is the first construction of the ghost search: the result is returned unexamined. The
 //! search that repairs a construction binding a ghost state, scattering wrongly or missing a
@@ -52,16 +51,12 @@ use self::{
     assemble::{assemble, Atomic, Partial, PawChannel},
     finish::{finish, Parts},
     recipe::Recipe,
-    reference::{check_atom, reference_waves, solve_reference_with},
+    reference::{check_atom, reference_waves, solve_reference},
     shells::{cutoff_table, partition, Shells},
     waves::{pseudize_channels, screened_local_potential},
 };
 use crate::{
-    models::{
-        atom::Atom,
-        relativity::Treatment,
-        xc_scheme::{Variational, XcSource},
-    },
+    models::{atom::Atom, relativity::Treatment},
     paw::pseudize::snap,
     paw::record::PawDataset,
     product, Context, Result,
@@ -81,16 +76,8 @@ pub struct Generated {
 
 /// Generate the dataset of `recipe` with the variational radial exchange-correlation scheme.
 pub fn generate(ctx: &Context, recipe: &Recipe) -> Result<Generated> {
-    generate_with(ctx, recipe, &Variational)
-}
-
-#[doc(hidden)]
-/// [`generate`] with the radial exchange-correlation scheme as a parameter. The production path
-/// passes [`Variational`]; [`crate::models::xc_scheme::AtomSolver`] (the reference atom solved with it too) reproduces the numbers of the shipped
-/// datasets and exists for the parity tests.
-pub fn generate_with(ctx: &Context, recipe: &Recipe, source: &dyn XcSource) -> Result<Generated> {
-    let atom = solve_reference_with(ctx, recipe, source)?;
-    generate_with_atom(ctx, recipe, &atom, source)
+    let atom = solve_reference(ctx, recipe)?;
+    generate_with_atom(ctx, recipe, &atom)
 }
 
 /// The empty channels above the highest valence one. A frozen shell above the highest remaining
@@ -129,14 +116,9 @@ pub fn channel_radii(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result<BTre
 }
 
 #[doc(hidden)]
-/// [`generate_with`] on a reference atom already solved with the recipe's functional and
+/// [`generate`] on a reference atom already solved with the recipe's functional and
 /// treatment (a search shares one atom across its constructions).
-pub fn generate_with_atom(
-    ctx: &Context,
-    recipe: &Recipe,
-    atom: &Atom,
-    source: &dyn XcSource,
-) -> Result<Generated> {
+pub fn generate_with_atom(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result<Generated> {
     recipe.validate()?;
     check_atom(atom, recipe)?;
     let shells = partition(atom, recipe)?;
@@ -201,7 +183,6 @@ pub fn generate_with_atom(
             r_core,
         },
         channels,
-        source,
     )?;
     if recipe.relativity == Treatment::Dirac {
         let radii = pseudized

@@ -23,7 +23,7 @@
 //! reports `N`, `N_dia` and the deficit, and `corrected` is the current along `e` with it
 //! removed, `j + A (N - N_dia) / Omega`. The band sum is exact for the static part of a
 //! density-only kernel only; DFT+U (through its shell occupations) and a meta-GGA (through the
-//! current term of `tau~`) respond to `Im D`, so with the adiabatic kernel their `N_dia e` is
+//! current term of `tau~`) respond to `Im D`, so with the adiabatic or Hartree kernel their `N_dia e` is
 //! measured first by self-consistency at a static `+-A_0` (R9b; vera's oracle, cross-checked by
 //! two adiabatic ramps) and the correction uses that.
 //!
@@ -43,10 +43,11 @@
 //! `dE_xc / dA = sum_s int v_tau,s (1 - n_v,s / n_s) j_s` (`j_s` kinetic), zero without a partial
 //! core: the run's current and the static field's trace both read it.
 //!
-//! Refused: spinor crystals, hybrids (Q24), rVV10 (Q28), DFT+U or a meta-GGA with
-//! `formulation="moved"` or `kernel="hartree"`, metals and fractional occupations
-//! (Q25), a charged cell, float32, a mesh not closed under `-k`, and a snapshot without a setup
-//! recipe.
+//! Refused: a spinor meta-GGA crystal, hybrids (Q24), rVV10 (Q28), a meta-GGA with
+//! `formulation="moved"` or `kernel="hartree"`, `formulation="moved"` with a time-dependent `A`,
+//! metals and fractional occupations (Q25), a charged cell, float32, a mesh not closed under
+//! `-k`, and a snapshot without a setup recipe. DFT+U is not refused with `formulation="moved"`
+//! or `kernel="hartree"`; `periodic_realtime.rs` checks only the energy drift of those runs.
 use super::{
     super::{
         bloch_mesh::{MeshIndex, Sampler},
@@ -1550,7 +1551,7 @@ pub struct StaticResponse {
 
 impl Prepared {
     /// The run of `request` from this start; `sampler` gives the band sum on the same mesh. A
-    /// DFT+U or meta-GGA crystal with the adiabatic kernel first measures its static response
+    /// DFT+U or meta-GGA crystal with the adiabatic or Hartree kernel first measures its static response
     /// `N_dia e` by self-consistency at `+-A_0` ([`Self::static_response`]; module
     /// documentation; owner decision Q21a).
     pub fn propagate(&self, sampler: &Sampler<'_>, request: &Request) -> Result<CrystalRealTime> {

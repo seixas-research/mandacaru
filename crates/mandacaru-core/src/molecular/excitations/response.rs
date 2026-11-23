@@ -225,6 +225,7 @@ pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField
                  implemented; neglecting it would run a different calculation"
             ));
         }
+        integrals.require_hubbard_scope(name, crate::models::hubbard_request::Use::Excitation)?;
     }
     Ok(())
 }

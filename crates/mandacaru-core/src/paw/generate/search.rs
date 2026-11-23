@@ -45,14 +45,11 @@ use super::ranking::{Badness, Keeper};
 use super::{
     channel_radii, generate_with_atom,
     recipe::{Cutoffs, Recipe},
-    reference::solve_reference_with,
+    reference::solve_reference,
     Generated,
 };
 use crate::{
-    models::{
-        atom::Atom,
-        xc_scheme::{Variational, XcSource},
-    },
+    models::atom::Atom,
     paw::diagnose::{
         self,
         ghosts::{ghost_errors, missing_states},
@@ -286,20 +283,8 @@ pub fn examine_through(
 /// The first construction of `recipe` and the search over its remedies, with the variational
 /// radial exchange-correlation scheme.
 pub fn search(ctx: &Context, recipe: &Recipe, options: &Options) -> Result<Searched, Error> {
-    search_with(ctx, recipe, options, &Variational)
-}
-
-#[doc(hidden)]
-/// [`search`] with the radial exchange-correlation scheme as a parameter (the seam of
-/// [`super::generate_with`], for the parity tests).
-pub fn search_with(
-    ctx: &Context,
-    recipe: &Recipe,
-    options: &Options,
-    source: &dyn XcSource,
-) -> Result<Searched, Error> {
-    let atom = solve_reference_with(ctx, recipe, source).map_err(Error::Failed)?;
-    search_with_atom(ctx, recipe, options, &atom, source)
+    let atom = solve_reference(ctx, recipe).map_err(Error::Failed)?;
+    search_with_atom(ctx, recipe, options, &atom)
 }
 
 /// Whether an error is a property of the attempt (its smooth waves are infeasible) and not of
@@ -309,16 +294,15 @@ fn is_attempt_failure(error: &crate::Error) -> bool {
 }
 
 #[doc(hidden)]
-/// [`search_with`] on a reference atom already solved with the recipe's functional and
+/// [`search`] on a reference atom already solved with the recipe's functional and
 /// treatment.
 pub fn search_with_atom(
     ctx: &Context,
     recipe: &Recipe,
     options: &Options,
     atom: &Atom,
-    source: &dyn XcSource,
 ) -> Result<Searched, Error> {
-    search_reviewed(ctx, recipe, options, atom, source, &Faithful)
+    search_reviewed(ctx, recipe, options, atom, &Faithful)
 }
 
 /// [`search_with_atom`] with the all-electron logarithmic derivatives the search computes left in
@@ -329,10 +313,9 @@ pub fn search_with_atom_logged(
     recipe: &Recipe,
     options: &Options,
     atom: &Atom,
-    source: &dyn XcSource,
     logs: &mut AeLogs,
 ) -> Result<Searched, Error> {
-    search_reviewed_logged(ctx, recipe, options, atom, source, &Faithful, logs)
+    search_reviewed_logged(ctx, recipe, options, atom, &Faithful, logs)
 }
 
 #[doc(hidden)]
@@ -342,18 +325,9 @@ pub fn search_reviewed(
     recipe: &Recipe,
     options: &Options,
     atom: &Atom,
-    source: &dyn XcSource,
     review: &dyn Review,
 ) -> Result<Searched, Error> {
-    search_reviewed_logged(
-        ctx,
-        recipe,
-        options,
-        atom,
-        source,
-        review,
-        &mut AeLogs::new(),
-    )
+    search_reviewed_logged(ctx, recipe, options, atom, review, &mut AeLogs::new())
 }
 
 #[doc(hidden)]
@@ -363,14 +337,13 @@ pub fn search_reviewed_logged(
     recipe: &Recipe,
     options: &Options,
     atom: &Atom,
-    source: &dyn XcSource,
     review: &dyn Review,
     cache: &mut AeLogs,
 ) -> Result<Searched, Error> {
     // An infeasible first construction (a j-branch whose overlap operator is not positive
     // definite: pbe-fr Hf, Hg and Ra) is a failed attempt like any other, and the remedies are
     // planned from the radii it would have had. `keep` builds one construction and reports it.
-    let (first, first_failure) = match generate_with_atom(ctx, recipe, atom, source) {
+    let (first, first_failure) = match generate_with_atom(ctx, recipe, atom) {
         Ok(made) => (Some(made), None),
         Err(error) if is_attempt_failure(&error) && options.mode != Mode::Keep => {
             (None, Some(error.to_string()))
@@ -471,7 +444,7 @@ pub fn search_reviewed_logged(
                 continue;
             }
         }
-        let outcome = generate_with_atom(ctx, &attempt.recipe, atom, source);
+        let outcome = generate_with_atom(ctx, &attempt.recipe, atom);
         if outcome.is_ok() {
             built += 1;
         }

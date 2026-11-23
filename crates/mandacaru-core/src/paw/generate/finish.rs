@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     math::radial::integrate,
-    models::{atom::Atom, spherical, xc_scheme::XcSource},
+    models::{atom::Atom, spherical},
     paw::{
         core_correction::partial_core_density,
         invalid,
@@ -194,7 +194,6 @@ pub fn finish(
     ctx: &Context,
     parts: &Parts<'_>,
     channels: BTreeMap<usize, PawChannel>,
-    source: &dyn XcSource,
 ) -> Result<PawDataset> {
     let Parts {
         recipe,
@@ -270,9 +269,11 @@ pub fn finish(
         .zip(&xc_core)
         .map(|(a, b)| a + b)
         .collect::<Vec<_>>();
-    let v_xc = source
-        .evaluate(ctx, r, &xc_density, &recipe.functional, relativistic)?
-        .potential;
+    let v_xc =
+        spherical::exchange_correlation(ctx, r, &xc_density, &recipe.functional, relativistic)?
+            .potential
+            .as_slice()
+            .to_vec();
     let mut ionic = ctx.allocate::<f64>(n)?;
     for i in 0..n {
         ionic.as_mut_slice()[i] = v_loc[i] - v_hartree.as_slice()[i] - v_xc[i];
@@ -288,7 +289,6 @@ pub fn finish(
     // must give the all-electron valence energy in the norm-conserving convention.
     let energies = one_center_energies(
         ctx,
-        source,
         r,
         &EnergyDensities {
             band: sums.band,
@@ -373,7 +373,7 @@ pub fn finish(
         provenance: Some(Provenance {
             generator: "mandacaru-core".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            xc_scheme: source.name().to_string(),
+            xc_scheme: "variational".to_string(),
             rc_factor: recipe.rc_factor,
             local_factor: recipe.local_factor,
             n_bessel: recipe.n_bessel as u32,

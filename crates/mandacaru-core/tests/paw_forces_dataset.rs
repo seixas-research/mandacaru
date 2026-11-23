@@ -12,10 +12,10 @@ mod paw_molecular_support;
 use mandacaru_core::{
     molecular::{MeanField, MolecularIntegrals, ScfOptions},
     paw::molecular::Arrays,
-    Context, Geometry, LengthUnit,
+    Context,
 };
 use paw_forces_support::{ao_state, by_term, fixed_density_derivative, moved, term_derivatives};
-use paw_molecular_support::{analytic_shells, dataset, molecule};
+use paw_molecular_support::{analytic_shells, dataset, molecule, rigid};
 
 const TO_EV: f64 = 27.211386245988 / 0.529177210903;
 const WATER: [[f64; 3]; 3] = [
@@ -156,7 +156,7 @@ fn check(
 }
 
 #[test]
-#[ignore = "slow: 19 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored water_pbe_forces_follow_the_energy"]
+#[ignore = "slow: 13.9 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored water_pbe_forces_follow_the_energy"]
 fn water_pbe_forces_follow_the_energy() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -173,7 +173,7 @@ fn water_pbe_forces_follow_the_energy() {
             "H2O PBE",
             &pbe,
             Method::Ks("pbe"),
-            [5, 5],
+            dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]),
             &[(0, 2), (1, 0), (2, 1)],
             &[(1, 0)],
             2e-5,
@@ -183,7 +183,7 @@ fn water_pbe_forces_follow_the_energy() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: 39 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored water_hartree_fock_forces_follow_the_energy"]
+#[ignore = "slow: 18.1 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored water_hartree_fock_forces_follow_the_energy"]
 fn water_hartree_fock_forces_follow_the_energy() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -200,7 +200,7 @@ fn water_hartree_fock_forces_follow_the_energy() {
             "H2O RHF",
             &lda,
             Method::Hf("rhf"),
-            [5, 5],
+            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
             &[(0, 2), (1, 0)],
             &[(2, 2)],
             2e-5,
@@ -210,7 +210,7 @@ fn water_hartree_fock_forces_follow_the_energy() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "measured 428 s on a loaded machine (over the 180 s limit); run: cargo test --release -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 water_hse06_forces_follow_the_energy_through_the_screened_exchange"]
+#[ignore = "slow: 88.7 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 water_hse06_forces_follow_the_energy_through_the_screened_exchange"]
 fn water_hse06_forces_follow_the_energy_through_the_screened_exchange() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -223,16 +223,17 @@ fn water_hse06_forces_follow_the_energy_through_the_screened_exchange() {
             &WATER,
             &[0, 1, 2],
         );
+        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
         check(
             "H2O HSE06",
             &hybrid,
             Method::Ks("hse06"),
-            [5, 5],
+            particles,
             &[(0, 2), (1, 0), (2, 1)],
             &[(1, 0)],
             2e-5,
         );
-        let state = solve(&hybrid, Method::Ks("hse06"), [5, 5]);
+        let state = solve(&hybrid, Method::Ks("hse06"), particles);
         let ao = ao_state(&hybrid, &state);
         let terms = by_term(&hybrid.gradient(&state).unwrap());
         let oracle = term_derivatives(&ctx, &hybrid, &state, &ao, 1, 0);
@@ -249,7 +250,7 @@ fn water_hse06_forces_follow_the_energy_through_the_screened_exchange() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "measured 327 s on a loaded machine (over the 180 s limit); run: cargo test --release -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 the_hydroxyl_radical_hse06_force_has_the_spin_polarization_of_the_spheres"]
+#[ignore = "slow: 327 s (measured on a loaded machine, over the 180 s limit; not re-timed 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 the_hydroxyl_radical_hse06_force_has_the_spin_polarization_of_the_spheres"]
 fn the_hydroxyl_radical_hse06_force_has_the_spin_polarization_of_the_spheres() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -282,7 +283,7 @@ fn the_hydroxyl_radical_hse06_force_has_the_spin_polarization_of_the_spheres() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "measured 206 s on a loaded machine (over the 180 s limit); run: cargo test --release -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 water_r2scan_forces_include_the_kinetic_density_response_and_the_core_tau"]
+#[ignore = "slow: 32.0 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 water_r2scan_forces_include_the_kinetic_density_response_and_the_core_tau"]
 fn water_r2scan_forces_include_the_kinetic_density_response_and_the_core_tau() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -295,16 +296,17 @@ fn water_r2scan_forces_include_the_kinetic_density_response_and_the_core_tau() {
             &WATER,
             &[0, 1, 2],
         );
+        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
         check(
             "H2O r2SCAN",
             &pbe,
             Method::Ks("r2scan"),
-            [5, 5],
+            particles,
             &[(0, 2), (1, 0), (2, 2)],
             &[(1, 0)],
             2e-5,
         );
-        let state = solve(&pbe, Method::Ks("r2scan"), [5, 5]);
+        let state = solve(&pbe, Method::Ks("r2scan"), particles);
         let ao = ao_state(&pbe, &state);
         let terms = by_term(&pbe.gradient(&state).unwrap());
         let oracle = term_derivatives(&ctx, &pbe, &state, &ao, 0, 2);
@@ -321,7 +323,7 @@ fn water_r2scan_forces_include_the_kinetic_density_response_and_the_core_tau() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: 25 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored lithium_hydride_forces_include_the_closed_core_exchange"]
+#[ignore = "slow: 10.7 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored lithium_hydride_forces_include_the_closed_core_exchange"]
 fn lithium_hydride_forces_include_the_closed_core_exchange() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -331,7 +333,7 @@ fn lithium_hydride_forces_include_the_closed_core_exchange() {
             "LiH RHF",
             &lda,
             Method::Hf("rhf"),
-            [2, 2],
+            dataset::neutral(&ctx, "lda-sr", &["Li", "H"], [1, 1]),
             &[(0, 2), (1, 0), (1, 2)],
             &[(1, 2)],
             2e-5,
@@ -341,7 +343,7 @@ fn lithium_hydride_forces_include_the_closed_core_exchange() {
             "LiH PBE",
             &pbe,
             Method::Ks("pbe"),
-            [2, 2],
+            dataset::neutral(&ctx, "pbe-sr", &["Li", "H"], [1, 1]),
             &[(0, 2), (1, 0), (1, 2)],
             &[(1, 2)],
             2e-5,
@@ -373,7 +375,7 @@ fn the_hydroxyl_radical_r2scan_force_follows_the_spin_resolved_kinetic_density()
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: rVV10 molecules, SCF reconvergence per displaced coordinate; run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 rvv10_forces_follow_the_energy_closed_and_open_shell"]
+#[ignore = "slow: 56.0 s (measured 2026-11-22; rVV10 molecules, SCF reconvergence per displaced coordinate); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --test-threads=1 rvv10_forces_follow_the_energy_closed_and_open_shell"]
 fn rvv10_forces_follow_the_energy_closed_and_open_shell() {
     // MG-F6: the nonlocal correlation adds no force term of its own; its partials join v_xc.
     // Closed-shell LiH (a partial core: the core term carries rVV10 too) for PBE+rVV10 and
@@ -382,12 +384,13 @@ fn rvv10_forces_follow_the_energy_closed_and_open_shell() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let lih = build(&ctx, "pbe-sr", &["Li", "H"], &[3, 1], &LIH, &[0, 1]);
+        let particles = dataset::neutral(&ctx, "pbe-sr", &["Li", "H"], [1, 1]);
         for name in ["pbe+rvv10", "r2scan+rvv10"] {
             check(
                 &format!("LiH {name}"),
                 &lih,
                 Method::Ks(name),
-                [2, 2],
+                particles,
                 &[(0, 2), (1, 0)],
                 &[(1, 2)],
                 2e-5,
@@ -438,7 +441,7 @@ fn the_hydroxyl_radical_has_an_open_shell_force() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: 32 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored every_term_on_water_agrees_with_its_oracle"]
+#[ignore = "slow: 16.1 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored every_term_on_water_agrees_with_its_oracle"]
 fn every_term_on_water_agrees_with_its_oracle() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -448,7 +451,11 @@ fn every_term_on_water_agrees_with_its_oracle() {
             ("lda-sr", Method::Hf("rhf"), "H2O RHF"),
         ] {
             let base = build(&ctx, set, &["O", "H", "H"], &[8, 1, 1], &WATER, &[0, 1, 2]);
-            let state = solve(&base, method, [5, 5]);
+            let state = solve(
+                &base,
+                method,
+                dataset::neutral(&ctx, set, &["O", "H", "H"], [4, 4]),
+            );
             let ao = ao_state(&base, &state);
             let terms = by_term(&base.gradient(&state).unwrap());
             for (atom, axis) in [(0, 2), (1, 0)] {
@@ -468,7 +475,7 @@ fn every_term_on_water_agrees_with_its_oracle() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: 34 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored nitrogen_and_triplet_oxygen_follow_the_energy"]
+#[ignore = "slow: 17.1 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored nitrogen_and_triplet_oxygen_follow_the_energy"]
 fn nitrogen_and_triplet_oxygen_follow_the_energy() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -478,7 +485,7 @@ fn nitrogen_and_triplet_oxygen_follow_the_energy() {
             "N2 PBE",
             &pbe,
             Method::Ks("pbe"),
-            [7, 7],
+            dataset::neutral(&ctx, "pbe-sr", &["N", "N"], [5, 5]),
             &[(0, 2), (1, 0), (1, 2)],
             &[(1, 2)],
             2e-5,
@@ -498,7 +505,7 @@ fn nitrogen_and_triplet_oxygen_follow_the_energy() {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 #[test]
-#[ignore = "slow: 26 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored methane_follows_the_energy"]
+#[ignore = "slow: 12.5 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored methane_follows_the_energy"]
 fn methane_follows_the_energy() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -515,7 +522,7 @@ fn methane_follows_the_energy() {
             "CH4 PBE",
             &methane,
             Method::Ks("pbe"),
-            [5, 5],
+            dataset::neutral(&ctx, "pbe-sr", &["C", "H", "H", "H", "H"], [4, 4]),
             &[(0, 0), (1, 2), (3, 1)],
             &[(1, 0)],
             2e-5,
@@ -524,30 +531,25 @@ fn methane_follows_the_energy() {
     assert_eq!(ctx.memory_used(), 0);
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
-/// The net force and the torque of the forces `f` (Ha/Bohr) about the origin, eV/A and eV/A*Bohr.
-fn net_and_torque(positions: &[[f64; 3]], f: &[f64]) -> ([f64; 3], [f64; 3]) {
-    let mut net = [0.; 3];
-    let mut torque = [0.; 3];
-    for (i, x) in positions.iter().enumerate() {
-        let y = &f[3 * i..3 * i + 3];
-        for a in 0..3 {
-            net[a] += y[a] * TO_EV;
-        }
-        torque[0] += (x[1] * y[2] - x[2] * y[1]) * TO_EV;
-        torque[1] += (x[2] * y[0] - x[0] * y[2]) * TO_EV;
-        torque[2] += (x[0] * y[1] - x[1] * y[0]) * TO_EV;
-    }
-    (net, torque)
-}
+/// On a fixed grid the net force of an isolated molecule is not zero: it is the derivative of
+/// the energy of the rigid shift across the grid (the egg box). One position samples one phase
+/// of that ripple, so the net force there is not its amplitude and need not fall with the grid
+/// spacing: on neutral water the largest component at the starting position is 1.776 eV/A at
+/// 0.5 Bohr and 3.957 eV/A at 0.38 Bohr (measured 2026-11-22). This gate pins two facts for
+/// neutral water (`[4, 4]`, PBE, analytic s, p and d shells, spacings in Bohr): at the starting
+/// position the net force equals dE/dz of the rigid shift (1e-5 eV/A, a central difference of
+/// reconverged energies), and the amplitude of the ripple, the largest net-force component over
+/// eight rigid shifts that span one grid period along (1, 1, 1), falls as the spacing shrinks.
 #[test]
-#[ignore = "slow: 41 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored the_net_force_of_water_is_the_egg_box_ripple_and_falls_with_the_grid_spacing"]
-fn the_net_force_of_water_is_the_egg_box_ripple_and_falls_with_the_grid_spacing() {
+#[ignore = "slow: 162 s (measured 2026-11-22; water PBE, eight rigid shifts at grid spacings 0.5, 0.38 and 0.3 Bohr); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored --exact the_net_force_amplitude_of_water_falls_with_the_grid_spacing --nocapture"]
+fn the_net_force_amplitude_of_water_falls_with_the_grid_spacing() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
-        let mut ripples = Vec::new();
-        for spacing in [0.5, 0.38] {
-            let pbe = build_on(
+        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
+        let mut amplitudes = Vec::new();
+        for spacing in [0.5, 0.38, 0.3] {
+            let base = build_on(
                 &ctx,
                 "pbe-sr",
                 &["O", "H", "H"],
@@ -556,60 +558,72 @@ fn the_net_force_of_water_is_the_egg_box_ripple_and_falls_with_the_grid_spacing(
                 &[0, 1, 2],
                 spacing,
             );
-            let state = solve(&pbe, Method::Ks("pbe"), [5, 5]);
-            let g = pbe.gradient(&state).unwrap();
-            let (net, torque) = net_and_torque(pbe.geometry.positions(), g.total.as_slice());
-            let largest = g.total.as_slice().iter().fold(0f64, |a, v| a.max(v.abs())) * TO_EV;
-            // Where the net force comes from: the sum over the atoms of every term.
-            for (term, values) in by_term(&g) {
-                let sum: Vec<f64> = (0..3)
-                    .map(|a| (0..3).map(|i| values[3 * i + a]).sum::<f64>() * TO_EV)
-                    .collect();
-                println!("  spacing {spacing}: net {term:<20} {sum:.4?} eV/A");
+            let step = base.grid.spacings()[0];
+            let net_at = |t: f64| -> [f64; 3] {
+                let x = rigid(&base, [t; 3]);
+                let state = solve(&x, Method::Ks("pbe"), particles);
+                let g = x.gradient(&state).unwrap();
+                std::array::from_fn(|a| {
+                    (0..3).map(|i| g.total.as_slice()[3 * i + a]).sum::<f64>() * TO_EV
+                })
+            };
+            let mut amplitude = 0f64;
+            let mut net_start = [0.; 3];
+            for k in 0..8 {
+                let net = net_at(step * k as f64 / 8.);
+                let largest = net.iter().fold(0f64, |a, v| a.max(v.abs()));
+                println!(
+                    "H2O PBE spacing {spacing} (step {step:.4}) shift {k}/8: net force {net:.3?} eV/A, max {largest:.3}"
+                );
+                amplitude = amplitude.max(largest);
+                if k == 0 {
+                    net_start = net;
+                }
             }
-            // The energy of the molecule moved rigidly along z across the same grid.
+            // At the starting position the net force is dE/dz of the rigid z shift.
             let shifted = |t: f64| {
-                let moved: Vec<[f64; 3]> = pbe
-                    .geometry
-                    .positions()
-                    .iter()
-                    .map(|p| [p[0], p[1], p[2] + t])
-                    .collect();
-                let geometry = Geometry::new(
-                    pbe.geometry.numbers().to_vec(),
-                    moved,
-                    *pbe.geometry.cell(),
-                    pbe.geometry.pbc(),
-                    LengthUnit::Bohr,
-                )
-                .unwrap();
-                let x = pbe.at_geometry(geometry).unwrap();
-                solve(&x, Method::Ks("pbe"), [5, 5]).free_energy() + x.nuclear
+                let x = rigid(&base, [0., 0., t]);
+                solve(&x, Method::Ks("pbe"), particles).free_energy() + x.nuclear
             };
             let h = 1e-3;
             let coarse = (shifted(h) - shifted(-h)) / (2. * h);
             let fine = (shifted(0.5 * h) - shifted(-0.5 * h)) / h;
             let slope = (4. * fine - coarse) / 3. * TO_EV;
             println!(
-                "H2O PBE spacing {spacing}: net force {net:.3?} eV/A, dE/dz of the rigid shift {slope:.6} eV/A, torque {torque:.3?} eV/A*Bohr, largest force {largest:.3} eV/A"
+                "H2O PBE spacing {spacing}: ripple amplitude {amplitude:.4} eV/A, net z {:.6}, dE/dz of the rigid shift {slope:.6} eV/A, |net z - dE/dz| = {:.3e}, m = {}",
+                net_start[2],
+                (net_start[2] - slope).abs(),
+                base.m()
             );
-            assert!((net[2] - slope).abs() < 1e-5, "{:.3e}", net[2] - slope);
-            ripples.push(net.iter().fold(0f64, |a, v| a.max(v.abs())));
+            assert!(
+                (net_start[2] - slope).abs() < 1e-5,
+                "{:.3e}",
+                net_start[2] - slope
+            );
+            amplitudes.push(amplitude);
         }
-        assert!(ripples[1] < ripples[0], "{ripples:?}");
+        println!("ripple amplitudes (max net-force component over the shifts, eV/A) at spacings 0.5, 0.38, 0.3 Bohr: {amplitudes:.4?}");
+        assert!(
+            amplitudes[1] < amplitudes[0] && amplitudes[2] < amplitudes[1],
+            "{amplitudes:?}"
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
+/// Lithium hydride with charge -2, the dianion (two valence electrons per spin: lithium keeps one,
+/// hydrogen one, so `[2, 2]` is one electron more per spin than neutral LiH), kept as a
+/// closed-shell HSE06 gate of the closed core; its neutral twin is
+/// `neutral_lithium_hydride_hse06_force_follows_the_energy` below.
 #[test]
-#[ignore = "slow: 81 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored lithium_hydride_hse06_force_follows_the_energy_with_a_closed_core"]
+#[ignore = "slow: 57.4 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_dataset -- --ignored lithium_hydride_hse06_force_follows_the_energy_with_a_closed_core"]
 fn lithium_hydride_hse06_force_follows_the_energy_with_a_closed_core() {
     let started = std::time::Instant::now();
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let lih = build(&ctx, "pbe-sr", &["Li", "H"], &[3, 1], &LIH, &[0, 1]);
         check(
-            "LiH HSE06",
+            "LiH charge -2 HSE06",
             &lih,
             Method::Ks("hse06"),
             [2, 2],
@@ -623,7 +637,7 @@ fn lithium_hydride_hse06_force_follows_the_energy_with_a_closed_core() {
 }
 
 /// Neutral lithium hydride (one valence electron per atom, `[1, 1]`) is the ground state the
-/// `[2, 2]` gate above is not (that is LiH2-). Measured 2026-11-15 (`pbe-sr`, 3 threads): the
+/// `[2, 2]` gate above is not (that is LiH with charge -2). Measured 2026-11-15 (`pbe-sr`, 3 threads): the
 /// HSE06 SCF converges to 1e-12 in 11 iterations and to 1e-10 in 9, on this geometry and on
 /// every displacement of the excited-state gates, restricted and unrestricted. The iteration
 /// cap here is what a regression (stagnating DIIS, a hybrid Fock that is not the derivative of
@@ -676,10 +690,10 @@ fn neutral_lithium_hydride_hse06_force_follows_the_energy() {
 fn multi_shell_core_terms() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     for case in ["AlH", "AuBe"] {
-        let (elements, numbers, particles): ([&str; 2], [u8; 2], [usize; 2]) = if case == "AuBe" {
-            (["Au", "Be"], [79, 4], [11, 10])
+        let (elements, numbers): ([&str; 2], [u8; 2]) = if case == "AuBe" {
+            (["Au", "Be"], [79, 4])
         } else {
-            (["Al", "H"], [13, 1], [2, 2])
+            (["Al", "H"], [13, 1])
         };
         let mut arrays = Arrays::new();
         let mut species = Vec::new();
@@ -722,11 +736,12 @@ fn multi_shell_core_terms() {
             "raw",
             &shells,
         );
+        // Au-Be has an odd valence count (an open shell); AlH is the closed-shell `[2, 2]`.
         let electrons = valence.round() as usize;
         let particles = if case == "AuBe" {
             [electrons.div_ceil(2), electrons / 2]
         } else {
-            particles
+            dataset::neutral(&ctx, "pbe-sr", &elements, [2, 2])
         };
         let state = solve(&base, Method::Ks("pbe"), particles);
         let gradient = base.gradient(&state).unwrap();

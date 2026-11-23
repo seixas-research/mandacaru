@@ -439,6 +439,65 @@ class TestMolecule:
         with pytest.warns(RuntimeWarning, match="the cell cuts"):
             atoms.get_potential_energy()
 
+    def _cut_warnings(self, cell, request):
+        """The texts of the cut-cell warnings that ``request(atoms)`` raises on an H2 in ``cell``."""
+        atoms = h2(cell)
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            request(atoms)
+        return [str(w.message) for w in caught if "the cell cuts" in str(w.message)]
+
+    def test_a_force_in_a_box_that_cuts_a_tail_warns_with_the_energys_text(self):
+        energy = self._cut_warnings(7.0, lambda atoms: atoms.get_potential_energy())
+        force = self._cut_warnings(7.0, lambda atoms: atoms.get_forces())
+        assert len(energy) == 1 and force == energy
+
+    def test_a_force_in_a_box_that_holds_the_tails_does_not_warn(self):
+        assert self._cut_warnings(15.4, lambda atoms: atoms.get_forces()) == []
+
+    def test_a_force_after_the_energy_in_a_cut_box_warns_again(self):
+        atoms = h2(7.0)
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        atoms.get_potential_energy()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            atoms.get_forces()
+        assert len([w for w in caught if "the cell cuts" in str(w.message)]) == 1
+
+    def test_the_hydroxide_force_is_the_derivative_of_the_reconverged_energy(self):
+        """OH- (PBE, the shipped filtered basis with diffuse shells, a tilted bond so that no force
+        component vanishes by symmetry) in a box that holds the tails: the analytic force against
+        a Richardson-extrapolated central difference (steps 1e-3 and 5e-4 Angstrom) of energies
+        reconverged at each displaced geometry, on the calculator's frozen grid.  The raw force is
+        compared because the default projection removes the rigid part of the egg box, which a
+        finite difference on a fixed grid keeps.  Measured 2026-11-23: 3.6e-8 (O x) and 1.2e-9
+        eV/A (H z) at 0.3 A spacing; the Rust gates reach 1e-7, so the route adds only conversions."""
+        cell = 16.0
+        center = np.array([cell / 2 + 0.013, cell / 2 - 0.021, cell / 2 + 0.007])
+        along = np.array([1.0, 2.0, 2.0]) / 3.0
+        atoms = Atoms("OH", positions=[center - 0.485 * along, center + 0.485 * along],
+                      cell=[cell] * 3)
+        atoms.calc = Mandacaru(
+            method="dft", xc="pbe", charge=-1, basis={"name": "PAW-LCAO", "size": "DZP", "diffuse": True},
+            grid_spacing=0.3, project_translation=False, scf_options={"tolerance": 1e-11})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            analytic = atoms.get_forces()
+        assert [w for w in caught if "the cell cuts" in str(w.message)] == []
+        for atom, axis in ((0, 0), (1, 2)):
+            energies = {}
+            for step in (1e-3, 5e-4):
+                for sign in (1, -1):
+                    moved = atoms.copy()
+                    moved.positions[atom, axis] += sign * step
+                    moved.calc = atoms.calc
+                    energies[sign * step] = moved.get_potential_energy()
+            coarse, fine = (-(energies[s] - energies[-s]) / (2 * s) for s in (1e-3, 5e-4))
+            richardson = fine + (fine - coarse) / 3.0
+            assert abs(analytic[atom, axis]) > 0.3
+            assert analytic[atom, axis] == pytest.approx(richardson, abs=5e-7)
+
     def test_an_energy_ranked_truncation_of_the_virtuals_is_refused(self):
         """Diffuse shells make the lowest virtual orbitals, so the 'energy' ranking would fill the
         register with them (``basis::diffuse::refuse_energy_ranking``); an MP2 ranking is allowed."""

@@ -50,14 +50,7 @@ fn generated(
     let mut recipe = Recipe::for_dataset(symbol, "lda", Treatment::Scalar).unwrap();
     change(&mut recipe);
     let atom = solve_reference(ctx, &recipe).unwrap();
-    let dataset = generate_with_atom(
-        ctx,
-        &recipe,
-        &atom,
-        &mandacaru_core::models::xc_scheme::Variational,
-    )
-    .unwrap()
-    .dataset;
+    let dataset = generate_with_atom(ctx, &recipe, &atom).unwrap().dataset;
     (dataset, atom)
 }
 

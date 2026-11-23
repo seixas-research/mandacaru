@@ -270,6 +270,16 @@ pub struct ExcitonSummary {
 }
 
 fn check(sampler: &Sampler<'_>, request: &Request) -> Result<()> {
+    // A hybrid with a DFT+U table is refused by name: the exciton kernel has the constant +U
+    // term and no exchange term of the hybrid, and no gate covers the pair
+    // ([`Use::Excitation`](crate::models::hubbard_request::Use::Excitation)).
+    if sampler.crystal.hubbard.is_some() {
+        crate::models::hubbard_request::check_scope(
+            &sampler.crystal.functional,
+            sampler.crystal.precision.name(),
+            crate::models::hubbard_request::Use::Excitation,
+        )?;
+    }
     if sampler.channels() == 2 && request.spin == Spin::Triplet {
         return Err(invalid(
             "a spin-polarized crystal's excitons are the spin-conserving ones of both channels, \

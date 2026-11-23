@@ -118,6 +118,21 @@ pub struct Response {
     pub g: Vec<[i64; 3]>,
 }
 
+/// A hybrid crystal with a DFT+U table is refused by name: its Kohn-Sham `chi^0` and the
+/// double counting `h^KS - V^dc` carry the exact exchange, which no gate has validated
+/// ([`Use::Wannier`](crate::models::hubbard_request::Use::Wannier)). The request is the
+/// table's presence, whatever its `U`.
+fn require_scope(crystal: &crate::periodic::Crystal) -> Result<()> {
+    if crystal.hubbard.is_none() {
+        return Ok(());
+    }
+    crate::models::hubbard_request::check_scope(
+        &crystal.functional,
+        crystal.precision.name(),
+        crate::models::hubbard_request::Use::Wannier,
+    )
+}
+
 impl Wannier {
     /// The static Kohn-Sham polarizability of the mesh point `q` (integer mesh coordinates): full
     /// RPA, or with `Screening::Crpa` without the transitions inside the Bloch subspace of the
@@ -133,6 +148,7 @@ impl Wannier {
         workers: Option<usize>,
     ) -> Result<Response> {
         let crystal = &*self.crystal;
+        require_scope(crystal)?;
         let setup = response::setup::Setup::new(crystal)?;
         let ctx = &crystal.context;
         let remainders = Remainders::new(ctx, &setup)?;
@@ -191,6 +207,7 @@ impl Wannier {
             ));
         }
         let crystal = &*self.crystal;
+        require_scope(crystal)?;
         let description = response::description(crystal)?;
         if description.projector_basis != "raw" {
             return Err(Error::Unsupported(format!(

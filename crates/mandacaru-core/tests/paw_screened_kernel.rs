@@ -9,7 +9,10 @@ use mandacaru_core::{
     math::{radial::gauss_legendre, spline::simpson},
     paw::{
         multipole::{shape_at, shape_function, shape_potential, shape_potential_at},
-        onecenter_radial::{long_range_radial_kernel, long_range_shape_potential, radial_coulomb},
+        onecenter_radial::{
+            long_range_radial_kernel, long_range_radial_kernel_rows, long_range_shape_potential,
+            radial_coulomb,
+        },
     },
     Context,
 };
@@ -159,4 +162,30 @@ fn the_compensation_shape_and_its_potentials_agree_with_the_radial_kernels() {
             );
         }
     }
+}
+
+/// A block of kernel rows holds the very numbers the whole kernel holds (the node count follows
+/// the largest radius of the whole grid, not of the block), and only the block is reserved.
+#[test]
+fn a_block_of_kernel_rows_is_the_dense_kernels_rows_bit_for_bit() {
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let r: Vec<f64> = (0..90).map(|i| 14. * i as f64 / 89.).collect();
+    let levels = [0, 1, 3];
+    let whole = long_range_radial_kernel(&ctx, &r, &r, &levels, 0.11, None).unwrap();
+    for rows in [0..90, 0..1, 7..31, 31..90, 89..90, 40..40] {
+        let block =
+            long_range_radial_kernel_rows(&ctx, &r, &r, &levels, 0.11, None, rows.clone()).unwrap();
+        for (level, part) in whole.iter().zip(&block) {
+            assert_eq!(part.len(), rows.len() * r.len());
+            assert_eq!(
+                part.as_slice(),
+                &level[rows.start * r.len()..rows.end * r.len()]
+            );
+        }
+    }
+    assert!(long_range_radial_kernel_rows(&ctx, &r, &r, &levels, 0.11, None, 80..91).is_err());
+    let tight = Context::new(Some(1), 1 << 16).unwrap();
+    assert!(long_range_radial_kernel_rows(&tight, &r, &r, &levels, 0.11, None, 0..2).is_ok());
+    assert!(long_range_radial_kernel(&tight, &r, &r, &levels, 0.11, None).is_err());
+    assert_eq!(ctx.memory_used(), 0);
 }

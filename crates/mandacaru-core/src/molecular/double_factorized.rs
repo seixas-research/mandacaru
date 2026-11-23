@@ -28,6 +28,11 @@ use crate::quantum::{algebra::Term, Encoding, Operator, C64};
 use crate::{product, Context, Error, Reservation, Result};
 use nalgebra::DMatrix;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// TEMPORARY (FF-4b item 2, removed with the decision): truncate the Cholesky leaves only and keep
+/// every augmentation (correction) leaf whole.
+pub static CHOLESKY_LEAVES_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// Eigenpair weights `lambda^2` at or below this (Hartree; `|lambda| <= 1e-12`) are roundoff and
 /// are dropped whatever the truncation, so that `truncation = 0` keeps every eigenpair that
@@ -93,6 +98,18 @@ impl Leaf {
     }
 }
 
+/// The kept set of a truncated model, to replay on the same active space at another geometry
+/// (`MeanField::active_model_replaying`): the truncation it was requested at and the eigenpairs
+/// kept of each leaf. The energy of the replayed model is the one a finite difference of the
+/// truncated energy needs, smooth until a kept and a dropped eigenvalue of one leaf cross.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replay {
+    /// The requested truncation, Hartree.
+    pub truncation: f64,
+    /// [`DoubleFactorized::kept_counts`].
+    pub kept: Vec<usize>,
+}
+
 /// The truncated double factorization of an active-space two-electron tensor.
 pub struct DoubleFactorized {
     /// Active spatial orbitals.
@@ -111,6 +128,15 @@ pub struct DoubleFactorized {
     /// Hamiltonian, hence on the change of any energy. At most the truncation, plus the roundoff
     /// below [`WEIGHT_FLOOR`].
     pub error_bound: f64,
+    /// The eigenpairs kept of each first-factorization leaf, in the order the leaves are
+    /// visited (the Cholesky vectors, then the augmentation factors) and zeros included: a leaf
+    /// left with no eigenpair is absent from `leaves` and present here. It is the plan
+    /// [`Self::from_eri`] replays.
+    pub kept_counts: Vec<usize>,
+    /// TEMPORARY: augmentation leaves that lose an eigenpair above the roundoff floor.
+    pub corrections_truncated: usize,
+    /// TEMPORARY: augmentation leaves considered.
+    pub corrections: usize,
     _memory: Reservation,
 }
 
@@ -118,11 +144,18 @@ impl DoubleFactorized {
     /// The representation of `eri` in the active orbitals `orbitals` (`m x n`, columns over the
     /// orthonormal basis), truncated at `truncation` Hartree. Refuses complex orbitals and a
     /// packed (non-factorized) tensor by name rather than densifying it.
+    ///
+    /// `replay` is the kept counts of another model ([`Self::kept_counts`]), for a finite
+    /// difference of the truncated energy: each leaf keeps its `replay[l]` largest eigenvalues in
+    /// magnitude, whatever `truncation` would drop at this geometry, as the Coulomb pivots of
+    /// `MolecularIntegrals::at_geometry_with_fixed_pivots` are replayed. The energy is smooth along the replay until a kept and a dropped eigenvalue of
+    /// one leaf cross. A count list that does not match the leaves raises by name.
     pub fn from_eri(
         ctx: &Context,
         eri: &Eri,
         orbitals: &DMatrix<C64>,
         truncation: f64,
+        replay: Option<&[usize]>,
     ) -> Result<Self> {
         if !truncation.is_finite() || truncation < 0. {
             return Err(invalid(
@@ -148,14 +181,14 @@ impl DoubleFactorized {
         // rotated factors), then one global truncation over all of them.
         // The verified solver: the tridiagonal QR iteration alone can stop at a wrong
         // decomposition of a clustered spectrum (a PAW leaf of H2O was off by 1e-4).
-        let mut decomposed: Vec<(f64, Vec<f64>, DMatrix<f64>)> = Vec::new();
+        let mut decomposed: Vec<(f64, Vec<f64>, DMatrix<f64>, bool)> = Vec::new();
         let mut failure = None;
-        visit(eri, &c, &mut |rotated, sign| {
+        visit(eri, &c, &mut |rotated, sign, correction| {
             if failure.is_some() {
                 return;
             }
             match real_eigen(0.5 * (&rotated + rotated.transpose())) {
-                Ok((values, vectors)) => decomposed.push((sign, values, vectors)),
+                Ok((values, vectors)) => decomposed.push((sign, values, vectors, correction)),
                 Err(e) => failure = Some(e),
             }
         })?;
@@ -163,11 +196,20 @@ impl DoubleFactorized {
             return Err(e);
         }
         let candidates = decomposed.len();
+        if let Some(kept) = replay {
+            if kept.len() != candidates || kept.iter().any(|&k| k > n) {
+                return Err(invalid(format!(
+                    "the replayed kept counts do not match the leaves: {} counts for {candidates} \
+                     leaves of {n} eigenpairs",
+                    kept.len()
+                )));
+            }
+        }
         let _work = ctx.reserve(product(&[candidates.max(1), n, n + 1, 8])?)?;
         let mut order: Vec<(f64, usize, usize)> = decomposed
             .iter()
             .enumerate()
-            .flat_map(|(l, (_, values, _))| {
+            .flat_map(|(l, (_, values, _, _))| {
                 values.iter().enumerate().map(move |(t, v)| (v * v, l, t))
             })
             .collect();
@@ -176,22 +218,51 @@ impl DoubleFactorized {
         // dropping `t` from leaf `l` raises it by 2 |lambda_t| (2 R_l - |lambda_t|).
         let mut retained: Vec<f64> = decomposed
             .iter()
-            .map(|(_, values, _)| values.iter().map(|v| v.abs()).sum())
+            .map(|(_, values, _, _)| values.iter().map(|v| v.abs()).sum())
             .collect();
         let mut dropped = vec![vec![false; n]; candidates];
         let mut bound = 0f64;
+        // The position of the pair in its own leaf's ascending order: a leaf drops a prefix of it
+        // (the cost of a drop grows with its size at a fixed retained sum), so a replay drops the
+        // first `n - kept` of each.
+        let mut position = vec![0usize; candidates];
+        let cholesky_only = CHOLESKY_LEAVES_ONLY.load(Ordering::Relaxed);
         for &(w, l, t) in &order {
             let size = w.sqrt();
             let cost = 2. * size * (2. * retained[l] - size);
-            if w <= WEIGHT_FLOOR || bound + cost <= truncation {
+            let drop = match replay {
+                Some(kept) => position[l] + kept[l] < n,
+                None => {
+                    w <= WEIGHT_FLOOR
+                        || (!(cholesky_only && decomposed[l].3) && bound + cost <= truncation)
+                }
+            };
+            position[l] += 1;
+            if drop {
                 bound += cost;
                 retained[l] -= size;
                 dropped[l][t] = true;
             }
         }
+        let corrections = decomposed.iter().filter(|d| d.3).count();
+        let corrections_truncated = decomposed
+            .iter()
+            .enumerate()
+            .filter(|(l, d)| {
+                d.3 && d
+                    .1
+                    .iter()
+                    .enumerate()
+                    .any(|(t, v)| dropped[*l][t] && v * v > WEIGHT_FLOOR)
+            })
+            .count();
+        let kept_counts: Vec<usize> = dropped
+            .iter()
+            .map(|d| d.iter().filter(|&&dropped| !dropped).count())
+            .collect();
         let mut leaves = Vec::new();
         let mut kept = 0usize;
-        for (l, (sign, values, vectors)) in decomposed.into_iter().enumerate() {
+        for (l, (sign, values, vectors, _)) in decomposed.into_iter().enumerate() {
             let keep: Vec<usize> = (0..n).filter(|&t| !dropped[l][t]).collect();
             kept += keep.len();
             if !keep.is_empty() {
@@ -215,8 +286,19 @@ impl DoubleFactorized {
             eigenpairs: candidates * n,
             kept,
             error_bound: bound,
+            kept_counts,
+            corrections_truncated,
+            corrections,
             _memory: memory,
         })
+    }
+
+    /// The kept set, to replay at another geometry.
+    pub fn replay(&self) -> Replay {
+        Replay {
+            truncation: self.truncation,
+            kept: self.kept_counts.clone(),
+        }
     }
 
     /// The numbers the representation stores: each kept eigenvalue and its eigenvector.
@@ -347,11 +429,15 @@ fn phase(n: i32) -> C64 {
 }
 
 /// Every first-factorization leaf of `eri` rotated into `c` (`m x n`), with its sign.
-fn visit(eri: &Eri, c: &DMatrix<f64>, push: &mut dyn FnMut(DMatrix<f64>, f64)) -> Result<()> {
+fn visit(
+    eri: &Eri,
+    c: &DMatrix<f64>,
+    push: &mut dyn FnMut(DMatrix<f64>, f64, bool),
+) -> Result<()> {
     match eri {
         Eri::Cholesky { .. } | Eri::Translated { .. } => {
             for column in 0..eri.factor_count().unwrap_or(0) {
-                push(c.transpose() * eri.factor(column) * c, 1.);
+                push(c.transpose() * eri.factor(column) * c, 1., false);
             }
             Ok(())
         }
@@ -364,6 +450,7 @@ fn visit(eri: &Eri, c: &DMatrix<f64>, push: &mut dyn FnMut(DMatrix<f64>, f64)) -
                     push(
                         c.transpose() * factor * c * weight.abs().sqrt(),
                         weight.signum(),
+                        true,
                     );
                 }
             }

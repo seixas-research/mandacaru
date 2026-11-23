@@ -46,7 +46,7 @@ zero_sloc = 3103
 "basis/filtering.py" = { cmp = 4, nloops = 1, sloc = 116, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 108, category = "hand-off" }
-"calculation.py" = { bi = 3, imp = 1, addsub = 3, cmp = 24, nloops = 4, sloc = 1737 }
+"calculation.py" = { bi = 3, imp = 1, addsub = 3, cmp = 24, nloops = 4, sloc = 1729 }
 "circuits/profiling.py" = { imp = 5, sloc = 89 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 108 }
 "core/__init__.py" = { bi = 1, sloc = 41 }
@@ -64,7 +64,7 @@ zero_sloc = 3103
 "integrations/ase.py" = { sloc = 45 }
 "integrations/ase_properties.py" = { bi = 1, acomp = 1, arith = 1, arithmax = 1, cmp = 5, tern = 1, sloc = 328 }
 "integrations/basis_recipe.py" = { cmp = 1, sloc = 73 }
-"integrations/basis_report.py" = { bi = 7, sloc = 155 }
+"integrations/basis_report.py" = { bi = 7, sloc = 152 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 194 }
 "integrations/bloch.py" = { acomp = 1, arith = 1, arithmax = 1, cmp = 6, nloops = 1, sloc = 215 }
 "integrations/circuits.py" = { cmp = 6, nloops = 2, sloc = 256 }
@@ -108,7 +108,7 @@ zero_sloc = 3103
 "pseudopotentials/paw.py" = { addsub = 2, cmp = 1, tern = 1, sloc = 213, category = "hand-off" }
 "pseudopotentials/record.py" = { addsub = 1, nloops = 1, sloc = 193, category = "hand-off" }
 "resources.py" = { bi = 2, cmp = 3, nloops = 1, sloc = 116 }
-"results.py" = { imp = 1, cmp = 7, tern = 3, nloops = 1, sloc = 557 }
+"results.py" = { imp = 1, cmp = 7, tern = 3, nloops = 1, sloc = 556 }
 "specifications.py" = { cmp = 1, sloc = 101 }
 "structure.py" = { cmp = 2, sloc = 92 }
 "units.py" = { cmp = 1, tern = 1, sloc = 47 }
@@ -118,7 +118,7 @@ zero_sloc = 3103
 "utils/bxsf.py" = { sloc = 17 }
 "utils/citations.py" = { addsub = 6, nloops = 2, sloc = 291 }
 "utils/cube.py" = { bi = 2, cmp = 1, sloc = 57 }
-"utils/logging.py" = { bi = 14, aloops = 1, arith = 9, arithmax = 6, addsub = 47, neg = 1, cmp = 23, tern = 3, nloops = 5, sloc = 1318 }
+"utils/logging.py" = { bi = 14, aloops = 1, arith = 9, arithmax = 6, addsub = 45, neg = 1, cmp = 22, tern = 3, nloops = 5, sloc = 1315 }
 "utils/memory.py" = { bi = 4, aloops = 1, arith = 3, arithmax = 2, addsub = 1, cmp = 2, nloops = 1, sloc = 68 }
 "utils/profiling.py" = { bi = 4, arith = 2, arithmax = 2, addsub = 5, sloc = 104 }
 "utils/shell_config.py" = { arith = 1, arithmax = 1, sloc = 102 }

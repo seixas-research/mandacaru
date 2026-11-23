@@ -18,7 +18,7 @@ mod screened;
 mod spheres;
 mod spinor_screened;
 
-pub use densities::{DensityTerms, Forms};
+pub use densities::{FormTerms, Prepared};
 pub use hubbard::{
     imaginary_force as hubbard_imaginary_force, spinor_force as hubbard_spinor_force,
 };

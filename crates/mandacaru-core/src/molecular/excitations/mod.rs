@@ -297,6 +297,15 @@ impl Excitations {
 /// test): the Kohn-Sham Fock of `dft::response` for a functional, `h + J[D_total] - K[D_spin]`
 /// with the SCF's pair factors for Hartree-Fock. Complex densities keep their imaginary part in
 /// the exchange term.
+///
+/// A `+U` shell enters through the SCF's real-density builder, under
+/// [`Use::MolecularScf`](crate::models::hubbard_request::Use::MolecularScf) (a screened hybrid
+/// is taken there): the shell sees `Re D` only, so pass real densities when the integrals carry a
+/// `hubbard_u` request. The excitation entry points check
+/// [`Use::Excitation`](crate::models::hubbard_request::Use::Excitation) themselves (`response.rs`,
+/// `gradient.rs`) and refuse a hybrid + U before reaching this oracle; the oracle carries no guard
+/// of that scope because the additivity gate of `tests/molecular_hubbard_hybrid.rs` evaluates it
+/// on a hybrid + U state.
 pub fn reference_fock(
     integrals: &MolecularIntegrals,
     reference: &MeanField,

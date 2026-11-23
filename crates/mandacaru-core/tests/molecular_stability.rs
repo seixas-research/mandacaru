@@ -433,7 +433,7 @@ fn open_shell_atoms_converge_to_stable_uhf_states() {
     ]);
 }
 
-/// Full 22-atom open-shell PAW-LCAO (`SZ` and `DZP`) UHF sweep from `PLAN4.md E1-3`.
+/// Full 22-atom open-shell PAW-LCAO (`SZ` and `DZP`) UHF sweep from `dev_plan/archive/PLAN4.md` E1-3.
 #[test]
 #[ignore = "slow: 44 isolated atom UHF solves (~7 min); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_stability -- --ignored the_open_shell_atom_scan_converges_for_uhf"]
 fn the_open_shell_atom_scan_converges_for_uhf() {

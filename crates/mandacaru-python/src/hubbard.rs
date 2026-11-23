@@ -6,9 +6,10 @@ use super::{array, copy, error, PyContext};
 use mandacaru_core::{
     models::{
         hubbard::{shell_letter, Form},
+        hubbard_request::{check_scope, Request, Use},
         hubbard_response::{Kernel, Response},
-        hubbard_request::Request,
     },
+    molecular::hubbard_response::ResponseResult as MolecularResponseResult,
     periodic::{
         hubbard_response::ResponseResult as PeriodicResponseResult,
         hubbard_table::{
@@ -17,7 +18,6 @@ use mandacaru_core::{
         },
         Crystal, PeriodicResult,
     },
-    molecular::hubbard_response::ResponseResult as MolecularResponseResult,
     product, Error, Reservation,
 };
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -46,19 +46,24 @@ type SpeciesArrays<'py> = (
 
 /// Validates the `hubbard_u` option (its JSON text, energies in eV) against the functional and
 /// the precision of the calculation; raises with the reason. Nothing is returned: the text is
-/// read again where it is used, by the same parser.
+/// read again where it is used, by the same parser. The system is not known yet, so this is the
+/// scope of a molecular SCF, which takes a screened hybrid (so do the molecular force and an
+/// unpolarized crystal's SCF, forces and stress); a hybrid never raises here. The cases it cannot
+/// see (a spinor run, a spin-polarized or symmetry-reduced crystal, the response and the other
+/// consumers) check their own scope where they are built or asked for
+/// (`models::hubbard_request::Use`, `check_crystal_case`).
 #[pyfunction]
 fn hubbard_validate(spec: &str, xc: &str, precision: &str) -> PyResult<()> {
     Request::parse(spec)
-        .and_then(|request| request.require_scope(xc, precision))
+        .and_then(|_| check_scope(xc, precision, Use::MolecularScf))
         .map_err(error)
 }
 
 /// Refuses, before any crystal exists, what the elements and their datasets already rule out:
-/// a spin-orbit dataset, an element the option names that the system lacks, a dataset without
-/// the requested channel, a channel with no occupied reference wave. `symbols`, `sources` (the
-/// dataset files) and `occupations` (by `l`, one number per partial wave) hold one entry per
-/// distinct element.
+/// an element the option names that the system lacks, a dataset without the requested channel,
+/// a channel with no occupied reference wave (a spin-orbit dataset is accepted). `symbols`,
+/// `sources` (the dataset files) and `occupations` (by `l`, one number per partial wave) hold one
+/// entry per distinct element.
 #[pyfunction]
 fn hubbard_check_atoms<'py>(
     context: PyRef<'_, PyContext>,
@@ -433,7 +438,9 @@ impl PyHubbardResponse {
     }
     #[getter]
     fn condition(&self) -> f64 {
-        self.response.condition_chi0.max(self.response.condition_chi)
+        self.response
+            .condition_chi0
+            .max(self.response.condition_chi)
     }
     #[getter]
     fn energy_unit(&self) -> String {
@@ -456,7 +463,9 @@ impl PyHubbardResponse {
         let j_ha = j.map(|v| v / self.energy_scale);
         if let Some(jv) = j_ha {
             if !jv.is_finite() || jv < 0. {
-                return Err(PyValueError::new_err("Hubbard J must be finite and non-negative"));
+                return Err(PyValueError::new_err(
+                    "Hubbard J must be finite and non-negative",
+                ));
             }
         }
         let keys: Vec<&str> = self.symbols.iter().map(String::as_str).collect();
@@ -495,7 +504,14 @@ impl PyHubbardResponse {
             entry.set_item("spread", g.spread * self.energy_scale)?;
             entry.set_item("shells", g.shells)?;
             entry.set_item("form", form.name())?;
-            entry.set_item("U_source", if self.self_consistent { "lr-scf" } else { "linear-response" })?;
+            entry.set_item(
+                "U_source",
+                if self.self_consistent {
+                    "lr-scf"
+                } else {
+                    "linear-response"
+                },
+            )?;
             out.set_item(g.key, entry)?;
         }
         Ok(out)

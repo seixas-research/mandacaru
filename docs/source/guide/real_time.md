@@ -9,15 +9,20 @@ transform is the absorption spectrum. The numbers are computed in Rust
 (`molecular::realtime`, `math::propagator` and `models::time_spectrum`); the returned
 `mandacaru.analysis.real_time.RealTime` view converts units and holds no arithmetic of its
 own. The references that run are `method="dft"` with `xc="lda"`, `"pbe"`, `"r2scan"` or
-`"hse06"`, with or without `hubbard_u`, and `method="rhf"` or `"uhf"`, each closed shell or
-open shell. This guide covers molecules. The same call propagates an insulating crystal in
+`"hse06"`, and `method="rhf"` or `"uhf"`, each closed shell or open shell; `hubbard_u` goes
+with the first three of those functionals, and `xc="hse06"` with `hubbard_u` raises
+(its SCF and forces run, its propagation does not: [DFT+U on a hybrid](#dft-u-hybrid)).
+A spinor Kohn-Sham reference (a spin-orbit dataset) also propagates, with `xc="lda"`
+or `"pbe"`, with or without `hubbard_u`; another functional raises, and every other check of
+[what raises](#real-time-refusals) applies to it as to any reference. This guide covers molecules. The same call propagates an insulating crystal in
 the velocity gauge, and `get_dielectric_function` gives its frequency-domain response; this
-guide has no section on them yet, and the docstrings of `Mandacaru.get_real_time` and
+guide has no section on them beyond [how the two compare](#real-time-crystal-lr), and the docstrings of `Mandacaru.get_real_time` and
 `Mandacaru.get_dielectric_function` ([the API reference](#options-reference)) list the
 crystal keywords (`kpts=`, `kernel=`) and what a crystal refuses. `get_real_time` refuses
-every spinor crystal (a crystal on a spin-orbit dataset; a crystal given moment vectors is
-refused at setup), because the noncollinear kernel is not implemented;
-`get_dielectric_function` takes one. `get_dielectric_function` takes `kernel="hartree"` (the
+a spinor meta-GGA crystal (a spinor crystal is one on a spin-orbit dataset; a crystal given
+moment vectors is refused at setup), because the noncollinear kinetic-density current is
+not implemented; a spinor crystal with `xc="lda"` or `"pbe"` propagates, and has no dedicated
+accuracy test yet. `get_dielectric_function` takes a spinor crystal. `get_dielectric_function` takes `kernel="hartree"` (the
 default: the random-phase approximation with local fields), `"independent"` (independent
 particles), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets: local fields
 and the statically screened electron-hole attraction) or `"long-range"` (local fields and the
@@ -70,7 +75,8 @@ there is no external term: the dynamics is the free evolution of the kicked stat
   of strength `strength` along `e` at `t = 0+`. It has the same poles as the length gauge. It
   is a diagnostic: the `momentum` trace of the view is its velocity-form observable, and
   the spectra methods still transform the dipole trace. A spin kick is a length-gauge kick,
-  so `kick="spin"` with `gauge="velocity"` raises `ValueError`.
+  so `kick="spin"` with `gauge="velocity"` raises `ValueError`. A spinor reference runs in
+  the velocity gauge too; that run has no dedicated accuracy test yet.
 
 **The signal.** `view.dipole` is the induced electronic dipole, `-tr[D r]` minus its value
 before the kick (the nuclear part is constant), zero at the kick; `view.along` is its
@@ -276,8 +282,8 @@ over **all** the roots of the full equations, so the peaks of `strength_function
 roots of `approximation="casida"` (not the Tamm-Dancoff roots, which differ slightly), with
 areas equal to the strengths along the kick. The Rust tests check this against the dense
 response function of the Casida matrices, with the error falling as `dt^2`, for `lda`, `pbe`,
-Hartree-Fock, an unrestricted reference (`lda` and `uhf`), `hse06` and `hubbard_u` (the
-Dudarev and Liechtenstein forms); the spin kick of a closed shell is checked against the
+Hartree-Fock, an unrestricted reference (`lda` and `uhf`), `hse06` and, separately, `hubbard_u`
+(the Dudarev and Liechtenstein forms; not combined with `hse06`); the spin kick of a closed shell is checked against the
 triplet matrices (`lda`, Hartree-Fock). The response is linear in the kick up to a
 quadratic remainder, which the tests verify too, so keep `strength` small; the `hse06` test
 uses 1e-4 per Bohr, weaker than the default, because the model of its semilocal exchange hole
@@ -291,6 +297,34 @@ The two routes differ in what they resolve. A real-time spectrum has the resolut
 `get_excitations` returns each root. The velocity-gauge run has the poles of the
 length-gauge one; the two gauges agree in weights only as the basis is completed, as for
 the oscillator strengths of `get_excitations` ([the gauge limit](#excited-states-limits)).
+
+(real-time-crystal-lr)=
+### A crystal: real time against the dielectric function
+
+The identity above is a molecule's. For an insulating crystal the two routes are two models:
+
+- `get_real_time` propagates the functional the SCF minimizes. The one-center terms of the PAW
+  datasets are a constant matrix frozen at the reference atoms, so no on-site term responds to the
+  kick; with `kernel="hartree"` the exchange-correlation potential is frozen at the ground state.
+- `get_dielectric_function(kernel="hartree")` is the random-phase approximation on the complete PAW
+  pair density of each transition: the smooth part, the compensation charges and the on-site
+  remainder (all-electron minus smooth minus compensation).
+
+They agree only when that remainder is left out, and no option leaves it out of
+`get_dielectric_function`, so the two spectra differ by a model difference, not by an error of either.
+The maintainers measured it on three cells with the local-field sphere converged: the spectra differ
+by $6.0\times10^{-3}$ (Zn + H$_2$), at least $1.1\times10^{-2}$ (xenon, spinor) and
+$6.7\times10^{-4}$ (LiH), relative. With the remainder left out in the maintainers' measurement, Zn + H$_2$ agrees to
+$6.9\times10^{-5}$ ($1.0\times10^{-4}$ with $U$ on the 3$d$ shell). Which of the two is closer to the
+all-electron response is not established by this comparison.
+
+The `cutoff` of the dielectric function is a second, separate source of difference: the real-time
+Coulomb sum is not truncated, the frequency-domain one stops at $|\mathbf{G}| \le$ `cutoff`
+(default 3 per Bohr). At the default the truncation and the remainder are of the same size and partly
+cancel, so a close match there (xenon and LiH show one) is not evidence that the two agree. On
+Zn + H$_2$ without the remainder, the truncation alone is $3.6\times10^{-3}$, $9.4\times10^{-4}$,
+$2.4\times10^{-4}$ and $6.9\times10^{-5}$ at a cutoff of 3, 4, 5 and 6 per Bohr (6 per Bohr is about
+11.3 per Angstrom). Converge `cutoff` before you compare the two.
 
 ## Limits of the method
 
@@ -318,15 +352,17 @@ raises `ValueError` and names the accepted ones.
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the propagation needs a mean-field state |
 | `method="ghf"` | `ValueError` |
-| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | `NotImplementedError`; a scalar-relativistic dataset runs |
+| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"` or `"pbe"`, with or without `hubbard_u`; any other functional raises `NotImplementedError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
 | `xc="pbe+rvv10"` or `"r2scan+rvv10"` | `NotImplementedError`: the nonlocal correlation is not implemented in real time |
 | `kpts=`, or a `kernel` other than `"adiabatic"`, or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for the other two: they are options of a crystal |
-| A crystal that is a spinor (with or without spin-orbit coupling), a hybrid or an rVV10 one, a metal, fractional occupations, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
+| A crystal that is a spinor meta-GGA, a hybrid or an rVV10 one, a metal, fractional occupations, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
 | `precision="float32"` | `ValueError`: the propagation runs in `float64` only |
 | An unconverged SCF | `ValueError` |
+| A periodic grid or supercell on the molecular route | `ValueError`: the propagation needs an isolated molecule |
 | Fractional occupations ([Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError`; give the spin state explicitly instead |
 | `rhf` or `uhf` of a molecule whose PAW frozen core has a partially filled subshell | `ValueError`, naming the element: the Hartree-Fock exchange of that core is not available (Kohn-Sham runs on every element) |
-| `hubbard_u=` where the ground state refuses it (a screened hybrid, a spin-orbit dataset, `float32`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error |
+| `hubbard_u=` with `xc="hse06"` ([DFT+U on a hybrid](#dft-u-hybrid)) | `NotImplementedError` naming real-time propagation: the hybrid's SCF and forces run, its propagation does not |
+| `hubbard_u=` where the ground state refuses it (`float32`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error |
 | A reference that is not a fixed point of its Fock matrix | `ValueError` |
 | `kick="spin"` with `gauge="velocity"` | `ValueError` |
 | An unknown `kick`, `gauge`, `propagator` or `direction`; a zero `direction` or `strength`; a `duration` that rounds to zero steps | `ValueError` |

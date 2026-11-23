@@ -18,6 +18,7 @@ pub mod localization;
 pub mod numpy_rules;
 pub mod partial_charges;
 pub mod peaks;
+pub mod pivoted_cholesky;
 pub mod projection;
 pub mod propagator;
 pub mod radial;

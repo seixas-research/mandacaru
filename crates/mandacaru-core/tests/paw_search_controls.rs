@@ -9,7 +9,7 @@
 //! radius, whose first eight attempts all bind a ghost between -0.4 and -19.5 Ha.
 mod paw_search_support;
 
-use mandacaru_core::models::{atom::Atom, relativity::Treatment, xc_scheme::Variational};
+use mandacaru_core::models::{atom::Atom, relativity::Treatment};
 use mandacaru_core::paw::diagnose::{ghosts::GHOST_TOLERANCE, reference::AeLogs, Diagnosis};
 use mandacaru_core::paw::generate::{
     ranking::Badness,
@@ -65,7 +65,7 @@ fn search(
     mode: Mode,
     review: &dyn Review,
 ) -> Result<Searched, Error> {
-    search_reviewed(ctx, recipe, &free(mode), atom, &Variational, review)
+    search_reviewed(ctx, recipe, &free(mode), atom, review)
 }
 
 /// The ghost of the construction a search returned, measured by the search's own `examine`.

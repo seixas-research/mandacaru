@@ -23,6 +23,18 @@ use nalgebra::DMatrix;
 
 type Matrix = DMatrix<C64>;
 
+/// The linear response of the shell occupations is refused for a hybrid, by name: its exchange
+/// kernel responds, so the Kohn-Sham `chi^0` is not defined
+/// ([`Use::Response`](crate::models::hubbard_request::Use::Response); permanent). Both entries
+/// of this module check it, before the crystal's table is read.
+fn require_scope(crystal: &Crystal) -> Result<()> {
+    crate::models::hubbard_request::check_scope(
+        &crystal.functional,
+        crystal.precision.name(),
+        crate::models::hubbard_request::Use::Response,
+    )
+}
+
 /// Number of response channels per Hubbard shell: `2` for collinear spin-polarized or magnetic
 /// spinor crystals (`!crystal.time_reversal`), `1` for restricted or time-reversal spinor crystals.
 pub(in crate::periodic) fn response_channels(c: &Crystal) -> usize {
@@ -218,6 +230,7 @@ impl<'a> PeriodicProbe<'a> {
         ground_state: &'a PeriodicResult,
         hubbard_override: Option<Spec>,
     ) -> Result<Self> {
+        require_scope(crystal)?;
         let hub = hubbard_override
             .as_ref()
             .or(crystal.hubbard.as_ref())
@@ -373,6 +386,7 @@ impl ResponseResult {
 
 /// Evaluates the non-interacting response matrix $\chi^0$ analytically via sum-over-states.
 pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Result<DMatrix<f64>> {
+    require_scope(crystal)?;
     let hub = crystal.hubbard.as_ref().ok_or_else(|| {
         invalid("sum_over_states_chi0 requires a crystal with a hubbard specification")
     })?;

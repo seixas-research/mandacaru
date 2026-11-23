@@ -22,6 +22,26 @@ pub fn read(ctx: &Context, set: &str, element: &str) -> PawDataset {
     PawDataset::read(ctx, &path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+/// The particles `[alpha, beta]` of the neutral closed-shell molecule of `symbols`: the valence
+/// charge of every atom, summed from the dataset records of `set`. `particles` counts VALENCE
+/// electrons per spin on the PAW route, not the nuclear charge (neutral water is `[4, 4]`, O
+/// keeping 6 and H 1). The sum is checked against the `expected` literal, so that a changed
+/// dataset valence or a mistyped formula fails by name.
+pub fn neutral(ctx: &Context, set: &str, symbols: &[&str], expected: [usize; 2]) -> [usize; 2] {
+    let valence: f64 = symbols
+        .iter()
+        .map(|symbol| read(ctx, set, symbol).valence_charge)
+        .sum();
+    let electrons = valence.round() as usize;
+    assert!(
+        (valence - electrons as f64).abs() < 1e-9 && electrons % 2 == 0,
+        "valence charge {valence} is not a closed-shell electron count"
+    );
+    let particles = [electrons / 2; 2];
+    assert_eq!(particles, expected, "{symbols:?} on {set}");
+    particles
+}
+
 /// The species JSON of `dataset`; its tables are inserted into `arrays`.
 pub fn species(ctx: &Context, arrays: &mut Arrays, dataset: &PawDataset) -> Value {
     let flat = |rows: &[mandacaru_core::Buffer<f64>]| -> Vec<f64> {

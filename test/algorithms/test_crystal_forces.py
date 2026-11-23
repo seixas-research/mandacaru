@@ -233,10 +233,47 @@ def test_float32_forces_and_stress_are_refused_before_the_scf(monkeypatch):
     assert ran == [] and atoms.calc.result is None
 
 
-def test_dft_plus_u_hybrid_raises():
-    """Hybrid DFT+U raises NotImplementedError naming the functional."""
-    with pytest.raises(NotImplementedError, match="hybrid functional"):
-        calculator(xc="hse06", hubbard_u={"Cu": {"l": "d", "U": 4.0}})
+@pytest.mark.slow
+def test_dft_plus_u_hybrid_crystal_has_forces_and_stress():
+    """The SCF, the analytic forces and the analytic stress of an unpolarized hybrid DFT+U crystal run.
+
+    The values are gated against reconverged differences in
+    ``periodic_hubbard_hybrid_forces_and_stress.rs`` (``crates/mandacaru-core/tests``); here they
+    reach the calculator."""
+    atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3, pbc=True)
+    atoms.center()
+    atoms.calc = calculator(xc="hse06", hubbard_u={"Cu": {"l": "d", "U": 4.0}})
+    forces = atoms.get_forces()
+    stress = atoms.get_stress()
+    assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
+    assert np.abs(forces).max() > 1e-6
+    assert stress.shape == (6,) and np.all(np.isfinite(stress))
+
+
+@pytest.mark.slow
+def test_a_loaded_hybrid_dft_plus_u_crystal_gives_the_original_forces_and_stress(tmp_path):
+    """The snapshot route of a hybrid DFT+U crystal: the file carries the +U table, the hybrid's PAW spheres and
+    projectors and the setup block, and the reloaded crystal's forces and stress equal the original's.
+
+    The bit-for-bit equality of the two Rust routes, for both forms and the time-reversal half of a mesh, is gated in
+    ``periodic_hubbard_hybrid_response.rs`` (``crates/mandacaru-core/tests``); here it reaches the calculator."""
+
+    def cuh():
+        atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3, pbc=True)
+        atoms.center()
+        return atoms
+
+    path = tmp_path / "cuh_hse06_u.json"
+    atoms = cuh()
+    atoms.calc = calculator(xc="hse06", hubbard_u={"Cu": {"l": "d", "U": 4.0}}, save_crystal=path)
+    forces, stress = atoms.get_forces(), atoms.get_stress()
+    assert np.abs(forces).max() > 1e-6
+    assert json.loads(path.read_text())["hubbard"] is not None
+    again = cuh()
+    again.calc = Mandacaru(method="dft", load_crystal=path, trace=False, smearing=SMEARING,
+                           periodic_scf_options=dict(SCF, width_ha=0.1 / HARTREE_TO_EV))
+    assert np.array_equal(again.get_forces(), forces)
+    assert np.array_equal(again.get_stress(), stress)
 
 
 def test_dft_plus_u_forces_and_stress_semilocal():

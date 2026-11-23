@@ -25,7 +25,7 @@ from mandacaru.pseudopotentials.confinement import (
     CONFINEMENT_INNER_FRACTION, MIN_ENERGY_SHIFT, confined_energy,
     confined_orbital, confinement_potential, confinement_radius,
     energy_shift_label, energy_shift_of, free_energy,
-    validate_energy_shift)
+    resolve_polarization_method, validate_energy_shift)
 from mandacaru.pseudopotentials.orbitals import pseudo_basis
 from mandacaru.units import HARTREE_TO_EV
 
@@ -72,8 +72,17 @@ class TestOption:
         spec = {"o": 0.2, "*": 0.1}
         assert energy_shift_of(spec, "O") == 0.2
         assert energy_shift_of(spec, "H") == 0.1
-        assert energy_shift_of({"O": 0.2}, "H") is None
+        assert energy_shift_of({"O": 0.2, "H": None}, "H") is None
         assert validate_energy_shift({"O": None, "H": 0}) is None
+
+    @pytest.mark.parametrize("spec", [{}, {"O": 0.2}, {"O": None}, {"o": 0.2, "N": 0.1}])
+    def test_a_mapping_without_the_element_or_a_default_raises_by_name(self, spec):
+        # Never read as unconfined by omission: None is written for that, per element.
+        with pytest.raises(ValueError, match="no energy_shift for element 'H'; add it, a '\\*' "
+                                             "default, or None for the unconfined orbital"):
+            energy_shift_of(spec, "H")
+        with pytest.raises(ValueError, match="no energy_shift for element 'H'"):
+            resolve_polarization_method(None, spec, "H")
 
 
 class TestConfiningPotential:
@@ -266,6 +275,19 @@ class TestMolecule:
 
 
 @needs_library
+@needs_library
+class TestAMappingNamesItsElements:
+    def test_a_partial_mapping_is_refused_when_the_basis_is_built(self):
+        # The constructor cannot know the elements (the size mapping is checked here too);
+        # the first calculation raises before any numerics run.
+        atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0] * 3)
+        atoms.calc = Mandacaru(method="adapt-vqe", grid_spacing=0.3, pool="fermionic",
+                               trace=False,
+                               basis={"name": "PAW-LCAO", "energy_shift": {"O": 0.1}})
+        with pytest.raises(ValueError, match="no energy_shift for element 'H'"):
+            atoms.get_potential_energy()
+
+
 class TestPlumbing:
     def test_a_bad_value_is_refused_by_the_constructor(self):
         with pytest.raises(ValueError, match="energy_shift"):
@@ -412,15 +434,12 @@ class TestNewOptionsEndToEnd:
                          "polarization_method": "gaussian"})
 
     def test_the_polarization_shell_follows_the_confinement(self):
-        from mandacaru.pseudopotentials.confinement import (
-            resolve_polarization_method)
-
         # Left unwritten: Gaussian where the orbital is confined ...
         assert resolve_polarization_method(None, 0.1) == "gaussian"
         assert resolve_polarization_method(None, {"O": 0.2}, "O") == "gaussian"
         # ... and the orbital shell where it is not, instead of an error.
         assert resolve_polarization_method(None, None) == "orbital"
-        assert resolve_polarization_method(None, {"O": 0.2}, "H") == "orbital"
+        assert resolve_polarization_method(None, {"O": 0.2, "H": None}, "H") == "orbital"
         # Written, it is what was written.
         assert resolve_polarization_method("orbital", 0.1) == "orbital"
         default = self._energy({"name": "PAW-LCAO", "size": "DZP"})[0]

@@ -53,7 +53,7 @@ and `method`. With `--forces` it gains `forces_ev_per_angstrom`, one row per ato
 | `--load-hamiltonian FILE` | none | `load_hamiltonian`: solve a cached qubit Hamiltonian; no geometry is needed. |
 | `--save-hamiltonian FILE` | none | `save_hamiltonian`: write the Hamiltonian the run builds. |
 | `--load-crystal FILE` | none | `load_crystal`: solve a cached crystal; no geometry is needed. |
-| `--crystal-orbitals {k-space,real-space}` | not passed | `crystal_orbitals` of a quantum method on a crystal. The calculator's default, `k-space`, is not yet implemented and raises; pass `real-space` (the Born-von Karman supercell) to run one. Not passed, the calculator's own default and refusals apply. |
+| `--crystal-orbitals {k-space,real-space}` | not passed | `crystal_orbitals` of a quantum method on a crystal. The calculator's default is `k-space` (complex Bloch orbitals with momentum-conserving excitations); `real-space` solves the Born-von Karman supercell in real orbitals. Not passed, the calculator's own default and refusals apply. |
 | `--output FILE` | none | Write the JSON report to `FILE`. |
 | `--version`, `-h` | | Print the version, or the usage. |
 

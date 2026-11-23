@@ -83,7 +83,7 @@ class TestFrozenPythonAtoms:
         # The far tail (rho < 1e-8) is not controlled by the SCF test, which weighs the
         # change by 4 pi r^2, so there only absolute agreement at 5e-6 Hartree is asked.
         # Below the exchange floor (rho < 2e-12, beyond about 14 Bohr) the variational
-        # scheme drops exchange where the atom-solver scheme of the freeze continued the
+        # scheme drops exchange where the earlier scheme of the freeze continued the
         # uniform gas: a step of 1.86e-4 Hartree in v_xc and v_effective that belongs to
         # the production scheme (PAW_MIGRATION_LOG.md, "G0 / XC-SW"); that window (rho
         # below 4e-12, as for PBE's two density floors) is excluded from the potentials.
@@ -106,8 +106,8 @@ class TestFrozenPythonAtoms:
     @staticmethod
     def _pbe_moves_by_the_scheme_difference(key, atom, case, nl, frozen):
         """A PBE atom is solved with the variational radial scheme (the scheme of the
-        molecular PAW path, D-2b), and the freeze is the atom-solver scheme (kept
-        unchanged: the Rust seam reproduces it, ``crates/.../tests/atom_solver.rs``).  The
+        molecular PAW path, D-2b), and the freeze is the earlier atom-solver scheme (kept
+        unchanged as a record; no code reproduces it any more).  The
         two differ by a measured amount (``PAW_MIGRATION_LOG.md``, "G0 / XC-SW" and "A7 /
         S2"): the total energy by 1.5e-7 (helium) to 6.8e-5 relative, the eigenvalues by up to 4.2e-4,
         the density by 1.5e-3 of its maximum, v_hartree by 1.3e-4.  So the test asserts the
@@ -119,7 +119,7 @@ class TestFrozenPythonAtoms:
                           for (n, l), w in zip(nl.tolist(), frozen))
         assert 1e-8 < eigenvalues < 1.3e-3, eigenvalues
         stride = slice(0, None, 20)
-        # The first node (where the atom-solver scheme extrapolates: 24 Ha apart for oxygen) and
+        # The first node (where the earlier scheme extrapolated: 24 Ha apart for oxygen) and
         # the tail below the exchange floor are not part of the comparison of v_effective.
         inside = ARRAYS[key + "/density"] > 4e-12
         inside[0] = False

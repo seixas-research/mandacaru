@@ -69,7 +69,7 @@ class TestReferenceConfiguration:
         "lithium with its 2s emptied and the 2p occupied has no feasible smooth wave in "
         "the production (variational) atom: 'constrained quadratic failed its "
         "feasibility checks'; the Python generator it replaced built it on the "
-        "atom-solver atom (PAW_MIGRATION_LOG.md, A7 / S2, finding for the owner)"))
+        "earlier atom-solver atom (PAW_MIGRATION_LOG.md, A7 / S2, finding for the owner)"))
     def test_lithium_with_an_empty_2s_is_built(self):
         dataset = _quiet(generate_paw, "Li", ghosts="keep",
                          reference_configuration={(2, 0): 0, (2, 1): 1})

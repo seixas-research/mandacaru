@@ -6,7 +6,6 @@
 mod paw_search_support;
 
 use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::models::xc_scheme::Variational;
 use mandacaru_core::paw::diagnose::Diagnosis;
 use mandacaru_core::paw::diagnose::{ghosts::GHOST_TOLERANCE, reference::AeLogs};
 use mandacaru_core::paw::generate::{
@@ -44,7 +43,7 @@ fn free(mode: Mode) -> Options {
 fn run(recipe: &Recipe, options: &Options) -> Result<Searched, Error> {
     let ctx = context();
     let atom = solve_reference(&ctx, recipe).unwrap();
-    search_with_atom(&ctx, recipe, options, &atom, &Variational)
+    search_with_atom(&ctx, recipe, options, &atom)
 }
 
 fn texts(searched: &Searched) -> Vec<String> {
@@ -56,7 +55,7 @@ fn keep_returns_the_ghosted_first_construction_unexamined() {
     let recipe = ghosted_oxygen();
     let ctx = context();
     let atom = solve_reference(&ctx, &recipe).unwrap();
-    let kept = search_with_atom(&ctx, &recipe, &free(Mode::Keep), &atom, &Variational).unwrap();
+    let kept = search_with_atom(&ctx, &recipe, &free(Mode::Keep), &atom).unwrap();
     assert_eq!((kept.index, kept.label.as_str()), (0, "first construction"));
     assert!(kept.diagnosis.is_none() && kept.tried.is_empty() && !kept.flagged);
     let d = examine(&ctx, &kept.generated, &atom, &mut AeLogs::new()).unwrap();
@@ -224,12 +223,12 @@ fn when_no_remedy_works_repair_raises_naming_the_ghost_and_every_attempt() {
     let recipe = hopeless_silicon();
     let ctx = context();
     let atom = solve_reference(&ctx, &recipe).unwrap();
-    let first = generate_with_atom(&ctx, &recipe, &atom, &Variational).unwrap();
+    let first = generate_with_atom(&ctx, &recipe, &atom).unwrap();
     let depth = examine(&ctx, &first, &atom, &mut AeLogs::new())
         .unwrap()
         .ghosts[&0];
     drop(first);
-    let error = search_with_atom(&ctx, &recipe, &free(Mode::Repair), &atom, &Variational)
+    let error = search_with_atom(&ctx, &recipe, &free(Mode::Repair), &atom)
         .err()
         .expect("no remedy removes the ghost");
     let text = error.to_string();
@@ -254,12 +253,12 @@ fn flag_returns_the_attempt_with_the_shallowest_deepest_ghost_and_records_it() {
     let recipe = hopeless_silicon();
     let ctx = context();
     let atom = solve_reference(&ctx, &recipe).unwrap();
-    let first = generate_with_atom(&ctx, &recipe, &atom, &Variational).unwrap();
+    let first = generate_with_atom(&ctx, &recipe, &atom).unwrap();
     let first_depth = examine(&ctx, &first, &atom, &mut AeLogs::new())
         .unwrap()
         .ghosts[&0];
     drop(first);
-    let searched = search_with_atom(&ctx, &recipe, &free(Mode::Flag), &atom, &Variational).unwrap();
+    let searched = search_with_atom(&ctx, &recipe, &free(Mode::Flag), &atom).unwrap();
     assert!(searched.flagged);
     let recorded = searched.generated.dataset.defects.clone();
     assert!(
@@ -334,20 +333,12 @@ fn an_attempt_equal_to_an_earlier_one_is_not_built_again() {
     let ctx = context();
     let recipe = duplicated_silicon();
     let atom = solve_reference(&ctx, &recipe).unwrap();
-    let first = generate_with_atom(&ctx, &recipe, &atom, &Variational).unwrap();
+    let first = generate_with_atom(&ctx, &recipe, &atom).unwrap();
     let d = examine(&ctx, &first, &atom, &mut AeLogs::new()).unwrap();
     let depth = d.ghosts[&0];
     drop(first);
     let run = |review: &dyn Review| {
-        search_reviewed(
-            &ctx,
-            &recipe,
-            &free(Mode::Repair),
-            &atom,
-            &Variational,
-            review,
-        )
-        .unwrap()
+        search_reviewed(&ctx, &recipe, &free(Mode::Repair), &atom, review).unwrap()
     };
     let searched = run(&Faithful);
     let tried = texts(&searched);
@@ -420,16 +411,7 @@ fn a_flagged_dataset_always_carries_what_is_wrong_with_it() {
     let ctx = context();
     let recipe = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     let atom = solve_reference(&ctx, &recipe).unwrap();
-    let go = |mode: Mode| {
-        search_reviewed(
-            &ctx,
-            &recipe,
-            &free(mode),
-            &atom,
-            &Variational,
-            &MissingState,
-        )
-    };
+    let go = |mode: Mode| search_reviewed(&ctx, &recipe, &free(mode), &atom, &MissingState);
     let searched = go(Mode::Flag).unwrap();
     assert!(searched.flagged);
     let defects = &searched.generated.dataset.defects;
@@ -451,7 +433,7 @@ fn a_flagged_dataset_always_carries_what_is_wrong_with_it() {
     }
     // The control: the faithful search finds no missing state in the same construction, so the
     // answer above is the injected state's, and the flag is not an artifact of the loop.
-    let clean = search_with_atom(&ctx, &recipe, &free(Mode::Flag), &atom, &Variational).unwrap();
+    let clean = search_with_atom(&ctx, &recipe, &free(Mode::Flag), &atom).unwrap();
     assert!(!clean.flagged && clean.generated.dataset.defects.missing.is_empty());
     // The ranking prefers the nearer missing level among otherwise equal attempts.
     let (near, far) = (
@@ -484,13 +466,7 @@ fn the_radii_a_failed_first_construction_would_have_had_are_those_of_the_built_o
     for symbol in ["O", "Li"] {
         let recipe = Recipe::for_dataset(symbol, "lda", Treatment::Scalar).unwrap();
         let atom = solve_reference(&ctx, &recipe).unwrap();
-        let built = generate_with_atom(
-            &ctx,
-            &recipe,
-            &atom,
-            &mandacaru_core::models::xc_scheme::Variational,
-        )
-        .unwrap();
+        let built = generate_with_atom(&ctx, &recipe, &atom).unwrap();
         let planned = channel_radii(&ctx, &recipe, &atom).unwrap();
         let radii = built
             .dataset

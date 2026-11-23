@@ -98,14 +98,14 @@ from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
-atoms.center(vacuum=3.0)                         # the cell is the box the real-space grid is cut from
+atoms.center(vacuum=5.0)                         # the cell is the box the real-space grid is cut from
 
 atoms.calc = Mandacaru(
     method="dft",                                # alternatives: "rhf", "uhf" (without xc, which only dft uses)
     xc="pbe",                                    # alternatives: "lda" (default), "r2scan", "hse06"
     basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ" (default), "SZP", "DZ", "TZP", ...; other bases: "HAO", "NAO"
     paw_dataset=None,                            # None: the set of xc (pbe-sr here); "pbe-fr" adds spin-orbit coupling
-    grid_spacing=0.25,                           # angstrom; converge it before comparing energies
+    grid_spacing=0.15,                           # angstrom; converge it before comparing energies
     charge=0,                                    # total charge
     spin=False,                                  # True: unrestricted (spin-polarized) Kohn-Sham
     scf_options={"max_iterations": 300, "tolerance": 1e-9, "diis": True},
@@ -154,12 +154,12 @@ from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
-atoms.center(vacuum=3.0)
+atoms.center(vacuum=5.0)
 
 atoms.calc = Mandacaru(
     method="adapt-vqe",                                     # alternatives: "vqe" (fixed UCCSD ansatz, with pool="fermionic"), "subspace-adapt-vqe" (excited states)
     basis={"name": "PAW-LCAO", "size": "DZP"},
-    grid_spacing=0.25,
+    grid_spacing=0.15,
     active_space={"method": "mp2", "orbitals": 6},          # 6 MP2 natural orbitals reach the register; "energy" ranks by orbital energy
     pool="ceo",                                             # the default; alternatives: "fermionic", "qubit", "qeb", "ceo-ovp", "spin-orbit"
     mapping="jordan_wigner",                                # alternatives: "parity", "bravyi_kitaev", "parity_reduced" (two fewer qubits)
@@ -236,19 +236,15 @@ error. It never selects a different calculation.
 **Next steps, ordered by dependency:**
 
 1. Validate the HSE06 energies and gaps against an all-electron reference.
-2. Spinor DFT+U for molecules and crystals, DFT+U with a hybrid functional,
-   and hybrid and spin-orbit calculations on a symmetry-reduced k mesh.
+2. Spinor DFT+U for molecules and crystals, and DFT+U with a hybrid functional.
 3. Finish the PAW physics: the nonlinear one-center exchange-correlation term
    and Hartree-Fock frozen-core exchange for a partially filled core subshell.
-4. Complete the quantum methods on crystals: the per-k register
-   (`crystal_orbitals="k-space"`), a PAW-LCAO supercell, and analytic forces
-   and stress.
+4. Complete the quantum methods on crystals: the stress, which raises for
+   every basis.
 5. Extend circuit execution to the multi-reference methods, continue device
    runs, and hand a GHF reference to the quantum methods.
 6. Parallelize the rest of the crystal engine over the new `parallelization`
-   layout (forces and stress, post-processing, an automatic layout), and move
-   the last Python-orchestrated step into the engine: the finite-difference
-   forces of quantum methods on crystals (to be replaced by the analytic force).
+   layout (forces and stress, post-processing, an automatic layout).
 7. Write the SCF log while the run proceeds, not only when it ends.
 
 The [native engine status](https://mandacaru.readthedocs.io/en/latest/development/native_cutover.html)

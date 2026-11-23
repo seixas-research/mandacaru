@@ -1,5 +1,5 @@
 //! Integral-direct orbital selection and frozen-natural-orbital Hamiltonians.
-use super::double_factorized::{DoubleFactorized, Representation};
+use super::double_factorized::{DoubleFactorized, Replay, Representation};
 use super::{correlation, frame, invalid, scf, transform, MeanField, MolecularIntegrals};
 use crate::{math::linalg::real_eigen, product, quantum::C64, Result};
 use nalgebra::DMatrix;
@@ -69,6 +69,34 @@ impl MeanField {
         integrals: &MolecularIntegrals,
         specification: &str,
         representation: Representation,
+    ) -> Result<transform::Model> {
+        self.active_model_planned(integrals, specification, representation, None)
+    }
+    /// The double-factorized active model of `integrals` with the truncation and the kept counts
+    /// of `plan`, a model of the same active space at another geometry: the replay of a finite
+    /// difference of the truncated energy, as
+    /// [`MolecularIntegrals::at_geometry_with_fixed_pivots`] replays the Coulomb pivots.
+    pub fn active_model_replaying(
+        &self,
+        integrals: &MolecularIntegrals,
+        specification: &str,
+        plan: &Replay,
+    ) -> Result<transform::Model> {
+        self.active_model_planned(
+            integrals,
+            specification,
+            Representation::DoubleFactorized {
+                truncation: plan.truncation,
+            },
+            Some(&plan.kept),
+        )
+    }
+    fn active_model_planned(
+        &self,
+        integrals: &MolecularIntegrals,
+        specification: &str,
+        representation: Representation,
+        replay: Option<&[usize]>,
     ) -> Result<transform::Model> {
         integrals.require_hartree_fock_core()?;
         self.require_determinant("an active-space selection")?;
@@ -470,7 +498,7 @@ impl MeanField {
                 transform::Model::new(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
-                let factorized = DoubleFactorized::from_eri(ctx, &eri, &c, truncation)?;
+                let factorized = DoubleFactorized::from_eri(ctx, &eri, &c, truncation, replay)?;
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };

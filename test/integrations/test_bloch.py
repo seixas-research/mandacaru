@@ -23,7 +23,7 @@ from mandacaru.units import HARTREE_TO_EV
 
 SLSQP = {"method": "SLSQP", "maxiter": 1000, "tol": 1e-12}
 GAMMA2 = {"size": (2, 1, 1), "gamma": True}
-#: Every crystal quantum run names its orbitals until crystal_orbitals="k-space" exists.
+#: These runs pin the real supercell orbitals; the default is crystal_orbitals="k-space".
 REAL = {"crystal_orbitals": "real-space"}
 PAULIS = {"I": np.eye(2), "X": np.array([[0, 1], [1, 0]]),
           "Y": np.array([[0, -1j], [1j, 0]]), "Z": np.diag([1.0, -1.0])}

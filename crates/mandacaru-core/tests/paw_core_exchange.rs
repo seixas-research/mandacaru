@@ -713,6 +713,129 @@ fn screened_core_valence_exchange_matches_analytic_limit_and_monotonically_scree
     }
 }
 
+/// The screened core-valence exchange as the dense kernel gives it: every level's whole
+/// `extent x extent` kernel at once, contracted row by row (the version that needed
+/// `8 x levels x extent^2` bytes at once).
+fn dense_screened_exchange(
+    ctx: &Context,
+    r: &[f64],
+    l: usize,
+    waves: &[Vec<f64>],
+    core: &[CoreShell<'_>],
+    omega: f64,
+) -> DMatrix<f64> {
+    use mandacaru_core::math::spline::simpson_weights;
+    use mandacaru_core::paw::onecenter_radial::long_range_radial_kernel;
+    let extent = r.len();
+    let mut levels: Vec<usize> = core
+        .iter()
+        .flat_map(|s| l.abs_diff(s.l)..=l + s.l)
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let kernels = long_range_radial_kernel(ctx, r, r, &levels, omega, None).unwrap();
+    let weights: Vec<f64> = simpson_weights(r)
+        .unwrap()
+        .into_iter()
+        .zip(r)
+        .map(|(w, &rk)| w * rk * rk)
+        .collect();
+    let refs = waves.len();
+    let mut out = DMatrix::zeros(refs, refs);
+    for shell in core {
+        let pairs: Vec<Vec<f64>> = waves
+            .iter()
+            .map(|w| (0..extent).map(|k| w[k] * shell.radial[k]).collect())
+            .collect();
+        for big_l in l.abs_diff(shell.l)..=l + shell.l {
+            let angular = three_j_squared(l, big_l, shell.l).unwrap();
+            if angular == 0. {
+                continue;
+            }
+            let factor = -0.5 * shell.occupation * angular;
+            let kernel = &kernels[levels.binary_search(&big_l).unwrap()];
+            let rows: Vec<Vec<f64>> = pairs
+                .iter()
+                .map(|pair| {
+                    let weighted: Vec<f64> =
+                        pair.iter().zip(&weights).map(|(p, w)| p * w).collect();
+                    (0..extent)
+                        .map(|row| {
+                            weights[row]
+                                * kernel[row * extent..(row + 1) * extent]
+                                    .iter()
+                                    .zip(&weighted)
+                                    .map(|(k, v)| k * v)
+                                    .sum::<f64>()
+                        })
+                        .collect()
+                })
+                .collect();
+            for i in 0..refs {
+                for j in i..refs {
+                    let bare = 0.5
+                        * (coulomb(r, &pairs[i], &pairs[j], big_l)
+                            + coulomb(r, &pairs[j], &pairs[i], big_l));
+                    let dot =
+                        |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+                    let long = 0.5 * (dot(&pairs[i], &rows[j]) + dot(&pairs[j], &rows[i]));
+                    let value = factor * (bare - long);
+                    out[(i, j)] += value;
+                    if j != i {
+                        out[(j, i)] += value;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A core as extended as a heavy element's (thousands of radial points, several closed
+/// subshells) takes the screened exchange through several blocks of kernel rows; the result is
+/// bit for bit the dense kernel's, and the kernel's peak is a block, not `8 x levels x extent^2`.
+#[test]
+fn the_screened_core_valence_exchange_of_an_extended_core_is_the_dense_kernels_in_blocks() {
+    use mandacaru_core::paw::{
+        core_exchange::screened_core_valence_exchange, onecenter_radial::long_range_radial_kernel,
+    };
+    let extent = 2000;
+    let r: Vec<f64> = (0..extent)
+        .map(|i| 9. * i as f64 / (extent - 1) as f64)
+        .collect();
+    let function = |l: usize, a: f64| -> Vec<f64> {
+        r.iter()
+            .map(|&x| x.powi(l as i32) * (-a * x * x).exp())
+            .collect()
+    };
+    let radials = [function(0, 2.1), function(1, 1.3), function(2, 0.9)];
+    let core: Vec<CoreShell<'_>> = radials
+        .iter()
+        .enumerate()
+        .map(|(l, radial)| CoreShell {
+            l,
+            occupation: (2 * (2 * l + 1)) as f64,
+            radial,
+        })
+        .collect();
+    let waves = vec![function(1, 0.5), function(1, 0.2)];
+    let omega = 0.11;
+    // The dense kernel is 4 levels x 2000^2 x 8 B = 128 MB; the blocked contraction fits a 100 MB
+    // context the dense one is refused by.
+    let dense = Context::new(Some(1), 512 << 20).unwrap();
+    let reference = dense_screened_exchange(&dense, &r, 1, &waves, &core, omega);
+    assert_eq!(dense.memory_used(), 0);
+    let small = Context::new(Some(1), 100 << 20).unwrap();
+    assert!(matches!(
+        long_range_radial_kernel(&small, &r, &r, &[0, 1, 2, 3], omega, None),
+        Err(mandacaru_core::Error::Budget { .. })
+    ));
+    let blocked =
+        screened_core_valence_exchange(&small, &r, 1, &waves, &core, extent, omega).unwrap();
+    assert_eq!(blocked, reference);
+    assert_eq!(small.memory_used(), 0);
+}
+
 #[test]
 fn screened_atom_wires_screened_core_valence_exchange_for_multi_shell_cores() {
     use mandacaru_core::paw::{

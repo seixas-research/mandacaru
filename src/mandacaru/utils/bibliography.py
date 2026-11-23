@@ -25,8 +25,9 @@ Vaquero-Sabater 2025, Van Dyke 2024, Shkolnikov 2021, Seki 2020, Singh 2025,
 Li 2025) was taken from the PDF's own metadata and title page, in the owner's
 ``~/Dropbox/2.Library/.../ADAPT-VQE/``.  Every other entry that carries a DOI was
 compared, field by field (authors, title, journal, volume, first page, year),
-with the Crossref record of that DOI on 2026-11-10; the preprints without a
-journal record (Bravyi 2017, Kitaev 1995) with their arXiv listing.
+with the Crossref record of that DOI on 2026-11-10 (the four Berry-phase entries,
+Vanderbilt 2000 and Gonze 1997 on 2026-11-22); the preprints without a journal
+record (Bravyi 2017, Kitaev 1995) with their arXiv listing.
 What is still ``verified=False`` (see ``UNVERIFIED``) has no DOI to compare (a
 book, a proceedings volume, a paper of 1912), carries a truncated author list,
 or sits under a registry record that misspells an author; **check one before
@@ -263,7 +264,7 @@ _ALGORITHMS = [
          verified=True, topics=("polarization", "berry phase")),
     _ref("Berry1984", """
 @article{Berry1984,
-  author  = {Berry, Michael V.},
+  author  = {Berry, Michael Victor},
   title   = {Quantal phase factors accompanying adiabatic changes},
   journal = {Proc. R. Soc. Lond. A},
   volume  = {392},
@@ -271,7 +272,7 @@ _ALGORITHMS = [
   year    = {1984},
   doi     = {10.1098/rspa.1984.0023}
 }""", "the geometric phase (get_berry_phase)",
-         verified=False, topics=("berry phase",)),
+         verified=True, topics=("berry phase",)),
     _ref("Yu2011", """
 @article{Yu2011,
   author  = {Yu, Rui and Qi, Xiao Liang and Bernevig, Andrei and Fang, Zhong and
@@ -379,7 +380,7 @@ _ALGORITHMS = [
   year    = {2005},
   doi     = {10.1143/JPSJ.74.1674}
 }""", "the lattice Berry curvature and Chern number (get_berry_curvature, "
-         "get_chern_number)", verified=False, topics=("berry phase", "chern number")),
+         "get_chern_number)", verified=True, topics=("berry phase", "chern number")),
     _ref("Thouless1982", """
 @article{Thouless1982,
   author  = {Thouless, D. J. and Kohmoto, M. and Nightingale, M. P. and
@@ -392,7 +393,7 @@ _ALGORITHMS = [
   doi     = {10.1103/PhysRevLett.49.405}
 }""", "the quantized Hall conductivity of an insulator "
          "(get_anomalous_hall_conductivity)",
-         verified=False, topics=("berry phase", "anomalous hall")),
+         verified=True, topics=("berry phase", "anomalous hall")),
     _ref("Xiao2010", """
 @article{Xiao2010,
   author  = {Xiao, Di and Chang, Ming-Che and Niu, Qian},
@@ -404,10 +405,10 @@ _ALGORITHMS = [
   doi     = {10.1103/RevModPhys.82.1959}
 }""", "the Berry curvature and its Hall conductivity, the sign convention "
          "(get_berry_curvature, get_anomalous_hall_conductivity)",
-         verified=False, topics=("berry phase", "anomalous hall")),
+         verified=True, topics=("berry phase", "anomalous hall")),
     _ref("Vanderbilt2000", """
 @article{Vanderbilt2000,
-  author  = {Vanderbilt, David},
+  author  = {Vanderbilt, D.},
   title   = {Berry-phase theory of proper piezoelectric response},
   journal = {J. Phys. Chem. Solids},
   volume  = {61},
@@ -415,7 +416,7 @@ _ALGORITHMS = [
   year    = {2000},
   doi     = {10.1016/S0022-3697(99)00273-5}
 }""", "the proper piezoelectric tensor (get_piezoelectric_tensor)",
-         verified=False, topics=("polarization", "piezoelectric")),
+         verified=True, topics=("polarization", "piezoelectric")),
     _ref("Gonze1997", """
 @article{Gonze1997,
   author  = {Gonze, Xavier and Lee, Changyol},
@@ -426,7 +427,7 @@ _ALGORITHMS = [
   year    = {1997},
   doi     = {10.1103/PhysRevB.55.10355}
 }""", "Born effective charges, force constants and relaxed-ion internal-strain response (get_born_effective_charges, get_piezoelectric_tensor)",
-         verified=False, topics=("polarization", "born charges")),
+         verified=True, topics=("polarization", "born charges")),
     _ref("Souza2002", """
 @article{Souza2002,
   author  = {Souza, Ivo and {\\'I}{\\~n}iguez, Jorge and Vanderbilt, David},

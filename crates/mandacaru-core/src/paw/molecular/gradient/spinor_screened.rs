@@ -23,6 +23,7 @@
 use super::{compensation, projections, Contribution, Occupied};
 use crate::{
     math::fft::Poisson,
+    models::noncollinear::principal_axis,
     molecular::MolecularIntegrals,
     paw::molecular::{invalid, Setup},
     quantum::C64,
@@ -315,6 +316,37 @@ impl Setup {
         // Its non-collinear polarization: `O^a = dP/dQ^a` of the sphere's Pauli components,
         // lifted to the spin blocks `H_uu = O^0 + O^3`, `H_dd = O^0 - O^3`, `H_ud = O^1 - i O^2`,
         // `H_du = O^1 + i O^2`, and `pi_is = -2 sum_t H_st x_it`.
+        //
+        // The spheres take the molecule's one spin axis, the grid's own (`principal_axis` of the
+        // state's magnetization on the grid): its response runs through the grid potentials
+        // (`models::noncollinear::Rotated::add_axis_pull`), so only the explicit part is here.
+        let axis = {
+            let core = integrals
+                .corrections
+                .as_ref()
+                .and_then(|c| c.dft.as_ref())
+                .map(|paw| paw.core.as_slice());
+            let mut s = DMatrix::<f64>::zeros(3, 3);
+            let mut charge = 0.;
+            for k in 0..n {
+                let (mut moment, mut total) = ([0.; 3], core.map_or(0., |c| c[k]));
+                for i in 0..count {
+                    let (up, down) = (wave(i, 0, k), wave(i, 1, k));
+                    let cross = up.conj() * down;
+                    total += up.norm_sqr() + down.norm_sqr();
+                    moment[0] += 2. * cross.re;
+                    moment[1] += 2. * cross.im;
+                    moment[2] += up.norm_sqr() - down.norm_sqr();
+                }
+                for a in 0..3 {
+                    for b in 0..3 {
+                        s[(a, b)] += moment[a] * moment[b];
+                    }
+                }
+                charge += total.max(0.).powi(2);
+            }
+            principal_axis(s, charge)?.direction()
+        };
         let mut polarization = Vec::new();
         for (atom, &species) in self.atoms.iter().enumerate() {
             let xa = &x[atom];
@@ -335,7 +367,9 @@ impl Setup {
                 ((&gamma[0][1] - &gamma[1][0]) * i).map(|v| v.re),
                 (&gamma[0][0] - &gamma[1][1]).map(|v| v.re),
             ];
-            let terms = atoms[species].polarization.evaluate_vector(ctx, &pauli)?;
+            let terms = atoms[species]
+                .polarization
+                .evaluate_vector_about_axis(ctx, &pauli, axis)?;
             let [o0, o1, o2, o3] = terms.operators.map(|o| complex(&sym(&o)));
             let h = [[&o0 + &o3, &o1 - &o2 * i], [&o1 + &o2 * i, &o0 - &o3]];
             polarization.push(

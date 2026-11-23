@@ -7,6 +7,30 @@
 //! The potentials `v_up/dn` return in the Pauli channels as `v_0 = (v_up + v_dn) / 2` and
 //! `v_a = (v_up - v_dn) / 2 m_hat_a`.
 //!
+//! A gradient functional of the molecular engine ([`rotate_about_axis`]) takes one spin axis `u` for
+//! the whole molecule instead: `n_up/dn = (n +- u . m) / 2`, `u` the principal axis of
+//! `S = sum_x m(x) m(x)^T`. The local frame has a cone at every node of `m`: `grad |m|` is
+//! differentiated numerically on the grid, so each node where a collinear state's magnetization
+//! changes sign is a ridge of the energy, and a spin-orbit state, whose transverse magnetization
+//! is small but not zero, a narrow crease of curvature `1 / |m_perp|` (RD3.17b: the Au-Be HSE06 SCF
+//! stalled at `(1 - D) F D` of 3e-4). The signed projection on one axis is the unrestricted
+//! functional for every collinear state, one turned in spin space included (RD3.17c: the embedded
+//! unrestricted state has the unrestricted energy and gradient to round-off), and a smooth
+//! function of the density; the transverse magnetization of a canted state enters only through
+//! the axis. The axis's own response (`dE/du . du`, `du = R dS u`, `R` the resolvent of `S` on the
+//! plane perpendicular to `u`, [`SpinAxis::resolvent`]) is in the Pauli potentials, so they stay
+//! the derivative of the energy; so is the response of every energy term outside the grid that
+//! reads `u` (the screened hybrid's spheres, [`Rotated::add_axis_pull`]), as ONE response for the
+//! whole energy.
+//!
+//! One axis is exact for a molecule whose magnetization points one way up to the spin-orbit tilt,
+//! and an approximation, by the transverse magnetization it drops, for a noncollinear one (a
+//! triangle of moments at 120 degrees, which the local frame described). [`AxisScope`] measures
+//! it (the off-axis fraction `f` and the relative gap `g` of the eigenvalues of `S`); nothing
+//! refuses a state, the frame being replaced for noncollinear states (RD3.24, DECISIONS
+//! 2026-11-22). LDA, whose energy is even and smooth in `|m|`, keeps the local frame; a crystal
+//! and a meta-GGA keep it too.
+//!
 //! A meta-GGA (MG-F8) takes its frame `u` from the magnetization AND the spin kinetic density:
 //! `u` is the leading eigenvector of `M = zeta zeta^T + eta eta^T`, with the relative
 //! polarizations `zeta = m / n` and `eta = tau_vec / tau_0`, and every spin-odd variable is
@@ -56,6 +80,91 @@ pub struct Rotated {
     pub tau: Option<Buffer<f64>>,
     /// A meta-GGA's frame per point, `[point][u, u_2, l_1, l_2]` (module docs).
     frames: Option<Buffer<f64>>,
+    /// The spin axis of a gradient functional ([`rotate_about_axis`]), in place of the local frame.
+    axis: Option<SpinAxis>,
+}
+
+/// The one spin axis of a molecule and the rest of the principal frame of its magnetization.
+pub(crate) struct SpinAxis {
+    /// The unit axis, zero for a molecule without a magnetization.
+    u: [f64; 3],
+    /// `(l_1 - l_j, v_j)` of the two transverse principal axes, the gap floored against a meeting
+    /// of the leading eigenvalues (a guard of the iterates: an unreachable guard of the
+    /// iterates); empty without an axis.
+    transverse: Vec<(f64, [f64; 3])>,
+    /// `dE/du` of the energy terms outside the grid functional that read `u` (the spheres'
+    /// polarization), per unit of grid volume weight: `unrotate` folds it into the one axis
+    /// response, so the Pauli potentials stay the derivative of the whole energy.
+    pull: [f64; 3],
+    scope: Option<AxisScope>,
+}
+
+impl SpinAxis {
+    /// The unit axis (zero for an unpolarized state).
+    pub(crate) fn direction(&self) -> [f64; 3] {
+        self.u
+    }
+
+    /// `R = sum_j v_j v_j^T / (l_1 - l_j)` over the two transverse principal axes: the
+    /// pseudo-inverse of `l_1 - S` on the plane perpendicular to `u`, with `du = R dS u` the
+    /// response of the axis to a change `dS` of `S` (zero without an axis).
+    pub(crate) fn resolvent(&self) -> [[f64; 3]; 3] {
+        let mut r = [[0.; 3]; 3];
+        for (gap, v) in &self.transverse {
+            for a in 0..3 {
+                for b in 0..3 {
+                    r[a][b] += v[a] * v[b] / gap;
+                }
+            }
+        }
+        r
+    }
+}
+
+/// How well one spin axis describes the magnetization of a state, measured on the eigenvalues
+/// `l_1 >= l_2 >= l_3` of `S = sum_x m(x) m(x)^T`: the off-axis fraction `f = 1 - l_1 / tr S` (the
+/// share of the squared magnetization off the principal axis: 0 for a collinear state, 1/2 for a
+/// planar triangle of moments, 2/3 for an isotropic one) and the relative gap
+/// `g = (l_1 - l_2) / l_1` (the axis is defined where it is not zero). Reported, not enforced:
+/// the frame is replaced for noncollinear states (RD3.24).
+#[derive(Clone, Copy, Debug)]
+pub struct AxisScope {
+    pub off_axis: f64,
+    pub gap: f64,
+    /// `sqrt(tr S / sum_x n^2)`: the rms magnetization over the rms charge.
+    pub polarization: f64,
+}
+
+impl Rotated {
+    /// The spin axis of a [`rotate_about_axis`] frame (zero for an unpolarized state), `None` for a
+    /// local frame.
+    pub fn spin_axis(&self) -> Option<[f64; 3]> {
+        self.axis.as_ref().map(|a| a.u)
+    }
+
+    /// The principal frame of a [`rotate_about_axis`] frame, `None` for a local frame.
+    pub(crate) fn spin_frame(&self) -> Option<&SpinAxis> {
+        self.axis.as_ref()
+    }
+
+    /// The scope of a [`rotate_about_axis`] frame; `None` for a local frame and for a state
+    /// without a magnetization.
+    pub fn axis_scope(&self) -> Option<AxisScope> {
+        self.axis.as_ref().and_then(|a| a.scope)
+    }
+
+    /// Adds `gradient`, the derivative `dE/du` of an energy term outside the grid functional
+    /// that reads the axis, divided by the grid's volume element, to the axis response of
+    /// [`unrotate`].
+    pub(crate) fn add_axis_pull(&mut self, gradient: [f64; 3]) -> Result<()> {
+        let Some(axis) = self.axis.as_mut() else {
+            return Err(invalid("only a spin-axis frame has an axis to pull"));
+        };
+        for (slot, g) in axis.pull.iter_mut().zip(gradient) {
+            *slot += g;
+        }
+        Ok(())
+    }
 }
 
 /// The polarizations `(zeta, eta)` of point `k` and the scales they divide by.
@@ -206,6 +315,7 @@ pub fn rotate(
             norms,
             tau: None,
             frames: None,
+            axis: None,
         });
     };
     if t.iter().any(|v| !v.is_finite()) {
@@ -230,6 +340,80 @@ pub fn rotate(
         norms,
         tau: Some(out),
         frames: Some(frames),
+        axis: None,
+    })
+}
+
+/// Rotates `fields` (`4 x points`: `n, m_x, m_y, m_z`) onto the one spin axis of the molecule
+/// (module docs): `(n +- u . m) / 2`, `u` the leading eigenvector of `S = sum_x m m^T`, zero when
+/// the rms magnetization is at most [`NORM_FLOOR`] of the rms charge (a Kramers-unpolarized state).
+pub fn rotate_about_axis(ctx: &Context, points: usize, fields: &[f64]) -> Result<Rotated> {
+    let n = points;
+    if fields.len() != 4 * n || fields.iter().any(|v| !v.is_finite()) {
+        return Err(invalid(
+            "a spinor state needs charge and three finite magnetization fields",
+        ));
+    }
+    let mut s = DMatrix::<f64>::zeros(3, 3);
+    let mut charge = 0.;
+    let mut norms = ctx.allocate::<f64>(n)?;
+    for k in 0..n {
+        for a in 0..3 {
+            for b in 0..3 {
+                s[(a, b)] += fields[(a + 1) * n + k] * fields[(b + 1) * n + k];
+            }
+        }
+        charge += fields[k].max(0.).powi(2);
+        norms.as_mut_slice()[k] = (1..4)
+            .map(|a| fields[a * n + k].powi(2))
+            .sum::<f64>()
+            .sqrt();
+    }
+    let axis = principal_axis(s, charge)?;
+    let mut densities = ctx.allocate::<f64>(2 * n)?;
+    for k in 0..n {
+        let spin = (0..3)
+            .map(|a| axis.u[a] * fields[(a + 1) * n + k])
+            .sum::<f64>();
+        densities.as_mut_slice()[k] = 0.5 * (fields[k] + spin);
+        densities.as_mut_slice()[n + k] = 0.5 * (fields[k] - spin);
+    }
+    Ok(Rotated {
+        densities,
+        norms,
+        tau: None,
+        frames: None,
+        axis: Some(axis),
+    })
+}
+
+/// The principal axis of `s = sum_x m m^T` of a state with `charge = sum_x max(n, 0)^2`: the one
+/// definition of the axis, shared by the grid frame and by the spheres' force. Zero when the rms
+/// magnetization is at most [`NORM_FLOOR`] of the rms charge.
+pub(crate) fn principal_axis(s: DMatrix<f64>, charge: f64) -> Result<SpinAxis> {
+    let trace = s.trace();
+    let (values, vectors) = crate::math::linalg::real_eigen(s)?;
+    let first = values[2];
+    if first <= NORM_FLOOR * NORM_FLOOR * charge {
+        return Ok(SpinAxis {
+            u: [0.; 3],
+            transverse: Vec::new(),
+            pull: [0.; 3],
+            scope: None,
+        });
+    }
+    let column = |j: usize| -> [f64; 3] { std::array::from_fn(|a| vectors[(a, j)]) };
+    Ok(SpinAxis {
+        u: column(2),
+        transverse: (0..2)
+            .map(|j| ((first - values[j]).max(1e-12 * first), column(j)))
+            .collect(),
+        pull: [0.; 3],
+        scope: Some(AxisScope {
+            off_axis: 1. - first / trace,
+            gap: (first - values[1]) / first,
+            polarization: (trace / charge).sqrt(),
+        }),
     })
 }
 
@@ -248,6 +432,12 @@ pub fn unrotate(
     let n = points;
     if potential.len() != 2 * n || kinetic.is_some_and(|v| v.len() != 2 * n) {
         return Err(invalid("frame potentials are two blocks of the grid"));
+    }
+    if let Some(axis) = rotated.axis.as_ref() {
+        if kinetic.is_some() || tau.is_some() {
+            return Err(invalid("the spin-axis frame has no kinetic density"));
+        }
+        return Ok((unrotate_about_axis(ctx, n, fields, axis, potential)?, None));
     }
     let mut out = ctx.allocate::<f64>(4 * n)?;
     let mut kinetic_out = match (kinetic, tau) {
@@ -307,6 +497,40 @@ pub fn unrotate(
     Ok((out, kinetic_out))
 }
 
+/// The Pauli-channel potentials (`4 x points`) of the frame potentials `potential` on a spin axis:
+/// `v_0 = (v_up + v_dn) / 2` and `v_a = w u_a` with `w = (v_up - v_dn) / 2` at fixed axis, plus the
+/// axis's response (module docs): `dE/du = sum_x w m` and `dE = sum_j (dE/du . v_j) (v_j^T dS u) /
+/// gap_j`, `v_j^T dS u = sum_x [(v_j . dm)(m . u) + (v_j . m)(dm . u)]`.
+fn unrotate_about_axis(
+    ctx: &Context,
+    n: usize,
+    fields: &[f64],
+    axis: &SpinAxis,
+    potential: &[f64],
+) -> Result<Buffer<f64>> {
+    let mut out = ctx.allocate::<f64>(4 * n)?;
+    let mut toward = axis.pull;
+    for k in 0..n {
+        let spin = 0.5 * (potential[k] - potential[n + k]);
+        out.as_mut_slice()[k] = 0.5 * (potential[k] + potential[n + k]);
+        for a in 0..3 {
+            out.as_mut_slice()[(a + 1) * n + k] = spin * axis.u[a];
+            toward[a] += spin * fields[(a + 1) * n + k];
+        }
+    }
+    for (gap, v) in &axis.transverse {
+        let c = dot(&toward, v) / gap;
+        for k in 0..n {
+            let m: [f64; 3] = std::array::from_fn(|a| fields[(a + 1) * n + k]);
+            let (along, across) = (dot(&axis.u, &m), dot(v, &m));
+            for a in 0..3 {
+                out.as_mut_slice()[(a + 1) * n + k] += c * (along * v[a] + across * axis.u[a]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The frame density gradients of a semilocal functional given the Pauli-channel gradients
 /// `gradients` (`[channel][axis][point]`, `4 x 3 x points`): `grad n_up/dn = (grad n +- m_hat .
 /// grad m) / 2` per axis (`[spin][axis][point]`, `2 x 3 x points`), where `m_hat . grad m =
@@ -322,6 +546,11 @@ pub fn rotate_gradients(
     gradients: &[f64],
 ) -> Result<Buffer<f64>> {
     let n = points;
+    if rotated.axis.is_some() {
+        return Err(invalid(
+            "the spin-axis frame takes its gradients from the grid derivative of the frame densities",
+        ));
+    }
     if fields.len() != 4 * n || gradients.len() != 12 * n {
         return Err(invalid(
             "frame gradients need four fields and their three derivatives each",
@@ -373,6 +602,11 @@ pub fn unrotate_gradients(
     kinetic: Option<(&[f64], &mut [f64])>,
 ) -> Result<Buffer<f64>> {
     let n = points;
+    if rotated.axis.is_some() {
+        return Err(invalid(
+            "the spin-axis frame takes its gradients from the grid derivative of the frame densities",
+        ));
+    }
     if fields.len() != 4 * n
         || gradients.len() != 12 * n
         || flux.len() != 6 * n

@@ -331,16 +331,13 @@ class CalculationResult:
             index, energy, gradient, steps, evaluations, success, message, count = row
             error = errors[position] if position < len(errors) else None
             metrics = None
-            if self._profile is True or (
-                self._profile is None and self._problem.num_qubits <= 12
-            ):
-                metrics = SolverView(
-                    self._problem, {"indices": self._raw["indices"][:count]}, None, True
-                ).metrics
+            if self._profile is True or (self._profile is None and self._problem.num_qubits <= 12):
+                metrics = SolverView(self._problem, {"indices": self._raw["indices"][:count]}, None, True).metrics
             label = labels[index]
             output.append(
                 SimpleNamespace(
                     operator_label=label,
+                    pool_index=index,
                     operator_kind=label.split("(")[0],
                     max_gradient=gradient,
                     energy=self._in_unit(energy),
@@ -497,7 +494,8 @@ class CalculationResult:
         return {"gamma": gamma, "model": self.hamiltonian}
 
     def _molecular_observables(self, *, state=0, **options):
-        return self._reference.observables(**self._molecular_gamma(state=state), **options)
+        gamma = self._molecular_gamma(state=state)  # its refusals come before the reference lookup
+        return self._reference.observables(**gamma, **options)
 
     def _native_grid(self, grid):
         from . import _native

@@ -125,11 +125,10 @@ def crystal_electrons(driver, result, crystal):
     Particle counts per spin are not written: a crystal's occupations are smeared, its
     moment need not be an integer, and the moment is the SCF's result, not the posing.
     """
-    points = len(result._raw["weights"])
     return {
         "grid spacing": f"{driver._grid_spacing:g} Angstrom (requested)",
         "grid points": grid_text(crystal.grid),
-        "k-points": f"{kpoints_text(driver)}, {points} in the calculation",
+        "k-points": f"{kpoints_text(driver)}, {len(result._raw['weights'])} in the calculation",
         "charge": str(driver._charge),
         "spin-polarized": str(result._raw["n_spins"] == 2),
         "spin-orbit (spinor)": str(result._raw["spinor"]),
@@ -159,8 +158,7 @@ def crystal_scf_setup(driver, result):
 
 def symmetry(driver, result, geometry):
     """The ``[SYMMETRY]`` block: material point/space group, magnetic Shubnikov group, and spin-orbit double group."""
-    crystal = getattr(result, "_crystal", None)
-    crystal_sym = getattr(crystal, "symmetry", None)
+    crystal_sym = getattr(getattr(result, "_crystal", None), "symmetry", None)
     return _native.symmetry_log_fields(
         np.ascontiguousarray(geometry.positions, dtype=float), np.ascontiguousarray(geometry.numbers, dtype=np.int64),
         units=geometry.units, cell=np.ascontiguousarray(geometry.cell, dtype=float), pbc=list(geometry.pbc),
@@ -391,10 +389,9 @@ def search_summary(result):
     ``optimal_energy`` when the best ansatz came earlier (or when ``length_penalty``
     made a shorter one the optimum). ``acceptance_by_move`` is accepted over proposed.
     """
-    unit = result.energy_unit
     moves = ", ".join(f"{name} {taken}/{tried}"
                       for name, (taken, tried) in result.acceptance_by_move.items())
-    fields = {f"final_energy_{unit}": f"{result.final_energy:.10f}",
+    fields = {f"final_energy_{result.energy_unit}": f"{result.final_energy:.10f}",
               "acceptance_by_move": moves,
               "num_architectures": result.num_architectures}
     if result.replica_swaps is not None:

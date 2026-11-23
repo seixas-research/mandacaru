@@ -7,6 +7,7 @@ use super::{
 use crate::math::fft::Poisson;
 use crate::math::gemm::{self, MatrixMut, MatrixRef};
 use crate::math::storage::{with_rows, RealSamples, SampleBlocks};
+use crate::models::hubbard_request::{check_scope, Use};
 use crate::models::xc;
 use crate::{product, quantum::C64, Buffer, Result};
 use nalgebra::DMatrix;
@@ -667,17 +668,14 @@ fn evaluate_with_options(
     include_hubbard: bool,
 ) -> Result<Evaluation> {
     let ctx = &integrals.context;
-    if include_hubbard
-        && integrals
-            .corrections
-            .as_ref()
-            .is_some_and(|c| c.hubbard.is_some())
-    {
-        let precision = match integrals.precision() {
-            crate::math::storage::Precision::Float64 => "float64",
-            crate::math::storage::Precision::Float32 => "float32",
+    if include_hubbard {
+        // The complex-density builder is the real-time path (a +U shell's complex occupations).
+        let scope = if complex_density {
+            Use::RealTime
+        } else {
+            Use::MolecularScf
         };
-        crate::models::hubbard_request::check_scope(name, precision)?;
+        integrals.require_hubbard_scope(name, scope)?;
     }
     let m = integrals.m();
     let n = integrals.grid.index.points();
@@ -1088,6 +1086,22 @@ pub(super) struct Screening {
     pub(super) one_center_factors: usize,
 }
 impl MolecularIntegrals {
+    /// Refuses the `hubbard_u` request of these integrals, if there is one, when the consumer
+    /// `scope` does not take it with `functional` (`models::hubbard_request::check_scope`).
+    pub(super) fn require_hubbard_scope(&self, functional: &str, scope: Use) -> Result<()> {
+        if self
+            .corrections
+            .as_ref()
+            .is_some_and(|c| c.hubbard.is_some())
+        {
+            let precision = match self.precision() {
+                crate::math::storage::Precision::Float64 => "float64",
+                crate::math::storage::Precision::Float32 => "float32",
+            };
+            check_scope(functional, precision, scope)?;
+        }
+        Ok(())
+    }
     /// The screened exact exchange of `name`, or `None` for a semilocal functional.
     /// On PAW-LCAO the pair integrals carry the compensation charges and the
     /// one-center tensor under the screened kernel, never the bare one.
@@ -1172,17 +1186,7 @@ impl MolecularIntegrals {
     /// hybrid's exact exchange and its PAW spheres' terms are included.
     pub fn kohn_sham_energy(&self, functional: &str, d: &[Matrix]) -> Result<f64> {
         let definition = crate::models::functional(functional)?;
-        if self
-            .corrections
-            .as_ref()
-            .is_some_and(|c| c.hubbard.is_some())
-        {
-            let precision = match self.precision() {
-                crate::math::storage::Precision::Float64 => "float64",
-                crate::math::storage::Precision::Float32 => "float32",
-            };
-            crate::models::hubbard_request::check_scope(functional, precision)?;
-        }
+        self.require_hubbard_scope(functional, Use::MolecularScf)?;
         let m = self.m();
         if d.is_empty() || d.len() > 2 || d.iter().any(|d| d.shape() != (m, m)) {
             return Err(invalid("Kohn-Sham energy needs one or two spin densities"));
@@ -1512,17 +1516,7 @@ impl MolecularIntegrals {
             ));
         }
         let definition = crate::models::functional(functional)?;
-        if self
-            .corrections
-            .as_ref()
-            .is_some_and(|c| c.hubbard.is_some())
-        {
-            let precision = match self.precision() {
-                crate::math::storage::Precision::Float64 => "float64",
-                crate::math::storage::Precision::Float32 => "float32",
-            };
-            crate::models::hubbard_request::check_scope(functional, precision)?;
-        }
+        self.require_hubbard_scope(functional, Use::MolecularScf)?;
         self.context.run(|| {
             let m = self.m();
             let ctx = &self.context;

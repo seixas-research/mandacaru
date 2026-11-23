@@ -22,9 +22,13 @@
 //! which carry the current through the shell. A meta-GGA (r2SCAN) sees the gauge-invariant
 //! kinetic density `tau~ = tau - |j|^2 / (2 n)` of the complex orbitals, with its current-density
 //! Fock term (`dft::evaluate_with`, owner decision Q19a), the same functional whose second
-//! derivative the amended linear-response kernel is. The run refuses what it cannot do: nonlocal
-//! correlation, fractional occupations, a spinor reference and float32, and a step above the
-//! scheme's `dt W` bound.
+//! derivative the amended linear-response kernel is. The run refuses what it cannot do: a periodic
+//! supercell, float32, an unconverged reference, fractional occupations, a state that is not
+//! aufbau, nonlocal correlation, and a step above the scheme's `dt W` bound. A spinor (`ghf`)
+//! reference runs under the same checks, with the density kick and an `lda` or `pbe` functional
+//! (with or without +U); a spin kick, a hybrid and a meta-GGA are refused for it. In the velocity
+//! gauge the spinor's momentum is the scalar `P` on both spin blocks, as for a scalar PAW
+//! molecule; the spin-orbit term is not given its own `A` dependence.
 mod fock;
 
 use crate::math::propagator::{evolve, Channel, Options, Propagator, Scheme};
@@ -229,7 +233,6 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
                  hubbard_u), not xc='{name}'"
             ));
         }
-        return Ok(());
     }
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Err(invalid(
@@ -262,6 +265,7 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
                  implemented"
             ));
         }
+        integrals.require_hubbard_scope(name, crate::models::hubbard_request::Use::RealTime)?;
     }
     Ok(())
 }
@@ -447,11 +451,6 @@ pub fn propagate(
         return Err(invalid(
             "a spin kick splits collinear alpha/beta channels; a spinor reference takes kick='density'",
         ));
-    }
-    if spinor && request.gauge == Gauge::Velocity {
-        // Note: on a spinor molecule, [V_SO, r] is zero only on-site for exact spherical shells;
-        // length gauge is recommended when spin_orbit coupling is large. We allow velocity with
-        // kinetic P on both spin blocks consistently with molecular PAW.
     }
     if !spinor && !unrestricted && reference.particles[0] != reference.particles[1] {
         return Err(invalid(

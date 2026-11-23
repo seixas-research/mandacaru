@@ -226,11 +226,11 @@ impl Request {
         Ok(Self { entries })
     }
 
-    /// Refuses the combinations the engine does not implement: a screened hybrid functional
-    /// (the on-site correction has no exchange operator to share with it) and a precision other
-    /// than float64 (unvalidated).
+    /// Refuses what a crystal's SCF does not take ([`Use::CrystalScf`]): a precision other than
+    /// float64 (unvalidated). A screened hybrid takes the +U layer here; the crystals of a hybrid
+    /// that the arm leaves out are refused by [`check_crystal_case`], which needs the crystal.
     pub fn require_scope(&self, xc: &str, precision: &str) -> Result<()> {
-        check_scope(xc, precision)
+        check_scope(xc, precision, Use::CrystalScf)
     }
 
     /// The form of the calculation (the entries agree).
@@ -244,18 +244,148 @@ impl Request {
     }
 }
 
-/// Refuses DFT+U combinations outside the engine's supported scope (a screened hybrid functional
-/// or a precision other than `float64`).
-pub fn check_scope(xc: &str, precision: &str) -> Result<()> {
-    if functional(xc).is_ok_and(|f| f.screened_exchange.is_some()) {
-        return Err(Error::Unsupported(format!(
-            "hubbard_u with the hybrid functional '{xc}': DFT+U is implemented for \
-             semilocal functionals only"
-        )));
+/// The consumer that asks whether a `hubbard_u` request is in scope: the one table of the scope.
+/// A screened hybrid composes with the +U layer (`E = E_hybrid[D] + E_U[n(D)]`, the +U functional
+/// of the hybrid's own density matrices) only where this table lifts it; every other consumer
+/// refuses it by name, so a lifted guard never runs a consumer ungated. An arm flips in the
+/// change whose gates pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// The molecular SCF and the energy and Fock of a given density matrix.
+    MolecularScf,
+    /// The analytic force of a molecule.
+    MolecularForce,
+    /// The SCF of a crystal.
+    CrystalScf,
+    /// The analytic forces of a crystal.
+    CrystalForce,
+    /// The analytic stress of a crystal.
+    CrystalStress,
+    /// Bands, Berry-phase and Wannier-sampling frames rebuilt from a converged crystal.
+    Postprocess,
+    /// Two-component (spinor) calculations.
+    Spinor,
+    /// The linear response of the shell occupations (`hubbard_response`).
+    Response,
+    /// Molecular excited states and their gradients.
+    Excitation,
+    /// Molecular real-time propagation.
+    RealTime,
+    /// Wannier functions and cRPA downfolding.
+    Wannier,
+}
+
+impl Use {
+    /// Every consumer of the table.
+    pub const ALL: [Use; 11] = [
+        Use::MolecularScf,
+        Use::MolecularForce,
+        Use::CrystalScf,
+        Use::CrystalForce,
+        Use::CrystalStress,
+        Use::Postprocess,
+        Use::Spinor,
+        Use::Response,
+        Use::Excitation,
+        Use::RealTime,
+        Use::Wannier,
+    ];
+
+    /// How a refusal names the consumer.
+    pub fn name(self) -> &'static str {
+        match self {
+            Use::MolecularScf => "a molecular SCF",
+            Use::MolecularForce => "the molecular force",
+            Use::CrystalScf => "a crystal SCF",
+            Use::CrystalForce => "crystal forces",
+            Use::CrystalStress => "crystal stress",
+            Use::Postprocess => "crystal bands, Berry phase and Wannier sampling",
+            Use::Spinor => "a spinor (two-component) calculation",
+            Use::Response => {
+                "hubbard_response (a hybrid's exchange kernel responds, so chi^0 is not defined)"
+            }
+            Use::Excitation => "excited states (linear response and its gradients)",
+            Use::RealTime => "real-time propagation",
+            Use::Wannier => "Wannier functions and cRPA downfolding",
+        }
+    }
+
+    /// Whether a screened hybrid takes the +U layer for this consumer.
+    fn takes_hybrid(self) -> bool {
+        matches!(
+            self,
+            Use::MolecularScf
+                | Use::MolecularForce
+                | Use::CrystalScf
+                | Use::CrystalForce
+                | Use::CrystalStress
+                | Use::Postprocess
+        )
+    }
+}
+
+fn is_hybrid(xc: &str) -> bool {
+    functional(xc).is_ok_and(|f| f.screened_exchange.is_some())
+}
+
+/// The refusal of a screened hybrid for the consumer `what`.
+fn refuse_hybrid(xc: &str, what: &str) -> Error {
+    Error::Unsupported(format!(
+        "hubbard_u with the hybrid functional '{xc}' is not implemented for {what}"
+    ))
+}
+
+/// Refuses DFT+U combinations outside the engine's supported scope for the consumer `scope`: a
+/// screened hybrid functional where [`Use`] does not lift it, and a precision other than
+/// `float64`.
+pub fn check_scope(xc: &str, precision: &str, scope: Use) -> Result<()> {
+    if !scope.takes_hybrid() && is_hybrid(xc) {
+        return Err(refuse_hybrid(xc, scope.name()));
     }
     if precision != "float64" {
         return Err(invalid(
             "hubbard_u needs precision='float64' (single precision is unvalidated)",
+        ));
+    }
+    Ok(())
+}
+
+/// What a crystal is, as far as the scope of a hybrid + U crystal depends on it
+/// ([`check_crystal_case`]): the setup and the snapshot loader fill it from what each knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrystalCase {
+    /// Two-component (spinor) bands.
+    pub spinor: bool,
+    /// Collinear spin channels: 2 for a spin-polarized or magnetic cell.
+    pub spins: usize,
+    /// The k mesh is reduced by space-group operations beyond time reversal (the whole mesh and
+    /// its time-reversal half are not).
+    pub reduced_mesh: bool,
+}
+
+/// Refuses the crystals the hybrid arms of [`Use::CrystalScf`], [`Use::CrystalForce`] and
+/// [`Use::CrystalStress`] leave out, by name: a spinor ([`Use::Spinor`]), two spin channels and a
+/// mesh reduced beyond time reversal. Call it after [`check_scope`] with one of those uses, for a
+/// calculation that carries a `hubbard_u` request; a semilocal functional has no such case.
+pub fn check_crystal_case(xc: &str, case: CrystalCase) -> Result<()> {
+    if !is_hybrid(xc) {
+        return Ok(());
+    }
+    if case.spinor {
+        return Err(refuse_hybrid(xc, Use::Spinor.name()));
+    }
+    if case.spins != 1 {
+        return Err(refuse_hybrid(
+            xc,
+            "a crystal with two spin channels (a spin-polarized or antiferromagnetic cell): only \
+             the unpolarized crystal is gated",
+        ));
+    }
+    if case.reduced_mesh {
+        return Err(refuse_hybrid(
+            xc,
+            "a crystal whose k mesh the space-group operations reduce beyond time reversal \
+             (symmetry=False keeps the whole mesh or its time-reversal half)",
         ));
     }
     Ok(())

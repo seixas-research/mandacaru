@@ -16,7 +16,7 @@ use super::{
     search::{self, Mode, Options, Searched},
     spin_orbit_scale::{self, Scale},
 };
-use crate::models::{atom::Atom, xc_scheme::Variational};
+use crate::models::atom::Atom;
 use crate::paw::{
     diagnose::{self, reference::AeLogs, spectrum::ghost_levels, view::Smooth, Diagnosis},
     engine_spin_orbit, invalid,
@@ -155,9 +155,8 @@ pub fn build(
     // One reference atom per element: the search, and the check of the file it writes, share it.
     let atom = solve_reference(ctx, recipe).map_err(|e| Error::Search(search::Error::Failed(e)))?;
     let mut logs = AeLogs::new();
-    let mut searched =
-        search::search_with_atom_logged(ctx, recipe, options, &atom, &Variational, &mut logs)
-            .map_err(Error::Search)?;
+    let mut searched = search::search_with_atom_logged(ctx, recipe, options, &atom, &mut logs)
+        .map_err(Error::Search)?;
     let how = Release {
         format,
         stride,

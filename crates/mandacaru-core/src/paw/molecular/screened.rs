@@ -126,30 +126,36 @@ impl SpinTerms {
     }
 
     /// The non-collinear polarization energy of the spheres (see
-    /// [`crate::paw::screened_polarization`]'s `vector`) and its channel Fock matrices
-    /// `C O^a C^T` for the four real Pauli components `pauli` (`D_0 = D_uu + D_dd`, ...) of a
-    /// spinor density in the orthonormal frame. A collinear density gives [`Self::polarization`]
-    /// with `O^0 +- O^3` its spin matrices.
+    /// [`crate::paw::screened_polarization`]'s `vector`) in the molecule's one spin axis `u`, its
+    /// channel Fock matrices `C O^a C^T` at `u` held fixed, and `dP/du` summed over the spheres,
+    /// for the four real Pauli components `pauli` (`D_0 = D_uu + D_dd`, ...) of a spinor density
+    /// in the orthonormal frame. A collinear density along `u` gives [`Self::polarization`] with
+    /// `O^0 +- O^3` its spin matrices.
     pub fn vector_polarization(
         &self,
         ctx: &Context,
         pauli: &[DMatrix<f64>; 4],
-    ) -> Result<(f64, [DMatrix<f64>; 4])> {
+        u: [f64; 3],
+    ) -> Result<(f64, [DMatrix<f64>; 4], [f64; 3])> {
         let m = pauli[0].nrows();
         let mut energy = 0.;
+        let mut toward_axis = [0.; 3];
         let mut fock: [DMatrix<f64>; 4] = std::array::from_fn(|_| DMatrix::zeros(m, m));
         for (species, c) in &self.spheres {
             let projected: [DMatrix<f64>; 4] =
                 std::array::from_fn(|a| c.transpose() * &pauli[a] * c);
             let terms = self.atoms[*species]
                 .polarization
-                .evaluate_vector(ctx, &projected)?;
+                .evaluate_vector_about_axis(ctx, &projected, u)?;
             energy += terms.energy;
+            for (slot, d) in toward_axis.iter_mut().zip(terms.axis_derivative) {
+                *slot += d;
+            }
             for (f, o) in fock.iter_mut().zip(&terms.operators) {
                 *f += c * o * c.transpose();
             }
         }
-        Ok((energy, fock))
+        Ok((energy, fock, toward_axis))
     }
 
     /// The spheres' short-range semilocal exchange (all-electron minus smooth,

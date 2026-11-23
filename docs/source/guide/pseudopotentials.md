@@ -91,7 +91,10 @@ cannot represent, which would otherwise alias and make the energy depend on wher
 a nucleus sits between nodes. `"auto"` (or `True`) ties the cutoff to the grid
 spacing, a positive number is a kinetic-energy cutoff in eV, and `False` keeps
 the raw basis. Filtering changes the basis, so it changes the numbers; compare
-against `False` when you need the unfiltered result.
+against `False` when you need the unfiltered result. Keep it on for forces,
+relaxations and dynamics: the unfiltered basis has a net-force egg-box about 100
+times larger, and the measured size and the `grid_spacing` to use are in
+[the egg-box of a PAW-LCAO force](#forces-eggbox).
 
 (paw-lcao-diffuse)=
 ## Diffuse functions

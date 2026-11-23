@@ -24,24 +24,17 @@
 //! the report as `{"status": "refused", "cause": ...}` and the sweep goes on. The test ends by
 //! failing on the problems found, and on a refusal that is not one of [`DOCUMENTED_REFUSALS`].
 //!
-//! **The oracle atom is the atom the shipped files were made on**: the 368 files were generated
-//! with the atom-solver radial scheme (derivatives on subset nodes), so the sweep solves their
-//! reference atoms through that legacy seam (`reference_atom_with(.., &AtomSolver)`); the
-//! production scheme (variational, D-2b) would move the PBE atoms by the measured scheme
-//! difference (`PAW_MIGRATION_LOG.md`, XC-SW) and the stored defects of a PBE file would then be
-//! compared with a different atom. `MANDACARU_DIAGNOSE_SCHEME=variational` diagnoses the files
-//! against the production atom instead; every report line names its scheme, and the resume key
-//! includes it. The legacy atom of the heaviest PBE Dirac elements does not converge in the
-//! generator's 200 iterations (the legacy potential is not the derivative of an energy), so those
-//! files are refused by the legacy sweep and looked at by the variational one, labelled as such.
+//! **The oracle atom is the atom the library was made with**: the format-3 files are generated
+//! with the variational radial scheme (D-2b), so the sweep solves their reference atoms with
+//! the production routine. Every report line names its scheme (`SCHEME`) and the resume key
+//! includes it, so a line written under another scheme is diagnosed again.
 
 mod paw_diagnose_support;
 
-use mandacaru_core::models::xc_scheme::{AtomSolver, Variational, XcSource};
 use mandacaru_core::paw::diagnose::{
     ghosts::reference_offsets,
     kappa,
-    reference::{check_reference, reference_atom_with, AeLogs, AllElectron},
+    reference::{check_reference, reference_atom, AeLogs, AllElectron},
     Diagnosis,
 };
 use paw_diagnose_support::*;
@@ -94,8 +87,7 @@ fn done(path: &str) -> std::collections::HashSet<(String, String)> {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|v| matches!(v["status"].as_str(), Some("ok") | Some("refused")))
-        // a line written before the scheme was named is the atom-solver one (the only one then)
-        .filter(|v| v["scheme"].as_str().unwrap_or("atom-solver (legacy)") == scheme().0)
+        .filter(|v| v["scheme"].as_str() == Some(SCHEME))
         .filter_map(|v| {
             Some((
                 v["set"].as_str()?.to_string(),
@@ -113,28 +105,20 @@ const DOCUMENTED_REFUSALS: &[(&str, &str, &str)] = &[];
 fn refused(set: &str, element: &str, stage: &str, cause: impl std::fmt::Display) -> Outcome {
     let cause = format!("{cause}");
     Outcome {
-        line: json!({"set": set, "element": element, "status": "refused", "scheme": scheme().0, "stage": stage, "cause": cause}),
+        line: json!({"set": set, "element": element, "status": "refused", "scheme": SCHEME, "stage": stage, "cause": cause}),
         problems: Vec::new(),
         refusal: Some(format!("{set} {element}: {stage}: {cause}")),
     }
 }
 
-/// The scheme the sweep diagnoses against: the production variational one the format-3 library
-/// was made with, unless `MANDACARU_DIAGNOSE_SCHEME=legacy` asks for the legacy atom-solver.
-fn scheme() -> (&'static str, &'static dyn XcSource) {
-    match std::env::var("MANDACARU_DIAGNOSE_SCHEME").as_deref() {
-        Ok("variational") | Err(_) => ("variational", &Variational),
-        Ok("legacy") => ("atom-solver (legacy)", &AtomSolver),
-        Ok(other) => panic!("MANDACARU_DIAGNOSE_SCHEME is variational or legacy, not {other:?}"),
-    }
-}
+/// The radial scheme the sweep diagnoses against, the one the format-3 library was made with.
+const SCHEME: &str = "variational";
 
 fn diagnose_file(set: &str, element: &str, path: &std::path::Path) -> Outcome {
     let ctx = context();
-    let (scheme_name, scheme) = scheme();
     let ds = read(&ctx, path);
     let started = Instant::now();
-    let atom = match reference_atom_with(&ctx, &ds, scheme) {
+    let atom = match reference_atom(&ctx, &ds) {
         Ok(atom) => atom,
         Err(e) => return refused(set, element, "reference atom", e),
     };
@@ -201,7 +185,7 @@ fn diagnose_file(set: &str, element: &str, path: &std::path::Path) -> Outcome {
         }
     }
     let line = json!({
-        "set": set, "element": element, "status": "ok", "scheme": scheme_name,
+        "set": set, "element": element, "status": "ok", "scheme": SCHEME,
         // The keys the file did not carry (a writer older than the current schema): a stored
         // `defects` of such a file predates the checks the record now has.
         "defaults_applied": ds.defaults_applied,

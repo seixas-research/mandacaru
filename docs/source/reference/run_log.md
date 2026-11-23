@@ -153,6 +153,7 @@ The basis that ran, not the options that were typed. For an all-electron basis:
     name: HAO
     family: all-electron
     basis_functions: 2
+    s_min: 2.418e-01
     precision: float64
     functions:
         symbol  atoms  functions_per_atom
@@ -163,7 +164,13 @@ The basis that ran, not the options that were typed. For an all-electron basis:
 `options` follows `family` when the basis has options (`{virtual_orbitals: 1}`), as the
 native engine received them, defaults resolved. `basis_functions` is the number of
 basis functions of the whole system, and `functions` counts them per element.
-`precision` is the one place the storage precision is stated.
+`s_min` is the smallest eigenvalue of the overlap matrix of those functions on the grid (with the
+PAW overlap corrections, for a PAW-LCAO basis), the matrix whose inverse square root the
+Löwdin frame applies: near 1 for a basis that is well conditioned, small for one whose
+functions nearly repeat each other (diffuse shells of atoms that sit close together). The
+engine refuses a basis whose `s_min` is 1e-10 or below ("linearly dependent on this grid"), so
+a run that reaches this block always states a value above it. `precision` is the one place
+the storage precision is stated.
 
 A PAW-LCAO basis resolves what the options left alone: the defaults (confined by
 `energy_shift`, Fourier-filtered), the radii an `energy_shift` gives each orbital, and
@@ -185,6 +192,7 @@ the dataset files with the digest of their physics content (`content_sha256`).
     dataset_xc: LDA (atomic reference; the exact one-center Coulomb tensor and the frozen core's exchange)
     paw_dataset: lda-sr (/path/to/mandacaru-paw/lda-sr)
     basis_functions: 4
+    s_min: 1.123e-02
     precision: float64
     datasets:
         symbol  Z  Z_ion  l_max  r_cut_Bohr  source     content_sha256
@@ -207,9 +215,15 @@ it. It is the digest a saved crystal pins each dataset by ([the DFT guide](../gu
 `datasets` and `orbitals` come first and `functions` last; between them a Gaussian
 polarization shell adds `polarization_shells`, and diffuse shells add `diffuse_shells`
 and `diffuse_box` ([below](#run-log-basis-diffuse)). `orbitals`
-has one row per basis state and one per dataset channel without one; an
-unconfined orbital reads `unconfined` for its radius and has a shift of 0. With an
-unconfined basis (`energy_shift=None`) `energy_shift` reads `unconfined` and there is
+has one row per basis state and no other: a dataset channel that holds no state (the 2p of
+hydrogen) is not a basis function and has no row. `zetas` counts the zeta shells of the
+state; `polarization` counts the polarization shells the engine built and stands on the row
+of the state they are built from, the valence state one `l` below the lowest `l` of those
+shells (the `based_on_l` of `polarization_shells`): the 1s of hydrogen, and the 4s of calcium,
+whose p shell fills the `l` its valence leaves empty. Every other row reads 0. An orbital reads `unconfined` for its radius, with a
+shift of 0, only when the basis asked for it (`energy_shift=None`, or `None` for that
+element in a mapping). A mapping that names neither an element nor `"*"` raises, so an element
+is never unconfined by omission. With an unconfined basis (`energy_shift=None`) `energy_shift` reads `unconfined` and there is
 no `confinement_potential` line. `local_potential` and `dataset_xc` describe how the
 native engine integrates the local potential and the one-center terms.
 
@@ -449,7 +463,7 @@ Here `shots=500` and 13 measurement bases give 6,500 shots per growth step.
 The sample below and the iteration table after it are from runs with `pool="fermionic"`. The
 default pool of `adapt-vqe` is `ceo`, which prints `pool: ceo`, `pool_class: coupled exchange
 operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), and whose
-coupled-operator labels are too long for a row, so its `operator` column reads `pool[index]`.
+`operator` column holds the coupled-operator label (see the `ceo` rows below).
 
 ```text
 [OPTIMIZATION SETUP]
@@ -600,6 +614,17 @@ One row per accepted ADAPT-VQE operator (LiH, active space of two orbitals):
        3           19:00:13       -102.7807889875      -0.0000896075         0.110659          8         49         56         73    S(2->3)
 ```
 
+With `pool="ceo"` (the default) the same table names each coupled exchange operator by its
+full label, here for LiH (active space of two orbitals, no circuit profile):
+
+```text
+[ITERATIONS]
+    iter    time (HH:MM:SS)           energy (eV)            dE (eV)        |grad| (eV)        steps         1q       cnot      depth    operator
+    ---------------------------------------------------------------------------------------------------------------------------------------------
+       1           04:46:33        -20.1029440053      -0.3064998145           4.108134            4          -          -          -    CEO[o0,o1,o2,o3]{D(0,2->1,3)+D(0,3->1,2)}
+       2           04:46:33        -20.1411617359      -0.0382177306           0.868962            6          -          -          -    CEO[o2,o3]{S(2->3)}
+```
+
 | Column | Meaning |
 | --- | --- |
 | `iter` | Growth step. |
@@ -611,7 +636,7 @@ One row per accepted ADAPT-VQE operator (LiH, active space of two orbitals):
 | `\|grad\|` | Screening gradient of the operator that was chosen, converted to eV. The setup block states the same quantity in Ha/rad. |
 | `steps` | Parameter updates the optimizer took at this step. |
 | `1q`, `cnot`, `depth` | Gate counts and depth of the ansatz compiled after the step. |
-| `operator` | The label of the chosen operator, such as `D(0,2->1,3)` (a double) or `S(0->1)` (a single). A pool whose labels are too long to read prints `pool[index]` instead. |
+| `operator` | The label of the chosen operator, printed whole: `D(0,2->1,3)` (a double), `S(0->1)` (a single) or `CEO[o0,o1]{S(0->1)}` (a coupled exchange operator). A label over 80 characters (the widest built one is 53) or with control characters prints `pool[index]`, the operator's zero-based index in the pool. |
 
 The screening gradient of operator $A_k$ is $2\,\mathrm{Re}\langle\psi|\hat H A_k|\psi\rangle$,
 the quantity the [ADAPT-VQE theory page](../theory/adapt_vqe.md) derives; the table
@@ -1047,7 +1072,7 @@ owner.
 | --- | --- |
 | Program version, machine, Python and package versions | Banner |
 | Geometry, cell, periodicity | `[SYSTEM]` |
-| The basis that ran, its number of functions, the storage precision | `[BASIS]` |
+| The basis that ran, its number of functions, the smallest eigenvalue of its overlap (`s_min`), the storage precision | `[BASIS]` |
 | The diffuse shells that were built, and whether the cell holds them | `[BASIS]` (`diffuse_shells`, `diffuse_box`) |
 | Grid, mapping, particle numbers, orbitals and qubits of the register | `[ELECTRONS]` |
 | What the mean-field reference stops on, and its iterations | `[SCF SETUP]`, `[SCF ITERATIONS]` |

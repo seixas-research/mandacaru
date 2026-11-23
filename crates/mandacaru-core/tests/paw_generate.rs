@@ -4,7 +4,6 @@
 
 mod paw_generate_support;
 
-use mandacaru_core::models::xc_scheme::Variational;
 use mandacaru_core::paw::generate::reference::solve_reference;
 use mandacaru_core::paw::generate::{generate, generate_with_atom};
 use mandacaru_core::paw::record::PawDataset;
@@ -145,7 +144,7 @@ fn an_impossible_recipe_is_refused_by_name() {
     // An atom solved with another functional is not the reference of this recipe.
     let pbe = Recipe::for_dataset("O", "pbe", Treatment::Scalar).unwrap();
     let atom = solve_reference(&ctx, &pbe).unwrap();
-    let message = generate_with_atom(&ctx, &oxygen, &atom, &Variational)
+    let message = generate_with_atom(&ctx, &oxygen, &atom)
         .err()
         .expect("refused")
         .to_string();
@@ -153,7 +152,7 @@ fn an_impossible_recipe_is_refused_by_name() {
     drop(atom);
     let nonrelativistic = Recipe::for_dataset("O", "lda", Treatment::None).unwrap();
     let atom = solve_reference(&ctx, &nonrelativistic).unwrap();
-    let message = generate_with_atom(&ctx, &oxygen, &atom, &Variational)
+    let message = generate_with_atom(&ctx, &oxygen, &atom)
         .err()
         .expect("refused")
         .to_string();
@@ -198,14 +197,10 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
     let ctx = context();
     let base = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     let atom = solve_reference(&ctx, &base).unwrap();
-    let default = generate_with_atom(&ctx, &base, &atom, &Variational)
-        .unwrap()
-        .dataset;
+    let default = generate_with_atom(&ctx, &base, &atom).unwrap().dataset;
     let mut recipe = base.clone();
     recipe.nlcc = Nlcc::Radius(0.9);
-    let explicit = generate_with_atom(&ctx, &recipe, &atom, &Variational)
-        .unwrap()
-        .dataset;
+    let explicit = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
     assert!(explicit.nlcc.applied);
     // As the Python generator records it, the explicit radius is used and stored as given.
     assert_eq!(explicit.nlcc.r_nlcc, Some(0.9), "{:?}", explicit.nlcc);

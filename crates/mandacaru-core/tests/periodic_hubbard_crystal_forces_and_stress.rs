@@ -6,7 +6,7 @@ mod setup_shells_support;
 use mandacaru_core::{
     models::{
         hubbard::Form,
-        hubbard_request::Request,
+        hubbard_request::{Request, Use},
         hubbard_slater::Ratios,
         hubbard_spinor::{
             require_time_reversal_invariant, Layout as SpinorLayout, Occupation as SpinorOcc,
@@ -90,20 +90,49 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     data.crystal.hubbard.as_mut().unwrap().form = Form::Dudarev;
     data.crystal.spinor = false;
 
-    // 4. Active hubbard on hybrid crystal must be REFUSED
+    // 4. A hybrid crystal with its PAW spheres and an active table is ACCEPTED when it is the
+    //    unpolarized scalar one the hybrid arm of the scope covers (its numbers are gated in
+    //    `periodic_hubbard_hybrid_forces_and_stress.rs`) ...
+    let mut hybrid = Data::load("lih_hse06");
+    hybrid.crystal.hubbard = Some(Spec {
+        form: Form::Dudarev,
+        shells: vec![dummy_shell(0.1)],
+    });
+    assert!(hybrid.crystal.hubbard_hook().is_some());
+    scf::refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's forces must be accepted");
+    stress_refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's stress must be accepted");
+    // ... and the crystals that arm leaves out are refused by name, forces and stress alike.
+    let named = |crystal: &mandacaru_core::periodic::Crystal, cause: &str| {
+        for error in [
+            scf::refuse(crystal).expect_err("must be refused"),
+            stress_refuse(crystal).expect_err("must be refused"),
+        ] {
+            assert!(
+                matches!(&error, Error::Unsupported(m) if m.contains("hubbard_u")
+                    && m.contains("hybrid functional 'hse06'") && m.contains(cause)),
+                "unexpected error: {error:?}"
+            );
+        }
+    };
+    hybrid.crystal.spins = 2;
+    named(&hybrid.crystal, "two spin channels");
+    hybrid.crystal.spins = 1;
+    hybrid.crystal.spinor = true;
+    named(&hybrid.crystal, Use::Spinor.name());
+    hybrid.crystal.spinor = false;
+    // A semilocal crystal with the hybrid's name has no spheres to differentiate the exchange
+    // with: that is the refusal it meets, not the DFT+U one.
     let original_functional = data.crystal.functional.clone();
     data.crystal.functional = "hse06".to_string();
-    let err_hyb = scf::refuse(&data.crystal).expect_err("hybrid DFT+U forces must be refused");
-    assert!(
-        matches!(&err_hyb, Error::Unsupported(m) if m.contains("DFT+U")),
-        "unexpected error: {err_hyb:?}"
-    );
-    let err_hyb_stress =
-        stress_refuse(&data.crystal).expect_err("hybrid DFT+U stress must be refused");
-    assert!(
-        matches!(&err_hyb_stress, Error::Unsupported(m) if m.contains("DFT+U")),
-        "unexpected error: {err_hyb_stress:?}"
-    );
+    for error in [
+        scf::refuse(&data.crystal).expect_err("a hybrid without spheres must be refused"),
+        stress_refuse(&data.crystal).expect_err("a hybrid without spheres must be refused"),
+    ] {
+        assert!(
+            matches!(&error, Error::Unsupported(m) if m.contains("PAW spheres")),
+            "unexpected error: {error:?}"
+        );
+    }
     data.crystal.functional = original_functional;
 }
 

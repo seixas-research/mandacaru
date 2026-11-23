@@ -117,6 +117,11 @@ def _validate_value(value):
     return value
 
 
+def _table(spec):
+    """The normalized ``{element: eV or None}`` of a mapping."""
+    return {(k if k == "*" else str(k).capitalize()): _validate_value(v) for k, v in spec.items()}
+
+
 def validate_energy_shift(spec):
     """Normalize an ``energy_shift`` option.
 
@@ -126,8 +131,7 @@ def validate_energy_shift(spec):
     normalized mapping (or ``None`` when every entry is off).
     """
     if isinstance(spec, dict):
-        table = {(k if k == "*" else str(k).capitalize()): _validate_value(v)
-                 for k, v in spec.items()}
+        table = _table(spec)
         return table if any(v is not None for v in table.values()) else None
     return _validate_value(spec)
 
@@ -159,9 +163,8 @@ def resolve_polarization_method(kind, energy_shift, symbol=None) -> str:
     kind = validate_polarization_method(kind)
     if kind is not None:
         return kind
-    spec = validate_energy_shift(energy_shift)
-    confined = (energy_shift_of(spec, symbol) is not None
-                if symbol is not None else spec is not None)
+    confined = (energy_shift_of(energy_shift, symbol) is not None if symbol is not None
+                else validate_energy_shift(energy_shift) is not None)
     return "gaussian" if confined else "orbital"
 
 
@@ -189,11 +192,12 @@ def validate_confinement_potential(spec) -> tuple[float, float]:
 
 
 def energy_shift_of(spec, symbol):
-    """The ``energy_shift`` (eV, or ``None``) of one element under ``spec``."""
-    spec = validate_energy_shift(spec)
-    if isinstance(spec, dict):
-        return spec.get(str(symbol).capitalize(), spec.get("*"))
-    return spec
+    """The ``energy_shift`` (eV, or ``None``) of one element; a mapping naming neither it nor
+    ``"*"`` raises, an element left out is never unconfined."""
+    table = _table(spec) if isinstance(spec, dict) else {"*": validate_energy_shift(spec)}
+    if {(key := str(symbol).capitalize()), "*"}.isdisjoint(table):
+        raise ValueError(f"no energy_shift for element {symbol!r}; add it, a '*' default, or None for the unconfined orbital")
+    return table.get(key, table.get("*"))
 
 
 def energy_shift_label(spec) -> str:

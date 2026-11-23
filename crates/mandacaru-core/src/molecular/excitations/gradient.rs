@@ -298,6 +298,7 @@ fn check(
         }
         return Ok(Model::HartreeFock);
     };
+    integrals.require_hubbard_scope(name, crate::models::hubbard_request::Use::Excitation)?;
     let definition = crate::models::functional(name)?;
     if reference.method == "ghf" {
         return match definition.semilocal {

@@ -30,7 +30,10 @@ fn vectors<'py>(py: Python<'py>, rows: &[[f64; 3]]) -> PyResult<Array<'py, f64>>
 /// `kick_energy_ha`, `energy_drift` (kick energies), `width_ha` (the basis width `W` of the
 /// reference Fock matrix), `largest_width_ha`, `step_width_bound` (the scheme's largest `dt W`),
 /// `aliased_weight` (the bare weight above `pi / dt`), `builds`, `corrector_iterations`, and
-/// the request.
+/// the request. A periodic supercell, float32, an unconverged, fractional-occupation or
+/// non-aufbau reference and nonlocal correlation are refused; a spinor (`ghf`) reference runs
+/// under the same checks, with the density kick and an `lda` or `pbe` functional (a spin kick,
+/// a hybrid and a meta-GGA are refused for it).
 #[pyfunction]
 #[pyo3(signature=(mean_field, *, direction, strength, time_step, duration, atomic_units=false,
                   kick="density", gauge=None, propagator="etrs", corrector_tolerance=1e-6,
@@ -142,10 +145,14 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// the three. Also `ground_energy_ha`, `kick_energy_ha`, `energy_drift`, `width_ha`,
 /// `largest_width_ha`, `step_width`, `step_width_bound`, `aliased_weight`, `builds`,
 /// `corrector_iterations`, `electrons`, `diamagnetic` and `deficit` (one entry per run),
-/// `diamagnetic_source` (`"band sum"` or `"static field"`: DFT+U and meta-GGAs, by
-/// self-consistency at a fixed field), `momentum_residual`,
+/// `diamagnetic_source` (`"band sum"` or `"static field"`: DFT+U and meta-GGAs with the
+/// adiabatic or Hartree kernel, by self-consistency at a fixed field), `momentum_residual`,
 /// `volume_bohr3`,
-/// `mesh`, `kpoints`, `initial_density_change`, and the request.
+/// `mesh`, `kpoints`, `initial_density_change`, and the request. A spinor meta-GGA, hybrid or
+/// rVV10 crystal, a meta-GGA with `kernel="hartree"` or `formulation="moved"`, a metal, a
+/// charged cell and a snapshot without a setup raise `NotImplementedError`. DFT+U is not
+/// refused, with any kernel or formulation; only the energy drift of a `"hartree"` or
+/// `"moved"` run is checked.
 #[pyfunction]
 #[pyo3(signature=(result, *, direction, strength, time_step, duration, atomic_units=false,
                   kick="density", gauge=None, kernel="adiabatic", propagator="etrs",
@@ -380,8 +387,10 @@ pub fn time_spectrum<'py>(
 /// The macroscopic dielectric function of the converged insulating crystal `result` at
 /// `q -> 0` (`periodic::optics::dielectric`, T5a) at `energies + i damping`, every value in user
 /// units (eV, 1/Angstrom; Hartree and 1/Bohr with `atomic_units`): `energies` (`None`: 0 to
-/// 20 eV in 0.05 eV steps), `kernel` `"independent"` or `"hartree"` (the RPA with local fields
-/// on `|G| <= cutoff`), `bands` `(valence, conduction)` per channel next to the gap (`None`:
+/// 20 eV in 0.05 eV steps), `kernel` `"independent"`, `"hartree"` (the RPA with local fields
+/// on `|G| <= cutoff`), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets) or
+/// `"long-range"` (the local fields with the model kernel `-alpha / |q + G|^2`; `alpha` given
+/// or fitted; `"adiabatic"` raises `NotImplementedError`), `bands` `(valence, conduction)` per channel next to the gap (`None`:
 /// the smallest window that holds every transition up to the highest energy and leaves out at
 /// most `STATIC_TOLERANCE` of the independent-particle `eps(0) - 1`), `scissor` added to every
 /// transition, `direction` a 3-vector (`None`: the
@@ -389,7 +398,12 @@ pub fn time_spectrum<'py>(
 /// `energies`, `tensor` `(n, 3, 3)` complex, `epsilon` `(n,)` complex along the direction,
 /// `loss` (`-Im 1 / epsilon`), `absorption` (`2 omega Im sqrt(epsilon) / c`, 1/Angstrom),
 /// `static_tensor` `(3, 3)` (`eps(0)` without damping), `sum_rule` `(3, 3)` (`N^{ab}` of the
-/// first moment, the diamagnetic band sum without a scissor), and the record.
+/// first moment, the diamagnetic band sum without a scissor), and the record. A spinor
+/// crystal's momentum matrix carries the spin-orbit velocity `i [h_SO, r]`, and a DFT+U
+/// crystal's the velocity `i [V_U, r]` of its +U operator (every kernel but `"independent"`
+/// adds the adiabatic +U kernel; no test gates DFT+U here). Metals, fractional occupations,
+/// hybrid and meta-GGA crystals, `precision="float32"`, a mesh not closed under `k -> -k`, a
+/// window above the memory budget and a snapshot without a setup raise.
 #[pyfunction]
 #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",
                   bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None))]

@@ -12,7 +12,6 @@ pub mod mixing;
 pub mod noncollinear;
 pub mod nonlocal;
 pub mod numerov;
-pub mod radial_xc;
 pub mod relativity;
 pub mod selection;
 pub mod spectrum;
@@ -22,7 +21,6 @@ pub mod time_spectrum;
 pub mod ts;
 pub mod xc;
 pub mod xc_kernel;
-pub mod xc_scheme;
 fn invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::Invalid(message.into())
 }

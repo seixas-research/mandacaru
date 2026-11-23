@@ -240,7 +240,7 @@ fn signed_augmentation_leaves_rebuild_the_tensor() {
     let c: DMatrix<C64> = state.model_orbitals.clone();
     let n = c.ncols();
     let dense = transform::four(&ctx, &eri, [&c; 4]).unwrap();
-    let f = DoubleFactorized::from_eri(&ctx, &eri, &c, 0.).unwrap();
+    let f = DoubleFactorized::from_eri(&ctx, &eri, &c, 0., None).unwrap();
     let mut rebuilt = vec![0f64; n * n * n * n];
     for leaf in &f.leaves {
         let l = leaf.matrix();

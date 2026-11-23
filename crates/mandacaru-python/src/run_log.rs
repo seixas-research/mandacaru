@@ -24,7 +24,8 @@ fn problem_term_count(problem: PyRef<'_, PyQuantumProblem>) -> usize {
 /// integrals are not built (this call never builds them), and the rank and
 /// residual are `None` for a representation without them. `cholesky_tolerance_ha`
 /// is the tolerance the engine factors with. `atom_of_orbital` maps each basis
-/// function to its atom.
+/// function to its atom. `overlap_min` is the smallest eigenvalue of the overlap
+/// matrix the Lowdin frame inverts (`MolecularIntegrals::overlap_min`).
 #[pyfunction]
 fn integrals_report<'py>(
     py: Python<'py>,
@@ -49,6 +50,7 @@ fn integrals_report<'py>(
         integrals.inner.cholesky_tolerance(),
     )?;
     out.set_item("n_orbitals", integrals.inner.m())?;
+    out.set_item("overlap_min", integrals.inner.overlap_min)?;
     out.set_item(
         "atom_of_orbital",
         integrals

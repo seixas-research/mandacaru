@@ -12,9 +12,19 @@
 //! [`Stress`] (`sigma = (g + g^T) / (2 Omega)` in Hartree/Bohr^3, `g_ab = dF/d eps_ab`). A
 //! state that is not converged is refused: the force is first order in the SCF residual.
 //!
-//! What is refused, with its cause (the engines' own words): float32 data, DFT+U, a mesh reduced by symmetry in a snapshot without its operations, a
-//! magnetic spin-orbit crystal on a reduced mesh, a hybrid without its PAW spheres and projectors
-//! in the dual basis.
+//! What is refused, with its cause (the engines' own words): float32 data, a DFT+U hybrid that is
+//! spin-polarized, spinor or on a mesh reduced beyond time reversal, more than two spin channels,
+//! a mesh reduced by symmetry in a snapshot without its operations, a magnetic spin-orbit crystal
+//! on a reduced mesh whose snapshot carries no magnetic group, a hybrid without its PAW spheres
+//! and projectors in the dual basis. A DFT+U crystal is differentiated, a hybrid one when it is
+//! unpolarized and scalar.
+//!
+//! A DFT+U crystal is rebuilt from three parts of its snapshot: the `hubbard` table (shells, `U`,
+//! `J`, the form and the seed), the `sites` block the hybrid's PAW spheres and projectors are
+//! formed from, and the `setup` block. The scope is the in-memory engine's, through
+//! [`scf::require_hubbard_hybrid_scope`] (`refuse` of both engines). A result and a crystal that
+//! disagree on the table are refused by name ([`belongs`]): a snapshot saved without its table
+//! reloads as the plain functional, and the DFT+U density of the result is not its density.
 use super::{
     description::Description,
     gradient::{
@@ -56,6 +66,27 @@ pub(in crate::periodic) fn description(c: &Crystal) -> Result<&Description> {
                 .into(),
         )
     })
+}
+
+/// Refuses a result and a crystal that disagree on the DFT+U table. The report of a DFT+U run
+/// exists exactly when its crystal carried a table (an inert one included), so a snapshot edited
+/// or saved without its `hubbard` table, reloaded and handed the result of the crystal it was saved
+/// from, would be differentiated as the plain functional at a density that is not its own.
+fn belongs(c: &Crystal, r: &PeriodicResult) -> Result<()> {
+    match (&c.hubbard, &r.hubbard) {
+        (None, Some(_)) => Err(invalid(
+            "the result carries a DFT+U report but this crystal has no +U table: a snapshot \
+             saved or edited without its 'hubbard' table is the plain functional, and the force \
+             and stress of a DFT+U density cannot be taken from it; reload the snapshot with its \
+             table",
+        )),
+        (Some(_), None) => Err(invalid(
+            "the result has no DFT+U report but this crystal carries a +U table: the density \
+             was converged without it, so the +U force and stress would be those of a state that \
+             is not the table's; solve the crystal with its table",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The converged bands as the engine's state: all bands of every `(spin, k)`, occupations per
@@ -189,6 +220,7 @@ impl Response {
         group: Option<PointGroup>,
         f: impl FnOnce(&SetupDerivatives<'_>) -> Result<T>,
     ) -> Result<T> {
+        belongs(c, r)?;
         scf::refuse(c)?;
         let _held = reserve_state(c)?;
         let setup = &self.setup;
@@ -232,7 +264,7 @@ impl Response {
     /// ion width, basis): `g_ab = dF/d eps_ab` and `sigma = (g + g^T) / (2 Omega)`, averaged over
     /// the symmetry operations of a reduced mesh.
     pub fn stress(&self, c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
-        self.stress_along(c, r, own_group(c), None)
+        self.stress_along(c, r, own_group(c), None, None)
     }
 
     fn stress_along(
@@ -241,7 +273,9 @@ impl Response {
         r: &PeriodicResult,
         group: Option<PointGroup>,
         entries: Option<Directions>,
+        frozen: Option<&Frozen<Fields>>,
     ) -> Result<Stress> {
+        belongs(c, r)?;
         crate::periodic::stress_terms::crystal::refuse(c)?;
         let _held = reserve_state(c)?;
         let setup = &self.setup;
@@ -253,7 +287,10 @@ impl Response {
         });
         let state = self.state(c, r)?;
         let reuse = Reuse {
-            frozen: Some(self.ensure_frozen(c, r)?),
+            frozen: Some(match frozen {
+                Some(frozen) => frozen,
+                None => self.ensure_frozen(c, r)?,
+            }),
             projections: Some(self.projections.clone()),
         };
         let (inputs, layout, operators) =
@@ -328,7 +365,7 @@ pub fn stress_with_group(
     r: &PeriodicResult,
     group: Option<PointGroup>,
 ) -> Result<Stress> {
-    Response::new(c)?.stress_along(c, r, group.clone(), None)
+    Response::new(c)?.stress_along(c, r, group.clone(), None, None)
 }
 
 /// The stress along the nine unit strain tensors ([`Directions::all_entries`]): every entry of
@@ -338,5 +375,66 @@ pub fn stress_with_group(
 #[doc(hidden)]
 pub fn stress_all_entries(c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
     let group = own_group(c);
-    Response::new(c)?.stress_along(c, r, group.clone(), Some(Directions::all_entries(group)))
+    Response::new(c)?.stress_along(
+        c,
+        r,
+        group.clone(),
+        Some(Directions::all_entries(group)),
+        None,
+    )
+}
+
+/// What a control may damage in the frozen state of a converged crystal before a force or a
+/// stress reads it: the provider that formed it and the state itself (bands, fields, `q` and the
+/// +U operator).
+#[doc(hidden)]
+pub type Damage<'d> = dyn Fn(&SetupDerivatives<'_>, &mut Frozen<Fields>) -> Result<()> + 'd;
+
+impl Response {
+    /// The frozen state of the output density of `r` that `damage` has altered.
+    fn damaged(
+        &self,
+        c: &Crystal,
+        r: &PeriodicResult,
+        damage: &Damage<'_>,
+    ) -> Result<Frozen<Fields>> {
+        self.with_provider(c, r, None, |provider| {
+            let mut frozen =
+                crate::periodic::gradient::freeze(provider, self.state(c, r)?, c.hubbard_hook())?;
+            damage(provider, &mut frozen)?;
+            Ok(frozen)
+        })
+    }
+}
+
+/// [`forces`] from a frozen state `damage` has altered: the negative control of a force term (a
+/// quantity left out or built from the wrong density), which must miss its oracle. A caller of the
+/// engine uses [`forces`]; a `damage` that changes nothing gives the same force.
+#[doc(hidden)]
+pub fn forces_damaged(
+    c: &Crystal,
+    r: &PeriodicResult,
+    damage: &Damage<'_>,
+) -> Result<Vec<[f64; 3]>> {
+    let response = Response::new(c)?;
+    let frozen = response.damaged(c, r, damage)?;
+    response.with_provider(c, r, own_group(c), |provider| {
+        check_request(&provider.layout().request)?;
+        Ok(contract_forces(provider, &frozen)?.forces())
+    })
+}
+
+/// [`stress_all_entries`] from a frozen state `damage` has altered (see [`forces_damaged`]).
+#[doc(hidden)]
+pub fn stress_damaged(c: &Crystal, r: &PeriodicResult, damage: &Damage<'_>) -> Result<Stress> {
+    let response = Response::new(c)?;
+    let frozen = response.damaged(c, r, damage)?;
+    let group = own_group(c);
+    response.stress_along(
+        c,
+        r,
+        group.clone(),
+        Some(Directions::all_entries(group)),
+        Some(&frozen),
+    )
 }

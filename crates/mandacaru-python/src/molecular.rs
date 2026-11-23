@@ -411,7 +411,7 @@ fn prepare_variational_inputs<'py>(
 )> {
     model
         .inner()
-        .require_dense("an analytic variational force")
+        .require_dense_force("an analytic variational force")
         .map_err(error)?;
     if problem.inner.precision != mandacaru_core::math::storage::Precision::Float64 {
         return Err(PyValueError::new_err(

@@ -1,8 +1,9 @@
 //! Shared by `paw_screened_polarization_vector*`: a toy species (two channels of two partial waves
 //! on a uniform grid), Pauli-component density matrices in its projector layout and an independent
 //! oracle of the non-collinear remainder. The oracle rebuilds the radial fields from the waves,
-//! applies the local-rotation prescription pointwise on the whole grid and calls the hole model
-//! directly: it shares no code with `Polarization::evaluate_vector`.
+//! applies the local-rotation prescription pointwise on the whole grid (or, given an axis `u`, the
+//! signed projection `u . m` of the magnetization on it) and calls the hole model directly: it
+//! shares no code with `Polarization::evaluate_vector` and `evaluate_vector_about_axis`.
 #![allow(dead_code)]
 
 use mandacaru_core::{
@@ -204,8 +205,19 @@ pub struct Seen {
     pub sign_changes: usize,
 }
 
-/// `P` from the radial fields, all-electron minus smooth, on the whole grid.
+/// `P` from the radial fields, all-electron minus smooth, on the whole grid, in the local frame.
 pub fn oracle(ctx: &Context, toy: &Toy, q: &Pauli, total: Total) -> Seen {
+    oracle_in(ctx, toy, q, total, None)
+}
+
+/// [`oracle`] in the frame of the one spin axis `axis` when given: `n_pm = (n_0 +- u . m) / 2`.
+pub fn oracle_in(
+    ctx: &Context,
+    toy: &Toy,
+    q: &Pauli,
+    total: Total,
+    axis: Option<[f64; 3]>,
+) -> Seen {
     let w = &toy.waves;
     let mut seen = Seen {
         energy: 0.,
@@ -240,7 +252,10 @@ pub fn oracle(ctx: &Context, toy: &Toy, q: &Pauli, total: Total) -> Seen {
         }
         let nodes = n0.len();
         let mag: Vec<f64> = (0..nodes)
-            .map(|k| (mx[k] * mx[k] + my[k] * my[k] + mz[k] * mz[k]).sqrt())
+            .map(|k| match axis {
+                Some(u) => u[0] * mx[k] + u[1] * my[k] + u[2] * mz[k],
+                None => (mx[k] * mx[k] + my[k] * my[k] + mz[k] * mz[k]).sqrt(),
+            })
             .collect();
         let plus: Vec<f64> = (0..nodes)
             .map(|k| ((n0[k] + mag[k]) / 2.).max(0.))
@@ -270,7 +285,7 @@ pub fn oracle(ctx: &Context, toy: &Toy, q: &Pauli, total: Total) -> Seen {
             * (0.5 * (exchange(&double(&plus)) + exchange(&double(&minus))) - exchange(&whole));
         if !(sign < 0.) {
             let inside = w.knots.iter().take_while(|r| **r <= RADIUS).count();
-            seen.clamped = (0..inside).filter(|&k| n0[k] - mag[k] < 0.).count();
+            seen.clamped = (0..inside).filter(|&k| n0[k] - mag[k].abs() < 0.).count();
             let signs: Vec<f64> = mz.iter().filter(|v| v.abs() > 1e-10).copied().collect();
             seen.sign_changes = signs.windows(2).filter(|s| s[0] * s[1] < 0.).count();
         }

@@ -1337,7 +1337,7 @@ impl super::MeanField {
                 transform::Model::new(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
-                let factorized = DoubleFactorized::from_eri(ctx, &eri, &c_active, truncation)?;
+                let factorized = DoubleFactorized::from_eri(ctx, &eri, &c_active, truncation, None)?;
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };

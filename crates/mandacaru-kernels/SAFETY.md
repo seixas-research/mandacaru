@@ -116,6 +116,14 @@ fixed stack block, and the descriptor count is bounded by `MAX_OPEN_HANDLES`.
 block against the bytes they reserve from the `Context`, and that a `Context` too small for them
 is refused with zero bytes of heap taken (the reservation precedes the first allocation).
 
+`variational_gradient_factor_memory.rs` is a ninth, process-wide atomic counters (the contract of
+`paw_record_memory.rs`: every call forwarded unchanged to `System`, counters that never allocate,
+measurements serialized behind a mutex, growth past 2 GB refused with a null pointer so a run that is
+too big stops the process instead of the machine swapping). It measures the live heap of
+`molecular::variational_gradient::closed_shell::relax` on synthetic Cholesky factors, above the
+factors themselves, against the 512 MB of the factor-contracted relaxation at 96 orbitals (the dense
+frame needs `32 m^4`, 2.7 GB). It never ships in a library build.
+
 ## Returning freed heap pages
 
 `mandacaru-kernels/src/heap.rs` declares one foreign function per supported

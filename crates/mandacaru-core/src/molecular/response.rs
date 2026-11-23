@@ -176,9 +176,10 @@ fn validate_response_setup<'a>(
     state: &[C64],
     internal: bool,
 ) -> Result<(bool, &'a crate::quantum::Basis, f64)> {
-    model.require_dense("an analytic variational force")?;
+    model.require_dense_force("an analytic variational force")?;
     require_analytic_forces(integrals)?;
     let supercell = integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell;
+    model.require_gated_factorized_force(supercell)?;
     if supercell {
         super::periodic::paw::require_gap(reference)?;
     }
@@ -622,9 +623,10 @@ pub fn device_gradient(
     correction: Option<&DeviceCorrection<'_>>,
     internal: bool,
 ) -> Result<DeviceGradient> {
-    model.require_dense("an analytic variational force")?;
+    model.require_dense_force("an analytic variational force")?;
     require_analytic_forces(integrals)?;
     let supercell = integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell;
+    model.require_gated_factorized_force(supercell)?;
     if supercell {
         super::periodic::paw::require_gap(reference)?;
         if internal {

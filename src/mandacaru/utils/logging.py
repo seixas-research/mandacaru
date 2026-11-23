@@ -310,16 +310,6 @@ class Logger:
             # blank line separates the two instead of stacking the rules.
             self._emit("")
 
-    def set_register(self, n_qubits: int) -> None:
-        """Record the register width once it is known.
-
-        A calculator run opens its log -- and writes ``[SYSTEM]`` -- before
-        the Hamiltonian is built, so the width that decides how much of each
-        operator is listed arrives afterwards, in time for ``[ELECTRONS]``.
-        """
-        self.n_qubits = int(n_qubits)
-        self.detailed = self.n_qubits <= DETAILED_LOG_MAX_QUBITS
-
     # -- low-level helpers ------------------------------------------------- #
 
     @staticmethod
@@ -601,12 +591,12 @@ class Logger:
     #: cost, with the operator's label last (bounded by
     #: :data:`ITERATION_OPERATOR_MAX_CHARS`).
     #: The operator's kind is not a column: the label already says it
-    #: (``D(0,2->1,3)``), and the pool is named in the setup block.  A pool
-    #: whose labels are too wide for a row gives a short name (e.g.
-    #: ``CEO(0,1,6,7)+``); the full label stays on the result and in
-    #: checkpoints.
-    #: Longer names or names with control characters use ``pool[index]``,
-    #: the operator's zero-based index, so one iteration remains one line.
+    #: (``D(0,2->1,3)``), and the pool is named in the setup block.  The label
+    #: is printed whole; the widest built label (a coupled exchange operator
+    #: at the 20-qubit detailed-log limit) is 53 characters.
+    #: A label over the bound or with control characters prints
+    #: ``pool[index]`` instead, the operator's zero-based pool index, so one
+    #: iteration remains one line.
     #:
     #: This is a **file**, so nothing is dropped to fit a terminal.
     ITERATION_COLUMNS = (("iter", "iter", 4, "d"),
@@ -635,7 +625,7 @@ class Logger:
                          ("depth", "depth", 7, "s"),
                          ("operator", "operator", 0, "s"))
 
-    ITERATION_OPERATOR_MAX_CHARS = 40
+    ITERATION_OPERATOR_MAX_CHARS = 80
 
     def _iteration_heading(self, energy_unit: str) -> str:
         cells = []
@@ -655,7 +645,8 @@ class Logger:
                         num_parameters: int, energy_unit: str = "eV",
                         metrics: Any = None,
                         optimizer_steps: int | None = None,
-                        energy_error: float | None = None) -> None:
+                        energy_error: float | None = None,
+                        pool_index: int | None = None) -> None:
         """Append **one row** describing this ADAPT iteration.
 
         Each iteration is a single line and each tracked property is a column
@@ -689,15 +680,20 @@ class Logger:
         optimizer_steps : int, optional
             Parameter updates the classical optimizer took at this step
             (``None`` when the method reports none, printed as ``-``).
+        pool_index : int or None, optional
+            The selected operator's index in the whole pool, printed as
+            ``pool[index]`` when its label cannot be shown.  Defaults to
+            ``selected_index`` (the position in ``pool_operators``) when
+            ``None``.
         """
         grads = [float(g) for g in gradients]
         selected = pool_operators[selected_index]
-        operator = str(getattr(selected, "short_label", selected.label))
+        operator = str(selected.label)
         if not self.detailed:
             operator = "(omitted)"
         elif (len(operator) > self.ITERATION_OPERATOR_MAX_CHARS
               or not operator.isprintable()):
-            operator = f"pool[{selected_index}]"
+            operator = f"pool[{selected_index if pool_index is None else pool_index}]"
 
         if not self._table_open:
             # Whether the expressivity is computed is a per-run setting, so the
@@ -752,7 +748,7 @@ class Logger:
                 cells.append(f"{value:>{width}}")
             elif fmt.startswith("+"):
                 # The sign flag goes before the width in a format spec.
-                cells.append(f"{value:>+{width}{fmt[1:]}}")
+                cells.append(_signed_zero(f"{value:>+{width}{fmt[1:]}}"))
             else:
                 cells.append(f"{value:>{width}{fmt}}")
             met = {"grad": row["gradient_met"], "dE": row["energy_met"]}.get(key)
@@ -1034,6 +1030,17 @@ class Logger:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+def _signed_zero(text: str) -> str:
+    """A signed number as printed, with a zero given a ``+``.
+
+    Round-off below the printed precision would read ``-0.0000000000``, a
+    decrease that did not happen.  Text only: the value is not touched.
+    """
+    if text.lstrip(" +-").strip("0."):
+        return text
+    return text.replace("-", "+")
 
 
 def _pbc_text(pbc) -> str:
@@ -1343,23 +1350,6 @@ def append_optimization_summary(path: str, history, symbols=None,
     lines += ["", "[RELAXATION COMPLETE]"] + _indent([f"status: {status}"])
     lines.append(_BANNER)
 
-    _write_lines(path, lines)
-
-
-def append_block(path: str, section: str, fields: dict,
-                 step: int | None = None) -> None:
-    """Append a simple ``[SECTION]`` block of ``KEY: value`` lines.
-
-    For a block that is a flat record -- ``[MEASUREMENT]``, say -- where the
-    caller already has the values in the order they should be read.  ``None``
-    values are skipped, so an optional field costs nothing when it is absent.
-    """
-    lines = ["", f"[{section.strip('[]')}]"]
-    if step is not None:
-        lines += _indent([f"step: {int(step)}"])
-    lines += _indent([f"{key}: {value}" for key, value in fields.items()
-                      if value is not None])
-    lines.append(_BANNER)
     _write_lines(path, lines)
 
 
@@ -1724,7 +1714,11 @@ def append_record(path: str, title: str, view) -> None:
 
 
 def append_block(path: str, title: str, fields: dict) -> None:
-    """Append a generic key-value section ``title`` (``[HUBBARD RESPONSE]``) to ``path``."""
+    """Append a flat key-value section ``title`` (``[HUBBARD RESPONSE]``) to ``path``.
+
+    The caller gives the values in the order they should be read; ``None`` values are skipped, so
+    an optional field costs nothing when it is absent.
+    """
     lines = [f"{k}: {v}" for k, v in fields.items() if v is not None]
     _write_lines(path, ["", title] + _indent(lines) + [_BANNER])
 

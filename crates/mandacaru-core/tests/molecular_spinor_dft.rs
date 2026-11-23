@@ -55,6 +55,9 @@ fn fock_gate(names: &[&str]) {
         let direction = hermitian_direction(m);
         for &name in names {
             let at = spinor_response(&base, &d, name, None).unwrap();
+            // The one spin axis of a gradient functional (RD3.17d): the off-axis fraction f and
+            // the relative gap g of this state's magnetization, reported.
+            eprintln!("{name}: one-axis scope {:?}", at.axis_scope);
             let energy = |e: f64| {
                 spinor_response(&base, &(&d + &direction * C64::new(e, 0.)), name, None)
                     .unwrap()

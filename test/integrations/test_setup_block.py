@@ -76,8 +76,11 @@ def _rust_tables(tmp_path, symbol, options):
     return payload["setup"]["tables"]
 
 
-#: The retired Python-orchestrated builder's tables (``orbitals.pseudo_basis`` at v26.11.13),
-#: frozen 2026-11-08 at every 4th node: the oracle both routes are held to.
+#: A regression pin of the Rust ``paw::basis_recipe``: its tables on the PAW library regenerated
+#: 2026-11-13 (56650af; 8a6e977 on 2026-11-16 changed only ``v_local``), re-frozen 2026-11-22
+#: (RD3.16) at every ``stride``-th node (4; 8 for Si, whose regenerated radial grid is twice as
+#: dense). Parity with the retired Python builder was established on the earlier library
+#: (reproduced bit for bit on 2026-11-22); this file pins the recipe, not that builder.
 FROZEN = json.loads((pathlib.Path(__file__).resolve().parents[1] / "migration" / "reference"
                      / "basis_recipe.json").read_text())["cases"]
 CRYSTAL_CASES = [i for i, c in enumerate(FROZEN) if "diffuse" not in c["options"]]
@@ -93,8 +96,8 @@ def _close(r, values, frozen, label):
 
 @pytest.mark.parametrize("case", range(len(FROZEN)),
                          ids=[f"{c['symbol']}-{i}" for i, c in enumerate(FROZEN)])
-def test_the_molecular_basis_reproduces_the_retired_python_builder(case):
-    """``pseudo_basis`` (the Rust recipe) equals the frozen Python builder shell for shell."""
+def test_the_molecular_basis_matches_its_frozen_recipe(case):
+    """``pseudo_basis`` (the Rust recipe) equals its frozen tables, shell for shell."""
     from mandacaru.basis.filtering import resolve_filter_cutoff
     from mandacaru.pseudopotentials.orbitals import pseudo_basis
     from mandacaru.pseudopotentials.paw import get_paw
@@ -118,8 +121,8 @@ def test_the_molecular_basis_reproduces_the_retired_python_builder(case):
 
 @pytest.mark.parametrize("case", CRYSTAL_CASES,
                          ids=[f"{FROZEN[i]['symbol']}-{i}" for i in CRYSTAL_CASES])
-def test_the_crystal_basis_reproduces_the_retired_python_builder(tmp_path, case):
-    """The Rust crystal setup's tables equal the frozen Python builder's for the same options."""
+def test_the_crystal_basis_matches_its_frozen_recipe(tmp_path, case):
+    """The Rust crystal setup's tables equal the frozen recipe tables for the same options."""
     record = FROZEN[case]
     tables = _rust_tables(tmp_path, record["symbol"], {"name": "PAW-LCAO", **record["options"]})
     assert [t["l"] for t in tables] == [s["l"] for s in record["shells"]]

@@ -184,11 +184,8 @@ impl<'a> MolecularProbe<'a> {
                 "molecular hubbard_response requires a converged SCF reference",
             ));
         }
-        let precision = match integrals.precision() {
-            crate::math::storage::Precision::Float64 => "float64",
-            crate::math::storage::Precision::Float32 => "float32",
-        };
-        crate::models::hubbard_request::check_scope(functional, precision)?;
+        integrals
+            .require_hubbard_scope(functional, crate::models::hubbard_request::Use::Response)?;
 
         let m = integrals.m();
         let (spinor, channels, degen, axes) = response_layout(hub, ground_state, m);
@@ -396,6 +393,9 @@ pub fn sum_over_states_chi0(
         .ok_or_else(|| {
             invalid("sum_over_states_chi0 requires a molecule with hubbard_u shells")
         })?;
+    if let Some(name) = ground_state.functional.as_deref() {
+        integrals.require_hubbard_scope(name, crate::models::hubbard_request::Use::Response)?;
+    }
     let m = integrals.m();
     let (spinor, channels, degen, axes) = response_layout(hub, ground_state, m);
     let shells = hub.shells.len();

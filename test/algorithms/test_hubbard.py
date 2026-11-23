@@ -85,8 +85,6 @@ def test_numpy_scalars_are_numbers_and_numpy_booleans_are_not():
 
 
 def test_combinations_the_engine_does_not_implement_are_refused_at_construction():
-    with pytest.raises(NotImplementedError, match="hybrid functional 'hse06'"):
-        Mandacaru(method="dft", xc="hse06", hubbard_u=NI_D, basis=SZ, trace=False)
     with pytest.raises(ValueError, match="precision='float64'"):
         Mandacaru(method="dft", precision="float32", hubbard_u=NI_D, basis=SZ, trace=False)
     # a geometry given with the calculator: a molecule with non-DFT method
@@ -131,6 +129,94 @@ def test_a_molecule_calculates_dft_plus_u():
     # Re-pinned 2026-11-16 (was 4.886 on the library before its regeneration, file format 3):
     # 4.84975 on mandacaru-paw 8a6e977, extension sha256 00e4d7ff.
     assert np.allclose(shell["trace"], [4.850], atol=1e-2)
+
+
+def hybrid_cuh(spec=CU_D):
+    """CuH (not periodic) on the screened hybrid, with its 3d shell corrected."""
+    molecule = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[8.0] * 3)
+    molecule.center()
+    molecule.calc = Mandacaru(
+        method="dft", xc="hse06", hubbard_u=spec, trace=False, basis=SZ, grid_spacing=0.4
+    )
+    return molecule
+
+
+@pytest.fixture(scope="module")
+def hybrid_molecule():
+    """One converged HSE06+U molecule for the tests below."""
+    molecule = hybrid_cuh()
+    molecule.get_potential_energy()
+    return molecule
+
+
+def test_a_molecule_calculates_dft_plus_u_on_a_screened_hybrid(hybrid_molecule):
+    """The scope of hubbard_u takes a hybrid for a molecule SCF: the correction adds to HSE06."""
+    result = hybrid_molecule.calc.result
+    assert result.hubbard_energy > 0.0
+    assert result.hubbard[0]["symbol"] == "Cu"
+    # A zero U is the plain HSE06 energy (the identity is pinned to the bit in Rust, gate (i)).
+    inert, plain = hybrid_cuh({"Cu": {"l": "d", "U": 0.0}}), hybrid_cuh(None)
+    assert inert.get_potential_energy() == plain.get_potential_energy()
+
+
+def test_a_hybrid_molecule_with_hubbard_u_has_an_analytic_force(hybrid_molecule):
+    """The scope of hubbard_u takes a hybrid for the molecular force; the finite-difference
+    gate of its value is in Rust (``paw_forces_hubbard_hybrid.rs``)."""
+    forces = hybrid_molecule.get_forces()
+    assert forces.shape == (2, 3)
+    assert np.isfinite(forces).all()
+    assert hybrid_molecule.calc.result.force_details["scheme"] == "analytic"
+
+
+def test_a_hybrid_molecule_with_hubbard_u_refuses_its_linear_response_by_name(hybrid_molecule):
+    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*hubbard_response"):
+        hybrid_molecule.calc.hubbard_response()
+
+
+def hybrid_crystal(**options):
+    """CuH in the 7 A periodic box on the screened hybrid with its 3d shell corrected (Gamma only)."""
+    atoms = cuh()
+    options = {"symmetry": False, **options}
+    atoms.calc = Mandacaru(
+        method="dft", xc="hse06", hubbard_u=CU_D, trace=False, basis=SZ, grid_spacing=0.4, **options
+    )
+    return atoms
+
+
+@pytest.fixture(scope="module")
+def hybrid_crystal_calculated():
+    """One converged HSE06+U crystal for the tests below."""
+    atoms = hybrid_crystal()
+    atoms.get_potential_energy()
+    return atoms
+
+
+def test_a_crystal_calculates_dft_plus_u_on_a_screened_hybrid(hybrid_crystal_calculated):
+    """The scope of hubbard_u takes a hybrid for an unpolarized crystal on the whole mesh (or its
+    time-reversal half): the correction adds to HSE06. The gates of its value are in Rust
+    (``periodic_hubbard_hybrid.rs``)."""
+    result = hybrid_crystal_calculated.calc.result
+    assert np.isfinite(hybrid_crystal_calculated.get_potential_energy())
+    assert result.hubbard_energy > 0.0
+    assert result.hubbard[0]["symbol"] == "Cu"
+
+
+def test_a_hybrid_crystal_with_hubbard_u_refuses_its_linear_response_by_name(hybrid_crystal_calculated):
+    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*hubbard_response"):
+        hybrid_crystal_calculated.calc.hubbard_response()
+
+
+def test_a_hybrid_crystal_with_hubbard_u_refuses_what_is_not_gated_by_name():
+    """Two spin channels and a mesh the space group reduces beyond time reversal are refused when
+    the crystal is built, naming the cause (until the polarized and reduced-mesh gates)."""
+    polarized = hybrid_crystal()
+    polarized.set_initial_magnetic_moments([1.0, 0.0])
+    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*two spin channels"):
+        polarized.get_potential_energy()
+    # CuH on the axis of a cubic box keeps C4v, which reduces a 2 x 2 x 1 mesh; symmetry=False keeps it whole.
+    reduced = hybrid_crystal(symmetry=True, kpts={"size": (2, 2, 1), "gamma": True})
+    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*beyond time reversal"):
+        reduced.get_potential_energy()
 
 
 def frozen_cuh(spec, shift=0.0, *, spin=False, basis=SZ):

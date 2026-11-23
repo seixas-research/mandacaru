@@ -213,15 +213,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bloch::bloch_spectral_function, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_path_spectral_function, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::tetrahedron_dos, m)?)?;
-    m.add_function(wrap_pyfunction!(quantum::periodic_quantum_stress_fd, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        quantum::periodic_quantum_forces_analytic,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(
-        quantum::periodic_quantum_stress_analytic,
-        m
-    )?)?;
     kpath::register(m)?;
     paw_basis::register(m)?;
     paw_diagnose::register(m)?;

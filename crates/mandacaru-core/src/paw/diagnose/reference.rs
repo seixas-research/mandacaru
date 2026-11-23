@@ -7,15 +7,10 @@
 //! and with the occupancies the policy tables lay over the ground state for that element.
 use super::{view::Key, Outcome};
 use crate::{
-    models::{
-        atom::Atom,
-        configuration::valence_subshells,
-        relativity::Treatment,
-        xc_scheme::{Variational, XcSource},
-    },
+    models::{atom::Atom, configuration::valence_subshells, relativity::Treatment},
     paw::{
         checks::log_derivatives_ae,
-        generate::{recipe::Recipe, reference::solve_reference_with},
+        generate::{recipe::Recipe, reference::solve_reference},
         invalid,
         record::{Family, PawDataset},
     },
@@ -37,16 +32,7 @@ fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
 /// element's occupancy overrides, in the record's functional and relativistic treatment, solved
 /// by the generator's own routine so a diagnosis and a generation cannot disagree on the atom.
 pub fn reference_atom(ctx: &Context, ds: &PawDataset) -> Result<Atom> {
-    reference_atom_with(ctx, ds, &Variational)
-}
-
-#[doc(hidden)]
-/// [`reference_atom`] with the radial exchange-correlation scheme as a parameter: the shipped PBE
-/// datasets were generated on an atom solved with the legacy `AtomSolver`, so diagnosing one of
-/// them against its own atom takes that scheme (the library sweep); a freshly generated record
-/// takes the production one.
-pub fn reference_atom_with(ctx: &Context, ds: &PawDataset, scheme: &dyn XcSource) -> Result<Atom> {
-    solve_reference_with(ctx, &recipe_of(ds)?, scheme)
+    solve_reference(ctx, &recipe_of(ds)?)
 }
 
 /// The reference atom and the equation the comparisons integrate on it.

@@ -7,9 +7,9 @@
 //!   the dense T1 matrices, to `O(dt^2)`; the spin kick against the triplet matrices;
 //! - R2: the energy after a kick is conserved in both gauges;
 //! - R5: the initial slope of the dipole is the finite-basis f-sum `4 d^T (A - B) d`;
-//! - R16(a): the r2SCAN current-density term of `A - B` is the derivative of the propagated Fock
+//! - the r2SCAN current-density term of `A - B` is the derivative of the propagated Fock
 //!   matrix (with `tau~`) along an imaginary density change, and V9 holds for r2SCAN;
-//! - R16(b), measured: after a length kick in the finite basis plain `tau` and `tau~` shift at the
+//! - measured: after a length kick in the finite basis plain `tau` and `tau~` shift at the
 //!   kick's order, the basis's defect far above the partial core's share
 //!   `(1 - n_v / n) n_v kappa^2 / 2` that `tau~` alone should keep (not resolved here);
 //! - the momentum observable is `dE / dA` at fixed `D`, with the exchange-correlation current of
@@ -289,7 +289,7 @@ fn the_r2scan_weak_kick_response_is_the_amended_casida_response_function() {
     check_v9(&["r2scan"], &[2], &["r2scan"], Scheme::Aetrs, 4.);
 }
 
-/// R16(a), V1b for r2SCAN: along an imaginary antisymmetric change i A of the density the
+/// V1b for r2SCAN: along an imaginary antisymmetric change i A of the density the
 /// imaginary part of the propagated Fock difference, projected on the occupied-empty block, is the
 /// antisymmetric kernel -2 int (v_tau / n) j^ia . j^jb (plain tau gives zero there). Returns the
 /// largest kernel entry.
@@ -352,7 +352,12 @@ fn the_r2scan_current_term_with_a_partial_core_is_the_derivative_of_the_propagat
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let state = integrals
-        .kohn_sham("r2scan", [5, 5], false, &options())
+        .kohn_sham(
+            "r2scan",
+            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
+            false,
+            &options(),
+        )
         .unwrap();
     assert!(state.converged);
     check_current_term(&integrals, &state, "water");
@@ -914,17 +919,18 @@ fn stability_map_on_water() {
     }
 }
 
-/// R16(b) on library water (its datasets carry a partial core): after the propagation's length
+/// On library water (its datasets carry a partial core): after the propagation's length
 /// kick `exp(i kappa X)` of the occupied orbitals, plain `tau` shifts by `kappa^2 n_v / 2` and the
 /// gauge-invariant `tau~ = tau - |j|^2 / (2 n)` only by the partial core's share
 /// `(1 - n_v / n) n_v kappa^2 / 2` (13.6.1, item 3), each up to the finite basis's defect of the
 /// kick (`molecular::dft::kinetic_fields`). Measured at two kicks, as integrals over the points
 /// where the valence density exceeds 1e-4. In this basis the kick's defect (`j` against
-/// `kappa n_v`, about 30 %) is far above the core term (7.3e-6 of `int kappa^2 n_v / 2`): `tau~`
-/// still shifts by about 0.6 of the boost against plain `tau`'s 0.72. Asserted: every defect is
-/// of the kick's order (`kappa^2`, `kappa` for `j`: the same relative miss at both kicks), and
-/// the core's part of `tau~`, `|j|^2 / 2 (1 / n_v - 1 / n)`, is the core term to within the
-/// current's defect, `(1 + d_j)^2 - 1`. The core term itself is resolved by subtracting the
+/// `kappa n_v`, 0.31 of it) is far above the core term (9.3e-6 of `int kappa^2 n_v / 2`): `tau~`
+/// still shifts by about 0.49 of the boost against plain `tau`'s 0.93 (neutral water, `[4, 4]`,
+/// measured 2026-11-22; the figures of 2026-11-16 were measured on `[5, 5]`, water with charge -2, the dianion). Asserted:
+/// every defect is of the kick's order (`kappa^2`, `kappa` for `j`: the same relative miss at
+/// both kicks), and the core's part of `tau~`, `|j|^2 / 2 (1 / n_v - 1 / n)`, is the core term to
+/// within the current's defect, `(1 + d_j)^2 - 1`. The core term itself is resolved by subtracting the
 /// defect measured without the core: on the same kicked state, `tau~` less the core-free
 /// `tau - |j|^2 / (2 n_v)` is the core's share `(1 - n_v / n) |j|^2 / (2 n_v)` at the measured
 /// current, with `n = n_v + n_c / 2` from the integrals' own partial core (not from the
@@ -935,8 +941,9 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
     use mandacaru_core::molecular::dft::kinetic_fields;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
+    let particles = dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
     let state = integrals
-        .kohn_sham("lda", [5, 5], false, &options())
+        .kohn_sham("lda", particles, false, &options())
         .unwrap();
     assert!(state.converged);
     let m = integrals.m();
@@ -944,8 +951,8 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
     let c64 = |x: f64| nalgebra::Complex::new(x, 0.);
     let (occupation, vectors) = real_eigen(state.densities[0].map(|z| z.re)).unwrap();
     let occupied: Vec<usize> = (0..m).filter(|&i| occupation[i] > 0.5).collect();
-    assert_eq!(occupied.len(), 5);
-    let orbitals = DMatrix::from_fn(m, 5, |a, i| c64(vectors[(a, occupied[i])]));
+    assert_eq!(occupied.len(), particles[0]);
+    let orbitals = DMatrix::from_fn(m, particles[0], |a, i| c64(vectors[(a, occupied[i])]));
     let x = position_integrals(&integrals, [0.; 3]).unwrap()[0].clone();
     let (positions, frame) = real_eigen(x).unwrap();
     let ground = kinetic_fields(&integrals, &[&orbitals * orbitals.adjoint()], None).unwrap();
@@ -1042,8 +1049,9 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
             held_boost / scale,
             held_miss / held
         );
-        // Measured 2026-11-16: 9.0e-9 of the core term (the cancellation floor of the two
-        // tau~, each of the size of tau); without the core in n_s (a red check) it is 1.
+        // Measured 2026-11-22 on neutral water: 6.9e-9 (kappa 0.05) and 1.9e-9 (kappa 0.1) of the
+        // core term (the cancellation floor of the two tau~, each of the size of tau; 9.0e-9 on
+        // the `[5, 5]` water dianion, charge -2, of 2026-11-16); without the core in n_s (a red check) it is 1.
         assert!(held_miss < 1e-7 * held, "{held_miss:e} of {held:e}");
         assert!(held > 1e-6 * scale, "{held:e}");
         measured.push([
@@ -1060,12 +1068,12 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
     assert!(core <= (1. + current).powi(2) - 1., "{measured:?}");
 }
 
-/// The velocity gauge and the partial core (R16(b), vera's note of the sixteenth session): in a
+/// The velocity gauge and the partial core (vera's note of the sixteenth session): in a
 /// uniform vector potential `A = kappa e_x` the ground state's kinetic fields are exactly the
 /// length kick's in a complete basis, `j = kappa n_v` and `tau = tau_0 + kappa^2 n_v / 2`, so
 /// `tau~` shifts by the partial core's share `(1 - n_v / n) n_v kappa^2 / 2`, the length kick's
 /// core term at the kick's current (`after_a_length_kick_...`, whose basis kick misses that
-/// current by 0.30). No basis defect enters here: the state is the basis's own. Without the
+/// current by 0.31). No basis defect enters here: the state is the basis's own. Without the
 /// field in the fields (the code before) the share is lost entirely, which the red line shows.
 #[test]
 fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
@@ -1073,7 +1081,12 @@ fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let state = integrals
-        .kohn_sham("lda", [5, 5], false, &options())
+        .kohn_sham(
+            "lda",
+            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
+            false,
+            &options(),
+        )
         .unwrap();
     assert!(state.converged);
     let n = integrals.grid.index.points();
@@ -1149,7 +1162,12 @@ fn the_velocity_gauge_meta_gga_fock_is_the_derivative_of_its_energy_with_a_parti
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let state = integrals
-        .kohn_sham("r2scan", [5, 5], false, &options())
+        .kohn_sham(
+            "r2scan",
+            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
+            false,
+            &options(),
+        )
         .unwrap();
     assert!(state.converged);
     let m = integrals.m();
@@ -1207,7 +1225,12 @@ fn the_momentum_is_the_energys_slope_in_the_vector_potential_with_a_partial_core
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let state = integrals
-        .kohn_sham("r2scan", [5, 5], false, &options())
+        .kohn_sham(
+            "r2scan",
+            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
+            false,
+            &options(),
+        )
         .unwrap();
     assert!(state.converged);
     let m = integrals.m();

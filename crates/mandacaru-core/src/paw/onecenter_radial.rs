@@ -136,11 +136,30 @@ pub fn long_range_radial_kernel(
     omega: f64,
     points: Option<usize>,
 ) -> Result<Vec<Vec<f64>>> {
+    long_range_radial_kernel_rows(ctx, r1, r2, levels, omega, points, 0..r1.len())
+}
+
+/// The rows `rows` of [`long_range_radial_kernel`] (`out[level][(i - rows.start) * r2.len() + j]`
+/// for `i` in `rows`), for a caller that contracts the kernel row by row and cannot hold all
+/// `levels x r1.len() x r2.len()` entries. Every entry is the one the whole kernel holds: the node
+/// count comes from the largest radius of the whole of `r1` and `r2`, not of the rows, and each
+/// entry is accumulated over the nodes in the same order. Only the rows' share is reserved.
+pub fn long_range_radial_kernel_rows(
+    ctx: &Context,
+    r1: &[f64],
+    r2: &[f64],
+    levels: &[usize],
+    omega: f64,
+    points: Option<usize>,
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<Vec<f64>>> {
     if !omega.is_finite() || omega < 0. {
         return Err(invalid("omega must be finite and nonnegative"));
     }
-    let cells = r1
-        .len()
+    if rows.start > rows.end || rows.end > r1.len() {
+        return Err(invalid("the kernel rows lie outside the first radial grid"));
+    }
+    let cells = (rows.end - rows.start)
         .checked_mul(r2.len())
         .ok_or(crate::Error::Overflow)?;
     let _memory = ctx.reserve(crate::product(&[cells, levels.len(), 8])?)?;
@@ -172,7 +191,7 @@ pub fn long_range_radial_kernel(
         })
         .collect::<Vec<_>>();
     let limit = 2. * omega / PI.sqrt();
-    for (i, &a) in r1.iter().enumerate() {
+    for (i, &a) in r1[rows].iter().enumerate() {
         for (j, &b) in r2.iter().enumerate() {
             for ((mu, _), projection) in rule.iter().zip(&projections) {
                 let square = (a * a + b * b - 2. * a * b * mu).max(0.);

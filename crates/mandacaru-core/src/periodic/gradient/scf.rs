@@ -9,7 +9,8 @@
 //!   mesh and the occupations of the Mermin free energy, as the engine's [`Bands`]. A hybrid crystal
 //!   is diagonalized with `-fraction K[D_out]` ([`exchange_operators`]): the eigenvalues, hence the
 //!   energy-weighted density `W`, are those of the hybrid Hamiltonian.
-//! * [`hybrid_state_energy`]: the same energy for a hybrid crystal, with its exact exchange.
+//! * [`hybrid_state_energy`]: the same energy for a hybrid crystal, with its exact exchange and,
+//!   when the crystal carries an active DFT+U table, `E_U` of the same density matrices.
 //! * [`refuse`]: the crystals this engine does not differentiate.
 //!
 //! Eigenvalues are returned shifted by `Crystal::reference`, as `solve()` returns them; the
@@ -18,7 +19,10 @@
 use super::{Bands, Matrix, Request};
 use crate::{
     math::{fft::Fft3, storage::StoredMatrix},
-    models,
+    models::{
+        self,
+        hubbard_request::{check_crystal_case, check_scope, CrystalCase, Use},
+    },
     periodic::{
         invalid,
         screened_exchange::ExxDivTreatment,
@@ -29,12 +33,15 @@ use crate::{
     Buffer, Error, Result,
 };
 
-/// What this engine cannot differentiate, from the crystal itself: float32 data,
-/// DFT+U, a hybrid without the PAW spheres its projections were built from, and a mesh reduced by
-/// space-group symmetry whose operations the snapshot does not carry ([`reduced_mesh`]; with them
-/// the engine averages the k-sum over the group, CF-6). A collinear
-/// spin-polarized crystal (`spins = 2`) and a spinor, magnetic or not, hybrid or not, are
-/// differentiated (the one-center operator the model returns carries the non-collinear remainder).
+/// What this engine cannot differentiate, from the crystal itself: float32 data, a DFT+U hybrid
+/// outside the unpolarized, non-spinor crystals on the whole mesh or its time-reversal half
+/// ([`require_hubbard_hybrid_scope`]), a hybrid without the PAW spheres its projections were
+/// built from, more than two spin channels, and a mesh reduced by space-group symmetry whose
+/// operations the snapshot does not carry ([`reduced_mesh`]; with them the engine averages the
+/// k-sum over the group, CF-6). A DFT+U crystal, a collinear spin-polarized crystal
+/// (`spins = 2`) and a spinor, magnetic or not, hybrid or not, are differentiated (the
+/// one-center operator the model returns carries the non-collinear remainder); with a hybrid
+/// the +U layer is differentiated for the unpolarized scalar crystal only.
 pub fn refuse(c: &Crystal) -> Result<()> {
     super::check_request(&request(c))?;
     let no = |what: &str| {
@@ -42,11 +49,7 @@ pub fn refuse(c: &Crystal) -> Result<()> {
             "crystal forces are not available for {what}"
         )))
     };
-    if c.hubbard.as_ref().is_some_and(|h| h.is_active()) {
-        if c.screened_exchange()?.is_some() {
-            return no("a DFT+U hybrid crystal");
-        }
-    }
+    require_hubbard_hybrid_scope(c, Use::CrystalForce)?;
     if c.screened_exchange()?.is_some() && c.hybrid.is_none() {
         return no("a hybrid crystal without the PAW spheres of its sites block");
     }
@@ -57,6 +60,27 @@ pub fn refuse(c: &Crystal) -> Result<()> {
         reduced_mesh(c).map_err(|cause| {
             Error::Unsupported(format!("crystal forces are not available for {cause}"))
         })?;
+    }
+    Ok(())
+}
+
+/// The scope of an active DFT+U table on a screened hybrid for the consumer `scope`
+/// ([`Use::CrystalForce`] or [`Use::CrystalStress`]): the table of
+/// [`models::hubbard_request`] and the cases its hybrid arm leaves out, which the setup and the
+/// snapshot loader refuse by the same names (a spinor, two spin channels, a mesh reduced beyond
+/// time reversal). Without an active table or a hybrid there is nothing to refuse here: an inert
+/// table is the plain hybrid.
+pub fn require_hubbard_hybrid_scope(c: &Crystal, scope: Use) -> Result<()> {
+    if c.hubbard.as_ref().is_some_and(|h| h.is_active()) && c.screened_exchange()?.is_some() {
+        check_scope(&c.functional, c.precision.name(), scope)?;
+        check_crystal_case(
+            &c.functional,
+            CrystalCase {
+                spinor: c.spinor,
+                spins: c.spins,
+                reduced_mesh: c.permutations.len() > 1 && c.points.len() > 1,
+            },
+        )?;
     }
     Ok(())
 }
@@ -78,7 +102,8 @@ pub fn is_reduced(c: &Crystal) -> bool {
 /// Whether a mesh reduced by space-group operations can be differentiated: the snapshot must
 /// carry the operations (its `setup` block) to average the k-sum over. A time-reversal-symmetric
 /// spin-orbit crystal is (it carries the charge alone, a scalar under the spin rotation); a
-/// magnetic one is not (its moment would need the spin rotation of every operation). A hybrid is:
+/// magnetic one is only with the magnetic group in the snapshot (else its moment would need the
+/// spin rotation of every operation). A hybrid is:
 /// its exact exchange rotates the states of the listed points, with the SU(2) factor of every
 /// operation for a spinor ([`crate::periodic::star`]). The cause names what to do.
 pub fn reduced_mesh(c: &Crystal) -> std::result::Result<(), String> {
@@ -127,8 +152,9 @@ pub fn request(c: &Crystal) -> Request {
 
 /// `E = band + electrostatic + xc + constant` (Hartree) of the density matrices `densities`
 /// (`spin * nk + k`, `C f C^+` with the solver's occupations): `PeriodicResult::energy` for the
-/// converged ones, with no entropy. Raises for a hybrid, a meta-GGA or a DFT+U crystal, whose
-/// energies have more terms.
+/// converged ones, with no entropy, including `E_U` of the same densities when the crystal
+/// carries an active DFT+U table. Raises for a hybrid or a meta-GGA, whose energies have more
+/// terms ([`hybrid_state_energy`] covers the hybrid).
 pub fn state_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
     let definition = models::functional(&c.functional)?;
     if definition.screened_exchange.is_some() || definition.requires_tau {
@@ -142,31 +168,34 @@ pub fn state_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
     let (rho, q) = solver::density(c, densities)?;
     let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
     let terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
-    let hubbard_energy = match &c.hubbard {
+    Ok(terms.iter().sum::<f64>() + hubbard_energy(c, densities)?)
+}
+
+/// `E_U` (Hartree) of the density matrices `densities`: the energy of the active DFT+U table, zero
+/// without one (an inert table included).
+fn hubbard_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
+    match &c.hubbard {
         Some(h) if h.is_active() => {
             let n = h.occupations(c, densities)?;
-            h.energy(c, &n)?
+            h.energy(c, &n)
         }
-        _ => 0.0,
-    };
-    Ok(terms.iter().sum::<f64>() + hubbard_energy)
+        _ => Ok(0.0),
+    }
 }
 
 /// `E = band + electrostatic + xc + exact exchange + constant` (Hartree) of a hybrid crystal, with
 /// the divergence treatment of the SCF (`options.exxdiv_treatment`): the energy of the converged
-/// `PeriodicResult::matrices`, with no entropy.
+/// `PeriodicResult::matrices`, with no entropy, plus `E_U` of the same densities when the crystal
+/// carries an active DFT+U table (`E = E_hybrid[D] + E_U[n(D)]`).
 pub fn hybrid_state_energy(
     c: &Crystal,
     densities: &[StoredMatrix],
     exxdiv: ExxDivTreatment,
 ) -> Result<f64> {
     let definition = models::functional(&c.functional)?;
-    if definition.screened_exchange.is_none()
-        || definition.requires_tau
-        || c.hubbard.as_ref().is_some_and(|h| h.is_active())
-    {
+    if definition.screened_exchange.is_none() || definition.requires_tau {
         return Err(Error::Unsupported(
-            "hybrid_state_energy covers the hybrid crystal without DFT+U".into(),
+            "hybrid_state_energy covers the hybrid crystal without meta-GGA".into(),
         ));
     }
     if densities.len() != c.spins * c.points.len() {
@@ -175,7 +204,9 @@ pub fn hybrid_state_energy(
     let (rho, q) = solver::density(c, densities)?;
     let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
     let terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
-    Ok(terms.iter().sum::<f64>() + c.hybrid_exchange(densities, exxdiv)?.energy)
+    Ok(terms.iter().sum::<f64>()
+        + c.hybrid_exchange(densities, exxdiv)?.energy
+        + hubbard_energy(c, densities)?)
 }
 
 /// The exact-exchange matrices `K_s(k)` (`spin * nk + k`) of the density matrices `densities`,
@@ -433,7 +464,11 @@ impl super::Hubbard for Crystal {
 }
 
 impl Crystal {
-    /// The +U hook of this crystal, `None` when the crystal carries no active DFT+U.
+    /// The +U hook of this crystal, `None` when the crystal carries no active DFT+U. The hook is
+    /// the operator `O_s` of the density of a state whatever the functional: a hybrid crystal's
+    /// exact exchange is a separate operator of the same density
+    /// ([`exchange_operators`]), so the provider re-diagonalizes with both and the hook adds
+    /// nothing of its own to the exchange.
     pub fn hubbard_hook(&self) -> Option<&dyn super::Hubbard> {
         if self.hubbard.as_ref().is_some_and(|h| h.is_active()) {
             Some(self)

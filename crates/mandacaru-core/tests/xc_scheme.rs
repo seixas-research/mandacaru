@@ -1,34 +1,20 @@
 //! The radial exchange-correlation scheme of the atom and of the PAW one-center terms (XC-SW,
 //! D-2/D-2b): production is the variational scheme (`spherical::exchange_correlation`, the
 //! scheme of the molecular PAW path) for the reference-atom SCF, the unscreening and the
-//! one-center terms alike; the atom-solver scheme the 431 shipped datasets were produced with
-//! (`radial_xc`, derivatives on subset nodes, splined back) survives only as the `doc(hidden)`
-//! `AtomSolver` seam (`paw_generate`, `paw_search*`, `paw_diagnose*`).
+//! one-center terms alike.
 //!
-//! This file holds the independent evidence that the new scheme is right and the measured size of
-//! the difference:
+//! This file holds the independent evidence that the scheme is right:
 //!
 //! * its potential is the functional derivative of its own discrete energy (finite differences of
 //!   the energy in one node of the density, edge nodes included);
-//! * against the continuum functional derivative evaluated with sixth-order derivatives it is
-//!   closer than the atom-solver scheme (`CONTINUUM_*`);
-//! * LDA is identical to the atom-solver scheme everywhere the density is above the kernel's
-//!   exchange floor (2e-12), and differs by the uniform-gas continuation below it; PBE holds the
-//!   uniform-gas exchange at the floor density and so carries a constant `-1.874e-4 Ha` to
-//!   infinity, which the variational scheme does not (its potential decays to zero there; a
+//! * it is within `CONTINUUM_GATES` of the continuum functional derivative evaluated with
+//!   sixth-order derivatives, and the same potential without the gradient term is far off;
+//! * the PBE potential decays to zero in the tail instead of holding a uniform-gas constant (a
 //!   dataset's `v_local` is `-Zv/r` beyond its local radius by construction on every path,
 //!   `paw::generate::ionic_tail`, checked per file by G14);
-//! * the atom is solved with the scheme it is asked for.
-use mandacaru_core::models::{
-    radial_xc,
-    relativity::Treatment,
-    spherical, xc,
-    xc_scheme::{AtomSolver, Variational, XcSource},
-};
-use mandacaru_core::paw::generate::{
-    recipe::Recipe,
-    reference::{solve_reference, solve_reference_with},
-};
+//! * the atom is solved with this scheme.
+use mandacaru_core::models::{relativity::Treatment, spherical, xc};
+use mandacaru_core::paw::generate::{recipe::Recipe, reference::solve_reference};
 use mandacaru_core::Context;
 use std::f64::consts::PI;
 
@@ -133,30 +119,6 @@ fn the_potential_is_the_functional_derivative_of_the_energy_it_integrates() {
     }
 }
 
-/// The control: the atom-solver potential is not the derivative of any discrete energy (its
-/// derivatives live on subset nodes). Against the same finite differences it misses by 100 times
-/// the gate and more, so the check can tell the two schemes apart.
-#[test]
-fn the_atom_solver_potential_is_not_the_derivative_of_the_discrete_energy() {
-    let ctx = context();
-    let atom = atom_of(&ctx, "O", "pbe");
-    let (r, rho) = (atom.r.as_slice(), atom.density.as_slice());
-    let legacy = radial_xc::xc_potential(&ctx, r, rho, "pbe", false)
-        .unwrap()
-        .1;
-    let n = r.len();
-    let mut miss = 0f64;
-    for i in [0, 1, n / 40, n / 12, n / 6, n / 3] {
-        let fd = energy_derivative(&ctx, r, rho, "pbe", false, i);
-        miss = worst(miss, (fd - legacy[i]).abs() / legacy[i].abs().max(1.));
-    }
-    eprintln!(
-        "atom-solver potential against dE/drho: relative {miss:.3e} ({:.0} gates)",
-        miss / DERIVATIVE_GATE
-    );
-    assert!(miss / DERIVATIVE_GATE > 100.0);
-}
-
 fn sixth(y: &[f64], i: usize, h: f64) -> f64 {
     (45. * (y[i + 1] - y[i - 1]) - 9. * (y[i + 2] - y[i - 2]) + (y[i + 3] - y[i - 3])) / (60. * h)
 }
@@ -199,35 +161,21 @@ fn deviation(r: &[f64], v: &[f64], reference: &[f64], lo: f64, hi: f64) -> f64 {
 /// Gates on the distance (Ha) to the continuum derivative, per window of the radius (Bohr), for
 /// the variational scheme: measured O/Si 7.5e-5 / 5.0e-5 in `[0.2, 1)` (the cusp region; a
 /// second-order difference on a grid of 0.0025 Bohr), 6.1e-7 / 1.8e-6 in `[1, 4)` and
-/// 1.5e-7 / 2.4e-8 in `[4, 10)`. The atom-solver scheme measures 9.5e-4 / 5.3e-4, 5.8e-5 /
-/// 2.9e-4 and 3.2e-5 / 3.0e-5.
+/// 1.5e-7 / 2.4e-8 in `[4, 10)`.
 const CONTINUUM_GATES: [(f64, f64, f64); 3] = [(0.2, 1., 1.5e-4), (1., 4., 3e-6), (4., 10., 5e-7)];
 
 #[test]
-fn the_variational_potential_is_closer_to_the_continuum_derivative_than_the_atom_solver_one() {
+fn the_variational_potential_is_close_to_the_continuum_derivative() {
     let ctx = context();
     for symbol in ["O", "Si"] {
         let atom = atom_of(&ctx, symbol, "pbe");
         let (r, rho) = (atom.r.as_slice(), atom.density.as_slice());
         let reference = continuum(r, rho, "pbe");
         let variational = spherical::exchange_correlation(&ctx, r, rho, "pbe", false).unwrap();
-        let legacy = radial_xc::xc_potential(&ctx, r, rho, "pbe", false)
-            .unwrap()
-            .1;
         for (lo, hi, gate) in CONTINUUM_GATES {
             let ours = deviation(r, variational.potential.as_slice(), &reference, lo, hi);
-            let theirs = deviation(r, &legacy, &reference, lo, hi);
-            eprintln!(
-                "{symbol} [{lo}, {hi}): variational {ours:.2e}, atom-solver {theirs:.2e} ({:.0}x)",
-                theirs / ours
-            );
+            eprintln!("{symbol} [{lo}, {hi}): variational {ours:.2e}");
             assert!(ours <= gate, "{symbol} [{lo}, {hi}): {ours:e} > {gate:e}");
-            // The atom-solver scheme is the less accurate one in every window, by a factor the
-            // measurement bounds from below (12 in the cusp window, 90 and more outside it).
-            assert!(
-                theirs > 10. * ours,
-                "{symbol} [{lo}, {hi}): {ours:e} against {theirs:e}"
-            );
         }
         // The control: the same potential without the gradient (flux) term is far off.
         let lda = spherical::exchange_correlation(&ctx, r, rho, "lda", false).unwrap();
@@ -241,120 +189,49 @@ fn the_variational_potential_is_closer_to_the_continuum_derivative_than_the_atom
 }
 
 #[test]
-fn the_schemes_agree_for_lda_above_the_floor_and_for_pbe_in_the_stride_one_region() {
-    let ctx = context();
-    // LDA: identical wherever the density is above the exchange floor; below it the atom-solver
-    // scheme continues the uniform gas (a step of 1.86e-4 Ha at 2e-12) and the kernel drops it.
-    let atom = atom_of(&ctx, "O", "lda");
-    let (r, rho) = (atom.r.as_slice(), atom.density.as_slice());
-    let legacy = radial_xc::xc_potential(&ctx, r, rho, "lda", false)
-        .unwrap()
-        .1;
-    let variational = spherical::exchange_correlation(&ctx, r, rho, "lda", false).unwrap();
-    let mut above = 0f64;
-    let mut below = 0f64;
-    for i in 0..r.len() {
-        let d = (legacy[i] - variational.potential.as_slice()[i]).abs();
-        if rho[i] > 2e-12 {
-            above = worst(above, d);
-        } else {
-            below = worst(below, d);
-        }
-    }
-    eprintln!("O lda: above the floor {above:.2e} Ha, below it up to {below:.3e} Ha");
-    assert!(above <= 1e-12, "{above:e}");
-    assert!((1.8e-4..1.9e-4).contains(&below), "{below:e}");
-    // PBE: the same up to the stride-one region of the atom-solver derivative (r < 0.2 Bohr, the
-    // first node aside) and different, by a measured amount, beyond it.
-    let atom = atom_of(&ctx, "O", "pbe");
-    let (r, rho) = (atom.r.as_slice(), atom.density.as_slice());
-    let legacy = radial_xc::xc_potential(&ctx, r, rho, "pbe", false)
-        .unwrap()
-        .1;
-    let variational = spherical::exchange_correlation(&ctx, r, rho, "pbe", false).unwrap();
-    let inner = deviation(r, variational.potential.as_slice(), &legacy, 0.01, 0.2);
-    let core = deviation(r, variational.potential.as_slice(), &legacy, 0.2, 1.);
-    let valence = deviation(r, variational.potential.as_slice(), &legacy, 1., 14.);
-    eprintln!("O pbe: atom-solver against variational: [0.01, 0.2) {inner:.2e}, [0.2, 1) {core:.2e}, [1, 14) {valence:.2e}");
-    assert!(inner <= 1e-12, "{inner:e}");
-    assert!((9e-4..1e-3).contains(&core), "{core:e}");
-    assert!((1e-4..4e-4).contains(&valence), "{valence:e}");
-}
-
-#[test]
 fn the_pbe_tail_decays_to_zero_instead_of_holding_the_uniform_gas_value() {
     let ctx = context();
     let atom = atom_of(&ctx, "O", "pbe");
     let (r, rho) = (atom.r.as_slice(), atom.density.as_slice());
-    let legacy = radial_xc::xc_potential(&ctx, r, rho, "pbe", false)
-        .unwrap()
-        .1;
     let variational = spherical::exchange_correlation(&ctx, r, rho, "pbe", false).unwrap();
     for x in [20.0, 25.0, 29.9] {
         let i = r.iter().position(|v| *v >= x).unwrap();
-        let (old, new) = (legacy[i], variational.potential.as_slice()[i]);
+        let new = variational.potential.as_slice()[i];
         eprintln!(
-            "O pbe r={:.1}: rho {:.2e}, atom-solver {old:.6e}, variational {new:.3e}",
+            "O pbe r={:.1}: rho {:.2e}, variational {new:.3e}",
             r[i], rho[i]
-        );
-        assert!(
-            (old + 1.873829e-4).abs() < 1e-9,
-            "the constant of the legacy tail: {old:e}"
         );
         assert_eq!(new, 0.0, "the variational tail beyond the floor");
     }
 }
 
 #[test]
-fn the_atom_is_solved_with_the_scheme_it_is_asked_for() {
+fn the_atom_is_solved_with_the_variational_scheme() {
     let ctx = context();
-    let recipe = Recipe::for_dataset("O", "pbe", Treatment::Scalar).unwrap();
-    let production = solve_reference(&ctx, &recipe).unwrap();
-    let seam = solve_reference_with(&ctx, &recipe, &AtomSolver).unwrap();
-    assert!(production.converged && seam.converged);
-    let on = |atom: &mandacaru_core::models::atom::Atom, scheme: &dyn XcSource| {
-        let rho = atom
-            .density
-            .as_slice()
-            .iter()
-            .map(|d| d.max(0.))
-            .collect::<Vec<_>>();
-        // A scalar-relativistic atom is solved with the relativistic exchange factor.
-        let relativistic = atom.relativity.relativistic_exchange();
-        assert!(
-            relativistic,
-            "the reference atom of a PAW dataset is scalar relativistic"
-        );
-        let field = scheme
-            .evaluate(&ctx, atom.r.as_slice(), &rho, "pbe", relativistic)
-            .unwrap();
-        field
-            .potential
-            .iter()
-            .zip(atom.xc.as_slice())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0., worst)
-    };
-    let own = (on(&production, &Variational), on(&seam, &AtomSolver));
-    let crossed = (on(&production, &AtomSolver), on(&seam, &Variational));
-    eprintln!("atom potential against its own scheme {own:?}, against the other {crossed:?}");
-    assert!(own.0 <= 1e-12 && own.1 <= 1e-12, "{own:?}");
-    // The control: the other scheme on the same density differs by the tail offset and more.
-    assert!(
-        crossed.0 > 100. * 1e-12 && crossed.1 > 100. * 1e-12,
-        "{crossed:?}"
-    );
-    // What the scheme change does to the atom itself, for the record: the PBE eigenvalues move by
-    // up to 1.2 mHa, the energy by 2.2 mHa (oxygen).
-    let shift = production
-        .eigenvalues
+    let production = atom_of(&ctx, "O", "pbe");
+    assert!(production.converged);
+    let rho = production
+        .density
+        .as_slice()
         .iter()
-        .zip(&seam.eigenvalues)
+        .map(|d| d.max(0.))
+        .collect::<Vec<_>>();
+    // A scalar-relativistic atom is solved with the relativistic exchange factor.
+    let relativistic = production.relativity.relativistic_exchange();
+    assert!(
+        relativistic,
+        "the reference atom of a PAW dataset is scalar relativistic"
+    );
+    let field =
+        spherical::exchange_correlation(&ctx, production.r.as_slice(), &rho, "pbe", relativistic)
+            .unwrap();
+    let own = field
+        .potential
+        .as_slice()
+        .iter()
+        .zip(production.xc.as_slice())
         .map(|(a, b)| (a - b).abs())
         .fold(0., worst);
-    eprintln!(
-        "O pbe: eigenvalues move by {shift:.3e} Ha, energy by {:.3e} Ha",
-        (production.energy - seam.energy).abs()
-    );
-    assert!((5e-4..3e-3).contains(&shift), "{shift:e}");
+    eprintln!("atom potential against its own scheme {own:?}");
+    assert!(own <= 1e-12, "{own:?}");
 }

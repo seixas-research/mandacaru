@@ -13,6 +13,7 @@
 //! Atomic units: densities in Bohr^-3, potentials in Hartree.
 use super::{invalid, xc};
 use crate::{math::SpatialGrid, product, Buffer, Context, Result};
+use nalgebra::{Matrix3, Vector3};
 
 /// The packed upper triangle of a symmetric 5 x 5 matrix.
 const PACKED: usize = 15;
@@ -556,7 +557,21 @@ pub const UNPOLARIZED: f64 = 1e-10;
 /// (`models::noncollinear`: `E = E_coll[(n +- |m|) / 2]`, `v_a = (v_up - v_dn) m_a / 2|m|`)
 /// along a change `(dn, dm)`. The longitudinal change `m_hat . dm` goes through the collinear
 /// [`Kernel`] of the frame densities; the transverse change turns `m_hat` and takes the weight
-/// `(v_up - v_dn) / 2|m|`. Where every `|m|` is at or below [`UNPOLARIZED`] times the largest
+/// `(v_up - v_dn) / 2|m|`.
+///
+/// A gradient functional takes the molecule's one spin axis instead
+/// (`models::noncollinear::rotate_about_axis`): `E = E_coll[(n +- u . m) / 2]`, with `w = (v_up -
+/// v_dn) / 2` the Pauli potentials are `v_a(x) = w u_a + (u . m) r_a + (r . m) u_a`, `r = R T`,
+/// `T = sum_x w m` and `R` the resolvent of `S = sum_x m m^T` on the plane perpendicular to `u`
+/// (`noncollinear::SpinAxis::resolvent`): the axis turns with the magnetization, globally. The
+/// kernel is the exact derivative of that potential: `du = R dS u`, `dS = sum_x (m dm^T +
+/// dm m^T)`, the frame densities move by `(dn +- (u . dm + du . m)) / 2` through the collinear
+/// [`Kernel`] (`dw`), `dT = sum_x (dw m + w dm)` and
+/// `dR = R dS R - dl R^2 - R^2 dS u u^T - u u^T dS R^2` (`dl = u^T dS u`) give `dr = dR T + R dT`,
+/// and `dv_a = dw u_a + w du_a + (du . m + u . dm) r_a + (u . m) dr_a + (dr . m + r . dm) u_a +
+/// (r . m) du_a`. At a collinear reference `r = 0` and `du` is the whole transverse response
+/// `w du_a`. Its second change ([`Self::second_change`]) still holds the axis fixed (no axis response).
+/// Where every `|m|` is at or below [`UNPOLARIZED`] times the largest
 /// charge (a Kramers-unpolarized reference, whose magnetization is roundoff) the
 /// energy depends on `|dm|`, which is not differentiable for a gradient functional; the
 /// kernel is then the collinear spin kernel along each axis, the derivative along every change
@@ -575,6 +590,21 @@ pub struct NoncollinearKernel {
     /// `|m|`, zero at or below the floor.
     norms: Buffer<f64>,
     isotropic: bool,
+    /// The molecule's one spin axis of a magnetized gradient-functional reference.
+    axis_frame: Option<AxisFrame>,
+}
+
+/// What the kernel of a gradient functional's one spin axis needs of its reference (struct docs).
+struct AxisFrame {
+    u: Vector3<f64>,
+    /// `R`, the resolvent of `S` perpendicular to `u`.
+    resolvent: Matrix3<f64>,
+    /// `[axis][point]`: the reference's magnetization.
+    magnetization: Buffer<f64>,
+    /// `w = (v_up - v_dn) / 2` per point.
+    spin: Buffer<f64>,
+    /// `r = R T`, `T = sum_x w m`.
+    shift: Vector3<f64>,
 }
 
 impl NoncollinearKernel {
@@ -587,7 +617,7 @@ impl NoncollinearKernel {
         name: &str,
         relativistic: bool,
     ) -> Result<Self> {
-        use super::noncollinear::{rotate, NORM_FLOOR};
+        use super::noncollinear::{rotate, rotate_about_axis, NORM_FLOOR};
         let n = grid.index.points();
         if fields.len() != product(&[4, n])? {
             return Err(invalid(
@@ -610,7 +640,12 @@ impl NoncollinearKernel {
             fields[n..].fill(0.);
         }
         let fields = fields.as_slice();
-        let rotated = rotate(ctx, n, fields, None)?;
+        let fixed_axis = !isotropic && super::functional(name)?.semilocal != "lda";
+        let rotated = if fixed_axis {
+            rotate_about_axis(ctx, n, fields)?
+        } else {
+            rotate(ctx, n, fields, None)?
+        };
         // The frame densities as the spinor potential sees them: nonnegative up to roundoff.
         let mut frame = ctx.copy_slice(rotated.densities.as_slice())?;
         for value in frame.as_mut_slice() {
@@ -631,7 +666,28 @@ impl NoncollinearKernel {
         let mut axes = ctx.allocate::<f64>(product(&[3, n])?)?;
         let mut transverse = ctx.allocate::<f64>(n)?;
         let mut kept = ctx.allocate::<f64>(n)?;
-        for k in 0..n {
+        let axis_frame = if let Some(frame) = rotated.spin_frame().filter(|_| fixed_axis) {
+            let r = frame.resolvent();
+            let resolvent = Matrix3::from_fn(|a, b| r[a][b]);
+            let mut spin = ctx.allocate::<f64>(n)?;
+            let mut pull = Vector3::zeros();
+            for k in 0..n {
+                spin.as_mut_slice()[k] = 0.5 * (v[k] - v[n + k]);
+                for a in 0..3 {
+                    pull[a] += spin.as_slice()[k] * fields[(a + 1) * n + k];
+                }
+            }
+            Some(AxisFrame {
+                u: Vector3::from(frame.direction()),
+                resolvent,
+                magnetization: ctx.copy_slice(&fields[n..])?,
+                spin,
+                shift: resolvent * pull,
+            })
+        } else {
+            None
+        };
+        for k in (0..n).filter(|_| !fixed_axis) {
             if norms[k] > NORM_FLOOR {
                 kept.as_mut_slice()[k] = norms[k];
                 transverse.as_mut_slice()[k] = 0.5 * (v[k] - v[n + k]) / norms[k];
@@ -650,6 +706,7 @@ impl NoncollinearKernel {
             transverse,
             norms: kept,
             isotropic,
+            axis_frame,
         })
     }
     pub fn points(&self) -> usize {
@@ -688,6 +745,33 @@ impl NoncollinearKernel {
             ));
         }
         let mut spins = ctx.allocate::<f64>(2 * n)?;
+        if let Some(frame) = &self.axis_frame {
+            // The frame densities move linearly with `u . dm`: the collinear second change along
+            // the axis, `v_a = (V2_up - V2_dn) u_a / 2`, the axis itself not turning.
+            let u = &frame.u;
+            for k in 0..n {
+                let s = (0..3).map(|a| u[a] * delta[(a + 1) * n + k]).sum::<f64>();
+                spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
+                spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
+            }
+            let v2 = second_change(
+                ctx,
+                grid,
+                self.frame.as_slice(),
+                &self.name,
+                self.relativistic,
+                spins.as_slice(),
+            )?;
+            let v2 = v2.as_slice();
+            let mut out = ctx.allocate::<f64>(4 * n)?;
+            for k in 0..n {
+                out.as_mut_slice()[k] = 0.5 * (v2[k] + v2[n + k]);
+                for a in 0..3 {
+                    out.as_mut_slice()[(a + 1) * n + k] = 0.5 * (v2[k] - v2[n + k]) * u[a];
+                }
+            }
+            return Ok(out);
+        }
         if !self.isotropic {
             let (axes, norms) = (self.axes.as_slice(), self.norms.as_slice());
             let along = |k: usize| {
@@ -788,6 +872,67 @@ impl NoncollinearKernel {
         }
         Ok(out)
     }
+    /// [`Self::apply`] about the one spin axis (struct docs).
+    fn apply_about_axis(
+        &self,
+        ctx: &Context,
+        grid: &SpatialGrid,
+        frame: &AxisFrame,
+        delta: &[f64],
+        out: &mut [f64],
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let n = self.points;
+        let (m, w) = (frame.magnetization.as_slice(), frame.spin.as_slice());
+        let magnetization = |k: usize| Vector3::new(m[k], m[n + k], m[2 * n + k]);
+        let change = |k: usize| Vector3::new(delta[n + k], delta[2 * n + k], delta[3 * n + k]);
+        let (u, resolvent, r) = (&frame.u, &frame.resolvent, &frame.shift);
+        // `dS = sum_x (m dm^T + dm m^T)`, the axis `du = R dS u` and `dl = u^T dS u`.
+        let mut ds = Matrix3::zeros();
+        for k in 0..n {
+            let (a, b) = (magnetization(k), change(k));
+            ds += a * b.transpose() + b * a.transpose();
+        }
+        let du = resolvent * (ds * u);
+        let dl = u.dot(&(ds * u));
+        // The collinear kernel of the frame change `(dn +- (u . dm + du . m)) / 2`.
+        let mut spins = ctx.allocate::<f64>(2 * n)?;
+        let mut response = ctx.allocate::<f64>(2 * n)?;
+        for k in 0..n {
+            let s = u.dot(&change(k)) + du.dot(&magnetization(k));
+            spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
+            spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
+        }
+        self.collinear
+            .apply(grid, spins.as_slice(), response.as_mut_slice(), scratch)?;
+        let v = response.as_slice();
+        let dw = |k: usize| 0.5 * (v[k] - v[n + k]);
+        // `dT = sum_x (dw m + w dm)` and `dr = dR T + R dT`.
+        let mut dt = Vector3::zeros();
+        let mut t = Vector3::zeros();
+        for k in 0..n {
+            dt += dw(k) * magnetization(k) + w[k] * change(k);
+            t += w[k] * magnetization(k);
+        }
+        let r2 = resolvent * resolvent;
+        let uut = u * u.transpose();
+        let dr_matrix = resolvent * ds * resolvent - dl * r2 - r2 * ds * uut - uut * ds * r2;
+        let dr = dr_matrix * t + resolvent * dt;
+        for k in 0..n {
+            let (mk, dk) = (magnetization(k), change(k));
+            out[k] = 0.5 * (v[k] + v[n + k]);
+            let vector = dw(k) * u
+                + w[k] * du
+                + (du.dot(&mk) + u.dot(&dk)) * r
+                + u.dot(&mk) * dr
+                + (dr.dot(&mk) + r.dot(&dk)) * u
+                + r.dot(&mk) * du;
+            for a in 0..3 {
+                out[(a + 1) * n + k] = vector[a];
+            }
+        }
+        Ok(())
+    }
     /// Work arrays for [`Self::apply`].
     pub fn scratch(&self, ctx: &Context) -> Result<Scratch> {
         self.collinear.scratch(ctx)
@@ -840,6 +985,9 @@ impl NoncollinearKernel {
                 })?;
             }
             return Ok(());
+        }
+        if let Some(frame) = &self.axis_frame {
+            return self.apply_about_axis(ctx, grid, frame, delta, out, scratch);
         }
         let (axes, transverse) = (self.axes.as_slice(), self.transverse.as_slice());
         let along = |k: usize| {

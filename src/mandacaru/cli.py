@@ -64,8 +64,8 @@ def main(argv=None):
     parser.add_argument("--load-crystal")
     parser.add_argument(
         "--crystal-orbitals", choices=("k-space", "real-space"), default=None,
-        help="orbitals of a quantum method on a crystal (default k-space, which is not yet "
-             "implemented and raises; real-space is the Born-von Karman supercell)")
+        help="orbitals of a quantum method on a crystal: k-space (default), complex Bloch orbitals, "
+             "or real-space, the real Born-von Karman supercell orbitals")
     parser.add_argument("--output")
     options = parser.parse_args(argv)
     from . import Mandacaru

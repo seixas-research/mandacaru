@@ -10,7 +10,7 @@ computed in Rust (`molecular::excitations`); the returned
 `mandacaru.analysis.excitations.Excitations` view converts units and holds no
 arithmetic of its own. Closed-shell and open-shell (spin-unrestricted) molecules are
 supported, with the `lda`, `pbe`, `r2scan` and `hse06` functionals and Hartree-Fock,
-and with the on-site DFT+U correction (`hubbard_u=`, Dudarev and Liechtenstein forms). A
+and with the on-site DFT+U correction (`hubbard_u=`, Dudarev and Liechtenstein forms; not with `hse06`). A
 spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) has its
 own two-component response with `lda` and `pbe`
 ([spinor references](#excited-states-spinor)). Any of these states can also be the surface
@@ -665,8 +665,9 @@ subshell is refused by name ([not yet available](#not-yet-available)).
   `bands=` left out keeps every band, and the explicit operator of that window can exceed
   the memory budget: the request then raises `NotImplementedError` and the message names the
   largest `bands=(valence, conduction)` that fits (or says that not even `bands=(1, 1)`
-  does). `kernel="adiabatic"` and a metallic, hybrid, DFT+U or meta-GGA crystal raise
-  `NotImplementedError`.
+  does). `kernel="adiabatic"` and a hybrid, DFT+U or meta-GGA crystal raise
+  `NotImplementedError`; a metallic crystal, or one with fractional occupations, raises
+  `ValueError`.
 
 (excited-states-refusals)=
 ## What raises
@@ -686,10 +687,12 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | `spin="singlet"` or `"triplet"` on an unrestricted reference (an open shell, `method="uhf"`, `spin=True` or `unrestricted=True`) | `ValueError`: an unrestricted reference has spin-conserving excitations of both spins, and the spin adaptation is that of a closed shell; leave `spin` unset |
 | An unrestricted reference with no gap between the highest occupied and lowest empty orbital of one spin | `ValueError` naming the spin channel |
 | `xc="pbe+rvv10"` or `"r2scan+rvv10"` | `NotImplementedError`: the nonlocal (rVV10) kernel is not implemented, and neglecting it would run a different calculation |
-| `hubbard_u=` where the ground state refuses it (a screened hybrid, a spin-orbit dataset, `precision="float32"`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error, raised when the calculation starts: no response is attempted |
+| `hubbard_u=` with `xc="hse06"` (`get_excitations` and `excited_state=`; [DFT+U on a hybrid](#dft-u-hybrid)) | `NotImplementedError` naming the excited states: the hybrid's SCF and forces run, its response does not |
+| `hubbard_u=` where the ground state refuses it (`precision="float32"`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error, raised when the calculation starts: no response is attempted |
 | A fractional-occupation state (a degenerate or nearly degenerate frontier shell, [Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError` naming the fractional occupations; give the spin state explicitly instead |
 | `precision="float32"` | `ValueError`: the response runs in `float64` only |
-| A crystal beyond an insulating `lda` or `pbe` one (closed shell, spin-polarized, or spinor with or without spin-orbit coupling) solved in the Bethe-Salpeter form (`pbc`, or `load_crystal=`; [Limits](#excited-states-limits)), or `kernel="adiabatic"` on a crystal | `NotImplementedError` |
+| A crystal beyond an insulating `lda` or `pbe` one (closed shell, spin-polarized, or spinor with or without spin-orbit coupling) solved in the Bethe-Salpeter form (`pbc`, or `load_crystal=`; [Limits](#excited-states-limits)), or `kernel="adiabatic"` on a crystal; a metal or fractional occupations are the next row | `NotImplementedError` |
+| A metallic crystal, or a crystal with fractional occupations (a smearing wider than the gap), solved in the Bethe-Salpeter form | `ValueError`: the occupied manifold is defined for an insulator only |
 | `approximation="casida"` on a crystal with more than 1500 transitions, or on a reference that is unstable against the coupling | `NotImplementedError`: the first asks for a smaller `bands=` or `approximation="tda"`; the second never falls back to Tamm-Dancoff |
 | A crystal's band window (every band when `bands=` is left out) whose operator does not fit the memory budget | `NotImplementedError` naming the largest `bands=(valence, conduction)` that fits, or that not even `bands=(1, 1)` does |
 | `spin="triplet"` on a spin-polarized or a spinor crystal | `ValueError`: its excitons have no triplet apart; its operator is `spin="singlet"` |

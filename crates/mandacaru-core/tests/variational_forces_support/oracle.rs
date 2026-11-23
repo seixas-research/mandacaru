@@ -6,6 +6,7 @@
 use mandacaru_core::{
     math::rigid,
     molecular::{
+        double_factorized::Replay,
         response::{match_orbitals, orbitals, Stationarity, DEGENERACY_TOLERANCE},
         transform::Model,
         MeanField, MolecularIntegrals, ScfOptions,
@@ -19,7 +20,7 @@ use mandacaru_core::{
     Buffer, Error, Geometry, LengthUnit, Result,
 };
 use nalgebra::DMatrix;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 type Matrix = DMatrix<C64>;
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -45,6 +46,11 @@ pub struct Options<'a> {
     /// the Cartesian or internal ones: a supercell's collective image directions (every image of a
     /// primitive atom moving together, the only motion its geometry continuation takes).
     pub directions: Option<&'a DMatrix<f64>>,
+    /// The kept set of a double-factorized model (`DoubleFactorized::replay`), replayed at every
+    /// displaced geometry (`MeanField::active_model_replaying`), as the Coulomb pivots are
+    /// replayed: the energy differenced is that of the truncated operator at a fixed kept set.
+    /// Needs `active_spec`.
+    pub replay: Option<&'a Replay>,
 }
 impl Default for Options<'_> {
     fn default() -> Self {
@@ -56,6 +62,7 @@ impl Default for Options<'_> {
             internal: false,
             extrapolate: true,
             directions: None,
+            replay: None,
         }
     }
 }
@@ -195,7 +202,8 @@ pub fn contracted_aligned(model: &Model, rdm: &SpatialRdms, alignment: &Alignmen
         ));
     }
     let one = model.one.as_slice();
-    let two = model.two.as_slice();
+    let two_elements = two_body_elements(model);
+    let two = two_elements.as_ref();
     let mut energy = C64::new(model.constant, 0.);
     for p in 0..m {
         for q in 0..m {
@@ -235,6 +243,31 @@ pub fn contracted_aligned(model: &Model, rdm: &SpatialRdms, alignment: &Alignmen
     }
     Ok(energy.re)
 }
+/// The tensor `<pq|rs>` of `model`: the stored one, or, for a double-factorized model, rebuilt
+/// from its kept leaves as `sum_l s_l L~^l_pr L~^l_qs` (the library never forms it; this is test
+/// support, `n^4` numbers).
+pub fn two_body_elements(model: &Model) -> Cow<'_, [C64]> {
+    let Some(factorized) = &model.factorized else {
+        return Cow::Borrowed(model.two.as_slice());
+    };
+    let n = factorized.n;
+    let mut two = vec![C64::default(); n * n * n * n];
+    for leaf in &factorized.leaves {
+        let l = leaf.matrix();
+        for p in 0..n {
+            for q in 0..n {
+                for r in 0..n {
+                    for s in 0..n {
+                        two[((p * n + q) * n + r) * n + s] +=
+                            C64::new(leaf.sign * l[(p, r)] * l[(q, s)], 0.);
+                    }
+                }
+            }
+        }
+    }
+    Cow::Owned(two)
+}
+
 pub fn gradient(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
@@ -251,6 +284,7 @@ pub fn gradient(
         internal,
         extrapolate,
         directions: chosen,
+        replay,
     } = *options;
     if integrals.samples.precision() != mandacaru_core::math::storage::Precision::Float64 {
         return Err(invalid(
@@ -376,10 +410,15 @@ pub fn gradient(
                         "displaced SCF failed while differentiating the variational Hamiltonian",
                     ));
                 }
-                let reduced = if let Some(spec) = active_spec {
-                    Arc::new(scf.active_model(&rebuilt, spec)?)
-                } else {
-                    scf.model(&rebuilt)?
+                let reduced = match (active_spec, replay) {
+                    (Some(spec), Some(plan)) => {
+                        Arc::new(scf.active_model_replaying(&rebuilt, spec, plan)?)
+                    }
+                    (Some(spec), None) => Arc::new(scf.active_model(&rebuilt, spec)?),
+                    (None, None) => scf.model(&rebuilt)?,
+                    (None, Some(_)) => {
+                        return Err(invalid("a replayed double factorization needs an active space"))
+                    }
                 };
                 if reduced.particles != model.particles
                     || reduced.frozen_indices.len() != model.frozen_indices.len()

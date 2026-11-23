@@ -106,8 +106,8 @@ def setup_request(driver, atoms, family, options, moments, spinor):
         'grid_shape': list(g.shape),
         'atoms': atoms_spec,
         # The Rust setup reduces the mesh itself: by the operations that keep it, then time
-        # reversal; the whole mesh for a magnetic or a non-time-reversal spinor crystal. A hybrid
-        # is reduced too when the operations reduce it beyond time reversal.
+        # reversal; a magnetic crystal by the operations that keep its moments (its magnetic
+        # group, for a spinor one). A hybrid too, when they beat time reversal.
         'mesh': {'size': list(map(int, size)), 'gamma': bool(gamma)},
         'functional': driver.xc,
         'precision': driver._precision,

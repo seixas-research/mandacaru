@@ -3,17 +3,9 @@
 //!
 //! The one-center constant is the all-electron valence energy minus the smooth one, both
 //! written as the band energy less the double-counting terms, so it needs the energy and the
-//! `int rho v` of each functional on each density: [`xc_energies`] takes the functional as an
-//! [`XcSource`] (`models::xc_scheme`): the production path passes `Variational`, the scheme the
-//! reference atom is solved with; the legacy `AtomSolver` is the parity seam.
-use crate::{
-    math::radial::integrate,
-    models::{
-        spherical,
-        xc_scheme::{XcField, XcSource},
-    },
-    Context, Result,
-};
+//! `int rho v` of each functional on each density: [`xc_energies`] evaluates the variational scheme
+//! (`models::spherical::exchange_correlation`), the scheme the reference atom is solved with.
+use crate::{math::radial::integrate, models::spherical, Context, Result};
 use std::f64::consts::PI;
 
 /// `E_H[rho] = 1/2 int v_H rho d^3r` by the trapezoid rule on `r`.
@@ -25,11 +17,10 @@ pub fn hartree_energy(ctx: &Context, r: &[f64], rho: &[f64]) -> Result<f64> {
     Ok(0.5 * integrate(r, &integrand)?)
 }
 
-/// `(E_xc[rho], int rho v_xc d^3r)` and the fields they come from.
+/// `(E_xc[rho], int rho v_xc d^3r)`.
 pub struct XcEnergies {
     pub energy: f64,
     pub rho_potential: f64,
-    pub field: XcField,
 }
 
 /// The exchange-correlation energy and `int rho v_xc` of `rho`, with the relativistic exchange
@@ -37,24 +28,22 @@ pub struct XcEnergies {
 /// double-counting terms from that atom's band energy, so they must be its own functional.
 pub fn xc_energies(
     ctx: &Context,
-    source: &dyn XcSource,
     r: &[f64],
     rho: &[f64],
     functional: &str,
     relativistic: bool,
 ) -> Result<XcEnergies> {
-    let field = source.evaluate(ctx, r, rho, functional, relativistic)?;
+    let field = spherical::exchange_correlation(ctx, r, rho, functional, relativistic)?;
     let shell = |i: usize| 4. * PI * r[i] * r[i];
     let energy = (0..r.len())
-        .map(|i| field.per_particle[i] * rho[i] * shell(i))
+        .map(|i| field.per_particle.as_slice()[i] * rho[i] * shell(i))
         .collect::<Vec<_>>();
     let virial = (0..r.len())
-        .map(|i| field.potential[i] * rho[i] * shell(i))
+        .map(|i| field.potential.as_slice()[i] * rho[i] * shell(i))
         .collect::<Vec<_>>();
     Ok(XcEnergies {
         energy: integrate(r, &energy)?,
         rho_potential: integrate(r, &virial)?,
-        field,
     })
 }
 
@@ -90,7 +79,6 @@ pub struct OneCenterEnergies {
 /// energy in the norm-conserving convention; this is the constant that makes it so.
 pub fn one_center_energies(
     ctx: &Context,
-    source: &dyn XcSource,
     r: &[f64],
     densities: &EnergyDensities<'_>,
     functional: &str,
@@ -98,7 +86,7 @@ pub fn one_center_energies(
 ) -> Result<OneCenterEnergies> {
     let hartree_ae = hartree_energy(ctx, r, densities.ae_valence)?;
     let hartree_ps = hartree_energy(ctx, r, densities.augmented)?;
-    let xc = |rho: &[f64]| xc_energies(ctx, source, r, rho, functional, relativistic);
+    let xc = |rho: &[f64]| xc_energies(ctx, r, rho, functional, relativistic);
     let ae = xc(densities.ae_valence)?;
     let ps = xc(densities.smooth_valence)?;
     let reference_valence = densities.band - hartree_ae - ae.rho_potential + ae.energy;

@@ -188,8 +188,7 @@ def _normalize_vdw_xc(xc, vdw):
             if ("lda" if xc is None else xc.strip().lower()).endswith("+rvv10"):
                 raise ValueError("cannot combine vdw='ts' with an rvv10 functional")
         elif vdw_norm is not None:
-            raise ValueError(
-                f"unknown vdw choice {vdw!r}; supported vdw options are 'rvv10' and 'ts'")
+            raise ValueError(f"unknown vdw choice {vdw!r}; supported vdw options are 'rvv10' and 'ts'")
     elif xc is not None and xc.strip().lower().endswith("+rvv10"):
         vdw_norm = "rvv10"
     if xc is not None and xc not in FUNCTIONALS:
@@ -300,10 +299,6 @@ def _close_log_at_exit(reference):
         calculator._write_summary_at_exit()
 
 
-def _method_key(name):
-    return str(name).lower().replace("_", "-")
-
-
 def resolve_method(name):
     if isinstance(name, str) and name.startswith("bloch-") and name[6:] in METHODS:
         raise ValueError(
@@ -311,9 +306,7 @@ def resolve_method(name):
             "(any periodic axis in atoms.pbc) as the Born-von Karman supercell of kpts"
         )
     if name not in METHODS:
-        raise ValueError(
-            f"unsupported native method {name!r}; available: {', '.join(METHODS)}"
-        )
+        raise ValueError(f"unsupported native method {name!r}; available: {', '.join(METHODS)}")
     return name, METHODS[name]
 
 
@@ -338,10 +331,11 @@ class Mandacaru(ASEProperties, Calculator):
     quantum methods start from a Hartree-Fock reference on the same geometry
     and basis, build the second-quantized Hamiltonian, map it to qubits and
     run the variational solver in Rust. On a structure with any periodic axis
-    (``atoms.pbc``), ``"vqe"``, ``"adapt-vqe"``, ``"vasqa"`` and ``"valsqa"``
-    solve the Born-von Karman supercell of the Gamma-centered ``kpts`` mesh
-    (the Gamma point alone by default) and report the energy per primitive
-    cell; the subspace methods refuse a crystal.
+    (``atoms.pbc``), ``"vqe"``, ``"adapt-vqe"``, ``"vasqa"``, ``"valsqa"``,
+    ``"subspace-vasqa"`` and ``"subspace-valsqa"`` solve the Born-von Karman
+    supercell of the Gamma-centered ``kpts`` mesh (the Gamma point alone by
+    default) and report the energy per primitive cell; ``"subspace-vqe"`` and
+    ``"subspace-adapt-vqe"`` refuse a crystal.
 
     The option groups are: geometry and grid (``atoms``, ``grid_spacing``,
     ``grid``, ``kinetic``, ``precision``, ``parallelization``, ``resources``); basis and
@@ -383,10 +377,11 @@ class Mandacaru(ASEProperties, Calculator):
         ``"adapt-vqe"``, ``"subspace-vqe"``, ``"subspace-adapt-vqe"``,
         ``"vasqa"``, ``"valsqa"``, ``"subspace-vasqa"``,
         ``"subspace-valsqa"``. Anything else raises ``ValueError`` naming
-        the available methods. ``"ghf"`` has no forces. ``"subspace-*"`` have
-        no forces. Forces exist for the other methods on a molecule, with
-        ``kinetic="spectral"``, no circuit execution, no ``taper=True`` and no
-        periodic cell. A periodic geometry runs ``"dft"``, and ``"vqe"``,
+        the available methods. ``"ghf"`` has no forces. ``"subspace-*"`` give
+        the forces of one eigenstate (``forces(root=...)``). Forces exist for
+        the other methods on a molecule, with ``kinetic="spectral"``, no
+        circuit execution, no ``taper=True`` and no periodic cell. A periodic
+        geometry runs ``"dft"``, and ``"vqe"``,
         ``"adapt-vqe"``, ``"vasqa"``, ``"valsqa"``, ``"subspace-vasqa"`` and
         ``"subspace-valsqa"`` on its Born-von Karman
         supercell (see below); the other methods refuse it. The
@@ -647,7 +642,8 @@ class Mandacaru(ASEProperties, Calculator):
         sets whole; closed shell only) and ``correlating_pairs`` (``True``
         keeps the correlating partner of every active doubly occupied orbital
         active; not together with ``symmetry``). A bad key or value raises ``ValueError`` at
-        ``run()``. ``None`` keeps every orbital. A crystal refuses it, and
+        ``run()``. ``None`` keeps every orbital. A crystal takes it
+        (``method="energy"`` only under ``crystal_orbitals="k-space"``), and
         the classical methods ignore it. Occupied orbitals must be frozen or
         active; the active space must be nonempty.
     load_hamiltonian : path, optional
@@ -1057,7 +1053,7 @@ class Mandacaru(ASEProperties, Calculator):
         energy of the model moves by more than ``tau``, plus the roundoff of
         the Pauli coefficients at or below ``1e-12`` Ha that the operator
         drops, as the dense route does (``0`` drops only roundoff). It changes energies; the run log states it. A
-        double-factorized model has no dense tensor: analytic forces, MP2
+        double-factorized model has no dense tensor: analytic forces (unless ``tau`` is ``0``), MP2
         natural orbitals, ``measurement_scheme="double-factorized"`` and the
         model's ``two_body`` raise ``NotImplementedError``. Any other method,
         representation or key raises ``ValueError``. A crystal builds no
@@ -1078,7 +1074,8 @@ class Mandacaru(ASEProperties, Calculator):
         directions of the molecule only. Any other value raises ``ValueError``.
     kpts : sequence of int or dict, optional
         Brillouin-zone mesh of a crystal (``"dft"``, and ``"vqe"``,
-        ``"adapt-vqe"``, ``"vasqa"``, ``"valsqa"`` on a periodic structure). A
+        ``"adapt-vqe"``, ``"vasqa"``, ``"valsqa"``, ``"subspace-vasqa"``,
+        ``"subspace-valsqa"`` on a periodic structure). A
         sequence of three positive integers is a Monkhorst-Pack mesh; a dict
         ``{"size": (n1, n2, n3), "gamma": bool}`` chooses whether the mesh is
         centered on Gamma. The default is the Gamma point alone. Three positive
@@ -1090,9 +1087,10 @@ class Mandacaru(ASEProperties, Calculator):
     crystal_orbitals : {"k-space", "real-space"}, default "k-space"
         The orbitals a quantum method on a crystal works in: ``"real-space"``,
         the real supercell orbitals, or ``"k-space"``, complex Bloch orbitals
-        with momentum-conserving excitations. ``"k-space"`` is not implemented
-        yet and raises ``NotImplementedError`` at ``run()``; pass
-        ``crystal_orbitals="real-space"``. Any other value raises
+        with momentum-conserving excitations. Under ``"k-space"`` an
+        ``active_space`` takes ``method="energy"`` only
+        (``NotImplementedError``) and a ``transfer=True`` handover with complex
+        orbital phases is declined. Any other value raises
         ``ValueError``; a value other than the default on a molecule raises
         ``ValueError`` at ``run()``.
     smearing : float, tuple or dict, optional
@@ -1124,9 +1122,10 @@ class Mandacaru(ASEProperties, Calculator):
     symmetry : bool, default True
         Reduce the k-mesh with the space-group operations of the cell (time
         reversal is always used). A spin-orbit (spinor) calculation is reduced
-        when it is nonmagnetic (a magnetic or spin-polarized one keeps the
-        full mesh: its magnetization would need the spin rotation of every
-        operation). A collinear moment pattern keeps the
+        by the space group when it is nonmagnetic and by its magnetic group
+        (the operations, alone or with time reversal, that keep the initial
+        moments) when atoms carry moments; a spin-polarized one without moments
+        keeps the full mesh. A collinear moment pattern keeps the
         operations that map every atom onto an atom of the same element and
         the same initial moment (an operation that would send a moment to its
         opposite is not kept); with ``symmetry=False`` nonzero initial
@@ -1162,13 +1161,13 @@ class Mandacaru(ASEProperties, Calculator):
         moment pattern, as without ``hubbard_u``); ``hubbard_response`` on such a mesh needs every
         ``hubbard_u`` atom fixed by every kept operation and raises
         ``ValueError`` naming ``symmetry=False`` otherwise.
-        ``NotImplementedError``: a screened hybrid functional. Other methods
-        raise ``ValueError``. The refusals that need the geometry (element, dataset)
-        are raised by the constructor when ``atoms`` is given and at the first
-        calculation otherwise, always before any SCF (a molecule's are always raised
-        at the first calculation, ``ValueError`` for an element or shell it lacks;
-        both collinear and spin-orbit datasets are supported for DFT+U and their
-        analytic forces include the +U term). With
+        ``NotImplementedError``, by name: what a screened hybrid (``xc="hse06"``) does not take. A
+        molecule runs its SCF and forces with it, an unpolarized crystal its SCF, forces and stress
+        (whole mesh or time-reversal half); the rest raises (spinor, spin-polarized or reduced-mesh
+        crystals, ``hubbard_response``, excited states, real time, Wannier and cRPA).
+        Other methods raise ``ValueError``. The refusals that need the geometry (element, dataset) are
+        raised by the constructor when ``atoms`` is given and at the first calculation otherwise, always
+        before any SCF (a molecule's at the first calculation); collinear and spin-orbit datasets both take ``hubbard_u``, forces included. With
         ``load_crystal`` the file owns the correction: leave the option out, or
         give the file's own values (a different mapping raises ``ValueError``
         at the first calculation, when the file is read). The result carries
@@ -1221,7 +1220,7 @@ class Mandacaru(ASEProperties, Calculator):
         the run log's ``[SCF SUMMARY]`` states the root and the overlap). The
         reference is closed-shell or spin-polarized (collinear) Kohn-Sham
         PAW-LCAO with ``xc="lda"``, ``"pbe"``, ``"r2scan"`` or ``"hse06"``,
-        with or without ``hubbard_u``, Hartree-Fock PAW-LCAO (``method="rhf"`` or
+        with or without ``hubbard_u`` (``"hse06"`` with it raises), Hartree-Fock PAW-LCAO (``method="rhf"`` or
         ``"uhf"``: CIS for ``"tda"``, TDHF for ``"casida"``), or spinor Kohn-Sham
         (a spin-orbit dataset or noncollinear initial moments) with ``xc="lda"`` or
         ``"pbe"`` (``spin`` unset; the forces need a closed shell or a
@@ -1341,9 +1340,7 @@ class Mandacaru(ASEProperties, Calculator):
         super().__init__()
         # Every constructor option: the finite-difference forces of a crystal rebuild the same
         # calculation at displaced geometries (integrations/bloch.py::finite_difference_forces).
-        opts = {
-            name: value for name, value in locals().items() if name not in ("self", "__class__")
-        }
+        opts = {name: value for name, value in locals().items() if name not in ("self", "__class__")}
         self._constructor_options = opts
         self._method, self._capabilities = resolve_method(method)
         _refuse_inapplicable(method, opts)
@@ -1548,9 +1545,7 @@ class Mandacaru(ASEProperties, Calculator):
             if load_hamiltonian is not None or native_model is not None or load_crystal is not None:
                 raise ValueError("supply one Hamiltonian, native model, or cached problem")
             if self._hamiltonian_orbitals is None or self._hamiltonian_particles is None:
-                raise ValueError(
-                    "a supplied Hamiltonian needs n_spatial_orbitals and num_particles"
-                )
+                raise ValueError("a supplied Hamiltonian needs n_spatial_orbitals and num_particles")
 
     def _init_solver_controls(self, opts):
         checkpoint, checkpoint_every = opts["checkpoint"], opts["checkpoint_every"]
@@ -1558,9 +1553,7 @@ class Mandacaru(ASEProperties, Calculator):
         if checkpoint_every is not None and (
             type(checkpoint_every) is not int or checkpoint_every < 1 or checkpoint is None
         ):
-            raise ValueError(
-                "checkpoint_every must be a positive integer, together with checkpoint="
-            )
+            raise ValueError("checkpoint_every must be a positive integer, together with checkpoint=")
         self._checkpoint_every = checkpoint_every
         self._resume_path = opts["resume"]
         self._trotter = (
@@ -1688,9 +1681,7 @@ class Mandacaru(ASEProperties, Calculator):
                 self._periodic_options["exxdiv_treatment"], self._xc, periodic=True
             )
         self._periodic_symmetry = opts["symmetry"]
-        self._hubbard_u = hubbard.validate(
-            opts["hubbard_u"], xc=self._xc, precision=opts["precision"]
-        )
+        self._hubbard_u = hubbard.validate(opts["hubbard_u"], xc=self._xc, precision=opts["precision"])
         atoms = opts["atoms"]
         if atoms is not None:
             hubbard.require_crystal(self._hubbard_u, atoms.pbc, method=self._method)
@@ -1723,10 +1714,7 @@ class Mandacaru(ASEProperties, Calculator):
             if isinstance(smearing, dict):
                 if set(smearing) - {"method", "width"}:
                     raise ValueError("smearing accepts method and width")
-                sm_method, width = (
-                    smearing.get("method", "fermi-dirac"),
-                    smearing.get("width", 0.1),
-                )
+                sm_method, width = (smearing.get("method", "fermi-dirac"), smearing.get("width", 0.1))
             else:
                 sm_method, width = (
                     ("fermi-dirac", smearing) if isinstance(smearing, Real) else smearing
@@ -1874,15 +1862,11 @@ class Mandacaru(ASEProperties, Calculator):
             grid = _native.SpatialGrid.from_geometry(
                 self._geometry.native(), [to_bohr(float(grid_spacing))] * 3
             )
-        return self.result.volumetric_field(
-            quantity, index, state=state, component=component, grid=grid
-        )
+        return self.result.volumetric_field(quantity, index, state=state, component=component, grid=grid)
 
     def write_cube(self, path, quantity="density", index=0, **options):
         """Sample a molecular field and write its cube file using Rust."""
-        return self.volumetric_field(quantity, index, **options).write(
-            path, format="cube"
-        )
+        return self.volumetric_field(quantity, index, **options).write(path, format="cube")
 
     def _converged_state(self, solver=None):
         if solver is None:
@@ -2083,9 +2067,7 @@ class Mandacaru(ASEProperties, Calculator):
                     if self.method in ("rhf", "uhf", "ghf")
                     else ("ghf" if self._has_spin_orbit_dataset(geometry) else ("rhf" if particles[0] == particles[1] else "uhf"))
                 )
-                self.native_reference = self.integrals.mean_field(
-                    kind, particles, **self._scf_options
-                )
+                self.native_reference = self.integrals.mean_field(kind, particles, **self._scf_options)
         return CalculationResult(
             method=self.method,
             context=self.context,
@@ -2407,9 +2389,7 @@ class Mandacaru(ASEProperties, Calculator):
 
     def _periodic(self, geometry):
         if self.method != "dft":
-            raise NotImplementedError(
-                "periodic geometry calculations currently provide native DFT"
-            )
+            raise NotImplementedError("periodic geometry calculations currently provide native DFT")
         if "excited_state" in self._scf_options:
             raise NotImplementedError("excited_state follows one excited state of a molecule; a crystal's excitations are get_excitations()")
         if self.xc not in ("lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10", "hse06"):
@@ -2497,9 +2477,7 @@ class Mandacaru(ASEProperties, Calculator):
 
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             kind = "rhf" if particles[0] == particles[1] else "uhf"
-            self.native_reference = self.integrals.mean_field(
-                kind, particles, **self._scf_options
-            )
+            self.native_reference = self.integrals.mean_field(kind, particles, **self._scf_options)
 
         reference = CalculationResult(
             method=self.method,
@@ -2615,9 +2593,7 @@ class Mandacaru(ASEProperties, Calculator):
                 if not reference.success:
                     raise RuntimeError("native SCF did not converge")
                 if self._save_hamiltonian:
-                    reference.save_hamiltonian(
-                        self._save_hamiltonian, format=self._hamiltonian_format
-                    )
+                    reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
                 result = (
                     self._quantum(reference, initial_parameters, callback)
                     if self.capabilities.quantum
@@ -2630,9 +2606,7 @@ class Mandacaru(ASEProperties, Calculator):
             ):
                 result = self._quantum(None, initial_parameters, callback)
             else:
-                raise ValueError(
-                    "provide a geometry, cached Hamiltonian, or cached crystal"
-                )
+                raise ValueError("provide a geometry, cached Hamiltonian, or cached crystal")
             self._geometry = value
             if isinstance(source, Atoms):
                 self.atoms = source.copy()
@@ -2714,9 +2688,7 @@ class Mandacaru(ASEProperties, Calculator):
                     "forces require a supported native calculation with spectral kinetic energy"
                 )
             if "stress" in properties and not any(geometry.pbc):
-                raise PropertyNotImplementedError(
-                    "stress is only available for periodic structures"
-                )
+                raise PropertyNotImplementedError("stress is only available for periodic structures")
             periodic_geometry = geometry is not None and any(geometry.pbc)
             if periodic_geometry and self.capabilities.quantum:
                 from .integrations.bloch import check_derivatives
@@ -2773,10 +2745,10 @@ class Mandacaru(ASEProperties, Calculator):
                 )
             result = self.result if reusable else self.run(geometry)
             if "forces" in properties:
+                from .integrations.reporting import write_forces
                 if result.periodic is not None:
                     with self._stage("nuclear gradient (forces)"):
                         self.results["forces"] = result.forces()
-                    from .integrations.reporting import write_forces
                     write_forces(self, result, geometry, internal=False, translated=False)
                 elif periodic_geometry and self.capabilities.quantum and self._basis_spec is not None:
                     from .integrations.bloch import finite_difference_forces  # HAO (owner Q2)
@@ -2786,12 +2758,11 @@ class Mandacaru(ASEProperties, Calculator):
                 else:
                     project = self._project_translation is not False and len(geometry.numbers) > 1 and not periodic_geometry
                     internal = project and self.capabilities.quantum and self._basis_spec is None
+                    if reusable and self._basis_report:  # a reused basis does not warn again when it is built
+                        from .pseudopotentials.diffuse import warn_if_cut
+                        warn_if_cut(self._basis_report.get("diffuse_box"))
                     with self._stage("nuclear gradient (forces)"):
-                        self.results["forces"] = result.forces(
-                            internal=internal,
-                            project_translation=project)
-                    from .integrations.reporting import write_forces
-
+                        self.results["forces"] = result.forces(internal=internal, project_translation=project)
                     write_forces(self, result, geometry, internal=internal, translated=project)
                 self._arm_exit_hook()
             if "stress" in properties:
@@ -2800,8 +2771,7 @@ class Mandacaru(ASEProperties, Calculator):
             if self.trace or self.txt is not None:
                 from .integrations.reporting import write_performance
 
-                write_performance(self, result, time.perf_counter() - started,
-                                  solver_ran=not reusable)
+                write_performance(self, result, time.perf_counter() - started, solver_ran=not reusable)
             self.context.release_freed_memory()
             return result
 
@@ -2853,9 +2823,7 @@ class Mandacaru(ASEProperties, Calculator):
             if self.resources.closed:
                 raise RuntimeError("calculator is closed")
             if name not in self.implemented_properties:
-                raise PropertyNotImplementedError(
-                    f"{name} is not implemented for {self.method}"
-                )
+                raise PropertyNotImplementedError(f"{name} is not implemented for {self.method}")
             geometry = None if atoms is None else geometry_value(atoms)
             changed = geometry is not None and not geometry.same_as(self._geometry)
             if self.result is None or changed or name not in self.results:
@@ -2866,9 +2834,7 @@ class Mandacaru(ASEProperties, Calculator):
                     properties=(name,),
                 )
             value = self.results[name]
-            return (
-                np.array(value, copy=True) if isinstance(value, np.ndarray) else value
-            )
+            return (np.array(value, copy=True) if isinstance(value, np.ndarray) else value)
 
     def get_potential_energy(self, atoms=None, force_consistent=False):
         return self.get_property("free_energy" if force_consistent else "energy", atoms)

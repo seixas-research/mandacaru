@@ -496,7 +496,7 @@ pub(in crate::molecular) fn fixed_density_gradient(
     if densities.one.shape() != (m, m)
         || densities.weighted.shape() != (m, m)
         || densities.frame.nrows() != m
-        || densities.two.iter().any(|(_, x)| x.shape() != (r, r))
+        || densities.two.iter().any(|form| form.orbitals() != r)
     {
         return Err(invalid("fixed densities must match the basis"));
     }
@@ -506,12 +506,18 @@ pub(in crate::molecular) fn fixed_density_gradient(
     let two = if densities.two.is_empty() {
         None
     } else {
+        // The supercell's streamed pair engine takes the dense `r x r` form matrices.
+        let forms: Vec<(f64, DMatrix<f64>)> = densities
+            .two
+            .iter()
+            .map(|form| (form.lambda, form.dense()))
+            .collect();
         Some(two_body_gradient(
             ctx,
             setup,
             mesh,
             &densities.frame,
-            &densities.two,
+            &forms,
         )?)
     };
     let atoms = setup.centers.len();
@@ -666,20 +672,30 @@ pub(in crate::molecular) fn mean_field_gradient(
     let one = &frame * &frame.transpose() * occupation;
     // J: the density; K: each spin's pairs, `-(ij|ij)` (RHF: `-2 (ij|ij)` over the doubly
     // occupied orbitals, the exchange of both spins).
-    let mut two = vec![(1., DMatrix::<f64>::identity(r, r) * occupation)];
+    use crate::molecular::variational_gradient::Form;
+    let mut two = vec![Form::from_matrix(
+        1.,
+        &(DMatrix::<f64>::identity(r, r) * occupation),
+    )];
     for i in 0..r {
         for j in 0..=i {
             if spins[i] != spins[j] {
                 continue;
             }
-            let mut x = DMatrix::<f64>::zeros(r, r);
-            if i == j {
-                x[(i, i)] = 1.;
+            // x = e_i e_i^T, or (e_i e_j^T + e_j e_i^T) / sqrt 2 = sqrt 2 sym(e_i e_j^T).
+            let unit = |k: usize, scale: f64| {
+                DMatrix::from_fn(r, 1, |p, _| if p == k { scale } else { 0. })
+            };
+            let (u, v) = if i == j {
+                (unit(i, 1.), unit(i, 1.))
             } else {
-                x[(i, j)] = std::f64::consts::FRAC_1_SQRT_2;
-                x[(j, i)] = std::f64::consts::FRAC_1_SQRT_2;
-            }
-            two.push((-occupation, x));
+                (unit(i, std::f64::consts::SQRT_2), unit(j, 1.))
+            };
+            two.push(Form {
+                lambda: -occupation,
+                u,
+                v,
+            });
         }
     }
     let densities = crate::molecular::variational_gradient::FixedDensities {

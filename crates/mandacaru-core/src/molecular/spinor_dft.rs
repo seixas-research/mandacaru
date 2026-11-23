@@ -16,10 +16,18 @@
 //! gradient `grad n_a = 2 sum Re D_a phi grad phi` (the molecular scalar meta-GGA's own choice),
 //! rotated into the frame with their frame terms, and its channel matrices carry
 //! `1/2 v_tau grad phi . grad phi + F . (phi grad phi + grad phi phi)` as the scalar Fock does.
+//! A gradient functional (PBE, rVV10, HSE06) takes one spin axis for the whole molecule (the
+//! principal axis of the magnetization, `models::noncollinear`), not the local frame of `|m|`, whose
+//! cone at every node of `m` stalled the Au-Be HSE06 SCF (RD3.17b, DECISIONS 2026-11-22). The axis
+//! describes a magnetization that points one way up to a small tilt (spin-orbit); the off-axis
+//! fraction and the gap of a state are reported in [`SpinorEvaluation::axis_scope`]. Nothing
+//! refuses a noncollinear state: its frame is replaced (RD3.24).
 //! A screened hybrid (HSE06, F2c) keeps the restricted evaluation's frozen sphere terms (linear in
 //! the charge) and replaces its exact exchange by that of the four spin blocks,
 //! `-(a/2) sum_st tr(D_ts K[D_st])` (spin-flip blocks included), and adds the spheres' vector
-//! polarization (`SpinTerms::vector_polarization`). Its force contracts the occupied spinors
+//! polarization (`SpinTerms::vector_polarization`) in the SAME axis `u` as the grid: the
+//! spheres' `dP/du` joins the grid's in the one axis response of the Pauli potentials, so the
+//! Fock stays the derivative of the whole energy. Its force contracts the occupied spinors
 //! themselves (`paw::molecular::gradient::spinor_screened`), so it needs unit occupations. DFT+U
 //! raises by name until its package.
 use super::integrals::MolecularIntegrals;
@@ -44,22 +52,15 @@ pub struct SpinorEvaluation {
     pub hartree: f64,
     pub hubbard_energy: Option<f64>,
     pub hubbard_report: Option<Vec<super::hubbard::MolecularHubbardReport>>,
+    /// How well one spin axis describes the magnetization (`None` for the local frame of LDA and
+    /// a meta-GGA, and for a state without a magnetization).
+    pub axis_scope: Option<noncollinear::AxisScope>,
 }
 
 /// Checks whether the spinor Kohn-Sham calculation stays within the supported scope.
 pub fn check(integrals: &MolecularIntegrals, name: &str) -> Result<()> {
     crate::models::functional(name)?;
-    if integrals
-        .corrections
-        .as_ref()
-        .is_some_and(|c| c.hubbard.is_some())
-    {
-        let precision = match integrals.precision() {
-            crate::math::storage::Precision::Float64 => "float64",
-            crate::math::storage::Precision::Float32 => "float32",
-        };
-        crate::models::hubbard_request::check_scope(name, precision)?;
-    }
+    integrals.require_hubbard_scope(name, crate::models::hubbard_request::Use::Spinor)?;
     Ok(())
 }
 
@@ -334,12 +335,20 @@ pub(in crate::molecular) fn spinor_parts(
             Ok((gradients, tau, slopes))
         })
         .transpose()?;
-    let rotated = noncollinear::rotate(
-        ctx,
-        n,
-        grid.as_slice(),
-        meta.as_ref().map(|(_, t, _)| t.as_slice()),
-    )?;
+    // A gradient functional takes one spin axis for the molecule (`models::noncollinear`): the
+    // local frame of `|m|` has a cone at every node of the magnetization (RD3.17b). LDA, whose
+    // energy is even and smooth in `|m|`, and a meta-GGA, whose frame is `zeta` and `eta`, keep the
+    // local frame.
+    let mut rotated = if meta.is_none() && crate::models::functional(name)?.semilocal != "lda" {
+        noncollinear::rotate_about_axis(ctx, n, grid.as_slice())?
+    } else {
+        noncollinear::rotate(
+            ctx,
+            n,
+            grid.as_slice(),
+            meta.as_ref().map(|(_, t, _)| t.as_slice()),
+        )?
+    };
     let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
         && matches!(crate::models::functional(name)?.semilocal, "lda" | "pbe");
     // The frame densities (and kinetic densities) are nonnegative up to roundoff, as the
@@ -372,6 +381,26 @@ pub(in crate::molecular) fn spinor_parts(
         name,
         relativistic,
     )?;
+    // The spheres' non-collinear polarization of the short-range semilocal exchange the hybrid
+    // replaces (the restricted evaluation has none), in the grid's own axis. Its `dP/du` joins the
+    // grid's before the one axis response is applied: `dE/du = -fraction dP/du`, per volume element.
+    let mut spheres = None;
+    if let Some((screening, spin)) = shared
+        .screening
+        .as_ref()
+        .and_then(|s| s.spin.as_ref().map(|spin| (s, spin)))
+    {
+        let Some(u) = rotated.spin_axis() else {
+            return Err(invalid(
+                "a screened hybrid's spheres take the one spin axis of a gradient functional",
+            ));
+        };
+        let pauli: [DMatrix<f64>; 4] = std::array::from_fn(|a| channels[a].clone());
+        let (polarization, operators, toward) = spin.vector_polarization(ctx, &pauli, u)?;
+        let scale = -screening.fraction / integrals.grid.index.dv();
+        rotated.add_axis_pull(toward.map(|g| scale * g))?;
+        spheres = Some((screening.fraction, polarization, operators));
+    }
     let (mut potentials, mut kinetic) = noncollinear::unrotate(
         ctx,
         n,
@@ -449,16 +478,10 @@ pub(in crate::molecular) fn spinor_parts(
             );
         }
     }
-    // The spheres' non-collinear polarization of the short-range semilocal exchange the hybrid
-    // replaces (the restricted evaluation has none).
-    if let Some(screening) = shared.screening.as_ref() {
-        if let Some(spin) = screening.spin.as_ref() {
-            let pauli: [DMatrix<f64>; 4] = std::array::from_fn(|a| channels[a].clone());
-            let (polarization, operators) = spin.vector_polarization(ctx, &pauli)?;
-            energy -= screening.fraction * polarization;
-            for (f, o) in channel_fock.iter_mut().zip(&operators) {
-                *f -= o.map(|v| C64::new(screening.fraction * v, 0.));
-            }
+    if let Some((fraction, polarization, operators)) = spheres {
+        energy -= fraction * polarization;
+        for (f, o) in channel_fock.iter_mut().zip(&operators) {
+            *f -= o.map(|v| C64::new(fraction * v, 0.));
         }
     }
     let mut out = Matrix::zeros(2 * m, 2 * m);
@@ -495,6 +518,7 @@ pub(in crate::molecular) fn spinor_parts(
             hartree,
             hubbard_energy,
             hubbard_report,
+            axis_scope: rotated.axis_scope(),
         },
         fields,
         ChannelPotentials {

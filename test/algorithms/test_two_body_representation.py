@@ -121,3 +121,42 @@ class TestASavedFactorizedHamiltonian:
         calc.result.save_hamiltonian(path)
         assert _native.snapshot_two_body(
             calc.context.read_snapshot(path, "mandacaru-qubit-hamiltonian")) is None
+
+
+class TestTheForceOfAFactorizedModel:
+    """The analytic variational force of a double-factorized model: at truncation ``0`` the
+    representation drops only roundoff pairs and equals the dense model, so its force equals the
+    dense force (``FACTORIZED_FORCES_PLAN.md`` FF-4a, gate G-F4a; the Rust gate is
+    ``tests/double_factorized_force.rs``). Any larger truncation raises ``NotImplementedError``
+    by name: the derivative of the dense Hamiltonian is not the gradient of the truncated one
+    (option A of the plan, rejected). The refusal is ``Model.require_dense_force`` in Rust
+    (``molecular/response.rs``, ``mandacaru-python/src/molecular.rs``); the Rust pin is
+    ``tests/cholesky_force_consistency.rs``. A basis with no variational force at all (HAO)
+    raises for another reason, so the pin runs on PAW-LCAO and names the factorized
+    representation."""
+
+    @staticmethod
+    def h2(**two_body):
+        atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.0] * 3)
+        atoms.calc = Mandacaru(
+            method="vqe", basis="PAW-LCAO", grid_spacing=0.4, active_space={"orbitals": 2},
+            trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
+            parallelization={"threads": 1},
+            two_body={"method": "cholesky", **two_body} if two_body else None)
+        atoms.get_potential_energy()
+        return atoms
+
+    def test_the_force_at_truncation_zero_is_the_dense_force(self):
+        dense = self.h2().get_forces()
+        exact = self.h2(representation="double-factorized", truncation=0.0).get_forces()
+        assert dense.shape == (2, 3)
+        # the gate of the plan, 1e-9 Ha/Bohr, in eV/A
+        assert exact == pytest.approx(dense, abs=5e-8)
+
+    def test_the_truncated_model_refuses_the_force_by_name(self):
+        atoms = self.h2(representation="double-factorized", truncation=0.05)
+        with pytest.raises(NotImplementedError, match="double-factorized") as refusal:
+            atoms.get_forces()
+        assert "analytic variational force" in str(refusal.value)
+        assert "truncation" in str(refusal.value)
+        assert "forces" not in atoms.calc.results

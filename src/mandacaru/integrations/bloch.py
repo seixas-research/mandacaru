@@ -107,14 +107,16 @@ def check_derivatives(calculation, properties):
     displacement only changes phases, so the energy is smooth in the positions. Stress is refused:
     a strain moves the grid's wavevectors against the band limit, and the set of plane waves kept
     changes discontinuously (jumps of 6 to 30 meV per cell in the second difference of E under a
-    1 percent uniaxial strain, H2 chain at grid_spacing 0.2 and 0.25, 2026-11-10).
+    1 percent uniaxial strain, H2 chain at grid_spacing 0.2 and 0.25, 2026-11-10). On a PAW-LCAO
+    supercell the analytic crystal stress of a variational state is not implemented.
     """
     if "stress" in properties:
-        raise NotImplementedError(
-            "the stress of a quantum method on a crystal is not implemented: a strain changes the "
-            "set of plane waves inside the band limit of the supercell orbitals, so a finite "
-            "difference of the energy jumps; use method='dft' with a PAW-LCAO basis for stress"
-        )
+        if calculation._basis_spec is not None:
+            reason = ("a strain changes the set of plane waves inside the band limit of the supercell orbitals, "
+                      "so a finite difference of the energy jumps; use method='dft' with a PAW-LCAO basis for stress")
+        else:
+            reason = "the analytic crystal stress of a variational state is not implemented; use method='dft' for stress"
+        raise NotImplementedError("no stress for a quantum method on a crystal: " + reason)
     if "forces" in properties:
         if calculation._execute_circuits:
             raise NotImplementedError(

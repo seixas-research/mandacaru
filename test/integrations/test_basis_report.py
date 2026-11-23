@@ -27,7 +27,8 @@ def native(monkeypatch):
     """The native report of a basis with two functions on atom 0 and one on atom 1."""
     owners = [0, 0, 1]
     monkeypatch.setattr(_native, "integrals_report",
-                        lambda _integrals: dict(atom_of_orbital=owners, n_orbitals=len(owners)))
+                        lambda _integrals: dict(atom_of_orbital=owners, n_orbitals=len(owners),
+                                                overlap_min=2.5e-3))
 
 
 def driver(basis="HAO", spec=None, **options):
@@ -44,6 +45,11 @@ class TestAnAllElectronBasis:
         assert fields["basis_functions"] == 3
         assert tables["functions"] == [("symbol", "atoms", "functions_per_atom"),
                                        ("Li", 1, 2), ("H", 1, 1)]
+
+    def test_the_smallest_overlap_eigenvalue_is_the_engine_s_and_is_stated_once(self, native):
+        fields, _tables = basis_report(driver(), LIH)
+        assert fields["s_min"] == "2.500e-03"
+        assert list(fields).index("s_min") == list(fields).index("basis_functions") + 1
 
     def test_the_options_are_the_resolved_ones_and_absent_when_there_are_none(self, native):
         plain, _ = basis_report(driver(), LIH)
@@ -72,3 +78,55 @@ class TestACalculationWithoutAGeometry:
     def test_no_basis_was_built_so_only_the_precision_is_stated(self):
         fields, tables = basis_report(driver(integrals=None, _precision="float32"), None)
         assert fields == {"precision": "float32"} and tables == {}
+
+
+def _paw(symbol):
+    from mandacaru.pseudopotentials import get_paw
+
+    try:
+        return get_paw(symbol)
+    except (FileNotFoundError, ValueError):
+        pytest.skip("MANDACARU_PAW_PATH is not configured")
+
+
+def _orbital_table(symbol, **options):
+    """The ``orbitals`` rows of ``symbol`` under the shells the native engine builds, no SCF."""
+    from mandacaru.integrations.basis_recipe import basis_tables
+    from mandacaru.pseudopotentials.families import lookup_family
+    from mandacaru.pseudopotentials.native_context import context
+
+    pp = _paw(symbol)
+    engine = dict(confinement={}, polarization={}, diffuse={})
+    basis_tables(context(), lookup_family("PAW-LCAO"), options, {symbol: pp}, None, engine)
+    return engine, report._orbital_rows(symbol, pp, engine)
+
+
+class TestThePawOrbitalRows:
+    """``orbitals`` lists basis states only, and the polarization count stands on the state the
+    engine's polarization shell is built from."""
+
+    def test_a_channel_without_a_state_has_no_row(self):
+        _engine, rows = _orbital_table("H", size="DZP", energy_shift=0.1)
+        assert [(row[1], row[2]) for row in rows] == [(1, 0)]       # the 1s; no 2p row
+        assert rows[0][6] != "unconfined"
+
+    def test_calcium_polarization_stands_on_the_4s_not_on_the_3d(self):
+        engine, rows = _orbital_table("Ca", size="DZP", energy_shift=0.1)
+        # The engine's p shell is built from the 4s (the valence leaves l = 1 empty) ...
+        assert engine["polarization"]["Ca"].l == 1 and engine["polarization"]["Ca"].base_l == 0
+        # ... so the count is on the 4s row and nowhere else, the 3d row included.
+        count = {(row[1], row[2]): row[4] for row in rows}
+        assert count == {(3, 0): 0, (4, 0): 1, (3, 1): 0, (3, 2): 0}
+        assert all(row[6] != "unconfined" for row in rows)
+
+    def test_an_unconfined_row_appears_only_when_asked_for(self):
+        _engine, rows = _orbital_table("H", size="DZP", energy_shift=None)
+        assert [row[6] for row in rows] == ["unconfined"]
+        assert rows[0][9] == "0.000000"
+
+    @pytest.mark.parametrize("method", ["gaussian", "orbital"])
+    def test_oxygen_polarization_stands_on_the_2p_for_either_shell(self, method):
+        _engine, rows = _orbital_table("O", size="DZP", energy_shift=0.1,
+                                       polarization_method=method)
+        count = {(row[1], row[2]): row[4] for row in rows}
+        assert count == {(2, 0): 0, (2, 1): 1}

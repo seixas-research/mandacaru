@@ -690,9 +690,8 @@ class TestFrozenPythonOutputs:
         """The V of a PBE dataset uses the variational radial scheme (the
         scheme of the reference atom and of the unscreening, XC-SW, D-2b).
         The frozen PBE V blocks are the Rust output of that scheme on the
-        shipped PBE datasets (re-frozen 2026-11-03; the atom-solver scheme the
-        files were generated with is the test-only seam of the Rust tests,
-        which proves the port against the earlier Python numbers); K and D0
+        shipped PBE datasets (re-frozen 2026-11-03; the files were generated with
+        the earlier atom-solver scheme, whose seam is deleted); K and D0
         and every LDA block are the Python freeze, unchanged. The PBE Cu core
         orbitals and K blocks were re-frozen on 2026-11-09, when the reference
         atom's radial gradient began to be averaged over a short window (core

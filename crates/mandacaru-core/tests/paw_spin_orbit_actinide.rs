@@ -5,7 +5,6 @@
 mod paw_spin_orbit_support;
 
 use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::models::xc_scheme::Variational;
 use mandacaru_core::paw::generate::generate_with_atom;
 use mandacaru_core::paw::generate::recipe::Recipe;
 use mandacaru_core::paw::generate::reference::solve_reference;
@@ -26,7 +25,7 @@ fn uranium_has_a_consistent_spin_orbit_block() {
     let recipe = Recipe::for_dataset("U", "lda", Treatment::Dirac).unwrap();
     let atom = solve_reference(&ctx, &recipe).unwrap();
     assert!(atom.converged);
-    let generated = generate_with_atom(&ctx, &recipe, &atom, &Variational).unwrap();
+    let generated = generate_with_atom(&ctx, &recipe, &atom).unwrap();
     let dataset = &generated.dataset;
     let shells = partition(&atom, &recipe).unwrap();
     let radii = dataset

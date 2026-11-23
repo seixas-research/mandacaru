@@ -3,7 +3,7 @@
 
 """Exchange-correlation functionals of the radial atom, through the native kernels.
 
-The functionals are Rust (``models/xc.rs``, ``models/radial_xc.rs``); the Python
+The functionals are Rust (``models/xc.rs``, ``models/spherical.rs``); the Python
 PW92/PBE implementations are deleted. The potential-is-the-derivative identity of
 the radial GGA is pinned in Rust (``tests/xc_scheme.rs``). Here: the
 Perdew-Zunger continuity of the native LDA, its spin form, the generator's

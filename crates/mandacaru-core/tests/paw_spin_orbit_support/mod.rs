@@ -6,7 +6,6 @@ pub mod items;
 
 use mandacaru_core::models::atom::Atom;
 use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::models::xc_scheme::Variational;
 use mandacaru_core::paw::generate::recipe::Recipe;
 use mandacaru_core::paw::generate::reference::solve_reference;
 use mandacaru_core::paw::generate::search::{plan, radii_of, search_with_atom, Mode, Options};
@@ -43,11 +42,11 @@ pub fn open(ctx: &Context, name: &str) -> Case {
     let first = recipe_of(name);
     let atom = solve_reference(ctx, &first).unwrap();
     let options = Options::new(&first, Mode::Repair);
-    let searched = search_with_atom(ctx, &first, &options, &atom, &Variational).unwrap();
+    let searched = search_with_atom(ctx, &first, &options, &atom).unwrap();
     let recipe = match searched.index {
         0 => first,
         selected => {
-            let built = generate_with_atom(ctx, &first, &atom, &Variational).unwrap();
+            let built = generate_with_atom(ctx, &first, &atom).unwrap();
             let attempts = plan(&first, &radii_of(&built.dataset));
             attempts[selected - 1].recipe.clone()
         }
@@ -58,7 +57,7 @@ pub fn open(ctx: &Context, name: &str) -> Case {
 impl Case {
     /// The dataset through the production variational radial scheme.
     pub fn generate(&self, ctx: &Context) -> Generated {
-        generate_with_atom(ctx, &self.recipe, &self.atom, &Variational).unwrap()
+        generate_with_atom(ctx, &self.recipe, &self.atom).unwrap()
     }
 }
 

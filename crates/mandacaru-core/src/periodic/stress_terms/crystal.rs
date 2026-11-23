@@ -51,22 +51,24 @@ pub struct SpinOrbitInputs<'a> {
     pub couplings: &'a BTreeMap<(usize, usize), crate::models::spin_orbit::Coupling>,
 }
 
-/// The crystals this stress does not differentiate, from the crystal itself: DFT+U (AS-7) and a k
-/// mesh reduced by space-group symmetry whose operations the snapshot does not carry (CF-6: with
-/// them the stress is averaged over the group; a magnetic spin-orbit crystal needs the whole
-/// mesh). Float32 data and more than two spin channels are refused by [`check_request`]
-/// from the layout (a hybrid goes through its own entry).
+/// The crystals this stress does not differentiate, from the crystal itself: a DFT+U hybrid
+/// outside the unpolarized, non-spinor crystals on the whole mesh or its time-reversal half
+/// ([`require_hubbard_hybrid_scope`](crate::periodic::gradient::scf::require_hubbard_hybrid_scope)),
+/// more than two spin channels, a hybrid without the PAW spheres of its sites block and a k mesh
+/// reduced by space-group symmetry whose operations the snapshot does not carry (CF-6: with them
+/// the stress is averaged over the group; a magnetic spin-orbit crystal needs the whole mesh
+/// unless its snapshot carries the magnetic group). Float32 data (and the spin channels again) is
+/// refused by [`check_request`] from the layout (a hybrid goes through its own entry).
 pub fn refuse(c: &Crystal) -> Result<()> {
     let no = |what: &str| {
         Err(Error::Unsupported(format!(
             "the analytic crystal stress is not available for {what}"
         )))
     };
-    if c.hubbard.as_ref().is_some_and(|h| h.is_active()) {
-        if c.screened_exchange()?.is_some() {
-            return no("a DFT+U hybrid crystal");
-        }
-    }
+    crate::periodic::gradient::scf::require_hubbard_hybrid_scope(
+        c,
+        crate::models::hubbard_request::Use::CrystalStress,
+    )?;
     if c.spins != 1 && c.spins != 2 {
         return no("a crystal with more than two spin channels");
     }

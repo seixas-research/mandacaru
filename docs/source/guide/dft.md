@@ -188,7 +188,7 @@ the heavy atom, and it has parts that are known: the grid resolution of the hard
 smooth $p$ pair densities, the one-center correction of the hole-model exchange
 (which the spheres do not carry), and the first-order linearization of the frozen
 term. A crystal HSE06 energy and gap are reported by the code but not pinned
-against a literature value: the mesh requirement below (no space-group reduction) limits
+against a literature value: the exact exchange over the listed $k$-points (below) limits
 a hybrid crystal to small $k$ meshes, and on them the two divergence treatments differ by more than
 1 eV in the total energy of a two-atom silicon cell. A molecule in a periodic box at
 the $\Gamma$ point reproduces the molecular HSE06 for H and H₂ once the box is large
@@ -247,12 +247,17 @@ see [the crystal guide](bloch.md)). Screened hybrid calculations
 (`xc="hse06"`) evaluate the non-singular reciprocal screened exchange operator across the
 Brillouin zone in Rust (self-consistent crystal SCF, band structures, DOS/PDOS, and
 two-component spinor calculations with spin-orbit coupling). The exact exchange sums over
-the listed $k$-points, so the setup never reduces a hybrid crystal's mesh by space-group
-symmetry (whatever `symmetry` says). It halves it by time reversal, as it does any
-nonmagnetic mesh, with or without spin-orbit coupling: each listed point stands for itself
-and $-k$, whose states the exchange builds from those at $k$ (their complex conjugates, or
-the Kramers partners of a spinor). A wedge costs fewer points, so a hybrid on a crystal with
-symmetry takes more k-points than the same semilocal run. The crystal
+the listed $k$-points and rotates the states of each listed point to the rest of its star, so
+the setup reduces a hybrid crystal's mesh by the space-group operations that keep it only when
+they reduce it beyond time reversal. Otherwise a crystal without initial magnetic moments has
+its mesh halved by time reversal alone, with or without spin-orbit coupling: each listed point
+stands for itself and $-k$, whose states the exchange builds from those at $k$ (their complex
+conjugates, or the Kramers partners of a spinor). The mesh of a crystal with initial magnetic
+moments is never halved by time reversal. A spinor crystal with initial magnetic moments (a
+magnetic, non-time-reversal crystal) runs, with a semilocal functional or a hybrid, on the
+whole mesh or on the mesh reduced by its magnetic group: the space-group operations that keep
+every atom's moment and the anti-unitary ones (an operation times time reversal) that reverse
+it; with `symmetry=False` it keeps the whole mesh. The crystal
 setup (PAW geometry and dataset assembly) is built in Rust. Forces and stress of crystals are computed via `atoms.get_forces()` and
 `atoms.get_stress()` as analytic Rust gradients of the converged Kohn–Sham state: forces for LDA,
 PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling, and stress
@@ -283,9 +288,7 @@ shows; it does not change when the file is re-encoded with another compression c
 it changes with any stored number); Rust reads each file again when it builds the crystal.
 A saved crystal (`load_crystal=`) therefore needs its dataset files at load time, and a
 file whose content digest differs from the recorded one raises. A hybrid setup without
-that record, such as one written before the one-center terms existed, raises as well, and
-so does a magnetic (non-time-reversal) spinor hybrid; a spinor hybrid with time-reversal
-symmetry runs.
+that record, such as one written before the one-center terms existed, raises as well.
 
 A crystal saved before snapshots pinned datasets by content recorded the SHA-256 of the
 file's bytes instead. A semilocal crystal of that kind still loads and gives its energy,

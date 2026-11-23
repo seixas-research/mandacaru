@@ -25,7 +25,7 @@
 //! projector basis as `V^-1 X V^-T`.
 use super::{
     invalid,
-    onecenter_radial::{long_range_radial_kernel, three_j_squared},
+    onecenter_radial::{long_range_radial_kernel_rows, three_j_squared},
     pair_tables::coulomb,
 };
 use crate::{
@@ -113,63 +113,39 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
             )));
         }
     }
-    let lr = if let Some((ctx, omega)) = screening {
-        let mut levels: Vec<usize> = core
-            .iter()
-            .flat_map(|s| l.abs_diff(s.l)..=l + s.l)
-            .collect();
-        levels.sort_unstable();
-        levels.dedup();
-        let kernels = long_range_radial_kernel(ctx, r, r, &levels, omega, None)?;
-        let weights: Vec<f64> = simpson_weights(r)?
-            .into_iter()
-            .zip(r)
-            .map(|(w, &rk)| w * rk * rk)
-            .collect();
-        Some((levels, kernels, weights))
-    } else {
-        None
-    };
+    // The core's radial functions times the waves, and the multipoles the triangle keeps.
+    let pairs_of: Vec<Vec<Vec<f64>>> = core
+        .iter()
+        .map(|shell| {
+            waves
+                .iter()
+                .map(|w| {
+                    let w = w.as_ref();
+                    (0..extent).map(|k| w[k] * shell.radial[k]).collect()
+                })
+                .collect()
+        })
+        .collect();
+    let mut terms: Vec<Vec<(usize, f64)>> = Vec::with_capacity(core.len());
     for shell in core {
-        let pairs: Vec<Vec<f64>> = waves
-            .iter()
-            .map(|w| {
-                let w = w.as_ref();
-                (0..extent).map(|k| w[k] * shell.radial[k]).collect()
-            })
-            .collect();
+        let mut kept = Vec::new();
         for big_l in l.abs_diff(shell.l)..=l + shell.l {
             let angular = three_j_squared(l, big_l, shell.l)?;
-            if angular == 0. {
-                continue;
+            if angular != 0. {
+                kept.push((big_l, angular));
             }
+        }
+        terms.push(kept);
+    }
+    let screened = match screening {
+        Some((ctx, omega)) => Some(screened_contractions(ctx, omega, r, &pairs_of, &terms)?),
+        None => None,
+    };
+    for (s, shell) in core.iter().enumerate() {
+        let pairs = &pairs_of[s];
+        for (t, &(big_l, angular)) in terms[s].iter().enumerate() {
             let factor = -0.5 * shell.occupation * angular;
-            let contracted = if let Some((levels, kernels, weights)) = &lr {
-                let idx = levels
-                    .binary_search(&big_l)
-                    .map_err(|_| invalid("missing screened multipole kernel level"))?;
-                let kernel = &kernels[idx];
-                let rows: Vec<Vec<f64>> = pairs
-                    .iter()
-                    .map(|pair| {
-                        let weighted: Vec<f64> =
-                            pair.iter().zip(weights).map(|(p, w)| p * w).collect();
-                        (0..extent)
-                            .map(|row| {
-                                weights[row]
-                                    * kernel[row * extent..(row + 1) * extent]
-                                        .iter()
-                                        .zip(&weighted)
-                                        .map(|(k, v)| k * v)
-                                        .sum::<f64>()
-                            })
-                            .collect()
-                    })
-                    .collect();
-                Some(rows)
-            } else {
-                None
-            };
+            let contracted = screened.as_ref().map(|c| &c[s][t]);
             for i in 0..refs {
                 for j in i..refs {
                     let bare = 0.5
@@ -192,6 +168,86 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+/// Bytes of the screened kernel's rows a block of [`screened_contractions`] holds at a time.
+const KERNEL_BLOCK_BYTES: usize = 64 << 20;
+
+/// `weights[row] * sum_j K_L[row, j] w_j pair_j` for every core subshell `s`, kept multipole
+/// `terms[s][t] = (L, _)` and wave `p`, the long-range `erf(omega R)/R` side of the screened
+/// exchange (`out[s][t][p][row]`, `w_j = weights[j] * pair_j`). `K_L` is `extent x extent` for each
+/// of the levels, which for a core as extended as gold's (thousands of points) is gigabytes, so it
+/// is made [`KERNEL_BLOCK_BYTES`] of rows at a time and contracted at once: each entry of a
+/// row is the same number the whole kernel holds, summed in the same order, so the result is the
+/// one the dense kernel gives.
+fn screened_contractions(
+    ctx: &Context,
+    omega: f64,
+    r: &[f64],
+    pairs_of: &[Vec<Vec<f64>>],
+    terms: &[Vec<(usize, f64)>],
+) -> Result<Vec<Vec<Vec<Vec<f64>>>>> {
+    let extent = r.len();
+    let mut levels: Vec<usize> = terms.iter().flatten().map(|&(big_l, _)| big_l).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let waves = pairs_of.first().map_or(0, Vec::len);
+    let kept: usize = terms.iter().map(Vec::len).sum();
+    let _held = ctx.reserve(crate::product(&[
+        kept + 2 * pairs_of.len(),
+        waves.max(1),
+        extent,
+        8,
+    ])?)?;
+    let weights: Vec<f64> = simpson_weights(r)?
+        .into_iter()
+        .zip(r)
+        .map(|(w, &rk)| w * rk * rk)
+        .collect();
+    let weighted: Vec<Vec<Vec<f64>>> = pairs_of
+        .iter()
+        .map(|pairs| {
+            pairs
+                .iter()
+                .map(|pair| pair.iter().zip(&weights).map(|(p, w)| p * w).collect())
+                .collect()
+        })
+        .collect();
+    let mut out: Vec<Vec<Vec<Vec<f64>>>> = terms
+        .iter()
+        .map(|shell| vec![vec![vec![0.; extent]; waves]; shell.len()])
+        .collect();
+    if levels.is_empty() || extent == 0 {
+        return Ok(out);
+    }
+    let row_bytes = crate::product(&[levels.len(), extent, 8])?;
+    let block = (KERNEL_BLOCK_BYTES / row_bytes).clamp(1, extent);
+    let mut start = 0;
+    while start < extent {
+        let end = (start + block).min(extent);
+        let kernels = long_range_radial_kernel_rows(ctx, r, r, &levels, omega, None, start..end)?;
+        for (s, shell_terms) in terms.iter().enumerate() {
+            for (t, &(big_l, _)) in shell_terms.iter().enumerate() {
+                let idx = levels
+                    .binary_search(&big_l)
+                    .map_err(|_| invalid("missing screened multipole kernel level"))?;
+                let kernel = &kernels[idx];
+                for (p, vector) in weighted[s].iter().enumerate() {
+                    for row in start..end {
+                        let at = (row - start) * extent;
+                        out[s][t][p][row] = weights[row]
+                            * kernel[at..at + extent]
+                                .iter()
+                                .zip(vector)
+                                .map(|(k, v)| k * v)
+                                .sum::<f64>();
+                    }
+                }
+            }
+        }
+        start = end;
     }
     Ok(out)
 }

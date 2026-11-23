@@ -472,9 +472,9 @@ DFT+U operator, the exact exchange of a hybrid and the meta-GGA kinetic potentia
 inside the states that are diagonalized again at each k-point. No functional needs its
 own Berry code. `lda`, `pbe`, `r2scan`, `pbe+rvv10` and `hse06` run, with `vdw="ts"`
 (a dispersion energy that does not change the states, so the Berry quantities are the
-same) and with `hubbard_u=`. What the crystal SCF itself refuses stays refused: a
-hybrid or a spin-orbit run is never reduced by the space group, and DFT+U with a hybrid or on a spinor
-crystal does not run ([DFT](dft.md), [DFT+U](dft_u.md)).
+same) and with `hubbard_u=`. The SCF of a hybrid or a spin-orbit crystal runs on a mesh
+reduced by the space group. What the crystal SCF itself refuses stays refused: DFT+U with a hybrid or on a
+spinor crystal does not run ([DFT](dft.md), [DFT+U](dft_u.md)).
 
 (berry-refusals)=
 ## What raises
@@ -521,8 +521,9 @@ affordable: a quantitative value waits on denser meshes or a Wannier-interpolati
 
 The Berry phase, the polarization and the occupied-manifold curvature of a metal are undefined
 and raise `ValueError`, as above. The orbital magnetization and the Fermi-surface form of the
-Hall conductivity are not provided. The Born effective charges and the piezoelectric tensor have no calculator method yet: see
-[not yet available](#not-yet-available).
+Hall conductivity are not provided. The Born effective charges and the piezoelectric tensor of
+an insulating crystal are the calculator methods `get_born_effective_charges` and
+`get_piezoelectric_tensor`; their docstrings list the options.
 
 ## Scientific references
 

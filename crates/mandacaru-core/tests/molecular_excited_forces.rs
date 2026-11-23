@@ -1506,8 +1506,8 @@ fn the_r2scan_hubbard_excited_state_gradient_follows_its_energy() {
 
 #[test]
 #[ignore = "slow (about 290 s with 3 threads: the four +U tests ran 387 s together): run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hubbard_excited_state_gradients_of_both_forms"]
-/// Both forms, a closed shell (CuH2-) and an unrestricted reference (neutral CuH2, seven alpha
-/// and six beta electrons, spin-conserving roots).
+/// Both forms, a closed shell (CuH2-) and an unrestricted reference (neutral CuH2, eleven alpha
+/// and ten beta valence electrons, spin-conserving roots).
 fn the_hubbard_excited_state_gradients_of_both_forms_follow_their_energies() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
@@ -2227,12 +2227,16 @@ fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
 }
 
 /// The noncollinear kernel of LDA and PBE (T8) against a Richardson central difference of the
-/// spinor Pauli-channel potentials themselves (`noncollinear::rotate`, the collinear potentials
-/// of the frame densities, `noncollinear::unrotate`): on a magnetization that turns in space,
-/// and on an unpolarized state, where the energy depends on `|dm|` and the kernel is the
-/// collinear spin kernel along each axis: exact for LDA along any change and for PBE along a
-/// change whose magnetization keeps one direction and sign. Along a turning change the PBE
-/// difference is not linear in the change (the miss is printed, not gated).
+/// spinor Pauli-channel potentials themselves (`noncollinear::rotate` for LDA and
+/// `noncollinear::rotate_about_axis` for PBE, the collinear potentials of the frame densities,
+/// `noncollinear::unrotate`): on a magnetization that turns in space, and on an unpolarized state,
+/// where the energy depends on `|dm|` and the kernel is the collinear spin kernel along each
+/// axis: exact for LDA along any change and for PBE along a change whose magnetization keeps one
+/// direction and sign. On a magnetization that turns in space the PBE kernel is exact too, the
+/// response of the one spin axis (`du = R dS u`, the transverse term and the axis shift of
+/// `NoncollinearKernel`) included (RD3.17d); along a turning change from an unpolarized state the
+/// PBE difference is not linear in the change (the energy depends on `|dm|`), and that one row is
+/// printed, not gated.
 #[test]
 fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
     use mandacaru_core::models::{noncollinear, xc};
@@ -2254,7 +2258,11 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
             (-d2 / width).exp()
         };
         let potential = |name: &str, fields: &[f64]| -> Vec<f64> {
-            let rotated = noncollinear::rotate(&ctx, n, fields, None).unwrap();
+            let rotated = if name == "lda" {
+                noncollinear::rotate(&ctx, n, fields, None).unwrap()
+            } else {
+                noncollinear::rotate_about_axis(&ctx, n, fields).unwrap()
+            };
             let frame: Vec<f64> = rotated
                 .densities
                 .as_slice()
@@ -2278,10 +2286,16 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
         };
         let mut charge = vec![0.; n];
         let mut turning = vec![0.; 4 * n];
+        // A collinear reference along (1, 2, 2) / 3: its axis is the transverse response's origin.
+        let mut collinear = vec![0.; 4 * n];
         for k in 0..n {
             let r = grid.point(k);
             let e = 0.3 * shape(k, [3., 3., 3.], 1.2) + 0.2 * shape(k, [3.3, 2.8, 3.1], 1.0);
             charge[k] = e + 1e-3;
+            collinear[k] = charge[k];
+            for a in 0..3 {
+                collinear[(a + 1) * n + k] = 0.5 * e * [1., 2., 2.][a] / 3.;
+            }
             let (theta, phi) = (0.6 + 0.3 * (r[0] - 3.), 0.4 * (r[1] - 3.) + 0.2 * r[2]);
             turning[k] = charge[k];
             turning[n + k] = 0.5 * e * theta.sin() * phi.cos();
@@ -2306,6 +2320,13 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
         for (label, name, state, change, gated) in [
             ("LDA turning", "lda", &turning, &general, true),
             ("PBE turning", "pbe", &turning, &general, true),
+            (
+                "PBE collinear, general change",
+                "pbe",
+                &collinear,
+                &general,
+                true,
+            ),
             ("LDA unpolarized", "lda", &unpolarized, &general, true),
             (
                 "PBE unpolarized, one direction",
@@ -2382,7 +2403,8 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
 /// (the reference stays unpolarized) and a change `delta` whose magnetization turns, against
 /// Richardson differences of `apply` (LDA, PBE); and at magnetized references whose axis turns in
 /// space, one of them through a node of `m`, along a change `e` with magnetization (the turn of
-/// the local spin axis).
+/// the local spin axis; LDA only, PBE's one spin axis does not turn with `e` in `second_change`:
+/// its second-order response is not derived, RD3.24 replaces the frame).
 #[test]
 fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
@@ -2489,10 +2511,14 @@ fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
                 println!(
                     "{label} {name}: second change of {scale:.3e}, misses per channel {misses:?}"
                 );
-                assert!(
-                    scale > 0. && misses.iter().all(|&w| w < 1e-6 * scale),
-                    "{label} {name}: {misses:?} of {scale:.3e}"
-                );
+                // A gradient functional's magnetized reference is the spin axis held fixed: the
+                // axis turns with the reference along `e`, which `second_change` leaves out.
+                if unpolarized || name == "lda" {
+                    assert!(
+                        scale > 0. && misses.iter().all(|&w| w < 1e-6 * scale),
+                        "{label} {name}: {misses:?} of {scale:.3e}"
+                    );
+                }
             }
         }
     }

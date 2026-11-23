@@ -1864,8 +1864,10 @@ impl Crystal {
                     qout.as_slice(),
                     tauout.as_ref().map(|t| t.as_slice()),
                 );
-                // Past `unit_from` the mixer's metric is the plain sum: DFT+U occupations (never
-                // with a hybrid) or the exchange operators.
+                // Past `unit_from` the mixer's metric is the plain sum: the DFT+U occupations
+                // and, for a hybrid, the exchange operators after them. A hybrid with DFT+U mixes
+                // both sections (`[fields | +U occupations | exchange operators]`), restored
+                // below from `unit_from..exchange_from` and `exchange_from..`.
                 let unit_from = if hub_out.is_some() || hybrid.is_some() {
                     x.len()
                 } else {

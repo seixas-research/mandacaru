@@ -307,14 +307,46 @@ impl Model {
         }
     }
     /// Refuses a double-factorized model by name (`what` says who asked): for a reader of
-    /// every tensor element, and for the analytic forces, whose derivative is that of the dense
-    /// Hamiltonian, not of the truncated one.
+    /// every tensor element. The analytic forces ask [`Self::require_dense_force`] instead.
     pub fn require_dense(&self, what: &str) -> Result<()> {
         if self.factorized.is_some() {
             return Err(crate::Error::Unsupported(format!(
                 "{what} needs the dense two-body representation, and this model holds the \
                  double-factorized one; use two_body representation 'dense'"
             )));
+        }
+        Ok(())
+    }
+    /// Refuses an analytic variational force whose derivative is not that of this model's
+    /// two-body operator. The force path reads no two-body element: its derivative is that of the
+    /// dense Hamiltonian, so a double-factorized model passes only when its requested truncation
+    /// is exactly zero, where it drops the round-off pairs alone and equals the dense model. Any
+    /// larger truncation raises by name until the derivative of the truncated operator exists
+    /// (`FACTORIZED_FORCES_PLAN.md`, FF-4c): a bound on the energy is no bound on the force.
+    pub fn require_dense_force(&self, what: &str) -> Result<()> {
+        match &self.factorized {
+            Some(f) if f.truncation != 0. => Err(crate::Error::Unsupported(format!(
+                "{what} needs the dense two-body representation or a double-factorized \
+                 truncation of exactly 0, and this model's truncation is {:.3e} eV: the \
+                 derivative of the dense Hamiltonian is not that of the truncated one; use \
+                 two_body representation 'dense' or truncation 0",
+                f.truncation * crate::units::HARTREE_TO_EV
+            ))),
+            _ => Ok(()),
+        }
+    }
+    /// Refuses the analytic force of a double-factorized model on a PAW-LCAO supercell
+    /// (`supercell`: the integrals are one). [`Self::require_dense_force`] lifts the guard at
+    /// truncation 0 for the model, not for the Hamiltonian it sits on, and the supercell's
+    /// orbit-block factors have no replay gate yet (`FACTORIZED_FORCES_PLAN.md`, FF-5, G-F5): the
+    /// force stays refused there until that gate passes.
+    pub fn require_gated_factorized_force(&self, supercell: bool) -> Result<()> {
+        if supercell && self.factorized.is_some() {
+            return Err(crate::Error::Unsupported(
+                "an analytic force of a double-factorized PAW supercell model is not yet gated; \
+                 use two_body representation 'dense'"
+                    .into(),
+            ));
         }
         Ok(())
     }

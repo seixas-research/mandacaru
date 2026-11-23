@@ -28,7 +28,11 @@ def validate(spec, *, xc, precision):
 
     ``spec`` maps an element symbol to ``{"l": "d" or "f", "U": ..., "J": ...}`` with the
     energies in eV, ``J`` defaulting to 0 and an optional ``"form"``. Rust refuses a malformed
-    mapping, a screened hybrid functional and a single-precision calculation, with the reason.
+    mapping and a single-precision calculation, with the reason. A screened hybrid functional is
+    in scope for the SCF and force of a molecule and for the SCF, force and stress of an
+    unpolarized crystal: the system is not known here, so the other cases (a spinor run, a
+    spin-polarized or symmetry-reduced crystal, a response) are refused by name where they are
+    built or asked for.
     """
     if spec is None:
         return None

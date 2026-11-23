@@ -38,12 +38,13 @@
 //! spin-orbit term when the crystal has it ([`super::momentum`]); without the term a
 //! Kramers-unpolarized spinor crystal gives the collinear tensor.
 //!
-//! Refused: metals and fractional occupations (the intraband term), hybrids,
-//! DFT+U and meta-GGAs (the velocity of a nonlocal exchange potential, of the +U operator and of
-//! the `v_tau` kinetic term is not in `P`), a mesh not closed under `-k`,
-//! `kernel="adiabatic"`. `kernel="bse"` is the Bethe-Salpeter equation of [`super::bse`], on
-//! the same columns, and `kernel="long-range"` the local fields with the model kernel
-//! `-alpha / |q + G|^2` (T5c; [`macroscopic`]).
+//! Refused: metals and fractional occupations (the intraband term), hybrids and meta-GGAs (the
+//! velocity of a nonlocal exchange potential and of the `v_tau` kinetic term is not in `P`),
+//! float32, a mesh not closed under `-k`, `kernel="adiabatic"`. DFT+U is not refused: `P` carries the
+//! velocity `i [V_U, r]` of the +U operator and every kernel but `"independent"` the adiabatic
+//! +U kernel, not yet gated by a dedicated test. `kernel="bse"` is the Bethe-Salpeter equation of
+//! [`super::bse`], on the same columns, and `kernel="long-range"` the local fields with the model
+//! kernel `-alpha / |q + G|^2` (T5c; [`macroscopic`]).
 use super::{
     super::{
         berry::{Bands, Metal},

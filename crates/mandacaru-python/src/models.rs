@@ -9,7 +9,6 @@ use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-#[pyfunction]
 pub fn radial_hartree<'py>(
     context: &PyContext,
     py: Python<'py>,
@@ -272,7 +271,6 @@ pub fn relativity_small_component<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(radial_hartree, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_potential_derivatives, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_darwin_spin_orbit, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_hydrogenic_dirac_energy, m)?)?;

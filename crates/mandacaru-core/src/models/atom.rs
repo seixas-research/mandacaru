@@ -14,7 +14,6 @@ use super::{
     numerov,
     relativity::{self, PotentialTerms, Treatment},
     selection, spherical, xc,
-    xc_scheme::{Variational, XcSource},
 };
 use crate::{product, Buffer, Context, Reservation, Result};
 use std::{collections::HashMap, f64::consts::PI};
@@ -100,18 +99,17 @@ fn potentials(
     h: f64,
     functional: &str,
     relativistic: bool,
-    scheme: &dyn XcSource,
 ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
     let n = r.len();
     let hartree = spherical::hartree(ctx, r, density)?.as_slice().to_vec();
     let physical = density.iter().map(|d| d.max(0.)).collect::<Vec<_>>();
-    let field = scheme.evaluate(ctx, r, &physical, functional, relativistic)?;
+    let field = spherical::exchange_correlation(ctx, r, &physical, functional, relativistic)?;
     let exc = integrate(
-        (0..n).map(|i| field.per_particle[i] * physical[i] * 4. * PI * r[i] * r[i]),
+        (0..n).map(|i| field.per_particle.as_slice()[i] * physical[i] * 4. * PI * r[i] * r[i]),
         n,
         h,
     );
-    Ok((hartree, field.potential, exc))
+    Ok((hartree, field.potential.as_slice().to_vec(), exc))
 }
 
 /// Nonrelativistic LDA atom.
@@ -180,6 +178,9 @@ impl Solver<'_> {
     }
 }
 
+/// Solve the spherical atom of `model` with the variational radial exchange-correlation scheme
+/// (D-2b: the potential differentiates the discrete energy quadrature of
+/// `spherical::exchange_correlation`).
 pub fn solve_model(
     ctx: &Context,
     z: u8,
@@ -187,30 +188,6 @@ pub fn solve_model(
     model: &AtomModel,
     configuration_spec: Option<&[(usize, usize, f64)]>,
     confinement: Option<&[f64]>,
-) -> Result<Atom> {
-    solve_model_with(
-        ctx,
-        z,
-        options,
-        model,
-        configuration_spec,
-        confinement,
-        &Variational,
-    )
-}
-
-#[doc(hidden)]
-/// [`solve_model`] with the radial exchange-correlation scheme as a parameter. Production is the
-/// variational scheme (D-2b); the legacy `AtomSolver` reproduces the atoms the shipped PBE
-/// datasets were generated on and exists for the parity tests.
-pub fn solve_model_with(
-    ctx: &Context,
-    z: u8,
-    options: &AtomOptions,
-    model: &AtomModel,
-    configuration_spec: Option<&[(usize, usize, f64)]>,
-    confinement: Option<&[f64]>,
-    scheme: &dyn XcSource,
 ) -> Result<Atom> {
     xc::functional(&model.functional)?;
     let functional = model.functional.as_str();
@@ -241,15 +218,9 @@ pub fn solve_model_with(
     }
     let occupations = match configuration_spec {
         Some(v) => v.to_vec(),
-        None => selection::relaxed_configuration_with(
-            ctx,
-            z,
-            functional,
-            treatment,
-            options.r_max,
-            None,
-            scheme,
-        )?,
+        None => {
+            selection::relaxed_configuration(ctx, z, functional, treatment, options.r_max, None)?
+        }
     };
     if occupations.is_empty()
         || occupations.iter().any(|(nn, l, q)| {
@@ -317,7 +288,7 @@ pub fn solve_model_with(
     let mut converged = false;
     let mut iterations = 0;
     for iteration in 1..=options.max_iterations {
-        let (hartree, vxc, _) = potentials(ctx, &r, &density, h, functional, relativistic, scheme)?;
+        let (hartree, vxc, _) = potentials(ctx, &r, &density, h, functional, relativistic)?;
         let effective = (0..n)
             .map(|i| nuclear[i] + hartree[i] + vxc[i])
             .collect::<Vec<_>>();
@@ -385,8 +356,7 @@ pub fn solve_model_with(
                        eigenvalues: &mut [f64],
                        valence_only: bool|
          -> Result<Vec<f64>> {
-            let (hartree, vxc, _) =
-                potentials(ctx, &r, density, h, functional, relativistic, scheme)?;
+            let (hartree, vxc, _) = potentials(ctx, &r, density, h, functional, relativistic)?;
             let walled = (0..n)
                 .map(|i| nuclear[i] + hartree[i] + vxc[i] + wall[i])
                 .collect::<Vec<_>>();
@@ -472,7 +442,7 @@ pub fn solve_model_with(
     }
 
     // Final potentials consistent with the converged density.
-    let (hartree, vxc, exc) = potentials(ctx, &r, &density, h, functional, relativistic, scheme)?;
+    let (hartree, vxc, exc) = potentials(ctx, &r, &density, h, functional, relativistic)?;
     let effective = (0..n)
         .map(|i| nuclear[i] + hartree[i] + vxc[i])
         .collect::<Vec<_>>();

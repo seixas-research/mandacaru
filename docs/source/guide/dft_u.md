@@ -67,9 +67,48 @@ grid for both forms and for a spin-polarized state (`result.force_details` lists
 an element the molecule does not contain, or a shell the dataset lacks, is an error and never
 runs as plain DFT. A molecule on a fully relativistic dataset (`lda-fr`, `pbe-fr`) or with
 noncollinear moments runs spinor Kohn–Sham with DFT+U (`dudarev` and `liechtenstein`) and
-carries the spinor +U force term. A converged collinear +U molecule also
-takes `calc.get_excitations(...)`: the +U energy is quadratic in the shell occupations, so its
-response kernel is exact ([r2SCAN and DFT+U](#excited-states-meta-u)).
+carries the spinor +U force term (with a semilocal functional: a spinor molecule on the screened
+hybrid `hse06` raises, [below](#dft-u-hybrid)). The spinor SCF fills integer occupations: no
+fractional-occupation (smeared) spinor molecule is reachable from `Mandacaru`. A molecule has no
+stress (`get_stress()` raises `PropertyNotImplementedError`). A converged +U molecule, collinear or
+spinor (`lda` or `pbe`), also takes `calc.get_excitations(...)`: the +U energy is quadratic in the
+shell occupations, so its response kernel is exact ([r2SCAN and DFT+U](#excited-states-meta-u)).
+The analytic forces of an excited state (`excited_state=`) of a spinor +U reference raise
+`NotImplementedError`. `calc.hubbard_response(...)` runs on a converged molecule as on a crystal
+([linear response](#dft-u-response)), except that `self_consistent=True` is for crystals and
+raises `NotImplementedError` on a molecule.
+
+(dft-u-hybrid)=
+### Molecules on the screened hybrid
+
+`xc="hse06"` takes `hubbard_u` on a molecule (`method="dft"`, PAW-LCAO basis): the SCF and the
+analytic forces run for a collinear state, restricted or unrestricted, in both forms (`dudarev` and
+`liechtenstein`). The calculator builds as it does for a semilocal functional, and each request that
+cannot run raises when it is made.
+
+The +U energy is added to the hybrid: the energy is $E = E_\mathrm{HSE06}[D] + E_U[n(D)]$, with
+$E_U$ the same fully localized limit functional as above, evaluated on the shell occupations of the
+hybrid's density matrix $D$. $U$ is supplied by you: there is no linear response $U$ for a hybrid.
+
+* $U = 0$ (and $U = J$ in the Dudarev form, $U = J = 0$ in the Liechtenstein one) is plain HSE06 to
+  the last bit, in the energy and in the force.
+* The analytic force carries the same `hubbard/projection` term as the semilocal one, next to the
+  hybrid's own terms (`result.force_details["scheme"]` is `"analytic"`). The test suite compares it
+  with central differences of reconverged energies at a tolerance of $2\times10^{-5}$ eV/Å, for
+  both forms and both spin states: the worst miss is $3.1\times10^{-6}$ eV/Å (unrestricted NiH;
+  CuH$_2^-$ misses by $1.0\times10^{-6}$ eV/Å in the Dudarev form and $7.2\times10^{-7}$ in the
+  Liechtenstein one). Without the +U term the same forces miss by $3\times10^{-3}$ to 0.8 eV/Å.
+
+What still raises `NotImplementedError` for a screened hybrid with `hubbard_u`, naming the request
+(`hubbard_u with the hybrid functional 'hse06' is not implemented for ...`):
+
+* a spinor molecule (a spin-orbit dataset or noncollinear moments);
+* `calc.hubbard_response(...)`: the exchange kernel of a hybrid responds, so $\chi^0$ is not defined;
+* excited states: `calc.get_excitations(...)` and `excited_state=`;
+* real-time propagation (`calc.get_real_time(...)`);
+* the crystal cases listed in the [refusal matrix](#dft-u-refusals).
+
+`precision="float32"` raises `ValueError` for every functional.
 
 ## Subspace projection: what `n` is
 
@@ -226,6 +265,7 @@ $$
 
 enforces Kramers pairing and preserves exact orbital ordering.
 
+(dft-u-response)=
 ### 4. First-principles linear response: Cococcioni–de Gironcoli
 
 Rather than empirical tuning, the Hubbard $U$ parameter can be determined from first principles
@@ -388,8 +428,10 @@ on both). The shift of an atom an operation moves breaks the symmetry, and `hubb
 (dft-u-forces)=
 ## Forces and stresses
 
-Crystal forces and stress are analytic for a collinear semilocal DFT+U crystal (`get_forces()`, `get_stress()`),
-on the whole mesh and on a [symmetry-reduced mesh](#dft-u-symmetry). The +U energy depends on the state only
+Crystal forces and stress are analytic for a semilocal DFT+U crystal, collinear or spinor (`get_forces()`,
+`get_stress()`), on the whole mesh and on a [symmetry-reduced mesh](#dft-u-symmetry); a molecule has analytic forces
+([Molecules](#dft-u-molecules), the screened hybrid included: [Molecules on the screened hybrid](#dft-u-hybrid))
+and no stress. The +U energy depends on the state only
 through the shell occupations, so with $O_s = W V_s W^T$ (the complete $V = V_\mathrm{Hub} - V_\mathrm{dc}$ of the
 converged output density) the orbital-stationarity argument leaves one new term, the explicit dependence of the
 basis–projector overlap $C(X) = \langle \chi_\mu | p_p \rangle$ at fixed density matrix:
@@ -401,8 +443,9 @@ $$
 and the strain derivative is the same contraction with $dC/d\varepsilon_{ab} = \sum_R e^{-i\mathbf{k}\cdot\mathbf{R}}\, G^a_R\, d_R^b$.
 The term enters the projection terms of the engines, which the group average of a reduced mesh already symmetrizes. On three Ni atoms
 around a threefold axis ($U = 3$ eV, 14 eV/Å radial forces) the reduced mesh agrees with the whole mesh to
-$1.4\times10^{-10}$ eV/Å in the forces and $5\times10^{-11}$ eV/Å$^3$ in the stress. A DFT+U hybrid crystal raises
-`NotImplementedError` before any SCF; there is no finite-difference fallback.
+$1.4\times10^{-10}$ eV/Å in the forces and $5\times10^{-11}$ eV/Å$^3$ in the stress. A DFT+U hybrid crystal has no
+crystal forces or stress: the request raises `NotImplementedError` naming it, and there is no finite-difference
+fallback.
 
 (dft-u-retry)=
 ## An SCF that does not settle: the integer-occupation retry
@@ -458,10 +501,14 @@ Every unsupported combination raises an explicit error; none silently runs a dif
 | Periodic crystal, collinear spin, semilocal functional (`lda`, `pbe`, `r2scan`), float64 | **Supported** (native Rust SCF, energies, band structures, DOS/PDOS, Wannier) |
 | Periodic crystal with `symmetry=True` on a reduced $k$-mesh | **Supported** ([Symmetry-reduced $k$ meshes](#dft-u-symmetry)): the occupation matrices are completed over the kept operations and time reversal. A table the operations cannot complete (an atom's image carries no shell, or a different $U$, $J$ or weight), or an explicit seed that breaks the symmetry, raises `ValueError` naming `symmetry=False`. A collinear magnetic crystal keeps the operations that preserve its moment pattern ([below](#dft-u-symmetry)). |
 | `hubbard_response` on a reduced $k$-mesh | Runs when every `hubbard_u` atom is fixed by every kept operation; raises `ValueError` ("... fixed by every kept operation ... use symmetry=False") when an operation moves one. |
-| Periodic crystal with `xc="hse06"` (screened hybrid) | Raises `NotImplementedError` ("DFT+U is implemented for semilocal functionals only"). |
+| Periodic crystal with `xc="hse06"` (screened hybrid) | **Not a documented feature.** The calculator builds. These raise `NotImplementedError`, naming the case: a spinor crystal, a spin-polarized or antiferromagnetic one (two spin channels), a mesh reduced beyond time reversal, crystal forces and stress, the force and stress of a saved crystal, `hubbard_response` and Wannier or cRPA downfolding. The SCF of an unpolarized hybrid crystal on the whole mesh (or its time-reversal half) is not covered by this guide yet: treat it as unsupported until [the not-yet-available table](#not-yet-available) drops it. |
+| Molecule with `xc="hse06"` (screened hybrid) | **Supported** for collinear restricted and unrestricted states, both forms: SCF and analytic forces ([Molecules on the screened hybrid](#dft-u-hybrid)). |
+| Molecule with `xc="hse06"`: a spinor state, `hubbard_response`, `get_excitations`, `excited_state=`, `get_real_time` | Raises `NotImplementedError` ("hubbard_u with the hybrid functional 'hse06' is not implemented for ..."), naming the request. |
 | Single precision (`precision="float32"`) | Raises `ValueError` ("precision='float64'"). |
-| Periodic crystal or isolated molecule on a fully relativistic / spin-orbit dataset (`lda-fr`, `pbe-fr`) or noncollinear moments | **Supported** for both `dudarev` and `liechtenstein` forms (SCF, analytic forces, and crystal stress across `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`). |
-| Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor; its analytic forces include the +U term. |
+| Periodic crystal on a fully relativistic / spin-orbit dataset (`lda-fr`, `pbe-fr`) | **Supported** for both `dudarev` and `liechtenstein` forms (SCF, analytic forces, and stress across `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`). A crystal given noncollinear moment vectors (one vector per atom) raises `NotImplementedError`; collinear moments start its noncollinear magnetization. |
+| Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor (a spin-orbit dataset or noncollinear moments, both forms); its analytic forces include the +U term. |
+| Molecule stress with `hubbard_u` | `get_stress()` raises `PropertyNotImplementedError`: stress is only available for periodic structures. |
+| Excited-state forces (`excited_state=`) of a spinor molecule with `hubbard_u` | Raises `NotImplementedError`; the forces of a collinear +U molecule run. |
 | Basis without PAW datasets (`HAO`, Gaussian STO-3G) | Raises `ValueError` ("hubbard_u needs a PAW-LCAO or UPAW-LCAO basis"). |
 | Element not in system, or channel absent from dataset | Raises `ValueError` naming element and shell. |
 | Shell with no occupied reference wave (e.g. Ba 5d, Au 5f in `lda-sr`) | Raises `ValueError` naming the element and channel. |

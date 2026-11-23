@@ -207,11 +207,11 @@ def test_adapt_vqe_molecule_spin_orbit_pool_variational_forces():
 CRYSTAL_METHODS = [("vqe", {}), ("adapt-vqe", {}), ("vasqa", {"seed": 0}), ("valsqa", {"seed": 0})]
 
 
-def _h2_chain(method, options):
+def _h2_chain(method, options, basis="HAO"):
     """H2 chain, a = 3 A, bond tilted off the axis, 2 k-points (4 qubits)."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
                   cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-    atoms.calc = Mandacaru(method=method, crystal_orbitals="real-space", basis="HAO",
+    atoms.calc = Mandacaru(method=method, crystal_orbitals="real-space", basis=basis,
                            grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
                            optimizer={"method": "SLSQP", "maxiter": 1000, "tol": 1e-12},
                            parallelization={"threads": 1}, trace=False, **options)
@@ -258,3 +258,16 @@ def test_a_quantum_crystal_refuses_stress(method, options):
     atoms = _h2_chain(method, options)
     with pytest.raises(NotImplementedError, match="stress"):
         atoms.get_stress()
+
+
+@pytest.mark.parametrize("basis, reason", [
+    ("HAO", "band limit"),
+    ("PAW-LCAO", "analytic crystal stress of a variational state"),
+])
+def test_a_quantum_crystal_stress_message_names_the_basis_reason(basis, reason):
+    """The refusal is raised by ``check_derivatives`` before any setup, so no SCF runs: a
+    native basis (HAO) names the band limit, a PAW-LCAO basis the missing analytic stress."""
+    atoms = _h2_chain("vqe", {}, basis=basis)
+    with pytest.raises(NotImplementedError, match="no stress for a quantum method") as raised:
+        atoms.get_stress()
+    assert reason in str(raised.value)

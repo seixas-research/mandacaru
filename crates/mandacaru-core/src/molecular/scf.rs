@@ -146,7 +146,7 @@ pub(super) fn jk(eri: &super::integrals::Eri, m: usize, d: &Matrix) -> (Matrix, 
     }
     (j, k)
 }
-fn real_jk(
+pub(super) fn real_jk(
     eri: &super::integrals::Eri,
     m: usize,
     d: &DMatrix<f64>,

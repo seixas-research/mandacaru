@@ -21,8 +21,7 @@ use crate::{
         atom::{self, Atom, AtomModel, AtomOptions},
         relativity::solve_radial,
         relativity::Treatment,
-        selection::relaxed_configuration_with,
-        xc_scheme::{Variational, XcSource},
+        selection::relaxed_configuration,
     },
     paw::{
         checks::peak_radius,
@@ -69,27 +68,18 @@ pub fn branch_equation(recipe: &Recipe, kappa: i32) -> Equation {
 /// overrides laid over it, at the generator's tolerance and mixing, with the variational radial
 /// exchange-correlation scheme (the scheme the dataset is unscreened with, D-2b).
 pub fn solve_reference(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
-    solve_reference_with(ctx, recipe, &Variational)
-}
-
-#[doc(hidden)]
-/// [`solve_reference`] with the radial exchange-correlation scheme as a parameter: the legacy
-/// `AtomSolver` reproduces the atom the shipped PBE datasets were generated on (the parity seam;
-/// the scheme also decides the relaxed configuration of an f element).
-pub fn solve_reference_with(ctx: &Context, recipe: &Recipe, source: &dyn XcSource) -> Result<Atom> {
     recipe.validate()?;
     let z = recipe.atomic_number;
     let configuration = if recipe.reference_configuration.is_empty() {
         None
     } else {
-        let mut occupations: Occupations = relaxed_configuration_with(
+        let mut occupations: Occupations = relaxed_configuration(
             ctx,
             z,
             &recipe.functional,
             recipe.relativity,
             recipe.r_max,
             Some(recipe.points),
-            source,
         )?;
         for &((n, l), q) in &recipe.reference_configuration {
             match occupations.iter_mut().find(|s| (s.0, s.1) == (n, l)) {
@@ -102,7 +92,7 @@ pub fn solve_reference_with(ctx: &Context, recipe: &Recipe, source: &dyn XcSourc
         occupations.retain(|s| s.2 > 0.);
         Some(occupations)
     };
-    atom::solve_model_with(
+    atom::solve_model(
         ctx,
         z,
         &AtomOptions {
@@ -124,7 +114,6 @@ pub fn solve_reference_with(ctx: &Context, recipe: &Recipe, source: &dyn XcSourc
         },
         configuration.as_deref(),
         None,
-        source,
     )
 }
 

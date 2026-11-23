@@ -9,9 +9,9 @@ use crate::molecular::forces::Gradient;
 use crate::molecular::{
     integrals::laplacian_of, invalid, variational_gradient::FixedDensities, MolecularIntegrals,
 };
-use crate::paw::molecular::gradient::{Forms, Occupied};
+use crate::paw::molecular::gradient::Occupied;
 use crate::{product, quantum::C64, Result};
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut};
 
 /// Eigen-decomposition of a symmetric matrix into pseudo-orbitals: `weight` (or `w_weight`) the
 /// eigenvalue, those below `1e-14` of the largest dropped.
@@ -31,6 +31,9 @@ fn pseudo(matrix: &DMatrix<f64>, energy_role: bool) -> Result<Vec<Occupied>> {
         })
         .collect())
 }
+
+/// The pseudo-orbitals whose grid values are held at once.
+const ORBITAL_BLOCK: usize = 8;
 
 impl MolecularIntegrals {
     /// `sum D_ab d<chi_a|v|chi_b>/dR` from the motion of the basis functions through the fixed
@@ -86,7 +89,10 @@ impl MolecularIntegrals {
         if densities.one.shape() != (m, m)
             || densities.weighted.shape() != (m, m)
             || densities.frame.nrows() != m
-            || densities.two.iter().any(|(_, x)| x.shape() != (r, r))
+            || densities
+                .two
+                .iter()
+                .any(|f| f.orbitals() != r || f.u.shape() != f.v.shape())
         {
             return Err(invalid("fixed densities must match the basis"));
         }
@@ -98,47 +104,65 @@ impl MolecularIntegrals {
             let count = occupied.len();
             occupied.extend(pseudo(&densities.weighted, true)?);
             let nocc = occupied.len();
-            let _memory = ctx.reserve(product(&[nocc.max(1) + r, n, 8, 3])?)?;
-            let psi = self.on_grid(&occupied)?;
+            let _memory = ctx.reserve(product(&[
+                2 * ORBITAL_BLOCK.min(nocc.max(1)) + 2 * r + 8,
+                n,
+                8,
+            ])?)?;
             let mut rho_one = ctx.allocate::<f64>(n)?;
-            let mut kinetic = ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?;
-            for (i, o) in occupied.iter().enumerate().take(count) {
-                let row = &psi.as_slice()[i * n..(i + 1) * n];
-                for (x, p) in rho_one.as_mut_slice().iter_mut().zip(row) {
-                    *x += o.weight * p * p;
-                }
-                let lap = laplacian_of(ctx, &self.grid, &self.kinetic_method, row)?;
-                for (k, v) in lap.as_slice().iter().enumerate() {
-                    kinetic.as_mut_slice()[i * n + k] = -0.5 * v;
-                }
-            }
             let zeros = ctx.allocate::<f64>(n)?;
             let points = grid::points(self)?;
-            let combined = grid::contract_combined(
-                self,
-                &occupied,
-                points.as_slice(),
-                grid::CombinedInputs {
-                    psi: psi.as_slice(),
-                    external: corrections.external.as_slice(),
-                    hartree: zeros.as_slice(),
-                    xc: None,
-                    coulomb: zeros.as_slice(),
-                    kinetic: Some(kinetic.as_slice()),
-                    xc_gradient: None,
-                    xc_tau: None,
-                },
-            );
-            drop(kinetic);
+            // The pseudo-orbitals in blocks: their kinetic, external and Pulay contractions are sums
+            // over orbitals, so one block's grid values and kinetic rows are all that is held.
+            let mut kinetic_total = vec![0.; 3 * atoms];
+            let mut external_total = vec![0.; 3 * atoms];
+            let mut pulay_total = vec![0.; 3 * atoms];
+            for first in (0..nocc).step_by(ORBITAL_BLOCK) {
+                let block = &occupied[first..(first + ORBITAL_BLOCK).min(nocc)];
+                let psi = self.on_grid(block)?;
+                let mut kinetic = ctx.allocate::<f64>(product(&[block.len(), n])?)?;
+                for (i, o) in block.iter().enumerate().take(count.saturating_sub(first)) {
+                    let row = &psi.as_slice()[i * n..(i + 1) * n];
+                    for (x, p) in rho_one.as_mut_slice().iter_mut().zip(row) {
+                        *x += o.weight * p * p;
+                    }
+                    let lap = laplacian_of(ctx, &self.grid, &self.kinetic_method, row)?;
+                    for (k, v) in lap.as_slice().iter().enumerate() {
+                        kinetic.as_mut_slice()[i * n + k] = -0.5 * v;
+                    }
+                }
+                let combined = grid::contract_combined(
+                    self,
+                    block,
+                    points.as_slice(),
+                    grid::CombinedInputs {
+                        psi: psi.as_slice(),
+                        external: corrections.external.as_slice(),
+                        hartree: zeros.as_slice(),
+                        xc: None,
+                        coulomb: zeros.as_slice(),
+                        kinetic: Some(kinetic.as_slice()),
+                        xc_gradient: None,
+                        xc_tau: None,
+                    },
+                );
+                for (total, part) in [
+                    (&mut kinetic_total, combined.kinetic.as_deref()),
+                    (&mut external_total, Some(combined.external.as_slice())),
+                    (&mut pulay_total, Some(combined.pulay.as_slice())),
+                ] {
+                    for (t, v) in total.iter_mut().zip(part.unwrap_or(&[])) {
+                        *t += v;
+                    }
+                }
+            }
             let mut terms: Vec<(&'static str, Vec<f64>)> = vec![
-                (
-                    "kinetic/basis",
-                    combined.kinetic.unwrap_or_else(|| vec![0.; 3 * atoms]),
-                ),
-                ("external/basis", combined.external),
-                ("pulay_grid/basis", combined.pulay),
+                ("kinetic/basis", kinetic_total),
+                ("external/basis", external_total),
+                ("pulay_grid/basis", pulay_total),
             ];
-            // The forms: the frame orbitals on the grid and each form's density.
+            // The forms: the frame orbitals on the grid, then one form at a time (its density, its
+            // potential and its action on the frame), so no `forms x grid` array exists.
             let frame: Vec<Occupied> = (0..r)
                 .map(|p| Occupied {
                     spin: 0,
@@ -149,108 +173,68 @@ impl MolecularIntegrals {
                 })
                 .collect();
             let phi = self.on_grid(&frame)?;
-            let nforms = densities.two.len();
-            // Pair products phi_p phi_q (p <= q) by point blocks, so the form densities and the
-            // actions below are two matrix products, never a per-form loop over the grid.
-            let pairs: Vec<(usize, usize)> =
-                (0..r).flat_map(|p| (p..r).map(move |q| (p, q))).collect();
-            let npairs = pairs.len();
+            // `phi` is `r x n` row-major, that is `phi^T` (`n x r`) column-major: a block of points
+            // is a block of rows of it.
+            let phi_t = DMatrixView::from_slice(phi.as_slice(), n, r);
             let stride = n.min(4096).max(1);
-            let _blocks = ctx.reserve(product(&[npairs.max(1), stride, 8, 2])?)?;
-            let symmetric = |x: &DMatrix<f64>, p: usize, q: usize| 0.5 * (x[(p, q)] + x[(q, p)]);
-            // rho_k = sum_{p<=q} w_pq x_pq phi_p phi_q, w = 2 off the diagonal.
-            let weights = DMatrix::from_fn(nforms.max(1), npairs, |k, a| {
-                if k >= nforms {
-                    return 0.;
-                }
-                let (p, q) = pairs[a];
-                let x = &densities.two[k].1;
-                if p == q {
-                    x[(p, p)]
-                } else {
-                    2. * symmetric(x, p, q)
-                }
-            });
-            let pair_block = |start: usize, count: usize| {
-                DMatrix::from_fn(npairs, count, |a, i| {
-                    let (p, q) = pairs[a];
-                    phi.as_slice()[p * n + start + i] * phi.as_slice()[q * n + start + i]
-                })
-            };
-            let mut rho = ctx.allocate::<f64>(product(&[nforms.max(1), n])?)?;
-            for start in (0..n).step_by(stride) {
-                let count = stride.min(n - start);
-                let block = &weights * pair_block(start, count);
-                for k in 0..nforms {
-                    rho.as_mut_slice()[k * n + start..k * n + start + count]
-                        .copy_from_slice(block.row(k).transpose().as_slice());
-                }
-            }
-            let paw = setup.density_terms(
+            let mut paw = setup.form_terms(
                 self,
                 &occupied[..count],
                 rho_one.as_slice(),
                 &densities.weighted,
-                &Forms {
-                    frame: &densities.frame,
-                    terms: &densities.two,
-                    rho: &rho.as_slice()[..nforms * n],
-                },
+                &densities.frame,
             )?;
             // tau_p = sum_k lambda_k U_k sum_q x_pq phi_q, U_k = V_H[rho_k] + the compensation potential.
             let mut poisson = Poisson::isolated(ctx, &self.grid)?;
             let mut source = ctx.allocate::<C64>(n)?;
             let mut solved = ctx.allocate::<C64>(n)?;
-            // U_k = lambda_k (V_H[rho_k] + the compensation potential), then the actions
-            // tau_p = sum_q Y_pq phi_q with Y_pq = sum_k x_k,pq U_k (one product per point block).
-            let mut potentials = ctx.allocate::<f64>(product(&[nforms.max(1), n])?)?;
-            for (k, (lambda, _)) in densities.two.iter().enumerate() {
+            let mut rho = ctx.allocate::<f64>(n)?;
+            let mut potential = ctx.allocate::<f64>(n)?;
+            let mut tau = ctx.allocate::<f64>(product(&[r.max(1), n])?)?;
+            for form in &densities.two {
+                // rho_k = sum_c (Phi u_c)(Phi v_c).
+                for start in (0..n).step_by(stride) {
+                    let count = stride.min(n - start);
+                    let block = phi_t.rows(start, count);
+                    let (pu, pv) = (block * &form.u, block * &form.v);
+                    for i in 0..count {
+                        rho.as_mut_slice()[start + i] = pu.row(i).dot(&pv.row(i));
+                    }
+                }
+                let prepared = paw.prepare(&form.u, &form.v);
+                paw.add(form.lambda, &prepared, rho.as_slice());
                 for i in 0..n {
-                    source.as_mut_slice()[i] = C64::new(rho.as_slice()[k * n + i], 0.);
+                    source.as_mut_slice()[i] = C64::new(rho.as_slice()[i], 0.);
                 }
                 poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
+                paw.compensation_into(&prepared, potential.as_mut_slice());
                 for i in 0..n {
-                    potentials.as_mut_slice()[k * n + i] =
-                        lambda * (solved.as_slice()[i].re + paw.compensation.as_slice()[k * n + i]);
+                    potential.as_mut_slice()[i] =
+                        form.lambda * (solved.as_slice()[i].re + potential.as_slice()[i]);
                 }
-            }
-            drop(rho);
-            let coefficients = DMatrix::from_fn(npairs, nforms.max(1), |a, k| {
-                if k >= nforms {
-                    return 0.;
-                }
-                let (p, q) = pairs[a];
-                symmetric(&densities.two[k].1, p, q)
-            });
-            let mut tau = ctx.allocate::<f64>(product(&[r.max(1), n])?)?;
-            for start in (0..n).step_by(stride) {
-                let count = stride.min(n - start);
-                let block = DMatrix::from_fn(nforms.max(1), count, |k, i| {
-                    if k < nforms {
-                        potentials.as_slice()[k * n + start + i]
-                    } else {
-                        0.
-                    }
-                });
-                let y = &coefficients * block;
-                let t = tau.as_mut_slice();
-                let f = phi.as_slice();
-                for (a, &(p, q)) in pairs.iter().enumerate() {
+                // The action on the frame: tau_p(i) += U_k(i) sym(x)_pq phi_q(i), by point blocks.
+                for start in (0..n).step_by(stride) {
+                    let count = stride.min(n - start);
+                    let block = phi_t.rows(start, count);
+                    let (mut pu, mut pv) = (block * &form.u, block * &form.v);
                     for i in 0..count {
-                        let value = y[(a, i)];
-                        t[p * n + start + i] += value * f[q * n + start + i];
-                        if p != q {
-                            t[q * n + start + i] += value * f[p * n + start + i];
-                        }
+                        let weight = potential.as_slice()[start + i];
+                        pu.row_mut(i).scale_mut(weight);
+                        pv.row_mut(i).scale_mut(weight);
                     }
+                    let action = (pv * form.u.transpose() + pu * form.v.transpose()) * 0.5;
+                    let mut target = DMatrixViewMut::from_slice(tau.as_mut_slice(), n, r);
+                    let mut rows = target.rows_mut(start, count);
+                    rows += action;
                 }
             }
-            drop(potentials);
+            drop((rho, potential, source, solved));
+            let contributions = paw.finish()?;
             terms.push((
                 "two_body/basis",
                 grid::contract(self, &frame, points.as_slice(), tau.as_slice()),
             ));
-            for part in paw.contributions {
+            for part in contributions {
                 terms.push((part.name, part.gradient));
             }
             terms.push(("nuclear/ion_ion", nuclear_gradient(self, corrections)));

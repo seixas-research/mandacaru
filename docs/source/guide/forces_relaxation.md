@@ -30,12 +30,14 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `rhf`, `uhf`, `dft` with an all-electron basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
 | `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational) |
+| `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
 | `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
-| `ghf`, `subspace-vqe`, `subspace-adapt-vqe` | not available |
+| `ghf` | not available |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device; a tapered register on a device | not available |
-| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)) | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
+| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust; a circuit run (shots, a device) raises |
+| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), HAO or Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
 | `dft` on periodic structures (crystals) | analytic Rust gradient for LDA, PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling; stress tensor via `get_stress()` for the same functionals; a DFT+U crystal with a hybrid or a spin-orbit dataset raises `NotImplementedError` |
 
 Forces require the default `kinetic="spectral"`. Asking for forces where they are not available raises ASE's
@@ -251,9 +253,9 @@ and is skipped when `|g|` is below `1e-10`. `result.force_details` reports it:
 
 A negative curvature beyond the cutoff raises, and so does a Hessian with no
 direction above it ([the rule](#forces-lagrangian-rule)); a redundant or flat
-direction does not. The states of the subspace
-methods (`"subspace-vqe"`, `"subspace-adapt-vqe"`) are an ensemble: they have no
-single parameter gradient and their forces are refused, as before.
+direction does not. The force of a subspace method
+is that of one eigenstate of the subspace, `result.forces(root=k)`, differentiated with the same
+response and correction.
 
 The correction is the z-vector of Handy and Schaefer, in the Lagrangian form of
 Helgaker and Jørgensen, applied to the parameters of a variational quantum
@@ -284,7 +286,7 @@ variational method on a PAW-LCAO basis the projection is onto internal
 molecular directions instead, and the convention in the run log says so. A free
 molecule's exact forces sum to zero, so the projection enforces a symmetry; it
 removes only the translational part of the grid error, and it does not replace a
-grid fine enough to trust.
+grid fine enough to trust ([the egg-box](#forces-eggbox)).
 
 (forces-grid)=
 ## The grid
@@ -299,6 +301,65 @@ derivative of the discretized energy, egg-box term included. The net force on a
 free molecule is therefore a direct measure of the grid error: reduce
 `grid_spacing` until it is small next to the residual forces you want to
 resolve.
+
+(forces-eggbox)=
+### How large the egg-box is on a PAW-LCAO basis
+
+The egg-box is in the energy itself: the grid makes the total energy of a
+molecule ripple by a small amount as it moves through one grid period, and the
+analytic force is the exact derivative of that rippled energy. Nothing in the
+force contraction adds to it. On a PAW-LCAO basis the radial functions are
+Fourier-filtered at the grid's Nyquist wave-vector `pi / h` by default
+(`filter_cutoff="auto"`, [PAW-LCAO options](#paw-lcao-options)), and that filter
+is what keeps the ripple small.
+
+Measured for neutral water with PBE (`pbe-sr`) and the `DZP` basis, with the
+default filter, in a 16 Bohr cubic cell: the molecule is shifted rigidly in
+eight steps of one eighth of the grid step along (1, 1, 1), and the table gives
+the largest component of the net force (the sum of the forces on the atoms,
+which is zero without a grid).
+
+| `grid_spacing` | largest net force component |
+| --- | --- |
+| 0.2 Å (0.378 Bohr, the default) | 0.0149 eV/Å |
+| 0.159 Å (0.30 Bohr) | 0.0076 eV/Å |
+| 0.132 Å (0.25 Bohr) | 0.0035 eV/Å |
+
+What to use:
+
+- **A force tolerance of 0.05 eV/Å** (the `fmax` of the [relaxation example](#forces-relaxation-run) below): the
+  default `grid_spacing=0.2` is enough; the egg-box is 0.0149 eV/Å there.
+- **A force tolerance of 0.01 eV/Å**: the default misses it, by a factor of 1.5.
+  The measurement reaches it at 0.159 Å (0.0076 eV/Å), and interpolating the
+  measured amplitudes puts the crossing at about 0.17 Å. Use `grid_spacing` of
+  about 0.17 Å or finer.
+
+**Keep the basis filter on for forces, relaxations and dynamics.** With
+`basis={"name": "PAW-LCAO", "filter_cutoff": False}` the same water has a net
+force egg-box of 1.75 eV/Å at a grid step of 0.38 Bohr, the neighbor of the
+default grid (the filtered 0.0149 eV/Å above is on the 0.378 Bohr grid of the
+default 0.2 Å), about 100 times the filtered value. On an identical grid, 0.159 Å
+(0.30 Bohr), the unfiltered basis gives 0.70 eV/Å against 0.0076 eV/Å, 93 times.
+That is far above any force tolerance. The unfiltered basis carries wave-vectors the grid cannot
+represent, and they alias; the filtered one does not. Filtering changes the
+basis, so it changes the energies too; for forces that is the price of a usable
+surface.
+
+[`project_translation`](#forces-translation) does not remove what is left. The
+default subtracts the mean force, which removes the net force, but the ripple of
+one atom relative to the others has the same size: the per-atom force components
+vary by 0.0148, 0.0090 and 0.0028 eV/Å peak to peak across the eight shifts at
+0.2, 0.159 and 0.132 Å, against net forces of 0.0149, 0.0076 and 0.0035 eV/Å.
+Only a finer grid reduces it.
+
+**What the measurement does not cover.** It is one molecule, water, with one
+functional, one basis size and a geometry that is not the equilibrium one, and
+each number is the largest of eight points on a single line through the grid
+cell, so the true amplitude can be somewhat higher. Elements harder than oxygen
+and any second molecule were not measured, and no number is given for them here;
+they may need a finer grid than water does. To check a new system, shift it
+rigidly by fractions of the grid step with `project_translation=False` and read
+the net force: it is the egg-box of that system on that grid.
 
 (forces-unsupported)=
 ## What raises

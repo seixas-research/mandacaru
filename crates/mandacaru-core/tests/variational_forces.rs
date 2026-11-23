@@ -96,6 +96,9 @@ fn the_fixed_density_gradient_of_the_hartree_fock_determinant_is_the_analytic_fo
             .zip(reference.total.as_slice())
             .map(|(a, b)| (a - b).abs())
             .fold(0f64, f64::max);
+        for (k, v) in gradient.total.as_slice().iter().enumerate() {
+            println!("HF determinant component {k}: analytic {v:.16e} Ha/Bohr");
+        }
         println!("HF determinant: max |dE - paw_gradient| = {worst:.3e} Ha/Bohr");
         assert!(worst < 1e-10, "{worst:.3e}");
     }
@@ -154,7 +157,7 @@ fn the_fixed_density_gradient_of_an_adapt_state_is_the_derivative_at_fixed_orbit
                 let fine = (e(0.5 * h) - e(-0.5 * h)) / h;
                 let reference = (4. * fine - coarse) / 3.;
                 let analytic = gradient.total.as_slice()[3 * atom + axis];
-                println!("atom {atom} axis {axis}: analytic {analytic:.10e} finite difference {reference:.10e}");
+                println!("atom {atom} axis {axis}: analytic {analytic:.16e} finite difference {reference:.10e}");
                 worst = worst.max((analytic - reference).abs());
             }
         }
@@ -252,6 +255,7 @@ fn parity_with(
         )
         .unwrap();
         assert_eq!(analytic.scheme, "analytic");
+        println!("{active:?} energy {:.16e}", analytic.energy);
         assert!((analytic.energy - reference.energy).abs() < 1e-10);
         let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
         let mut worst = 0f64;
@@ -262,7 +266,7 @@ fn parity_with(
             .zip(reference.gradient.as_slice())
             .enumerate()
         {
-            println!("{active:?} component {k}: analytic {a:.10e} oracle {b:.10e} Ha/Bohr");
+            println!("{active:?} component {k}: analytic {a:.16e} oracle {b:.10e} Ha/Bohr");
             worst = worst.max((a - b).abs() * to_ev);
         }
         let estimate = reference.estimate.unwrap() * to_ev;
@@ -375,10 +379,14 @@ fn a_degenerate_pair_is_aligned_by_rotation_and_a_split_pair_keeps_its_own() {
 
 mod paw_molecular_support;
 
-/// Water on the shipped `lda-sr` set (oxygen with a core, analytic s, p, d shells, no symmetry):
-/// an MP2 active space with a frozen orbital, off its optimum, against the oracle.
+/// Neutral water on the shipped `lda-sr` set (oxygen with a core in its dataset, analytic s, p, d
+/// shells, no symmetry; `[4, 4]` valence electrons, O keeping 6 and H 1): an MP2 active space off
+/// its optimum, against the oracle. `"frozen": "auto"` freezes nothing on a PAW Hamiltonian (the
+/// core is the dataset's), so the six active orbitals are the four occupied ones and the two most
+/// occupied virtual natural orbitals; the frozen path has its own gates (the linear H4 above, the
+/// hydroxyl radical below).
 #[test]
-#[ignore = "slow: 36 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored water_analytic_force"]
+#[ignore = "slow: 50.8 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored water_analytic_force"]
 fn water_analytic_force_matches_the_oracle_on_the_shipped_set() {
     use mandacaru_core::paw::molecular::Arrays;
     use paw_molecular_support::{analytic_shells, dataset, molecule};
@@ -391,6 +399,7 @@ fn water_analytic_force_matches_the_oracle_on_the_shipped_set() {
             let data = dataset::read(&ctx, "lda-sr", element);
             species.push(dataset::species(&ctx, &mut arrays, &data));
         }
+        let particles = dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
         let water = [
             [0.11, 0.07, 0.12],
             [1.55, 0.04, -0.93],
@@ -408,7 +417,7 @@ fn water_analytic_force_matches_the_oracle_on_the_shipped_set() {
         );
         parity_on(
             &base,
-            [5, 5],
+            particles,
             Some(r#"{"orbitals": 6, "method": "mp2", "frozen": "auto"}"#),
             0.01,
         );
@@ -668,6 +677,7 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
             };
             let fd_z = (eval_at(h) - eval_at(-h)) / (2. * h);
             let analytic_z = analytic.gradient.as_slice()[5];
+            println!("subspace root {root} analytic dE/dz {analytic_z:.16e}");
             assert!(
                 (analytic_z - fd_z).abs() < 5e-7,
                 "root {root} converged dE/dz mismatch: analytic={analytic_z:.10} fd={fd_z:.10}"
@@ -767,6 +777,7 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                     disp_res.energies[root] - z_dot_g
                 };
                 let shifted_z = lagrangian.gradient.as_slice()[5];
+                println!("subspace root {root} shifted analytic dE/dz {shifted_z:.16e}");
                 let shifted_fd_z = (shifted_surface_at(h) - shifted_surface_at(-h)) / (2. * h);
                 assert!(
                     (shifted_z - shifted_fd_z).abs() < 5e-7,

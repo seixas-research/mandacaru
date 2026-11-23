@@ -234,6 +234,25 @@ pub fn molecule_with(
     .unwrap()
 }
 
+/// The same molecule moved rigidly by `shift` (Bohr), on the grid of `base`.
+pub fn rigid(base: &MolecularIntegrals, shift: [f64; 3]) -> MolecularIntegrals {
+    let moved: Vec<[f64; 3]> = base
+        .geometry
+        .positions()
+        .iter()
+        .map(|p| std::array::from_fn(|a| p[a] + shift[a]))
+        .collect();
+    let geometry = Geometry::new(
+        base.geometry.numbers().to_vec(),
+        moved,
+        *base.geometry.cell(),
+        base.geometry.pbc(),
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    base.at_geometry(geometry).unwrap()
+}
+
 /// The synthetic hydrogen-like species at `positions`.
 pub fn integrals(ctx: &Context, positions: &[[f64; 3]], basis_kind: &str) -> MolecularIntegrals {
     let mut arrays = Arrays::new();

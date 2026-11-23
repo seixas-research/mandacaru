@@ -9,7 +9,6 @@ from .basis_report import basis_report
 
 def write_forces(driver, result, geometry, *, internal, translated):
     import numpy as np
-    from .. import _native
     from ase.data import chemical_symbols
     from ..utils.logging import append_forces
     from .history import DiskOptimizationHistory
@@ -81,18 +80,13 @@ def write_hubbard_response(driver, resp):
     if not targets:
         return
     unit = resp.energy_unit
-    u_charge = resp.u_charge
-    diag = [float(u_charge[i, i]) for i in range(resp.shells)]
     fields = {
-        "shells": resp.shells,
-        "channels": resp.channels,
+        "shells": resp.shells, "channels": resp.channels,
         "self_consistent": resp.self_consistent,
         f"alphas_{unit}": ", ".join(f"{a:.6f}" for a in resp.alphas),
-        f"u_charge_diag_{unit}": ", ".join(f"{u:.6f}" for u in diag),
-        "nonlinearity": resp.nonlinearity,
-        "asymmetry": f"{resp.asymmetry:.3e}",
-        "condition": f"{resp.condition:.3e}",
-        "floor": f"{resp.floor:.3e}",
+        f"u_charge_diag_{unit}": ", ".join(f"{float(resp.u_charge[i, i]):.6f}" for i in range(resp.shells)),
+        "nonlinearity": resp.nonlinearity, "asymmetry": f"{resp.asymmetry:.3e}",
+        "condition": f"{resp.condition:.3e}", "floor": f"{resp.floor:.3e}",
     }
     if resp.j_response is not None:
         fields[f"j_response_{unit}"] = ", ".join(f"{j:.6f}" for j in resp.j_response)
@@ -188,16 +182,9 @@ def _write_active_space(log, driver, result):
             ) if split else None,
         },
         {
-            "orbitals": [["index", "role"]]
-            + [
-                [
-                    i,
-                    "frozen"
-                    if i in model.frozen_indices
-                    else "active"
-                    if i in model.orbital_indices
-                    else "deleted",
-                ]
+            "orbitals": [["index", "role"]] + [
+                [i, "frozen" if i in model.frozen_indices
+                 else "active" if i in model.orbital_indices else "deleted"]
                 for i in range(driver.integrals.n_orbitals)
             ]
         },
@@ -230,16 +217,11 @@ def _write_variational(log, driver, result, log_expressivity):
     searching = driver._search is not None
     grows = driver.method.endswith("adapt-vqe") and not searching
     log.write_optimizer_setup(
-        driver._optimizer["method"],
-        result.reference_energy,
-        result.energy_unit,
+        driver._optimizer["method"], result.reference_energy, result.energy_unit,
         convergence=driver._convergence if grows else None,
-        max_iterations=None if searching else driver._max_growth,
-        start_energy=start_energy,
+        max_iterations=None if searching else driver._max_growth, start_energy=start_energy,
         extra=run_log_fields.optimizer_setup(driver, result),
-        gradient_method="analytic",
-        gradient_units="Ha/rad",
-        lineage=lineage,
+        gradient_method="analytic", gradient_units="Ha/rad", lineage=lineage,
     )
     for i, row in enumerate(result.iterations, 1):
         log.write_iteration(
@@ -254,6 +236,7 @@ def _write_variational(log, driver, result, log_expressivity):
             metrics=row.metrics,
             optimizer_steps=row.optimizer_steps,
             energy_error=row.energy_error,
+            pool_index=row.pool_index,
         )
     for row in result.steps:
         log.write_chain_step(
@@ -263,17 +246,11 @@ def _write_variational(log, driver, result, log_expressivity):
             log_acceptance=row.log_acceptance, accepted=row.accepted,
             energy_unit=result.energy_unit, action=f"{row.move}@{row.position}")
     log.write_summary(
-        result.success,
-        result.optimal_energy,
-        num_operators=result.num_operators,
-        energy_unit=result.energy_unit,
-        energy_error=result.energy_error,
-        energy_error_reason=result.energy_error_reason,
-        correlation_energy=result.correlation_energy,
-        num_parameters=result.num_parameters,
-        final_max_gradient=result.final_max_gradient,
-        num_evaluations=result.num_evaluations,
-        optimizer_steps=result.optimizer_steps,
+        result.success, result.optimal_energy, num_operators=result.num_operators,
+        energy_unit=result.energy_unit, energy_error=result.energy_error,
+        energy_error_reason=result.energy_error_reason, correlation_energy=result.correlation_energy,
+        num_parameters=result.num_parameters, final_max_gradient=result.final_max_gradient,
+        num_evaluations=result.num_evaluations, optimizer_steps=result.optimizer_steps,
         optimizer=driver._optimizer["method"],
         extra={**(run_log_fields.search_summary(result) if searching else {}),
                "termination": result.timings["termination"],

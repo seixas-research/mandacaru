@@ -54,21 +54,26 @@ dynamics](#forces-available) owns the full list; the conditions per family:
 
 **Periodic.** A geometry with a periodic axis (or `load_crystal=`) is solved by
 `dft` (`lda`, `pbe`, `r2scan`, `pbe+rvv10`, `r2scan+rvv10` or `hse06`) and by `vqe`,
-`adapt-vqe`, `vasqa` and `valsqa`. A quantum method solves the Born-von Karman supercell
+`adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa`. A quantum method
+solves the Born-von Karman supercell
 of the Gamma-centered `kpts` mesh (the Gamma point alone when `kpts` is left out) with
-lattice-summed electrostatics and image-summed HAO or Gaussian orbitals, and reports the
-energy per primitive cell; it needs `crystal_orbitals="real-space"` (the default
-`"k-space"` raises `NotImplementedError` until the per-k register exists). Its
-`get_forces()` is a central finite difference of the energy per cell (`vasqa` and `valsqa`
-need `seed=`), and is refused when the active space splits an exactly degenerate orbital group;
-its `get_stress()` raises `NotImplementedError` (see
+lattice-summed electrostatics and image-summed HAO, Gaussian or PAW-LCAO orbitals, and reports the
+energy per primitive cell. `crystal_orbitals` is `"k-space"` by default (complex Bloch
+orbitals with momentum-conserving excitations) or `"real-space"` (the real orbitals of the
+supercell). On a PAW-LCAO supercell `get_forces()` is analytic; on an HAO or Gaussian basis it
+is a central finite difference of the energy per cell (`vasqa` and `valsqa` need `seed=`), and is
+refused when the active space splits an exactly degenerate orbital group. A UPAW-LCAO basis, and a
+PAW-LCAO supercell with a spin-orbit dataset, `hubbard_u` or `precision="float32"`, raise; the
+`get_stress()` of a quantum method raises `NotImplementedError` for every basis (see
 [the crystal guide](../guide/bloch.md)). `subspace-vqe`, `subspace-adapt-vqe`, `rhf`,
 `uhf` and `ghf` raise on a crystal. `dft` forces and stress on a crystal are supported
 through `atoms.get_forces()` and `atoms.get_stress()`; the Berry phase, Berry curvature, Chern
 number, polarization and anomalous Hall conductivity of a `dft` crystal are
-[their own guide](../guide/berry.md). A hybrid (`xc="hse06"`) crystal needs the whole k
-mesh: on a mesh reduced by symmetry or halved by time reversal it raises
-`NotImplementedError` (see `symmetry` in the `Mandacaru` docstring).
+[their own guide](../guide/berry.md). A hybrid (`xc="hse06"`) crystal rotates the occupied
+states of each listed k point to the rest of its star, so it runs on a mesh reduced by symmetry
+or halved by time reversal; a magnetic spinor hybrid runs on the whole mesh or on the mesh
+reduced by its magnetic group (see `symmetry` in the `Mandacaru` docstring and
+[the DFT guide](../guide/dft.md)).
 `hubbard_u` is accepted for a crystal and for a molecule with `method="dft"` on a PAW-LCAO
 basis, with energy and analytic forces ([molecules](#dft-u-molecules)); a
 molecule with another method raises `ValueError`, and a screened hybrid or a spin-orbit dataset

@@ -71,17 +71,20 @@ gradient proposals and says so in `result.proposal_reason`).
 
 **`crystal_orbitals`.** The orbitals the quantum methods work in on a crystal: `"real-space"`,
 the real orbitals of the supercell, or `"k-space"`, complex Bloch orbitals with
-momentum-conserving excitations (the per-k register). `"k-space"` is the default but is not
-implemented yet: it raises `NotImplementedError` naming `crystal_orbitals="real-space"`, which
-every crystal run passes today. On a molecule the option is refused.
+momentum-conserving excitations (the per-k register). `"k-space"` is the default and runs: the
+supercell orbitals are transformed into crystal-momentum Bloch orbitals
+(`MeanField.bloch_model`) and the momentum-violating excitations are pruned from the pools
+(`QuantumProblem.with_momentum`). Under `"k-space"` an `active_space` takes only `method="energy"`
+(with `orbitals`, `frozen` and `symmetry`), and the `transfer` hand-over is refused where the
+orbital phases are complex (the seed is not accepted). On a molecule the option is refused.
 
 ## Options
 
 | Option | Rule |
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
-| `crystal_orbitals` | `"real-space"`; the default `"k-space"` raises `NotImplementedError` until the per-k register exists. Any other value raises `ValueError`. |
-| `basis` | `"HAO"` or a Gaussian recipe. A PAW-LCAO or UPAW-LCAO basis raises `NotImplementedError`: the periodic PAW supercell is not built yet. |
+| `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
+| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell a spin-orbit dataset, `hubbard_u` and `precision="float32"` raise. |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -91,20 +94,24 @@ every crystal run passes today. On a molecule the option is refused.
 `bloch-vqe` and `bloch-adapt-vqe` are not method names: passing one raises `ValueError` naming the
 plain method. `subspace-vqe` and `subspace-adapt-vqe` raise on a periodic geometry.
 
-**Forces** of a quantum method on a crystal are central finite differences of the energy per
-cell (a 1e-3 Bohr step; each displaced energy is a full calculation with the same options).
-Displacing a primitive atom moves all its images, so the derivative of the energy per cell is the
-force on that atom. The energy is translation invariant, so the forces sum to zero (1e-10 eV/A on
-the H2 chain), and smooth in the positions (the bond derivative is -5.03257, -5.03272 and
--5.03333 eV/A at steps of 1, 2 and 4 mA). Their error is the grid convergence of the band-limited
+**Forces** of a quantum method on a crystal depend on the basis. On a PAW-LCAO supercell the force
+is analytic: the gradient of the energy per cell, in Rust. On an HAO or Gaussian basis it is a
+central finite difference of the energy per cell (a 1e-3 Bohr step; each displaced energy is a
+full calculation with the same options), which the rest of this paragraph and the next describe;
+the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on either basis,
+because both need the state vector. Displacing a primitive atom moves all its images, so the
+derivative of the energy per cell is the force on that atom. The energy is translation
+invariant, so the forces sum to zero (1e-10 eV/A on the H2 chain), and smooth in the positions
+(the bond derivative is -5.03257, -5.03272 and -5.03333 eV/A at steps of 1, 2 and 4 mA). Their error is the grid convergence of the band-limited
 basis: the bond derivative of the H2 chain is -5.155, -5.033, -5.321, -5.153, -5.036 and
 -5.056 eV/A at `grid_spacing` 0.25, 0.2, 0.15, 0.125, 0.1 and 0.075 A, so a force is good to
-about 0.3 eV/A at 0.25 A and to about 0.02 eV/A below 0.1 A. `vasqa` and `valsqa` need `seed=`
-(each displaced energy is a new search), and a circuit run (shots, a device) raises.
+about 0.3 eV/A at 0.25 A and to about 0.02 eV/A below 0.1 A. On the finite-difference route
+`vasqa` and `valsqa` need `seed=` (each displaced energy is a new search).
 
-**A force with an active space that splits a degenerate orbital group is refused.** Translation
-symmetry makes exactly degenerate orbitals generic on a supercell (the `+-k` pairs of a mesh), and
-inside such a group no deterministic frame fixes the orbitals on a periodic grid: the eigensolver
+**A finite-difference force with an active space that splits a degenerate orbital group is
+refused.** Translation symmetry makes exactly degenerate orbitals generic on a supercell (the
+`+-k` pairs of a mesh), and inside such a group no deterministic frame fixes the orbitals on a
+periodic grid: the eigensolver
 returns whichever combination the round-off of that geometry gives. An active space that freezes or
 keeps some members of a group and deletes the others (the orbitals of a group within 1e-8 in
 orbital energy, or in natural occupation for an unrestricted or MP2-ranked selection) therefore has
@@ -125,10 +132,11 @@ warned for energies; an MP2 selection resolves the virtual orbitals by their MP2
 instead. The tolerance is the absolute 1e-8, so a tail of near-zero MP2 occupations can be flagged
 as a group when the selection cuts among them.
 
-**Stress** raises `NotImplementedError`: a strain moves the grid's wavevectors against the band
-limit, so the set of plane waves kept changes and the energy jumps (6 to 30 meV per cell in the
-second difference under a 1 percent uniaxial strain of the H2 chain). Crystal stress comes from
-`method="dft"` with a PAW-LCAO basis.
+**Stress** raises `NotImplementedError` for every basis. On the HAO or Gaussian basis the reason
+is that a strain moves the grid's wavevectors against the band limit, so the set of plane waves
+kept changes and the energy jumps (6 to 30 meV per cell in the second difference under a 1
+percent uniaxial strain of the H2 chain). Crystal stress comes from `method="dft"` with a
+PAW-LCAO basis.
 
 ## Validation
 
@@ -315,8 +323,10 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 ## Not available
 
 - band paths between mesh points (the correlated spectral function is resolved at the mesh points only);
-- a PAW-LCAO supercell;
-- stress (`NotImplementedError`) and analytic forces on HAO/Gaussian (the HAO forces are finite differences; PAW-LCAO supercell forces are analytic);
+- a UPAW-LCAO supercell, and a PAW-LCAO supercell with a spin-orbit dataset, `hubbard_u` or
+  `precision="float32"` (each raises; the PAW-LCAO supercell with the other options runs);
+- stress (`NotImplementedError` for every basis) and analytic forces on HAO/Gaussian (their forces
+  are finite differences; PAW-LCAO supercell forces are analytic);
 - a correlated band between mesh points.
 
 Notice that the default `crystal_orbitals="k-space"` transforms the supercell orbitals into crystal-momentum Bloch orbitals (`MeanField.bloch_model`) and prunes momentum-violating excitations via `QuantumProblem.with_momentum`, while `crystal_orbitals="real-space"` solves the full Born-von Karman supercell directly in real orbitals.
