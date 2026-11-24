@@ -15,16 +15,145 @@
 //! one form (its charges and its density on the grid) at a time, so no array of `forms x grid`
 //! ever exists. The grid parts (the basis functions under the Hartree and compensation
 //! potentials) are contracted by the caller, which asks for each form's compensation potential.
+//!
+//! Most of the arithmetic of a force does not depend on the densities at all: the derivative
+//! samples of the projections, the pair integrals of the local-potential spheres, the quadrature
+//! sums of the electrostatic and ionic forces and the gradient of every compensation field against
+//! the basis pair density are fixed by the model and the geometry, and the densities only weight
+//! them. [`PreparedTerms`] holds them (each built the first time a density needs it, at most
+//! `O(atoms m^2)` and `O(multipoles m^2)` numbers, never an array on the grid) so that a route that
+//! contracts many densities of one model at one geometry, the device force, forms them once.
 use super::{
-    compensation::{self, Channel, Moments},
+    compensation::{self, Channel},
     projections, spheres, Contribution, Occupied,
 };
 use crate::paw::molecular::Setup;
 use crate::{molecular::MolecularIntegrals, product, Buffer, Result};
 use nalgebra::{DMatrix, DVector};
+use std::sync::OnceLock;
 
 fn sym(m: &DMatrix<f64>) -> DMatrix<f64> {
     (m + m.transpose()) * 0.5
+}
+
+/// What a [`PreparedTerms`] was built from: the geometry, the grid and the setup's reach. A prepared
+/// object applied to another model or geometry is refused ([`PreparedTerms::check`]).
+#[derive(PartialEq)]
+struct Identity {
+    numbers: Vec<u8>,
+    positions: Vec<[f64; 3]>,
+    shape: [usize; 3],
+    functions: usize,
+    projectors: Vec<usize>,
+    /// The sum of the external potential on the grid: it carries the species and the geometry.
+    external: f64,
+}
+
+/// The parts of the form-independent PAW terms that depend on the model and the geometry alone
+/// ([`Setup::prepare_terms`]); see the module documentation. `FormTerms::finish` asks for the
+/// parts its densities need, and a part is built once, the first time it is asked for.
+pub struct PreparedTerms {
+    identity: Identity,
+    /// `C` of every atom: the projections of the basis on the projectors.
+    matrices: Vec<DMatrix<f64>>,
+    /// The symmetrized Coulomb coupling of the multipoles and their ionic potentials.
+    usym: DMatrix<f64>,
+    ionic: Vec<f64>,
+    samples: OnceLock<Vec<[DMatrix<f64>; 3]>>,
+    local: OnceLock<Vec<spheres::LocalPairs>>,
+    ionic_pairs: OnceLock<Vec<f64>>,
+    electrostatic: OnceLock<Vec<f64>>,
+    field: OnceLock<Vec<[Vec<f64>; 3]>>,
+}
+
+fn once<T>(cell: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = build()?;
+    Ok(cell.get_or_init(|| value))
+}
+
+impl Identity {
+    fn of(setup: &Setup, integrals: &MolecularIntegrals) -> Result<Self> {
+        let corrections = integrals.corrections.as_ref().ok_or_else(|| {
+            crate::Error::Invalid("the analytic variational force needs the PAW corrections".into())
+        })?;
+        Ok(Self {
+            numbers: integrals.geometry.numbers().to_vec(),
+            positions: integrals.geometry.positions().to_vec(),
+            shape: integrals.grid.index.shape(),
+            functions: integrals.m(),
+            projectors: setup
+                .atoms
+                .iter()
+                .map(|&s| setup.species_terms[s].projectors.len())
+                .collect(),
+            external: corrections.external.as_slice().iter().sum(),
+        })
+    }
+}
+
+impl Setup {
+    /// The model- and geometry-dependent part of the fixed-density gradient of `integrals`: the
+    /// projections, the multipole coupling and the empty slots of the pair integrals that
+    /// [`PreparedTerms`] fills when a density asks for them.
+    pub fn prepare_terms(&self, integrals: &MolecularIntegrals) -> Result<PreparedTerms> {
+        let channels = compensation::channels(self);
+        let cached = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| Some((c.electrostatic.as_ref()?, c.ionic.as_deref()?)));
+        let (u, ionic) = compensation::coupling(self, integrals, &channels, cached)?;
+        let (matrices, _) = projections::project(self, integrals, &[])?;
+        Ok(PreparedTerms {
+            identity: Identity::of(self, integrals)?,
+            matrices,
+            usym: (&u + u.transpose()) * 0.5,
+            ionic,
+            samples: OnceLock::new(),
+            local: OnceLock::new(),
+            ionic_pairs: OnceLock::new(),
+            electrostatic: OnceLock::new(),
+            field: OnceLock::new(),
+        })
+    }
+}
+
+impl PreparedTerms {
+    /// Refuses a prepared object applied to another model, geometry or grid.
+    pub fn check(&self, setup: &Setup, integrals: &MolecularIntegrals) -> Result<()> {
+        if self.identity != Identity::of(setup, integrals)? {
+            return Err(crate::Error::Invalid(
+                "a prepared fixed-density gradient belongs to another model or geometry: prepare it \
+                 again for this one"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bytes the prepared object holds now (the parts built so far).
+    pub fn bytes(&self) -> usize {
+        let matrix = |m: &DMatrix<f64>| 8 * m.len();
+        let trio = |t: &[DMatrix<f64>; 3]| t.iter().map(matrix).sum::<usize>();
+        self.matrices.iter().map(matrix).sum::<usize>()
+            + matrix(&self.usym)
+            + 8 * self.ionic.len()
+            + self
+                .samples
+                .get()
+                .map_or(0, |s| s.iter().map(trio).sum::<usize>())
+            + self
+                .local
+                .get()
+                .map_or(0, |l| l.iter().map(|p| p.bytes()).sum::<usize>())
+            + self.ionic_pairs.get().map_or(0, |p| 8 * p.len())
+            + self.electrostatic.get().map_or(0, |p| 8 * p.len())
+            + self.field.get().map_or(0, |f| {
+                f.iter().flatten().map(|p| 8 * p.len()).sum::<usize>()
+            })
+    }
 }
 
 /// One Coulomb form in the atomic-orbital basis: `X = Phi sym(U V^T) Phi^T` with its
@@ -41,18 +170,19 @@ pub struct FormTerms<'a> {
     setup: &'a Setup,
     integrals: &'a MolecularIntegrals,
     frame: &'a DMatrix<f64>,
+    prepared: &'a PreparedTerms,
     channels: Vec<Channel<'a>>,
-    matrices: Vec<DMatrix<f64>>,
     fields: Buffer<f64>,
-    electrostatics: Moments,
     q_one: Vec<f64>,
     one_matrix: DMatrix<f64>,
     weighted: &'a DMatrix<f64>,
     // The sums over the forms: the per-atom projection actions `sum 2 lambda X C M`, the
-    // electrostatic weights and the compensation-center density.
+    // electrostatic weights and the compensation-center density, held as one basis pair matrix
+    // `sum_k lambda_k q_k[A] X_k` per channel (the density of a form is `X_k` on the basis samples).
     coulomb: Vec<DMatrix<f64>>,
     weights: DMatrix<f64>,
-    center: Buffer<f64>,
+    center: Vec<DMatrix<f64>>,
+    added: usize,
     rho_one: &'a [f64],
     one: &'a [Occupied],
 }
@@ -61,14 +191,18 @@ impl Setup {
     /// The form-independent PAW part of the fixed-density gradient. `one` are the pseudo-orbitals
     /// of `P` (`weight` their occupations) and `rho_one` its grid density; `weighted` is `W`;
     /// `frame` (`m x r`, raw-AO coefficients) is the orbital frame the forms are written in.
+    /// `prepared` ([`Setup::prepare_terms`]) is the part of the terms the densities do not change;
+    /// it is refused when it was built for another model or geometry.
     pub fn form_terms<'a>(
         &'a self,
         integrals: &'a MolecularIntegrals,
+        prepared: &'a PreparedTerms,
         one: &'a [Occupied],
         rho_one: &'a [f64],
         weighted: &'a DMatrix<f64>,
         frame: &'a DMatrix<f64>,
     ) -> Result<FormTerms<'a>> {
+        prepared.check(self, integrals)?;
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
         let m = integrals.m();
@@ -83,12 +217,10 @@ impl Setup {
         }
         let channels: Vec<Channel<'_>> = compensation::channels(self);
         let nch = channels.len();
-        let _memory = ctx.reserve(product(&[nch.max(1), nch.max(1), 8, 4])?)?;
         let one_matrix = one.iter().fold(DMatrix::<f64>::zeros(m, m), |acc, o| {
             let a = DVector::from_column_slice(&o.ao);
             acc + &a * a.transpose() * o.weight
         });
-        let (matrices, _) = projections::project(self, integrals, &[])?;
         // The compensation fields (nch x n).
         let mut fields = ctx.allocate::<f64>(product(&[nch.max(1), n])?)?;
         for (a, channel) in channels.iter().enumerate() {
@@ -98,23 +230,9 @@ impl Setup {
                 &mut fields.as_mut_slice()[a * n..(a + 1) * n],
             );
         }
-        let cached = integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| Some((c.electrostatic.as_ref()?, c.ionic.as_deref()?)));
-        let electrostatics = compensation::moments(
-            self,
-            integrals,
-            &channels,
-            cached,
-            &[],
-            &[],
-            &[],
-            rho_one,
-            false,
-        )?;
-        let center = ctx.allocate::<f64>(product(&[nch.max(1), n])?)?;
-        let coulomb = matrices
+        let center = (0..nch).map(|_| DMatrix::zeros(m, m)).collect();
+        let coulomb = prepared
+            .matrices
             .iter()
             .map(|c| DMatrix::zeros(m, c.ncols()))
             .collect();
@@ -122,16 +240,16 @@ impl Setup {
             setup: self,
             integrals,
             frame,
+            prepared,
             channels,
-            matrices,
             fields,
-            electrostatics,
             q_one: Vec::new(),
             one_matrix,
             weighted,
             coulomb,
             weights: DMatrix::zeros(nch, nch),
             center,
+            added: 0,
             rho_one,
             one,
         };
@@ -142,7 +260,7 @@ impl Setup {
 
 impl FormTerms<'_> {
     fn charge(&self, x: &DMatrix<f64>, a: usize) -> f64 {
-        let c = &self.matrices[self.channels[a].atom];
+        let c = &self.prepared.matrices[self.channels[a].atom];
         (sym(self.channels[a].block).component_mul(&(c.transpose() * x * c))).sum()
     }
 
@@ -188,12 +306,12 @@ impl FormTerms<'_> {
                     .sum::<f64>()
             })
             .collect();
-        let usym = &self.electrostatics.usym;
+        let usym = &self.prepared.usym;
         let m = self.integrals.m();
         for (atom, gamma) in self.coulomb.iter_mut().enumerate() {
             let s = self.setup.atoms[atom];
             let terms = &self.setup.species_terms[s];
-            let c = &self.matrices[atom];
+            let c = &self.prepared.matrices[atom];
             let own: Vec<usize> = (0..nch)
                 .filter(|&a| self.channels[a].atom == atom)
                 .collect();
@@ -214,26 +332,32 @@ impl FormTerms<'_> {
             for b in 0..nch {
                 self.weights[(a, b)] += 0.5 * lambda * q[a] * q[b];
             }
-            let scale = lambda * q[a];
-            for (o, x) in self.center.as_mut_slice()[a * n..(a + 1) * n]
-                .iter_mut()
-                .zip(rho)
-            {
-                *o += scale * x;
-            }
+            self.center[a] += &prepared.ao * (lambda * q[a]);
         }
+        self.added += 1;
     }
 
-    /// The PAW contributions of the one-body part and of every form added.
+    /// The PAW contributions of the one-body part and of every form added. A term whose density is
+    /// zero is zero, and its prepared pair integrals are not built.
     pub fn finish(self) -> Result<Vec<Contribution>> {
         let integrals = self.integrals;
         let setup = self.setup;
-        let n = integrals.grid.index.points();
+        let prepared = self.prepared;
         let m = integrals.m();
         let atoms = integrals.geometry.numbers().len();
         let nch = self.channels.len();
-        let ionic = &self.electrostatics.ionic;
-        let samples = projections::derivative_samples(setup, integrals)?;
+        let ionic = &prepared.ionic;
+        let has_one = !self.one.is_empty();
+        let has_weighted = self.weighted.iter().any(|v| *v != 0.);
+        let formed = self.added > 0;
+        let zeros = || vec![0.; 3 * atoms];
+        let samples = if has_one || has_weighted || formed {
+            Some(once(&prepared.samples, || {
+                projections::derivative_samples(setup, integrals)
+            })?)
+        } else {
+            None
+        };
         let unit: Vec<Occupied> = (0..m)
             .map(|i| Occupied {
                 spin: 0,
@@ -252,7 +376,7 @@ impl FormTerms<'_> {
         let (mut potential, mut overlap) = (Vec::new(), Vec::new());
         for (atom, &s) in setup.atoms.iter().enumerate() {
             let terms = &setup.species_terms[s];
-            let c = &self.matrices[atom];
+            let c = &prepared.matrices[atom];
             let own: Vec<usize> = (0..nch)
                 .filter(|&a| self.channels[a].atom == atom)
                 .collect();
@@ -263,47 +387,72 @@ impl FormTerms<'_> {
             potential.push(&self.one_matrix * c * hp * 2.);
             overlap.push(self.weighted * c * sym(&terms.overlap) * -2.);
         }
+        let projection = |gamma: &[DMatrix<f64>]| -> Vec<f64> {
+            samples.map_or_else(zeros, |s| {
+                projections::force(integrals, &unit, s, &rows(gamma))
+            })
+        };
+        let local = if has_one {
+            let pairs = once(&prepared.local, || spheres::local_pairs(setup, integrals))?;
+            spheres::local_apply(integrals, pairs, &self.one_matrix)
+        } else {
+            zeros()
+        };
+        let ionic_force = if self.q_one.iter().any(|q| *q != 0.) {
+            let pairs = once(&prepared.ionic_pairs, || {
+                compensation::ionic_pairs(setup, integrals, &self.channels)
+            })?;
+            compensation::ionic_apply(&self.channels, pairs, &self.q_one, atoms)
+        } else {
+            zeros()
+        };
         let mut out = vec![
             Contribution {
                 name: "projector_potential/projection",
-                gradient: projections::force(integrals, &unit, &samples, &rows(&potential)),
+                gradient: projection(&potential),
             },
             Contribution {
                 name: "pulay_projector/projection",
-                gradient: projections::force(integrals, &unit, &samples, &rows(&overlap)),
+                gradient: projection(&overlap),
             },
             Contribution {
                 name: "two_body/projection",
-                gradient: projections::force(integrals, &unit, &samples, &rows(&self.coulomb)),
+                gradient: projection(&self.coulomb),
             },
             Contribution {
                 name: "projector_potential/local_sphere",
-                gradient: spheres::local_force(setup, integrals, self.one)?,
+                gradient: local,
             },
             Contribution {
                 name: "projector_potential/ionic",
-                gradient: compensation::ionic_force(setup, integrals, &self.channels, &self.q_one)?,
+                gradient: ionic_force,
             },
             Contribution {
                 name: "external/center",
                 gradient: spheres::external_force(setup, integrals, self.rho_one),
             },
         ];
+        let (electrostatic, center) = if formed {
+            let pairs = once(&prepared.electrostatic, || {
+                compensation::electrostatic_pairs(setup, integrals, &self.channels)
+            })?;
+            let field = once(&prepared.field, || {
+                compensation::field_pairs(integrals, &self.channels)
+            })?;
+            (
+                compensation::electrostatic_apply(&self.channels, pairs, &self.weights, atoms),
+                compensation::field_apply(integrals, &self.channels, field, &self.center),
+            )
+        } else {
+            (zeros(), zeros())
+        };
         out.push(Contribution {
             name: "two_body/electrostatic",
-            gradient: compensation::electrostatic_force(
-                setup,
-                integrals,
-                &self.channels,
-                &self.weights,
-            )?,
+            gradient: electrostatic,
         });
-        let center_slice = self.center.as_slice();
         out.push(Contribution {
             name: "two_body/compensation_center",
-            gradient: compensation::field_force(integrals, &self.channels, |a, k| {
-                center_slice[a * n + k]
-            })?,
+            gradient: center,
         });
         debug_assert!(out.iter().all(|c| c.gradient.len() == 3 * atoms));
         Ok(out)

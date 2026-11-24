@@ -70,8 +70,9 @@ def paw_supercell_integrals(calculation, geometry, size):
     The crystal setup request is the one ``method='dft'`` builds (``setup_block.setup_request``);
     the binding sets the crystal up at Gamma and the supercell forms its mesh itself
     (``molecular::periodic::paw``). The datasets follow the molecular rule, ``lda-sr`` unless
-    ``paw_dataset`` names another set; a spin-orbit set is built as a spinor setup, which the
-    supercell refuses by name. UPAW-LCAO is refused until it is gated.
+    ``paw_dataset`` names another set; a spin-orbit set is built as a spinor setup, whose supercell
+    folds the crystal's spin-orbit term and is solved by generalized Hartree-Fock. UPAW-LCAO is
+    refused until it is gated.
     """
     from ..models.setup import pseudopotential_family, resolve_basis
     from ..pseudopotentials.environment import with_functional_set
@@ -85,7 +86,7 @@ def paw_supercell_integrals(calculation, geometry, size):
                                   "periodic quantum methods yet: use basis='PAW-LCAO' or 'HAO'")
     options = with_functional_set(family.name, options, calculation.xc)
     spinor = bool(spin_orbit_symbols(atoms, options, family.name))
-    request, paths = setup_request(calculation, atoms, family, options, [0.0] * len(atoms), spinor)
+    request, paths = setup_request(calculation, atoms, family, options, np.zeros(len(atoms)), spinor)
     # The engine's default is the calculator's (1e-8 eV); only a requested tolerance is passed.
     tolerance = calculation._cholesky_tolerance if calculation._two_body_requested else None
     return _native.paw_supercell_integrals(calculation.context, json.dumps(request), paths, list(

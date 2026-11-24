@@ -535,6 +535,14 @@ pub(crate) fn curve_partials(
     values: [Taylor2; 5],
     relativistic: bool,
 ) -> Result<[Taylor2; 5]> {
+    Ok(curve_function(name, values, relativistic)?.1)
+}
+/// [`curve_partials`] with the value of the energy per volume along the curve.
+pub(crate) fn curve_function(
+    name: &str,
+    values: [Taylor2; 5],
+    relativistic: bool,
+) -> Result<(Taylor2, [Taylor2; 5])> {
     check_semilocal(values.map(|v| v.c[0]))?;
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
     let f = match name {
@@ -554,7 +562,42 @@ pub(crate) fn curve_partials(
     if f.d.iter().take(5).flat_map(|d| d.c).any(|v| !v.is_finite()) {
         return Err(invalid("nonfinite third-order XC evaluation"));
     }
-    Ok(std::array::from_fn(|i| f.d[i]))
+    Ok((f.v, std::array::from_fn(|i| f.d[i])))
+}
+/// The point function, its five partials and their 5 x 5 symmetric matrix of second partials
+/// along the curve `values(t)` (each variable a [`Taylor2`]): [`point_hessian`] forward over
+/// forward on a curve, so the `t` coefficient of a second partial is the third derivative along
+/// the curve and the `t^2` coefficient carries the fourth.
+pub(crate) fn curve_hessian(
+    name: &str,
+    values: [Taylor2; 5],
+    relativistic: bool,
+) -> Result<(Taylor2, [Taylor2; 5], [[Taylor2; 5]; 5])> {
+    check_semilocal(values.map(|v| v.c[0]))?;
+    let variables = std::array::from_fn(|i| Jet::variable(Jet::variable(values[i], i), i));
+    let f = match name {
+        "lda" | "pbe" => semilocal(name, variables, relativistic),
+        "hse06" => hybrid(
+            variables,
+            relativistic,
+            super::HSE06_OMEGA,
+            super::HSE06_EXACT_FRACTION,
+        )?,
+        _ => return Err(invalid("the XC kernel is defined for lda, pbe and hse06")),
+    };
+    let half = Taylor2::constant(0.5);
+    let first: [Taylor2; 5] = std::array::from_fn(|i| f.d[i].v);
+    let second: [[Taylor2; 5]; 5] =
+        std::array::from_fn(|i| std::array::from_fn(|j| (f.d[i].d[j] + f.d[j].d[i]) * half));
+    if first
+        .iter()
+        .chain(second.iter().flatten())
+        .chain([&f.v.v])
+        .any(|v| v.c.iter().any(|c| !c.is_finite()))
+    {
+        return Err(invalid("nonfinite XC curve Hessian"));
+    }
+    Ok((f.v.v, first, second))
 }
 /// Unpolarized LDA split into its parts at total density `rho` (floored at 1e-30):
 /// `(e_x, v_x, e_c, v_c)`, the Slater exchange and Perdew-Zunger correlation energies per
@@ -696,6 +739,26 @@ pub(crate) fn curve_partials_meta(values: [Taylor2; 7]) -> Result<[Taylor2; 7]> 
         return Err(invalid("nonfinite third-order meta-GGA evaluation"));
     }
     Ok(f.d)
+}
+
+/// Where the hole model's slope has its kink in one spin channel of density `n`: the gradient
+/// contraction `s = |grad n|^2` at which the reduced gradient [`hole_parameters`] starts from,
+/// `t = sigma / (4 kf^2 rho^2)` (`rho = 2 n`, `sigma = 4 s`, `kf^3 = 3 pi^2 rho`), reaches 1 and is
+/// bent. `t` is linear in `s`, so the kink is the curve `s* = kf^2 rho^2 = (3 pi^2 rho)^(2/3)
+/// rho^2`, a power `8/3` of `n`, and the function returns `[s*, ds*/dn, d2s*/dn2]` (the point
+/// function's channel is above its kink for `s > s*`). `None` where the channel takes no part in
+/// the model (`rho` at or below the floor of 2e-12).
+pub fn hole_kink_gradient(n: f64) -> Option<[f64; 3]> {
+    let rho = 2. * n;
+    if rho <= 2e-12 {
+        return None;
+    }
+    let kink = (3. * PI * PI * rho).powf(2. / 3.) * rho * rho;
+    Some([
+        kink,
+        8. / 3. * kink / n,
+        8. / 3. * (8. / 3. - 1.) * kink / (n * n),
+    ])
 }
 
 /// The hole model's reduced-gradient parameters. Above `t = s^2 = 1` the reduced gradient is bent

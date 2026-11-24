@@ -685,7 +685,7 @@ mod hamiltonian_parquet {
             ),
             (
                 "hamiltonian_kv_version_2",
-                "uses Hamiltonian format version 2, but this build understands up to 1",
+                "Hamiltonian schema version 2 is the file of a spinor model",
             ),
             (
                 "hamiltonian_kv_unknown_mapping",

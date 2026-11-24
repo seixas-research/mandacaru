@@ -451,6 +451,25 @@ impl PyContext {
             .map_err(error)?;
         array(py, &[axis.len()], out.as_slice().to_vec())
     }
+    /// Whether `operator` conserves the electron count but not the alpha and beta counts
+    /// separately: a spinor Hamiltonian, which `quantum_problem` then builds as a spinor problem.
+    #[pyo3(signature=(operator,n_spatial_orbitals,num_particles,*,mapping="jordan_wigner"))]
+    fn spin_mixed(
+        &self,
+        py: Python<'_>,
+        operator: &quantum::PyOperator,
+        n_spatial_orbitals: usize,
+        num_particles: [usize; 2],
+        mapping: &str,
+    ) -> PyResult<bool> {
+        py.detach(|| {
+            let modes = n_spatial_orbitals.checked_mul(2).ok_or(Error::Overflow)?;
+            let encoding = mandacaru_core::quantum::Encoding::new(mapping, modes, num_particles)?;
+            let operator = operator.inner.copy_into(&self.inner)?;
+            mandacaru_core::quantum::QuantumProblem::spin_mixed(&self.inner, &encoding, &operator)
+        })
+        .map_err(error)
+    }
     #[pyo3(signature=(operator,n_spatial_orbitals,num_particles,*,mapping="jordan_wigner",sector=true,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
     fn quantum_problem(
         &self,
@@ -479,7 +498,7 @@ impl PyContext {
                 let encoding =
                     mandacaru_core::quantum::Encoding::new(mapping, modes, num_particles)?;
                 let operator = operator.inner.copy_into(&self.inner)?;
-                let mut problem = mandacaru_core::quantum::QuantumProblem::new_in(
+                let mut problem = mandacaru_core::quantum::QuantumProblem::from_operator_in(
                     &self.inner,
                     encoding,
                     operator,
@@ -488,7 +507,10 @@ impl PyContext {
                     include_singles,
                 )?
                 .with_precision(precision);
-                if pool != "fermionic" {
+                // The problem's own pool (the collinear fermionic one, or a spinor problem's
+                // spin-orbit one) stays as built; any other name replaces it, and a spinor
+                // problem refuses the names that keep the spin of an excitation.
+                if pool != problem.pool_name {
                     problem.use_pool(pool, include_singles)?;
                 }
                 if taper {
@@ -1443,7 +1465,7 @@ impl PyContext {
         })
     }
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=1e-10, precision="float64", consume=false))]
+    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_core::molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false))]
     fn paw_molecular_integrals(
         &self,
         py: Python<'_>,
@@ -2076,7 +2098,9 @@ pub(crate) fn setup_from_request(
                 .map_err(error)?,
         ));
     }
-    mandacaru_core::periodic::setup::create_setup(ctx, input, datasets).map_err(error)
+    let directions = mandacaru_core::periodic::setup::parse_directions_json(v).map_err(error)?;
+    mandacaru_core::periodic::setup::create_setup_directed(ctx, input, directions, datasets)
+        .map_err(error)
 }
 
 /// The worker count a context takes when none is requested (`MANDACARU_NUM_THREADS`, then

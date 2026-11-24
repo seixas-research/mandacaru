@@ -1743,3 +1743,651 @@ fn the_force_error_of_diffuse_h2_against_the_overlap_minimum() {
     conditioning_scan("filtered", Some(std::f64::consts::PI / 0.6));
     conditioning_scan("unfiltered", None);
 }
+
+// ---------------------------------------------------------------------------------------------
+// RD1.6 (DF-5): the analytic force of an H2 ADAPT-VQE state with diffuse shells and an MP2 active
+// space, on the DF-0 geometry (tilted bond, grid 0.35 A). The reference is the central difference
+// of the RECONVERGED energy (displaced SCF, MP2 selection, ADAPT solved afresh), which is
+// invariant under the mixing of near-degenerate orbitals that the finite-difference oracle of
+// `variational_forces_support` (RDMs held fixed, orbitals followed by assignment) cannot follow.
+// ---------------------------------------------------------------------------------------------
+
+/// The floor of `tests/variational_forces.rs` (`estimate.max(1e-6)`), in eV/A.
+const RECONVERGED_TOLERANCE_EV: f64 = 1e-6;
+
+/// The ADAPT-VQE energy of `spec` ("full" is the full space) at the displaced integrals `x`, on
+/// the branch of `state`, and whether the displaced SCF stayed on it.
+fn reconverged_adapt_energy(
+    x: &MolecularIntegrals,
+    state: &MeanField,
+    spec: &str,
+    adapt: &mandacaru_core::quantum::SolveOptions,
+) -> (f64, bool) {
+    let moved_state = x.continue_mean_field(state, &options()).unwrap();
+    if !moved_state.converged {
+        return (f64::NAN, false);
+    }
+    let model = if spec == "full" {
+        moved_state.model(x).unwrap()
+    } else {
+        std::sync::Arc::new(moved_state.active_model(x, spec).unwrap())
+    };
+    let problem = model
+        .problem(&x.context, "jordan_wigner", true, false, true)
+        .unwrap();
+    (problem.solve(adapt, None).unwrap().energy, true)
+}
+
+/// The analytic force (Ha/Bohr) of an earlier run, differenced in place of the one of a selection
+/// the force now refuses; none, the refusal is reported.
+const CARRIED_GRADIENT_HA_PER_BOHR: Option<&[f64]> = None;
+
+/// The size limits of an RD1.6 case: the `Context` budget (MB, a reservation cap, not the resident
+/// set; the full space of the measurement needs more than the default) and the ADAPT growth cap.
+#[derive(Clone, Copy)]
+struct ForceCaseLimits {
+    budget_mb: usize,
+    max_growth: Option<usize>,
+    /// The coarsest step (A) of the reconverged difference; the finer ones are half and a quarter.
+    step_a: f64,
+}
+
+const DEFAULT_FORCE_CASE_LIMITS: ForceCaseLimits = ForceCaseLimits {
+    budget_mb: 1536,
+    max_growth: None,
+    step_a: 0.0025,
+};
+
+/// What one RD1.6 case reports.
+struct ForceCase {
+    gradient: Vec<f64>,
+    /// The worst miss (eV/A) over the six components of the Richardson combinations of the
+    /// reconverged differences at (d, d/2) and (d/2, d/4).
+    reconverged: Option<[f64; 2]>,
+}
+
+/// The analytic force of the ADAPT-VQE state of `spec` on diffuse H2 in a cell of `cell_a` A, or
+/// the refusal by name; against the reconverged difference (`reconverged`) and, for the evidence
+/// of the threshold, the finite-difference oracle at each of `oracle_steps_a`.
+fn diffuse_h2_force_case(
+    spec: &str,
+    cell_a: f64,
+    reconverged: bool,
+    oracle_steps_a: &[f64],
+    limits: ForceCaseLimits,
+) -> Result<ForceCase, String> {
+    use mandacaru_core::{
+        molecular::response,
+        quantum::{lagrangian::Ansatz, SolveOptions},
+    };
+    use variational_forces_support::oracle;
+    let ctx = Context::new(Some(3), limits.budget_mb << 20).unwrap();
+    let result = {
+        let (base, _) = molecule(
+            &ctx,
+            "lda-sr",
+            &["H", "H"],
+            &[1, 1],
+            &H2,
+            cell_a / BOHR_TO_ANGSTROM,
+            DF0_SPACING,
+            true,
+        );
+        let state = solve(&base, Method::Hf("rhf"), [1, 1]);
+        let adapt = SolveOptions {
+            adapt: true,
+            gradient_tolerance: Some(1e-9),
+            max_growth: limits
+                .max_growth
+                .unwrap_or(SolveOptions::default().max_growth),
+            ..Default::default()
+        };
+        // The model, its problem and the state vector are freed before the reconverged
+        // differences, which build the same objects at each displaced geometry.
+        let gradient = {
+            let model = if spec == "full" {
+                state.model(&base).unwrap()
+            } else {
+                std::sync::Arc::new(
+                    state
+                        .active_model(&base, spec)
+                        .map_err(|error| format!("selection: {error}"))?,
+                )
+            };
+            if let Some(rotation) = &model.orbital_rotation {
+                let n = &rotation.occupations;
+                let shown: Vec<String> = n
+                    .iter()
+                    .skip(1)
+                    .take(8)
+                    .map(|n| format!("{n:.6e}"))
+                    .collect();
+                let last = *model.orbital_indices.last().unwrap();
+                println!(
+                    "  occupations 1..9: {}; active {:?}; cut gap {:.3e}",
+                    shown.join(" "),
+                    model.orbital_indices,
+                    n[last] - n[last + 1]
+                );
+            }
+            let problem = model
+                .problem(&ctx, "jordan_wigner", true, false, true)
+                .unwrap();
+            let solved = problem.solve(&adapt, None).unwrap();
+            println!(
+                "  ADAPT: {} operators, E = {:.10} Ha",
+                solved.indices.len(),
+                solved.energy
+            );
+            let prepared = problem
+                .prepare_state(&solved.indices, &solved.parameters, true)
+                .unwrap();
+            let psi = prepared.complex128().unwrap();
+            let ansatz = Ansatz {
+                indices: &solved.indices,
+                parameters: &solved.parameters,
+                product_form: true,
+            };
+            let analytic = response::gradient(
+                &base,
+                &state,
+                &model,
+                &problem,
+                psi,
+                &response::Options {
+                    ansatz: Some(ansatz),
+                    ..Default::default()
+                },
+            );
+            // `mp2_cut_scan` may carry the vector of an earlier run (Ha/Bohr) past a refusal, to
+            // difference the reconverged energy of a selection the force now refuses.
+            let gradient = match (analytic, CARRIED_GRADIENT_HA_PER_BOHR) {
+                (Ok(analytic), _) => {
+                    println!(
+                        "  stationarity {:.2e}, CPHF {:.2e}",
+                        analytic.reference_stationarity, analytic.cphf_residual
+                    );
+                    analytic.gradient.as_slice().to_vec()
+                }
+                (Err(error), Some(carried)) => {
+                    println!(
+                        "  force refused ({error}); the vector of CARRIED_GRADIENT_HA_PER_BOHR is differenced"
+                    );
+                    carried.to_vec()
+                }
+                (Err(error), None) => return Err(format!("force: {error}")),
+            };
+            println!(
+                "  x-y asymmetry of the force {:.3e} eV/A",
+                (gradient[0] - gradient[1]).abs() * TO_EV
+            );
+            // The finite-difference oracle (fixed RDMs, orbitals followed by assignment) at halved
+            // steps; a step it cannot follow is reported, not asserted.
+            let mut previous: Option<Vec<f64>> = None;
+            for &step_a in oracle_steps_a {
+                let attempt = oracle::gradient(
+                    &base,
+                    &state,
+                    &model,
+                    &problem,
+                    psi,
+                    &oracle::Options {
+                        active_spec: (spec != "full").then_some(spec),
+                        ansatz: Some(ansatz),
+                        step: step_a / BOHR_TO_ANGSTROM,
+                        extrapolate: false,
+                        ..Default::default()
+                    },
+                );
+                let central = match attempt {
+                    Ok(reference) => reference.gradient.as_slice().to_vec(),
+                    Err(error) => {
+                        println!("  oracle, d = {step_a} A: refused: {error}");
+                        previous = None;
+                        continue;
+                    }
+                };
+                let worst = |reference: &dyn Fn(usize) -> f64| {
+                    (0..gradient.len()).fold(0f64, |w, k| {
+                        w.max((gradient[k] - reference(k)).abs() * TO_EV)
+                    })
+                };
+                let raw = worst(&|k| central[k]);
+                let richardson = previous
+                    .as_ref()
+                    .map(|coarse| worst(&|k| (4. * central[k] - coarse[k]) / 3.));
+                println!(
+                "  oracle, d = {step_a} A: miss {raw:.3e} eV/A, Richardson with the previous step {}",
+                richardson.map_or("n/a".to_string(), |r| format!("{r:.3e}"))
+            );
+                previous = Some(central);
+            }
+            gradient
+        };
+        let reconverged = reconverged.then(|| {
+            let h = limits.step_a / BOHR_TO_ANGSTROM;
+            let mut worst = [0f64; 2];
+            for k in 0..gradient.len() {
+                let (atom, axis) = (k / 3, k % 3);
+                let at = |delta: f64| {
+                    let x = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
+                    let (energy, on_branch) = reconverged_adapt_energy(&x, &state, spec, &adapt);
+                    assert!(on_branch, "a displaced SCF left the base branch");
+                    energy
+                };
+                let coarse = (at(h) - at(-h)) / (2. * h);
+                let fine = (at(0.5 * h) - at(-0.5 * h)) / h;
+                let finer = (at(0.25 * h) - at(-0.25 * h)) / (0.5 * h);
+                let miss = [
+                    (gradient[k] - (4. * fine - coarse) / 3.).abs() * TO_EV,
+                    (gradient[k] - (4. * finer - fine) / 3.).abs() * TO_EV,
+                ];
+                println!(
+                    "  component {k}: analytic {:.10} eV/A, reconverged miss {:.3e} (d, d/2) {:.3e} (d/2, d/4) eV/A",
+                    gradient[k] * TO_EV,
+                    miss[0],
+                    miss[1]
+                );
+                for (w, m) in worst.iter_mut().zip(miss) {
+                    *w = w.max(m);
+                }
+            }
+            println!(
+                "  worst Richardson misses against the reconverged energy: {:.3e} (d, d/2), {:.3e} (d/2, d/4) eV/A",
+                worst[0], worst[1]
+            );
+            worst
+        });
+        Ok(ForceCase {
+            gradient,
+            reconverged,
+        })
+    };
+    drop(ctx);
+    result
+}
+
+/// The method of the active-space selection of `mp2_cut_scan`.
+const MP2_CUT_SCAN_METHOD: &str = "mp2";
+
+/// The active-space sizes of `mp2_cut_scan` (`"full"` is the full space).
+const MP2_CUT_SCAN_COUNTS: [&str; 6] = ["2", "3", "4", "5", "6", "7"];
+
+/// The cell edge (A) of `mp2_cut_scan`.
+const MP2_CUT_SCAN_CELL_A: f64 = 9.0;
+
+/// Whether `mp2_cut_scan` differences the reconverged energy (the evidence of the gate test).
+const MP2_CUT_SCAN_RECONVERGED: bool = false;
+
+/// The steps (A) of the finite-difference oracle of `mp2_cut_scan`; none skips the oracle. The
+/// halved ladder of the recorded oracle runs is `[0.005, 0.0025, 0.00125, 0.000625, 0.0003125]`.
+const MP2_CUT_SCAN_ORACLE_STEPS_A: &[f64] = &[];
+
+/// The ADAPT growth cap of `mp2_cut_scan`; none keeps the default of `SolveOptions`.
+const MP2_CUT_SCAN_MAX_GROWTH: Option<usize> = None;
+
+#[test]
+#[ignore = "measurement (RD1.6, the evidence of `variational_gradient::CUT_GAP`): the analytic force against the oracle at halved steps for each active-space size; the `MP2_CUT_SCAN_*` constants set the method, sizes, cell, growth cap, reconverged difference and oracle ladder (the full space with ADAPT-105 took 1315 s and 979 MB with a growth cap of 200, a budget of 2500 MB and the reconverged difference); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact mp2_cut_scan --nocapture"]
+fn mp2_cut_scan() {
+    for count in MP2_CUT_SCAN_COUNTS {
+        let spec = if count == "full" {
+            "full".to_string()
+        } else {
+            format!(r#"{{"orbitals": {count}, "method": "{MP2_CUT_SCAN_METHOD}"}}"#)
+        };
+        println!("MP2 cut scan | {spec} | {MP2_CUT_SCAN_CELL_A} A");
+        match diffuse_h2_force_case(
+            &spec,
+            MP2_CUT_SCAN_CELL_A,
+            MP2_CUT_SCAN_RECONVERGED,
+            MP2_CUT_SCAN_ORACLE_STEPS_A,
+            ForceCaseLimits {
+                max_growth: MP2_CUT_SCAN_MAX_GROWTH,
+                ..DEFAULT_FORCE_CASE_LIMITS
+            },
+        ) {
+            Ok(case) => println!("MP2 cut scan | analytic {:?}", case.gradient),
+            Err(error) => println!("MP2 cut scan | REFUSED {error}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "slow: 336 s (measured 2026-11-23, 678 s beside another build; four ladders of 36 reconverged SCF + MP2 selection + ADAPT solves, H2 with diffuse shells at 9 and 15.4 A); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy --nocapture"]
+fn the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy() {
+    // Two and five MP2-ranked orbitals: the cuts fall between blocks (occupation gaps 6.7e-3 and
+    // 2.5e-3), and the natural-orbital frame holds pairs 4e-10 and 9e-11 apart that the selector
+    // puts in its deterministic gauge, so its off-diagonal (half the gap) is a gauge, not an error.
+    for cell_a in [9.0, 15.4] {
+        for count in [2, 5] {
+            let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
+            println!("MP2 cut | {spec} | {cell_a} A");
+            let case = diffuse_h2_force_case(&spec, cell_a, true, &[], DEFAULT_FORCE_CASE_LIMITS)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let [_, finer] = case.reconverged.unwrap();
+            assert!(
+                finer < RECONVERGED_TOLERANCE_EV,
+                "{count} orbitals, {cell_a} A: {finer:.3e} eV/A"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_active_space_that_cuts_a_near_degenerate_block_of_diffuse_h2_is_refused_by_name() {
+    // Three and four orbitals keep part of the triple of occupations 2.762131e-3, 2.760408e-3 and
+    // 2.760312e-3 (gaps 1.7e-6 and 9.5e-8): the energy re-solved at displaced geometries jumps
+    // along the bond (it misses the force by 14 to 30 eV/A, doubling as the step halves).
+    for count in [3, 4] {
+        let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
+        let error = match diffuse_h2_force_case(&spec, 9.0, false, &[], DEFAULT_FORCE_CASE_LIMITS) {
+            Ok(_) => panic!("{count} orbitals cut a near-degenerate block and must be refused"),
+            Err(error) => error,
+        };
+        println!("{error}");
+        assert!(
+            error.contains("the active space keeps natural orbital"),
+            "{error}"
+        );
+    }
+}
+
+// =============================================================================================
+// RD1.6c: the analytic force of a DLPNO-MP2 selection exists only at force-grade settings
+// (`variational_gradient::require_force_grade_domains` and `require_force_grade_truncation`).
+// =============================================================================================
+
+/// The settings of `local_correlation::Selection::force_shortfalls`' empty list.
+const DLPNO_FORCE_GRADE: &str =
+    r#", "pno_cutoff": 0, "full_domains": true, "amplitude_tolerance": 1e-12"#;
+const H4: [[f64; 3]; 4] = [
+    [0.0, 0.0, -2.6],
+    [0.3, 0.1, -0.8],
+    [0.0, -0.2, 1.0],
+    [0.4, 0.0, 2.7],
+];
+
+/// One system of the gate: its atoms and the active orbitals that the selection keeps.
+struct DlpnoSystem {
+    symbols: &'static [&'static str],
+    numbers: &'static [u8],
+    positions: &'static [[f64; 3]],
+    particles: [usize; 2],
+    orbitals: usize,
+}
+
+fn dlpno_system(name: &str) -> DlpnoSystem {
+    match name {
+        "water" => DlpnoSystem {
+            symbols: &["O", "H", "H"],
+            numbers: &[8, 1, 1],
+            positions: &WATER,
+            particles: [4, 4],
+            orbitals: 5,
+        },
+        "h4" => DlpnoSystem {
+            symbols: &["H", "H", "H", "H"],
+            numbers: &[1, 1, 1, 1],
+            positions: &H4,
+            particles: [2, 2],
+            orbitals: 4,
+        },
+        "h2" => DlpnoSystem {
+            symbols: &["H", "H"],
+            numbers: &[1, 1],
+            positions: &H2,
+            particles: [1, 1],
+            orbitals: 5,
+        },
+        other => panic!("unknown system {other}"),
+    }
+}
+
+fn dlpno_base(ctx: &Context, case: &DlpnoSystem, diffuse: bool) -> (MolecularIntegrals, MeanField) {
+    let (base, _) = molecule(
+        ctx,
+        "lda-sr",
+        case.symbols,
+        case.numbers,
+        case.positions,
+        9.0 / BOHR_TO_ANGSTROM,
+        DF0_SPACING,
+        diffuse,
+    );
+    let state = solve(&base, Method::Hf("rhf"), case.particles);
+    (base, state)
+}
+
+fn dlpno_adapt() -> mandacaru_core::quantum::SolveOptions {
+    mandacaru_core::quantum::SolveOptions {
+        adapt: true,
+        gradient_tolerance: Some(1e-9),
+        max_growth: 300,
+        ..Default::default()
+    }
+}
+
+/// The specification of the DLPNO-MP2 (`dlpno`) or canonical MP2 selection of `case`, with `tail`
+/// (further keys, each after a comma) appended.
+fn selection_spec(case: &DlpnoSystem, dlpno: bool, tail: &str) -> String {
+    format!(
+        r#"{{"orbitals": {}, "method": "{}"{tail}}}"#,
+        case.orbitals,
+        if dlpno { "dlpno-mp2" } else { "mp2" }
+    )
+}
+
+/// The analytic force (Ha/Bohr) of the state of the selection `spec`: the ADAPT-VQE state of
+/// `adapt`, or the reference determinant without one (enough for a refusal, which falls before the
+/// state matters); or the refusal.
+fn dlpno_force(
+    base: &MolecularIntegrals,
+    state: &MeanField,
+    spec: &str,
+    adapt: Option<&mandacaru_core::quantum::SolveOptions>,
+) -> Result<Vec<f64>, String> {
+    use mandacaru_core::{molecular::response, quantum::lagrangian::Ansatz};
+    let model = std::sync::Arc::new(
+        state
+            .active_model(base, spec)
+            .map_err(|error| format!("selection: {error}"))?,
+    );
+    let problem = model
+        .problem(&base.context, "jordan_wigner", true, false, true)
+        .unwrap();
+    let (indices, parameters) = match adapt {
+        Some(adapt) => {
+            let solved = problem.solve(adapt, None).unwrap();
+            (solved.indices, solved.parameters)
+        }
+        None => (vec![], vec![]),
+    };
+    let prepared = problem.prepare_state(&indices, &parameters, true).unwrap();
+    let analytic = response::gradient(
+        base,
+        state,
+        &model,
+        &problem,
+        prepared.complex128().unwrap(),
+        &response::Options {
+            ansatz: Some(Ansatz {
+                indices: &indices,
+                parameters: &parameters,
+                product_form: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| format!("force: {error}"))?;
+    Ok(analytic.gradient.as_slice().to_vec())
+}
+
+/// The ADAPT-VQE energies of the selections `specs` at the displaced integrals `x`, on the
+/// branch of `state` (one SCF for all of them).
+fn dlpno_energies(
+    x: &MolecularIntegrals,
+    state: &MeanField,
+    specs: &[&str],
+    adapt: &mandacaru_core::quantum::SolveOptions,
+) -> Vec<f64> {
+    let moved_state = x.continue_mean_field(state, &options()).unwrap();
+    assert!(moved_state.converged, "a displaced SCF did not converge");
+    specs
+        .iter()
+        .map(|spec| {
+            let model = std::sync::Arc::new(moved_state.active_model(x, spec).unwrap());
+            let problem = model
+                .problem(&x.context, "jordan_wigner", true, false, true)
+                .unwrap();
+            problem.solve(adapt, None).unwrap().energy
+        })
+        .collect()
+}
+
+/// The acceptance of one system: at force-grade settings the DLPNO-MP2 selection's analytic force
+/// is the canonical-selection one (every component, tolerance 1e-9 eV/A), and the difference of
+/// the two forces is the derivative of the difference of the two reconverged ADAPT-VQE energies
+/// (Richardson of steps 2.5e-3 and 1.25e-3 A at `components`, tolerance 5e-9 eV/A).
+fn dlpno_acceptance(name: &str, components: &[usize]) {
+    let case = dlpno_system(name);
+    let ctx = Context::new(Some(3), 1536 << 20).unwrap();
+    {
+        let (base, state) = dlpno_base(&ctx, &case, true);
+        let adapt = dlpno_adapt();
+        let canonical_spec = selection_spec(&case, false, "");
+        let dlpno_spec = selection_spec(&case, true, DLPNO_FORCE_GRADE);
+        let canonical = dlpno_force(&base, &state, &canonical_spec, Some(&adapt)).unwrap();
+        let dlpno = dlpno_force(&base, &state, &dlpno_spec, Some(&adapt)).unwrap();
+        let worst = canonical
+            .iter()
+            .zip(&dlpno)
+            .fold(0f64, |w, (c, d)| w.max((c - d).abs() * TO_EV));
+        println!(
+            "DLPNO force grade {name}: max |F_dlpno - F_canonical| = {worst:.3e} eV/A over {} components",
+            dlpno.len()
+        );
+        assert!(worst < 1e-9, "{name}: {worst:.3e} eV/A");
+        let h = 0.0025 / BOHR_TO_ANGSTROM;
+        for &k in components {
+            let (atom, axis) = (k / 3, k % 3);
+            let at = |delta: f64| {
+                let x = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
+                let e = dlpno_energies(&x, &state, &[&dlpno_spec, &canonical_spec], &adapt);
+                e[0] - e[1]
+            };
+            let coarse = (at(h) - at(-h)) / (2. * h);
+            let fine = (at(0.5 * h) - at(-0.5 * h)) / h;
+            let differential = (4. * fine - coarse) / 3.;
+            let miss = ((dlpno[k] - canonical[k]) - differential).abs() * TO_EV;
+            println!(
+                "DLPNO force grade {name} component {k}: analytic difference {:.3e}, FD difference {:.3e}, miss {miss:.3e} eV/A",
+                (dlpno[k] - canonical[k]) * TO_EV,
+                differential * TO_EV
+            );
+            assert!(miss < 5e-9, "{name} component {k}: {miss:.3e} eV/A");
+        }
+    }
+    drop(ctx);
+}
+
+#[test]
+#[ignore = "slow: 12 s (measured 2026-11-23; diffuse H2, five orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h2_is_the_canonical_one --nocapture"]
+fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h2_is_the_canonical_one() {
+    // One pair, 17 virtual domain functions, no PNO dropped: the selector's correlation energy
+    // equals the canonical one to 1e-17 Ha. At the default settings it misses by 1.52e-9 Ha (the
+    // PNO cutoff drops one function), which is why the default selection has no force.
+    dlpno_acceptance("h2", &[2, 0]);
+}
+
+#[test]
+#[ignore = "slow: 45 s (measured 2026-11-23; diffuse H4, four orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h4_is_the_canonical_one --nocapture"]
+fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h4_is_the_canonical_one() {
+    dlpno_acceptance("h4", &[2, 5]);
+}
+
+#[test]
+#[ignore = "slow: 95 s (measured 2026-11-23; diffuse water, five orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_water_is_the_canonical_one --nocapture"]
+fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_water_is_the_canonical_one() {
+    dlpno_acceptance("water", &[3, 0]);
+}
+
+/// The refusal of the force of `case`'s selection `spec`, at the reference determinant.
+fn dlpno_refusal(name: &str, diffuse: bool, tail: &str) -> String {
+    let case = dlpno_system(name);
+    let ctx = Context::new(Some(3), 1536 << 20).unwrap();
+    let error = {
+        let (base, state) = dlpno_base(&ctx, &case, diffuse);
+        match dlpno_force(&base, &state, &selection_spec(&case, true, tail), None) {
+            Ok(_) => panic!("the force of this dlpno-mp2 selection must be refused"),
+            Err(error) => error,
+        }
+    };
+    drop(ctx);
+    println!("{error}");
+    error
+}
+
+#[test]
+fn a_loose_dlpno_mp2_selection_has_no_force_and_the_refusal_says_how_far_it_is() {
+    // The PNO cutoff drops one of the 17 functions of the single pair: the correlation energy
+    // differs from the canonical one by 1.52e-9 Ha, above the 1e-9 relative bound. The bare
+    // specification (partial domains too) is the loose one, with the numbers; full domains alone
+    // do not change that.
+    for (tail, shortfalls) in [
+        (
+            "",
+            "full_domains is false, pno_cutoff is 1e-8, amplitude_tolerance is 1e-8",
+        ),
+        (
+            r#", "full_domains": true"#,
+            "pno_cutoff is 1e-8, amplitude_tolerance is 1e-8",
+        ),
+    ] {
+        let error = dlpno_refusal("h2", true, tail);
+        for needed in [
+            &format!("is loose ({shortfalls})"),
+            "Delta E_corr = 1.52",
+            "active-deleted off-diagonal of norm",
+            "pno_cutoff 0, full_domains true and amplitude_tolerance at most 1e-12",
+        ] {
+            assert!(error.contains(needed), "{needed}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_default_dlpno_mp2_selection_of_diffuse_water_is_refused_with_its_energy_error() {
+    // Ten pairs and 22 coupled iterations at the default settings: the selector's correlation
+    // energy is -1.803808534919e-1 Ha against the canonical -1.803834040823e-1 (RD1.6b,
+    // `nb_water_loose.log:15-24`), 2.551e-6 Ha. The amplitude stop is now an option whose default
+    // is the former 1e-8: the energy must not have moved.
+    let error = dlpno_refusal("water", true, "");
+    assert!(error.contains("Delta E_corr = 2.551e-6"), "{error}");
+}
+
+#[test]
+fn a_dlpno_mp2_selection_with_partial_domains_has_no_force() {
+    let error = dlpno_refusal(
+        "h2",
+        true,
+        r#", "pno_cutoff": 0, "amplitude_tolerance": 1e-12"#,
+    );
+    assert!(
+        error.contains("partial domains (full_domains is false)"),
+        "{error}"
+    );
+    assert!(error.contains("full_domains true"), "{error}");
+}
+
+#[test]
+fn a_frozen_core_dlpno_mp2_selection_has_no_force_whatever_the_settings() {
+    // Two occupied orbitals (H2 has one): the local MP2 leaves the frozen one out of its
+    // correlation, the canonical MP2 does not.
+    let error = dlpno_refusal(
+        "h4",
+        false,
+        &format!(r#", "frozen": [0]{DLPNO_FORCE_GRADE}"#),
+    );
+    assert!(error.contains("a frozen-core MP2"), "{error}");
+    assert!(error.contains("no setting"), "{error}");
+}

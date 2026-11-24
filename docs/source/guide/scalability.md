@@ -14,8 +14,9 @@ Two options choose how the operators are held.
 * `sector` restricts every operator and state to the particle-number sector, the
   `C(M, n_alpha) C(M, n_beta)` states with the right electron counts, instead of
   all $2^n$. It is `True`, `False` or `None`; `None` (the default) means on
-  unless the pool is `"qubit"` or `"spin-orbit"`, whose operators do not conserve
-  the particle number, or the ansatz is the HVA.
+  unless the pool is `"qubit"` (it conserves no particle number) or `"spin-orbit"`
+  (it conserves the total electron count but mixes alpha and beta), or the ansatz is
+  the HVA.
 * `sparse` is `True` or `False` and holds the operators in compressed sparse
   form instead of dense matrices.
 
@@ -128,19 +129,145 @@ the dense route drops tensor elements at that level). `0` drops only roundoff, a
 coefficient. The run log's `two-body integrals` line states the truncation, the
 eigenpairs kept and the bound reached, in the log's energy unit.
 
-Measured on H₂O (PAW-LCAO DZP, `grid_spacing=0.25`, the oxygen 1s frozen), ADAPT-VQE
-on 6 active orbitals moved from the dense energy by $2\times10^{-12}$, $-7\times10^{-5}$,
-$6\times10^{-3}$ and $3\times10^{-2}$ eV at truncations of 0, 0.01, 0.1 and 1 eV. Building
-the qubit Hamiltonian of 20 active orbitals (40 qubits) peaked at 160 MB of process
-memory against 281 MB for the dense tensor. A truncation breaks the point-group zeros
-of the Hamiltonian, so it can **raise** the number of Pauli terms (on 20 orbitals,
-59,825 untruncated against 119,105 at 0.1 eV): it lowers memory, not the measurement
-count.
+**Only the Cholesky leaves are truncated.** The sum above runs over the vectors
+$r$ of the Cholesky factorization. On a PAW-LCAO molecule the signed one-center
+and compensation correction factors are leaves too, but they are kept whole
+(apart from the roundoff pairs): the eigenvector basis of those factors depends on
+the geometry and is arbitrary inside a degenerate eigenvalue, so a truncation of
+their spectra would make the energy of a symmetric molecule depend on the
+eigensolver's choice, and its derivative would need the derivative of that
+basis, which is singular at the degeneracies. The bound
+is unchanged in form (a kept leaf adds nothing to it).
+
+Measured on H₂O (PAW-LCAO DZP, shipped `lda-sr` set, 27 orbitals), the dense
+ADAPT-VQE state of 6 active orbitals (MP2 ranked, frozen core automatic) evaluated
+under each truncated operator moved from the dense energy by $7\times10^{-5}$,
+$1.1\times10^{-3}$ and $1.5\times10^{-3}$ eV at truncations of 0.0027, 0.027 and
+0.27 eV, each inside its bound (the state is not re-optimized). Building the qubit
+Hamiltonian of 20 of the 27 orbitals (40 qubits) in a fresh process peaked at 86
+to 100 MB of maximum resident memory across truncations of 0 to 1 eV (a spread
+of about 12 MB is the noise of the machine), against 870 MB for the dense tensor. The
+number of Pauli terms in that run was 233,001 for the dense route and at every
+truncation. A truncation breaks the point-group zeros of a Hamiltonian, so in
+general it can raise the number of Pauli terms: the representation lowers memory,
+not the measurement count.
 
 A double-factorized model has no dense tensor, and what needs one raises
-`NotImplementedError` naming the representation: the analytic forces,
-`mp2_natural_orbitals()`, `measurement_scheme="double-factorized"` and the model's
-`two_body`. Periodic DFT takes only `"dense"`.
+`NotImplementedError` naming the representation: `mp2_natural_orbitals()`,
+`measurement_scheme="double-factorized"` and the model's `two_body`. Periodic DFT
+takes only `"dense"`. The analytic force of a molecule is available on part of
+that map, and what is refused is in [the forces guide](#forces-factorized):
+
+- at `truncation=0` the force equals the dense force (at most
+  $1.9\times10^{-13}$ Ha/Bohr on H₂, H₄ and water);
+- at `truncation > 0` the force is the exact derivative of the truncated operator at
+  its fixed kept set, not the force of the dense model at the same state. It matches
+  a finite difference that replays the kept set to $1.3\times10^{-7}$ eV/Å on water
+  (6 and 8 active orbitals) and $5\times10^{-8}$ eV/Å on H₄, whereas differentiating
+  the dense operator at the same state misses by $2.7\times10^{-3}$ to
+  $2.5\times10^{-1}$ eV/Å over truncations of 0.0027 to 0.27 eV. These gates ran at
+  a Cholesky tolerance of $10^{-12}$ Ha; a looser tolerance leaves an error of the
+  order of the tolerance in the force, as it does for the dense route.
+
+(scalability-force-memory)=
+### The force and the four-index tensor
+
+The analytic variational force of a molecule ([forces](#forces-variational)) used
+to build the full $M^4$ tensor over the whole basis (`32 M^4` bytes reserved
+for its relaxation, so that the 2 GiB run budget was reached near $M = 80$ to
+$89$) and to diagonalize an $M^2 \times M^2$ matrix. It no longer does on the
+molecular route: it contracts the Cholesky factors, holds its relaxed two-body density as
+Coulomb forms and streams them over the grid, so the force adds no stored object
+above $O(\mathrm{rank}\,M^2)$. The measured ceiling of the relaxation stage under
+a 2 GiB budget moved from $M = 89$ (the old reservation) to $M = 176$, on synthetic
+factors filled at 72 percent of the pair count (a worst case, see below), where the
+factors alone are 1.3 GB and the relaxation adds 57 MB (the extrapolation is
+$M \approx 178$ to $194$). That is the relaxation only: the grid contraction is separate, and it holds no basis or frame
+orbital on the grid. For water (27 orbitals, two fresh processes) the peak
+memory of an energy run is 36.0 and 36.3 MB and that of an energy-and-force run 44.7
+and 44.5 MB, a ratio of 1.24 and 1.23 (it was 3.5 times before the four-index tensor
+went, and 1.46 before the grid stage was streamed); with the density-independent terms
+prepared once it is 1.26 and 1.25 (the energy half was 34.7 MB then). It meets the 1.3
+aimed at: 1.23 to 1.26 across those measurements. What is left on the grid is one array of grid points by basis functions (the action
+that the basis-motion term contracts), the compensation fields and the Poisson
+solver, none of them an $M^4$ object.
+
+**The factors grow as $M^3$ on real bases.** The 72 percent above is a property of
+small bases. On real PAW-LCAO bases (water clusters, ethanol and benzene, up to
+$M = 184$) the fraction of the pair count that the factors take falls as $1/M$
+(93 percent at $M = 23$, 47 at 69, 28 at 138, 22 at 184 for the default tolerance),
+while the rank itself stays between 11 and 20.6 times $M$ from $M = 23$ on (5.3 to
+6.0 times $M$ at $10^{-4}$ Ha). The factors therefore cost $M^3$ bytes, not $M^4$.
+That rank is a property of the pair space: at equal error the best rank-$R$
+approximation needs 0.74 to 1.0 of the Cholesky rank (measured on stand-in shells up
+to $M = 54$), so no global auxiliary basis can beat it by more than a few percent at
+the default tolerance. An auxiliary basis built from pairs of atoms is a different
+scaling that was not measured. The lever is the
+tolerance, which stays your option (`two_body={"method": "cholesky", "tolerance": t}`,
+default unchanged): a tolerance of $10^{-6}$ Ha (2.72e-5 eV) cuts the factors by 1.8
+to 2.1 for $M \geq 46$ at a cost of 0.6 to 2.7 microhartree in the energy and
+$1.7\times10^{-5}$ eV/Å in the force of water. Its gain in peak process memory is
+smaller than the cut in the factors, because other stages set the peak: none at
+$M \leq 69$ (at most 4 percent), 20 to 26 percent at $M = 92$ to 108, none at 138
+and 24 percent at 184 (measured through the Python calculator, `grid_spacing` 0.4 Å,
+water clusters). A looser tolerance than $10^{-6}$ Ha buys nothing at 184. These were
+measured on molecules only; no supercell was measured.
+
+**The PAW augmentation leaves are stored compactly.** A PAW molecule's one-center
+and compensation correction factors used to be 51 to 69 dense $M \times M$
+matrices per atom, with a second dense copy of the smooth ones for the Kohn–Sham
+store. A one-center leaf has rank at most 8 at every $M$ (the atom's projectors), so
+it is now an atom frame, shared by all its leaves, plus an $8 \times 8$ core; the smooth leaves are held once.
+On a 24-atom water cluster ($M = 184$, analytic shells, Cholesky $10^{-4}$ Ha) the heap
+kept after setup fell from 542 to 211 MB and the peak process memory from 947 to 699 MB;
+the energies move by at most $3.4\times10^{-13}$ Ha, and the analytic forces of the 13
+reference cases by at most $4.9\times10^{-13}$ Ha/Bohr. The Cholesky stage now sets
+the peak of the run (460 MB of heap at $M = 184$), and about 135 MB of transient
+compensation matrices in the setup remain.
+
+A truncated double-factorized force adds two $\mathrm{rank} \times \mathrm{rank}$
+matrices, which at 72 percent rank brings the same budget to about $M = 154$ (computed
+from the sizes, not run; real ranks are lower). Double factorization is a memory
+saving for the active-space Hamiltonian, not a saving in the $M^4$ cost of the
+force.
+
+**The PAW supercell's force** works in blocks of 8 forms in its pair engine, so that
+nothing it holds is indexed by the number of forms. That object was about
+$68 M^4$ bytes (an estimated ceiling near $M = 76$) and is now 5.4 MB at $M = 75$
+whatever the number of forms; the forces agree with the old ones to $1.5\times10^{-16}$
+Ha/Bohr and the energies to the bit. The grid stage then holds the frame's grid
+functions on the grid a block of grid points at a time from the Bloch samples (they are
+never held whole), forms the moving functions a block at a time, and reads the grid
+tables and the setup of the energy engine instead of building its own. On a small test
+cell (an H₂ chain; the energy half is the integrals built and factored, in a fresh
+process, runs interleaved) the supercell force's peak memory is 1.14 times the energy's
+at $M = 12$, 1.15 at $M = 16$ and 1.15 at $M = 24$, so the 1.3 of the molecular route is
+met at every size run, and the ratio no longer rises with $M$ (it was 1.21, 1.32 and 1.36
+before the frame's functions were formed by blocks, 1.44, 1.54 and 1.55 with the force's
+own tables, and 1.73 and 1.88 at 12 and 16 before that). Forming the functions again at
+every sweep costs time: the force call takes about 6 percent longer on the test cell,
+and the part that follows the number of forms 1.14 to 1.20 times as long (a larger
+block of forms per pass trades that time for 5 MB of memory). The force still holds the
+potentials of 4 forms, one block of the moving functions (about 7 MB at $M = 24$) and the
+mesh's crystal (about 4 MB). The process memory of one run varies by up to 10 MB between
+fresh processes, so each ratio is a median of several runs. The pair engine's cost
+grows about as $M^5$, and nothing was run above $M = 24$.
+
+**The excited-state gradient of Hartree–Fock** (CIS, TDHF; closed shell and `uhf`)
+no longer builds an $M^4$ density or an $M^2 \times M^2$ eigenproblem: its relaxed
+two-body density is Coulomb forms from eigenproblems of size $M$, about $15 M^3$
+bytes (807 MB at $M = 384$ on a synthetic worst case; it was about $18.4 M^4$ bytes,
+2 GiB near $M = 104$). Each form costs one Poisson solve in the grid stage, so the
+ceiling of that gradient is the number of forms (about 100,000 at $M = 384$), not
+bytes. The Kohn–Sham excited-state gradient never built that density. The
+force-to-energy peak ratio of an excited-state force, measured in fresh processes on
+the gate molecules (the median of nine runs), is 1.15 on H₄ and 1.20 on LiH for
+Hartree–Fock and 1.05 and 1.06 for Kohn–Sham (LDA), so the 1.3 aimed at holds on all four;
+earlier figures of 1.44 and 1.31 were a sampling artefact of the measurement (the
+sampler missed the energy run's short peak), not a property of the code. The remainder
+of the Hartree–Fock ratio, 5 to 7 MB, is the grid stage (the compensation fields, the
+Poisson solver and one array of grid points by basis functions). The ratio on systems
+above $M = 40$ was not measured.
 
 `precision="float32"` stores the sampled orbitals in `float32`; the one-body
 matrices, the integral accumulation and the FFT workspaces stay in `float64`.

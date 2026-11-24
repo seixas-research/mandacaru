@@ -55,16 +55,14 @@ fn fock_gate(names: &[&str]) {
         let direction = hermitian_direction(m);
         for &name in names {
             let at = spinor_response(&base, &d, name, None).unwrap();
-            // The one spin axis of a gradient functional (RD3.17d): the off-axis fraction f and
-            // the relative gap g of this state's magnetization, reported.
-            eprintln!("{name}: one-axis scope {:?}", at.axis_scope);
             let energy = |e: f64| {
                 spinor_response(&base, &(&d + &direction * C64::new(e, 0.)), name, None)
                     .unwrap()
                     .energy
             };
-            // 1e-5: PBE depends on grad |m|, whose kink where m crosses zero makes the third
-            // derivative large (`pbe_step_scan`: the miss falls as h^2, 3.3e-7 at 1e-4, 3.3e-9 at 1e-5).
+            // 1e-5: the central difference's own error falls as h^2 (`pbe_step_scan`); r2SCAN
+            // depends on its frame's gradient of |m|, whose kink where m crosses zero makes the
+            // third derivative large.
             let h = 1e-5;
             let fd = (energy(h) - energy(-h)) / (2. * h);
             let analytic = (&at.fock * &direction).trace().re;
@@ -349,7 +347,7 @@ fn a_collinear_spinor_state_has_the_unrestricted_force() {
 /// one sign and the local frame is the collinear one everywhere (a GGA's frame differs from UKS
 /// where `m` changes sign); they have pairs of distinct spinors.
 #[test]
-#[ignore = "slow: 25 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_turned_hybrid"]
+#[ignore = "slow: 28 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_turned_hybrid"]
 fn a_turned_hybrid_spinor_state_has_the_unrestricted_force() {
     use mandacaru_core::molecular::ScfOptions;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -426,13 +424,13 @@ fn a_turned_hybrid_spinor_state_has_the_unrestricted_force() {
 }
 
 #[test]
-#[ignore = "slow: 14 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_fock"]
+#[ignore = "slow: 16 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_fock"]
 fn a_hybrid_spinor_fock_is_the_derivative_of_the_energy_in_every_channel() {
     fock_gate(&["hse06"]);
 }
 
 #[test]
-#[ignore = "slow: 25 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_scf"]
+#[ignore = "slow: 191 s (measured 2026-11-24; 19 s with the grid's one spin axis: four SCFs, and a closed shell sits at the layer's corner: one point-function Hessian per weighted point of the grid and per node of the spheres); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_scf"]
 fn a_hybrid_spinor_scf_without_spin_orbit_reaches_the_collinear_ground_state() {
     scf_gate(&["hse06"]);
 }

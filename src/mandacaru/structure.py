@@ -100,13 +100,14 @@ def geometry_value(value):
 
 
 def initial_moments(atoms, *, spinor=False, unrestricted=False):
-    """The collinear initial magnetic moments of a crystal, one number per atom.
+    """The initial magnetic moments of a crystal: one number per atom, or one 3-vector per atom.
 
     A scalar-relativistic crystal with nonzero initial magnetic moments automatically
-    calculates with spin polarization (``spin=True`` / ``unrestricted=True``). A spin-orbit crystal takes
-    its moments as the start of the noncollinear magnetization and needs neither option.
+    calculates with spin polarization (``spin=True`` / ``unrestricted=True``) and takes collinear
+    moments. A spin-orbit crystal takes its moments, along ``z`` or as vectors, as the start of
+    the noncollinear magnetization and needs neither option.
     """
     moments = np.asarray(atoms.get_initial_magnetic_moments(), dtype=float)
-    if moments.ndim != 1:
-        raise NotImplementedError("native periodic SCF supports collinear initial moments")
+    if moments.ndim != 1 and not spinor:
+        raise NotImplementedError("noncollinear initial moments start a crystal on a spin-orbit dataset (lda-fr, pbe-fr)")
     return moments

@@ -276,10 +276,26 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
         match at_optimum.stationarity {
             response::Stationarity::Stationary { gradient_norm } => {
                 assert!(gradient_norm < 1e-10);
-                assert_eq!(
-                    at_optimum.gradient.as_slice(),
-                    at_optimum_bare.gradient.as_slice()
-                );
+                match &at_optimum.polish {
+                    None => assert_eq!(
+                        at_optimum.gradient.as_slice(),
+                        at_optimum_bare.gradient.as_slice()
+                    ),
+                    // A solver stop above the floor is continued to a force-grade gradient first
+                    // (`lagrangian::Polishing`): the force belongs to the polished state, which
+                    // is the held one to the polish's own step.
+                    Some(polish) => {
+                        assert!(polish.converged, "{}", polish.message);
+                        let moved = at_optimum
+                            .gradient
+                            .as_slice()
+                            .iter()
+                            .zip(at_optimum_bare.gradient.as_slice())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0f64, f64::max);
+                        assert!(moved < 1e-9, "{moved:.3e} after {polish:?}");
+                    }
+                }
             }
             response::Stationarity::Lagrangian { gradient_norm, .. } => {
                 let correction = (|a: &[f64], b: &[f64]| {

@@ -1,4 +1,4 @@
-use super::{growing_rows::GrowingRows, invalid, SpatialGrid};
+use super::{growing_rows::GrowingRows, invalid, pair_leaves::PairCorrection, SpatialGrid};
 use crate::basis::Basis;
 use crate::math::fft::{spectral_laplacian, Poisson};
 use crate::math::linalg::real_eigen;
@@ -7,6 +7,14 @@ use crate::quantum::C64;
 use crate::{product, Buffer, Context, Geometry, Reservation, Result};
 use nalgebra::DMatrix;
 use std::sync::{Arc, Mutex};
+
+/// The default stopping threshold of the pivoted Cholesky factorization, in eV (owner,
+/// 2026-11-10). The `two_body` option of `Mandacaru` reads this value from the extension, and
+/// every constructor below falls back to it when no tolerance is passed: one definition.
+pub const DEFAULT_CHOLESKY_TOLERANCE_EV: f64 = 1e-8;
+/// [`DEFAULT_CHOLESKY_TOLERANCE_EV`] in Hartree (3.6749322175654994e-10).
+pub const DEFAULT_CHOLESKY_TOLERANCE_HA: f64 =
+    DEFAULT_CHOLESKY_TOLERANCE_EV / crate::units::HARTREE_TO_EV;
 
 pub fn pair(a: usize, b: usize) -> usize {
     let (a, b) = (a.max(b), a.min(b));
@@ -17,22 +25,6 @@ pub(crate) fn packed_len(n: usize) -> Result<usize> {
     n.checked_mul(n.checked_add(1).ok_or(crate::Error::Overflow)?)
         .map(|v| v / 2)
         .ok_or(crate::Error::Overflow)
-}
-/// Signed separable corrections to a Coulomb pair matrix. Factors are in
-/// the same orthonormal spatial basis as the grid samples.
-pub struct PairCorrection {
-    pub factors: Vec<DMatrix<f64>>,
-    pub weights: Vec<f64>,
-    pub memory: Reservation,
-}
-impl PairCorrection {
-    pub fn value(&self, a: usize, b: usize, c: usize, d: usize) -> f64 {
-        self.factors
-            .iter()
-            .zip(&self.weights)
-            .map(|(g, w)| w * g[(a, b)] * g[(c, d)])
-            .sum()
-    }
 }
 /// Density-independent additions from a separable pseudopotential setup.
 pub struct MolecularCorrections {
@@ -104,6 +96,34 @@ pub enum Eri {
         kept: Vec<usize>,
     },
 }
+/// The pivots of a fixed-pivot Cholesky factorization of the packed pair matrix (`pair(p, r)`
+/// indices of the orthonormal frame) and its triangle: `W[S,S] = T T^T` with `T` lower triangular
+/// and the factors `L = W[:,S] T^-T` carrying `L[S,:] = T` ([`Eri::fixed_pivot_plan`]).
+#[derive(Clone, Debug)]
+pub struct PivotPlan {
+    pub m: usize,
+    /// The packed pair of each pivot, in pivot order.
+    pub pivots: Vec<usize>,
+    /// `T`, `rank x rank`, lower triangular with a positive diagonal.
+    pub triangle: DMatrix<f64>,
+}
+impl PivotPlan {
+    pub fn rank(&self) -> usize {
+        self.pivots.len()
+    }
+    /// The orbital pair `(a, b)`, `a >= b`, of pivot `s`.
+    pub fn orbitals(&self, s: usize) -> (usize, usize) {
+        let p = self.pivots[s];
+        let mut a = (((8 * p + 1) as f64).sqrt() as usize).saturating_sub(1) / 2;
+        while a * (a + 1) / 2 > p {
+            a -= 1;
+        }
+        while (a + 1) * (a + 2) / 2 <= p {
+            a += 1;
+        }
+        (a, p - a * (a + 1) / 2)
+    }
+}
 /// The lattice translations of a Born-von Karman supercell as permutations of its orbitals:
 /// `orbital[t][p]` is the orbital translation `t` carries `p` to, `inverse[t]` its inverse;
 /// translation 0 is the identity.
@@ -161,7 +181,7 @@ impl Eri {
                 base, correction, ..
             } => EriReport {
                 representation: "cholesky+augmentation",
-                augmentation_rank: Some(correction.factors.len()),
+                augmentation_rank: Some(correction.len()),
                 cholesky: base.report().cholesky,
             },
             Self::Packed { .. } => EriReport {
@@ -189,6 +209,47 @@ impl Eri {
             Self::Translated { stored, pivots, .. } => Some(&pivots.as_slice()[..*stored]),
             Self::Augmented { base, .. } => base.pivots(),
             Self::Packed { .. } => None,
+        }
+    }
+    /// The fixed-pivot plan of a Cholesky base (through an augmentation): the packed pivot pairs
+    /// in pivot order and the triangle `T` with `W[S,S] = T T^T`, which is the pivot rows of the
+    /// factors (`L[S,:] = T`). The analytic force of a fixed-pivot model differentiates the
+    /// factors through this plan (`cholesky_force`). A factorization stored per translation orbit
+    /// (a supercell) has a pseudo-inverse in place of `T` and is refused by name, and so is a
+    /// packed table.
+    pub fn fixed_pivot_plan(&self) -> Result<PivotPlan> {
+        match self {
+            Self::Augmented { base, .. } => base.fixed_pivot_plan(),
+            Self::Cholesky {
+                m,
+                rank,
+                factors,
+                pivots,
+                ..
+            } => {
+                let pivots = pivots.as_slice()[..*rank].to_vec();
+                let triangle = DMatrix::from_fn(*rank, *rank, |s, l| {
+                    if l <= s {
+                        factors.as_slice()[pivots[s] * rank + l]
+                    } else {
+                        0.
+                    }
+                });
+                Ok(PivotPlan {
+                    m: *m,
+                    pivots,
+                    triangle,
+                })
+            }
+            Self::Translated { .. } => Err(crate::Error::Unsupported(
+                "the derivative of a Cholesky factorization stored per translation orbit (a PAW \
+                 supercell) needs the derivative of its orbit blocks' eigenprojectors and is not \
+                 implemented; use the dense two-body representation"
+                    .into(),
+            )),
+            Self::Packed { .. } => Err(crate::Error::Unsupported(
+                "a packed Coulomb table has no pivots to differentiate".into(),
+            )),
         }
     }
     /// The eigenvalues kept per orbit of a factorization stored per translation orbit.
@@ -675,6 +736,10 @@ pub struct PawSupercellSource {
     pub mesh: [usize; 3],
     pub electrons: usize,
     pub columns: Box<dyn PairColumns>,
+    /// The grid tables and the PAW setup the columns are built on (the same objects, shared, not
+    /// copies): the analytic force's pair engine of this supercell reads them instead of building
+    /// its own.
+    pub engine: crate::periodic::wannier::downfold::SupercellEngine,
     /// The part of the pair integrals the columns leave out (the one-center remainder, not
     /// positive semidefinite), added to their Cholesky factors as an augmentation.
     pub correction: Arc<PairCorrection>,
@@ -683,6 +748,9 @@ pub struct PawSupercellSource {
     /// The supercell's lattice translations on its functions, which leave the pair matrix
     /// invariant: its factors are stored per translation orbit.
     pub translations: Arc<Translations>,
+    /// The spin-orbit term of a spin-orbit dataset in the orthonormal frame, `2m x 2m`,
+    /// `(I_2 x L)^T h^SO (I_2 x L)` ([`super::spinor_dft::spin_orbit_term`]); `None` otherwise.
+    pub spin_orbit: Option<Arc<DMatrix<crate::quantum::C64>>>,
 }
 /// The lattice-summed electrostatics of a periodic cell, built by `molecular::periodic`.
 pub(super) struct PeriodicElectrostatics {
@@ -760,10 +828,12 @@ pub(super) fn cholesky_from_grid<T: Sample>(
             diagonal.as_mut_slice()[i] = solver.quadratic_form(rho.as_slice())?;
         }
     }
-    let mut columns: Vec<Buffer<f64>> = Vec::new();
+    // The columns grow as the rows of one allocation (`GrowingRows`), so the pair-major factors
+    // are made in place at the end and never exist beside a second copy of themselves.
+    let mut factors = GrowingRows::new(ctx, n)?;
     let mut pivots = ctx.allocate::<usize>(fixed_pivots.map_or(n, |p| p.len()))?;
     loop {
-        if columns.len() == fixed_pivots.map_or(n, |p| p.len()) {
+        if factors.count() == fixed_pivots.map_or(n, |p| p.len()) {
             break;
         }
         let pivot = fixed_pivots.map_or_else(
@@ -772,13 +842,13 @@ pub(super) fn cholesky_from_grid<T: Sample>(
                     .max_by(|&a, &b| diagonal.as_slice()[a].total_cmp(&diagonal.as_slice()[b]))
                     .unwrap()
             },
-            |p| p[columns.len()],
+            |p| p[factors.count()],
         );
         let mut maximum = diagonal.as_slice()[pivot];
         if fixed_pivots.is_none() && maximum <= tolerance {
             break;
         }
-        pivots.as_mut_slice()[columns.len()] = pivot;
+        pivots.as_mut_slice()[factors.count()] = pivot;
         let (a, b) = indices[pivot];
         for k in 0..g {
             rho.as_mut_slice()[k] =
@@ -793,10 +863,7 @@ pub(super) fn cholesky_from_grid<T: Sample>(
                 .map(|(r, v)| r.re * v.re)
                 .sum::<f64>()
                 * grid.index.dv()
-                - columns
-                    .iter()
-                    .map(|c| c.as_slice()[pivot].powi(2))
-                    .sum::<f64>();
+                - factors.row(pivot).iter().map(|c| c.powi(2)).sum::<f64>();
         }
         if !maximum.is_finite() || maximum <= 0. {
             return Err(invalid(
@@ -835,9 +902,11 @@ pub(super) fn cholesky_from_grid<T: Sample>(
                 },
                 |matrix| matrix[p + q * m],
             ) * grid.index.dv();
-            let previous = columns
+            let previous = factors
+                .row(i)
                 .iter()
-                .map(|c| c.as_slice()[i] * c.as_slice()[pivot])
+                .zip(factors.row(pivot))
+                .map(|(a, b)| a * b)
                 .sum::<f64>();
             let value = (integral - previous) / maximum.sqrt();
             column.as_mut_slice()[i] = value;
@@ -845,7 +914,16 @@ pub(super) fn cholesky_from_grid<T: Sample>(
                 diagonal.as_mut_slice()[i] -= value * value;
             }
         }
-        columns.push(column);
+        match factors.push(column.as_slice()) {
+            Err(crate::Error::Budget { .. })
+                if projector
+                    .as_mut()
+                    .is_some_and(|p| p.release_extra_workspaces()) =>
+            {
+                factors.push(column.as_slice())?
+            }
+            pushed => pushed?,
+        }
     }
     if diagonal
         .as_slice()
@@ -859,19 +937,17 @@ pub(super) fn cholesky_from_grid<T: Sample>(
     let residual = fixed_pivots
         .is_none()
         .then(|| diagonal.as_slice().iter().copied().fold(0f64, f64::max));
-    let rank = columns.len();
-    // Projection scratch is no longer needed while columns are copied into
-    // their compact retained representation.
+    let rank = factors.count();
+    // Projection scratch is no longer needed while the factors are packed pair-major.
     drop(projector);
     drop(field);
     drop(rho);
     drop(potential);
-    let mut factors = ctx.allocate::<f64>(product(&[n, rank])?)?;
-    for i in 0..n {
-        for (k, column) in columns.iter().enumerate() {
-            factors.as_mut_slice()[i * rank + k] = column.as_slice()[i];
-        }
-    }
+    let factors = if rank == 0 {
+        ctx.allocate::<f64>(0)?
+    } else {
+        factors.into_row_major()?
+    };
     Ok(Eri::Cholesky {
         m,
         rank,
@@ -1275,6 +1351,15 @@ impl MolecularIntegrals {
         }
         Ok(particles)
     }
+    /// Whether the Hamiltonian carries a spin-orbit term: a PAW-LCAO molecule or supercell of a
+    /// spin-orbit dataset. Collinear Hartree-Fock and Kohn-Sham cannot represent it.
+    pub fn has_spin_orbit(&self) -> bool {
+        self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit())
+            || self
+                .paw_supercell
+                .as_ref()
+                .is_some_and(|s| s.spin_orbit.is_some())
+    }
     /// The electrons of the neutral system the Hamiltonian describes: the valence electrons of
     /// a PAW one (molecule or supercell), every electron of an all-electron one.
     pub fn neutral_electrons(&self) -> usize {
@@ -1346,7 +1431,7 @@ impl MolecularIntegrals {
         };
         let h = lowdin.transpose() * (fixed + field) * &lowdin;
         let h = (&h + h.transpose()) * 0.5;
-        let cholesky_tolerance = cholesky.unwrap_or(1e-10);
+        let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
         if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
             return Err(invalid("Cholesky tolerance must be finite and positive"));
         }
@@ -1454,8 +1539,6 @@ impl MolecularIntegrals {
             if c.external.as_slice().len() != g
                 || c.overlap.shape() != (m, m)
                 || c.potential.shape() != (m, m)
-                || c.pairs.weights.len() != c.pairs.factors.len()
-                || c.pairs.factors.iter().any(|f| f.shape() != (m, m))
                 || c.charges.len() != geometry.numbers().len()
             {
                 return Err(invalid(
@@ -1466,10 +1549,7 @@ impl MolecularIntegrals {
             crate::finite(c.overlap.as_slice(), "overlap correction")?;
             crate::finite(c.potential.as_slice(), "potential correction")?;
             crate::finite(&c.charges, "ionic charges")?;
-            crate::finite(&c.pairs.weights, "Coulomb correction weights")?;
-            for factor in &c.pairs.factors {
-                crate::finite(factor.as_slice(), "Coulomb correction factors")?;
-            }
+            c.pairs.check(m)?;
         }
         let matrices = ctx.reserve(product(&[m, m, 8, 12])?)?;
         if samples.len() != product(&[m, g])? {
@@ -1593,17 +1673,15 @@ impl MolecularIntegrals {
             ))
             * vectors.transpose();
         if let Some(c) = corrections.as_mut() {
+            let pairs = Arc::get_mut(&mut c.pairs)
+                .ok_or_else(|| invalid("setup Coulomb corrections require unique ownership"))?;
+            // The Kohn-Sham store holds the very matrices of the Hartree-Fock store: each is
+            // mapped once and stays shared, and each atom's frame is mapped once for all its leaves.
             if let Some(dft) = c.dft.as_mut() {
                 dft.one = lowdin.transpose() * &dft.one * &lowdin;
-                for factor in &mut dft.pairs.factors {
-                    *factor = lowdin.transpose() * &*factor * &lowdin;
-                }
-            }
-            for factor in &mut Arc::get_mut(&mut c.pairs)
-                .ok_or_else(|| invalid("setup Coulomb corrections require unique ownership"))?
-                .factors
-            {
-                *factor = lowdin.transpose() * &*factor * &lowdin;
+                PairCorrection::congruence(&mut [pairs, &mut dft.pairs], &lowdin);
+            } else {
+                PairCorrection::congruence(&mut [pairs], &lowdin);
             }
             if let Some(hubbard) = c.hubbard.as_mut() {
                 for shell in &mut hubbard.shells {
@@ -1663,7 +1741,7 @@ impl MolecularIntegrals {
             }
         }
         drop(exact);
-        let cholesky_tolerance = cholesky.unwrap_or(1e-10);
+        let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
         if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
             return Err(invalid("Cholesky tolerance must be finite and positive"));
         }

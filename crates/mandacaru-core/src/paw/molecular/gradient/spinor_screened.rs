@@ -23,7 +23,6 @@
 use super::{compensation, projections, Contribution, Occupied};
 use crate::{
     math::fft::Poisson,
-    models::noncollinear::principal_axis,
     molecular::MolecularIntegrals,
     paw::molecular::{invalid, Setup},
     quantum::C64,
@@ -62,6 +61,14 @@ impl Setup {
     /// The explicit position derivative of the screened exchange (`omega`, `fraction`) of the
     /// spinor state whose pseudo-orbitals are `pseudo` (layout [`pseudo_index`], unit weights)
     /// with grid values `psi` (`pseudo.len() x n`).
+    ///
+    /// `omega = 0` is the full-range limit, the exact exchange of Hartree-Fock: the bare Coulomb
+    /// kernel on the grid, the bare compensation channels (with the calculation's cached
+    /// electrostatics) and the bare one-center tensor of the species. The frozen short-range
+    /// semilocal exchange and its polarization belong to a hybrid and are absent there; the
+    /// frozen-core exchange of the Hartree-Fock model is linear in the density and stays with
+    /// the charge channel's contraction. The terms carry the names of the collinear
+    /// Hartree-Fock exchange (`exchange/basis`, `pairs_exchange/*`).
     pub fn spinor_hybrid(
         &self,
         integrals: &MolecularIntegrals,
@@ -112,8 +119,25 @@ impl Setup {
             scatter(&action, count, n, fraction, grid.as_mut_slice());
         }
 
-        let atoms = self.screened_atoms(ctx, omega)?;
-        let channels = compensation::screened_channels(self, integrals, omega)?;
+        let full_range = omega == 0.;
+        let atoms = (!full_range)
+            .then(|| self.screened_atoms(ctx, omega))
+            .transpose()?;
+        // The one-center factors and weights of a species: the screened tensor or the bare one.
+        let one_center = |species: usize| -> (&[DMatrix<f64>], &[f64]) {
+            match &atoms {
+                Some(atoms) => (&atoms[species].factors, &atoms[species].weights),
+                None => (
+                    &self.species_terms[species].factors,
+                    &self.species_terms[species].weights,
+                ),
+            }
+        };
+        let channels = if full_range {
+            compensation::channels(self)
+        } else {
+            compensation::screened_channels(self, integrals, omega)?
+        };
         let nch = channels.len();
         let (_, projected) = projections::project(self, integrals, pseudo)?;
         let x: Vec<Vec<[CVector; 2]>> = projected
@@ -131,11 +155,18 @@ impl Setup {
         // The screened Coulomb coupling of two multipoles (the moments' own build).
         let mut nothing = ctx.allocate::<f64>(n)?;
         nothing.as_mut_slice().fill(0.);
+        // The bare channels match the calculation's cached electrostatic matrices; a screened
+        // coupling is evaluated.
+        let cached = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| Some((c.electrostatic.as_ref()?, c.ionic.as_deref()?)))
+            .filter(|_| full_range);
         let moments = compensation::moments(
             self,
             integrals,
             &channels,
-            None,
+            cached,
             pseudo,
             &projected,
             psi,
@@ -231,14 +262,16 @@ impl Setup {
                 .collect()
         };
         let mut contributions = Vec::new();
+        let name =
+            |hybrid: &'static str, exact: &'static str| if full_range { exact } else { hybrid };
 
         // The pair integrals' exchange form in the projections: compensation-compensation,
         // grid-compensation and the one-center tensor.
         let mut pairs = Vec::new();
         for (atom, &species) in self.atoms.iter().enumerate() {
             let own: Vec<usize> = (0..nch).filter(|&a| channels[a].atom == atom).collect();
-            let factors: Vec<CMatrix> = atoms[species].factors.iter().map(complex).collect();
-            let weights = &atoms[species].weights;
+            let (factors, weights) = one_center(species);
+            let factors: Vec<CMatrix> = factors.iter().map(complex).collect();
             let xa = &x[atom];
             let p = xa.first().map_or(0, |v| v[0].len());
             let mut rows = Vec::with_capacity(count);
@@ -267,7 +300,7 @@ impl Setup {
             pairs.push(rows);
         }
         contributions.push(Contribution {
-            name: "hybrid_pairs/projection",
+            name: name("hybrid_pairs/projection", "pairs_exchange/projection"),
             gradient: force(pairs),
         });
 
@@ -286,14 +319,24 @@ impl Setup {
         let electrostatic =
             compensation::electrostatic_force(self, integrals, &channels, &exchange)?;
         contributions.push(Contribution {
-            name: "hybrid_pairs/electrostatic",
+            name: name("hybrid_pairs/electrostatic", "pairs_exchange/electrostatic"),
             gradient: electrostatic.into_iter().map(|v| v * fraction).collect(),
         });
         let centers = compensation::field_force(integrals, &channels, |a, k| center[a * n + k])?;
         contributions.push(Contribution {
-            name: "hybrid_pairs/compensation_center",
+            name: name(
+                "hybrid_pairs/compensation_center",
+                "pairs_exchange/compensation_center",
+            ),
             gradient: centers.into_iter().map(|v| v * fraction).collect(),
         });
+        let Some(atoms) = atoms else {
+            return Ok(SpinorExchange {
+                grid,
+                compensation,
+                contributions,
+            });
+        };
 
         // The frozen short-range semilocal exchange of the spheres, linear in their density.
         let one_body = self
@@ -315,38 +358,10 @@ impl Setup {
 
         // Its non-collinear polarization: `O^a = dP/dQ^a` of the sphere's Pauli components,
         // lifted to the spin blocks `H_uu = O^0 + O^3`, `H_dd = O^0 - O^3`, `H_ud = O^1 - i O^2`,
-        // `H_du = O^1 + i O^2`, and `pi_is = -2 sum_t H_st x_it`.
-        //
-        // The spheres take the molecule's one spin axis, the grid's own (`principal_axis` of the
-        // state's magnetization on the grid): its response runs through the grid potentials
-        // (`models::noncollinear::Rotated::add_axis_pull`), so only the explicit part is here.
-        let axis = {
-            let core = integrals
-                .corrections
-                .as_ref()
-                .and_then(|c| c.dft.as_ref())
-                .map(|paw| paw.core.as_slice());
-            let mut s = DMatrix::<f64>::zeros(3, 3);
-            let mut charge = 0.;
-            for k in 0..n {
-                let (mut moment, mut total) = ([0.; 3], core.map_or(0., |c| c[k]));
-                for i in 0..count {
-                    let (up, down) = (wave(i, 0, k), wave(i, 1, k));
-                    let cross = up.conj() * down;
-                    total += up.norm_sqr() + down.norm_sqr();
-                    moment[0] += 2. * cross.re;
-                    moment[1] += 2. * cross.im;
-                    moment[2] += up.norm_sqr() - down.norm_sqr();
-                }
-                for a in 0..3 {
-                    for b in 0..3 {
-                        s[(a, b)] += moment[a] * moment[b];
-                    }
-                }
-                charge += total.max(0.).powi(2);
-            }
-            principal_axis(s, charge)?.direction()
-        };
+        // `H_du = O^1 + i O^2`, and `pi_is = -2 sum_t H_st x_it`. The sphere's energy is the
+        // noncollinear gradient functional of the grid on the radial fields of the sphere, a function
+        // of the state through the Pauli components alone, so the explicit operator is the whole
+        // term (no axis, no response through the grid's potentials).
         let mut polarization = Vec::new();
         for (atom, &species) in self.atoms.iter().enumerate() {
             let xa = &x[atom];
@@ -369,7 +384,7 @@ impl Setup {
             ];
             let terms = atoms[species]
                 .polarization
-                .evaluate_vector_about_axis(ctx, &pauli, axis)?;
+                .evaluate_vector_gradient(ctx, &pauli)?;
             let [o0, o1, o2, o3] = terms.operators.map(|o| complex(&sym(&o)));
             let h = [[&o0 + &o3, &o1 - &o2 * i], [&o1 + &o2 * i, &o0 - &o3]];
             polarization.push(

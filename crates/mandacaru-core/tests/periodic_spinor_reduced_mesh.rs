@@ -165,6 +165,7 @@ fn fm_nickel_cell(functional: &'static str, grid: usize, mesh: ([usize; 3], bool
         spin: false,
         moments: Some(vec![0.8]),
         charge: None,
+        hubbard_u: None,
         mesh,
     }
 }
@@ -182,6 +183,7 @@ fn afm_iron_cell(grid: usize, mesh: ([usize; 3], bool)) -> Cell {
         spin: false,
         moments: Some(vec![2.2, -2.2]),
         charge: None,
+        hubbard_u: None,
         mesh,
     }
 }
@@ -198,6 +200,7 @@ fn displaced_fm_fesi_cell(functional: &'static str, grid: usize, mesh: ([usize; 
         spin: false,
         moments: Some(vec![2.2, 0.0]),
         charge: None,
+        hubbard_u: None,
         mesh,
     }
 }
@@ -223,6 +226,7 @@ fn magnetic_spinor_setup_classifies_unitary_and_anti_unitary_operations() {
         spin: false,
         moments: Some(vec![2.2]),
         charge: None,
+        hubbard_u: None,
         mesh: ([3, 3, 3], true),
     };
     let reduced = build(&ctx, &fm.lattice, &fm, Points::Reduced { symmetry: true });

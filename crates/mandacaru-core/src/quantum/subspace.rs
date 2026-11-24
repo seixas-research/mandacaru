@@ -60,6 +60,15 @@ pub(super) fn validate_subspace_weights(weights: &[f64]) -> Result<()> {
 
 impl QuantumProblem {
     pub fn subspace_ref_rows(&self, count: usize) -> Result<Vec<usize>> {
+        if self.total_number {
+            return Err(Error::Unsupported(
+                "a subspace calculation on a spinor model is not supported: its shared ansatz stops \
+                 at least 2.7e-3 Ha above the exact excited levels (HBr, 10 qubits, the lowest \
+                 determinants as references), so its roots would be wrong; the ground state of a \
+                 spinor model runs with vqe, adapt-vqe, vasqa and valsqa"
+                    .into(),
+            ));
+        }
         let states = self.sector_determinants()?;
         if count == 0 || count > states.len() {
             return Err(Error::Invalid(

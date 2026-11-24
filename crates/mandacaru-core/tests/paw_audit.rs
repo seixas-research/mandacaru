@@ -122,11 +122,9 @@ fn pair_energy(integrals: &MolecularIntegrals, d_tot: &DMatrix<f64>) -> f64 {
         .as_ref()
         .unwrap();
     paw.pairs
-        .factors
         .iter()
-        .zip(&paw.pairs.weights)
-        .map(|(factor, weight)| {
-            let m = d_tot.component_mul(factor).sum();
+        .map(|(weight, factor)| {
+            let m = factor.dot(d_tot);
             0.5 * weight * m * m
         })
         .sum()

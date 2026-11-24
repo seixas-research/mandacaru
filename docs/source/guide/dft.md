@@ -85,9 +85,9 @@ the last (Rabuck and Scuseria, J. Chem. Phys. 110, 695 (1999)).
 **What raises.** An active space needs integer occupations, and so does the
 all-electron analytic force. On a fractional state both raise
 `NotImplementedError`; set the spin state explicitly with initial magnetic moments
-or `unrestricted=True`. A spin-orbit (spinor) molecule has integer occupations, and
-`smearing=` raises `NotImplementedError` there; a method other than `dft` refuses
-the option. The run log's `[SCF SUMMARY]` says how
+or `unrestricted=True`. A spin-orbit (spinor) molecule has integer occupations unless `smearing=` asks for
+Fermi-Dirac ones (the only smearing a spinor molecule takes, and not from a noncollinear start:
+both others raise `NotImplementedError`); a method other than `dft` refuses the option. The run log's `[SCF SUMMARY]` says how
 the state is occupied ([run log](../reference/run_log.md)).
 
 With a PAW-LCAO basis the molecular Kohn–Sham solver runs `lda`, `pbe`, `r2scan`
@@ -263,8 +263,10 @@ setup (PAW geometry and dataset assembly) is built in Rust. Forces and stress of
 PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling, and stress
 for the same functionals (for a hybrid the analytic force and stress carry the one-center
 screened and compensation terms; the rVV10 stress adds the strain derivative of the nonlocal
-kernel's wave numbers to the semilocal terms). The forces and stress of a DFT+U crystal with a
-hybrid or a spin-orbit dataset raise `NotImplementedError` naming the cause.
+kernel's wave numbers to the semilocal terms). The forces and stress of a DFT+U crystal are analytic too,
+with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the
+whole mesh, its time-reversal half or a mesh the space group reduces ([DFT+U on a hybrid crystal](#dft-u-hybrid-crystals));
+a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` naming the cause.
 
 The converged Bloch states of an insulating crystal also give its Berry phase, Berry curvature,
 Chern number, electric polarization and anomalous Hall conductivity, for every functional above,

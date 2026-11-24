@@ -286,9 +286,11 @@ fn a_gold_atom_with_spin_orbit_converges_split_and_variational() {
                 .map(|e| format!("{e:+.5}"))
                 .collect::<Vec<_>>()
         );
-        // The d shell's j = 5/2 and j = 3/2 levels: ten consecutive levels split in two groups.
+        // The d shell's j = 5/2 and j = 3/2 levels: ten consecutive occupied levels split in two
+        // groups. Only the occupied levels are searched: the virtual levels hold clusters that
+        // are tighter than the exchange-split d shell of the magnetized atom and split 5 + 5.
         let mut best = (0usize, f64::INFINITY);
-        for start in 0..=levels.len().saturating_sub(10) {
+        for start in 0..=electrons.saturating_sub(10) {
             let spread = levels[start + 9] - levels[start];
             if spread < best.1 {
                 best = (start, spread);
@@ -564,10 +566,11 @@ fn a_gold_dimer_r2scan_force_with_spin_orbit_is_the_fixed_density_finite_differe
 
 /// [`a_gold_dimer_lda_force_with_spin_orbit_is_the_fixed_density_finite_difference`] with HSE06
 /// (F2c): the screened exchange of the spinors, spin-flip pairs and the spheres' vector
-/// polarization included, in the one spin axis of the grid (RD3.17d; the converged state's
-/// off-axis fraction and gap are printed: f 1.6e-5, g 0.99999).
+/// polarization included, the grid and the spheres on the noncollinear gradient reduction (RD3.24
+/// NC-3; with the grid's one spin axis in the spheres, RD3.17d, the converged state's off-axis
+/// fraction was 1.6e-5).
 #[test]
-#[ignore = "slow: 981 s, 0.41 GB (measured 2026-11-22 with the spheres on the grid's one spin axis, RD3.17d: dE/dz miss 2.0e-7 eV/A; 1189 s with the pointwise |m| in the spheres, 1755 s at load 8; 1059 s on 2026-11-09, and an SCF that never converged between 2026-11-18 and the one spin axis of RD3.17b); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored a_gold_dimer_hse06"]
+#[ignore = "slow: 1858 s, 0.39 GB (measured 2026-11-24 with the grid and the spheres on the noncollinear gradient reduction, RD3.24 NC-3, at load 7 to 11: dE/dz miss 2.35e-7 eV/A; 981 s, 0.41 GB with the spheres on the grid's one spin axis, RD3.17d: miss 2.0e-7 eV/A; 1189 s with the pointwise |m| in the spheres, 1755 s at load 8; 1059 s on 2026-11-09, and an SCF that never converged between 2026-11-18 and the one spin axis of RD3.17b); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored a_gold_dimer_hse06"]
 fn a_gold_dimer_hse06_force_with_spin_orbit_is_the_fixed_density_finite_difference() {
     gold_dimer_force_gate("hse06", 2e-5);
 }
@@ -644,7 +647,8 @@ fn gold_dimer_oracle_sweep(functional: &str) {
 
 /// `tolerance` (eV/A): the ordered 5e-7 for LDA and r2SCAN, met under the two-level oracle
 /// (2.0e-7, 2.1e-7, measured 2026-11-15); 2e-5 for PBE, PBE+rVV10 and HSE06 (misses of 4.4e-7 for
-/// PBE and 2.2e-7 for HSE06, measured 2026-11-22 under this oracle).
+/// PBE and 2.2e-7 for HSE06, measured 2026-11-22 under this oracle; 2.35e-7 for HSE06 on the
+/// noncollinear gradient reduction, 2026-11-24).
 fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
     use mandacaru_core::{models::noncollinear::component, molecular::ScfOptions};
     use paw_molecular_support::dataset;
@@ -672,17 +676,6 @@ fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
         let magnetization = (1..4)
             .map(|a| component(&state.densities[0], m, a).map(|v| v.re).norm())
             .fold(0f64, f64::max);
-        // The scope of the one spin axis of a gradient functional (RD3.17d): the off-axis
-        // fraction f and the relative gap g of the converged state's magnetization.
-        {
-            use mandacaru_core::molecular::spinor_dft::{spin_orbit_term, spinor_response};
-            let h = spin_orbit_term(&base).unwrap();
-            let evaluation = spinor_response(&base, &state.densities[0], functional, h.as_ref());
-            match evaluation.map(|e| e.axis_scope) {
-                Ok(scope) => eprintln!("Au-Be SOC {functional}: one-axis scope {scope:?}"),
-                Err(refusal) => eprintln!("Au-Be SOC {functional}: {refusal}"),
-            }
-        }
         let gradient = base.spinor_gradient(&state).unwrap();
         let so = gradient
             .terms
@@ -767,7 +760,8 @@ fn gold_dimer_force_gate(functional: &str, tolerance: f64) {
 /// (`pbe-sr`, no spin-orbit term) embedded as `diag(D_up, D_dn)` is a stationary spinor state, and
 /// its spinor gradient is the UKS gradient, which `paw_forces_dataset::multi_shell_core_terms`
 /// anchors term by term. LDA: it keeps the local frame, which an embedded collinear state fills
-/// with the unrestricted fields (a gradient functional's one spin axis does too, RD3.17b).
+/// with the unrestricted fields (the noncollinear gradient reduction of a gradient functional
+/// does too, RD3.24).
 #[test]
 #[ignore = "slow: 10 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored an_embedded_collinear"]
 fn an_embedded_collinear_heavy_state_has_the_unrestricted_gradient() {
@@ -2013,11 +2007,12 @@ fn spin_orbit_ghf_and_variational_solver_carry_the_spin_orbit_term() {
 /// bit (the SCF's evaluation and `spinor_gradient_of`'s are one function, `spinor_parts`), it is
 /// Hermitian, the state is stationary, and `dE/de = Re tr(F dD)` along the charge, `m_z`, `m_x` and
 /// `m_y` directions to the step's rounding. Printed, not asserted: the second difference of the
-/// Fock matrix along each direction. PBE's is flat (the molecule's one spin axis, `models::
-/// noncollinear`); HSE06's `m_z` shows a jump within `1e-4` of the state (1e4 at that step, 7 at
-/// 1e-5): the spheres' polarization uses `|m(r)|` of the radial magnetization, which changes sign
-/// ten times inside the gold sphere, so each node is a ridge of that term (RD3.17b, measured, left
-/// as it is: the dimer's SCF does not stall on it).
+/// Fock matrix along each direction. PBE's is flat (the noncollinear gradient reduction, no frame
+/// and no axis); HSE06's `m_z` showed a jump within `1e-4` of the state (1e4 at that step, 7 at
+/// 1e-5) while the spheres' polarization used `|m(r)|` of the radial magnetization, which changes
+/// sign ten times inside the gold sphere, so each node was a ridge of that term (RD3.17b,
+/// measured then; the spheres take the same reduction as the grid since RD3.24 NC-3, not
+/// re-measured here).
 #[test]
 #[ignore = "slow: 299 s, 0.37 GB (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test molecular_spin_orbit -- --ignored --nocapture the_spinor_fock_of_a_screened_hybrid"]
 fn the_spinor_fock_of_a_screened_hybrid_is_hermitian_and_variational() {

@@ -5,7 +5,8 @@ use mandacaru_core::{
         SpatialGrid,
     },
     molecular::{
-        integrals::{Eri, MolecularCorrections, PairCorrection},
+        integrals::{Eri, MolecularCorrections},
+        pair_leaves::PairCorrection,
         transform, MolecularIntegrals,
     },
     quantum::C64,
@@ -69,11 +70,10 @@ fn signed_paw_corrections_stay_separate_from_positive_coulomb_cholesky() {
             external: ctx.allocate(grid.index.points()).unwrap(),
             overlap: DMatrix::zeros(2, 2),
             potential: DMatrix::zeros(2, 2),
-            pairs: Arc::new(PairCorrection {
-                factors: vec![DMatrix::from_row_slice(2, 2, &[1., 0.2, 0.2, -1.])],
-                weights: vec![-4.],
-                memory: ctx.reserve(128).unwrap(),
-            }),
+            pairs: Arc::new(PairCorrection::dense_only(
+                vec![(-4., DMatrix::from_row_slice(2, 2, &[1., 0.2, 0.2, -1.]))],
+                ctx.reserve(128).unwrap(),
+            )),
             charges: vec![1., 1.],
             electrons: 2,
             core_refusal: None,

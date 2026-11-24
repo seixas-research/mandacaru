@@ -12,14 +12,15 @@ class Capability:
     out (``None`` for a classical method, which has no pool). The growing ADAPT methods
     default to ``"ceo"``; every other quantum method keeps ``"fermionic"``, because a
     fixed ansatz (``"vqe"``, ``ansatz="hva"``) and the search methods are built on the
-    fermionic excitations.
+    fermionic excitations. A spinor model (a molecule on a spin-orbit dataset) takes
+    ``"spin-orbit"`` instead, whatever the method: its spin slots are not spins.
     """
 
     quantum: bool; forces: bool; periodic: bool = False; default_pool: str | None = None
     objective: str = "single"; solver: str = "mean-field"; learned: bool = False
 
 METHODS = {
-    "rhf": Capability(False, True), "uhf": Capability(False, True), "ghf": Capability(False, False),
+    "rhf": Capability(False, True), "uhf": Capability(False, True), "ghf": Capability(False, True),
     "dft": Capability(False, True, True),
     "vqe": Capability(True, True, True, "fermionic", "single", "vqe"),
     "adapt-vqe": Capability(True, True, True, "ceo", "single", "adapt"),

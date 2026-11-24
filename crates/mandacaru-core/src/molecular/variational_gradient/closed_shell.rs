@@ -11,10 +11,18 @@
 //! time: the two-body density is a list of structured Coulomb forms ([`super::forms`]) and the
 //! integrals are contracted through the factors ([`super::kernels`]).
 use super::cphf;
-use super::extended_rdms;
+use super::extended::{extended_densities, model_block_doubles};
 use super::forms::{cross_forms, exchange_forms, model_forms, pair_forms, Form, FormSet};
 use super::kernels::{fock_response, Factors};
-use crate::molecular::{integrals::Eri, invalid, response::DEGENERACY_TOLERANCE};
+use super::{eigenframe_residual, require_resolved_cut};
+use crate::molecular::{
+    cholesky_force::{truncation_response, Truncation},
+    double_factorized::DoubleFactorized,
+    integrals::Eri,
+    invalid,
+    local_correlation::Selection as LocalSelection,
+    response::DEGENERACY_TOLERANCE,
+};
 use crate::{Context, Result};
 use nalgebra::{DMatrix, DVector};
 
@@ -79,9 +87,31 @@ pub struct ClosedShellDensities {
     pub energy: f64,
     pub stationarity: f64,
     pub cphf_residual: f64,
+    /// What the truncated double factorization adds to the derivative of the dense Cholesky
+    /// model (`relax_truncated`); `None` for the dense two-body tensor.
+    pub truncation: Option<Truncation>,
 }
 
 pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensities> {
+    relax_truncated(ctx, input, None, None)
+}
+
+/// [`relax`] for a state of a truncated double-factorized model `truncated`: the generalized Fock
+/// block of the active orbitals and the energy are those of the truncated leaves
+/// ([`truncation_response`]), and the pivot-side pieces of the truncated derivative are returned
+/// in [`ClosedShellDensities::truncation`] for the contraction with the grid. A `selection` made
+/// by the local correlation is refused unless its settings are force-grade
+/// ([`super::require_force_grade_domains`], [`super::require_force_grade_truncation`]), before
+/// the generic checks of the natural-orbital frame and energy.
+pub fn relax_truncated(
+    ctx: &Context,
+    input: &ClosedShell<'_>,
+    truncated: Option<&DoubleFactorized>,
+    selection: Option<&LocalSelection>,
+) -> Result<ClosedShellDensities> {
+    if let Some(selection) = selection {
+        super::require_force_grade_domains(selection)?;
+    }
     let eri = input.eri;
     let m = eri.m();
     let o = input.occupied;
@@ -103,10 +133,13 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
     };
     let t_indices: Vec<usize> = input.frozen.iter().chain(input.active).copied().collect();
     let t = t_indices.len();
-    let (one_t, two_t) = extended_rdms(input.frozen.len(), input.active_one, input.active_two)?;
-    // The held objects: the `t^4` densities, the model block `m t^3`, a few `m x m` matrices, the
-    // amplitude-sized arrays and their pair matrices of an MP2 selection (`(o v)^2` each) and the
-    // CPHF Hessian below its size limit (stored, its symmetrized copy and the LU factors).
+    let (one_t, two_t) =
+        extended_densities(input.frozen.len(), input.active_one, input.active_two)?;
+    // The held objects: the model block (`extended::model_block_doubles`: the arrays of its
+    // eigenproblem on the `t (t + 1)/2` symmetric pairs, then the block and the forms, `m t^3`),
+    // a few `m x m` matrices, the amplitude-sized arrays and their pair matrices of an MP2
+    // selection (`(o v)^2` each) and the CPHF Hessian below its size limit (stored, its
+    // symmetrized copy and the LU factors).
     let amplitudes = if input.rotation.is_some() {
         12 * (o * v).pow(2)
     } else {
@@ -119,7 +152,7 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
     };
     let _memory = ctx.reserve(crate::product(&[
         8,
-        2 * t.pow(4) + m * t.pow(3) + amplitudes + hessian + 16 * m * m,
+        model_block_doubles(input.frozen.len(), m, t, 16 * m * m, amplitudes + hessian),
     ])?)?;
     let factors = Factors::new(eri)?;
     // The state's densities in the canonical frame A: gamma^A = R_T gamma R_T^T.
@@ -149,6 +182,24 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
         }
     }
     drop(block);
+    // The truncated leaves change the active-active-active-active part of the generalized Fock
+    // matrix (and so the energy `1/2 rt . f_t`): the frozen and cross blocks keep the exact
+    // factors.
+    let truncation = match truncated {
+        Some(factorized) => {
+            let frozen = input.frozen.len();
+            let active = ct.columns(frozen, input.active.len()).into_owned();
+            let response = truncation_response(ctx, eri, factorized, &active, input.active_two)?;
+            let delta = c.tr_mul(&response.fock);
+            for a in 0..input.active.len() {
+                for r in 0..m {
+                    f_t[(r, frozen + a)] += delta[(r, a)];
+                }
+            }
+            Some(response)
+        }
+        None => None,
+    };
     let fock = &h * &gamma_a + &f_t * rt.transpose();
     let energy =
         input.nuclear + h.component_mul(&gamma_a).sum() + 0.5 * rt.component_mul(&f_t).sum();
@@ -177,6 +228,7 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
     if let Some(rotation) = &input.rotation {
         let n = rotation.occupations;
         let r_full = rotation.matrix;
+        require_resolved_cut(n, &[0..o, o..m], input.frozen, input.active)?;
         // The natural-orbital adjoint: dE = <D-bar, dD> per block (canonical coordinates).
         let q_phi = r_full.transpose() * (&fock - fock.transpose()) * r_full;
         let keep: Vec<usize> = (0..o).filter(|i| !input.frozen.contains(i)).collect();
@@ -251,18 +303,40 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
                 }
             }
         }
-        let off_diagonal = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
+        let in_selector_frame = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
             let k = block.len();
             let rb = DMatrix::from_fn(k, k, |i, j| r_full[(block[i], block[j])]);
             let local =
                 DMatrix::from_fn(k, k, |i, j| density[(block[i] - offset, block[j] - offset)]);
-            let rotated = rb.transpose() * local * rb;
-            (0..k)
-                .flat_map(|i| (0..k).map(move |j| (i, j)))
-                .filter(|(i, j)| i != j)
-                .fold(0f64, |w, (i, j)| w.max(rotated[(i, j)].abs()))
+            rb.transpose() * local * rb
+        };
+        let off_diagonal = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
+            let labels: Vec<f64> = block.iter().map(|&p| n[p]).collect();
+            eigenframe_residual(&in_selector_frame(density, block, offset), &labels)
         };
         let residual = off_diagonal(&dvv, &virtuals, o).max(off_diagonal(&doo, &keep, 0));
+        if let Some(selection) = selection {
+            // Between an active and a deleted natural orbital: what the cut of the selection puts
+            // out of the eigenframe of the canonical densities.
+            let cut = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
+                let rotated = in_selector_frame(density, block, offset);
+                let mut sum = 0.;
+                for (p, &a) in block.iter().enumerate() {
+                    for (q, &b) in block.iter().enumerate() {
+                        if input.active.contains(&a) != input.active.contains(&b) {
+                            sum += rotated[(p, q)].powi(2);
+                        }
+                    }
+                }
+                sum
+            };
+            let norm = (cut(&dvv, &virtuals, o) + cut(&doo, &keep, 0)).sqrt();
+            super::require_force_grade_truncation(
+                selection,
+                rotation.correlation - correlation,
+                norm,
+            )?;
+        }
         if residual > 1e-11 {
             return Err(invalid(format!(
                 "the natural orbitals of the active space do not diagonalize its MP2 densities (off-diagonal \
@@ -446,5 +520,6 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
         energy,
         stationarity,
         cphf_residual,
+        truncation,
     })
 }

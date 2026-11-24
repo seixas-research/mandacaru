@@ -21,6 +21,7 @@ mod meta;
 mod properties;
 mod response;
 pub mod spinor;
+mod two_body;
 mod unrestricted;
 
 pub use gradient::{
@@ -517,7 +518,7 @@ pub fn excitations(
         integrals.require_hartree_fock_core()?;
     }
     integrals.context.run(|| {
-        if reference.method == "ghf" && reference.functional.is_some() {
+        if reference.method == "ghf" {
             return spinor::spinor_excitations(integrals, reference, request);
         }
         if reference.method == "uhf" {

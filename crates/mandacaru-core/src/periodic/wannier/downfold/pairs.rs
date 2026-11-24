@@ -740,6 +740,7 @@ fn coulomb_engine(
             second,
             rows,
             right_side,
+            None,
             &mut values,
         )?;
     }
@@ -757,15 +758,22 @@ fn onsite(
     second: &Pairs,
     rows: &[usize],
     right_side: Right<'_>,
+    tables: Option<&OnsiteTables>,
     values: &mut [C64],
 ) -> Result<()> {
     let diagonal = matches!(right_side, Right::Pairs { diagonal: true });
     let (n1, n2) = (first.n, second.n);
     let (a, b) = (rows.len(), n2 * n2);
-    let p = first.projectors;
-    let (atoms, tensors) = onsite_tensors(ctx, setup, p)?;
+    let built;
+    let (atoms, tensors) = match tables {
+        Some(tables) => tables,
+        None => {
+            built = onsite_tensors(ctx, setup, first.projectors)?;
+            &built
+        }
+    };
     for (own, key) in atoms {
-        let tensor = &tensors[&key];
+        let tensor = &tensors[key];
         let m = own.len();
         for t in 0..cell.cells {
             // left[pq][c][d] = sum_ab conj(a_p,a) a_q,b DeltaW[abcd]
@@ -857,6 +865,7 @@ pub(in crate::periodic) fn onsite_contracted(
     setup: &Setup,
     cell: &Cell,
     pairs: &Pairs,
+    tables: &OnsiteTables,
     rows: &[usize],
     weights: &[Vec<C64>],
     values: &mut [C64],
@@ -869,21 +878,32 @@ pub(in crate::periodic) fn onsite_contracted(
         pairs,
         rows,
         Right::Contracted(weights),
+        Some(tables),
         values,
     )
+}
+
+/// The projectors of every atom that has any and the one-center remainder of each species
+/// ([`onsite_tensors`]), which depend on the setup and the projector layout of `pairs` only: a
+/// caller that contracts the remainder many times builds them once.
+pub(in crate::periodic) type OnsiteTables = (
+    Vec<(Vec<usize>, usize)>,
+    std::collections::BTreeMap<usize, crate::paw::onecenter::Tensor>,
+);
+
+/// The [`OnsiteTables`] of `pairs`.
+pub(in crate::periodic) fn onsite_tables(
+    ctx: &Context,
+    setup: &Setup,
+    pairs: &Pairs,
+) -> Result<OnsiteTables> {
+    onsite_tensors(ctx, setup, pairs.projectors)
 }
 
 /// The projectors (columns of the `p` of the layout) of every atom that has any, with its species,
 /// and the one-center remainder `DeltaW` of each species in the complex harmonics of the layout.
 #[allow(clippy::type_complexity)]
-fn onsite_tensors(
-    ctx: &Context,
-    setup: &Setup,
-    p: usize,
-) -> Result<(
-    Vec<(Vec<usize>, usize)>,
-    std::collections::BTreeMap<usize, crate::paw::onecenter::Tensor>,
-)> {
+fn onsite_tensors(ctx: &Context, setup: &Setup, p: usize) -> Result<OnsiteTables> {
     let owners = setup.projector_atoms();
     let labels = setup.projector_labels();
     let mut cache: std::collections::BTreeMap<usize, crate::paw::onecenter::Tensor> =

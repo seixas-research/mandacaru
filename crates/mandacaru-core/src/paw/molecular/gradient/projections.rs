@@ -178,6 +178,7 @@ pub(super) fn derivatives(
     occupied: &[Occupied],
     projected: &[Vec<DVector<f64>>],
     hf: bool,
+    pair_exchange: bool,
 ) -> Pi {
     let nocc = occupied.len();
     let nch = channels.len();
@@ -240,7 +241,7 @@ pub(super) fn derivatives(
         pi.overlap.push(over);
         pi.coulomb.push(coulomb);
     }
-    if hf {
+    if pair_exchange {
         pi.exchange = exchange_derivatives(setup, channels, moments, occupied, projected, &|s| {
             (
                 setup.species_terms[s].factors.clone(),

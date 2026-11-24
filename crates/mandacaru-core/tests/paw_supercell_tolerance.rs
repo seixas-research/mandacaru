@@ -86,9 +86,11 @@ fn silicon(basis: &str, _mesh: [usize; 3]) -> Arc<mandacaru_core::periodic::setu
 }
 
 /// Si 2 x 1 x 1 at SZ (`m = 16`, 136 pairs): measured against the reference 1e-12 (rank 136),
-/// 1e-6 drops three pairs and moves the RHF energy per cell by 1.3e-7 and the correlation by
-/// 8e-10 Hartree; 1e-5 drops 29 and moves them by 2.5e-5 and 4.6e-7: the energy follows the
-/// tolerance, and the default is exact on this cell.
+/// 1e-6 drops four pairs and moves the RHF energy per cell by +2.69e-7 and the correlation by
+/// -2.17e-9 Hartree; 1e-5 drops 30 and moves them by +2.39e-5 and +5.09e-7: the energy follows
+/// the tolerance, and the default is exact on this cell. (Re-measured 2026-11-23 after the
+/// v26.11.22-23 model changes, `dev_plan/reports/SURFACE_MOVES_2026-11-23.md`; the bounds
+/// below were not changed.)
 #[test]
 fn the_energy_per_cell_follows_the_tolerance_on_silicon_sz() {
     let setup = silicon("SZ", [2, 1, 1]);

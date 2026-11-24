@@ -47,10 +47,10 @@ type SpeciesArrays<'py> = (
 /// Validates the `hubbard_u` option (its JSON text, energies in eV) against the functional and
 /// the precision of the calculation; raises with the reason. Nothing is returned: the text is
 /// read again where it is used, by the same parser. The system is not known yet, so this is the
-/// scope of a molecular SCF, which takes a screened hybrid (so do the molecular force and an
-/// unpolarized crystal's SCF, forces and stress); a hybrid never raises here. The cases it cannot
-/// see (a spinor run, a spin-polarized or symmetry-reduced crystal, the response and the other
-/// consumers) check their own scope where they are built or asked for
+/// scope of a molecular SCF, which takes a screened hybrid (so do the molecular force and a
+/// collinear crystal's SCF, forces and stress); a hybrid never raises here. The cases it cannot
+/// see (a spinor run, the response and the other consumers) check their own scope where they are
+/// built or asked for
 /// (`models::hubbard_request::Use`, `check_crystal_case`).
 #[pyfunction]
 fn hubbard_validate(spec: &str, xc: &str, precision: &str) -> PyResult<()> {

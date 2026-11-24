@@ -60,46 +60,40 @@ pub struct Symmetry {
     harmonics: Vec<Option<Vec<DMatrix<Complex64>>>>,
 }
 
-/// Classifies an operation `r = L W L^-1` against initial collinear axial moments along `+z`:
-/// returns `Some(false)` if unitary `(det R) R` maps `m` onto `m[s(a)]`, `Some(true)` if
-/// anti-unitary `- (det R) R` does, or `None` if neither preserves `(species, moments)`.
+/// Classifies an operation `r = L W L^-1` against the initial axial moment vectors `moments` (one
+/// per atom; a collinear start has them along `+-z`): returns `Some(false)` if unitary `(det R) R`
+/// maps `m_a` onto `m[s(a)]`, `Some(true)` if anti-unitary `- (det R) R` does, or `None` if neither
+/// preserves `(species, moments)`.
 fn classify_magnetic_spinor(
     r: &Matrix3<f64>,
     image: &[usize],
     species: &[u32],
-    moments: &[f64],
+    moments: &[[f64; 3]],
 ) -> Option<bool> {
     const MOMENT_TOL: f64 = 1e-6;
-    const AXIS_TOL: f64 = 1e-6;
     for (a, &b) in image.iter().enumerate() {
         if species[b] != species[a] {
             return None;
         }
     }
-    if moments.iter().all(|m| m.abs() <= MOMENT_TOL) {
-        return None;
-    }
-    let det = r.determinant();
-    let z_image = Vector3::new(r[(0, 2)], r[(1, 2)], r[(2, 2)]) * det;
-    if z_image[0].abs() > AXIS_TOL
-        || z_image[1].abs() > AXIS_TOL
-        || (z_image[2].abs() - 1.).abs() > AXIS_TOL
+    if moments
+        .iter()
+        .all(|m| Vector3::from(*m).norm() <= MOMENT_TOL)
     {
         return None;
     }
-    let sign_unitary = z_image[2].signum();
-    let unitary_ok = image
-        .iter()
-        .enumerate()
-        .all(|(a, &b)| (moments[b] - sign_unitary * moments[a]).abs() <= MOMENT_TOL);
-    if unitary_ok {
+    // The axial image of a moment: `(det R) R m`.
+    let axial = r * r.determinant();
+    let preserves = |sign: f64| {
+        image.iter().enumerate().all(|(a, &b)| {
+            (Vector3::from(moments[b]) - axial * Vector3::from(moments[a]) * sign).norm()
+                <= MOMENT_TOL
+        })
+    };
+    if preserves(1.) {
         return Some(false);
     }
-    let anti_ok = image
-        .iter()
-        .enumerate()
-        .all(|(a, &b)| (moments[b] + sign_unitary * moments[a]).abs() <= MOMENT_TOL);
-    anti_ok.then_some(true)
+    preserves(-1.).then_some(true)
 }
 
 impl Symmetry {
@@ -115,9 +109,9 @@ impl Symmetry {
     }
 
     /// Search the space group of `geometry` and filter it for a magnetic spinor crystal with
-    /// initial collinear `moments` along `z`, classifying each kept operation as unitary
+    /// initial axial `moments` (vectors, one per atom), classifying each kept operation as unitary
     /// (`anti_unitary = false`) or anti-unitary (`T * g`, `anti_unitary = true`).
-    pub fn new_magnetic_spinor(geometry: &Geometry, moments: &[f64]) -> Result<Self> {
+    pub fn new_magnetic_spinor(geometry: &Geometry, moments: &[[f64; 3]]) -> Result<Self> {
         check(geometry)?;
         if moments.len() != geometry.fractional.len() {
             return Err(invalid("moments and atoms must have the same length"));
@@ -138,7 +132,7 @@ impl Symmetry {
     fn build(
         ops: Operations,
         geometry: &Geometry,
-        magnetic_moments: Option<&[f64]>,
+        magnetic_moments: Option<&[[f64; 3]]>,
     ) -> Result<Self> {
         check(geometry)?;
         let n = geometry.fractional.len();

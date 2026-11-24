@@ -61,9 +61,16 @@ is the derivative of the spinor energy.
 Spinor Kohn–Sham fills integer occupations. A nearly degenerate frontier,
 which collinear Kohn–Sham shares fractionally
 ([Occupations](#dft-degenerate-shell)), is therefore not the same state.
-Other methods raise `NotImplementedError` for moment vectors, and so does a
-crystal. A spin-orbit crystal takes collinear moments as the start of its
-noncollinear magnetization.
+Other methods raise `NotImplementedError` for moment vectors. A crystal on a
+spin-orbit dataset (`lda-fr`, `pbe-fr`) takes the same one vector per atom as the
+start of its noncollinear magnetization: its magnetic group keeps the operations
+that map the moment vectors onto themselves (a unitary operation by the axial
+rotation `(det R) R`, an anti-unitary one, time reversal times the operation, by
+`-(det R) R`), and the converged energy does not depend on the start direction. A start with all
+three components nonzero raises `NotImplementedError` under the default `symmetry=True` (the magnetic
+group converges it to a slightly different state, measured 1.7e-6 eV); `symmetry=False` runs it.
+A crystal on a dataset without the spin-orbit term raises `NotImplementedError`
+naming the dataset.
 
 ## Which method
 

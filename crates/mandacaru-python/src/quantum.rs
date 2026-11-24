@@ -1403,6 +1403,11 @@ impl PyQuantumProblem {
     fn num_particles(&self) -> [usize; 2] {
         self.inner.encoding.particles
     }
+    /// Whether the problem is a spinor model: the electron count is the one conserved number.
+    #[getter]
+    fn spinor(&self) -> bool {
+        self.inner.total_number
+    }
     #[getter]
     fn reference_qubits(&self) -> Vec<usize> {
         let n = self.inner.n_qubits();

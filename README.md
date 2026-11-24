@@ -236,7 +236,7 @@ error. It never selects a different calculation.
 **Next steps, ordered by dependency:**
 
 1. Validate the HSE06 energies and gaps against an all-electron reference.
-2. Spinor DFT+U for molecules and crystals, and DFT+U with a hybrid functional.
+2. DFT+U with a hybrid functional on a spinor (spin-orbit) state.
 3. Finish the PAW physics: the nonlinear one-center exchange-correlation term
    and Hartree-Fock frozen-core exchange for a partially filled core subshell.
 4. Complete the quantum methods on crystals: the stress, which raises for

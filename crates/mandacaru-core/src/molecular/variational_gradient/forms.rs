@@ -7,8 +7,8 @@
 //! lambda_k vec(x_k) vec(x_k)^T`. Every piece of the relaxed density has its own structure and
 //! builds its forms without any `r^2 x r^2` matrix:
 //!
-//! * the model block (`t = frozen + active` orbitals): the eigenpairs of the `t^2 x t^2` pair
-//!   matrix, carried to the frame by the rotation of the model orbitals;
+//! * the model block (`t = frozen + active` orbitals): the eigenpairs of its pair matrix on the
+//!   `t (t + 1)/2` symmetric pair vectors, carried to the frame by the rotation of the model orbitals;
 //! * a Fock-type response `sum_pq L_pq [2 (pq|kk) - (pk|kq)]`: one Coulomb cross density (two
 //!   forms, `L +- P`) and one exchange form `(l_c, t_k)` per eigenpair of `L` and occupied
 //!   orbital `k`;
@@ -132,7 +132,8 @@ impl FormSet {
 /// The model block: the eigenpairs of the symmetrized pair matrix of a two-body density
 /// `Gamma_pqrs` over `t` orbitals (`t^4`, row-major; energy `1/2 sum Gamma_pqrs <pq|rs>`), each
 /// eigenvector `x_k` (`t x t`) carried to the frame by `lift` (`r x t`: column `p` is model orbital
-/// `p` in the frame) as the form `(lambda_k, lift x_k, lift)`. The pair matrix is `t^2 x t^2`.
+/// `p` in the frame) as the form `(lambda_k, lift x_k, lift)`. The eigenproblem is the one of the
+/// `t (t + 1)/2` symmetric pair vectors, not of the `t^2` ordered pairs.
 pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>) -> Result<()> {
     if two.len() != t.pow(4) || two.iter().any(|v| !v.is_finite()) || lift.ncols() != t {
         return Err(invalid(
@@ -140,13 +141,19 @@ pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>
         ));
     }
     let at = |p: usize, q: usize, r: usize, s: usize| two[((p * t + q) * t + r) * t + s];
-    let pairs = t * t;
-    // G[(p r), (q s)] = Gamma_pqrs, symmetrized over p <-> r, q <-> s and the two pairs.
-    let raw = DMatrix::from_fn(pairs, pairs, |a, b| {
-        let (p, r, q, s) = (a / t, a % t, b / t, b % t);
+    // G[(p r), (q s)] = Gamma_pqrs, symmetrized over p <-> r, q <-> s and the two pairs, acts on
+    // the symmetric pair vectors only (the antisymmetric ones are its exact null space and carry
+    // no density): its matrix in the orthonormal basis `e_pp`, `(e_pr + e_rp)/sqrt 2` (`p < r`)
+    // is `t (t + 1)/2` square, a quarter of the `t^2 x t^2` matrix, and built in one array.
+    let pairs: Vec<(usize, usize)> = (0..t).flat_map(|p| (p..t).map(move |r| (p, r))).collect();
+    let weight = |(p, r): (usize, usize)| if p == r { 1. } else { std::f64::consts::SQRT_2 };
+    let raw = |(p, r): (usize, usize), (q, s): (usize, usize)| {
         0.25 * (at(p, q, r, s) + at(r, q, p, s) + at(p, s, r, q) + at(r, s, p, q))
+    };
+    let symmetric = DMatrix::from_fn(pairs.len(), pairs.len(), |a, b| {
+        let (row, column) = (pairs[a], pairs[b]);
+        weight(row) * weight(column) * (0.5 * (raw(row, column) + raw(column, row)))
     });
-    let symmetric = (&raw + raw.transpose()) * 0.5;
     // The verified eigensolver: an unverified one can leave the reconstruction off by far more
     // than roundoff, which the force contraction then amplifies.
     let (values, vectors) = crate::math::linalg::real_eigen(symmetric)?;
@@ -156,7 +163,12 @@ pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>
             continue;
         }
         let v = vectors.column(k);
-        let x = DMatrix::from_fn(t, t, |p, r| v[p * t + r]);
+        let mut x = DMatrix::<f64>::zeros(t, t);
+        for (a, &(p, r)) in pairs.iter().enumerate() {
+            let value = v[a] / weight((p, r));
+            x[(p, r)] = value;
+            x[(r, p)] = value;
+        }
         set.push(
             Form {
                 lambda,

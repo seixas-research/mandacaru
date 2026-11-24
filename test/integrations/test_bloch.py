@@ -20,6 +20,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru, _native
 from mandacaru.units import HARTREE_TO_EV
+from mandacaru.utils import parse_output
 
 SLSQP = {"method": "SLSQP", "maxiter": 1000, "tol": 1e-12}
 GAMMA2 = {"size": (2, 1, 1), "gamma": True}
@@ -580,6 +581,58 @@ class TestThePawLcaoSupercell:
         assert (paw[1][0] > 0) == (hao[1][0] > 0)
 
 
+def spin_orbit_chain(method="adapt-vqe", size=(1, 1, 1), **options):
+    """An HCl chain (bond 1.275 A, period 3.7 A) on the fully relativistic LDA set: Cl 3s 3p and
+    H 1s per cell, ten spinors per cell (ten qubits at Gamma)."""
+    atoms = Atoms("ClH", positions=[[0.0, 0.0, 0.0], [1.275, 0.05, 0.0]],
+                  cell=np.diag([3.7, 6.0, 6.0]), pbc=[True, False, False])
+    atoms.calc = Mandacaru(
+        method=method, grid_spacing=0.25, kpts={"size": size, "gamma": True}, trace=False,
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-fr"},
+        **{"crystal_orbitals": "real-space", **options})
+    return atoms
+
+
+class TestTheSpinOrbitPawSupercell:
+    """A quantum method on a spin-orbit crystal: the PAW-LCAO supercell folds the crystal's
+    spin-orbit term and its reference is generalized Hartree-Fock. Its Rust gates (the fold against
+    the crystal's own term at every mesh point, the Born-von Karman identity of the spinor energy,
+    ADAPT-VQE against exact diagonalization, the term against the molecule's) are in
+    ``crates/mandacaru-core/tests/molecular_paw_supercell_spinor.rs``."""
+
+    def test_adapt_vqe_reaches_the_exact_level_of_the_spinor_model(self):
+        """The default pool is ``spin-orbit`` and the model is a spinor one; the energy (Hartree)
+        is the lowest level of the same operator in the total-electron-number sector."""
+        atoms = spin_orbit_chain(convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80)
+        atoms.get_potential_energy()
+        calc = atoms.calc
+        model = calc.result.hamiltonian
+        assert model.spinor and calc._pool == "spin-orbit"
+        exact = exact_per_cell(calc, sum(model.num_particles), 1)
+        assert calc.results["energy"] == pytest.approx(exact, abs=1e-6 * HARTREE_TO_EV)
+
+    def test_the_default_k_space_orbitals_are_refused_by_name(self):
+        atoms = spin_orbit_chain(crystal_orbitals="k-space")
+        with pytest.raises(ValueError, match="real-space"):
+            atoms.get_potential_energy()
+
+    def test_the_analytic_force_is_refused_by_name(self):
+        atoms = spin_orbit_chain()
+        with pytest.raises(NotImplementedError, match="spin-orbit PAW-LCAO supercell"):
+            atoms.get_forces()
+
+    @pytest.mark.parametrize("view, match", [
+        (lambda calc: calc.get_spectral_function(eta=0.1), "spectral function of a spinor model"),
+        (lambda calc: calc.band_structure(path="GX", npoints=3), "no unfolded bands"),
+        (lambda calc: calc.finite_size_correction("mpc"), "spin-free density matrices"),
+    ])
+    def test_the_k_resolved_views_and_finite_size_corrections_are_refused_by_name(self, view, match):
+        atoms = spin_orbit_chain()
+        atoms.get_potential_energy()
+        with pytest.raises(NotImplementedError, match=match):
+            view(atoms.calc)
+
+
 class TestCrystalSymmetryIntegration:
     """Crystal point-/space-group symmetry + CrystalMomentum across VQE, ADAPT-VQE, VASQA, VALSQA,
     HVA, and Z2 tapering."""
@@ -661,3 +714,47 @@ class TestCrystalSymmetryIntegration:
         assert len(dip["allowed"]) == dip["n_valence"] * dip["n_conduction"]
         dip_x = per.dipole_selection_at([0.5, 0.0, 0.0], degeneracy_tol=1e-4)
         assert len(dip_x["allowed_axes"]) == 3
+
+
+class TestTheBasisBlockOfAPawSupercell:
+    """``[BASIS]`` of a PAW-LCAO supercell states what the engine holds (the mesh, the supercell's
+    functions and smallest overlap eigenvalue, the functions per primitive atom) and no recipe: the
+    supercell is built in Rust from the setup request, so no Python recipe was resolved."""
+
+    @staticmethod
+    def h2_chain(**log):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
+                      cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
+        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.3,
+                               kpts=GAMMA2, max_iterations=1, **REAL, **log)
+        return atoms
+
+    @staticmethod
+    def check(block, atoms, mesh, functions):
+        """``functions``: ``(symbol, primitive atoms, functions per atom)`` rows."""
+        report = _native.integrals_report(atoms.calc.integrals)
+        assert block["name"] == "PAW-LCAO"
+        assert block["supercell"].startswith(f"{mesh} (primitive cells: {atoms.calc.n_supercells};")
+        assert int(block["basis_functions"]) == report["n_orbitals"]
+        assert report["n_orbitals"] == atoms.calc.n_supercells * sum(n * m for _, n, m in functions)
+        assert float(block["s_min"]) == pytest.approx(report["overlap_min"], rel=1e-3)
+        assert block["functions"] == [dict(symbol=s, atoms=n, functions_per_atom=m) for s, n, m in functions]
+        assert block["precision"] == "float64"
+        assert not {"family", "size", "zeta_split", "datasets", "orbitals"} & block.keys()
+
+    def test_trace_writes_the_block_of_a_collinear_chain(self, tmp_path, capsys):
+        atoms = self.h2_chain(trace=True)
+        atoms.get_potential_energy()
+        (tmp_path / "trace.log").write_text(capsys.readouterr().out)
+        self.check(parse_output(str(tmp_path / "trace.log"))["basis"], atoms, "2 x 1 x 1", [("H", 2, 1)])
+
+    def test_txt_writes_the_block_of_a_collinear_chain(self, tmp_path):
+        atoms = self.h2_chain(txt=str(tmp_path / "txt.log"))
+        atoms.get_potential_energy()
+        self.check(parse_output(str(tmp_path / "txt.log"))["basis"], atoms, "2 x 1 x 1", [("H", 2, 1)])
+
+    def test_txt_writes_the_block_of_the_spin_orbit_supercell(self, tmp_path):
+        atoms = spin_orbit_chain(max_iterations=1, txt=str(tmp_path / "so.log"))
+        atoms.get_potential_energy()
+        self.check(parse_output(str(tmp_path / "so.log"))["basis"], atoms, "1 x 1 x 1",
+                   [("Cl", 1, 4), ("H", 1, 1)])

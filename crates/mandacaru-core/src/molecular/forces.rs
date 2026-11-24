@@ -29,13 +29,19 @@ impl MolecularIntegrals {
             return super::periodic::paw::mean_field_gradient(self, state);
         }
         if state.method == "ghf" {
-            // A spinor Kohn-Sham state (`spinor_kohn_sham`); spinor Hartree-Fock has no gradient.
-            if state.functional.is_some() && self.corrections.is_some() {
-                return self.spinor_gradient(state);
+            // A spinor Kohn-Sham state (`spinor_kohn_sham`) or a spinor Hartree-Fock state.
+            if self.corrections.is_none() {
+                return Err(crate::Error::Unsupported(
+                    "spinor forces need a PAW-LCAO molecule: the all-electron generalized Hartree-Fock gradient is not implemented"
+                        .into(),
+                ));
             }
-            return Err(invalid(
-                "native spinor Hartree-Fock gradients are not implemented",
-            ));
+            state.require_determinant("the spinor force")?;
+            return if state.functional.is_some() {
+                self.spinor_gradient(state)
+            } else {
+                self.spinor_hartree_fock_gradient(state)
+            };
         }
         if self.corrections.is_some() {
             return self.paw_gradient(state);

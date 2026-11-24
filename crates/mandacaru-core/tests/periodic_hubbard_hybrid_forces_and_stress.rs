@@ -1,6 +1,8 @@
 //! The analytic force and stress of a crystal on a screened hybrid with DFT+U,
 //! `E = E_HSE06[D] + E_U[n(D)]` (the design of `dev_plan/DFTU_CRPA_PLAN.md` 6.5 and 6.6),
-//! unpolarized, on the whole mesh and on its time-reversal half. The crystal is the skew CuH cell
+//! unpolarized, on the whole mesh and on its time-reversal half (the mesh the space group reduces
+//! is `periodic_hubbard_hybrid_reduced_mesh.rs`, the spin-polarized and antiferromagnetic cells
+//! `periodic_hubbard_hybrid_polarized.rs`). The crystal is the skew CuH cell
 //! on `pbe-sr` with a Cu 3d shell (`periodic_hubbard_hybrid_support`); only energy differences
 //! and derivatives are asserted, never an absolute Cu HSE06 energy.
 //!
@@ -25,7 +27,7 @@
 //! * `U = 0` is plain HSE06 in every force term and in the nine stress entries, to the last bit;
 //! * the time-reversal half of a mesh gives the whole mesh's force and stress, and follows the
 //!   reconverged differences at the k-points that are not Gamma;
-//! * the scope: the crystals the lift leaves out refuse by name.
+//! * the scope: every collinear crystal is taken and a spinor refuses by name.
 //!
 //! Needs `MANDACARU_PAW_PATH`. Each slow test is run alone: `MANDACARU_PAW_PATH=... cargo test
 //! --profile release-test -p mandacaru-core --test periodic_hubbard_hybrid_forces_and_stress --
@@ -657,38 +659,38 @@ fn names(messages: (String, String), cause: &str) {
 }
 
 #[test]
-#[ignore = "slow: 20 s (measured 2026-11-22); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hubbard_hybrid_forces_and_stress -- --ignored --exact the_force_and_the_stress_refuse_by_name_the_crystals_the_lift_leaves_out"]
-fn the_force_and_the_stress_refuse_by_name_the_crystals_the_lift_leaves_out() {
+#[ignore = "slow: 20 s (measured 2026-11-22); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hubbard_hybrid_forces_and_stress -- --ignored --exact the_force_and_the_stress_take_every_collinear_crystal_and_refuse_a_spinor_by_name"]
+fn the_force_and_the_stress_take_every_collinear_crystal_and_refuse_a_spinor_by_name() {
     let ctx = context();
-    // The gated crystal: one unpolarized block, the whole mesh and its time-reversal half.
+    // The gated crystals: the whole mesh, its time-reversal half and the mesh the space group
+    // reduces (the axial cell keeps C4v on a 2 x 2 x 1 mesh).
     for mesh in [Mesh::Gamma, Mesh::Reduced] {
         let (_, c) = build(&ctx, &skew_cuh(mesh), Some(CU_D));
         scf::refuse(&c).unwrap();
         stress_refuse(&c).unwrap();
     }
+    let (_, reduced) = build_on(&ctx, &axial_cuh(), "hse06", Some(CU_D), [2, 2, 1]);
+    assert!(reduced.permutations.len() > 1 && reduced.points.len() > 1);
+    scf::refuse(&reduced).unwrap();
+    stress_refuse(&reduced).unwrap();
     let (_, mut c) = build(&ctx, &skew_cuh(Mesh::Gamma), Some(CU_D));
-    // Two spin channels and a spinor, edited onto a crystal that carries the table.
-    c.spins = 2;
-    names(refused(&c), "two spin channels");
-    c.spins = 1;
-    c.spinor = true;
-    names(refused(&c), "spinor");
-    c.spinor = false;
-    // An inert table is the plain hybrid, which has its own scope: two spin channels pass.
-    let table = c.hubbard.clone().unwrap();
-    let mut inert = table.clone();
-    inert.set_interaction(0., 0.).unwrap();
-    c.hubbard = Some(inert);
+    // Two spin channels, edited onto a crystal that carries the table: in scope. A spinor is
+    // refused by name.
     c.spins = 2;
     scf::refuse(&c).unwrap();
     stress_refuse(&c).unwrap();
     c.spins = 1;
-    c.hubbard = Some(table);
-    // A mesh the space group reduces beyond time reversal: the axial cell on PBE keeps C4v on a
-    // 2 x 2 x 1 mesh; with its functional edited to the hybrid it is refused by name.
-    let (_, mut reduced) = build_on(&ctx, &axial_cuh(), "pbe", Some(CU_D), [2, 2, 1]);
-    assert!(reduced.permutations.len() > 1 && reduced.points.len() > 1);
-    scf::refuse(&reduced).expect("the semilocal reduced mesh is differentiated");
-    reduced.functional = "hse06".into();
-    names(refused(&reduced), "beyond time reversal");
+    c.spinor = true;
+    names(refused(&c), "spinor");
+    c.spinor = false;
+    // An inert table is the plain hybrid, which has its own scope: a spinor passes the +U scope.
+    let mut inert = c.hubbard.clone().unwrap();
+    inert.set_interaction(0., 0.).unwrap();
+    c.hubbard = Some(inert);
+    c.spinor = true;
+    assert!(scf::require_hubbard_hybrid_scope(
+        &c,
+        mandacaru_core::models::hubbard_request::Use::CrystalForce
+    )
+    .is_ok());
 }

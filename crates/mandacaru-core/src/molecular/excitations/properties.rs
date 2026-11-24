@@ -4,6 +4,7 @@ use super::{
     invalid, response::Response, unrestricted::Unrestricted, Channel, Excitations, Request, Solved,
     Spin, Transition,
 };
+use crate::molecular::pair_leaves::PairFactor;
 use crate::{
     math::linalg::real_eigen,
     molecular::{
@@ -50,18 +51,17 @@ pub(super) fn assemble(
         &integrals.corrections,
     ) {
         (Some(setup), true, Some(corrections)) => {
-            let count = setup.one_center_factor_count();
             let pairs = &corrections.pairs;
-            if count > pairs.factors.len() {
+            if setup.one_center_factor_count() != pairs.centered_count() {
                 return Err(invalid(
                     "PAW one-center factors disagree with the pair corrections",
                 ));
             }
+            let (co, cv) = (co.into_owned(), cv.into_owned());
             Some(
-                pairs.factors[..count]
-                    .iter()
-                    .zip(&pairs.weights[..count])
-                    .map(|(b, &w)| (w, co.transpose() * b * cv))
+                pairs
+                    .centered()
+                    .map(|(w, b)| (w, b.block(&co, &cv)))
                     .collect::<Vec<_>>(),
             )
         }
@@ -293,6 +293,11 @@ pub(super) fn assemble_unrestricted(
         let c = operator.orbitals(spin);
         c.columns(0, o).transpose() * m * c.columns(o, v)
     };
+    let leaf_blocks = |leaf: PairFactor<'_>, spin: usize| {
+        let (o, v) = operator.channel(spin);
+        let c = operator.orbitals(spin);
+        leaf.block(&c.columns(0, o).into_owned(), &c.columns(o, v).into_owned())
+    };
     let r = position_integrals(integrals, [0.; 3])?;
     let g = gradient_integrals(integrals)?;
     let dipoles: [[DMatrix<f64>; 3]; 2] =
@@ -305,18 +310,16 @@ pub(super) fn assemble_unrestricted(
         &integrals.corrections,
     ) {
         (Some(setup), true, Some(corrections)) => {
-            let count = setup.one_center_factor_count();
             let pairs = &corrections.pairs;
-            if count > pairs.factors.len() {
+            if setup.one_center_factor_count() != pairs.centered_count() {
                 return Err(invalid(
                     "PAW one-center factors disagree with the pair corrections",
                 ));
             }
             Some(
-                pairs.factors[..count]
-                    .iter()
-                    .zip(&pairs.weights[..count])
-                    .map(|(b, &w)| (w, [blocks(b, 0), blocks(b, 1)]))
+                pairs
+                    .centered()
+                    .map(|(w, b)| (w, [leaf_blocks(b, 0), leaf_blocks(b, 1)]))
                     .collect::<Vec<_>>(),
             )
         }

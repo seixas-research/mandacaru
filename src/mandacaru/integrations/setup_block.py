@@ -86,7 +86,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
         [bool(p) for p in atoms.pbc], True)
     for i, symbol in enumerate(symbols):
         species_idx = unique_species.index(symbol)
-        m = float(moments[i]) if hasattr(moments, "__getitem__") else 0.0
+        m = moments[i].tolist() if hasattr(moments, "__getitem__") else 0.0
         atoms_spec.append({
             'species': species_idx,
             'symbol': symbol,

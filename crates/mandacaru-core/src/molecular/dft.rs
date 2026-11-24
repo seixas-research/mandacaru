@@ -833,28 +833,27 @@ fn evaluate_with_options(
             .map(|(r, v)| (r * v).re)
             .sum::<f64>()
         * dv;
+    // The charge matrix `sum_s D_s` (a restricted `D` stands for two equal spins) is what the
+    // one-body energy and every pair leaf contract. It is formed once and contracted once, so a
+    // restricted evaluation of `(D_up + D_dn) / 2` and a two-spin evaluation of `(D_up, D_dn)` sum
+    // the same numbers in the same order (a leaf's moment cancels to 1e-13 of its terms, and the
+    // spinor functionals' restricted evaluation of the charge met the unrestricted one at 50 ulp
+    // of the total through the two orders). Scaling by two is exact, so a restricted state is
+    // bit for bit what it was.
+    let mut charge = Matrix::zeros(m, m);
+    for density in d {
+        charge += density;
+    }
+    if d.len() == 1 {
+        charge *= C64::new(2., 0.);
+    }
     let mut augmentation = Matrix::zeros(m, m);
     if let Some(paw) = paw {
-        for (factor, weight) in paw.pairs.factors.iter().zip(&paw.pairs.weights) {
-            let moment = d
-                .iter()
-                .map(|density| {
-                    (0..m)
-                        .map(|a| {
-                            (0..m)
-                                .map(|b| density[(a, b)].re * factor[(b, a)])
-                                .sum::<f64>()
-                        })
-                        .sum::<f64>()
-                })
-                .sum::<f64>()
-                * if d.len() == 1 { 2. } else { 1. };
+        let real = charge.map(|z| z.re);
+        for (weight, factor) in paw.pairs.iter() {
+            let moment = factor.trace_with(&real);
             eh += 0.5 * weight * moment * moment;
-            for a in 0..m {
-                for b in 0..m {
-                    augmentation[(a, b)] += weight * moment * factor[(a, b)];
-                }
-            }
+            factor.add_scaled(&mut augmentation, C64::new(weight * moment, 0.));
         }
     }
     let mut f = vec![];
@@ -1032,8 +1031,7 @@ fn evaluate_with_options(
             exact_energy -= screening.fraction * energy;
         }
     }
-    let eone =
-        d.iter().map(|d| (d * h).trace().re).sum::<f64>() * if d.len() == 1 { 2. } else { 1. };
+    let eone = (&charge * h).trace().re;
     let hubbard_energy = hubbard_eval
         .as_ref()
         .map(|(e, _, _)| *e)
@@ -1082,8 +1080,6 @@ pub(super) struct Screening {
     pub(super) constant: f64,
     /// The spin dependence of the spheres' semilocal exchange (PAW-LCAO only).
     pub(super) spin: Option<crate::paw::molecular::SpinTerms>,
-    /// How many correction factors of `eri` are the one-center tensor.
-    pub(super) one_center_factors: usize,
 }
 impl MolecularIntegrals {
     /// Refuses the `hubbard_u` request of these integrals, if there is one, when the consumer
@@ -1143,7 +1139,6 @@ impl MolecularIntegrals {
                 one_body: None,
                 constant: 0.,
                 spin: None,
-                one_center_factors: 0,
             }));
         };
         let setup = self.paw_setup.as_ref().ok_or_else(|| {
@@ -1160,7 +1155,6 @@ impl MolecularIntegrals {
             one_body: Some(screened.one_body),
             constant: screened.constant,
             spin: Some(screened.spin),
-            one_center_factors: screened.one_center_factors,
         }))
     }
 }
@@ -1371,7 +1365,7 @@ impl MolecularIntegrals {
         smearing: &str,
         width: f64,
     ) -> Result<MeanField> {
-        if self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit()) {
+        if self.has_spin_orbit() {
             return Err(crate::Error::Unsupported(
                 "a molecule with spin-orbit datasets needs spinor Kohn-Sham (spinor_kohn_sham); \
                  restricted and unrestricted Kohn-Sham cannot carry the spin-orbit term"
@@ -1452,7 +1446,7 @@ impl MolecularIntegrals {
         width: Option<f64>,
         options: &ScfOptions,
     ) -> Result<MeanField> {
-        if self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit()) {
+        if self.has_spin_orbit() {
             return Err(crate::Error::Unsupported(
                 "a molecule with spin-orbit datasets uses spinor_kohn_sham_shifted".into(),
             ));
@@ -1470,7 +1464,9 @@ impl MolecularIntegrals {
         let m = self.m();
         if let Some(s) = shifts {
             if s.len() != channels || s.iter().any(|mat| mat.shape() != (m, m)) {
-                return Err(invalid("shift operators must match spin channels and AO size"));
+                return Err(invalid(
+                    "shift operators must match spin channels and AO size",
+                ));
             }
         }
         let w = width
@@ -1483,7 +1479,10 @@ impl MolecularIntegrals {
             options,
             "fermi-dirac",
             w,
-            Some((ground_state.coefficients.clone(), ground_state.energies.clone())),
+            Some((
+                ground_state.coefficients.clone(),
+                ground_state.energies.clone(),
+            )),
             shifts,
         )
     }
@@ -1795,7 +1794,8 @@ mod tests {
     use crate::{math::SpatialGrid, Context, Geometry, LengthUnit};
     #[test]
     fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
-        use crate::molecular::integrals::{MolecularCorrections, PairCorrection, PawKohnSham};
+        use crate::molecular::integrals::{MolecularCorrections, PawKohnSham};
+        use crate::molecular::pair_leaves::PairCorrection;
         use std::sync::Arc;
         let ctx = Context::new(Some(1), 64 << 20).unwrap();
         {
@@ -1842,18 +1842,13 @@ mod tests {
                 projections: None,
                 electrostatic: None,
                 ionic: None,
-                pairs: Arc::new(PairCorrection {
-                    factors: vec![],
-                    weights: vec![],
-                    memory: ctx.reserve(0).unwrap(),
-                }),
+                pairs: Arc::new(PairCorrection::dense_only(vec![], ctx.reserve(0).unwrap())),
                 dft: Some(PawKohnSham {
                     one: one.clone(),
-                    pairs: PairCorrection {
-                        factors: vec![DMatrix::from_row_slice(m, m, &[0.2, 0.1, 0.1, -0.3])],
-                        weights: vec![-0.4],
-                        memory: ctx.reserve(32).unwrap(),
-                    },
+                    pairs: PairCorrection::dense_only(
+                        vec![(-0.4, DMatrix::from_row_slice(m, m, &[0.2, 0.1, 0.1, -0.3]))],
+                        ctx.reserve(32).unwrap(),
+                    ),
                     core,
                     core_tau: tau,
                     constant: 0.17,

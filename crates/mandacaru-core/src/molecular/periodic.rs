@@ -793,8 +793,10 @@ pub fn mean_field_bands(
         invalid("bands on the primitive cell need a periodic supercell calculation")
     })?;
     if mean_field.method == "ghf" {
-        return Err(invalid(
-            "unfolded bands are defined for RHF and UHF references",
+        return Err(crate::Error::Unsupported(
+            "unfolded bands are defined for RHF and UHF references: the generalized (spinor) \
+             reference of a spin-orbit crystal has no unfolded bands yet"
+                .into(),
         ));
     }
     let m = integrals.m();
@@ -850,10 +852,16 @@ pub fn bloch_spectral(
     let supercell = integrals.supercell.as_ref().ok_or_else(|| {
         invalid("a spectral function on the Brillouin zone needs a periodic supercell calculation")
     })?;
+    if model.spinor {
+        return Err(crate::Error::Unsupported(
+            "the spectral function of a spinor model (a spin-orbit crystal) is not implemented: \
+             its N +- 1 sectors are built over the collinear orbitals"
+                .into(),
+        ));
+    }
     let m = integrals.m();
     let full: Vec<usize> = (0..m).collect();
-    if model.spinor
-        || model.m != m
+    if model.m != m
         || !model.frozen_indices.is_empty()
         || model.orbital_rotation.is_some()
         || model.orbital_indices != full
@@ -1027,7 +1035,8 @@ impl super::MeanField {
 
         if !matches!(self.method.as_str(), "rhf" | "uhf") {
             return Err(invalid(
-                "crystal_orbitals='k-space' requires a collinear (rhf or uhf) periodic reference",
+                "crystal_orbitals='k-space' requires a collinear (rhf or uhf) periodic reference: a \
+                 spin-orbit crystal (a spinor reference) takes crystal_orbitals='real-space'",
             ));
         }
         integrals.require_hartree_fock_core()?;
@@ -1337,7 +1346,8 @@ impl super::MeanField {
                 transform::Model::new(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
-                let factorized = DoubleFactorized::from_eri(ctx, &eri, &c_active, truncation, None)?;
+                let factorized =
+                    DoubleFactorized::from_eri(ctx, &eri, &c_active, truncation, None)?;
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };

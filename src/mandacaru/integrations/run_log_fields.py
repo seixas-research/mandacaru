@@ -59,9 +59,15 @@ def two_body_text(driver, result=None):
         return f"{text}, not built"
     kept = model.two_body_report
     bound = _native.energy_from_hartree(float(kept["error_bound_ha"]), unit)
-    return (f"{text}, {kept['kept']} of {kept['eigenpairs']} eigenpairs in {kept['leaves']} "
+    text = (f"{text}, {kept['kept']} of {kept['eigenpairs']} eigenpairs in {kept['leaves']} "
             f"of {kept['candidates']} leaves ({kept['stored_numbers']} numbers), "
             f"energy change bound {bound:.3e} {unit}")
+    if "truncation_gap" in kept:
+        text += f"; smallest kept/dropped eigenvalue gap {kept['truncation_gap']:.3e} (leaf {kept['truncation_gap_leaf']})"
+    if "crossing_distance_bohr" in kept:
+        distance = _native.to_user_units(kept["crossing_distance_bohr"], "length", driver._atomic_units)
+        text += f", crossing of that leaf {distance:.3e} {'Bohr' if driver._atomic_units else 'Angstrom'} away"
+    return text
 
 
 def loaded_two_body_text(driver):

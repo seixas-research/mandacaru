@@ -26,7 +26,7 @@ def atoms_from_geometry(geometry):
         cell=to_angstrom(native.cell_bohr),
         pbc=native.pbc,
     )
-    atoms.set_initial_magnetic_moments(geometry.magnetic_moments)
+    atoms.set_initial_magnetic_moments(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors)
     return atoms
 
 

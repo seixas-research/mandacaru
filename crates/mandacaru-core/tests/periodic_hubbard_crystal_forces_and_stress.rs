@@ -90,9 +90,10 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     data.crystal.hubbard.as_mut().unwrap().form = Form::Dudarev;
     data.crystal.spinor = false;
 
-    // 4. A hybrid crystal with its PAW spheres and an active table is ACCEPTED when it is the
-    //    unpolarized scalar one the hybrid arm of the scope covers (its numbers are gated in
-    //    `periodic_hubbard_hybrid_forces_and_stress.rs`) ...
+    // 4. A hybrid crystal with its PAW spheres and an active table is ACCEPTED when it is a scalar
+    //    collinear one, the case the hybrid arm of the scope covers (its numbers are gated in
+    //    `periodic_hubbard_hybrid_forces_and_stress.rs`, `periodic_hubbard_hybrid_reduced_mesh.rs`
+    //    and `periodic_hubbard_hybrid_polarized.rs`) ...
     let mut hybrid = Data::load("lih_hse06");
     hybrid.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
@@ -101,7 +102,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     assert!(hybrid.crystal.hubbard_hook().is_some());
     scf::refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's forces must be accepted");
     stress_refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's stress must be accepted");
-    // ... and the crystals that arm leaves out are refused by name, forces and stress alike.
+    // ... and the crystal that arm leaves out (a spinor) is refused by name, forces and stress
+    // alike. Two spin channels are accepted.
     let named = |crystal: &mandacaru_core::periodic::Crystal, cause: &str| {
         for error in [
             scf::refuse(crystal).expect_err("must be refused"),
@@ -115,7 +117,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
         }
     };
     hybrid.crystal.spins = 2;
-    named(&hybrid.crystal, "two spin channels");
+    scf::refuse(&hybrid.crystal).expect("two spin channels are in scope");
+    stress_refuse(&hybrid.crystal).expect("two spin channels are in scope");
     hybrid.crystal.spins = 1;
     hybrid.crystal.spinor = true;
     named(&hybrid.crystal, Use::Spinor.name());

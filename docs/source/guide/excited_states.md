@@ -516,7 +516,13 @@ and the ground-state reference's moment from `get_dipole_moment()`
 ([the dipole moment](#charges-dipole)).
 
 An energy alone needs only the excitation solve. The gradient is computed the first
-time forces are requested, and costs several times that solve.
+time forces are requested, and costs several times that solve. On a Hartree–Fock
+reference (CIS, TDHF) its two-body density is held as Coulomb forms, about
+$15 M^3$ bytes for $M$ basis functions (807 MB at $M = 384$ on a synthetic worst case),
+and not as an $M^4$ tensor ([memory](#scalability-force-memory)); the Kohn–Sham
+gradients never formed it. Measured in fresh processes on H₄ and LiH, the force run
+peaks at 1.15 and 1.20 times the energy run's for Hartree–Fock and at 1.05 and 1.06
+for Kohn–Sham (LDA); larger systems were not measured.
 
 **The references that have it.** The reference is a molecule on a PAW-LCAO basis:
 

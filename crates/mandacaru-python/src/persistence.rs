@@ -14,6 +14,11 @@ impl PySnapshot {
     fn json(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| self.inner.text()).map_err(error)
     }
+    /// Whether the snapshot records a spinor model (`problem` then builds a spinor problem).
+    #[getter]
+    fn spinor(&self) -> bool {
+        self.inner.spinor()
+    }
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         py.detach(|| self.inner.save(Path::new(path)))
             .map_err(error)
@@ -70,7 +75,7 @@ impl PySnapshot {
             })
             .map_err(error)?
             .with_precision(precision);
-        if pool != "fermionic" {
+        if pool != inner.pool_name {
             py.detach(|| inner.use_pool(pool, include_singles))
                 .map_err(error)?;
         }

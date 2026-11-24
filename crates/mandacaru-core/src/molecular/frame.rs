@@ -669,6 +669,9 @@ impl MeanField {
     /// that rotation ([`frame_response`]), gated on linear H3 UHF against the production finite
     /// difference (`tests/frame_force_gap.rs`, under 0.1 meV/A; 20.1 meV/A without it).
     pub(super) fn fix_frame(&mut self, integrals: &MolecularIntegrals) -> Result<()> {
+        if self.method == "ghf" {
+            return self.fix_kramers_frame();
+        }
         if !self.frame_covered(integrals) {
             return Ok(());
         }

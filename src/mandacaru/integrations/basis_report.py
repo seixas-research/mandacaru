@@ -17,6 +17,7 @@ reported from the specification the native engine received.
 import os
 from collections import Counter
 
+from .. import _native
 from ..units import from_hartree, to_angstrom
 
 #: The ``source`` of a dataset generated in the session rather than read.
@@ -32,17 +33,11 @@ def _option_text(value):
 
 def _functions(driver, symbols):
     """``basis_functions``, ``s_min`` and the ``functions`` table, from the native report."""
-    from .. import _native
-
     report = _native.integrals_report(driver.integrals)
-    owners = report["atom_of_orbital"]
-    per_atom = Counter(owners)
-    per_element = {}
-    for index, symbol in enumerate(symbols):
-        per_element.setdefault(symbol, per_atom[index])
+    per_atom = Counter(report["atom_of_orbital"])
     rows = [("symbol", "atoms", "functions_per_atom")]
-    rows += [(symbol, symbols.count(symbol), count) for symbol, count in per_element.items()]
-    return len(owners), f"{report['overlap_min']:.3e}", rows
+    rows += [(s, symbols.count(s), per_atom[symbols.index(s)]) for s in dict.fromkeys(symbols)]
+    return report["n_orbitals"], f"{report['overlap_min']:.3e}", rows
 
 
 def _zeta_text(options):
@@ -80,10 +75,8 @@ def _dataset_fields(driver, species, fields):
     """The functional and the folder the datasets were read from."""
     functionals = sorted({str(getattr(species[s], "xc", "lda")).upper() for s in species})
     # The one-center terms differ by method (guide/pseudopotentials.md).
-    if driver.method == "dft":
-        terms = ("the dataset's frozen one-center Hartree and exchange-correlation terms")
-    else:
-        terms = "the exact one-center Coulomb tensor and the frozen core's exchange"
+    terms = ("the dataset's frozen one-center Hartree and exchange-correlation terms" if driver.method == "dft"
+             else "the exact one-center Coulomb tensor and the frozen core's exchange")
     fields["dataset_xc"] = f"{', '.join(functionals)} (atomic reference; {terms})"
     sources = [str(getattr(species[s], "source", IN_MEMORY)) for s in species]
     folders = list(dict.fromkeys(os.path.dirname(source) for source in sources
@@ -210,13 +203,19 @@ def basis_report(driver, geometry):
         spec = driver._basis_spec
         name = driver.basis if isinstance(driver.basis, str) else driver.basis.get("name", "per_element")
         fields["name"] = "per-element" if name == "per_element" else str(name)
-        if spec is None:
+        # A quantum method on a crystal solves a supercell the engine builds from the setup request:
+        # no recipe is resolved in Python, so a PAW-LCAO supercell states only what the engine holds.
+        supercell = driver.capabilities.quantum and any(geometry.pbc)
+        if spec is None and not supercell:
             tables.update(_paw(driver, symbols, fields))
-        else:
+        elif spec is not None:
             fields["family"] = "all-electron"
-            options = {key: value for key, value in spec.items() if key != "name"}
-            if options:
+            if options := {key: value for key, value in spec.items() if key != "name"}:
                 fields["options"] = _option_text(options)
+        if supercell:
+            cells = _native.bloch_supercell(driver.integrals)
+            fields["supercell"] = (f"{' x '.join(str(n) for n in cells['mesh'])} (primitive cells: {cells['n_cells']}; "
+                                   "basis_functions and s_min are the supercell's, functions are per primitive cell)")
         fields["basis_functions"], fields["s_min"], rows = _functions(driver, symbols)
         tables["functions"] = rows
     # The one owner of the storage precision: no other block repeats it.

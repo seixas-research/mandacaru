@@ -214,8 +214,26 @@ fn parity_with(
                 None,
             )
             .unwrap();
-        let theta: Vec<f64> = solved
-            .parameters
+        // The solver's last point, continued to a force-grade gradient when it stopped loosely
+        // (`lagrangian::Polishing`): the oracle differentiates the state it is given, so it gets
+        // the polished state the analytic force is taken at.
+        let optimum = problem
+            .polish(
+                &Ansatz {
+                    indices: &solved.indices,
+                    parameters: &solved.parameters,
+                    product_form: true,
+                },
+                problem
+                    .prepare_state(&solved.indices, &solved.parameters, true)
+                    .unwrap()
+                    .complex128()
+                    .unwrap(),
+                &Default::default(),
+            )
+            .unwrap()
+            .map_or_else(|| solved.parameters.clone(), |p| p.parameters);
+        let theta: Vec<f64> = optimum
             .iter()
             .enumerate()
             .map(|(k, t)| t + shift * ((k + 1) as f64).cos())
@@ -306,8 +324,147 @@ fn h4_analytic_forces_match_the_oracle_for_mp2_frozen_and_energy_active_spaces()
         Some(r#"{"orbitals": 5, "method": "mp2", "frozen": [0]}"#),
         0.02,
     );
+    // The second sub-case stopped at `|g| = 5.7e-10` on the arithmetic the tree ships and at
+    // `6.6e-8` (39 parameters, the last growth steps ended on their iteration budget, lowest
+    // Hessian eigenvalue -1.2e-8 against a noise cutoff of 1.5e-9) when the integrals differ in
+    // the last digit: the same state was refused or accepted. Both now go through the
+    // force-grade polish (`lagrangian::Polishing`), which continues the solver's optimizer to
+    // `|g|` below 1e-11: the forces of the two arithmetics agree to 1e-10 Ha/Bohr (the polish
+    // lowers the loose stop by 4.5e-12 Ha and moves it 0.019 rad), where a force taken at the
+    // loose stop with the Z vector of its own Hessian differed by 2e-6 Ha/Bohr.
     parity(&H4, [2, 2], Some(r#"{"orbitals": 6, "method": "mp2"}"#), 0.);
     parity(&H4, [2, 2], Some(r#"{"orbitals": 5}"#), 0.);
+}
+
+/// A state the solver left loosely converged (a short optimizer budget from a displaced start,
+/// the stop the ADAPT growth steps of the 6-orbital H4 case end on) is refused without the polish
+/// when its Hessian has a negative curvature beyond the noise cutoff, and with it is continued to
+/// a stationary state of lower energy that the Lagrangian correction accepts.
+#[test]
+fn a_loosely_stopped_h4_state_is_polished_to_a_stationary_one_before_its_force() {
+    use mandacaru_core::quantum::{
+        lagrangian::{Ansatz, Options, Polishing, Residual},
+        optimizer,
+    };
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base = integrals(&ctx, &H4, "lda");
+        let state = solve(&base, Method::Hf("rhf"), [2, 2]);
+        let model = std::sync::Arc::new(
+            state
+                .active_model(&base, r#"{"orbitals": 6, "method": "mp2"}"#)
+                .unwrap(),
+        );
+        let problem = model
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let solved = problem
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let objective = |theta: &[f64]| {
+            let at = problem.evaluate(&solved.indices, theta, true)?;
+            Ok((at.energy, at.gradient))
+        };
+        let off = Options {
+            polish: None,
+            ..Default::default()
+        };
+        let (mut in_band, mut refused) = (0, 0);
+        for budget in [60usize, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160] {
+            let start: Vec<f64> = solved
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(k, t)| t + 0.05 * ((k + 1) as f64).cos())
+                .collect();
+            let stop = optimizer::minimize(
+                &ctx,
+                &start,
+                &optimizer::Options {
+                    tolerance: Some(1e-9),
+                    max_iterations: budget,
+                    ..Default::default()
+                },
+                objective,
+            )
+            .unwrap();
+            let ansatz = Ansatz {
+                indices: &solved.indices,
+                parameters: &stop.parameters,
+                product_form: true,
+            };
+            let held = problem
+                .prepare_state(&solved.indices, &stop.parameters, true)
+                .unwrap();
+            let held = held.complex128().unwrap();
+            // The ceiling of the polish band is raised so that every short budget qualifies; the
+            // default (1e-6) is the production band.
+            let defaults = Options {
+                polish: Some(Polishing {
+                    ceiling: 1e-4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let Some(polished) = problem.polish(&ansatz, held, &defaults).unwrap() else {
+                continue; // stationary already, or off the optimum on purpose (above the ceiling)
+            };
+            in_band += 1;
+            let report = &polished.report;
+            println!(
+                "budget {budget}: |g| {:.3e} -> {:.3e} (largest {:.3e}), dE {:.3e}, moved {:.3e}, {} steps, {}",
+                report.gradient_before,
+                report.gradient_after,
+                report.max_gradient_after,
+                report.energy_change,
+                report.distance,
+                report.steps,
+                report.message
+            );
+            assert!(report.converged, "{}", report.message);
+            assert!(report.max_gradient_after <= 1e-11);
+            assert!(
+                report.energy_change <= 1e-13,
+                "{:.3e}",
+                report.energy_change
+            );
+            let polished_ansatz = Ansatz {
+                parameters: &polished.parameters,
+                ..ansatz
+            };
+            let residual = problem
+                .lagrangian(
+                    &polished_ansatz,
+                    polished.state.complex128().unwrap(),
+                    &defaults,
+                )
+                .unwrap();
+            assert!(
+                matches!(residual, Residual::Stationary { .. }),
+                "|g| {:.3e}",
+                residual.gradient_norm()
+            );
+            if let Err(error) = problem.lagrangian(&ansatz, held, &off) {
+                refused += 1;
+                assert!(error.to_string().contains("negative curvature"), "{error}");
+            }
+        }
+        assert!(
+            in_band >= 4,
+            "only {in_band} budgets stopped inside the polish band"
+        );
+        assert!(
+            refused >= 3,
+            "only {refused} loose stops were refused without the polish"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
 }
 
 #[test]
@@ -658,6 +815,13 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
             .unwrap();
             assert_eq!(analytic.scheme, "analytic");
             assert!((analytic.energy - solved.energies[root]).abs() < 1e-10);
+            // The converged ensemble is left as it is (`lagrangian::Polishing`): the force is the
+            // one of the state the solver stopped at.
+            println!(
+                "subspace root {root}: polish {:?}, skipped {:?}",
+                analytic.polish.as_ref().map(|p| p.gradient_before),
+                analytic.polish_skipped
+            );
             let eval_at = |delta: f64| -> f64 {
                 let disp = moved(&base, 1, 2, delta);
                 let disp_scf = solve(&disp, Method::Hf("rhf"), [1, 1]);
@@ -835,6 +999,292 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
         )
         .unwrap();
         assert!((g_single.gradient.as_slice()[5] - g_sub1.gradient.as_slice()[5]).abs() < 1e-13);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The ensemble of a Subspace-ADAPT state the optimizer stopped loosely at (a short budget from a
+/// displaced start) is polished with the objective the subspace was minimized under: to a
+/// force-grade ensemble gradient, at the operator sequence, with the root the force
+/// differentiates followed by overlap. The force at the polished state is that of the tightly
+/// converged one, a state displaced farther than the ceiling is left as it is, and the weight
+/// `[1.0]` is the single-state polish.
+#[test]
+fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_its_force() {
+    use mandacaru_core::{
+        molecular::response::{self, SubspaceOptions},
+        quantum::{
+            lagrangian::{Ansatz, Options, Polishing, Skip, Verdict},
+            optimizer,
+        },
+    };
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let base = integrals(&ctx, &H2, "lda");
+        let state = solve(&base, Method::Hf("rhf"), [1, 1]);
+        let active = r#"{"orbitals": 2, "method": "energy"}"#;
+        let model = std::sync::Arc::new(state.active_model(&base, active).unwrap());
+        let problem = model
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let weights = [0.6, 0.25, 0.1, 0.05];
+        let tight = SolveOptions {
+            adapt: true,
+            optimizer: optimizer::Options {
+                tolerance: Some(1e-13),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let grown = problem.solve_subspace(&tight, &weights, None).unwrap();
+        let indices = grown.indices.clone();
+        let tight = SolveOptions {
+            max_growth: indices.len(),
+            ..tight
+        };
+        let d = problem.register("sub").unwrap().len();
+        let at_tight = |root: usize| {
+            let states = grown.states.complex128().unwrap();
+            response::subspace_gradient(
+                &base,
+                &state,
+                &model,
+                &problem,
+                &states[root * d..(root + 1) * d],
+                &SubspaceOptions {
+                    weights: &weights,
+                    ansatz: Some(Ansatz {
+                        indices: &indices,
+                        parameters: &grown.parameters,
+                        product_form: true,
+                    }),
+                    lagrangian: Options {
+                        polish: None,
+                        ..Default::default()
+                    },
+                    internal: false,
+                },
+            )
+            .unwrap()
+        };
+        let reference: Vec<_> = (0..weights.len()).map(at_tight).collect();
+        // The ceiling of the polish band is raised so that every short budget qualifies; the
+        // default (1e-6) is the production band.
+        let banded = Options {
+            polish: Some(Polishing {
+                ceiling: 1e-3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let off = Options {
+            polish: None,
+            ..Default::default()
+        };
+        let mut in_band = 0;
+        for (budget, amplitude) in (2..=3usize).flat_map(|b| [0.02, 0.05, 0.1].map(|a| (b, a))) {
+            let start: Vec<f64> = grown
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(k, t)| t + amplitude * ((k + 1) as f64).cos())
+                .collect();
+            let stop = problem
+                .solve_subspace_sequence(
+                    &SolveOptions {
+                        optimizer: optimizer::Options {
+                            tolerance: Some(1e-9),
+                            max_iterations: budget,
+                            ..Default::default()
+                        },
+                        ..tight.clone()
+                    },
+                    &weights,
+                    Some(&start),
+                    Some(&indices),
+                )
+                .unwrap();
+            let ansatz = Ansatz {
+                indices: &indices,
+                parameters: &stop.parameters,
+                product_form: true,
+            };
+            let roots = stop.states.complex128().unwrap();
+            let mut band = false;
+            for root in 0..weights.len() {
+                let held = &roots[root * d..(root + 1) * d];
+                let verdict = problem
+                    .subspace_polish_verdict(&ansatz, &weights, held, &banded)
+                    .unwrap();
+                let Verdict::Polished(polished) = verdict else {
+                    continue;
+                };
+                band = true;
+                let report = &polished.report;
+                println!(
+                    "budget {budget} start {amplitude} root {root}: ensemble |g| {:.3e} -> {:.3e} (largest {:.3e}), \
+                     ensemble dE {:.3e}, root dE {:.3e}, moved {:.3e}, {} steps, {}",
+                    report.gradient_before,
+                    report.gradient_after,
+                    report.max_gradient_after,
+                    report.ensemble_change.unwrap(),
+                    report.energy_change,
+                    report.distance,
+                    report.steps,
+                    report.message
+                );
+                assert!(report.converged && report.kept, "{}", report.message);
+                assert!(report.max_gradient_after <= 1e-11);
+                assert!(report.ensemble_change.unwrap() <= 1e-13);
+                // The polished ensemble is the tightly converged one: the same bare energies.
+                assert!(
+                    (polished.energy - grown.energies[root]).abs() < 1e-9,
+                    "root {root}: {:.12e} against {:.12e}",
+                    polished.energy,
+                    grown.energies[root]
+                );
+                // The force of the polished root (the ground and the highest one) is the converged
+                // force.
+                if root != 0 && root + 1 != weights.len() {
+                    continue;
+                }
+                let force = response::subspace_gradient(
+                    &base,
+                    &state,
+                    &model,
+                    &problem,
+                    held,
+                    &SubspaceOptions {
+                        weights: &weights,
+                        ansatz: Some(ansatz),
+                        lagrangian: banded,
+                        internal: false,
+                    },
+                )
+                .unwrap();
+                let worst = force
+                    .gradient
+                    .as_slice()
+                    .iter()
+                    .zip(reference[root].gradient.as_slice())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f64, f64::max);
+                println!("budget {budget} start {amplitude} root {root}: force - converged force {worst:.3e}");
+                assert!(worst < 1e-8, "{worst:.3e}");
+                assert!(force.polish.as_ref().is_some_and(|p| p.converged));
+                assert!((force.energy - polished.energy).abs() < 1e-12);
+            }
+            in_band += usize::from(band);
+        }
+        assert!(
+            in_band >= 3,
+            "only {in_band} stops fell inside the polish band"
+        );
+
+        // A state displaced farther than the ceiling is left off the optimum on purpose.
+        let displaced: Vec<f64> = grown.parameters.iter().map(|t| t + 0.04).collect();
+        let far = problem
+            .solve_subspace_sequence(
+                &SolveOptions {
+                    optimizer: optimizer::Options {
+                        max_iterations: 0,
+                        ..Default::default()
+                    },
+                    ..tight.clone()
+                },
+                &weights,
+                Some(&displaced),
+                Some(&indices),
+            )
+            .unwrap();
+        let root = &far.states.complex128().unwrap()[..d];
+        let far_ansatz = Ansatz {
+            indices: &indices,
+            parameters: &displaced,
+            product_form: true,
+        };
+        assert!(matches!(
+            problem
+                .subspace_polish_verdict(&far_ansatz, &weights, root, &Default::default())
+                .unwrap(),
+            Verdict::Skipped(Skip::Displaced)
+        ));
+        assert!(matches!(
+            problem
+                .subspace_polish_verdict(&far_ansatz, &weights, root, &off)
+                .unwrap(),
+            Verdict::Skipped(Skip::Off)
+        ));
+        // The converged ensemble needs no polish.
+        let converged = Ansatz {
+            indices: &indices,
+            parameters: &grown.parameters,
+            product_form: true,
+        };
+        assert!(matches!(
+            problem
+                .subspace_polish_verdict(
+                    &converged,
+                    &weights,
+                    &grown.states.complex128().unwrap()[..d],
+                    &banded
+                )
+                .unwrap(),
+            Verdict::Skipped(Skip::Stationary | Skip::ForceGrade)
+        ));
+
+        // One weight is the single-state polish: the same continuation of the same objective.
+        let single = problem
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let theta: Vec<f64> = single
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(k, t)| t + 2e-4 * ((k + 1) as f64).cos())
+            .collect();
+        let ansatz = Ansatz {
+            indices: &single.indices,
+            parameters: &theta,
+            product_form: true,
+        };
+        let prepared = problem
+            .prepare_state(&single.indices, &theta, true)
+            .unwrap();
+        let psi = prepared.complex128().unwrap();
+        let Verdict::Polished(alone) = problem.polish_verdict(&ansatz, psi, &banded).unwrap()
+        else {
+            panic!("the displaced single state was not polished");
+        };
+        let Verdict::Polished(ensemble) = problem
+            .subspace_polish_verdict(&ansatz, &[1.0], psi, &banded)
+            .unwrap()
+        else {
+            panic!("the displaced one-root ensemble was not polished");
+        };
+        println!(
+            "one weight: |g| {:.3e} -> {:.3e} / {:.3e}, dE {:.3e} / {:.3e}, moved {:.3e} / {:.3e}",
+            alone.report.gradient_before,
+            alone.report.gradient_after,
+            ensemble.report.gradient_after,
+            alone.report.energy_change,
+            ensemble.report.energy_change,
+            alone.report.distance,
+            ensemble.report.distance
+        );
+        assert!(alone.report.converged && ensemble.report.converged);
+        assert!((alone.report.gradient_before - ensemble.report.gradient_before).abs() < 1e-12);
+        assert!((alone.energy - ensemble.energy).abs() < 1e-12);
+        assert!(
+            (ensemble.report.ensemble_change.unwrap() - ensemble.report.energy_change).abs()
+                < 1e-12
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

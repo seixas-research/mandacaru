@@ -301,30 +301,41 @@ the oscillator strengths of `get_excitations` ([the gauge limit](#excited-states
 (real-time-crystal-lr)=
 ### A crystal: real time against the dielectric function
 
-The identity above is a molecule's. For an insulating crystal the two routes are two models:
+The identity above is a molecule's. For an insulating crystal the two routes are two models of one
+response, and they differ in two ways:
 
-- `get_real_time` propagates the functional the SCF minimizes. The one-center terms of the PAW
-  datasets are a constant matrix frozen at the reference atoms, so no on-site term responds to the
-  kick; with `kernel="hartree"` the exchange-correlation potential is frozen at the ground state.
-- `get_dielectric_function(kernel="hartree")` is the random-phase approximation on the complete PAW
-  pair density of each transition: the smooth part, the compensation charges and the on-site
-  remainder (all-electron minus smooth minus compensation).
+- **The pair density.** `get_real_time` propagates the functional the SCF minimizes. The one-center
+  terms of the PAW datasets are a constant matrix frozen at the reference atoms, so no one-center term
+  of a dataset responds to the kick (a `hubbard_u` term does: its shell occupations follow the
+  propagated density matrix); with `kernel="hartree"` the exchange-correlation potential is frozen at
+  the ground state. `get_dielectric_function(kernel="hartree")` is the random-phase approximation on
+  the complete PAW pair density of each transition: the smooth part, the compensation charges and the
+  on-site remainder (all-electron minus smooth minus compensation).
+- **The local-field sphere.** The real-time Coulomb sum is not truncated; the frequency-domain one
+  stops at $|\mathbf{G}| \le$ `cutoff` (default 3 per Bohr).
 
-They agree only when that remainder is left out, and no option leaves it out of
-`get_dielectric_function`, so the two spectra differ by a model difference, not by an error of either.
-The maintainers measured it on three cells with the local-field sphere converged: the spectra differ
-by $6.0\times10^{-3}$ (Zn + H$_2$), at least $1.1\times10^{-2}$ (xenon, spinor) and
-$6.7\times10^{-4}$ (LiH), relative. With the remainder left out in the maintainers' measurement, Zn + H$_2$ agrees to
-$6.9\times10^{-5}$ ($1.0\times10^{-4}$ with $U$ on the 3$d$ shell). Which of the two is closer to the
-all-electron response is not established by this comparison.
+The two spectra agree only when the remainder is left out and `cutoff` is converged. No option leaves
+the remainder out of `get_dielectric_function`, so the difference you see is a model difference, not an
+error of either. The maintainers measured it at the largest `cutoff` they ran, as the largest
+relative difference over the frequencies compared (five; two for LiH). With the remainder in, the
+difference still grows slowly with `cutoff` on every cell, so these are lower bounds: Zn + H$_2$ (damping 0.15 Ha, cutoff 6 per Bohr)
+$6.0\times10^{-3}$ ($4.6\times10^{-3}$ with $U$ on the 3$d$ shell), xenon with spin-orbit coupling
+(damping 0.1 Ha, cutoff 7) $1.1\times10^{-2}$, and LiH (damping 0.05 Ha, cutoff 6) $6.7\times10^{-4}$.
+With the remainder left out in the maintainers' measurement the same cells agree to
+$7.3\times10^{-5}$ ($1.0\times10^{-4}$ with $U$, where the difference stops falling at that size), $4.3\times10^{-4}$ and $1.9\times10^{-4}$. Which of the
+two is closer to the all-electron response is not established by this comparison.
 
-The `cutoff` of the dielectric function is a second, separate source of difference: the real-time
-Coulomb sum is not truncated, the frequency-domain one stops at $|\mathbf{G}| \le$ `cutoff`
-(default 3 per Bohr). At the default the truncation and the remainder are of the same size and partly
-cancel, so a close match there (xenon and LiH show one) is not evidence that the two agree. On
-Zn + H$_2$ without the remainder, the truncation alone is $3.6\times10^{-3}$, $9.4\times10^{-4}$,
-$2.4\times10^{-4}$ and $6.9\times10^{-5}$ at a cutoff of 3, 4, 5 and 6 per Bohr (6 per Bohr is about
-11.3 per Angstrom). Converge `cutoff` before you compare the two.
+At the default `cutoff` the truncation and the remainder are of the same size and partly cancel, so a
+close match there (xenon and LiH show one) is not evidence that the two agree. On Zn + H$_2$ without the
+remainder, the difference is the truncation alone, and it falls as $3.6\times10^{-3}$,
+$9.3\times10^{-4}$, $2.3\times10^{-4}$ and $7.3\times10^{-5}$ at a cutoff of 3, 4, 5 and 6 per Bohr
+(6 per Bohr is about 11.3 per Angstrom). Converge `cutoff` before you compare the two.
+
+The velocity-gauge run has a second formulation in the engine, which `get_real_time` does not expose
+(the Python call runs the default, with the vector potential in the Hamiltonian at a fixed $\mathbf{k}$;
+the other moves the bands into the Bloch basis at $\mathbf{k} + \mathbf{A}$). In a finite basis the two
+are not one spectrum: the first moment of the second is 1.48 times the first's on Zn + H$_2$ (the same
+with and without $U$) and 1.55 on LiH, a property of the basis, not of the DFT+U operator (the LiH figure is the ratio of the sums of $\mathrm{Im}\,\varepsilon$ up to 2 Ha, which is also the ratio of the peak heights).
 
 ## Limits of the method
 

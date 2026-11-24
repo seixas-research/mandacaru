@@ -18,7 +18,7 @@ mod screened;
 mod spheres;
 mod spinor_screened;
 
-pub use densities::{FormTerms, Prepared};
+pub use densities::{FormTerms, Prepared, PreparedTerms};
 pub use hubbard::{
     imaginary_force as hubbard_imaginary_force, spinor_force as hubbard_spinor_force,
 };
@@ -69,6 +69,9 @@ pub struct Response<'a> {
     occupied: &'a [Occupied],
     grid: GridState<'a>,
     hf: bool,
+    /// Whether the exchange pairs of the occupied orbitals themselves belong to the contraction
+    /// (Hartree-Fock only; a spinor state contracts its own).
+    pair_exchange: bool,
     unrestricted: bool,
     channels: Vec<Channel<'a>>,
     projected: Vec<Vec<DVector<f64>>>,
@@ -76,7 +79,7 @@ pub struct Response<'a> {
 }
 impl Setup {
     /// `hf` selects the Hartree-Fock model (frozen-core exchange and one-center
-    /// tensor in the model, exact exchange in the pairs); otherwise the
+    /// tensor in the model, exact exchange in the pairs when `pair_exchange`); otherwise the
     /// Kohn-Sham model. `unrestricted` is whether the state carries two spin channels.
     pub fn response<'a>(
         &'a self,
@@ -85,7 +88,9 @@ impl Setup {
         grid: GridState<'a>,
         hf: bool,
         unrestricted: bool,
+        pair_exchange: bool,
     ) -> Result<Response<'a>> {
+        let pair_exchange = hf && pair_exchange;
         if hf
             && integrals
                 .corrections
@@ -116,7 +121,7 @@ impl Setup {
             .as_ref()
             .and_then(|c| Some((c.electrostatic.as_ref()?, c.ionic.as_deref()?)));
         let moments = compensation::moments(
-            self, integrals, &channels, cached, occupied, &projected, grid.psi, grid.rho, hf,
+            self, integrals, &channels, cached, occupied, &projected, grid.psi, grid.rho, pair_exchange,
         )?;
         Ok(Response {
             setup: self,
@@ -124,6 +129,7 @@ impl Setup {
             occupied,
             grid,
             hf,
+            pair_exchange,
             unrestricted,
             channels,
             projected,
@@ -154,6 +160,7 @@ impl Response<'_> {
     /// The compensation part of the exact-exchange action on every occupied
     /// orbital, `nocc * n` values (Hartree-Fock only).
     pub fn exchange_action(&self) -> Result<Buffer<f64>> {
+        debug_assert!(self.pair_exchange, "the exchange action needs the exchange pairs");
         let n = self.integrals.grid.index.points();
         let mut out = self
             .integrals
@@ -223,6 +230,7 @@ impl Response<'_> {
             self.occupied,
             &self.projected,
             self.hf,
+            self.pair_exchange,
         );
         let contract = |pi: &Vec<Vec<DVector<f64>>>| {
             projections::force(integrals, self.occupied, &samples, pi)
@@ -263,7 +271,7 @@ impl Response<'_> {
             name: "projector_potential/ionic",
             gradient: compensation::ionic_force(setup, integrals, &self.channels, &self.moments.q)?,
         });
-        let weights = compensation::pair_weights(&self.moments, self.occupied, self.hf);
+        let weights = compensation::pair_weights(&self.moments, self.occupied, self.pair_exchange);
         out.push(Contribution {
             name: "pairs_coulomb/electrostatic",
             gradient: compensation::electrostatic_force(
@@ -289,7 +297,7 @@ impl Response<'_> {
                 gradient: spheres::core_force(setup, integrals, potential, tau),
             });
         }
-        if self.hf {
+        if self.pair_exchange {
             out.push(Contribution {
                 name: "pairs_exchange/projection",
                 gradient: contract(&pi.exchange),

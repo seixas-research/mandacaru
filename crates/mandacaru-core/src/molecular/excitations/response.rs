@@ -29,7 +29,12 @@ use crate::{
         storage::{Precision, SampleBlocks},
     },
     models::xc_kernel::{self, Kernel},
-    molecular::{dft, integrals::Eri, MeanField, MolecularIntegrals},
+    molecular::{
+        dft,
+        integrals::Eri,
+        pair_leaves::{Leaf, PairCorrection, PairFactor},
+        MeanField, MolecularIntegrals,
+    },
     product,
     quantum::C64,
     Buffer, Level, Result,
@@ -39,31 +44,24 @@ use nalgebra::{Const, DMatrix, DMatrixView, Dyn};
 /// Points per block of the grid passes.
 const BLOCK: usize = 2048;
 
-/// Every pair factor `(w_P, L^P)` of `eri` (`(pq|rs) = sum_P w_P L^P_pq L^P_rs`, `m x m`, the
-/// frame of the integrals), the one-center corrections included.
-pub(super) fn each_factor(
-    eri: &Eri,
-    m: usize,
-    mut visit: impl FnMut(f64, &DMatrix<f64>),
-) -> Result<()> {
+/// The parts of the pair factors of `eri`, in the order every walker below visits them: the
+/// corrections of an augmentation, then the Cholesky columns of its base.
+enum Part<'a> {
+    Corrections(&'a PairCorrection),
+    Columns(&'a Eri),
+}
+fn parts(eri: &Eri) -> Result<Vec<Part<'_>>> {
+    let mut out = Vec::new();
     let mut stack = vec![eri];
     while let Some(eri) = stack.pop() {
         match eri {
             Eri::Augmented {
                 base, correction, ..
             } => {
-                for (factor, &w) in correction.factors.iter().zip(&correction.weights) {
-                    visit(w, factor);
-                }
+                out.push(Part::Corrections(correction));
                 stack.push(base);
             }
-            Eri::Cholesky { .. } | Eri::Translated { .. } => {
-                for column in 0..eri.factor_count().unwrap_or(0) {
-                    let b = eri.factor(column);
-                    debug_assert_eq!(b.nrows(), m);
-                    visit(1., &b);
-                }
-            }
+            Eri::Cholesky { .. } | Eri::Translated { .. } => out.push(Part::Columns(eri)),
             Eri::Packed { .. } => {
                 return Err(crate::Error::Unsupported(
                     "linear response needs factored Coulomb integrals, not a packed table".into(),
@@ -71,7 +69,66 @@ pub(super) fn each_factor(
             }
         }
     }
+    Ok(out)
+}
+
+/// Every pair factor `(w_P, L^P)` of `eri` (`(pq|rs) = sum_P w_P L^P_pq L^P_rs`, `m x m`, the
+/// frame of the integrals), the one-center corrections included: a Cholesky column as one
+/// transient matrix, a stored leaf as it is held.
+pub(super) fn each_factor(
+    eri: &Eri,
+    m: usize,
+    mut visit: impl FnMut(f64, PairFactor<'_>),
+) -> Result<()> {
+    for part in parts(eri)? {
+        match part {
+            Part::Corrections(correction) => {
+                for (w, factor) in correction.iter() {
+                    visit(w, factor);
+                }
+            }
+            Part::Columns(eri) => {
+                for column in 0..eri.factor_count().unwrap_or(0) {
+                    let b = eri.factor(column);
+                    debug_assert_eq!(b.nrows(), m);
+                    visit(1., PairFactor::Dense(&b));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// The weights of [`each_factor`]'s factors, in its order.
+pub(super) fn factor_weights(eri: &Eri) -> Result<Vec<f64>> {
+    let mut out = Vec::new();
+    for part in parts(eri)? {
+        match part {
+            Part::Corrections(correction) => out.extend(correction.weights()),
+            Part::Columns(eri) => out.extend((0..eri.factor_count().unwrap_or(0)).map(|_| 1.)),
+        }
+    }
+    Ok(out)
+}
+
+/// The factors of [`each_factor`] in the basis of the columns of `frame` (`C^T L C`), in its
+/// order: a Cholesky column becomes an `n x n` matrix, a one-center leaf stays an atom's rotated
+/// frame (`C^T F`, held once per atom) and its core.
+pub(super) fn rotated_factors(eri: &Eri, frame: &DMatrix<f64>) -> Result<Vec<Leaf>> {
+    let mut out = Vec::new();
+    for part in parts(eri)? {
+        match part {
+            Part::Corrections(correction) => {
+                out.extend(correction.rotated(frame).into_iter().map(|(_, leaf)| leaf))
+            }
+            Part::Columns(eri) => {
+                for column in 0..eri.factor_count().unwrap_or(0) {
+                    out.push(Leaf::dense(frame.transpose() * eri.factor(column) * frame));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Pair factors `(pq|rs) = sum_P w_P L^P_pq L^P_rs` in the canonical orbitals.
@@ -90,7 +147,10 @@ impl Factors {
         exchange: bool,
     ) -> Result<Self> {
         let m = orbitals.nrows();
-        let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, m - o));
+        let (co, cv) = (
+            orbitals.columns(0, o).into_owned(),
+            orbitals.columns(o, m - o).into_owned(),
+        );
         let mut out = Self {
             weights: vec![],
             ov: vec![],
@@ -99,10 +159,10 @@ impl Factors {
         };
         each_factor(eri, m, |weight, factor| {
             out.weights.push(weight);
-            out.ov.push(co.transpose() * factor * cv);
+            out.ov.push(factor.block(&co, &cv));
             if exchange {
-                out.oo.push(co.transpose() * factor * co);
-                out.vv.push(cv.transpose() * factor * cv);
+                out.oo.push(factor.block(&co, &co));
+                out.vv.push(factor.block(&cv, &cv));
             }
         })?;
         Ok(out)
@@ -179,13 +239,10 @@ pub struct Response<'a> {
 /// What a collinear reference needs to be for this module, or the reason it is refused.
 pub(super) fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
     if reference.method == "ghf" {
-        return Err(invalid(if reference.functional.is_some() {
-            "a spinor Kohn-Sham reference takes the two-component response (`excitations` routes \
-             it), not the collinear operators"
-        } else {
-            "two-component Hartree-Fock (method='ghf') has no linear response; spinor Kohn-Sham \
-             (method='dft' on a spin-orbit dataset) has"
-        }));
+        return Err(invalid(
+            "a spinor reference takes the two-component response (`excitations` routes it), not \
+             the collinear operators",
+        ));
     }
     check_common(integrals, reference)
 }
@@ -344,14 +401,12 @@ impl<'a> Response<'a> {
                 response.poisson = singlet;
                 if singlet {
                     if let Some(paw) = paw {
-                        let co = response.orbitals.columns(0, o);
-                        let cv = response.orbitals.columns(o, v);
+                        let co = response.orbitals.columns(0, o).into_owned();
+                        let cv = response.orbitals.columns(o, v).into_owned();
                         response.pairs = paw
                             .pairs
-                            .factors
                             .iter()
-                            .zip(&paw.pairs.weights)
-                            .map(|(b, &w)| (w, co.transpose() * b * cv))
+                            .map(|(w, b)| (w, b.block(&co, &cv)))
                             .collect();
                     }
                 }

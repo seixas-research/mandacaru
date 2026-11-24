@@ -1069,27 +1069,47 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
     };
     let mesh = [2, 1, 1];
     let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    let force = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
+    let rhf = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
         let n = integrals.neutral_electrons();
-        let rhf = integrals
+        let state = integrals
             .mean_field("rhf", [n / 2, n / 2], &options)
             .unwrap();
-        assert!(rhf.converged);
-        integrals.gradient(&rhf).unwrap().total.as_slice().to_vec()
+        assert!(state.converged);
+        state
+    };
+    let force = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
+        integrals
+            .gradient(&rhf(integrals))
+            .unwrap()
+            .total
+            .as_slice()
+            .to_vec()
     };
     let base = force(&displaced(&ctx, &setup, mesh, 0, [0.; 3]));
-    // The value: N times the per-cell RHF gradient is the relaxed RHF oracle of G1 (displaced SCF,
-    // Richardson of 8, 4, 2, 1 mBohr, `the_two_body_derivative_of_a_paw_supercell_closes_g1`),
-    // frozen from G1's run on the library installed 2026-11-16 (`lda-sr/H.parquet` sha256
-    // 730c4c02d4e03748, see DECISIONS).
+    // The value: the per-cell RHF gradient against Richardson (8, 4, 2, 1 mBohr) of central
+    // differences of displaced RHF energies, the relaxed RHF oracle of G1
+    // (`the_two_body_derivative_of_a_paw_supercell_closes_g1`) taken live, as the UHF branch does.
+    // Constants frozen from G1 went stale twice: the energy surface moved after the library of
+    // 2026-11-16 (a miss of 2.7e-8 Ha/Bohr, then re-frozen) and again with the releases of
+    // 2026-11-17 and 2026-11-18 (cumulative misses of 5.0e-9 and 4.17e-8 against the same
+    // constants), while the analytic gradient followed the surface to 1.4e-11 and the UHF branch's
+    // live oracle to 5e-12 each time: a constant measures the date of its freeze, not the gradient.
     let mut value = 0f64;
-    for (component, oracle) in [
-        (0, 0.216126835779),
-        (1, 0.024487603768),
-        (3, -0.216126682096),
-    ] {
-        let miss = (2. * base[component] - oracle).abs();
-        println!("RHF value, component {component}: N g {:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr", 2. * base[component]);
+    for (atom, axis) in [(0, 0), (0, 1), (1, 0)] {
+        let mut differences = Vec::new();
+        for &step in &[8e-3, 4e-3, 2e-3, 1e-3] {
+            let mut sides = Vec::new();
+            for sign in [1., -1.] {
+                let mut shift = [0.; 3];
+                shift[axis] = sign * step;
+                let moved = displaced(&ctx, &setup, mesh, atom, shift);
+                sides.push(rhf(&moved).electronic_energy + moved.nuclear);
+            }
+            differences.push((sides[0] - sides[1]) / (2. * step));
+        }
+        let oracle = richardson(&differences) / 2.;
+        let miss = (base[3 * atom + axis] - oracle).abs();
+        println!("RHF value, atom {atom} axis {axis}: per-cell g {:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr", base[3 * atom + axis]);
         value = value.max(miss);
     }
     // The UHF branch: the triplet H2 chain against central differences of displaced UHF energies,
@@ -1262,7 +1282,7 @@ fn the_pair_matrix_of_a_paw_supercell_is_measured_against_its_cholesky() {
         whole.sort_by(f64::total_cmp);
         println!(
             "{name} {mesh:?}: with the remainder ({} signed terms) eigenvalues lowest {:?}; below -1e-10: {}",
-            correction.factors.len(), whole.iter().take(4).map(|v| format!("{v:.3e}")).collect::<Vec<_>>(), whole.iter().filter(|v| **v < -1e-10).count()
+            correction.len(), whole.iter().take(4).map(|v| format!("{v:.3e}")).collect::<Vec<_>>(), whole.iter().filter(|v| **v < -1e-10).count()
         );
         let eri = integrals.eri().unwrap();
         let report = eri.report();

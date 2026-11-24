@@ -192,9 +192,8 @@ def hybrid_crystal_calculated():
 
 
 def test_a_crystal_calculates_dft_plus_u_on_a_screened_hybrid(hybrid_crystal_calculated):
-    """The scope of hubbard_u takes a hybrid for an unpolarized crystal on the whole mesh (or its
-    time-reversal half): the correction adds to HSE06. The gates of its value are in Rust
-    (``periodic_hubbard_hybrid.rs``)."""
+    """The scope of hubbard_u takes a hybrid for a collinear crystal: the correction adds to HSE06.
+    The gates of its value are in Rust (``periodic_hubbard_hybrid.rs``)."""
     result = hybrid_crystal_calculated.calc.result
     assert np.isfinite(hybrid_crystal_calculated.get_potential_energy())
     assert result.hubbard_energy > 0.0
@@ -206,17 +205,27 @@ def test_a_hybrid_crystal_with_hubbard_u_refuses_its_linear_response_by_name(hyb
         hybrid_crystal_calculated.calc.hubbard_response()
 
 
-def test_a_hybrid_crystal_with_hubbard_u_refuses_what_is_not_gated_by_name():
-    """Two spin channels and a mesh the space group reduces beyond time reversal are refused when
-    the crystal is built, naming the cause (until the polarized and reduced-mesh gates)."""
+def test_a_hybrid_crystal_with_hubbard_u_takes_two_spin_channels():
+    """A moment on Cu gives the crystal two spin channels, and the correction adds to HSE06 in both
+    (the numbers are gated in ``periodic_hubbard_hybrid_polarized.rs``)."""
     polarized = hybrid_crystal()
     polarized.set_initial_magnetic_moments([1.0, 0.0])
-    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*two spin channels"):
-        polarized.get_potential_energy()
-    # CuH on the axis of a cubic box keeps C4v, which reduces a 2 x 2 x 1 mesh; symmetry=False keeps it whole.
-    reduced = hybrid_crystal(symmetry=True, kpts={"size": (2, 2, 1), "gamma": True})
-    with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*beyond time reversal"):
-        reduced.get_potential_energy()
+    assert np.isfinite(polarized.get_potential_energy())
+    result = polarized.calc.result
+    assert result.hubbard_energy > 0.0
+    assert len(result.hubbard) == 1
+
+
+@pytest.mark.slow
+def test_a_hybrid_crystal_with_hubbard_u_takes_the_mesh_the_space_group_reduces():
+    """CuH on the axis of a cubic box keeps C4v, which reduces a 2 x 2 x 1 mesh from four points to
+    three; the energy is the whole mesh's (``periodic_hubbard_hybrid_reduced_mesh.rs`` gates it to
+    1e-10 Ha)."""
+    kpts = {"size": (2, 2, 1), "gamma": True}
+    reduced = hybrid_crystal(symmetry=True, kpts=kpts)
+    whole = hybrid_crystal(symmetry=False, kpts=kpts)
+    assert reduced.get_potential_energy() == pytest.approx(whole.get_potential_energy(), abs=1e-8)
+    assert len(reduced.calc.periodic_problem.kpoints) < len(whole.calc.periodic_problem.kpoints) == 4
 
 
 def frozen_cuh(spec, shift=0.0, *, spin=False, basis=SZ):

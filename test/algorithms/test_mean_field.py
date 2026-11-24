@@ -124,13 +124,12 @@ def test_stretched_uhf_state_is_the_lower_broken_symmetry_solution():
         assert from_hartree(expectation(operator, closed), "eV") > uhf_energy + 1.0
 
 
-def test_classical_force_request_is_refused_before_scf():
-    """GHF has no native gradient: the force request fails before any SCF."""
+def test_all_electron_ghf_force_is_refused_by_name():
+    """The spinor Hartree-Fock gradient needs the PAW corrections: an all-electron basis raises."""
     atoms = h2()
     atoms.calc = Mandacaru(method="ghf", grid_spacing=0.35, trace=False)
-    with pytest.raises(NotImplementedError, match="not implemented for ghf"):
+    with pytest.raises(NotImplementedError, match="all-electron generalized Hartree-Fock gradient"):
         atoms.get_forces()
-    assert atoms.calc.result is None
 
 
 @pytest.mark.parametrize("method", ["rhf", "dft"])
@@ -367,11 +366,12 @@ class TestInitialMomentsOfACrystal:
         atom.set_initial_magnetic_moments([0.5])
         assert initial_moments(atom, spinor=False, unrestricted=False).tolist() == [0.5]
 
-    def test_noncollinear_moments_are_still_refused(self):
+    def test_noncollinear_moments_need_a_spin_orbit_dataset(self):
         from mandacaru.structure import initial_moments
 
         atom = self.hydrogen()
         atom.set_initial_magnetic_moments(None)  # ASE refuses a new shape beside the old one
         atom.set_initial_magnetic_moments([[0.0, 0.0, 1.0]])
-        with pytest.raises(NotImplementedError, match="collinear"):
-            initial_moments(atom, spinor=True, unrestricted=True)
+        with pytest.raises(NotImplementedError, match="spin-orbit dataset"):
+            initial_moments(atom, spinor=False, unrestricted=True)
+        assert initial_moments(atom, spinor=True, unrestricted=False).tolist() == [[0.0, 0.0, 1.0]]

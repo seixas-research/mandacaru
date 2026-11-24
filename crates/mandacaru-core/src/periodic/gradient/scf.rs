@@ -21,7 +21,7 @@ use crate::{
     math::{fft::Fft3, storage::StoredMatrix},
     models::{
         self,
-        hubbard_request::{check_crystal_case, check_scope, CrystalCase, Use},
+        hubbard_request::{check_crystal_case, check_scope, Use},
     },
     periodic::{
         invalid,
@@ -34,14 +34,14 @@ use crate::{
 };
 
 /// What this engine cannot differentiate, from the crystal itself: float32 data, a DFT+U hybrid
-/// outside the unpolarized, non-spinor crystals on the whole mesh or its time-reversal half
-/// ([`require_hubbard_hybrid_scope`]), a hybrid without the PAW spheres its projections were
-/// built from, more than two spin channels, and a mesh reduced by space-group symmetry whose
-/// operations the snapshot does not carry ([`reduced_mesh`]; with them the engine averages the
-/// k-sum over the group, CF-6). A DFT+U crystal, a collinear spin-polarized crystal
+/// that is a spinor ([`require_hubbard_hybrid_scope`]), a hybrid without the PAW spheres its
+/// projections were built from, more than two spin channels, and a mesh reduced by space-group
+/// symmetry whose operations the snapshot does not carry ([`reduced_mesh`]; with them the engine
+/// averages the k-sum over the group, CF-6). A DFT+U crystal, a collinear spin-polarized crystal
 /// (`spins = 2`) and a spinor, magnetic or not, hybrid or not, are differentiated (the
 /// one-center operator the model returns carries the non-collinear remainder); with a hybrid
-/// the +U layer is differentiated for the unpolarized scalar crystal only.
+/// the +U layer is differentiated for the collinear crystal (one or two spin channels, the whole
+/// mesh, its time-reversal half or the space-group wedge), a scalar one.
 pub fn refuse(c: &Crystal) -> Result<()> {
     super::check_request(&request(c))?;
     let no = |what: &str| {
@@ -66,21 +66,13 @@ pub fn refuse(c: &Crystal) -> Result<()> {
 
 /// The scope of an active DFT+U table on a screened hybrid for the consumer `scope`
 /// ([`Use::CrystalForce`] or [`Use::CrystalStress`]): the table of
-/// [`models::hubbard_request`] and the cases its hybrid arm leaves out, which the setup and the
-/// snapshot loader refuse by the same names (a spinor, two spin channels, a mesh reduced beyond
-/// time reversal). Without an active table or a hybrid there is nothing to refuse here: an inert
-/// table is the plain hybrid.
+/// [`models::hubbard_request`] and the case its hybrid arm leaves out, which the setup and the
+/// snapshot loader refuse by the same name (a spinor). Without an active table or a hybrid there
+/// is nothing to refuse here: an inert table is the plain hybrid.
 pub fn require_hubbard_hybrid_scope(c: &Crystal, scope: Use) -> Result<()> {
     if c.hubbard.as_ref().is_some_and(|h| h.is_active()) && c.screened_exchange()?.is_some() {
         check_scope(&c.functional, c.precision.name(), scope)?;
-        check_crystal_case(
-            &c.functional,
-            CrystalCase {
-                spinor: c.spinor,
-                spins: c.spins,
-                reduced_mesh: c.permutations.len() > 1 && c.points.len() > 1,
-            },
-        )?;
+        check_crystal_case(&c.functional, c.spinor)?;
     }
     Ok(())
 }

@@ -72,7 +72,8 @@ from ..resources import native_context
 
 #: Value of the ``mandacaru.format`` metadata key identifying these files.
 FORMAT_TAG = "mandacaru-qubit-hamiltonian"
-#: Current schema version.
+#: Current schema version of a per-spin Hamiltonian. A spinor model is version 2: its spin slots are
+#: not spins, so a build that knew only version 1 would read it as a per-spin problem.
 FORMAT_VERSION = 1
 #: File formats understood by ``hamiltonian_format=`` / ``format=``.
 HAMILTONIAN_FORMATS = ("parquet", "json")
@@ -257,7 +258,7 @@ def warn_extension_mismatch(path, format, *, stacklevel=2):
 
 
 def save_hamiltonian(path, hamiltonian: PauliSum, *, mapping: str = "jordan_wigner",
-                     num_particles=None, n_spatial_orbitals=None,
+                     num_particles=None, n_spatial_orbitals=None, spinor: bool = False,
                      metadata: dict | None = None, format: str | None = None,
                      compression: str = "zstd", resources=None) -> str:
     """Write ``hamiltonian`` as Pauli terms to ``path``; return the path.
@@ -270,6 +271,9 @@ def save_hamiltonian(path, hamiltonian: PauliSum, *, mapping: str = "jordan_wign
 
     Parameters
     ----------
+    spinor : bool
+        The model is a spinor (generalized-orbital) one: only its electron count is conserved.
+        The file is schema version 2 and loads as a spinor problem.
     format : {"parquet", "json"}, optional
         Output format.  Defaults to the format implied by ``path``'s extension,
         else ``"parquet"``.
@@ -290,14 +294,14 @@ def save_hamiltonian(path, hamiltonian: PauliSum, *, mapping: str = "jordan_wign
     simplified = hamiltonian.simplify()
     payload = {
         "format": FORMAT_TAG,
-        "version": FORMAT_VERSION,
+        "version": 2 if spinor else FORMAT_VERSION,
         "num_qubits": int(simplified.num_qubits),
         "mapping": str(mapping),
         "num_particles": (None if num_particles is None
                           else [int(num_particles[0]), int(num_particles[1])]),
         "n_spatial_orbitals": (None if n_spatial_orbitals is None
                                else int(n_spatial_orbitals)),
-        "metadata": {"energy_unit": "Ha", **dict(metadata or {})},
+        "metadata": {"energy_unit": "Ha", **dict(metadata or {}), **({"spinor": True} if spinor else {})},
         "terms": [[label, complex(coeff).real, complex(coeff).imag]
                   for label, coeff in sorted(simplified.terms.items())],
     }

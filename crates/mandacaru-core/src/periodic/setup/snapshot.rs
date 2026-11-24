@@ -258,6 +258,7 @@ impl PeriodicSetup {
             relativistic,
             spins: crystal.spins,
             moments: vec![0.; d.centers.len()],
+            directions: vec![[0., 0., 1.]; d.centers.len()],
             spinor: crystal.spinor,
             time_reversal: crystal.time_reversal,
             pins: Pins {

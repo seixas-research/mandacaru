@@ -6,22 +6,35 @@
 //! two-body quantity is a structured Coulomb form list built from the Coulomb factors; nothing
 //! is `m^4`.
 use super::cphf;
-use super::extended_rdms;
+use super::extended::{extended_densities, model_block_doubles};
 use super::forms::{cross_forms, exchange_forms, model_forms, pair_forms, FormSet};
 use super::kernels::{coulomb_exchange, Factors};
-use super::{lowdin_gauge, sym, FixedDensities, VariationalDensities};
-use crate::molecular::{invalid, response::DEGENERACY_TOLERANCE};
+use super::{
+    eigenframe_residual, lowdin_gauge, require_resolved_cut, sym, FixedDensities,
+    VariationalDensities,
+};
+use crate::molecular::{
+    cholesky_force::truncation_response, double_factorized::DoubleFactorized, invalid,
+    response::DEGENERACY_TOLERANCE,
+};
 use crate::quantum::C64;
 use crate::Result;
 use nalgebra::{DMatrix, DVector};
 
-/// The relaxed densities of a variational state on an unrestricted Hartree-Fock reference.
+/// The relaxed densities of a variational state on an unrestricted Hartree-Fock reference. For a
+/// state of a truncated double-factorized model `truncated`, the generalized Fock block of the
+/// active orbitals and the energy are those of the truncated leaves
+/// ([`truncation_response`], the closed-shell route's own step), and the pivot-side pieces of the
+/// truncated derivative are returned in [`VariationalDensities::factorized`]. The natural-orbital
+/// selector's response (an MP2 active space) differentiates the dense integrals, as it does for a
+/// closed-shell reference: the truncation is in the model block alone.
 pub(super) fn relax(
     integrals: &crate::molecular::MolecularIntegrals,
     reference: &crate::molecular::MeanField,
     model: &crate::molecular::transform::Model,
     active_one: &[f64],
     active_two: &[f64],
+    truncated: Option<&DoubleFactorized>,
 ) -> Result<VariationalDensities> {
     reference.require_determinant("the analytic variational force")?;
     if !reference.converged
@@ -63,12 +76,14 @@ pub(super) fn relax(
         .copied()
         .collect();
     let t = t_indices.len();
-    let (one_t, two_t) = extended_rdms(model.frozen_indices.len(), active_one, active_two)?;
+    let (one_t, two_t) = extended_densities(model.frozen_indices.len(), active_one, active_two)?;
     let eri = integrals.eri()?;
     let factors = Factors::new(&eri)?;
     let high = nocc[0].max(nocc[1]);
-    // The held objects: the `t^4` densities, the model block `m t^3`, the amplitude-sized arrays
-    // of the open-shell MP2 (six `(o v)^2` each) and a few `m x m` matrices.
+    // The held objects: the model block (`extended::model_block_doubles`: the arrays of its
+    // eigenproblem on the `t (t + 1)/2` symmetric pairs, then the block and the forms, `m t^3`),
+    // the amplitude-sized arrays of the open-shell MP2 (six `(o v)^2` each) and a few `m x m`
+    // matrices.
     let (va, vb) = (m - nocc[0], m - nocc[1]);
     let amplitudes = if model.orbital_rotation.is_some() {
         nocc[0] * nocc[0] * va * va + nocc[1] * nocc[1] * vb * vb + nocc[0] * nocc[1] * va * vb
@@ -83,7 +98,13 @@ pub(super) fn relax(
     };
     let _memory = ctx.reserve(crate::product(&[
         8,
-        2 * t.pow(4) + m * t.pow(3) + 12 * amplitudes + hessian + 32 * m * m,
+        model_block_doubles(
+            model.frozen_indices.len(),
+            m,
+            t,
+            32 * m * m,
+            12 * amplitudes + hessian,
+        ),
     ])?)?;
     // The state's densities in the natural-orbital frame V: the model orbitals are `V R`, `R` the
     // rotation of an MP2 active space (the identity for an energy selection).
@@ -117,6 +138,24 @@ pub(super) fn relax(
         }
     }
     drop(block);
+    // The truncated leaves change the active-active-active-active part of the generalized Fock
+    // matrix (and so the energy `1/2 rt . f_t`): the frozen and cross blocks keep the exact
+    // factors.
+    let truncation = match truncated {
+        Some(factorized) => {
+            let frozen = model.frozen_indices.len();
+            let active = ct.columns(frozen, model.orbital_indices.len()).into_owned();
+            let response = truncation_response(ctx, &eri, factorized, &active, active_two)?;
+            let delta = v.tr_mul(&response.fock);
+            for a in 0..model.orbital_indices.len() {
+                for r in 0..m {
+                    f_t[(r, frozen + a)] += delta[(r, a)];
+                }
+            }
+            Some(response)
+        }
+        None => None,
+    };
     let model_fock = &f_t * rt.transpose();
     let energy =
         integrals.nuclear + h.component_mul(&gamma).sum() + 0.5 * rt.component_mul(&f_t).sum();
@@ -139,6 +178,12 @@ pub(super) fn relax(
                     "the MP2 rotation does not match the unrestricted reference",
                 ));
             }
+            require_resolved_cut(
+                occupations,
+                &[0..nocc[0].min(nocc[1]), high..m],
+                &model.frozen_indices,
+                &model.orbital_indices,
+            )?;
             let fock = &h * &gamma + &model_fock;
             // The adjoint of the virtual natural orbitals (eigenvectors of the MP2 density's
             // block from `high` up), zero inside an exactly degenerate cluster.
@@ -187,6 +232,7 @@ pub(super) fn relax(
                 nocc,
                 &d_bar,
                 &r_full,
+                occupations,
                 &keep,
                 rotation.correlation_energy,
                 &mut bar,
@@ -337,6 +383,10 @@ pub(super) fn relax(
         sigma_ao -= lowdin_gauge(integrals, &v, &response.antisymmetric)?;
         sigma_ao += &response.overlap;
     }
+    let factorized = truncation.map(|truncation| {
+        let frame = &integrals.lowdin * &truncation.orbitals;
+        truncation.into_action(frame)
+    });
     let densities = FixedDensities {
         one: &phi * sym(&gamma_phi) * phi.transpose(),
         weighted: -sigma_ao,
@@ -349,6 +399,9 @@ pub(super) fn relax(
         energy,
         stationarity,
         cphf_residual,
+        factorized,
+        spin_orbit: None,
+        orbital_response: None,
     })
 }
 
@@ -602,6 +655,7 @@ fn open_shell_mp2_lagrangian(
     nocc: [usize; 2],
     d_bar: &DMatrix<f64>,
     rotation: &DMatrix<f64>,
+    occupations: &[f64],
     keep: &[usize],
     correlation_energy: f64,
     forms: &mut FormSet,
@@ -628,18 +682,13 @@ fn open_shell_mp2_lagrangian(
     let k = m - high;
     let rb = DMatrix::from_fn(k, k, |i, j| rotation[(high + i, high + j)]);
     let rotated = rb.transpose() * density.view((high, high), (k, k)) * &rb;
-    let residual = (0..k)
-        .flat_map(|i| (0..k).map(move |j| (i, j)))
-        .filter(|(i, j)| i != j)
-        .fold(0f64, |w, (i, j)| w.max(rotated[(i, j)].abs()));
+    let residual = eigenframe_residual(&rotated, &occupations[high..]);
     let kk = keep.len();
     let rk = DMatrix::from_fn(kk, kk, |i, j| rotation[(keep[i], keep[j])]);
     let occupied_rotated =
         rk.transpose() * DMatrix::from_fn(kk, kk, |i, j| density[(keep[i], keep[j])]) * &rk;
-    let residual = (0..kk)
-        .flat_map(|i| (0..kk).map(move |j| (i, j)))
-        .filter(|(i, j)| i != j)
-        .fold(residual, |w, (i, j)| w.max(occupied_rotated[(i, j)].abs()));
+    let kept_occupations: Vec<f64> = keep.iter().map(|&i| occupations[i]).collect();
+    let residual = residual.max(eigenframe_residual(&occupied_rotated, &kept_occupations));
     if residual > 1e-11 {
         return Err(invalid(format!(
             "the natural orbitals of the unrestricted active space do not diagonalize its open-shell MP2 density \

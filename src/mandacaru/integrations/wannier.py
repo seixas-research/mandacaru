@@ -213,7 +213,8 @@ class DownfoldedProblem:
         """``(occupations, C)``: the eigenvectors of :attr:`density_matrix` (columns, in the
         fragment's functions), most occupied first; within a block of equal occupations the
         eigenvectors of :attr:`kohn_sham`, lowest first. A spin-polarized problem has one pair per
-        spin channel."""
+        spin channel. A spinor fragment's are in the slot order of its quantum model: spinor ``2k`` of
+        that order in slot ``k``, spinor ``2k + 1`` in slot ``n/2 + k``."""
         occupations, rotation = self._native.natural_occupations, self._native.natural_rotation
         if self.spin_polarized:
             return [(occupations[s], rotation[s]) for s in range(2)]

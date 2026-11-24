@@ -84,7 +84,7 @@ orbital phases are complex (the seed is not accepted). On a molecule the option 
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
 | `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
-| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell a spin-orbit dataset, `hubbard_u` and `precision="float32"` raise. |
+| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell and takes `crystal_orbitals="real-space"` (below). |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -95,7 +95,10 @@ orbital phases are complex (the seed is not accepted). On a molecule the option 
 plain method. `subspace-vqe` and `subspace-adapt-vqe` raise on a periodic geometry.
 
 **Forces** of a quantum method on a crystal depend on the basis. On a PAW-LCAO supercell the force
-is analytic: the gradient of the energy per cell, in Rust. On an HAO or Gaussian basis it is a
+is analytic: the gradient of the energy per cell, in Rust (with a double-factorized `two_body`
+it raises `NotImplementedError` when the model drops pairs, and under
+`crystal_orbitals="k-space"` at every truncation: the supercell's factors have
+no derivative, [the forces guide](#forces-factorized)). On an HAO or Gaussian basis it is a
 central finite difference of the energy per cell (a 1e-3 Bohr step; each displaced energy is a
 full calculation with the same options), which the rest of this paragraph and the next describe;
 the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on either basis,
@@ -137,6 +140,16 @@ is that a strain moves the grid's wavevectors against the band limit, so the set
 kept changes and the energy jumps (6 to 30 meV per cell in the second difference under a 1
 percent uniaxial strain of the H2 chain). Crystal stress comes from `method="dft"` with a
 PAW-LCAO basis.
+
+**A spin-orbit crystal.** A PAW-LCAO dataset with a spin-orbit term (`paw_dataset="lda-fr"` or
+`"pbe-fr"`) gives a spinor supercell. The crystal's spin-orbit matrix at each mesh point is folded
+onto the supercell like the overlap (a complex Hermitian `2 N m` matrix of the supercell's real
+functions), the reference is generalized Hartree-Fock (the run log's `reference`; `rhf` and `uhf`
+cannot carry the term), and the quantum model is a spinor one: only the total electron number is
+conserved, so the default pool is `spin-orbit` and the sector is the total-number one, as for a
+spin-orbit molecule. The two-body integrals are the spin-free Coulomb ones of the scalar supercell.
+It takes `crystal_orbitals="real-space"`; the analytic force, the k-space orbitals, the unfolded
+bands, the spectral function and the finite-size corrections raise by name.
 
 ## Validation
 
@@ -323,10 +336,15 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 ## Not available
 
 - band paths between mesh points (the correlated spectral function is resolved at the mesh points only);
-- a UPAW-LCAO supercell, and a PAW-LCAO supercell with a spin-orbit dataset, `hubbard_u` or
-  `precision="float32"` (each raises; the PAW-LCAO supercell with the other options runs);
+- a UPAW-LCAO supercell, and a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
+  (each raises; the PAW-LCAO supercell with the other options runs);
+- on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): analytic forces, the
+  unfolded mean-field bands, the spectral function and `finite_size_correction()` (each raises
+  `NotImplementedError`), and `crystal_orbitals="k-space"` (`ValueError` naming `"real-space"`);
+  the energy and the quantum methods run with `crystal_orbitals="real-space"`, see below;
 - stress (`NotImplementedError` for every basis) and analytic forces on HAO/Gaussian (their forces
-  are finite differences; PAW-LCAO supercell forces are analytic);
+  are finite differences; PAW-LCAO supercell forces are analytic, but not with a
+  double-factorized `two_body` that drops pairs);
 - a correlated band between mesh points.
 
 Notice that the default `crystal_orbitals="k-space"` transforms the supercell orbitals into crystal-momentum Bloch orbitals (`MeanField.bloch_model`) and prunes momentum-violating excitations via `QuantumProblem.with_momentum`, while `crystal_orbitals="real-space"` solves the full Born-von Karman supercell directly in real orbitals.

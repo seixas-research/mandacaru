@@ -1,5 +1,6 @@
 //! The Coulomb integrals of the pair densities of `n` supercell functions, streamed: the functions
-//! are held (`n` grid values each), not the `n^2` transforms of their products that
+//! are held (`n` grid values each) or formed a block of grid points at a time from the Bloch
+//! samples ([`super::functions::Former`]), not the `n^2` transforms of their products that
 //! [`super::pairs::Pairs`] stores, and each Cholesky column, contracted row or shape motion forms
 //! the transforms it needs and takes one matrix product over the grid.
 //!
@@ -27,8 +28,8 @@
 //! functions are the supercell's own (every mode at the home cell). Atomic units.
 use super::{
     coulomb::{Cell, Kernel},
-    functions::Functions,
-    pairs::{onsite_contracted, Mode, Pairs},
+    functions::{Former, Functions},
+    pairs::{onsite_contracted, onsite_tables, Mode, OnsiteTables, Pairs},
 };
 use crate::{
     math::{
@@ -41,10 +42,46 @@ use crate::{
     Buffer, Context, Reservation, Result,
 };
 use nalgebra::DMatrix;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Grid points one block of the products over the grid takes.
 const BLOCK: usize = 512;
+
+/// `out += left right` for complex matrices in planes `[re, im]` (`left` is `rows x inner`,
+/// `right` `inner x columns`, column-major, no padding): four real products.
+fn accumulate(
+    left: &[Vec<f64>; 2],
+    right: &[Vec<f64>; 2],
+    out: &mut [Vec<f64>; 2],
+    [rows, inner, columns]: [usize; 3],
+) -> Result<()> {
+    // Re += Ar Br - Ai Bi, Im += Ar Bi + Ai Br.
+    for (plane, l, r, alpha) in [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)] {
+        multiply(
+            MatrixRef {
+                values: &left[l],
+                rows,
+                columns: inner,
+                leading: rows,
+            },
+            MatrixRef {
+                values: &right[r],
+                rows: inner,
+                columns,
+                leading: inner,
+            },
+            MatrixMut {
+                values: &mut out[plane],
+                rows,
+                columns,
+                leading: rows,
+            },
+            alpha,
+            1.,
+        )?;
+    }
+    Ok(())
+}
 
 /// What the supercell's grid and its atoms hold for every pair of functions, whatever the
 /// functions: the kernel, the sphere, the phases, the compensation shapes and the self-energy
@@ -52,19 +89,24 @@ const BLOCK: usize = 512;
 pub(in crate::periodic) struct Grid {
     context: Context,
     cell: Cell,
+    /// The kernel the tables of `K(G)` were built from.
+    kernel_form: Kernel,
     channels: usize,
-    /// Per grid index: `K(G)` (zero on the Nyquist planes), the `outside` weight, `s(G)`, the cell
-    /// index `u` of the frequencies of `G`, and `G` itself.
+    /// Per grid index: `K(G)` (zero on the Nyquist planes), the `outside` weight, `s(G)` and the
+    /// cell index `u` of the frequencies of `G`.
     kernel: Buffer<f64>,
     outside: Buffer<f64>,
     scale: Buffer<C64>,
     cell_of: Buffer<u32>,
-    wave: Buffer<f64>,
     /// `shape[c * points + g]`: the compensation shape of channel `c` at `G`.
     shape: Buffer<C64>,
     /// The self-energy of a unit charge of each channel beyond the grid's sphere.
     tails: Vec<f64>,
     fft: Mutex<Fft3>,
+    /// The one-center remainder's tables: they depend on the setup and its projector layout
+    /// only, so the first contraction of any set of functions on this grid builds them and the
+    /// rest share them.
+    onsite: OnceLock<OnsiteTables>,
 }
 
 impl Grid {
@@ -82,7 +124,6 @@ impl Grid {
         let mut outside = ctx.allocate::<f64>(points)?;
         let mut scale = ctx.allocate::<C64>(points)?;
         let mut cell_of = ctx.allocate::<u32>(points)?;
-        let mut wave = ctx.allocate::<f64>(product(&[3, points])?)?;
         let mut shape = ctx.allocate::<C64>(product(&[channels, points])?)?;
         let sphere2 = cell.grid_sphere().powi(2);
         let sites = setup.sites();
@@ -109,7 +150,6 @@ impl Grid {
                 scale.as_mut_slice()[g] = C64::from_polar(cell.dv, angle);
                 cell_of.as_mut_slice()[g] = u32::try_from(cell.cell_of(m))
                     .map_err(|_| invalid("the supercell has too many cells"))?;
-                wave.as_mut_slice()[3 * g..3 * g + 3].copy_from_slice(&v);
                 vectors.push(v);
             }
             if channels > 0 {
@@ -138,16 +178,21 @@ impl Grid {
         Ok(Arc::new(Self {
             context: ctx.clone(),
             cell: cell.clone(),
+            kernel_form: kernel_of,
             channels,
             kernel,
             outside,
             scale,
             cell_of,
-            wave,
             shape,
             tails,
             fft: Mutex::new(Fft3::new(ctx, cell.total)?),
+            onsite: OnceLock::new(),
         }))
+    }
+
+    pub(in crate::periodic) fn cell(&self) -> &Cell {
+        &self.cell
     }
 
     fn fft(&self) -> MutexGuard<'_, Fft3> {
@@ -187,28 +232,221 @@ impl Grid {
     }
 }
 
+/// The supercell's grid tables and the PAW setup of its pair engine: what the energy engine
+/// ([`super::basis::BasisCoulomb`]) and the force engine ([`super::basis::two_body_gradient`])
+/// both need and neither takes from the frame (the tables of the kernel, the sphere and the
+/// compensation shapes, the setup's shells, projectors and shapes). Built once for a crystal and
+/// a supercell and handed on explicitly: the energy engine holds the one it built, a caller that
+/// has it passes it to the force, and no registry or cache stands between.
+#[derive(Clone)]
+pub struct SupercellEngine {
+    setup: Arc<Setup>,
+    grid: Arc<Grid>,
+}
+
+impl SupercellEngine {
+    /// The setup and the periodic-kernel grid of the supercell of `size` cells of `crystal`.
+    pub fn new(crystal: &Crystal, size: [usize; 3]) -> Result<Self> {
+        let setup = Self::setup_of(crystal)?;
+        Self::on(crystal, setup, &Cell::of(crystal, size)?)
+    }
+
+    /// The setup of `crystal`. The spin-orbit term of a spin-orbit dataset is not in it: the pair
+    /// densities and the compensation shapes are spin-free.
+    pub(in crate::periodic) fn setup_of(crystal: &Crystal) -> Result<Arc<Setup>> {
+        Ok(Arc::new(Setup::new(crystal)?))
+    }
+
+    /// The periodic-kernel grid of `cell` for `setup` (from [`Self::setup_of`]).
+    pub(in crate::periodic) fn on(
+        crystal: &Crystal,
+        setup: Arc<Setup>,
+        cell: &Cell,
+    ) -> Result<Self> {
+        let grid = Grid::new(crystal, &setup, cell, Kernel::Periodic)?;
+        Ok(Self { setup, grid })
+    }
+
+    pub(in crate::periodic) fn setup(&self) -> &Arc<Setup> {
+        &self.setup
+    }
+
+    pub(in crate::periodic) fn grid(&self) -> &Arc<Grid> {
+        &self.grid
+    }
+
+    /// Refuses, by name, an engine that was not built for `crystal` and the supercell of `size`:
+    /// a different grid cell (cells, points, lattice, volume element, origin), kernel, channel or
+    /// projector count, or atom centers. The engine and the crystal of one supercell agree, so a
+    /// refusal is a caller that mixed two supercells.
+    pub fn require(&self, crystal: &Crystal, size: [usize; 3]) -> Result<()> {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1. + a.abs().max(b.abs()));
+        let cell = Cell::of(crystal, size)?;
+        let held = &self.grid.cell;
+        let same_cell = held.size == cell.size
+            && held.shape == cell.shape
+            && close(held.dv, cell.dv)
+            && held
+                .origin
+                .iter()
+                .zip(&cell.origin)
+                .all(|(a, b)| close(*a, *b))
+            && held
+                .lattice
+                .iter()
+                .zip(cell.lattice.iter())
+                .all(|(a, b)| close(*a, *b));
+        let atoms = self.setup.sites().atoms.len();
+        let centers = crystal.description.as_ref().map(|d| &d.centers);
+        let same_atoms = centers.is_some_and(|centers| {
+            centers.len() == atoms
+                && self
+                    .setup
+                    .sites()
+                    .atoms
+                    .iter()
+                    .zip(centers)
+                    .all(|(a, c)| a.center.iter().zip(c).all(|(x, y)| close(*x, *y)))
+        });
+        if !(same_cell
+            && same_atoms
+            && self.grid.kernel_form == Kernel::Periodic
+            && self.grid.channels == crystal.channels
+            && self.setup.projectors().len() == crystal.p)
+        {
+            return Err(invalid(
+                "the shared supercell engine (grid tables and setup) was built for another \
+                 crystal or supercell than the one of this call: pass the engine of the \
+                 integrals' own supercell",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The potential of a density of the first functions of a set ([`Streamed::potential`]): what
+/// the rows of any set that shares those functions need of it, `P` grid values (`F[T]`), the
+/// lattice sums of its compensation part and its charges.
+pub(in crate::periodic) struct Potential {
+    transform: Buffer<C64>,
+    z: Vec<C64>,
+    charge: Vec<C64>,
+}
+
+/// The grid values of a set of functions: the leading ones may be formed a block of grid points at
+/// a time from the Bloch samples (the frame's functions, which every pass of a derivative reads:
+/// none of them is held whole on the grid), the rest are held, one buffer of the whole grid each.
+struct Values<'a> {
+    frame: Option<Former<'a>>,
+    own: Vec<Buffer<C64>>,
+}
+
+impl Values<'_> {
+    /// The number of leading functions that are formed, not held.
+    fn formed(&self) -> usize {
+        self.frame.as_ref().map_or(0, Former::count)
+    }
+}
+
+/// The grid points one step of a [`Streamed::sweep`] covers, and the formed functions' values on
+/// them (`formed[i * points.len() + x]`, the function `i` at `points[x]`).
+struct Slab<'s> {
+    points: &'s [usize],
+    formed: &'s [C64],
+}
+
+/// One function's values at the points of a slab.
+enum Row<'s> {
+    Formed(&'s [C64]),
+    Held(&'s [C64], &'s [usize]),
+}
+
+impl Row<'_> {
+    #[inline]
+    fn at(&self, x: usize) -> C64 {
+        match self {
+            Self::Formed(values) => values[x],
+            Self::Held(values, points) => values[points[x]],
+        }
+    }
+}
+
 /// The functions of a supercell, their compensation charges and the grid they interact on.
-pub(in crate::periodic) struct Streamed {
+pub(in crate::periodic) struct Streamed<'a> {
     grid: Arc<Grid>,
     n: usize,
-    values: Vec<Buffer<C64>>,
+    values: Values<'a>,
+    /// The functions that carry the density of a contraction: the first `base` (all of them for
+    /// a set built by [`Streamed::new`]). The rest only meet the potential of a density of the
+    /// first: [`Streamed::contracted`] gives their rows through [`Streamed::cross_overlaps`].
+    base: usize,
     /// The compensation charges, their lattice sums and the projector coefficients of the pairs.
     charges: Pairs,
     /// The charges and their lattice sums (`channels x cells x n^2` each) as held.
     _tables: Reservation,
 }
 
-impl Streamed {
-    /// The functions `functions` (all of them, each at the home cell) on `grid`.
+impl Streamed<'static> {
+    /// The functions `functions` (all of them, each at the home cell) on `grid`, held whole.
     pub(in crate::periodic) fn new(
         crystal: &Crystal,
         setup: &Setup,
         grid: Arc<Grid>,
-        functions: Functions,
+        mut functions: Functions,
     ) -> Result<Self> {
         let n = functions.ids.len();
+        let values = Values {
+            frame: None,
+            own: std::mem::take(&mut functions.values),
+        };
+        Self::assemble(crystal, setup, grid, n, values, n, &functions)
+    }
+}
+
+impl<'a> Streamed<'a> {
+    /// The `frame` functions (each at the home cell, the leading ones of the set; their values
+    /// are formed a block of grid points at a time, none is held) and the `own` ones after them,
+    /// `own.len() + frame.count()` in all; `coefficients` carries the projector coefficients of
+    /// all of them (its values are not read). The density a contraction takes the potential of
+    /// is the frame's functions'.
+    pub(in crate::periodic) fn extended(
+        crystal: &Crystal,
+        setup: &Setup,
+        grid: Arc<Grid>,
+        frame: Former<'a>,
+        own: Vec<Buffer<C64>>,
+        coefficients: &Functions,
+    ) -> Result<Self> {
+        let base = frame.count();
+        let n = base + own.len();
+        if coefficients.ids.len() != n {
+            return Err(invalid(
+                "the projector coefficients of a set of functions must name each of its functions",
+            ));
+        }
+        if frame.cell_points() != grid.cell.cell_points() {
+            return Err(invalid(
+                "the frame's functions are formed on another cell grid than the set's",
+            ));
+        }
+        let values = Values {
+            frame: Some(frame),
+            own,
+        };
+        Self::assemble(crystal, setup, grid, n, values, base, coefficients)
+    }
+
+    fn assemble(
+        crystal: &Crystal,
+        setup: &Setup,
+        grid: Arc<Grid>,
+        n: usize,
+        values: Values<'a>,
+        base: usize,
+        functions: &Functions,
+    ) -> Result<Self> {
         let modes: Vec<Mode> = (0..n).map(|at| Mode { at, cell: [0; 3] }).collect();
-        let charges = Pairs::charges_only(crystal, setup, &grid.cell, &functions, &modes)?;
+        let charges = Pairs::charges_only(crystal, setup, &grid.cell, functions, &modes)?;
         let tables = grid.context.reserve(product(&[
             grid.channels.max(1),
             grid.cell.cells,
@@ -218,7 +456,8 @@ impl Streamed {
         Ok(Self {
             grid,
             n,
-            values: functions.values,
+            values,
+            base,
             charges,
             _tables: tables,
         })
@@ -240,14 +479,24 @@ impl Streamed {
     /// `(<phi_a|S|phi_b>, rho_ab(G = 0))` as [`Pairs::norms`]: the first from the grid overlap
     /// plus the overlap correction of the projectors, the second from the zeroth Fourier component
     /// of the pair density (its compensation charges carry the same overlap in their monopole).
-    pub(in crate::periodic) fn norms(&self, setup: &Setup) -> (DMatrix<C64>, DMatrix<C64>) {
+    pub(in crate::periodic) fn norms(&self, setup: &Setup) -> Result<(DMatrix<C64>, DMatrix<C64>)> {
         let (n, cells) = (self.n, self.grid.cell.cells);
         let dv = self.grid.scale.as_slice()[0];
-        let smooth = DMatrix::from_fn(n, n, |a, b| {
-            let (left, right) = (self.values[a].as_slice(), self.values[b].as_slice());
-            let sum: C64 = left.iter().zip(right).map(|(l, r)| l.conj() * r).sum();
-            sum * dv
-        });
+        let mut sums = DMatrix::<C64>::zeros(n, n);
+        self.sweep(|slab| {
+            let rows: Vec<Row<'_>> = (0..n).map(|f| self.row(slab, f)).collect();
+            for a in 0..n {
+                for b in 0..n {
+                    // One running sum per pair, term by term in the order of the sweep.
+                    let sum = &mut sums[(a, b)];
+                    for x in 0..slab.points.len() {
+                        *sum += rows[a].at(x).conj() * rows[b].at(x);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let smooth = DMatrix::from_fn(n, n, |a, b| sums[(a, b)] * dv);
         let metric = self.charges.corrected_overlap(setup, |a, b| smooth[(a, b)]);
         // The compensation part at G = 0, the first grid index (the cell index 0).
         let charge = DMatrix::from_fn(n, n, |a, b| {
@@ -259,12 +508,98 @@ impl Streamed {
                 .sum();
             smooth[(a, b)] + compact
         });
-        (metric, charge)
+        Ok((metric, charge))
+    }
+
+    /// The whole-grid values of a held function: a function formed by blocks of grid points has
+    /// none, and the Cholesky columns and diagonals, which take whole pair densities, refuse it.
+    fn held(&self, function: usize) -> Result<&[C64]> {
+        let formed = self.values.formed();
+        if function < formed {
+            return Err(crate::Error::Unsupported(
+                "a function formed by blocks of grid points has no whole-grid values: the Coulomb \
+                 columns and diagonals take sets of held functions"
+                    .into(),
+            ));
+        }
+        Ok(self.values.own[function - formed].as_slice())
+    }
+
+    /// The most grid points a slab of [`Streamed::sweep`] covers.
+    fn sweep_capacity(&self) -> usize {
+        let cell = &self.grid.cell;
+        if self.values.frame.is_some() {
+            cell.cells * self.cell_width()
+        } else {
+            BLOCK.min(cell.points())
+        }
+    }
+
+    /// The cell-grid points a slab of formed functions covers in every cell: about [`BLOCK`] grid
+    /// points of the supercell.
+    fn cell_width(&self) -> usize {
+        let cell = &self.grid.cell;
+        (BLOCK / cell.cells).clamp(1, cell.cell_points())
+    }
+
+    /// `each` over the whole grid, one [`Slab`] after another: blocks of [`BLOCK`] consecutive
+    /// grid points of a set whose functions are all held, and for a set with formed functions
+    /// every cell's points of a range of the cell grid, with the formed functions' values on them
+    /// (formed once for the slab, whatever `each` does with them).
+    fn sweep(&self, mut each: impl FnMut(&Slab<'_>) -> Result<()>) -> Result<()> {
+        let cell = &self.grid.cell;
+        let capacity = self.sweep_capacity();
+        let mut points: Vec<usize> = Vec::with_capacity(capacity);
+        match &self.values.frame {
+            None => {
+                for start in (0..cell.points()).step_by(capacity) {
+                    let count = capacity.min(cell.points() - start);
+                    points.clear();
+                    points.extend(start..start + count);
+                    each(&Slab {
+                        points: &points,
+                        formed: &[],
+                    })?;
+                }
+            }
+            Some(frame) => {
+                // The points, the formed functions of a slab and the gauge sums of one mesh point
+                // they are formed from.
+                let width = self.cell_width();
+                let _held = self.grid.context.reserve(
+                    product(&[capacity, 8])? + product(&[frame.count(), capacity + width, 16])?,
+                )?;
+                let mut formed: Vec<C64> = Vec::with_capacity(frame.count() * capacity);
+                for j0 in (0..cell.cell_points()).step_by(width) {
+                    frame.form(
+                        j0,
+                        width.min(cell.cell_points() - j0),
+                        &mut points,
+                        &mut formed,
+                    )?;
+                    each(&Slab {
+                        points: &points,
+                        formed: &formed,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values of the function `function` at the points of `slab`.
+    fn row<'s>(&'s self, slab: &Slab<'s>, function: usize) -> Row<'s> {
+        let (formed, count) = (self.values.formed(), slab.points.len());
+        if function < formed {
+            Row::Formed(&slab.formed[function * count..][..count])
+        } else {
+            Row::Held(self.values.own[function - formed].as_slice(), slab.points)
+        }
     }
 
     /// The Fourier transform of `phi_l^* phi_r` on the grid in `out` (not yet scaled).
     fn transform_pair(&self, fft: &mut Fft3, l: usize, r: usize, out: &mut [C64]) -> Result<()> {
-        let (left, right) = (self.values[l].as_slice(), self.values[r].as_slice());
+        let (left, right) = (self.held(l)?, self.held(r)?);
         for ((o, a), b) in out.iter_mut().zip(left).zip(right) {
             *o = a.conj() * b;
         }
@@ -362,7 +697,7 @@ impl Streamed {
         fft.transform(&mut work, false)?;
         drop(fft);
         let z = grid.collect(&compact);
-        let mut out = self.overlaps(&work)?;
+        let mut out = self.overlaps(&[&work])?.remove(0);
         // The compensation charges, and the 1/V of the Fourier sum.
         let n2 = n * n;
         for (cu, weight) in z.iter().enumerate() {
@@ -387,144 +722,255 @@ impl Streamed {
         Ok(out)
     }
 
-    /// The functions on the grid points `start..start + count` as planes `[re, im]` of an
-    /// `n x count` column-major matrix (function fastest), with the imaginary part negated for
-    /// the conjugate.
-    fn block(&self, start: usize, count: usize, conjugate: bool, planes: &mut [Vec<f64>; 2]) {
-        let n = self.n;
+    /// The functions `functions` on the points of `slab` as planes `[re, im]` of a
+    /// `functions.len() x count` column-major matrix (function fastest), with the imaginary part
+    /// negated for the conjugate.
+    fn block(
+        &self,
+        slab: &Slab<'_>,
+        functions: std::ops::Range<usize>,
+        conjugate: bool,
+        planes: &mut [Vec<f64>; 2],
+    ) {
+        let n = functions.len();
         let sign = if conjugate { -1. } else { 1. };
-        for q in 0..n {
-            let f = &self.values[q].as_slice()[start..][..count];
-            for (x, v) in f.iter().enumerate() {
+        for (q, function) in functions.enumerate() {
+            let row = self.row(slab, function);
+            for x in 0..slab.points.len() {
+                let v = row.at(x);
                 planes[0][q + n * x] = v.re;
                 planes[1][q + n * x] = sign * v.im;
             }
         }
     }
 
-    /// `M[q * n + s] = sum_x phi_q^*(x) weight(x) phi_s(x)` over the grid, by blocks.
-    fn overlaps(&self, weight: &[C64]) -> Result<Vec<C64>> {
-        let n = self.n;
-        let points = self.grid.cell.points();
-        let block = BLOCK.min(points);
-        let _work = self
-            .grid
-            .context
-            .reserve(product(&[n, block, 8, 4])? + product(&[n, n, 8, 2])?)?;
-        let mut planes = [vec![0.; n * n], vec![0.; n * n]];
-        let mut left = [vec![0.; n * block], vec![0.; n * block]];
-        let mut right = [vec![0.; block * n], vec![0.; block * n]];
-        for start in (0..points).step_by(block) {
-            let count = block.min(points - start);
-            self.block(start, count, true, &mut left);
-            for q in 0..n {
-                let f = &self.values[q].as_slice()[start..][..count];
-                for (x, (v, w)) in f.iter().zip(&weight[start..start + count]).enumerate() {
-                    let t = w * v;
-                    right[0][x + count * q] = t.re;
-                    right[1][x + count * q] = t.im;
-                }
-            }
-            // Re M += Ar Tr - Ai Ti, Im M += Ar Ti + Ai Tr.
-            for (plane, l, t, alpha) in
-                [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
-            {
-                multiply(
-                    MatrixRef {
-                        values: &left[l],
-                        rows: n,
-                        columns: count,
-                        leading: n,
-                    },
-                    MatrixRef {
-                        values: &right[t],
-                        rows: count,
-                        columns: n,
-                        leading: count,
-                    },
-                    MatrixMut {
-                        values: &mut planes[plane],
-                        rows: n,
-                        columns: n,
-                        leading: n,
-                    },
-                    alpha,
-                    1.,
-                )?;
+    /// The functions `functions` times `weight` on the points of `slab` as planes `[re, im]` of a
+    /// `count x functions.len()` column-major matrix (point fastest).
+    fn weighted(
+        &self,
+        slab: &Slab<'_>,
+        functions: std::ops::Range<usize>,
+        weight: &[C64],
+        planes: &mut [Vec<f64>; 2],
+    ) {
+        let count = slab.points.len();
+        for (q, function) in functions.enumerate() {
+            let row = self.row(slab, function);
+            for (x, point) in slab.points.iter().enumerate() {
+                let t = weight[*point] * row.at(x);
+                planes[0][x + count * q] = t.re;
+                planes[1][x + count * q] = t.im;
             }
         }
-        let mut out = vec![C64::default(); n * n];
-        for q in 0..n {
-            for s in 0..n {
-                out[q * n + s] = C64::new(planes[0][q + n * s], planes[1][q + n * s]);
-            }
-        }
-        Ok(out)
     }
 
-    /// `d(x) = sum_rs w[r * n + s] phi_r^*(x) phi_s(x)` on the grid, by blocks.
-    fn density(&self, w: &[C64], out: &mut [C64]) -> Result<()> {
+    /// `M[q * n + s] = sum_x phi_q^*(x) weight(x) phi_s(x)` over the grid, for each of `weights`
+    /// in one sweep (the functions of a slab are packed once for all of them).
+    fn overlaps(&self, weights: &[&[C64]]) -> Result<Vec<Vec<C64>>> {
         let n = self.n;
-        let points = self.grid.cell.points();
-        let block = BLOCK.min(points);
-        let _work = self
-            .grid
-            .context
-            .reserve(product(&[n, block, 8, 4])? + product(&[n, n, 8, 2])?)?;
-        // W[r, s] column-major, and whether it has an imaginary part at all.
-        let mut weights = [vec![0.; n * n], vec![0.; n * n]];
-        for r in 0..n {
-            for s in 0..n {
-                weights[0][r + n * s] = w[r * n + s].re;
-                weights[1][r + n * s] = w[r * n + s].im;
+        let capacity = self.sweep_capacity();
+        let _work = self.grid.context.reserve(
+            product(&[n, capacity, 8, 4])? + product(&[n, n, 8, 2 * weights.len().max(1)])?,
+        )?;
+        let mut planes: Vec<[Vec<f64>; 2]> = weights
+            .iter()
+            .map(|_| [vec![0.; n * n], vec![0.; n * n]])
+            .collect();
+        let mut left = [vec![0.; n * capacity], vec![0.; n * capacity]];
+        let mut right = [vec![0.; capacity * n], vec![0.; capacity * n]];
+        self.sweep(|slab| {
+            let count = slab.points.len();
+            self.block(slab, 0..n, true, &mut left);
+            for (weight, planes) in weights.iter().zip(planes.iter_mut()) {
+                self.weighted(slab, 0..n, weight, &mut right);
+                // Re M += Ar Tr - Ai Ti, Im M += Ar Ti + Ai Tr.
+                for (plane, l, t, alpha) in
+                    [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
+                {
+                    multiply(
+                        MatrixRef {
+                            values: &left[l],
+                            rows: n,
+                            columns: count,
+                            leading: n,
+                        },
+                        MatrixRef {
+                            values: &right[t],
+                            rows: count,
+                            columns: n,
+                            leading: count,
+                        },
+                        MatrixMut {
+                            values: &mut planes[plane],
+                            rows: n,
+                            columns: n,
+                            leading: n,
+                        },
+                        alpha,
+                        1.,
+                    )?;
+                }
             }
-        }
-        let complex = weights[1].iter().any(|v| *v != 0.);
-        let mut functions = [vec![0.; n * block], vec![0.; n * block]];
-        let mut product_planes = [vec![0.; n * block], vec![0.; n * block]];
-        for start in (0..points).step_by(block) {
-            let count = block.min(points - start);
-            self.block(start, count, false, &mut functions);
-            // E = W Phi: Re E = Wr Pr - Wi Pi, Im E = Wr Pi + Wi Pr.
-            let mut steps = vec![(0, 0, 0, 1., 0.), (1, 0, 1, 1., 0.)];
-            if complex {
-                steps.extend([(0, 1, 1, -1., 1.), (1, 1, 0, 1., 1.)]);
-            }
-            for (plane, w_plane, f_plane, alpha, beta) in steps {
-                multiply(
-                    MatrixRef {
-                        values: &weights[w_plane],
-                        rows: n,
-                        columns: n,
-                        leading: n,
-                    },
-                    MatrixRef {
-                        values: &functions[f_plane],
-                        rows: n,
-                        columns: count,
-                        leading: n,
-                    },
-                    MatrixMut {
-                        values: &mut product_planes[plane],
-                        rows: n,
-                        columns: count,
-                        leading: n,
-                    },
-                    alpha,
-                    beta,
+            Ok(())
+        })?;
+        Ok(planes
+            .iter()
+            .map(|planes| {
+                let mut out = vec![C64::default(); n * n];
+                for q in 0..n {
+                    for s in 0..n {
+                        out[q * n + s] = C64::new(planes[0][q + n * s], planes[1][q + n * s]);
+                    }
+                }
+                out
+            })
+            .collect())
+    }
+
+    /// The entries of [`Streamed::overlaps`] with one function among the first `base` and the
+    /// other after them (`q < base <= s` and `s < base <= q`), the others zero: the products of
+    /// the shared functions with the set's own, `2 base (n - base)` entries, not `n^2`; for each
+    /// of `weights` in one sweep.
+    fn cross_overlaps(&self, weights: &[&[C64]]) -> Result<Vec<Vec<C64>>> {
+        let (n, base) = (self.n, self.base);
+        let moving = n - base;
+        let capacity = self.sweep_capacity();
+        let _work = self.grid.context.reserve(
+            product(&[n, capacity, 8, 4])? + product(&[base, moving, 8, 4 * weights.len().max(1)])?,
+        )?;
+        // `shared_by_own[q + base * s]` and `own_by_shared[j + moving * p]`, real and imaginary,
+        // for each weight.
+        let mut sums: Vec<([Vec<f64>; 2], [Vec<f64>; 2])> = weights
+            .iter()
+            .map(|_| {
+                (
+                    [vec![0.; base * moving], vec![0.; base * moving]],
+                    [vec![0.; moving * base], vec![0.; moving * base]],
+                )
+            })
+            .collect();
+        let mut left_shared = [vec![0.; base * capacity], vec![0.; base * capacity]];
+        let mut left_own = [vec![0.; moving * capacity], vec![0.; moving * capacity]];
+        let mut right_shared = [vec![0.; capacity * base], vec![0.; capacity * base]];
+        let mut right_own = [vec![0.; capacity * moving], vec![0.; capacity * moving]];
+        self.sweep(|slab| {
+            let count = slab.points.len();
+            self.block(slab, 0..base, true, &mut left_shared);
+            self.block(slab, base..n, true, &mut left_own);
+            for (weight, (shared_by_own, own_by_shared)) in weights.iter().zip(sums.iter_mut()) {
+                self.weighted(slab, 0..base, weight, &mut right_shared);
+                self.weighted(slab, base..n, weight, &mut right_own);
+                accumulate(
+                    &left_shared,
+                    &right_own,
+                    shared_by_own,
+                    [base, count, moving],
+                )?;
+                accumulate(
+                    &left_own,
+                    &right_shared,
+                    own_by_shared,
+                    [moving, count, base],
                 )?;
             }
-            for x in 0..count {
-                let mut sum = C64::default();
-                for r in 0..n {
-                    let phi = C64::new(functions[0][r + n * x], functions[1][r + n * x]);
-                    sum += phi.conj()
-                        * C64::new(product_planes[0][r + n * x], product_planes[1][r + n * x]);
+            Ok(())
+        })?;
+        Ok(sums
+            .iter()
+            .map(|(shared_by_own, own_by_shared)| {
+                let mut out = vec![C64::default(); n * n];
+                for q in 0..base {
+                    for j in 0..moving {
+                        out[q * n + base + j] = C64::new(
+                            shared_by_own[0][q + base * j],
+                            shared_by_own[1][q + base * j],
+                        );
+                        out[(base + j) * n + q] = C64::new(
+                            own_by_shared[0][j + moving * q],
+                            own_by_shared[1][j + moving * q],
+                        );
+                    }
                 }
-                out[start + x] = sum;
+                out
+            })
+            .collect())
+    }
+
+    /// `d(x) = sum_rs w[r * n + s] phi_r^*(x) phi_s(x)` over the first `used` functions (`r`, `s`
+    /// below `used`; the other weights are not read) on the grid, for each of `weights` into the
+    /// matching buffer of `outs`, in one sweep.
+    fn density(&self, weights: &[&[C64]], used: usize, outs: &mut [&mut [C64]]) -> Result<()> {
+        let n = self.n;
+        let capacity = self.sweep_capacity();
+        let _work = self.grid.context.reserve(
+            product(&[used, capacity, 8, 4])?
+                + product(&[used, used, 8, 2 * weights.len().max(1)])?,
+        )?;
+        // W[r, s] column-major, and whether it has an imaginary part at all.
+        let planes: Vec<([Vec<f64>; 2], bool)> = weights
+            .iter()
+            .map(|w| {
+                let mut planes = [vec![0.; used * used], vec![0.; used * used]];
+                for r in 0..used {
+                    for s in 0..used {
+                        planes[0][r + used * s] = w[r * n + s].re;
+                        planes[1][r + used * s] = w[r * n + s].im;
+                    }
+                }
+                let complex = planes[1].iter().any(|v| *v != 0.);
+                (planes, complex)
+            })
+            .collect();
+        let mut functions = [vec![0.; used * capacity], vec![0.; used * capacity]];
+        let mut product_planes = [vec![0.; used * capacity], vec![0.; used * capacity]];
+        self.sweep(|slab| {
+            let count = slab.points.len();
+            self.block(slab, 0..used, false, &mut functions);
+            for ((weights, complex), out) in planes.iter().zip(outs.iter_mut()) {
+                // E = W Phi: Re E = Wr Pr - Wi Pi, Im E = Wr Pi + Wi Pr.
+                let mut steps = vec![(0, 0, 0, 1., 0.), (1, 0, 1, 1., 0.)];
+                if *complex {
+                    steps.extend([(0, 1, 1, -1., 1.), (1, 1, 0, 1., 1.)]);
+                }
+                for (plane, w_plane, f_plane, alpha, beta) in steps {
+                    multiply(
+                        MatrixRef {
+                            values: &weights[w_plane],
+                            rows: used,
+                            columns: used,
+                            leading: used,
+                        },
+                        MatrixRef {
+                            values: &functions[f_plane],
+                            rows: used,
+                            columns: count,
+                            leading: used,
+                        },
+                        MatrixMut {
+                            values: &mut product_planes[plane],
+                            rows: used,
+                            columns: count,
+                            leading: used,
+                        },
+                        alpha,
+                        beta,
+                    )?;
+                }
+                for x in 0..count {
+                    let mut sum = C64::default();
+                    for r in 0..used {
+                        let phi = C64::new(functions[0][r + used * x], functions[1][r + used * x]);
+                        sum += phi.conj()
+                            * C64::new(
+                                product_planes[0][r + used * x],
+                                product_planes[1][r + used * x],
+                            );
+                    }
+                    out[slab.points[x]] = sum;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The smooth part of the right density `D(G) = sum_rs w_rs rho_rs(G)` in `work` and its
@@ -536,13 +982,25 @@ impl Streamed {
         work: &mut [C64],
         compact: &mut [C64],
     ) -> Result<()> {
+        self.density(&[w], self.base, &mut [&mut *work])?;
+        self.transformed_density(fft, w, work, compact)
+    }
+
+    /// [`Streamed::contracted_density`] from the density on the grid already in `work`: its
+    /// transform, its compensation part in `compact`, and the scale.
+    fn transformed_density(
+        &self,
+        fft: &mut Fft3,
+        w: &[C64],
+        work: &mut [C64],
+        compact: &mut [C64],
+    ) -> Result<()> {
         let (n2, cells) = (self.n * self.n, self.grid.cell.cells);
-        self.density(w, work)?;
         fft.transform(work, false)?;
         let mut sums = vec![C64::default(); self.grid.channels * cells];
         for (cu, slot) in sums.iter_mut().enumerate() {
             let row = &self.charges.sums[cu * n2..][..n2];
-            *slot = w.iter().zip(row).map(|(x, y)| x * y).sum();
+            *slot = self.pairs_of_base().map(|rs| w[rs] * row[rs]).sum();
         }
         self.grid.compensation(&sums, compact);
         for (d, s) in work.iter_mut().zip(self.grid.scale.as_slice()) {
@@ -551,40 +1009,47 @@ impl Streamed {
         Ok(())
     }
 
-    /// `sum_rs w_f[r * n + s] (pq|rs)` for every left pair `rows` (`p * n + q`) and every weight
-    /// set, `values[row * weights.len() + f]`: the smooth products, the compensation charges
-    /// inside the grid's sphere, their self-energy beyond it and the one-center remainder
-    /// ([`super::pairs::onsite_contracted`]). With `Y = K D_f`, `Yc = outside Dc_f` and
-    /// `T = s conj(Y)`, a row's value is `conj(M_T[q, p] + sum_{cu} S_{cu}^{qp} Z_{cu}) / V` with
-    /// `M_T` the product of [`Streamed::overlaps`] with `F[T]` and `Z_{cu} = sum_{G in u} g_c(G)
-    /// conj(Y - Yc)(G)`, plus the tail.
-    pub(in crate::periodic) fn contracted(
-        &self,
-        setup: &Setup,
-        rows: &[usize],
-        weights: &[Vec<C64>],
-    ) -> Result<Vec<C64>> {
-        let (n, grid) = (self.n, &*self.grid);
-        let (n2, points, cells) = (n * n, grid.cell.points(), grid.cell.cells);
-        if weights.is_empty() || weights.iter().any(|w| w.len() != n2) {
+    /// The potential of the density `sum_rs w[r * n + s] rho_rs` of the first `base` functions: with
+    /// `Y = K D`, `Yc = outside Dc` and `T = s conj(Y)`, `F[T]` on the grid, the lattice sums
+    /// `Z_{cu} = sum_{G in u} g_c(G) conj(Y - Yc)(G)` of its compensation part and the charges
+    /// `sum_rs w[r * n + s] Q^{cT}_{rs}` of the density.
+    pub(in crate::periodic) fn potential(&self, w: &[C64]) -> Result<Potential> {
+        Ok(self.potentials_of(&[w])?.remove(0))
+    }
+
+    /// The potentials of the densities of `weights` ([`Streamed::potential`]), held together: a
+    /// pass over several sets of functions reads each of them once per set. The densities of all
+    /// of them are formed in one sweep of the grid.
+    pub(in crate::periodic) fn potentials(&self, weights: &[Vec<C64>]) -> Result<Vec<Potential>> {
+        let weights: Vec<&[C64]> = weights.iter().map(Vec::as_slice).collect();
+        self.potentials_of(&weights)
+    }
+
+    fn potentials_of(&self, weights: &[&[C64]]) -> Result<Vec<Potential>> {
+        let (n2, grid) = (self.n * self.n, &*self.grid);
+        let (points, cells) = (grid.cell.points(), grid.cell.cells);
+        if weights.iter().any(|w| w.len() != n2) {
             return Err(invalid(
-                "every weight set of a contracted Coulomb row needs one weight per right pair",
+                "a contracted density needs one weight per pair of the set's functions",
             ));
         }
-        if rows.iter().any(|&pq| pq >= n2) {
-            return Err(invalid("a left pair of the Coulomb rows is out of range"));
+        let _work = grid.context.reserve(product(&[points, 16, 2])?)?;
+        let mut transforms = weights
+            .iter()
+            .map(|_| grid.context.allocate::<C64>(points))
+            .collect::<Result<Vec<_>>>()?;
+        {
+            let mut outs: Vec<&mut [C64]> =
+                transforms.iter_mut().map(|t| t.as_mut_slice()).collect();
+            self.density(weights, self.base, &mut outs)?;
         }
-        let forms = weights.len();
-        let _work = grid.context.reserve(product(&[points, 16, 3])?)?;
-        let _values = grid.context.reserve(product(&[rows.len(), forms, 16])?)?;
-        let mut values = vec![C64::default(); rows.len() * forms];
-        let mut work = vec![C64::default(); points];
         let mut compact = vec![C64::default(); points];
         let mut potential = vec![C64::default(); points];
-        let scale = 1. / grid.cell.volume;
-        for (f, w) in weights.iter().enumerate() {
+        let mut out = Vec::with_capacity(weights.len());
+        for (w, mut transform) in weights.iter().zip(transforms) {
+            let work = transform.as_mut_slice();
             let mut fft = grid.fft();
-            self.contracted_density(&mut fft, w, &mut work, &mut compact)?;
+            self.transformed_density(&mut fft, w, work, &mut compact)?;
             // Y - Yc and T.
             for g in 0..points {
                 if grid.silent(g) {
@@ -597,48 +1062,174 @@ impl Streamed {
                 potential[g] = (y - compact[g] * outside).conj();
                 work[g] = grid.scale.as_slice()[g] * y.conj();
             }
-            fft.transform(&mut work, false)?;
+            fft.transform(work, false)?;
             drop(fft);
             let z = grid.collect(&potential);
-            let mut matrix = self.overlaps(&work)?;
-            for (cu, weight) in z.iter().enumerate() {
-                for (pair, slot) in matrix.iter_mut().enumerate() {
-                    *slot += weight * self.charges.sums[cu * n2 + pair];
+            let mut charge = Vec::with_capacity(grid.channels * cells);
+            for c in 0..grid.channels {
+                for t in 0..cells {
+                    let q = &self.charges.charges[(c * cells + t) * n2..][..n2];
+                    charge.push(self.pairs_of_base().map(|rs| w[rs] * q[rs]).sum());
                 }
             }
-            let charge: Vec<C64> = {
-                let mut by_channel = Vec::with_capacity(grid.channels * cells);
-                for c in 0..grid.channels {
-                    for t in 0..cells {
-                        let q = &self.charges.charges[(c * cells + t) * n2..][..n2];
-                        by_channel.push(w.iter().zip(q).map(|(x, y)| x * y).sum());
-                    }
-                }
-                by_channel
-            };
-            for (row, &pq) in rows.iter().enumerate() {
+            out.push(Potential {
+                transform,
+                z,
+                charge,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The smooth, compensation and tail parts of the Coulomb rows `rows` (left pairs `p * n + q`)
+    /// against the density whose potential is `potential`: `conj(M_T[q, p] + sum_{cu} S_{cu}^{qp}
+    /// Z_{cu}) / V` with `matrix` the `M_T` of [`Streamed::matrices`] (the product of the set's
+    /// functions with `F[T]`), plus the tail.
+    fn smooth_rows(&self, potential: &Potential, mut matrix: Vec<C64>, rows: &[usize]) -> Vec<C64> {
+        let (n, grid) = (self.n, &*self.grid);
+        let (n2, cells) = (n * n, grid.cell.cells);
+        for (cu, weight) in potential.z.iter().enumerate() {
+            for (pair, slot) in matrix.iter_mut().enumerate() {
+                *slot += weight * self.charges.sums[cu * n2 + pair];
+            }
+        }
+        let scale = 1. / grid.cell.volume;
+        rows.iter()
+            .map(|&pq| {
                 let (p, q) = (pq / n, pq % n);
                 let swapped = q * n + p;
                 let mut value = matrix[q * n + p].conj() * scale;
                 for (c, tail) in grid.tails.iter().enumerate() {
                     for t in 0..cells {
                         let charges = self.pair_charges_at(c, t, swapped);
-                        value += *tail * charges.conj() * charge[c * cells + t];
+                        value += *tail * charges.conj() * potential.charge[c * cells + t];
                     }
                 }
+                value
+            })
+            .collect()
+    }
+
+    /// The products of the set's functions with each of the potentials' `F[T]`, `M_T[q * n + s]`,
+    /// in one sweep of the grid: the cross pairs only for a set that shares leading functions.
+    fn matrices(&self, potentials: &[&Potential]) -> Result<Vec<Vec<C64>>> {
+        let transforms: Vec<&[C64]> = potentials.iter().map(|p| p.transform.as_slice()).collect();
+        if self.base < self.n {
+            self.cross_overlaps(&transforms)
+        } else {
+            self.overlaps(&transforms)
+        }
+    }
+
+    /// `sum_rs w_f[r * n + s] (pq|rs)` for every left pair `rows` (`p * n + q`) and every weight
+    /// set, `values[row * weights.len() + f]`: the smooth products, the compensation charges
+    /// inside the grid's sphere, their self-energy beyond it and the one-center remainder
+    /// ([`super::pairs::onsite_contracted`]); the potential of each density is formed in turn
+    /// and dropped ([`Streamed::potential`], [`Streamed::smooth_rows`]).
+    pub(in crate::periodic) fn contracted(
+        &self,
+        setup: &Setup,
+        rows: &[usize],
+        weights: &[Vec<C64>],
+    ) -> Result<Vec<C64>> {
+        self.contracted_by(setup, rows, weights, None)
+    }
+
+    /// [`Streamed::contracted`] with the potentials of the densities already formed
+    /// ([`Streamed::potentials`], by this set or by one that shares its leading functions: the
+    /// potential of a density is the first `base` functions' only), one for each weight set; the
+    /// products with all of them take one sweep of the grid.
+    pub(in crate::periodic) fn contracted_with(
+        &self,
+        setup: &Setup,
+        rows: &[usize],
+        weights: &[Vec<C64>],
+        potentials: &[Potential],
+    ) -> Result<Vec<C64>> {
+        if potentials.len() != weights.len() {
+            return Err(invalid(
+                "a contracted Coulomb row needs the potential of every weight set",
+            ));
+        }
+        self.contracted_by(setup, rows, weights, Some(potentials))
+    }
+
+    fn contracted_by(
+        &self,
+        setup: &Setup,
+        rows: &[usize],
+        weights: &[Vec<C64>],
+        given: Option<&[Potential]>,
+    ) -> Result<Vec<C64>> {
+        let (n, grid) = (self.n, &*self.grid);
+        let n2 = n * n;
+        if weights.is_empty() || weights.iter().any(|w| w.len() != n2) {
+            return Err(invalid(
+                "every weight set of a contracted Coulomb row needs one weight per right pair",
+            ));
+        }
+        if rows.iter().any(|&pq| pq >= n2) {
+            return Err(invalid("a left pair of the Coulomb rows is out of range"));
+        }
+        // A set that shares its leading functions has the overlaps of the cross pairs only.
+        if self.base < n
+            && rows
+                .iter()
+                .any(|&pq| (pq / n < self.base) == (pq % n < self.base))
+        {
+            return Err(invalid(
+                "the rows of a set with shared functions pair one shared function with one of its own",
+            ));
+        }
+        let forms = weights.len();
+        let _values = grid.context.reserve(product(&[rows.len(), forms, 16])?)?;
+        let mut values = vec![C64::default(); rows.len() * forms];
+        let mut put = |f: usize, column: Vec<C64>| {
+            for (row, value) in column.into_iter().enumerate() {
                 values[row * forms + f] = value;
             }
+        };
+        match given {
+            Some(potentials) => {
+                let held: Vec<&Potential> = potentials.iter().collect();
+                let matrices = self.matrices(&held)?;
+                for (f, (potential, matrix)) in potentials.iter().zip(matrices).enumerate() {
+                    put(f, self.smooth_rows(potential, matrix, rows));
+                }
+            }
+            None => {
+                for (f, w) in weights.iter().enumerate() {
+                    let potential = self.potential(w)?;
+                    let matrix = self.matrices(&[&potential])?.remove(0);
+                    put(f, self.smooth_rows(&potential, matrix, rows));
+                }
+            }
         }
+        let tables = match grid.onsite.get() {
+            Some(tables) => tables,
+            None => {
+                let built = onsite_tables(&grid.context, setup, &self.charges)?;
+                grid.onsite.get_or_init(|| built)
+            }
+        };
         onsite_contracted(
             &grid.context,
             setup,
             &grid.cell,
             &self.charges,
+            tables,
             rows,
             weights,
             &mut values,
         )?;
         Ok(values)
+    }
+
+    /// The indices `r * n + s` of the pairs of the base functions, in order: the pairs a density's
+    /// weights are about (the whole `n^2` of a set whose functions all carry the density).
+    fn pairs_of_base(&self) -> impl Iterator<Item = usize> {
+        let (n, base) = (self.n, self.base);
+        (0..base).flat_map(move |r| (0..base).map(move |s| r * n + s))
     }
 
     fn pair_charges_at(&self, channel: usize, cell: usize, pair: usize) -> C64 {
@@ -699,7 +1290,7 @@ impl Streamed {
                 }
                 let partner = work[g] + compact[g];
                 let partner = partner * k - compact[g] * outside;
-                let v = &grid.wave.as_slice()[3 * g..3 * g + 3];
+                let v = &grid.cell.vector(grid.cell.frequencies(g));
                 for (atom, m) in moving.iter().enumerate() {
                     for axis in 0..3 {
                         // d/dR e^{-iG.R} = -i G e^{-iG.R}.

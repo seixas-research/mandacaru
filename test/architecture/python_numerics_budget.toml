@@ -46,7 +46,7 @@ zero_sloc = 3103
 "basis/filtering.py" = { cmp = 4, nloops = 1, sloc = 116, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 108, category = "hand-off" }
-"calculation.py" = { bi = 3, imp = 1, addsub = 3, cmp = 24, nloops = 4, sloc = 1729 }
+"calculation.py" = { bi = 3, imp = 1, addsub = 3, cmp = 23, nloops = 4, sloc = 1720 }
 "circuits/profiling.py" = { imp = 5, sloc = 89 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 108 }
 "core/__init__.py" = { bi = 1, sloc = 41 }
@@ -110,6 +110,7 @@ zero_sloc = 3103
 "resources.py" = { bi = 2, cmp = 3, nloops = 1, sloc = 116 }
 "results.py" = { imp = 1, cmp = 7, tern = 3, nloops = 1, sloc = 556 }
 "specifications.py" = { cmp = 1, sloc = 101 }
+"spinor_pool.py" = { sloc = 7 }
 "structure.py" = { cmp = 2, sloc = 92 }
 "units.py" = { cmp = 1, tern = 1, sloc = 47 }
 "utils/__init__.py" = { bi = 1, sloc = 35 }

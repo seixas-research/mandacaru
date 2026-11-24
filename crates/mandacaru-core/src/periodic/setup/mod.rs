@@ -34,7 +34,10 @@ pub mod symmetry;
 // Re-exports
 pub use blocks::{ion_operator, multipole_blocks, overlap_operator};
 pub use matrices::{kpoint_matrices, MatrixAssembly};
-pub use parse::{create_setup, parse_input_json, AtomSpec, SetupInput};
+pub use parse::{
+    create_setup, create_setup_directed, parse_directions_json, parse_input_json, AtomSpec,
+    SetupInput,
+};
 pub use provider::{Core, Inputs, Operators, SetupDerivatives};
 pub use symmetry::Symmetry;
 
@@ -90,6 +93,8 @@ pub struct PeriodicSetup {
     pub relativistic: bool,
     pub spins: usize,
     pub moments: Vec<f64>,
+    /// The unit direction each atom's initial moment points along (`+z` for a collinear start).
+    pub directions: Vec<[f64; 3]>,
     pub spinor: bool,
     pub time_reversal: bool,
     pub pins: Pins,
@@ -283,21 +288,33 @@ impl PeriodicSetup {
             .iter()
             .map(|&s| self.datasets[s].valence_charge)
             .collect();
-        let scalar_m = fields::initial_magnetization(
-            ctx,
-            &self.grid,
-            &species_tables,
-            &placed_atoms,
-            &charges,
-            &self.moments,
-        )?;
+        let magnetization = |moments: &[f64]| {
+            fields::initial_magnetization(
+                ctx,
+                &self.grid,
+                &species_tables,
+                &placed_atoms,
+                &charges,
+                moments,
+            )
+        };
         let initial_m = if self.spinor {
-            let n = scalar_m.as_slice().len();
+            // `m_x, m_y, m_z` as three blocks: each atom's moment along its own direction.
+            let n = self.grid.index.points();
             let mut vector = ctx.allocate::<f64>(product(&[3, n])?)?;
-            vector.as_mut_slice()[2 * n..].copy_from_slice(scalar_m.as_slice());
+            for axis in 0..3 {
+                let along: Vec<f64> = self
+                    .moments
+                    .iter()
+                    .zip(&self.directions)
+                    .map(|(&m, d)| m * d[axis])
+                    .collect();
+                let field = magnetization(&along)?;
+                vector.as_mut_slice()[axis * n..(axis + 1) * n].copy_from_slice(field.as_slice());
+            }
             vector
         } else {
-            scalar_m
+            magnetization(&self.moments)?
         };
 
         let comp_charges: Vec<f64> = self
@@ -589,6 +606,7 @@ impl PeriodicSetup {
             relativistic: self.relativistic,
             spins: self.spins,
             moments: self.moments.clone(),
+            directions: self.directions.clone(),
             spinor: self.spinor,
             time_reversal: self.time_reversal,
             pins: self.pins.clone(),
@@ -629,7 +647,7 @@ impl PeriodicSetup {
         input.grid_shape = self.pins.grid_shape;
         input.filter_cutoff = Some(self.pins.filter_cutoff);
         input.sigma = Some(self.pins.sigma);
-        create_setup(ctx, input, self.datasets.clone())
+        create_setup_directed(ctx, input, self.directions.clone(), self.datasets.clone())
     }
 
     /// [`PeriodicSetup::with_geometry`] on this cell: the atoms moved to `fractional`.
@@ -659,7 +677,7 @@ impl PeriodicSetup {
         input.grid_shape = self.pins.grid_shape;
         input.filter_cutoff = Some(self.pins.filter_cutoff);
         input.sigma = Some(self.pins.sigma);
-        create_setup(ctx, input, self.datasets.clone())
+        create_setup_directed(ctx, input, self.directions.clone(), self.datasets.clone())
     }
 
     /// The fractional coordinates of the atoms in this cell.

@@ -753,22 +753,13 @@ impl Crystal {
                 .ok_or_else(|| invalid("missing functional"))?,
         )?;
         // The scope of a hybrid + U crystal is the setup's (`models::hubbard_request`): a snapshot
-        // carries its functional, spin channels, spinor flag and listed mesh, so a crystal built
-        // outside the setup meets the same table and the same named refusals. The request is the
-        // table's presence, whatever its `U`.
+        // carries its functional and spinor flag, so a crystal built outside the setup meets the
+        // same table and the same named refusal. The request is the table's presence, whatever its
+        // `U`.
         if !v["hubbard"].is_null() {
-            use crate::models::hubbard_request::{
-                check_crystal_case, check_scope, CrystalCase, Use,
-            };
+            use crate::models::hubbard_request::{check_crystal_case, check_scope, Use};
             check_scope(definition.name, precision.name(), Use::CrystalScf)?;
-            check_crystal_case(
-                definition.name,
-                CrystalCase {
-                    spinor,
-                    spins,
-                    reduced_mesh: permutations.len() > 1 && points.len() > 1,
-                },
-            )?;
+            check_crystal_case(definition.name, spinor)?;
         }
         if definition.screened_exchange.is_some() {
             hybrid_needs_a_complete_mesh(&points, permutations.len())?;

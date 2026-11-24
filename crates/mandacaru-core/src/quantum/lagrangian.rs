@@ -17,13 +17,31 @@
 //! exponential differences its analytic gradients (its Frechet recurrence has no second order).
 //! The truncated solve of [`symmetric_solve`] inverts either.
 //!
+//! A solver's last accepted point can be a loose stop: its optimizer ends on an iteration budget or
+//! on an energy line search that no longer resolves roundoff, and a parameter surface as sloppy as
+//! the ADAPT-VQE ones (Hessian eigenvalues from 1e-8 to 15 Ha/rad^2) leaves `|g|` of 1e-9 to 1e-7
+//! along the soft directions, up to 0.02 rad from the minimum. The Hessian there is not that of the
+//! minimum (measured on linear H4 with 6 orbitals: lowest eigenvalue -1.2e-8 against a noise cutoff
+//! of 1.5e-9 at the stop, -1e-12 after the optimization continued), and the same state was
+//! refused or accepted on the last digit of the integrals. [`QuantumProblem::polish`] therefore
+//! continues the solver's own optimizer (BFGS) from a state within [`Polishing::ceiling`] of
+//! stationary to the force-grade gradient [`Polishing::tolerance`], at the fixed operator
+//! sequence; the force is then taken at the polished state, whose energy is the one the force
+//! reports. A state farther from stationary than the ceiling was left off the optimum on purpose
+//! and is corrected exactly as before; a state at a genuine saddle is still refused by name.
+//! [`QuantumProblem::subspace_polish_verdict`] does the same for a weighted subspace ensemble: the
+//! objective is `sum_j w_j E_j` of the reference determinants evolved by the one ansatz, the polish
+//! stops on the largest component of `sum_j w_j g_j` (the stationarity of the ensemble, not of one
+//! state), and the state the force differentiates, `sum_j c_j psi_j` at fixed `c`, is followed to
+//! the polished parameters. Both run the one [`QuantumProblem::continue_polish`].
+//!
 //! References (`utils/bibliography.py`): the z-vector, Handy and Schaefer, J. Chem. Phys. 81,
 //! 5031 (1984); the Lagrangian formulation, Helgaker and Jorgensen, Theor. Chim. Acta 75, 111
 //! (1989); variational quantum states, Mitarai, Nakagawa and Mizukami, Phys. Rev. Research 2,
 //! 013129 (2020).
 use super::amplitude::{inner_wide, stack, Amplitude};
 use super::evolution::{exponential, inner};
-use super::{solver::QuantumProblem, Basis, Operator, State, C64};
+use super::{optimizer, solver::QuantumProblem, Basis, Operator, State, C64};
 use crate::{math::storage::Precision, math::symmetric_solve, Error, Result};
 use nalgebra::DMatrix;
 
@@ -51,6 +69,9 @@ pub struct Options {
     pub solver: symmetric_solve::Options,
     /// More parameters than this refuse: the exact Hessian holds two states per generator.
     pub max_parameters: usize,
+    /// The force-grade polish of a loosely converged state ([`QuantumProblem::polish`]); `None`
+    /// takes the state as given.
+    pub polish: Option<Polishing>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -59,8 +80,147 @@ impl Default for Options {
             hessian_step: 1e-4,
             solver: symmetric_solve::Options::default(),
             max_parameters: 1500,
+            polish: Some(Polishing::default()),
         }
     }
+}
+
+/// When and how far a loosely converged state is polished (see the module documentation).
+#[derive(Clone, Copy, Debug)]
+pub struct Polishing {
+    /// The polish stops when the largest `|g_k|` is at most this (Ha/rad): a tenth of the default
+    /// `floor`, which is a 2-norm, so that a polished state of up to 100 parameters is stationary
+    /// to the floor.
+    pub tolerance: f64,
+    /// A state whose `|g|` (2-norm) is above this was left off the optimum on purpose (a
+    /// displaced ansatz, a checkpoint, a noisy optimizer) and is not polished: the Lagrangian
+    /// correction corrects its first-order displacement. Ten times the ADAPT pool-gradient stop
+    /// (1e-7) and a thousand times the optimizer's (1e-9 on the largest component) of the defaults.
+    pub ceiling: f64,
+    /// Most BFGS iterations of the polish (measured on a 39-parameter state: 228 from the loose
+    /// stop; 3000 is a bound, not a tuning).
+    pub max_iterations: usize,
+}
+impl Default for Polishing {
+    fn default() -> Self {
+        Self {
+            tolerance: 1e-11,
+            ceiling: 1e-6,
+            max_iterations: 3000,
+        }
+    }
+}
+
+/// What the polish did to a loosely converged state: its parameters were optimized further at the
+/// fixed operator sequence and the force is taken at the result.
+#[derive(Clone, Debug)]
+pub struct Polish {
+    /// `|g|` (2-norm) before and after.
+    pub gradient_before: f64,
+    pub gradient_after: f64,
+    /// The largest `|g_k|` after (the quantity [`Polishing::tolerance`] bounds).
+    pub max_gradient_after: f64,
+    /// `E(polished) - E(held)` (Ha): the energy of the state the force belongs to against the
+    /// state that was given. For a subspace root it is that root's energy: first order in the
+    /// move and of either sign, since only the ensemble is stationary.
+    pub energy_change: f64,
+    /// A subspace ensemble: `sum_j w_j (E_j(polished) - E_j(held))`, the objective the polish
+    /// lowered (never positive); `None` for a single state.
+    pub ensemble_change: Option<f64>,
+    /// `|theta_polished - theta_held|` (rad).
+    pub distance: f64,
+    pub steps: usize,
+    pub evaluations: usize,
+    /// The continued point had the lower `|g|` and replaced the held one (otherwise the held
+    /// state came back and the force is taken at it).
+    pub kept: bool,
+    /// The optimizer reached [`Polishing::tolerance`].
+    pub converged: bool,
+    pub message: String,
+}
+
+impl Polish {
+    /// The one clause of the run log for a polish that ran: what the continuation did, which
+    /// state the force and its energy belong to, and how that energy differs from the given
+    /// state's (the energy a result reports is the solver's).
+    pub fn clause(&self) -> String {
+        let (gradient, energy) = match self.ensemble_change {
+            None => ("|g|", format!("energy {:+.3e} Ha", self.energy_change)),
+            Some(ensemble) => (
+                "ensemble |g|",
+                format!(
+                    "root energy {:+.3e} Ha, ensemble {ensemble:+.3e} Ha",
+                    self.energy_change
+                ),
+            ),
+        };
+        let outcome = if self.kept {
+            "continued the loose stop"
+        } else {
+            "continued without gain, kept the held state"
+        };
+        format!(
+            "{outcome}: {gradient} {:.3e} -> {:.3e} Ha/rad (largest {:.3e}), {} steps, moved {:.3e} \
+             rad, {energy}; the force and energy_ha belong to the {} state (the reported energy is \
+             the solver's)",
+            self.gradient_before,
+            self.gradient_after,
+            self.max_gradient_after,
+            self.steps,
+            self.distance,
+            if self.kept { "polished" } else { "held" },
+        )
+    }
+}
+
+/// A polished state: its parameters, the state they prepare and its energy (a subspace root:
+/// the eigenstate the force differentiates and its energy).
+pub struct Polished {
+    pub parameters: Vec<f64>,
+    pub state: State,
+    pub energy: f64,
+    pub report: Polish,
+}
+
+/// Why the polish left a state as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// `Options::polish` is `None`.
+    Off,
+    /// `|g|` is within `Options::floor`: nothing to do.
+    Stationary,
+    /// The largest `|g_k|` is already within [`Polishing::tolerance`].
+    ForceGrade,
+    /// `|g|` is above [`Polishing::ceiling`] (or not finite): left off the optimum on purpose.
+    Displaced,
+}
+
+/// What [`QuantumProblem::polish_verdict`] did with a state.
+pub enum Verdict {
+    Skipped(Skip),
+    Polished(Polished),
+}
+
+/// One point of the objective a polish minimizes: its energy, its gradient and what the caller
+/// keeps of it (the prepared state).
+struct Point<T> {
+    energy: f64,
+    gradient: Vec<f64>,
+    kept: T,
+}
+
+/// The result of [`QuantumProblem::continue_polish`]: the parameters and point it ended on
+/// (the held ones when the continued point did not lower `|g|`: `kept` false) and its report.
+struct Continued<T> {
+    parameters: Vec<f64>,
+    point: Point<T>,
+    report: Polish,
+    kept: bool,
+}
+
+enum Run<T> {
+    Skipped(Skip),
+    Continued(Continued<T>),
 }
 
 /// How the Hessian was built and inverted: its spectrum, the noise that limits it and what was
@@ -144,6 +304,44 @@ pub enum SubspaceResidual {
         solve: Solve,
         terms: Vec<SubspaceTerm>,
     },
+}
+
+/// What a Hessian with a negative curvature beyond its noise cutoff means, appended to the refusal.
+const SADDLE: &str =
+    ". The state is not at a minimum of the parameter surface (a saddle point or a \
+     maximum: the energy falls along that direction) and the Lagrangian correction needs a \
+     minimum: re-optimize it (another optimizer, start or operator sequence), or continue the \
+     optimization to a force-grade gradient";
+
+/// The coefficients `<prepared_j|eigenstate>` of an eigenstate over the prepared states that must
+/// span it (to `1e-8` in the squared norm).
+fn subspace_coefficients(prepared: &[&[C64]], eigenstate: &[C64]) -> Result<Vec<C64>> {
+    let coeffs: Vec<C64> = prepared.iter().map(|p| inner(p, eigenstate)).collect();
+    let proj_sq: f64 = coeffs.iter().map(|c| c.norm_sqr()).sum();
+    if (1. - proj_sq).abs() > 1e-8 {
+        return Err(invalid(format!(
+            "eigenstate lies outside the prepared subspace span (projection norm^2 = {proj_sq:.6e})"
+        )));
+    }
+    Ok(coeffs)
+}
+
+/// `state` must be the state `prepared` (the ansatz's own), to a global phase.
+fn check_prepared(prepared: &[C64], state: &[C64]) -> Result<()> {
+    if prepared.len() != state.len() {
+        return Err(invalid(
+            "the state and the ansatz live in different registers",
+        ));
+    }
+    let overlap: C64 = prepared.iter().zip(state).map(|(a, b)| a.conj() * b).sum();
+    if (1. - overlap.norm()).abs() > 1e-8 {
+        return Err(invalid(format!(
+            "the state is not the one the operator sequence and parameters prepare (overlap {:.3e}): \
+             the Lagrangian correction needs the optimized ansatz it differentiates",
+            overlap.norm()
+        )));
+    }
+    Ok(())
 }
 
 fn norm(v: &[f64]) -> f64 {
@@ -469,6 +667,302 @@ impl QuantumProblem {
         self.tangent_from(ansatz, None, z)
     }
 
+    /// The loosely converged objective at `parameters` continued to the force-grade gradient
+    /// `options.polish`, for any objective `evaluate` (a state's energy, a subspace ensemble's
+    /// weighted energy): skipped when polishing is off, when `|g|` is within `options.floor`
+    /// (stationary: nothing to do), above [`Polishing::ceiling`] (left off the optimum on purpose)
+    /// or when the largest component is already within [`Polishing::tolerance`]. The optimizer is
+    /// the solver's own (BFGS) at the fixed operator sequence; the polished point is kept only if
+    /// its `|g|` is below the start's, otherwise the held parameters come back (`converged`
+    /// false). `check_held` validates what the held point kept (that it is the state the caller
+    /// holds).
+    fn continue_polish<T>(
+        &self,
+        options: &Options,
+        parameters: &[f64],
+        evaluate: impl Fn(&[f64]) -> Result<Point<T>>,
+        check_held: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<Run<T>> {
+        let Some(polishing) = options.polish else {
+            return Ok(Run::Skipped(Skip::Off));
+        };
+        if self.precision != Precision::Float64 {
+            return Err(invalid("the force-grade polish needs float64 states"));
+        }
+        if !(polishing.tolerance > 0.)
+            || !(polishing.ceiling >= 0.)
+            || polishing.max_iterations == 0
+        {
+            return Err(invalid(
+                "the force-grade polish needs a positive tolerance, a nonnegative ceiling and an iteration budget",
+            ));
+        }
+        self.context.run(|| {
+            let held = evaluate(parameters)?;
+            check_held(&held.kept)?;
+            let before = norm(&held.gradient);
+            let largest = held.gradient.iter().fold(0f64, |m, g| m.max(g.abs()));
+            // A nonfinite gradient is the Lagrangian correction's to refuse by name.
+            let skip = if !before.is_finite() || before > polishing.ceiling {
+                Some(Skip::Displaced)
+            } else if before <= options.floor {
+                Some(Skip::Stationary)
+            } else if largest <= polishing.tolerance {
+                Some(Skip::ForceGrade)
+            } else {
+                None
+            };
+            if let Some(skip) = skip {
+                return Ok(Run::Skipped(skip));
+            }
+            let bfgs = optimizer::Options {
+                method: optimizer::Method::Bfgs,
+                tolerance: Some(polishing.tolerance),
+                max_iterations: polishing.max_iterations,
+                max_evaluations: 10 * polishing.max_iterations,
+                ..Default::default()
+            };
+            let outcome = optimizer::minimize(&self.context, parameters, &bfgs, |theta| {
+                let at = evaluate(theta)?;
+                Ok((at.energy, at.gradient))
+            })?;
+            let after = evaluate(&outcome.parameters)?;
+            let after_norm = norm(&after.gradient);
+            let max_after = after.gradient.iter().fold(0f64, |m, g| m.max(g.abs()));
+            let report = |kept: bool| Polish {
+                gradient_before: before,
+                gradient_after: if kept { after_norm } else { before },
+                max_gradient_after: if kept { max_after } else { largest },
+                energy_change: if kept { after.energy - held.energy } else { 0. },
+                ensemble_change: None,
+                distance: if kept {
+                    norm(
+                        &outcome
+                            .parameters
+                            .iter()
+                            .zip(parameters)
+                            .map(|(a, b)| a - b)
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    0.
+                },
+                steps: outcome.steps,
+                evaluations: outcome.history.len(),
+                kept,
+                converged: kept && max_after <= polishing.tolerance,
+                message: outcome.message.clone(),
+            };
+            Ok(Run::Continued(
+                if after_norm.is_finite() && after_norm < before {
+                    Continued {
+                        report: report(true),
+                        parameters: outcome.parameters,
+                        point: after,
+                        kept: true,
+                    }
+                } else {
+                    Continued {
+                        report: report(false),
+                        parameters: parameters.to_vec(),
+                        point: held,
+                        kept: false,
+                    }
+                },
+            ))
+        })
+    }
+
+    /// The loosely converged state `state` of `ansatz` continued to the force-grade gradient
+    /// `options.polish`, or the reason it was left as it was (see [`Self::continue_polish`]).
+    pub fn polish_verdict(
+        &self,
+        ansatz: &Ansatz<'_>,
+        state: &[C64],
+        options: &Options,
+    ) -> Result<Verdict> {
+        let Ansatz {
+            indices,
+            parameters,
+            product_form,
+        } = *ansatz;
+        let run = self.continue_polish(
+            options,
+            parameters,
+            |theta| {
+                let at = self.evaluate(indices, theta, product_form)?;
+                Ok(Point {
+                    energy: at.energy,
+                    gradient: at.gradient,
+                    kept: at.state,
+                })
+            },
+            |held| check_prepared(held.complex128()?, state),
+        )?;
+        Ok(match run {
+            Run::Skipped(skip) => Verdict::Skipped(skip),
+            Run::Continued(c) => Verdict::Polished(Polished {
+                parameters: c.parameters,
+                energy: c.point.energy,
+                state: c.point.kept,
+                report: c.report,
+            }),
+        })
+    }
+
+    /// [`Self::polish_verdict`] as the polished state, `None` when it was left as it was.
+    pub fn polish(
+        &self,
+        ansatz: &Ansatz<'_>,
+        state: &[C64],
+        options: &Options,
+    ) -> Result<Option<Polished>> {
+        Ok(match self.polish_verdict(ansatz, state, options)? {
+            Verdict::Polished(polished) => Some(polished),
+            Verdict::Skipped(_) => None,
+        })
+    }
+
+    /// The loosely converged subspace ensemble of `ansatz` (minimized under `weights`) continued
+    /// to a force-grade ensemble gradient, and the state `eigenstate` followed to the polished
+    /// parameters: the objective is `sum_j w_j E_j` of the reference determinants `j` evolved by
+    /// the one ansatz, its gradient `sum_j w_j g_j`. `eigenstate` is `sum_j c_j psi_j` over the
+    /// evolved determinants (a bare ensemble member, or a Rayleigh-Ritz root), and the force
+    /// differentiates it at fixed `c` ([`Self::subspace_lagrangian`]): the polished state is
+    /// `sum_j c_j psi_j(theta_polished)`. `Polished::state` is that state, `Polished::energy` its
+    /// energy and `Polish::energy_change` its change (first order in the move and of either sign,
+    /// as only the ensemble is stationary); `Polish::ensemble_change` is the objective's.
+    pub fn subspace_polish_verdict(
+        &self,
+        ansatz: &Ansatz<'_>,
+        weights: &[f64],
+        eigenstate: &[C64],
+        options: &Options,
+    ) -> Result<Verdict> {
+        if options.polish.is_none() {
+            return Ok(Verdict::Skipped(Skip::Off));
+        }
+        super::subspace::validate_subspace_weights(weights)?;
+        let Ansatz {
+            indices,
+            parameters,
+            product_form,
+        } = *ansatz;
+        if parameters.is_empty() {
+            return Ok(Verdict::Skipped(Skip::Stationary));
+        }
+        self.context.run(|| {
+            let basis = self.register("the subspace force-grade polish")?;
+            let d = basis.len();
+            if eigenstate.len() != d {
+                return Err(invalid(
+                    "the eigenstate and the ansatz live in different registers",
+                ));
+            }
+            let (_, seeds) = self.subspace_seeds(d, weights.len())?;
+            let mut coefficients = Vec::new();
+            let run = self.continue_polish(
+                options,
+                parameters,
+                |theta| {
+                    let mut energy = 0.;
+                    let mut gradient = vec![0.; theta.len()];
+                    let mut prepared = Vec::with_capacity(weights.len());
+                    for (&w, seed) in weights.iter().zip(&seeds) {
+                        let at = self.evaluate_from_state(
+                            indices,
+                            theta,
+                            product_form,
+                            seed.as_slice(),
+                        )?;
+                        energy += w * at.energy;
+                        for (g, x) in gradient.iter_mut().zip(&at.gradient) {
+                            *g += w * x;
+                        }
+                        prepared.push(at.state);
+                    }
+                    Ok(Point {
+                        energy,
+                        gradient,
+                        kept: prepared,
+                    })
+                },
+                |held| {
+                    let views = held
+                        .iter()
+                        .map(|s| s.complex128())
+                        .collect::<Result<Vec<_>>>()?;
+                    coefficients = subspace_coefficients(&views, eigenstate)?;
+                    Ok(())
+                },
+            )?;
+            let c = match run {
+                Run::Skipped(skip) => return Ok(Verdict::Skipped(skip)),
+                Run::Continued(c) => c,
+            };
+            let held_energy = self.expectation(basis, eigenstate)?;
+            let mut buffer = self.context.allocate::<C64>(d)?;
+            if c.kept {
+                let polished = c
+                    .point
+                    .kept
+                    .iter()
+                    .map(|s| s.complex128())
+                    .collect::<Result<Vec<_>>>()?;
+                for (i, out) in buffer.as_mut_slice().iter_mut().enumerate() {
+                    *out = coefficients
+                        .iter()
+                        .zip(&polished)
+                        .map(|(&coefficient, state)| coefficient * state[i])
+                        .sum();
+                }
+            } else {
+                buffer.as_mut_slice().copy_from_slice(eigenstate);
+            }
+            let energy = if c.kept {
+                self.expectation(basis, buffer.as_slice())?
+            } else {
+                held_energy
+            };
+            let mut report = c.report;
+            report.ensemble_change = Some(report.energy_change);
+            report.energy_change = energy - held_energy;
+            let parameters = c.parameters;
+            Ok(Verdict::Polished(Polished {
+                parameters,
+                state: C64::wrap(buffer),
+                energy,
+                report,
+            }))
+        })
+    }
+
+    /// `<state|H|state>` (float64).
+    fn expectation(&self, basis: &Basis, state: &[C64]) -> Result<f64> {
+        let mut out = self.context.allocate::<C64>(state.len())?;
+        self.hamiltonian_into(basis, state, out.as_mut_slice());
+        Ok(inner(state, out.as_slice()).re)
+    }
+
+    /// The determinants `|row_j>` of the first `count` references of the particle sector (the
+    /// seeds a subspace ensemble evolves) and their rows.
+    fn subspace_seeds(
+        &self,
+        d: usize,
+        count: usize,
+    ) -> Result<(Vec<usize>, Vec<crate::Buffer<C64>>)> {
+        let rows = self.subspace_ref_rows(count)?;
+        let seeds = rows
+            .iter()
+            .map(|&row| {
+                let mut seed = self.context.allocate::<C64>(d)?;
+                seed.as_mut_slice()[row] = C64::new(1., 0.);
+                Ok(seed)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((rows, seeds))
+    }
+
     /// The parameter gradient of the state `state`, which must be this ansatz's state, and the
     /// solution of `H z = g` with the states `psi ± s psi'`.
     pub fn lagrangian(
@@ -496,17 +990,7 @@ impl QuantumProblem {
         self.context.run(|| {
             let at = self.evaluate(indices, parameters, product_form)?;
             let prepared = at.state.complex128()?;
-            if prepared.len() != state.len() {
-                return Err(invalid("the state and the ansatz live in different registers"));
-            }
-            let overlap: C64 = prepared.iter().zip(state).map(|(a, b)| a.conj() * b).sum();
-            if (1. - overlap.norm()).abs() > 1e-8 {
-                return Err(invalid(format!(
-                    "the state is not the one the operator sequence and parameters prepare (overlap {:.3e}): \
-                     the Lagrangian correction needs the optimized ansatz it differentiates",
-                    overlap.norm()
-                )));
-            }
+            check_prepared(prepared, state)?;
             let gradient = at.gradient;
             let gradient_norm = norm(&gradient);
             if gradient.len() != parameters.len() || !gradient_norm.is_finite() {
@@ -525,9 +1009,14 @@ impl QuantumProblem {
             let (hessian, gradient_evaluations, hamiltonian_actions) =
                 self.parameter_hessian(ansatz, options)?;
             let solution = symmetric_solve::solve(&hessian, &gradient, &options.solver).map_err(|e| {
+                let saddle = if e.to_string().contains("negative curvature") {
+                    SADDLE
+                } else {
+                    ""
+                };
                 invalid(format!(
                     "the parameter Hessian cannot be inverted for the Lagrangian force correction \
-                     (|g| = {gradient_norm:.3e}): {e}"
+                     (|g| = {gradient_norm:.3e}): {e}{saddle}"
                 ))
             })?;
             let z_norm = norm(&solution.x);
@@ -617,30 +1106,21 @@ impl QuantumProblem {
                     "the eigenstate and the ansatz live in different registers",
                 ));
             }
-            let ref_rows = self.subspace_ref_rows(weights.len())?;
-            let mut ref_states = Vec::with_capacity(weights.len());
+            let (ref_rows, ref_states) = self.subspace_seeds(d, weights.len())?;
             let mut evals = Vec::with_capacity(weights.len());
-            let mut coeffs = Vec::with_capacity(weights.len());
-            for &row in &ref_rows {
-                let mut ref_buf = self.context.allocate::<C64>(d)?;
-                ref_buf.as_mut_slice()[row] = C64::new(1., 0.);
-                let eval = self.evaluate_from_state(
+            for seed in &ref_states {
+                evals.push(self.evaluate_from_state(
                     indices,
                     parameters,
                     product_form,
-                    ref_buf.as_slice(),
-                )?;
-                let c = inner(eval.state.complex128()?, eigenstate);
-                ref_states.push(ref_buf);
-                evals.push(eval);
-                coeffs.push(c);
+                    seed.as_slice(),
+                )?);
             }
-            let proj_sq: f64 = coeffs.iter().map(|c| c.norm_sqr()).sum();
-            if (1. - proj_sq).abs() > 1e-8 {
-                return Err(invalid(format!(
-                    "eigenstate lies outside the prepared subspace span (projection norm^2 = {proj_sq:.6e})"
-                )));
-            }
+            let prepared = evals
+                .iter()
+                .map(|e| e.state.complex128())
+                .collect::<Result<Vec<_>>>()?;
+            let coeffs = subspace_coefficients(&prepared, eigenstate)?;
             let mut chi0 = self.context.allocate::<C64>(d)?;
             for (&row, &c) in ref_rows.iter().zip(&coeffs) {
                 chi0.as_mut_slice()[row] = c;
@@ -677,9 +1157,14 @@ impl QuantumProblem {
             }
             let solution = symmetric_solve::solve(&hessian, &gradient, &options.solver).map_err(
                 |e| {
+                    let saddle = if e.to_string().contains("negative curvature") {
+                        SADDLE
+                    } else {
+                        ""
+                    };
                     invalid(format!(
                         "the subspace parameter Hessian cannot be inverted for the Lagrangian force correction \
-                         (|g| = {gradient_norm:.3e}): {e}"
+                         (|g| = {gradient_norm:.3e}): {e}{saddle}"
                     ))
                 },
             )?;

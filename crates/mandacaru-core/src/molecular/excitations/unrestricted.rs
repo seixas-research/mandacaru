@@ -209,18 +209,13 @@ impl<'a> Unrestricted<'a> {
                 let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
                 operator.poisson = true;
                 if let Some(paw) = paw {
-                    operator.pair_weights = paw.pairs.weights.clone();
+                    operator.pair_weights = paw.pairs.weights().collect();
                     for channel in &mut operator.channels {
                         let (co, cv) = (
-                            channel.orbitals.columns(0, channel.o),
-                            channel.orbitals.columns(channel.o, channel.v),
+                            channel.orbitals.columns(0, channel.o).into_owned(),
+                            channel.orbitals.columns(channel.o, channel.v).into_owned(),
                         );
-                        channel.pairs = paw
-                            .pairs
-                            .factors
-                            .iter()
-                            .map(|b| co.transpose() * b * cv)
-                            .collect();
+                        channel.pairs = paw.pairs.iter().map(|(_, b)| b.block(&co, &cv)).collect();
                     }
                 }
                 let requires_tau = crate::models::functional(name)?.requires_tau;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import json
+import os
 import time
 import warnings
 import weakref
@@ -13,7 +14,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 from .integrations.ase_properties import ASEProperties
 
-from . import _native, hubbard
+from . import _native, hubbard, spinor_pool
 from .resources import CalculationResources, parse_parallelization
 from .results import CalculationResult
 from .specifications import (
@@ -32,8 +33,8 @@ OPERATOR_POOLS = ("fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit")
 ANSATZ_NAMES = ("uccsd", "hva")
 #: The ``two_body=`` factorization methods (the integrals are always Cholesky factors).
 TWO_BODY_METHODS = ("cholesky",)
-#: The default stopping threshold of the Cholesky factorization, in eV (owner, 2026-11-10).
-DEFAULT_TWO_BODY_TOLERANCE_EV = 1e-8
+#: The default stopping threshold of the Cholesky factorization, in eV (defined once, in Rust).
+DEFAULT_TWO_BODY_TOLERANCE_EV = _native.DEFAULT_CHOLESKY_TOLERANCE_EV
 #: Methods that difference the energy at tiny steps: refused on a measured energy.
 NOISE_INTOLERANT = ("SLSQP", "BFGS", "L-BFGS", "CG")
 STABLE_METHODS = tuple(METHODS)
@@ -377,7 +378,8 @@ class Mandacaru(ASEProperties, Calculator):
         ``"adapt-vqe"``, ``"subspace-vqe"``, ``"subspace-adapt-vqe"``,
         ``"vasqa"``, ``"valsqa"``, ``"subspace-vasqa"``,
         ``"subspace-valsqa"``. Anything else raises ``ValueError`` naming
-        the available methods. ``"ghf"`` has no forces. ``"subspace-*"`` give
+        the available methods. ``"ghf"`` forces are analytic on a PAW-LCAO molecule
+        (``NotImplementedError`` on an all-electron basis). ``"subspace-*"`` give
         the forces of one eigenstate (``forces(root=...)``). Forces exist for
         the other methods on a molecule, with ``kinetic="spectral"``, no
         circuit execution, no ``taper=True`` and no periodic cell. A periodic
@@ -403,9 +405,13 @@ class Mandacaru(ASEProperties, Calculator):
         electrons (rounded to an integer); with zero moments an odd electron
         count gives one unpaired electron. Moments given as one 3-vector per
         atom (``(N, 3)``, a noncollinear start) run spinor Kohn-Sham
-        (``method="dft"``; another method raises ``NotImplementedError``,
-        and so does a crystal): the collinear state with the moments' lengths
-        is turned per atom to its moment's direction.
+        (``method="dft"``; another method raises ``NotImplementedError``): the
+        collinear state with the moments' lengths is turned per atom to its
+        moment's direction. A crystal on a spin-orbit dataset (``lda-fr``,
+        ``pbe-fr``) takes the same vectors as the start of its noncollinear
+        magnetization (its magnetic group keeps the operations that map the
+        moment vectors onto themselves); on any other dataset a crystal
+        raises ``NotImplementedError``.
     hamiltonian : Fermion, PauliSum or native PauliOperator, optional
         A Hamiltonian to minimize instead of one built from a geometry, for
         the quantum methods, run without a geometry. It needs
@@ -467,9 +473,11 @@ class Mandacaru(ASEProperties, Calculator):
         without it the calculation raises ``LibraryPathError``. A spin-orbit
         dataset (``lda-fr``, ``pbe-fr``) runs spinor (noncollinear) Kohn-Sham
         with the spin-orbit term, for a molecule and for a crystal, with
-        ``method="dft"``; any other method on a molecule raises
-        ``NotImplementedError``. A crystal accepts only
-        PAW-LCAO or UPAW-LCAO (``NotImplementedError`` at ``run()``).
+        ``method="dft"``. A molecule also runs ``"ghf"`` and the quantum
+        methods (``"vqe"``, ``"adapt-vqe"``) on the spinor reference;
+        ``"rhf"`` and ``"uhf"`` raise ``NotImplementedError``. A crystal
+        accepts only PAW-LCAO or UPAW-LCAO (``NotImplementedError`` at
+        ``run()``).
     grid_spacing : float, default 0.2
         Real-space grid spacing in Angstrom; must be positive and finite
         (``ValueError``). Used when no explicit ``grid`` is given. For the
@@ -629,23 +637,26 @@ class Mandacaru(ASEProperties, Calculator):
         the cached one raises ``ValueError``; a crystal raises ``ValueError``
         for any explicit mapping. The classical methods ignore it.
     active_space : dict, optional
-        Reduce the molecular Hamiltonian to an active space before mapping.
-        A dict with the keys: ``method`` (``"energy"``, the default, orders
-        the orbitals by SCF energy; ``"mp2"`` ranks by MP2 natural-orbital
-        occupation on a Hartree-Fock reference, closed or open shell;
-        ``"dlpno-mp2"`` does the same, closed shell only), ``orbitals`` (a count of spatial orbitals, a list of
-        orbital indices, or ``{"occupied": n, "virtual": n}``), ``frozen`` (a
-        count, a list of doubly occupied orbital indices, or ``"auto"`` for the
-        element-based frozen core, which is zero for a PAW-LCAO basis),
-        ``threshold`` (an occupation threshold in (0, 2), or ``True`` for 1e-3;
-        MP2 ranking only), and ``symmetry`` (``True`` keeps degenerate orbital
-        sets whole; closed shell only) and ``correlating_pairs`` (``True``
-        keeps the correlating partner of every active doubly occupied orbital
-        active; not together with ``symmetry``). A bad key or value raises ``ValueError`` at
-        ``run()``. ``None`` keeps every orbital. A crystal takes it
-        (``method="energy"`` only under ``crystal_orbitals="k-space"``), and
-        the classical methods ignore it. Occupied orbitals must be frozen or
-        active; the active space must be nonempty.
+        Reduce the molecular Hamiltonian to an active space before mapping. A dict with the keys:
+        ``method`` (``"energy"``, the default, orders the orbitals by SCF energy; ``"mp2"`` ranks by
+        MP2 natural-orbital occupation on a Hartree-Fock reference, closed or open shell;
+        ``"dlpno-mp2"`` does the same, closed shell only), ``orbitals`` (a count of spatial
+        orbitals, a list of orbital indices, or ``{"occupied": n, "virtual": n}``), ``frozen`` (a
+        count, a list of doubly occupied orbital indices, or ``"auto"`` for the element-based frozen
+        core, which is zero for a PAW-LCAO basis), ``threshold`` (an occupation threshold in (0, 2),
+        or ``True`` for 1e-3; MP2 ranking only), ``symmetry`` (``True`` keeps degenerate orbital
+        sets whole; closed shell only), ``correlating_pairs`` (``True`` keeps the correlating
+        partner of every active doubly occupied orbital active; not together with ``symmetry``) and,
+        for ``"dlpno-mp2"`` only, ``pno_cutoff`` (>= 0, default 1e-8), ``full_domains`` (default
+        ``False``) and ``amplitude_tolerance`` (> 0, default 1e-8). A force on a ``"dlpno-mp2"``
+        space needs ``pno_cutoff=0``, ``full_domains=True``, ``amplitude_tolerance <= 1e-12`` and no
+        ``frozen``, and raises ``NotImplementedError`` otherwise (the energy does not). A bad key or
+        value raises ``ValueError`` at ``run()``. ``None`` keeps every orbital. A crystal takes it
+        (``method="energy"`` only under ``crystal_orbitals="k-space"``), and the classical methods
+        ignore it. Occupied orbitals must be frozen or active; the active space must be nonempty.
+        On a spin-orbit molecule (a spinor reference) the unit is the Kramers pair of consecutive
+        spinors: ``orbitals`` and ``frozen`` count or index pairs, ``method="energy"`` only, and a
+        selection that cuts an exactly degenerate group of spinors raises ``NotImplementedError``.
     load_hamiltonian : path, optional
         Read a cached qubit Hamiltonian (written by ``save_hamiltonian``, JSON
         or Parquet) instead of building one; run it without a geometry. The
@@ -724,7 +735,12 @@ class Mandacaru(ASEProperties, Calculator):
         the pool supplies the generators of the fixed ansatz.
         ``ansatz="hva"`` requires ``"fermionic"``, which ``"vqe"`` already
         defaults to. The classical methods have no pool and refuse it
-        (``ValueError``).
+        (``ValueError``). On a spinor model (a molecule on a spin-orbit
+        dataset) the default of every quantum method is ``"spin-orbit"``: the
+        spin slots of a spinor are not spins, so the pools that keep the spin
+        of an excitation (``"fermionic"``, ``"qeb"``, ``"ceo"``, ``"ceo-ovp"``)
+        raise ``NotImplementedError`` there, the ``"ceo"`` pool stopping
+        5.0e-4 Ha above the exact ground state of HBr. ``"qubit"`` is allowed.
     ansatz : str or dict, default "uccsd"
         ``"uccsd"`` (the pool excitations) or ``"hva"`` (a Hamiltonian
         variational ansatz). Anything else raises ``ValueError``. A dict must
@@ -1053,9 +1069,10 @@ class Mandacaru(ASEProperties, Calculator):
         energy of the model moves by more than ``tau``, plus the roundoff of
         the Pauli coefficients at or below ``1e-12`` Ha that the operator
         drops, as the dense route does (``0`` drops only roundoff). It changes energies; the run log states it. A
-        double-factorized model has no dense tensor: analytic forces (unless ``tau`` is ``0``), MP2
-        natural orbitals, ``measurement_scheme="double-factorized"`` and the
-        model's ``two_body`` raise ``NotImplementedError``. Any other method,
+        double-factorized model has no dense tensor: MP2 natural orbitals, ``measurement_scheme="double-factorized"``
+        and the model's ``two_body`` raise ``NotImplementedError``. Its analytic forces are the exact derivative at
+        a fixed kept set; a kept/dropped leaf eigenvalue gap below ``1e-5`` (relative) refuses (``NotImplementedError``).
+        Any other method,
         representation or key raises ``ValueError``. A crystal builds no
         two-body tensor.
     paw_dataset : str, optional
@@ -1070,8 +1087,8 @@ class Mandacaru(ASEProperties, Calculator):
         error). ``True`` and ``"auto"`` behave identically, and for a
         single atom nothing is projected: otherwise the mean force is removed.
         For the variational methods with a PAW-LCAO or UPAW-LCAO basis the
-        gradient is instead evaluated along the internal (non-rigid)
-        directions of the molecule only. Any other value raises ``ValueError``.
+        gradient is instead evaluated along the internal directions only, removing rotations as
+        well as translations. Any other value raises ``ValueError``.
     kpts : sequence of int or dict, optional
         Brillouin-zone mesh of a crystal (``"dft"``, and ``"vqe"``,
         ``"adapt-vqe"``, ``"vasqa"``, ``"valsqa"``, ``"subspace-vasqa"``,
@@ -1162,9 +1179,9 @@ class Mandacaru(ASEProperties, Calculator):
         ``hubbard_u`` atom fixed by every kept operation and raises
         ``ValueError`` naming ``symmetry=False`` otherwise.
         ``NotImplementedError``, by name: what a screened hybrid (``xc="hse06"``) does not take. A
-        molecule runs its SCF and forces with it, an unpolarized crystal its SCF, forces and stress
-        (whole mesh or time-reversal half); the rest raises (spinor, spin-polarized or reduced-mesh
-        crystals, ``hubbard_response``, excited states, real time, Wannier and cRPA).
+        molecule runs its SCF and forces with it, a collinear crystal (unpolarized, spin-polarized or
+        antiferromagnetic, on any k mesh the setup builds) its SCF, forces and stress; the rest raises
+        (spinor molecules and crystals, ``hubbard_response``, excited states, real time, Wannier, cRPA).
         Other methods raise ``ValueError``. The refusals that need the geometry (element, dataset) are
         raised by the constructor when ``atoms`` is given and at the first calculation otherwise, always
         before any SCF (a molecule's at the first calculation); collinear and spin-orbit datasets both take ``hubbard_u``, forces included. With
@@ -1446,7 +1463,7 @@ class Mandacaru(ASEProperties, Calculator):
                 )
         elif len(ansatz_spec) != 1:
             raise ValueError("uccsd accepts only its name")
-        self._pool = pool
+        self._pool, self._given = pool, (opts["pool"], opts["sector"])
         if opts["sector"] is not None and type(opts["sector"]) is not bool:
             raise TypeError("sector must be True, False or None for automatic selection")
         project_translation = opts["project_translation"]
@@ -1691,13 +1708,7 @@ class Mandacaru(ASEProperties, Calculator):
             hubbard.check_atoms(self._hubbard_u, self.context, atoms, paw, self._xc)
             if self._method == "dft" and any(atoms.pbc):
                 moments = atoms.get_initial_magnetic_moments()
-                if moments is not None and np.ndim(moments) != 1:
-                    raise NotImplementedError(
-                        "noncollinear initial moments (one vector per atom) start a molecule's "
-                        "spinor Kohn-Sham; a crystal takes collinear moments (with a spin-orbit "
-                        "dataset they start its noncollinear magnetization)"
-                    )
-                if moments is not None and any(moments):
+                if moments is not None and moments.any():
                     self._unrestricted = True
         self._periodic_basis = self._basis
         # Periodic DFT holds no two-body tensor to represent: a representation other than
@@ -1911,10 +1922,8 @@ class Mandacaru(ASEProperties, Calculator):
         scheme = str(scheme).strip().lower()
         if scheme not in ("mpc", "ccmh", "kzk"):
             raise ValueError(
-                f"unknown finite-size scheme {scheme!r}; choose 'mpc' (model "
-                "periodic Coulomb), 'ccmh' (Chiesa-Ceperley-Martin-Holzmann) "
-                "or 'kzk' (Kwee-Zhang-Krakauer)."
-            )
+                f"unknown finite-size scheme {scheme!r}; choose 'mpc' (model periodic Coulomb), "
+                "'ccmh' (Chiesa-Ceperley-Martin-Holzmann) or 'kzk' (Kwee-Zhang-Krakauer).")
         geom = self._geometry
         is_periodic = False
         if geom is not None and any(geom.pbc):
@@ -1944,6 +1953,8 @@ class Mandacaru(ASEProperties, Calculator):
                 "the calculation needs to be run before computing finite-size corrections; "
                 "call get_potential_energy() first"
             )
+        if self.integrals.has_spin_orbit:
+            raise NotImplementedError("finite-size corrections read spin-free density matrices: a spin-orbit crystal's spinor model has none")
 
         integrals = solver._gradient_context.get("integrals") if hasattr(solver, "_gradient_context") else None
         if integrals is None:
@@ -2033,13 +2044,10 @@ class Mandacaru(ASEProperties, Calculator):
                     "noncollinear initial moments (one vector per atom) start spinor Kohn-Sham: "
                     f"they need method='dft', not {self.method!r}"
                 )
-            if self._molecular_smearing and (
-                self._has_spin_orbit_dataset(geometry) or geometry.moment_vectors is not None
-            ):
+            if self._molecular_smearing and geometry.moment_vectors is not None:
                 raise NotImplementedError(
-                    "smearing sets the occupations of molecular Kohn-Sham on a "
-                    "scalar-relativistic dataset and of a crystal; a spinor Kohn-Sham "
-                    "molecule (spin-orbit dataset) has integer occupations"
+                    "smearing is not available from a noncollinear start (one moment vector "
+                    "per atom): that route fills integer spinor occupations"
                 )
             if self.method == "dft" and geometry.moment_vectors is not None:
                 # A noncollinear start: collinear Kohn-Sham with the moments' lengths, turned per
@@ -2051,7 +2059,7 @@ class Mandacaru(ASEProperties, Calculator):
             elif self.method == "dft" and self._has_spin_orbit_dataset(geometry):
                 # Spinor Kohn-Sham: one set of 2m spinors with the spin-orbit term.
                 self.native_reference = self.integrals.spinor_kohn_sham(
-                    self.xc, int(sum(particles)), **self._scf_options
+                    self.xc, int(sum(particles)), **self._scf_options, **self._molecular_smearing
                 )
             elif self.method == "dft":
                 self.native_reference = self.integrals.kohn_sham(
@@ -2116,11 +2124,8 @@ class Mandacaru(ASEProperties, Calculator):
         groups a Trotterized run reads back); rewriting it from the problem
         would clobber that, so the run leaves it as it is.
         """
-        import os
-
-        if self._load_hamiltonian is None or not isinstance(
-            self._save_hamiltonian, (str, os.PathLike)
-        ):
+        saves = isinstance(self._save_hamiltonian, (str, os.PathLike))
+        if self._load_hamiltonian is None or not saves:
             return False
         try:
             return os.path.samefile(self._load_hamiltonian, self._save_hamiltonian)
@@ -2160,8 +2165,10 @@ class Mandacaru(ASEProperties, Calculator):
                 )
             else:
                 raise TypeError("hamiltonian must be a Fermion, PauliSum, or native PauliOperator")
+        orbitals, particles = self._hamiltonian_orbitals, self._hamiltonian_particles
+        mixed = self.context.spin_mixed(operator, orbitals, particles, mapping=self._mapping)
         return self.context.quantum_problem(
-            operator, self._hamiltonian_orbitals, self._hamiltonian_particles, **common
+            operator, orbitals, particles, **(spinor_pool.options(self, common) if mixed else common)
         )
 
     def _build_quantum_problem(self, reference, bloch_momentum):
@@ -2169,18 +2176,15 @@ class Mandacaru(ASEProperties, Calculator):
         if self._supplied_hamiltonian is not None:
             self.problem = self._problem_from_supplied_hamiltonian(common)
         elif self._load_hamiltonian is not None:
-            import os
-
             if not os.path.exists(self._load_hamiltonian):
-                raise FileNotFoundError(
-                    f"load_hamiltonian: no such file: {os.fspath(self._load_hamiltonian)!r}"
-                )
+                raise FileNotFoundError(f"load_hamiltonian: no such file: {os.fspath(self._load_hamiltonian)!r}")
             snapshot = self.context.read_snapshot(
                 str(self._load_hamiltonian), "mandacaru-qubit-hamiltonian"
             )
             # A double-factorized Hamiltonian records its truncation; the run log states it.
             self._loaded_two_body = _native.snapshot_two_body(snapshot)
-            self.problem = snapshot.problem(**{k: v for k, v in common.items() if k != "mapping"})
+            options = spinor_pool.options(self, common) if snapshot.spinor else common
+            self.problem = snapshot.problem(**{k: v for k, v in options.items() if k != "mapping"})
             if self._requested_mapping is not None and self.problem.mapping != self._mapping:
                 raise ValueError("mapping disagrees with the cached Hamiltonian")
             self._mapping = self.problem.mapping
@@ -2192,7 +2196,7 @@ class Mandacaru(ASEProperties, Calculator):
 
                 scheme_options.check_model(model, _native)
                 measured["measurement"] = self._measurement_scheme
-            self.problem = model.problem(**common, **measured)
+            self.problem = model.problem(**(spinor_pool.options(self, common) if model.spinor else common), **measured)
         if self._hva is not None:
             self.problem = self.problem.hva(**self._hva)
         if reference is None and self._save_hamiltonian and not self._saves_over_its_source():
@@ -2208,6 +2212,7 @@ class Mandacaru(ASEProperties, Calculator):
                 mapping=self.problem.mapping,
                 num_particles=self.problem.num_particles,
                 n_spatial_orbitals=self.problem.n_spatial_orbitals,
+                spinor=self.problem.spinor,
                 format=self._hamiltonian_format,
             )
 
@@ -2476,7 +2481,7 @@ class Mandacaru(ASEProperties, Calculator):
         )
 
         with self._stage("mean-field SCF (builds the two-body integrals)"):
-            kind = "rhf" if particles[0] == particles[1] else "uhf"
+            kind = "ghf" if self.integrals.has_spin_orbit else ("rhf" if particles[0] == particles[1] else "uhf")
             self.native_reference = self.integrals.mean_field(kind, particles, **self._scf_options)
 
         reference = CalculationResult(

@@ -51,8 +51,8 @@ pub struct SpinOrbitInputs<'a> {
     pub couplings: &'a BTreeMap<(usize, usize), crate::models::spin_orbit::Coupling>,
 }
 
-/// The crystals this stress does not differentiate, from the crystal itself: a DFT+U hybrid
-/// outside the unpolarized, non-spinor crystals on the whole mesh or its time-reversal half
+/// The crystals this stress does not differentiate, from the crystal itself: a DFT+U hybrid that
+/// is a spinor
 /// ([`require_hubbard_hybrid_scope`](crate::periodic::gradient::scf::require_hubbard_hybrid_scope)),
 /// more than two spin channels, a hybrid without the PAW spheres of its sites block and a k mesh
 /// reduced by space-group symmetry whose operations the snapshot does not carry (CF-6: with them

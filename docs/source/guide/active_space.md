@@ -18,10 +18,10 @@ to the effective potential, so deleting it costs exactly the correlation it
 would have carried. Every occupied orbital must be frozen or active; a request
 that deletes one is refused, because it would take its electrons with it.
 
-## One option, six keys
+## One option, six keys, and three for `dlpno-mp2`
 
-`active_space` is a dictionary. The keys are exactly these; any other key is
-refused.
+`active_space` is a dictionary. The keys are exactly these, and the three of
+`"dlpno-mp2"` below; any other key is refused.
 
 | key | meaning |
 |---|---|
@@ -31,6 +31,18 @@ refused.
 | `"frozen"` | the frozen core: `"auto"`, a list of orbital indices, or a count |
 | `"symmetry"` | keep degenerate orbital sets whole (closed shell only) |
 | `"correlating_pairs"` | `True` keeps the correlating partner of every active doubly occupied orbital active (not with `"symmetry"`) |
+
+Three more keys belong to `"method": "dlpno-mp2"` alone; with another method each
+raises `ValueError` ("applies to the dlpno-mp2 method only"):
+
+| key | meaning | default |
+|---|---|---|
+| `"pno_cutoff"` | the pair-natural-orbital cutoff of the local MP2, finite and at least 0 | `1e-8` |
+| `"full_domains"` | `True` takes full pair domains instead of the partial ones | `False` |
+| `"amplitude_tolerance"` | the coupled amplitude iteration stops when its largest residual element is below this, finite and above 0 | `1e-8` |
+
+The defaults give the energies this option always gave. The same three keys decide
+whether a force exists ([below](#active-space-dlpno-force)).
 
 Omitting `active_space` keeps every orbital.
 
@@ -101,12 +113,25 @@ The ranking methods differ in what they cost and what they ask:
 `"dlpno-mp2"`
 : The same natural orbitals from local MP2 (Boys localization, projected
   atomic orbital domains, pair natural orbitals), without forming the full
-  four-index tensor. Closed shell only.
+  four-index tensor. Closed shell only. Its three keys above set how closely
+  its natural orbitals follow canonical MP2, and with it whether the active space
+  has a force ([below](#active-space-dlpno-force)).
 
 The frozen orbitals are always the lowest-energy occupied ones; the ranking
 method only decides the virtual space (and rotates the active doubly occupied
 orbitals among themselves, which leaves the reference determinant and its
 energy unchanged).
+
+(active-space-dlpno-force)=
+**The force of a `dlpno-mp2` space.** The analytic force of a `dlpno-mp2` active
+space exists at force-grade settings only: `"pno_cutoff": 0`,
+`"full_domains": True` and `"amplitude_tolerance"` of at most `1e-12`, and no
+`"frozen"` orbitals. There the force equals the force of the canonical-MP2
+selection to $2\times10^{-12}$ eV/Å at most (water, H₄ and H₂). At any other
+setting the force raises `NotImplementedError`: a loose selection (the message
+gives its correlation-energy difference from canonical MP2), partial domains, or
+`"frozen"`. The energy of the same selection runs at the settings you gave
+([the force guide](#forces-dlpno)).
 
 (correlating-pairs)=
 ## Correlating pairs
@@ -175,8 +200,9 @@ What stays arbitrary, because the frame does not cover it (on a restricted or
 unrestricted reference, an active space that splits an exactly degenerate group of
 such orbitals is guarded, below):
 
-* a `ghf` reference and spinor states (every Kramers pair is a cluster, which
-  needs a spin-aware operator);
+* a cluster of more than two spinors of a `ghf` reference (an atom, a cubic
+  molecule): a Kramers pair has a deterministic frame
+  ([below](#spinor-active-space)), a larger group does not;
 * a periodic grid and a supercell (a position operator is undefined on a
   periodic grid);
 * a fractional or non-aufbau occupation, which is not a single determinant;
@@ -204,7 +230,10 @@ group is guarded:
 
 The remedy is an active space that keeps each group whole: choose the counts
 or indices so that the cut falls between groups. A molecule on a restricted or unrestricted aufbau reference keeps the
-deterministic cut described above and is never refused for it. The check
+deterministic cut described above and is never refused for an exactly degenerate
+group. (A force is refused where the cut of an MP2 selection falls inside a block that is
+only nearly degenerate, with occupations $10^{-8}$ to $10^{-5}$ apart:
+[the cut](#forces-near-cut).) The check
 compares the partition with the groups; it does not test whether a truncated
 ansatz keeps a kept-whole group's symmetry.
 
@@ -239,5 +268,45 @@ occupied orbitals are included, deleted virtual ones are not, and the electron
 count is exact. Variational forces of `vqe` and `adapt-vqe` include the response
 of the active-space selection.
 
-A spatial active space does not apply to a `ghf` reference, whose orbitals are
-spinors; it is refused.
+(spinor-active-space)=
+## A spin-orbit (`ghf`) reference: Kramers pairs
+
+A spin-orbit molecule has no spatial orbitals to select: its one-particle states
+are spinors. The unit of selection is the pair of consecutive reference spinors
+`(2k, 2k + 1)`, a Kramers doublet when the reference is time-reversal
+symmetric, and the keys keep their meaning with pairs for orbitals: `frozen` is
+a count, a list of pair indices or `"auto"` (the element-based core, counted in
+pairs), `orbitals` a count, a list of pair indices or
+`{"occupied": n, "virtual": n}`. A frozen pair is fully occupied; the half-filled
+pair of an odd electron count is active. The model has `2 x` the active pairs
+spinors and the reference determinant keeps its layout, so the spin-orbit pool
+and the default settings of a spinor model apply unchanged.
+
+```python
+Mandacaru(method="adapt-vqe",
+          basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"},
+          active_space={"frozen": 1, "orbitals": 4})
+```
+
+Only `method="energy"` selection exists for a spinor reference. The `mp2` and
+`dlpno-mp2` ranking, `threshold`, `symmetry` and `correlating_pairs` raise
+`NotImplementedError` naming the option. The double-factorized two-body
+representation (`two_body`) is available: the leaves of the Cholesky factors are
+projected on the complex spinors (each a complex Hermitian matrix), diagonalized,
+and truncated as for a spin-free model, with the eigenvalues of a Kramers doublet
+dropped together; the frozen core is folded in from the whole leaves. Its energy
+equals the dense model's at a truncation of 0 (to the 1e-12 Hartree cutoff of the
+Pauli coefficients, a few 1e-12 Ha on 16 spinors) and stays inside its error bound,
+`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it, and
+`measurement_scheme="double-factorized"` on a spinor model, raise
+`NotImplementedError`.
+A partition that cuts an exactly degenerate group of spinors (levels within
+1e-8 Ha, more than one pair) raises `NotImplementedError` naming the group:
+choose the counts or indices so that the cut falls between groups.
+
+Inside a Kramers pair the frame is deterministic: the SCF puts the two spinors
+in the eigenvector of the spin projection on a fixed generic axis with the larger
+eigenvalue first (its phase fixed by a fixed vector of the orthonormal basis) and
+its time reversal second, whatever the eigensolver returned. A truncated ansatz on a
+pair is then a function of the geometry. A pair that the axis does not resolve
+(no spin along it) stays as the SCF returned it.

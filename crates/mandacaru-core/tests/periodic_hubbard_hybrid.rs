@@ -12,9 +12,9 @@
 //!   and the +U operator, a frame without either misses by more than 1e-6 Ha; the time-reversal
 //!   half of a mesh gives the whole mesh's energy;
 //! * the snapshot: `save` and `load` of a hybrid + U crystal reproduce the energy to the bit,
-//!   and the loader meets the scope of the setup (spin channels, reduced mesh);
-//! * the refusals that remain: two spin channels, a mesh reduced beyond time reversal, a spinor,
-//!   and, on a converged crystal, `hubbard_response` and the Bethe-Salpeter kernel. The cRPA
+//!   and the loader meets the scope of the setup (a reduced mesh loads);
+//! * the refusals that remain: a spinor, and, on a converged crystal, `hubbard_response` and the
+//!   Bethe-Salpeter kernel. The cRPA
 //!   downfolding entry (`Wannier::downfold`) refuses too but is not pinned here: building a
 //!   `Wannier` needs an isolated band group and a localization, far beyond this fixture. The
 //!   force and stress of this crystal are `periodic_hubbard_hybrid_forces_and_stress.rs`.
@@ -472,16 +472,12 @@ fn message(error: Error) -> String {
     }
 }
 
-/// `create_setup` of `cell` on HSE06 with the Cu 3d request, to its error.
-fn refusal(cell: &Cell) -> String {
+/// `create_setup` of `cell` on HSE06 with the Cu 3d request.
+fn setup_of(cell: &Cell) -> mandacaru_core::Result<mandacaru_core::periodic::setup::PeriodicSetup> {
     let ctx = context();
     let (input, datasets) =
         periodic_hubbard_hybrid_support::input(&ctx, cell, "hse06", Some(CU_D), [2, 2, 1]);
-    message(
-        mandacaru_core::periodic::setup::parse::create_setup(&ctx, input, datasets)
-            .err()
-            .expect("the setup must refuse"),
-    )
+    mandacaru_core::periodic::setup::parse::create_setup(&ctx, input, datasets)
 }
 
 fn names(m: &str, cause: &str) {
@@ -492,30 +488,31 @@ fn names(m: &str, cause: &str) {
 }
 
 #[test]
-fn the_setup_refuses_by_name_what_the_hybrid_plus_u_gates_leave_out() {
-    // Two spin channels, asked for or implied by a moment.
+fn the_setup_takes_a_polarized_or_reduced_cell_and_refuses_a_spinor_by_name() {
+    // Two spin channels, asked for or implied by a moment: the setup builds them (their SCF,
+    // force and stress are `periodic_hubbard_hybrid_polarized.rs`).
     let mut cell = skew_cuh(Mesh::Gamma);
     cell.spin = true;
-    names(&refusal(&cell), "two spin channels");
+    assert_eq!(setup_of(&cell).unwrap().spins, 2);
     let mut cell = skew_cuh(Mesh::Gamma);
     cell.moments = [1., 0.];
-    names(&refusal(&cell), "two spin channels");
-    // A spinor crystal.
+    assert_eq!(setup_of(&cell).unwrap().spins, 2);
+    // A mesh the space group reduces beyond time reversal: the setup keeps its operations and
+    // lists the three points of the stars (the whole mesh has four).
+    let mut cell = axial_cuh();
+    let reduced = setup_of(&cell).unwrap();
+    assert_eq!(reduced.kpoints_frac.len(), 3);
+    assert!(reduced.symmetry.is_some());
+    cell.symmetry = false;
+    assert_eq!(setup_of(&cell).unwrap().kpoints_frac.len(), 4);
+    // A spinor crystal is refused by name.
     let mut cell = skew_cuh(Mesh::Gamma);
     cell.library = "pbe-fr";
     cell.spinor = true;
-    names(&refusal(&cell), "spinor");
-    // A mesh the space group reduces beyond time reversal: the same cell takes the setup with
-    // `symmetry = false` (the whole mesh), which is the control that the refusal is the reduction.
-    let mut cell = axial_cuh();
-    names(&refusal(&cell), "beyond time reversal");
-    cell.symmetry = false;
-    let ctx = context();
-    let (input, datasets) =
-        periodic_hubbard_hybrid_support::input(&ctx, &cell, "hse06", Some(CU_D), [2, 2, 1]);
-    let setup =
-        mandacaru_core::periodic::setup::parse::create_setup(&ctx, input, datasets).unwrap();
-    assert_eq!(setup.kpoints_frac.len(), 4);
+    names(
+        &message(setup_of(&cell).err().expect("the setup must refuse")),
+        "spinor",
+    );
 }
 
 /// The snapshot of `cell` on `functional` with the Cu 3d request (no SCF) as JSON, to edit.
@@ -541,28 +538,15 @@ fn the_snapshot_loader_meets_the_scope_of_the_setup() {
     let (value, _) = snapshot(&skew_cuh(Mesh::Reduced), "hse06", [3, 1, 1]);
     let loaded = load(&value).expect("a time-reversal half is in scope");
     assert_eq!(loaded.points.len(), 2);
-    // Two spin channels in the snapshot, with the table and the hybrid, are refused by name
-    // before the arrays are read against them.
-    let mut edited = value.clone();
-    edited["spins"] = 2.into();
-    names(
-        &message(load(&edited).err().expect("must refuse")),
-        "two spin channels",
-    );
     // The request is what is checked, not U: a snapshot without its table is a plain hybrid.
     let mut edited = value;
     edited.as_object_mut().unwrap().remove("hubbard");
-    edited["spins"] = 1.into();
     assert!(load(&edited).is_ok());
-    // A real reduced mesh: the axial cell on PBE + U keeps C4v on a 2 x 2 x 1 mesh (its node
-    // permutations and its operations are the setup's own); the snapshot with its functional
-    // changed to the hybrid is refused by name, the table being the one the setup never builds.
-    let (mut value, reduced) = snapshot(&axial_cuh(), "pbe", [2, 2, 1]);
+    // A real reduced mesh: the axial cell keeps C4v on a 2 x 2 x 1 mesh (its node permutations and
+    // its operations are the setup's own) and its snapshot loads on the hybrid.
+    let (value, reduced) = snapshot(&axial_cuh(), "hse06", [2, 2, 1]);
     assert!(reduced.permutations.len() > 1 && reduced.points.len() > 1);
-    load(&value).expect("the semilocal reduced mesh loads");
-    value["functional"] = "hse06".into();
-    names(
-        &message(load(&value).err().expect("must refuse")),
-        "beyond time reversal",
-    );
+    let loaded = load(&value).expect("a reduced hybrid + U mesh is in scope");
+    assert_eq!(loaded.points.len(), reduced.points.len());
+    assert!(loaded.permutations.len() > 1);
 }

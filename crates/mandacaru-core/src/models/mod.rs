@@ -10,6 +10,8 @@ pub mod hubbard_slater;
 pub mod hubbard_spinor;
 pub mod mixing;
 pub mod noncollinear;
+pub mod noncollinear_gga;
+pub mod noncollinear_xc;
 pub mod nonlocal;
 pub mod numerov;
 pub mod relativity;

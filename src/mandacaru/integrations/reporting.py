@@ -40,7 +40,7 @@ def write_forces(driver, result, geometry, *, internal, translated):
             target, [chemical_symbols[z] for z in geometry.numbers],
             driver.results["forces"], convention=convention,
             extra={key: value for key, value in details.items()
-                   if key != "gradient"},
+                   if key not in ("gradient", "polish")},
         )
 
 

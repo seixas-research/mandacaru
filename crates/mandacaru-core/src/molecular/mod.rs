@@ -1,6 +1,8 @@
 //! All-electron molecular engine. Atomic units and physicists' ERI notation.
 pub mod active;
+mod active_spinor;
 pub mod bloch_path;
+pub mod cholesky_force;
 pub mod correlation;
 pub mod dft;
 pub mod double_factorized;
@@ -12,16 +14,19 @@ mod growing_rows;
 pub mod hubbard;
 pub mod hubbard_response;
 pub mod integrals;
+pub mod kramers_frame;
 pub mod local_correlation;
 pub mod multipoles;
 pub mod observables;
 pub mod occupation;
+pub mod pair_leaves;
 mod paw_forces;
 pub mod periodic;
 pub mod realtime;
 pub mod response;
 pub mod scf;
 pub mod spinor_dft;
+pub mod spinor_factorized;
 pub mod symmetry;
 pub mod transform;
 pub mod variational_gradient;

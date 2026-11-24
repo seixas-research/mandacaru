@@ -37,14 +37,14 @@ options and hands the dataset and the basis recipe to it.
 | --- | --- |
 | Methods | `rhf`, `uhf`, `ghf`, `dft` (`lda`, `pbe`, `r2scan` and the screened hybrid `hse06`), and the variational methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) |
 | Frozen-core exchange (Hartree–Fock, screened hybrids, variational) | an empty core or any core of closed subshells whose `core_states` the dataset stores (`1s 2s 2p` for Si and Cu, closed `1s` for Li/Na) |
-| Forces | RHF, UHF and Kohn–Sham, `hse06` included ([Forces](forces_relaxation.md)) |
+| Forces | RHF, UHF and Kohn–Sham, `hse06` included, with or without `diffuse` shells ([Forces](forces_relaxation.md), [diffuse shells](#forces-diffuse)) |
 | Spin-orbit datasets | a molecule on `lda-fr` or `pbe-fr` runs spinor Kohn–Sham with `method="dft"` (supporting `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `hse06`, and analytic forces) or spinor variational methods (`ghf`, `vqe`, `adapt-vqe`, `vasqa`, `valsqa`) via a spinor `ghf` reference |
 | Geometry | molecules; a crystal reads its own datasets through the periodic setup |
 
 The following raise, or are not yet available ([open items](#not-yet-available)):
 a Hartree–Fock or screened-hybrid (`hse06`) frozen core with a partially filled
 subshell or missing/inconsistent `core_states` (`ValueError`, naming the element);
-`rhf`, `uhf`, or DFT+U on a molecule with a spin-orbit dataset (`NotImplementedError`);
+`rhf` or `uhf` on a molecule with a spin-orbit dataset, and DFT+U with the hybrid `hse06` there (`NotImplementedError`);
 molecular stress; `precision="float32"` forces of the quantum methods (the
 Hartree–Fock and Kohn–Sham forces take `float32`, see [Forces](forces_relaxation.md)).
 
@@ -139,7 +139,11 @@ $1 - 10^{-4}$ of its radial norm on the grid counts as cut. Any cut function
 issues a `RuntimeWarning` that begins "the cell cuts", gives how many were cut
 and names the worst (the fraction of its norm that the grid keeps, its function
 index and its atom); the calculation then goes on, so enlarge the vacuum until
-the warning is gone. The check is also in the run log: the `[BASIS]` block of a
+the warning is gone. A force warns in the same words, on a first request that
+builds the basis and on one made after the energy at the same geometry; the force
+of a cut box is the derivative of the energy of that box, and a relaxation there
+follows a quantity that depends on the cell ([forces with diffuse
+shells](#forces-diffuse)). The check is also in the run log: the `[BASIS]` block of a
 molecule with diffuse shells (`"PAW-LCAO"` or `"UPAW-LCAO"`) lists every shell and, for each atom, the largest
 accepted cutoff radius against the distance from the atom to the nearest face of
 the cell ([the diffuse tables of `[BASIS]`](#run-log-basis-diffuse)). A basis
@@ -151,8 +155,13 @@ by orbital energy would fill the register with them. An `active_space` that
 ranks by `"energy"` (the default) and keeps fewer virtual orbitals than the basis
 has raises `ValueError`, naming the number of diffuse functions and the virtual
 orbitals kept. Rank by MP2 instead (`"method": "mp2"`, [active
-spaces](active_space.md)), or keep every virtual orbital. A periodic geometry
-with `diffuse` is refused.
+spaces](active_space.md)), or keep every virtual orbital. An MP2 active space
+whose cut falls inside a nearly degenerate block of natural orbitals, which a
+diffuse basis makes common, runs for the energy and is refused for a force
+([the cut](#forces-near-cut)). The analytic force of a molecule with diffuse
+shells is documented in [forces with diffuse shells](#forces-diffuse), and
+`examples/diffuse/02_hydroxide_relaxation.py` relaxes OH⁻ with it and checks
+the length against an energy scan. A periodic geometry with `diffuse` is refused.
 
 (paw-lcao-libraries)=
 ## The dataset libraries

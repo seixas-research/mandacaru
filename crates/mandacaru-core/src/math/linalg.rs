@@ -339,11 +339,17 @@ fn hermitian_jacobi(mut a: Matrix) -> Option<(DVector<f64>, Matrix)> {
 }
 /// The complex counterpart of [`verified_symmetric`]: the same tridiagonal QR
 /// iteration, the same silent failure on degenerate or clustered spectra, the
-/// same check and fallback. It diagonalizes every Fock matrix of an SCF.
+/// same check and fallback. It diagonalizes every Fock matrix of an SCF, whose orbital
+/// gradient `[F, D]` is no more accurate than the eigenvectors, so the QR result is accepted at
+/// a tenth of [`acceptance`] (the Jacobi fallback keeps the full bound). Measured 2026-11-23:
+/// accurate QR results sit near `2.5e-16 n` relative error, so a tenth is still 40 times
+/// rounding, while a 12 x 12 Fock matrix came back from QR at 1.075e-12 (accepted under the
+/// full 1.2e-12; the SCF's `[F, D]` stayed at 1.3e-12, above its tolerance of 1e-12) and from
+/// Jacobi at 5.6e-15.
 fn verified_hermitian(matrix: Matrix) -> Result<(DVector<f64>, Matrix)> {
     let accept = acceptance(matrix.nrows());
     if let Some(spectrum) = SymmetricEigen::try_new(matrix.clone(), 1e-14, 10000) {
-        if hermitian_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors) <= accept {
+        if hermitian_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors) <= 0.1 * accept {
             return Ok((spectrum.eigenvalues, spectrum.eigenvectors));
         }
     }
@@ -404,10 +410,24 @@ fn jacobi(mut a: DMatrix<f64>) -> Option<(DVector<f64>, DMatrix<f64>)> {
 /// matrix with a degenerate or clustered spectrum (a symmetric molecular PAW
 /// compensation block did, and its energy was wrong by two hartree), so its
 /// result is accepted only after the residual and orthogonality are checked.
+///
+/// The QR result is accepted at a tenth of [`acceptance`] and the Jacobi fallback keeps the
+/// full bound, exactly as in [`verified_hermitian`], so the real and the complex path resolve a
+/// matrix alike. Callers feed this path to tolerance-gated loops (Davidson subspaces, response
+/// canonicalization, Fock blocks of the local-correlation domains), whose stationarity is no
+/// better than the eigenvectors. Measured 2026-11-23
+/// (`dev_plan/reports/EIGENSOLVER_FALLBACK_2026-11-23.md`): accurate QR results sit near
+/// `2.5e-16 n` relative error, so a tenth is still 40 times rounding. Of the 1363 real calls of
+/// the H3 excited-state gradient fixture, 66 fell back at the full bound and 46 more (3.4 %) lay
+/// in the 0.1 to 1 band that now falls back. The Jacobi result of the 13 real `n = 12` matrices of
+/// `tests/linalg.rs` that the QR iteration left in that band lies at or below 8.0e-3 of the bound,
+/// so moving the band costs a fallback and no accuracy.
 fn verified_symmetric(matrix: DMatrix<f64>) -> Result<(DVector<f64>, DMatrix<f64>)> {
     let accept = acceptance(matrix.nrows());
     if let Some(spectrum) = SymmetricEigen::try_new(matrix.clone(), 1e-14, 10000) {
-        if decomposition_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors) <= accept {
+        if decomposition_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors)
+            <= 0.1 * accept
+        {
             return Ok((spectrum.eigenvalues, spectrum.eigenvectors));
         }
     }

@@ -1,4 +1,8 @@
-//! Bounded schema-v1 Hamiltonians, schema-v1/v2 checkpoints and atomic snapshots.
+//! Bounded schema-v1/v2 Hamiltonians, schema-v1/v2/v3 checkpoints and atomic snapshots.
+//!
+//! A Hamiltonian file is schema v2 exactly when it records a spinor model (`metadata.spinor`):
+//! its spin slots are not spins, so a build that knew only schema v1 would read it as a per-spin
+//! problem. Every other Hamiltonian stays v1, byte for byte.
 use crate::{
     math::storage::Precision,
     parquet::{self, Codec, Table, WriteOptions},
@@ -20,6 +24,8 @@ use std::{
 pub const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FILE_QUBITS: usize = 50;
 pub const HAMILTONIAN: &str = "mandacaru-qubit-hamiltonian";
+/// The newest Hamiltonian schema: v2 adds the spinor flag (`metadata.spinor`).
+pub const HAMILTONIAN_VERSION: usize = 2;
 pub const CHECKPOINT: &str = "mandacaru-wavefunction-checkpoint";
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -119,6 +125,10 @@ fn array_field<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>> {
 impl Document {
     pub fn payload(&self) -> &Value {
         &self.payload
+    }
+    /// Whether the document records a spinor (generalized-orbital) model.
+    pub fn spinor(&self) -> bool {
+        self.payload["metadata"]["spinor"].as_bool() == Some(true)
     }
     pub fn parse(ctx: &Context, text: &str, kind: &str) -> Result<Self> {
         if text.len() > MAX_JSON_BYTES {
@@ -255,7 +265,14 @@ impl Document {
             return Err(invalid(format!("expected a {kind} snapshot")));
         }
         let version = integer(&p["version"], "schema version")?;
-        if version == 0 || version > if kind == CHECKPOINT { 3 } else { 1 } {
+        if version == 0
+            || version
+                > if kind == CHECKPOINT {
+                    3
+                } else {
+                    HAMILTONIAN_VERSION
+                }
+        {
             return Err(invalid("unsupported snapshot schema version"));
         }
         let n = integer(
@@ -275,6 +292,27 @@ impl Document {
                 .is_some_and(|v| !v.is_null() && !v.is_object())
         {
             return Err(invalid("metadata and status must be JSON objects"));
+        }
+        let spinor = metadata
+            .and_then(|v| v.get("spinor"))
+            .and_then(Value::as_bool);
+        if kind == HAMILTONIAN && version == 2 && spinor != Some(true) {
+            return Err(invalid(
+                "Hamiltonian schema version 2 is the file of a spinor model (metadata.spinor = true); \
+                 this one records none: a per-spin Hamiltonian is schema version 1",
+            ));
+        }
+        if let Some(flag) = metadata.and_then(|v| v.get("spinor")) {
+            if kind != HAMILTONIAN || flag.as_bool().is_none() {
+                return Err(invalid(
+                    "metadata.spinor is a boolean of a Hamiltonian snapshot",
+                ));
+            }
+            if flag.as_bool() == Some(true) && version < 2 {
+                return Err(invalid(
+                    "a spinor Hamiltonian is schema version 2: this file says version 1",
+                ));
+            }
         }
         let unit = if kind == CHECKPOINT {
             p.get("energy_unit")
@@ -476,7 +514,11 @@ impl Document {
                 h.decomposition.push(Self::embedded(ctx, group, h.n)?);
             }
         }
-        QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
+        if self.spinor() {
+            QuantumProblem::spinor_in(ctx, encoding, h, space, dense, singles)
+        } else {
+            QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
+        }
     }
     /// The state this checkpoint prepares, stored in `precision` (complex128
     /// or complex64); the generators and parameters stay float64.

@@ -124,6 +124,21 @@ too big stops the process instead of the machine swapping). It measures the live
 factors themselves, against the 512 MB of the factor-contracted relaxation at 96 orbitals (the dense
 frame needs `32 m^4`, 2.7 GB). It never ships in a library build.
 
+`periodic_bloch_force.rs` is a tenth, under the contract of `variational_gradient_factor_memory.rs`
+(process-wide atomic counters, every call forwarded unchanged to `System`, measurements serialized
+behind a mutex, growth past 2 GB refused with a null pointer). It measures the live heap of the
+analytic force of a Bloch (`crystal_orbitals="k-space"`) model on a PAW-LCAO supercell, and of
+`closed_shell::relax` over a model that spans every orbital, against the bytes the relaxation
+reserves from the `Context`. It never ships in a library build.
+
+`periodic_pair_engine_memory.rs` is an eleventh, under the contract of `periodic_bloch_force.rs`. It
+measures the live heap of `molecular::periodic::paw::two_body_gradient`, the supercell force's pair
+engine, against the form count. It never ships in a library build.
+
+`excited_gradient_memory.rs` is a twelfth, under the same contract (atomic counters only, a refused
+growth returns null), with a hard limit of 1.7 GB. It measures the live heap of the Hartree-Fock
+excited-state gradient's Coulomb forms. It never ships in a library build.
+
 ## Returning freed heap pages
 
 `mandacaru-kernels/src/heap.rs` declares one foreign function per supported

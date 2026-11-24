@@ -109,14 +109,10 @@ pub(super) fn jk(eri: &super::integrals::Eri, m: usize, d: &Matrix) -> (Matrix, 
     } = eri
     {
         let (mut j, mut k) = jk(base, m, d);
-        for (factor, &weight) in correction.factors.iter().zip(&correction.weights) {
-            let b = factor.map(|v| C64::new(v, 0.));
-            let charge = (0..m)
-                .flat_map(|p| (0..m).map(move |q| (p, q)))
-                .map(|(p, q)| d[(p, q)] * b[(q, p)])
-                .sum::<C64>();
-            j += &b * (charge * weight);
-            k += &b * d * &b * C64::new(weight, 0.);
+        for (weight, factor) in correction.iter() {
+            let charge = factor.trace_with(d);
+            factor.add_scaled(&mut j, charge * weight);
+            factor.add_conjugate(d, &mut k, C64::new(weight, 0.));
         }
         return (j, k);
     }
@@ -157,13 +153,10 @@ pub(super) fn real_jk(
     } = eri
     {
         let (mut j, mut k) = real_jk(base, m, d);
-        for (b, &weight) in correction.factors.iter().zip(&correction.weights) {
-            let charge = (0..m)
-                .flat_map(|p| (0..m).map(move |q| (p, q)))
-                .map(|(p, q)| d[(p, q)] * b[(q, p)])
-                .sum::<f64>();
-            j += b * (charge * weight);
-            k += b * d * b * weight;
+        for (weight, factor) in correction.iter() {
+            let charge = factor.trace_with(d);
+            factor.add_scaled(&mut j, charge * weight);
+            factor.add_conjugate(d, &mut k, weight);
         }
         return (j, k);
     }
@@ -1109,7 +1102,7 @@ impl MolecularIntegrals {
     }
     /// The core operator of `method` in the orthonormal frame (two-component spin-orbit included
     /// for GHF on a spin-orbit PAW dataset).
-    fn core_operator(&self, method: &str) -> Result<Matrix> {
+    pub(super) fn core_operator(&self, method: &str) -> Result<Matrix> {
         let m = self.m();
         let spatial = Matrix::from_fn(m, m, |i, j| C64::new(self.one.as_slice()[i * m + j], 0.));
         if method != "ghf" {
@@ -1263,7 +1256,7 @@ impl MolecularIntegrals {
             ));
         }
         self.require_hartree_fock_core()?;
-        let has_spin_orbit = self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit());
+        let has_spin_orbit = self.has_spin_orbit();
         if method != "ghf" && has_spin_orbit {
             return Err(crate::Error::Unsupported(
                 "spin-collinear Hartree-Fock of a molecule with spin-orbit datasets is not \
@@ -1512,15 +1505,23 @@ impl MolecularIntegrals {
     ) -> Result<(Matrix, Vec<Matrix>)> {
         let m = self.m();
         let channels = if method == "rhf" { 1 } else { 2 };
-        if !["rhf", "uhf"].contains(&method)
-            || d.len() != channels
-            || d.iter().any(|d| d.shape() != (m, m))
+        // A spinor (`ghf`) density is one `2m x 2m` matrix over the two-component basis.
+        let spinor = method == "ghf";
+        if spinor && (d.len() != 1 || d[0].shape() != (2 * m, 2 * m)) {
+            return Err(invalid(
+                "spinor Hartree-Fock needs one 2m x 2m density in the molecular basis",
+            ));
+        }
+        if !spinor
+            && (!["rhf", "uhf"].contains(&method)
+                || d.len() != channels
+                || d.iter().any(|d| d.shape() != (m, m)))
         {
             return Err(invalid(
                 "Hartree-Fock energy needs collinear spin densities in the molecular basis",
             ));
         }
-        let h = Matrix::from_fn(m, m, |i, j| C64::new(self.one.as_slice()[i * m + j], 0.));
+        let h = self.core_operator(method)?;
         let f = fock(self.eri()?.as_ref(), &h, d, method);
         Ok((h, f))
     }
@@ -1586,11 +1587,13 @@ impl MeanField {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     }
-    pub(super) fn build_model_from_orbitals(
+    /// The one- and two-body tensors of the model over `orbitals` (columns over the orthonormal
+    /// frame; spin-blocked rows for a spinor reference).
+    pub(super) fn model_tensors(
         &self,
         integrals: &MolecularIntegrals,
         orbitals: &Matrix,
-    ) -> Result<Model> {
+    ) -> Result<(crate::Buffer<C64>, crate::Buffer<C64>)> {
         let ctx = &integrals.context;
         let m = integrals.m();
         let n = orbitals.ncols();
@@ -1619,6 +1622,16 @@ impl MeanField {
         } else {
             transform::four(ctx, &eri, [orbitals; 4])?
         };
+        Ok((one, two))
+    }
+    pub(super) fn build_model_from_orbitals(
+        &self,
+        integrals: &MolecularIntegrals,
+        orbitals: &Matrix,
+    ) -> Result<Model> {
+        let ctx = &integrals.context;
+        let n = orbitals.ncols();
+        let (one, two) = self.model_tensors(integrals, orbitals)?;
         let n_spatial = if self.method == "ghf" { n / 2 } else { n };
         let mut model = Model::new(
             ctx,

@@ -1,8 +1,8 @@
 //! CF-4 refusals: what the crystal force engine does not differentiate raises with the cause,
-//! taken from the crystal itself (a hybrid without its PAW spheres, meta-GGA, rVV10, a magnetic spinor hybrid,
-//! float32, DFT+U, a k mesh reduced by space-group symmetry; collinear spin-polarized crystals are
-//! differentiated since F1), the same
-//! refusals on a real HYBRID crystal (HX-W lifts only the plain hybrid), and a geometry that
+//! taken from the crystal itself (a hybrid without its PAW spheres, float32, a third spin channel, a k mesh
+//! reduced by space-group symmetry; collinear spin-polarized crystals are differentiated since F1, a
+//! hybrid with DFT+U since v26.11.24), the same
+//! refusals on a real HYBRID crystal, and a geometry that
 //! disagrees with the
 //! SCF crystal it is tied to is refused (sizes, weights, reference, the cell, the atom centers,
 //! the functional). Needs `MANDACARU_PAW_PATH`.
@@ -20,6 +20,7 @@ use mandacaru_core::{
 };
 use periodic_gradient_crystals_support::{altered::*, *};
 
+#[track_caller]
 fn cause(result: mandacaru_core::Result<()>) -> String {
     match result {
         Err(Error::Unsupported(message)) => message,
@@ -104,8 +105,9 @@ fn what_is_not_differentiated_raises_with_the_cause() {
     scf::refuse(&data.crystal).expect("restored");
 }
 
-/// A real hybrid crystal (HSE06 with its spheres) is differentiated, and the engine keeps
-/// refusing everything else about it, each with its cause: a spinor, float32, DFT+U, a reduced k mesh; a meta-GGA or rVV10 functional.
+/// A real hybrid crystal (HSE06 with its spheres) is differentiated, with DFT+U too, and the
+/// engine keeps refusing the rest, each with its cause: float32, a third spin channel and a
+/// reduced k mesh without its symmetry operations.
 #[test]
 fn a_hybrid_crystal_is_differentiated_and_its_other_refusals_stand() {
     let mut data = Data::load("lih_hse06");
@@ -148,7 +150,10 @@ fn a_hybrid_crystal_is_differentiated_and_its_other_refusals_stand() {
             },
         }],
     });
-    assert!(cause(scf::refuse(&data.crystal)).contains("DFT+U"));
+    // DFT+U on a hybrid crystal is differentiated since v26.11.24 (`Use::CrystalForce` takes the
+    // hybrid): the gate, and the spinor refusal that remains, is
+    // `periodic_hubbard_hybrid_forces_and_stress.rs`.
+    scf::refuse(&data.crystal).expect("DFT+U on a scalar hybrid crystal is supported");
     data.crystal.hubbard = None;
     data.crystal.permutations = vec![vec![0]];
     assert!(cause(scf::refuse(&data.crystal)).contains("space-group"));

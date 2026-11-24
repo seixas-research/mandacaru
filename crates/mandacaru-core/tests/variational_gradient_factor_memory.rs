@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use mandacaru_core::{
     molecular::{
-        integrals::Eri,
+        integrals::{cholesky_from_columns, Eri, PairColumns},
         variational_gradient::{
             closed_shell::{relax, ClosedShell, Rotation},
             cphf::{self, Closed},
@@ -156,6 +156,40 @@ fn factored(ctx: &Context, m: usize, ratio: f64, rng: &mut Rng) -> Eri {
     }
 }
 
+/// A positive semi-definite pair matrix `F F^T` of rank `rank`, read one column at a time: the
+/// `PairColumns` provider of a source that has no grid to integrate on.
+struct Columns {
+    m: usize,
+    f: DMatrix<f64>,
+}
+
+impl PairColumns for Columns {
+    fn m(&self) -> usize {
+        self.m
+    }
+    fn diagonal(&self) -> mandacaru_core::Result<Vec<f64>> {
+        Ok((0..self.f.nrows())
+            .map(|a| self.f.row(a).norm_squared())
+            .collect())
+    }
+    fn column(&self, pivot: usize) -> mandacaru_core::Result<Vec<f64>> {
+        let row = self.f.row(pivot).transpose();
+        Ok((&self.f * row).as_slice().to_vec())
+    }
+    fn departures(&self) -> (f64, f64) {
+        (0., 0.)
+    }
+}
+
+/// The factors of a synthetic `PairColumns` of `rank` random vectors, by the pivoted Cholesky of
+/// the energy path (`cholesky_from_columns`).
+fn from_columns(ctx: &Context, m: usize, rank: usize, rng: &mut Rng) -> Eri {
+    let pairs = m * (m + 1) / 2;
+    let scale = (0.45 / rank as f64).sqrt();
+    let f = DMatrix::from_fn(pairs, rank, |_, _| scale * rng.next());
+    cholesky_from_columns(ctx, &Columns { m, f }, 1e-12, None).unwrap()
+}
+
 /// The report of one relaxation.
 struct Measured {
     factors: usize,
@@ -169,12 +203,25 @@ struct Measured {
 /// (`active` orbitals), on `m` orbitals whose factors have rank `ratio` of the pairs, under a
 /// `Context` of `budget` bytes.
 fn relaxation(m: usize, o: usize, active: usize, ratio: f64, budget: usize) -> Measured {
+    relaxation_of(m, o, active, budget, |ctx, rng| {
+        factored(ctx, m, ratio, rng)
+    })
+}
+
+/// [`relaxation`] on the factors `build` makes in the `Context`.
+fn relaxation_of(
+    m: usize,
+    o: usize,
+    active: usize,
+    budget: usize,
+    build: impl FnOnce(&Context, &mut Rng) -> Eri,
+) -> Measured {
     let started = std::time::Instant::now();
     let mut rng = Rng(11);
     let ctx = Context::new(Some(2), budget).unwrap();
     let v = m - o;
     let base = live();
-    let eri = factored(&ctx, m, ratio, &mut rng);
+    let eri = build(&ctx, &mut rng);
     let factors_bytes = live() - base;
     let c = DMatrix::from_fn(m, m, |_, _| rng.next()).qr().q();
     let energies: Vec<f64> = (0..m)
@@ -370,6 +417,7 @@ fn the_matrix_free_cphf_solve_runs_on_the_96_orbital_reference_and_equals_the_st
 }
 
 #[test]
+#[ignore = "slow: 10 s (measured 2026-11-23); run: cargo test --profile release-test -p mandacaru-core --test variational_gradient_factor_memory -- --ignored the_relaxation_of_96_orbitals_runs"]
 fn the_relaxation_of_96_orbitals_runs_under_a_512_mb_context() {
     let _gate = gate();
     let measured = relaxation(96, 5, 6, 0.72, 512 << 20);
@@ -378,6 +426,20 @@ fn the_relaxation_of_96_orbitals_runs_under_a_512_mb_context() {
     assert!(measured.peak < 512 << 20, "{} MB", megabytes(measured.peak));
     assert!(measured.peak < 32 * 96usize.pow(4) / 4);
     let _ = (measured.factors, measured.forms, measured.seconds);
+}
+
+/// Gate G-F2 (a) as the plan words it: at `m = 96` on a synthetic `PairColumns`, the relaxation runs
+/// under a 512 MB `Context` (here the factors come out of the pivoted Cholesky of the columns, 800
+/// vectors of the 4656 pairs, so the rank is 17 percent; the 72 percent rank of a real molecule is
+/// the test above).
+#[test]
+fn the_relaxation_of_96_orbitals_from_synthetic_pair_columns_runs_under_a_512_mb_context() {
+    let _gate = gate();
+    let measured = relaxation_of(96, 5, 6, 512 << 20, |ctx, rng| {
+        from_columns(ctx, 96, 800, rng)
+    });
+    assert!(measured.reserved < 512 << 20);
+    assert!(measured.peak < 512 << 20, "{} MB", megabytes(measured.peak));
 }
 
 /// The size of the factors against the largest basis a 2 GB run holds: the force adds `peak` to the

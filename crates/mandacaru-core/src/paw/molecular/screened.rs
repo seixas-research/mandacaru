@@ -27,9 +27,6 @@ pub struct Screened {
     /// under `erfc` and the screened one-center tensor. They extend the grid's
     /// screened Cholesky factors as an `Eri::Augmented` correction.
     pub pairs: Arc<PairCorrection>,
-    /// How many of `pairs.factors` come first from the one-center tensor
-    /// `Delta W^SR`; the rest are the compensation charges.
-    pub one_center_factors: usize,
     /// `C V C^T`: the frozen short-range semilocal exchange potential in the basis.
     pub one_body: DMatrix<f64>,
     /// `X0 - V . D0`, summed over the atoms.
@@ -126,36 +123,32 @@ impl SpinTerms {
     }
 
     /// The non-collinear polarization energy of the spheres (see
-    /// [`crate::paw::screened_polarization`]'s `vector`) in the molecule's one spin axis `u`, its
-    /// channel Fock matrices `C O^a C^T` at `u` held fixed, and `dP/du` summed over the spheres,
+    /// [`crate::paw::screened_polarization`]'s `vector`, the noncollinear gradient functional of
+    /// the grid on the radial fields of each sphere) and its channel Fock matrices `C O^a C^T`,
     /// for the four real Pauli components `pauli` (`D_0 = D_uu + D_dd`, ...) of a spinor density
-    /// in the orthonormal frame. A collinear density along `u` gives [`Self::polarization`] with
-    /// `O^0 +- O^3` its spin matrices.
+    /// in the orthonormal frame. The energy depends on the state through the components alone, so
+    /// the operators are its whole derivative. A collinear density along `z` gives
+    /// [`Self::polarization`] with `O^0 +- O^3` its spin matrices.
     pub fn vector_polarization(
         &self,
         ctx: &Context,
         pauli: &[DMatrix<f64>; 4],
-        u: [f64; 3],
-    ) -> Result<(f64, [DMatrix<f64>; 4], [f64; 3])> {
+    ) -> Result<(f64, [DMatrix<f64>; 4])> {
         let m = pauli[0].nrows();
         let mut energy = 0.;
-        let mut toward_axis = [0.; 3];
         let mut fock: [DMatrix<f64>; 4] = std::array::from_fn(|_| DMatrix::zeros(m, m));
         for (species, c) in &self.spheres {
             let projected: [DMatrix<f64>; 4] =
                 std::array::from_fn(|a| c.transpose() * &pauli[a] * c);
             let terms = self.atoms[*species]
                 .polarization
-                .evaluate_vector_about_axis(ctx, &projected, u)?;
+                .evaluate_vector_gradient(ctx, &projected)?;
             energy += terms.energy;
-            for (slot, d) in toward_axis.iter_mut().zip(terms.axis_derivative) {
-                *slot += d;
-            }
             for (f, o) in fock.iter_mut().zip(&terms.operators) {
                 *f += c * o * c.transpose();
             }
         }
-        Ok((energy, fock, toward_axis))
+        Ok((energy, fock))
     }
 
     /// The spheres' short-range semilocal exchange (all-electron minus smooth,
@@ -253,31 +246,33 @@ impl Setup {
             }
         }
         let nch = multipoles.len();
-        let rank: usize = atoms.iter().map(|&s| screened[s].factors.len()).sum();
-        let memory = ctx.reserve(
-            product(&[rank + 2 * nch + 4, m, m, 8])?
-                .checked_add(product(&[rank + 2 * nch, 64])?)
-                .ok_or(crate::Error::Overflow)?,
-        )?;
+        // What the leaves hold: a frame per atom and a core per one-center leaf, then at most
+        // `2 nch` dense matrices, and four matrices of scratch.
+        let mut held = product(&[2 * nch + 4, m, m, 8])?;
+        for (a, &s) in atoms.iter().enumerate() {
+            let r = c[a].ncols();
+            held = held
+                .checked_add(product(&[m * r + screened[s].factors.len() * r * r, 8])?)
+                .ok_or(crate::Error::Overflow)?;
+        }
+        let memory = ctx.reserve(held)?;
         let _workspace = ctx.reserve(
             product(&[nch, m, m, 8, 5])?
                 .checked_add(product(&[nch, nch, 8, 12])?)
                 .ok_or(crate::Error::Overflow)?,
         )?;
-        let mut factors = Vec::new();
-        let mut weights = Vec::new();
+        let frames: Vec<Arc<DMatrix<f64>>> = c.iter().map(|c| Arc::new(c.clone())).collect();
+        let mut leaves: Vec<(f64, Leaf)> = Vec::new();
         let mut one_body = DMatrix::zeros(m, m);
         let mut constant = 0.;
         for (a, &s) in atoms.iter().enumerate() {
             let atom = &screened[s];
             for (factor, &weight) in atom.factors.iter().zip(&atom.weights) {
-                factors.push(&c[a] * factor * c[a].transpose());
-                weights.push(weight);
+                leaves.push((weight, Leaf::centered(frames[a].clone(), factor.clone())?));
             }
             one_body += &c[a] * &atom.v * c[a].transpose();
             constant += atom.constant;
         }
-        let one_center_factors = factors.len();
         // W: the short-range shape potentials on the grid, projected on the pairs.
         let mut ws = vec![DMatrix::zeros(m, m); nch];
         {
@@ -407,8 +402,7 @@ impl Setup {
                 for a in 0..nch {
                     factor += &multipoles[a].q * vectors[(a, k)] + &ws[a] * vectors[(a + nch, k)];
                 }
-                factors.push(factor);
-                weights.push(weight);
+                leaves.push((weight, Leaf::dense(factor)));
             }
         }
         // The Loewdin-orthonormal frame, as the integrals' own corrections.
@@ -424,16 +418,10 @@ impl Setup {
             .zip(&c)
             .map(|(&s, c)| (s, lowdin.transpose() * c))
             .collect();
-        for factor in &mut factors {
-            *factor = lowdin.transpose() * &*factor * lowdin;
-        }
+        let mut pairs = PairCorrection::new(leaves, memory)?;
+        PairCorrection::congruence(&mut [&mut pairs], lowdin);
         Ok(Screened {
-            pairs: Arc::new(PairCorrection {
-                factors,
-                weights,
-                memory,
-            }),
-            one_center_factors,
+            pairs: Arc::new(pairs),
             one_body: lowdin.transpose() * one_body * lowdin,
             constant,
             spin: SpinTerms {

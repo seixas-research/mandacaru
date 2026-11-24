@@ -8,7 +8,11 @@
 //! step), which is what the first test builds: neutral water, PBE, the `pbe-sr` set, the DZP
 //! recipe without diffuse shells, eight rigid shifts of `step / 8` along (1, 1, 1) at each
 //! spacing. The second test is the same-recipe pair unfiltered, without and with the default
-//! diffuse shells (m = 23 against m = 40). Both are measurements: they print every number
+//! diffuse shells (m = 23 against m = 40). Every shift also prints the net force of each named part
+//! of the `xc` term that the force exposes (`xc/basis` and `xc/core` for a GGA such as PBE;
+//! `xc/gradient_basis` and `xc/tau_basis` appear only for a functional that returns a flux or a
+//! kinetic-energy-density potential) and, per spacing, the largest net component of each part over
+//! the shifts, and each species' partial-core density. Both are measurements: they print every number
 //! (`--nocapture`) and assert only what the numbers show. Forces are printed as dE/dR in eV/A
 //! (the sign of the existing amplitude gates). The library is `$MANDACARU_PAW_PATH`; a missing
 //! one FAILS the test.
@@ -96,6 +100,15 @@ fn water(ctx: &Context, spacing: f64, filtered: bool, diffuse: bool) -> (Molecul
     for symbol in symbols {
         let index = seen.iter().position(|s| *s == symbol).unwrap_or_else(|| {
             let data = dataset::read(ctx, "pbe-sr", symbol);
+            let core_peak = data
+                .smooth_core_density
+                .as_slice()
+                .iter()
+                .fold(0f64, |a, v| a.max(v.abs()));
+            println!(
+                "{symbol}: partial core applied {}, largest smooth core density {core_peak:.4e}",
+                data.nlcc.applied
+            );
             species.push(dataset::species(ctx, &mut arrays, &data));
             let (shells, _) = basis_recipe::species(ctx, &data, &recipe).unwrap();
             shells_of.push(shells);
@@ -193,6 +206,7 @@ fn ripple(
         out.m
     );
     let mut net_start = [0.; 3];
+    let mut xc_peak: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
     let mut projections: Vec<Vec<f64>> = Vec::new();
     for k in 0..SHIFTS {
         let x = rigid(&base, [step * k as f64 / SHIFTS as f64; 3]);
@@ -215,12 +229,30 @@ fn ripple(
                 std::array::from_fn(|a| (0..atoms).map(|i| values[3 * i + a]).sum::<f64>() * TO_EV);
             println!("{label} spacing {spacing} shift {k}/8: term {term} net {net_term:.4?} eV/A");
         }
+        for (name, values) in gradient.terms.iter().filter(|(n, _)| n.starts_with("xc/")) {
+            let net_part: [f64; 3] = std::array::from_fn(|a| {
+                (0..atoms)
+                    .map(|i| values.as_slice()[3 * i + a])
+                    .sum::<f64>()
+                    * TO_EV
+            });
+            println!(
+                "{label} spacing {spacing} shift {k}/8: xc part {name} net {net_part:.4?} eV/A"
+            );
+            let peak = xc_peak.entry(name.to_string()).or_insert(0.);
+            *peak = net_part.iter().fold(*peak, |a, v| a.max(v.abs()));
+        }
         out.net = out.net.max(largest);
         out.relative = out.relative.max(relative);
         projections.push(projected);
         if k == 0 {
             net_start = net;
         }
+    }
+    for (name, peak) in &xc_peak {
+        println!(
+            "{label} spacing {spacing}: xc part {name}, largest net component over the shifts {peak:.4} eV/A ({peak:.3e})"
+        );
     }
     if slope {
         let shifted = |t: f64| {

@@ -129,6 +129,11 @@ pub struct QuantumProblem {
     pub hva: Option<crate::quantum::hva::HVA>,
     /// The name of the pool `pool` was built from (`pools::kind` describes it).
     pub pool_name: String,
+    /// Whether the electron count is the one conserved number: a spinor (generalized-orbital)
+    /// model, whose states mix alpha and beta slots, so its sector is every determinant of
+    /// `N_alpha + N_beta` electrons and the slot labels carry no spin (`QuantumProblem::spinor_in`).
+    /// A collinear problem conserves both counts.
+    pub total_number: bool,
     /// The Z2 symmetries removed from the register, when [`QuantumProblem::taper`] found any. Then
     /// `hamiltonian`, `pool` and `basis` live on the tapered register while `encoding` still
     /// describes the fermionic problem.
@@ -201,6 +206,16 @@ impl QuantumProblem {
                 "Hamiltonian must be Hermitian and match its encoding",
             ));
         }
+        if !matches!(space, Space::Register) && Self::spin_mixed(ctx, &encoding, &hamiltonian)? {
+            return Err(Error::Unsupported(
+                "the Hamiltonian mixes alpha and beta spin orbitals (a spinor model): it conserves \
+                 the electron count only, so a per-spin particle sector cannot hold it. A supplied \
+                 Hamiltonian is built as a spinor problem on its own; a Hamiltonian file of one is \
+                 flagged when it is saved (`save_hamiltonian(..., spinor=True)`, schema version 2), \
+                 and this file is not"
+                    .into(),
+            ));
+        }
         let (basis, conserved) = match space {
             Space::Sector => (Some(Basis::new(ctx, &encoding, true)?), Vec::new()),
             Space::Register => (Some(Basis::new(ctx, &encoding, false)?), Vec::new()),
@@ -223,9 +238,45 @@ impl QuantumProblem {
             basis,
             conserved,
             "fermionic",
+            false,
             dense,
             singles,
         )
+    }
+
+    /// Whether `hamiltonian` conserves the electron count but not the alpha and beta counts
+    /// separately: its spin slots are not spins, so only a spinor problem can hold it. A
+    /// Hamiltonian that conserves both counts, or conserves no count, is not spin-mixed (the
+    /// first is collinear, the second is refused by whichever problem it reaches). The
+    /// `parity_reduced` register has no alpha parity to test, so it is never spin-mixed.
+    pub fn spin_mixed(ctx: &Context, encoding: &Encoding, hamiltonian: &Operator) -> Result<bool> {
+        if encoding.mapping == "parity_reduced" || hamiltonian.n != encoding.n_qubits() {
+            return Ok(false);
+        }
+        let [alpha, beta] = encoding.number_operators(ctx)?;
+        if hamiltonian.commutes_with(ctx, &alpha)? {
+            return Ok(false);
+        }
+        let total = alpha.add(ctx, &beta, C64::new(1., 0.))?;
+        hamiltonian.commutes_with(ctx, &total)
+    }
+
+    /// The problem of a Hamiltonian that arrives as an operator (supplied, or read from a file
+    /// that records no spinor flag): a spinor problem when it is spin-mixed (see
+    /// [`Self::spin_mixed`]), the collinear per-spin one otherwise.
+    pub fn from_operator_in(
+        ctx: &Context,
+        encoding: Encoding,
+        hamiltonian: Operator,
+        space: Space,
+        dense: bool,
+        singles: bool,
+    ) -> Result<Self> {
+        if Self::spin_mixed(ctx, &encoding, &hamiltonian)? {
+            Self::spinor_in(ctx, encoding, hamiltonian, space, dense, singles)
+        } else {
+            Self::new_in(ctx, encoding, hamiltonian, space, dense, singles)
+        }
     }
 
     /// Construct a relativistic two-component spinor / GHF problem conserving total particle number
@@ -265,6 +316,7 @@ impl QuantumProblem {
             basis,
             conserved,
             "spin-orbit",
+            true,
             dense,
             singles,
         )
@@ -278,6 +330,7 @@ impl QuantumProblem {
         basis: Option<Basis>,
         conserved: Vec<Operator>,
         pool_name: &str,
+        total_number: bool,
         dense: bool,
         singles: bool,
     ) -> Result<Self> {
@@ -305,6 +358,7 @@ impl QuantumProblem {
             growth_members: built.growth_members,
             hva: None,
             pool_name: pool_name.into(),
+            total_number,
             taper: None,
             dropped: Vec::new(),
             factorized: None,
@@ -409,6 +463,13 @@ impl QuantumProblem {
     pub fn use_pool(&mut self, name: &str, singles: bool) -> Result<()> {
         if self.taper.is_some() {
             return Err(invalid("choose the pool before tapering the register"));
+        }
+        if self.total_number && !matches!(name, "spin-orbit" | "qubit") {
+            return Err(Error::Unsupported(format!(
+                "the {name} pool keeps the spin of each excitation, and the spin slots of a \
+                 spinor model are not spins: use pool='spin-orbit' (the default for a spinor \
+                 model, which conserves the electron count and mixes the slots) or 'qubit'"
+            )));
         }
         let pool = crate::quantum::pools::build_with_crystal_symmetry(
             &self.context,

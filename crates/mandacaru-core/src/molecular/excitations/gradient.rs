@@ -34,7 +34,7 @@
 //! `omega = sum Q F + d^2 E[T] + d^2 E[i T']`. `Im F1[i T']` adds `2 Im F1_oo V - 2 V Im F1_vv`
 //! to `R`, and the matching blocks to `W`. Hartree-Fock (CIS and TDHF) takes its explicit part in
 //! one contraction of an effective two-body density in Coulomb forms
-//! (`Ground::hartree_fock_explicit`).
+//! (`Ground::hartree_fock_explicit`, forms of [`two_body`]: no `m^4` tensor).
 //!
 //! DFT+U (Dudarev and Liechtenstein) on a Kohn-Sham reference is quadratic in the shell
 //! occupations, so its first-order Fock of a general change and its imaginary Fock are exact by
@@ -66,7 +66,7 @@
 //!
 //! Atomic units: Hartree and Hartree per Bohr.
 use super::{
-    excitations, invalid, meta, response::mo_samples, Coupling, Request, Response, Spin,
+    excitations, invalid, meta, response::mo_samples, two_body, Coupling, Request, Response, Spin,
     Unrestricted,
 };
 use crate::math::{fft::Poisson, linalg::real_eigen};
@@ -74,7 +74,9 @@ use crate::models::{
     xc,
     xc_kernel::{self, Kernel},
 };
-use crate::molecular::{dft, forces::Gradient, paw_forces::Frozen, MeanField, MolecularIntegrals};
+use crate::molecular::{
+    dft, forces::Gradient, pair_leaves::Leaf, paw_forces::Frozen, MeanField, MolecularIntegrals,
+};
 use crate::paw::molecular::gradient::Occupied;
 use crate::{quantum::C64, Buffer, Result};
 use nalgebra::DMatrix;
@@ -188,8 +190,9 @@ struct Channel {
     /// The PAW compensation pair factors `C^T B C` (their weights are `Ground::weights`).
     pairs: Vec<DMatrix<f64>>,
     /// Hartree-Fock: the Coulomb pair factors `C^T L^P C` of the response's integrals (their
-    /// weights are `Ground::factor_weights`).
-    factors: Vec<DMatrix<f64>>,
+    /// weights are `Ground::factor_weights`); a one-center leaf stays an atom's rotated frame
+    /// and its core.
+    factors: Vec<Leaf>,
 }
 
 /// The energy model whose excited state is differentiated.
@@ -226,7 +229,7 @@ struct Hybrid {
     fraction: f64,
     /// The screened pair factors `C^T L^P C` of each channel (their weights are `weights`): the
     /// short-range exchange with its compensation and one-center pieces, as the response has it.
-    factors: Vec<Vec<DMatrix<f64>>>,
+    factors: Vec<Vec<Leaf>>,
     weights: Vec<f64>,
     /// The spheres' spin terms, their polarization kernels at the reference and its spin
     /// densities (orthonormal frame).
@@ -293,7 +296,7 @@ fn check(
         }
         if reference.method == "ghf" {
             return Err(invalid(
-                "two-component Hartree-Fock (method='ghf') has no response yet",
+                "excited-state forces of two-component Hartree-Fock (method='ghf') are not implemented",
             ));
         }
         return Ok(Model::HartreeFock);
@@ -349,6 +352,9 @@ pub(super) fn frozen_contraction(
     for (to, from) in hartree.as_mut_slice().iter_mut().zip(solved.as_slice()) {
         *to = from.re;
     }
+    // The contraction below holds the grid actions of every orbital: the solver and its work
+    // arrays are not needed past the Hartree potential.
+    drop((poisson, source, solved));
     let mut orbitals = Vec::new();
     for &(matrix, raw, spin, energy_role) in matrices {
         let (values, vectors) = real_eigen((matrix + matrix.transpose()) * 0.5)?;
@@ -480,15 +486,15 @@ impl<'a> Ground<'a> {
             }
         };
         // Hartree-Fock: the pair factors of the integrals the response's Hessian uses.
-        let mut factor_weights = vec![];
-        let mut factors = vec![];
-        if model == Model::HartreeFock {
-            let eri = integrals.eri()?;
-            super::response::each_factor(&eri, integrals.m(), |w, b| {
-                factor_weights.push(w);
-                factors.push(b.clone());
-            })?;
-        }
+        let hartree_fock_eri = if model == Model::HartreeFock {
+            Some(integrals.eri()?)
+        } else {
+            None
+        };
+        let factor_weights = match &hartree_fock_eri {
+            Some(eri) => super::response::factor_weights(eri)?,
+            None => vec![],
+        };
         let channels = channels
             .into_iter()
             .map(|(o, energies, frame)| {
@@ -497,9 +503,8 @@ impl<'a> Ground<'a> {
                 let pairs = match paw {
                     Some(paw) if ks => paw
                         .pairs
-                        .factors
-                        .iter()
-                        .map(|b| frame.transpose() * b * &frame)
+                        .dense()
+                        .map(|(_, b)| frame.transpose() * b * &frame)
                         .collect(),
                     _ => vec![],
                 };
@@ -517,10 +522,10 @@ impl<'a> Ground<'a> {
                     } else {
                         None
                     },
-                    factors: factors
-                        .iter()
-                        .map(|b| frame.transpose() * b * &frame)
-                        .collect(),
+                    factors: match &hartree_fock_eri {
+                        Some(eri) => super::response::rotated_factors(eri, &frame)?,
+                        None => vec![],
+                    },
                     frame,
                     pairs,
                 })
@@ -528,20 +533,11 @@ impl<'a> Ground<'a> {
             .collect::<Result<Vec<_>>>()?;
         let hybrid = match screened {
             Some((screening, (omega, _))) => {
-                let mut weights = vec![];
-                let mut raw = vec![];
-                super::response::each_factor(&screening.eri, integrals.m(), |w, b| {
-                    weights.push(w);
-                    raw.push(b.clone());
-                })?;
+                let weights = super::response::factor_weights(&screening.eri)?;
                 let factors = channels
                     .iter()
-                    .map(|c| {
-                        raw.iter()
-                            .map(|b| c.frame.transpose() * b * &c.frame)
-                            .collect()
-                    })
-                    .collect();
+                    .map(|c| super::response::rotated_factors(&screening.eri, &c.frame))
+                    .collect::<Result<Vec<_>>>()?;
                 let spheres = match screening.spin {
                     Some(terms) => {
                         let ground = [0, 1].map(|s| {
@@ -569,7 +565,7 @@ impl<'a> Ground<'a> {
             hybrid,
             channels,
             weights: match paw {
-                Some(paw) if semilocal.is_some() => paw.pairs.weights.clone(),
+                Some(paw) if semilocal.is_some() => paw.pairs.weights().collect(),
                 _ => vec![],
             },
             semilocal,
@@ -595,14 +591,15 @@ impl<'a> Ground<'a> {
         let m = self.m;
         let mut out = [DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
         for (p, &w) in self.factor_weights.iter().enumerate() {
-            let l = [0, 1].map(|s| &self.channel(s).factors[p]);
+            let l = [0, 1].map(|s| self.channel(s).factors[p].view());
             let charge = if coulomb {
                 l[0].dot(v[0]) + l[1].dot(v[1])
             } else {
                 0.
             };
             for s in 0..2 {
-                out[s] += l[s] * (w * charge) - (l[s] * v[s] * l[s]) * w;
+                l[s].add_scaled(&mut out[s], w * charge);
+                l[s].add_conjugate(v[s], &mut out[s], -w);
             }
         }
         out
@@ -761,7 +758,7 @@ impl<'a> Ground<'a> {
         for (s, f) in out.iter_mut().enumerate() {
             let factors = &hybrid.factors[s.min(hybrid.factors.len() - 1)];
             for (l, &w) in factors.iter().zip(&hybrid.weights) {
-                *f -= (l * v[s] * l) * (w * hybrid.fraction);
+                l.view().add_conjugate(v[s], f, -(w * hybrid.fraction));
             }
         }
         Ok(Some(out))
@@ -1163,63 +1160,46 @@ impl<'a> Ground<'a> {
     /// `C[x, y] = J(x, y) - sum_s K(x_s, y_s)` (`E_2 = C[D, D] / 2`, `K(x, y) = tr(x L y L)` per
     /// factor), with `T` the symmetric and `iT'` the imaginary transition density of each spin
     /// (canonical-orbital matrices). `d^2 E_2 / dt^2` along `D + t iT'` is the exchange of
-    /// `A - B`: `C[iT', iT'] = -C[T', T']`, whose Coulomb part vanishes.
+    /// `A - B`: `C[iT', iT'] = -C[T', T']`, whose Coulomb part vanishes. The two-body density is
+    /// carried as Coulomb forms built from eigenproblems of size `m` ([`two_body::forms`]): no
+    /// `m^4` tensor exists.
     fn hartree_fock_explicit(
-        &self,
+        mut self,
         d: &[DMatrix<f64>; 2],
         p: &[DMatrix<f64>; 2],
         t: &[DMatrix<f64>; 2],
         imaginary: &[DMatrix<f64>; 2],
         w: &[DMatrix<f64>; 2],
     ) -> Result<Gradient> {
-        use crate::molecular::variational_gradient::{two_body_forms, FixedDensities};
+        use crate::molecular::variational_gradient::FixedDensities;
+        // The ground is consumed: the explicit derivative needs the orbitals and energies, not the
+        // pair factors (`R m^2` numbers per channel), and holds its grid stage's arrays below.
+        for channel in &mut self.channels {
+            channel.factors = Vec::new();
+        }
         let m = self.m;
-        // The `m^4` two-body density, its pair matrix and the eigenvectors of the forms.
-        let _memory = self
-            .integrals
-            .context
-            .reserve(crate::product(&[m, m, m, m, 8, 3])?)?;
+        let two = two_body::forms(
+            [0, 1].map(|s| two_body::SpinDensities {
+                raw: &self.channel(s).raw,
+                occupied: self.channel(s).o,
+                relaxed: &p[s],
+                transition: &t[s],
+                imaginary: &imaginary[s],
+            }),
+            self.channels.len() == 1,
+        )?;
+        // The forms are the density's whole two-body storage: `2 m c` numbers each.
+        let _memory = self.integrals.context.reserve(crate::product(&[
+            two.iter().map(|f| f.u.len() + f.v.len()).sum::<usize>(),
+            8,
+        ])?)?;
         let ao = |x: &[DMatrix<f64>; 2]| {
             [0, 1].map(|s| {
                 let c = &self.channel(s).raw;
                 c * &x[s] * c.transpose()
             })
         };
-        let (d, p, t, imaginary) = (ao(d), ao(p), ao(t), ao(imaginary));
-        // Gamma_pqrs = C_(pr),(qs), the convention of `two_body_forms`.
-        let at = |p: usize, q: usize, r: usize, s: usize| ((p * m + q) * m + r) * m + s;
-        let mut two = vec![0.; m.pow(4)];
-        let mut add = |x: &[DMatrix<f64>; 2], y: &[DMatrix<f64>; 2], c: f64, coulomb: bool| {
-            if coulomb {
-                let (x, y) = (&x[0] + &x[1], &y[0] + &y[1]);
-                for p in 0..m {
-                    for q in 0..m {
-                        for r in 0..m {
-                            for s in 0..m {
-                                two[at(p, r, q, s)] += c * x[(p, q)] * y[(r, s)];
-                            }
-                        }
-                    }
-                }
-            }
-            for spin in 0..2 {
-                let (x, y) = (&x[spin], &y[spin]);
-                for p in 0..m {
-                    for q in 0..m {
-                        for r in 0..m {
-                            for s in 0..m {
-                                two[at(p, q, s, r)] -= c * x[(p, q)] * y[(r, s)];
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        add(&d, &d, 1., true);
-        add(&d, &p, 1., true);
-        add(&p, &d, 1., true);
-        add(&t, &t, 2., true);
-        add(&imaginary, &imaginary, -2., false);
+        let (d, p) = (ao(d), ao(p));
         let ground_weighted = [0, 1].map(|s| {
             let channel = self.channel(s);
             DMatrix::from_fn(m, m, |a, b| {
@@ -1235,7 +1215,7 @@ impl<'a> Ground<'a> {
             one: &d[0] + &d[1] + &p[0] + &p[1],
             weighted: &ground_weighted[0] + &ground_weighted[1] + &w[0] + &w[1],
             frame: DMatrix::identity(m, m),
-            two: two_body_forms(&two, m)?,
+            two,
             cluster_frame: None,
         };
         self.integrals.fixed_density_gradient(&densities)
@@ -1552,10 +1532,10 @@ impl Picked {
             // A closed shell's Z-vector solves with the singlet Hessian whatever the root's
             // spin; an unrestricted reference's with its spin-conserving one.
             let unrestricted = spin == Spin::Unrestricted;
-            let singlet;
-            let open;
-            let (ground, hessian): (Ground, &dyn Hessian) = if unrestricted {
-                open = Unrestricted::new(integrals, reference, Coupling::Adiabatic)?;
+            // The Hessian holds the response's grid and factor arrays: it is dropped after the
+            // Z-vector, before the explicit derivative's grid stage.
+            let (ground, hessian): (Ground, Box<dyn Hessian + '_>) = if unrestricted {
+                let open = Unrestricted::new(integrals, reference, Coupling::Adiabatic)?;
                 let channels = (0..2)
                     .map(|s| {
                         (
@@ -1565,9 +1545,13 @@ impl Picked {
                         )
                     })
                     .collect();
-                (Ground::new(integrals, reference, channels, model)?, &open)
+                (
+                    Ground::new(integrals, reference, channels, model)?,
+                    Box::new(open),
+                )
             } else {
-                singlet = Response::new(integrals, reference, Spin::Singlet, Coupling::Adiabatic)?;
+                let singlet =
+                    Response::new(integrals, reference, Spin::Singlet, Coupling::Adiabatic)?;
                 let channel = (
                     singlet.occupied(),
                     singlet.orbital_energies().to_vec(),
@@ -1575,7 +1559,7 @@ impl Picked {
                 );
                 (
                     Ground::new(integrals, reference, vec![channel], model)?,
-                    &singlet,
+                    Box::new(singlet),
                 )
             };
             for (s, channel) in ground.channels.iter().enumerate() {
@@ -1681,7 +1665,8 @@ impl Picked {
                     (0..o).flat_map(move |i| (0..v).map(move |a| -r[(i, a)]))
                 })
                 .collect();
-            let (z, z_residual, z_iterations) = z_vector(hessian, &rhs, 1e-11, 500)?;
+            let (z, z_residual, z_iterations) = z_vector(&*hessian, &rhs, 1e-11, 500)?;
+            drop(hessian);
             let z = {
                 let (oa, va) = sizes[0];
                 let alpha = DMatrix::from_row_slice(oa, va, &z[..oa * va]);
@@ -1745,6 +1730,8 @@ impl Picked {
             let p = [0, 1].map(|s| &difference[s] + &zt[s]);
             let gradient = integrals.gradient(reference)?;
             let size = gradient.total.as_slice().len();
+            // The orthonormal frames of the two channels, for the result's matrices.
+            let frames = [0, 1].map(|s| ground.channel(s).frame.clone());
             // The state from the ground gradient and the parts of the excitation's.
             let finish = |mut gradient: Gradient, parts: Vec<(&'static str, Vec<f64>)>| {
                 let total: Vec<f64> = (0..size)
@@ -1757,7 +1744,7 @@ impl Picked {
                 gradient.terms.clear();
                 // Orbital matrices of each spin to the orthonormal frame.
                 let framed = |s: usize, a: &DMatrix<f64>| {
-                    let frame = &ground.channel(s).frame;
+                    let frame = &frames[s];
                     frame * a * frame.transpose()
                 };
                 Ok(ExcitedState {
@@ -1896,6 +1883,9 @@ impl Picked {
 #[doc(hidden)]
 pub mod seams {
     use super::*;
+
+    /// The Coulomb forms of a Hartree-Fock excited state's effective two-body density.
+    pub use super::super::two_body::{forms as hartree_fock_forms, SpinDensities};
 
     /// The gradient of spinor state `state` of `found` (the spinor excitations of `reference`)
     /// without the degeneracy check, and the identities the gates read (`omega` rebuilt, the
@@ -2066,8 +2056,7 @@ pub mod seams {
                 .collect::<Result<Vec<_>>>()?;
             let mut energy = 0.;
             super::super::response::each_factor(&screening.eri, m, |w, l| {
-                let l = l.map(|v| C64::new(v, 0.));
-                let projected: Vec<_> = frame.iter().map(|x| &l * x).collect();
+                let projected: Vec<_> = frame.iter().map(|x| l.apply(x)).collect();
                 for k in 0..frame.len() {
                     for j in 0..frame.len() {
                         let c = couplings[(k, j)];

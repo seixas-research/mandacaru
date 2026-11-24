@@ -20,7 +20,8 @@ use crate::{
         SpatialGrid,
     },
     molecular::{
-        integrals::{MolecularCorrections, PairCorrection, PawKohnSham},
+        integrals::{MolecularCorrections, PawKohnSham},
+        pair_leaves::{Leaf, PairCorrection},
         MolecularIntegrals,
     },
     product, Buffer, Context, Geometry, Result,
@@ -662,12 +663,14 @@ pub struct HartreeFockChannel {
 
 /// The [`HartreeFockChannel`]s of `dataset`, the molecule's own one-center operator (one owner for
 /// the molecule and the supercell). A frozen core whose record has no core states, or a
-/// partially filled one, is refused by name, as in the molecule.
+/// partially filled one, is refused by name, as in the molecule. A spin-orbit dataset is read for
+/// its scalar channels (the molecule reads it the same way); its spin-orbit projector term is not
+/// in the operator, the crystal carries it apart.
 pub fn hartree_fock_onsite_channels(
     ctx: &Context,
     dataset: &crate::paw::record::PawDataset,
 ) -> Result<Vec<HartreeFockChannel>> {
-    let species = data::Species::from_dataset(ctx, dataset, true, false)?;
+    let species = data::Species::from_dataset(ctx, dataset, true, true)?;
     if let Some(reason) = &species.core_refusal {
         return Err(invalid(reason.clone()));
     }
@@ -922,17 +925,17 @@ impl Setup {
             }
         }
         let nch = multipoles.len();
-        let rank = atoms
-            .iter()
-            .map(|&s| species_terms[s].factors.len())
-            .sum::<usize>()
-            .checked_add(2 * nch)
-            .ok_or(crate::Error::Overflow)?;
-        let memory = ctx.reserve(
-            product(&[rank.checked_add(4).ok_or(crate::Error::Overflow)?, m, m, 8])?
-                .checked_add(product(&[rank, 64])?)
-                .ok_or(crate::Error::Overflow)?,
-        )?;
+        // What the leaves hold: a frame per atom and a core per one-center leaf, then at most
+        // `2 nch` dense matrices (the factors of the coupled compensation problem), and four
+        // matrices of scratch.
+        let mut held = product(&[2 * nch + 4, m, m, 8])?;
+        for (a, &s) in atoms.iter().enumerate() {
+            let r = c[a].ncols();
+            held = held
+                .checked_add(product(&[m * r + species_terms[s].factors.len() * r * r, 8])?)
+                .ok_or(crate::Error::Overflow)?;
+        }
+        let memory = ctx.reserve(held)?;
         let _workspace = ctx.reserve(
             product(&[nch, m, m, 8, 5])?
                 .checked_add(product(&[nch, nch, 8, 12])?)
@@ -941,16 +944,16 @@ impl Setup {
         let mut overlap = DMatrix::zeros(m, m);
         let mut v = DMatrix::zeros(m, m);
         let mut ks_difference = DMatrix::zeros(m, m);
-        let mut factors = Vec::new();
-        let mut weights = Vec::new();
+        // The one-center leaves `C_a K C_a^T` stay a frame per atom and a core per leaf.
+        let frames: Vec<Arc<DMatrix<f64>>> = c.iter().map(|c| Arc::new(c.clone())).collect();
+        let mut leaves: Vec<(f64, Leaf)> = Vec::new();
         for (a, &s) in atoms.iter().enumerate() {
             let terms = &species_terms[s];
             overlap += &c[a] * &terms.overlap * c[a].transpose();
             v += &c[a] * &terms.coupling * c[a].transpose();
             ks_difference += &c[a] * &terms.ks_difference * c[a].transpose();
             for (factor, &weight) in terms.factors.iter().zip(&terms.weights) {
-                factors.push(&c[a] * factor * c[a].transpose());
-                weights.push(weight);
+                leaves.push((weight, Leaf::centered(frames[a].clone(), factor.clone())?));
             }
         }
         let sigma = 1.4 * grid.spacings().into_iter().fold(0., f64::max);
@@ -1258,7 +1261,6 @@ impl Setup {
             v += &ch.q * value;
             total_ionic[i] += value;
         }
-        let smooth_start = factors.len();
         if nch > 0 {
             let coupled = DMatrix::from_fn(2 * nch, 2 * nch, |a, b| {
                 if a < nch && b < nch {
@@ -1278,10 +1280,10 @@ impl Setup {
                 for a in 0..nch {
                     factor += &multipoles[a].q * vectors[(a, k)] + &ws[a] * vectors[(a + nch, k)];
                 }
-                factors.push(factor);
-                weights.push(weight);
+                leaves.push((weight, Leaf::dense(factor)));
             }
         }
+        let pairs = PairCorrection::new(leaves, memory)?;
         let charges: Vec<_> = atoms.iter().map(|&s| species[s].charge).collect();
         let count: f64 = charges.iter().sum();
         if count.fract().abs() > 1e-8 || count > usize::MAX as f64 {
@@ -1298,11 +1300,8 @@ impl Setup {
         let corrections = MolecularCorrections {
             dft: Some(PawKohnSham {
                 one: ks_difference,
-                pairs: PairCorrection {
-                    factors: factors[smooth_start..].to_vec(),
-                    weights: weights[smooth_start..].to_vec(),
-                    memory: ctx.reserve(product(&[factors.len() - smooth_start, m, m, 8])?)?,
-                },
+                // The dense leaves of `pairs`, the same matrices: held once.
+                pairs: pairs.dense_part(ctx.reserve(0)?),
                 core: {
                     let mut core = ctx.allocate::<f64>(g)?;
                     let shape = grid.index.shape();
@@ -1450,11 +1449,7 @@ impl Setup {
             external,
             overlap,
             potential: v,
-            pairs: Arc::new(PairCorrection {
-                factors,
-                weights,
-                memory,
-            }),
+            pairs: Arc::new(pairs),
             charges,
             electrons: count.round() as usize,
             core_refusal: species.iter().find_map(|s| s.core_refusal.clone()),

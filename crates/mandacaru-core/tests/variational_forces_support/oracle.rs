@@ -417,7 +417,9 @@ pub fn gradient(
                     (Some(spec), None) => Arc::new(scf.active_model(&rebuilt, spec)?),
                     (None, None) => scf.model(&rebuilt)?,
                     (None, Some(_)) => {
-                        return Err(invalid("a replayed double factorization needs an active space"))
+                        return Err(invalid(
+                            "a replayed double factorization needs an active space",
+                        ))
                     }
                 };
                 if reduced.particles != model.particles

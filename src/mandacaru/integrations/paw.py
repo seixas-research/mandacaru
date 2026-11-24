@@ -45,9 +45,9 @@ def configure(driver, atoms):
 
     options = with_functional_set(family.name, options, driver.xc)
     spinor = bool(spin_orbit_symbols(atoms, options, family.name))
-    if driver.method == "dft" and any(atoms.get_initial_magnetic_moments()):
-        driver._unrestricted = True
     moments = initial_moments(atoms, spinor=spinor, unrestricted=driver._unrestricted)
+    if driver.method == "dft" and moments.any():
+        driver._unrestricted = True
     for axis, periodic in enumerate(atoms.pbc):
         size = (
             driver._kpts_spec.get("size", (1, 1, 1))

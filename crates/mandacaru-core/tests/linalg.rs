@@ -5,7 +5,7 @@
 //! often on degenerate or clustered spectra. Both solvers check their result
 //! and fall back to Jacobi rotations; these cases fail without that check.
 use mandacaru_core::math::linalg::{eigen, real_eigen};
-use nalgebra::DMatrix;
+use nalgebra::{linalg::SymmetricEigen, DMatrix};
 use num_complex::Complex64 as C64;
 
 /// A 10x10 real symmetric matrix on which the unchecked QR iteration left a
@@ -239,4 +239,65 @@ fn the_acceptance_is_relative_to_the_matrix_scale() {
         check_real(&(symmetric(&mut rng, 24) * 1e-8));
         check_complex(&(hermitian(&mut rng, 24) * C64::new(1e-8, 0.)));
     }
+}
+
+/// The solvers' acceptance bound: `1e-13 max(n, 10)` relative error.
+fn acceptance(n: usize) -> f64 {
+    1e-13 * n.max(10) as f64
+}
+
+/// Both solvers accept the tridiagonal QR result only at a tenth of the bound (the Jacobi
+/// fallback keeps the full one), so a matrix whose QR result lies between a tenth and the full
+/// bound is resolved to the tighter error. The matrices are found by running the QR iteration
+/// itself, with the solvers' own arguments, so the test cannot pass vacuously: it asserts that
+/// such matrices exist and that the solver beats the bound on every one.
+#[test]
+fn a_qr_result_between_a_tenth_and_the_full_bound_is_resolved_to_the_tighter_error() {
+    let n = 12;
+    let accept = acceptance(n);
+    let (mut real_hits, mut complex_hits) = (0, 0);
+    let (mut real_worst, mut complex_worst) = (0f64, 0f64);
+    for seed in 1..400u64 {
+        let a = symmetric(&mut Lcg(seed), n);
+        let ac = a.map(|x| C64::new(x, 0.));
+        let qr =
+            SymmetricEigen::try_new(a.clone(), 1e-14, 10000).expect("the QR iteration converges");
+        let qr_error = error(
+            &ac,
+            qr.eigenvalues.as_slice(),
+            &qr.eigenvectors.map(|x| C64::new(x, 0.)),
+        );
+        if (0.2 * accept..0.8 * accept).contains(&qr_error) {
+            let (w, v) = real_eigen(a).unwrap();
+            let resolved = error(&ac, &w, &v.map(|x| C64::new(x, 0.)));
+            assert!(
+                resolved <= 0.1 * accept,
+                "real: QR {qr_error:e} resolved to {resolved:e}, bound {:e}",
+                0.1 * accept
+            );
+            real_hits += 1;
+            real_worst = real_worst.max(resolved / accept);
+        }
+        let a = hermitian(&mut Lcg(seed), n);
+        let qr =
+            SymmetricEigen::try_new(a.clone(), 1e-14, 10000).expect("the QR iteration converges");
+        let qr_error = error(&a, qr.eigenvalues.as_slice(), &qr.eigenvectors);
+        if (0.2 * accept..0.8 * accept).contains(&qr_error) {
+            let (w, v) = eigen(a.clone()).unwrap();
+            let resolved = error(&a, &w, &v);
+            assert!(
+                resolved <= 0.1 * accept,
+                "complex: QR {qr_error:e} resolved to {resolved:e}, bound {:e}",
+                0.1 * accept
+            );
+            complex_hits += 1;
+            complex_worst = complex_worst.max(resolved / accept);
+        }
+    }
+    println!("band matrices: real {real_hits} (worst resolved {real_worst:.2e} of the bound), complex {complex_hits} ({complex_worst:.2e})");
+    assert!(real_hits >= 5, "only {real_hits} real matrices in the band");
+    assert!(
+        complex_hits >= 5,
+        "only {complex_hits} complex matrices in the band"
+    );
 }

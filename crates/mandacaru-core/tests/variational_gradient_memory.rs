@@ -5,7 +5,9 @@
 //!   rule: run each alone in a fresh process under `/usr/bin/time -l` on the test binary (not on
 //!   `cargo`), and compare the two `maximum resident set size` lines. The energy half is the SCF
 //!   and the active-space solve of the water test of `variational_forces`; the force half adds
-//!   the analytic gradient of the solved state.
+//!   the analytic gradient of the solved state. Measured after FF-2b (two runs each, `/usr/bin/time
+//!   -l`): energy 36.0 and 36.3 MB, energy and force 44.7 and 44.5 MB, 1.24 and 1.23 (the 1.3x
+//!   rule met; FF-2 left it at 1.46).
 //! * Needs `MANDACARU_PAW_PATH` (the shipped `lda-sr` set).
 mod paw_forces_support;
 mod paw_molecular_support;

@@ -41,8 +41,14 @@
 //! frozen core without core states (or with a partially filled subshell) is refused by name, as in
 //! the molecule.
 //!
-//! Not in the first version, refused by name: a spin-orbit dataset, DFT+U,
-//! `precision="float32"`.
+//! A spin-orbit dataset (`lda-fr`, `pbe-fr`) folds the crystal's spin-orbit term the same way
+//! ([`PawSupercell::spin_orbit`]: `2 N m` spin-major, complex Hermitian, spin blocks `(s, t)` of
+//! `K(k)^{st}` in the real rows); the Hamiltonian is then a spinor one: the core operator of
+//! `ghf` adds it ([`crate::molecular::spinor_dft::spin_orbit_term`]), the Coulomb factors stay
+//! the spin-traced real ones, and collinear Hartree-Fock refuses it by name. Its analytic force
+//! is not built and is refused by name.
+//!
+//! Not in the first version, refused by name: DFT+U, `precision="float32"`.
 use super::super::{integrals::Translations, invalid, MolecularIntegrals, SpatialGrid};
 use super::{madelung_constant, Supercell};
 use crate::basis::{Basis, Orbital, Radial};
@@ -50,7 +56,10 @@ use crate::math::linalg::real_eigen;
 use crate::math::spline::Cubic;
 use crate::math::storage::{Precision, RealSamples};
 use crate::periodic::setup::PeriodicSetup;
-use crate::periodic::wannier::downfold::basis::{basis_samples, hartree_fock_onsite, BasisCoulomb};
+use crate::periodic::wannier::downfold::basis::{
+    basis_samples, hartree_fock_onsite, BasisCoulomb, CoulombForms,
+};
+use crate::periodic::wannier::downfold::SupercellEngine;
 use crate::periodic::{solver::bare_hamiltonian, Crystal, KPoint};
 use crate::quantum::C64;
 use crate::{product, Context, Geometry, LengthUnit, Result};
@@ -136,10 +145,17 @@ pub struct PawSupercell {
     pub fixed: DMatrix<f64>,
     /// `(N m) x (N p)`, the projector `i` of the atoms of cell `R'` at column `R' p + i`.
     pub projections: DMatrix<C64>,
-    /// The crystal's bare one-body operator `h(k)` folded, `(N m) x (N m)`.
+    /// The crystal's bare one-body operator `h(k)` folded, `(N m) x (N m)`. A spin-orbit setup
+    /// keeps here the scalar part (`fixed(k)`, the ions and the one-center operator: the same on
+    /// both spins); its spin-orbit term is [`Self::spin_orbit`].
     pub one_body: DMatrix<f64>,
+    /// The spin-orbit term of a spin-orbit setup (`None` otherwise): the crystal's
+    /// `KPoint::spin_orbit` folded like `S`, `(2 N m) x (2 N m)`, complex Hermitian, spin-major
+    /// (the spin block `(s, t)` at `(s N m, t N m)`), in the real rows of the supercell.
+    pub spin_orbit: Option<DMatrix<C64>>,
     /// The crystal's per-k blocks the supercell folds, one per mesh point, in the real rows
-    /// (`overlap`, `fixed`, `projections`: `U^H X U`, `U^H C`; `psi` stays in the crystal's rows).
+    /// (`overlap`, `fixed`, `projections`: `U^H X U`, `U^H C`; `psi` and `spin_orbit` stay in the
+    /// crystal's rows).
     pub points: Vec<KPoint>,
     /// `U`, `m x m`: the real harmonics of every shell from the crystal's complex
     /// (Condon-Shortley) ones, `chi^real_mu = sum_nu chi_nu U_{nu mu}`.
@@ -154,16 +170,11 @@ pub struct PawSupercell {
 
 impl PawSupercell {
     /// The supercell of `mesh` from the crystal `setup` (its own k-points are not used: the
-    /// blocks are formed at the Gamma-centered mesh). Refused: a spinor setup (the spin-orbit
-    /// datasets are not in the first version, plan 4.3), a zero mesh size.
+    /// blocks are formed at the Gamma-centered mesh). A spin-orbit setup also folds the crystal's
+    /// spin-orbit term ([`Self::spin_orbit`]). Refused: a zero mesh size.
     pub fn new(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<Self> {
         if mesh.contains(&0) {
             return Err(invalid("every mesh size must be a positive integer"));
-        }
-        if setup.spinor {
-            return Err(crate::Error::Unsupported(
-                "the PAW-LCAO supercell does not take a spin-orbit dataset yet".into(),
-            ));
         }
         let (cells, kpoints) = mesh_points(&mesh)?;
         let count = cells.len();
@@ -193,6 +204,10 @@ impl PawSupercell {
         // valence), then every block in the real rows.
         let onsite = hartree_fock_onsite(&crystal)?;
         let mut bare = Vec::with_capacity(count);
+        // A spin-orbit crystal: `bare_hamiltonian` is the scalar operator (the same on both spins);
+        // its spin-orbit term, `2m x 2m` in the crystal's rows, is carried apart as four blocks in
+        // the real rows.
+        let mut spin_blocks: Vec<[DMatrix<C64>; 4]> = Vec::new();
         for point in &mut points {
             let h = bare_hamiltonian(&crystal, point)?
                 + &point.projections * &onsite * point.projections.adjoint();
@@ -200,9 +215,28 @@ impl PawSupercell {
             point.overlap = harmonics.adjoint() * &point.overlap * &harmonics;
             point.fixed = harmonics.adjoint() * &point.fixed * &harmonics;
             point.projections = harmonics.adjoint() * &point.projections;
+            if setup.spinor {
+                let soc = point
+                    .spin_orbit
+                    .as_ref()
+                    .ok_or_else(|| invalid("a spin-orbit crystal point has no spin-orbit term"))?;
+                if soc.shape() != (2 * m, 2 * m) {
+                    return Err(invalid("the spin-orbit term of a crystal point is 2m x 2m"));
+                }
+                let rows = |s: usize, t: usize| {
+                    harmonics.adjoint() * soc.view((s * m, t * m), (m, m)) * &harmonics
+                };
+                spin_blocks.push([rows(0, 0), rows(0, 1), rows(1, 0), rows(1, 1)]);
+            }
         }
-        // The dense blocks this holds outside the context's buffers.
+        // The dense blocks this holds outside the context's buffers (a spin-orbit crystal: the
+        // four spin blocks of the term and the folded `2 N m` square).
         let _held = ctx.reserve(product(&[count, count, m, m + m + p, 8])?)?;
+        let _held_spin = if setup.spinor {
+            Some(ctx.reserve(product(&[count, count, m, m, 4 * 16 * 3])?)?)
+        } else {
+            None
+        };
         let fold = |blocks: Vec<&DMatrix<C64>>, columns: usize| -> DMatrix<C64> {
             let mut out = DMatrix::<C64>::zeros(count * m, count * columns);
             for (r, cell) in cells.iter().enumerate() {
@@ -243,6 +277,30 @@ impl PawSupercell {
         )?;
         let projections = fold(points.iter().map(|p| &p.projections).collect(), p);
         let one_body = real(fold(bare.iter().collect(), m), "bare one-body operator")?;
+        let spin_orbit = if setup.spinor {
+            let size = count * m;
+            let mut folded = DMatrix::<C64>::zeros(2 * size, 2 * size);
+            for s in 0..2 {
+                for t in 0..2 {
+                    let block = fold(spin_blocks.iter().map(|b| &b[2 * s + t]).collect(), m);
+                    folded
+                        .view_mut((s * size, t * size), (size, size))
+                        .copy_from(&block);
+                }
+            }
+            let largest = folded.iter().fold(0f64, |a, v| a.max(v.norm()));
+            let skew = (&folded - folded.adjoint())
+                .iter()
+                .fold(0f64, |a, v| a.max(v.norm()));
+            if skew > REAL_TOLERANCE * largest.max(1e-300) {
+                return Err(invalid(format!(
+                    "the folded supercell spin-orbit term is not Hermitian (departure {skew:e}, largest entry {largest:e})"
+                )));
+            }
+            Some((&folded + folded.adjoint()) * C64::new(0.5, 0.))
+        } else {
+            None
+        };
         let electrons = crystal.electrons * count as f64;
         if (electrons - electrons.round()).abs() > 1e-8 {
             return Err(invalid(
@@ -260,6 +318,7 @@ impl PawSupercell {
             fixed,
             projections,
             one_body,
+            spin_orbit,
             points,
             harmonics,
             crystal,
@@ -387,6 +446,7 @@ pub fn one_body_gradient(
     density: &DMatrix<f64>,
     weighted: &DMatrix<f64>,
 ) -> Result<crate::periodic::gradient::Breakdown> {
+    require_collinear_force(setup)?;
     let (crystal, cells, kpoints, harmonics) = mesh_crystal(ctx, setup, mesh)?;
     let onsite = hartree_fock_onsite(&crystal)?;
     crate::periodic::response::supercell::one_body_gradient(
@@ -396,6 +456,22 @@ pub fn one_body_gradient(
         &onsite,
         cells.len(),
     )
+}
+
+/// The forms of a relaxed density in factored form (`x_k = sym(U_k V_k^T)`): the pair engine
+/// densifies a block of them at a time, so no `r x r` matrix of the others is held.
+impl CoulombForms for Vec<crate::molecular::variational_gradient::Form> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn lambda(&self, k: usize) -> f64 {
+        self[k].lambda
+    }
+
+    fn dense(&self, k: usize) -> DMatrix<f64> {
+        self[k].dense()
+    }
 }
 
 /// The explicit derivative (`dE/dtau`, Hartree/Bohr, per primitive atom, every image moving
@@ -409,8 +485,37 @@ pub fn two_body_gradient(
     setup: &PeriodicSetup,
     mesh: [usize; 3],
     frame: &DMatrix<f64>,
-    forms: &[(f64, DMatrix<f64>)],
+    forms: &dyn CoulombForms,
 ) -> Result<crate::periodic::wannier::downfold::basis::TwoBodyGradient> {
+    require_collinear_force(setup)?;
+    let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
+    check_frame(&crystal, cells.len(), frame)?;
+    let engine = SupercellEngine::new(&crystal, mesh)?;
+    crate::periodic::wannier::downfold::basis::two_body_gradient(
+        &crystal,
+        mesh,
+        &crystal.points,
+        &harmonics,
+        frame,
+        forms,
+        &engine,
+    )
+}
+
+/// [`two_body_gradient`] on the grid tables and the setup of an energy engine that is alive
+/// (`PawSupercellSource::engine` of the integrals of the same `setup` and `mesh`), which it reads
+/// instead of building its own: the same numbers, without the supercell grid's compensation
+/// shapes, the setup and its FFT plan a second time. An engine built for another crystal or
+/// supercell is refused by name.
+pub fn two_body_gradient_on(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: [usize; 3],
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<crate::periodic::wannier::downfold::basis::TwoBodyGradient> {
+    require_collinear_force(setup)?;
     let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     crate::periodic::wannier::downfold::basis::two_body_gradient(
@@ -420,6 +525,7 @@ pub fn two_body_gradient(
         &harmonics,
         frame,
         forms,
+        engine,
     )
 }
 
@@ -430,10 +536,11 @@ pub fn two_body_energies(
     setup: &PeriodicSetup,
     mesh: [usize; 3],
     frame: &DMatrix<f64>,
-    forms: &[(f64, DMatrix<f64>)],
+    forms: &dyn CoulombForms,
 ) -> Result<Vec<f64>> {
     let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
+    let engine = SupercellEngine::new(&crystal, mesh)?;
     crate::periodic::wannier::downfold::basis::two_body_energies(
         &crystal,
         mesh,
@@ -441,6 +548,7 @@ pub fn two_body_energies(
         &harmonics,
         frame,
         forms,
+        &engine,
     )
 }
 
@@ -456,8 +564,10 @@ pub fn metric_gradient(
     frame: &DMatrix<f64>,
     atom: usize,
 ) -> Result<([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64)> {
+    require_collinear_force(setup)?;
     let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
+    let engine = SupercellEngine::new(&crystal, mesh)?;
     crate::periodic::wannier::downfold::basis::metric_gradient(
         &crystal,
         mesh,
@@ -465,6 +575,7 @@ pub fn metric_gradient(
         &harmonics,
         frame,
         atom,
+        &engine,
     )
 }
 
@@ -506,18 +617,15 @@ pub(in crate::molecular) fn fixed_density_gradient(
     let two = if densities.two.is_empty() {
         None
     } else {
-        // The supercell's streamed pair engine takes the dense `r x r` form matrices.
-        let forms: Vec<(f64, DMatrix<f64>)> = densities
-            .two
-            .iter()
-            .map(|form| (form.lambda, form.dense()))
-            .collect();
-        Some(two_body_gradient(
+        // The streamed pair engine densifies the forms a block at a time, on the grid tables and
+        // the setup of the energy engine this source keeps.
+        Some(two_body_gradient_on(
             ctx,
             setup,
             mesh,
             &densities.frame,
-            &forms,
+            &densities.two,
+            &source.engine,
         )?)
     };
     let atoms = setup.centers.len();
@@ -627,6 +735,13 @@ pub(in crate::molecular) fn mean_field_gradient(
     integrals: &MolecularIntegrals,
     state: &crate::molecular::MeanField,
 ) -> Result<crate::molecular::forces::Gradient> {
+    if integrals.has_spin_orbit() {
+        return Err(crate::Error::Unsupported(
+            "the analytic force of a spin-orbit PAW-LCAO supercell is not implemented: the \
+             derivative of the folded spin-orbit term has no engine yet"
+                .into(),
+        ));
+    }
     state.require_determinant("the analytic force of a PAW-LCAO supercell")?;
     require_gap(state)?;
     let doubly = match state.method.as_str() {
@@ -720,6 +835,20 @@ pub(in crate::molecular) fn mean_field_gradient(
     })
 }
 
+/// Refuses, by name, the derivative of a spin-orbit supercell: the engines below differentiate
+/// the scalar operator and the spin-free pair densities, not the spin-orbit term folded onto the
+/// supercell, so a derivative of a spinor model would silently omit it.
+fn require_collinear_force(setup: &PeriodicSetup) -> Result<()> {
+    if setup.spinor {
+        return Err(crate::Error::Unsupported(
+            "the analytic force of a spin-orbit PAW-LCAO supercell is not implemented: the \
+             derivative of the folded spin-orbit term has no engine yet"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_frame(crystal: &Crystal, cells: usize, frame: &DMatrix<f64>) -> Result<()> {
     if frame.nrows() != cells * crystal.m || frame.ncols() == 0 {
         return Err(invalid(
@@ -787,7 +916,8 @@ impl MolecularIntegrals {
     /// [`SUPERCELL_CHOLESKY_TOLERANCE`]), and the
     /// ion-ion and Madelung constants. The supercell's atoms are cell-major, the first mesh axis
     /// slowest ([`Supercell`]); its functions are the crystal's filtered shells summed over the
-    /// supercell's images. Refused by name: a spin-orbit dataset, DFT+U, float32.
+    /// supercell's images. A spin-orbit dataset also keeps its folded spin-orbit term (see the
+    /// module). Refused by name: DFT+U, float32.
     pub fn paw_supercell(
         ctx: &Context,
         setup: Arc<PeriodicSetup>,
@@ -905,11 +1035,26 @@ fn build(
     let translations = Arc::new(orbital_translations(&supercell, &basis)?);
     let madelung = 0.5 * cells.electrons as f64 * madelung_constant(ctx, geometry.cell())?;
     let field = &cells.one_body - &cells.fixed;
+    // The spin-orbit term in the orthonormal frame, `(I_2 x L)^T h^SO (I_2 x L)`.
+    let spin_orbit = cells.spin_orbit.as_ref().map(|term| {
+        let l = lowdin.map(|v| C64::new(v, 0.));
+        let mut out = DMatrix::<C64>::zeros(2 * size, 2 * size);
+        for s in 0..2 {
+            for t in 0..2 {
+                let block = term.view((s * size, t * size), (size, size));
+                out.view_mut((s * size, t * size), (size, size))
+                    .copy_from(&(l.transpose() * block * &l));
+            }
+        }
+        Arc::new(out)
+    });
     let source = super::super::integrals::PawSupercellSource {
+        spin_orbit,
         setup: setup.clone(),
         mesh,
         electrons: cells.electrons,
         correction: Arc::new(columns.onsite()?),
+        engine: columns.engine(),
         columns: Box::new(columns),
         metric_error,
         translations,

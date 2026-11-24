@@ -85,6 +85,9 @@ class TestTheFactorizedActiveSpace:
         line = parse_output(runs["truncated"][2])["electrons"]["two-body integrals"]
         assert "; double-factorized active-space tensor, truncation 5.000e-02 eV, " in line
         assert "eigenpairs in" in line and "energy change bound" in line
+        # the log is written before any force: the gap of the cut is there, no crossing yet
+        assert "; smallest kept/dropped eigenvalue gap " in line
+        assert "crossing of that leaf" not in line
         dense = parse_output(runs["dense"][2])["electrons"].get("two-body integrals")
         assert dense is None
 
@@ -126,14 +129,13 @@ class TestASavedFactorizedHamiltonian:
 class TestTheForceOfAFactorizedModel:
     """The analytic variational force of a double-factorized model: at truncation ``0`` the
     representation drops only roundoff pairs and equals the dense model, so its force equals the
-    dense force (``FACTORIZED_FORCES_PLAN.md`` FF-4a, gate G-F4a; the Rust gate is
-    ``tests/double_factorized_force.rs``). Any larger truncation raises ``NotImplementedError``
-    by name: the derivative of the dense Hamiltonian is not the gradient of the truncated one
-    (option A of the plan, rejected). The refusal is ``Model.require_dense_force`` in Rust
-    (``molecular/response.rs``, ``mandacaru-python/src/molecular.rs``); the Rust pin is
-    ``tests/cholesky_force_consistency.rs``. A basis with no variational force at all (HAO)
-    raises for another reason, so the pin runs on PAW-LCAO and names the factorized
-    representation."""
+    dense force (``FACTORIZED_FORCES_PLAN.md`` FF-4a, gate G-F4a). A truncation above ``0`` has
+    the exact derivative of its truncated operator at a fixed kept set (FF-4c, gate G-F4c, against
+    the reconverged finite difference of the truncated energy: ``tests/double_factorized_force.rs``)
+    on a closed-shell and an unrestricted Hartree-Fock reference, and on the subspace and device
+    routes (FF-5, ``tests/double_factorized_routes.rs``). A PAW-LCAO supercell has the dense force at
+    truncation ``0`` and raises by name for a model that drops pairs. A basis with no variational
+    force at all (HAO) raises for another reason, so the tests run on PAW-LCAO."""
 
     @staticmethod
     def h2(**two_body):
@@ -148,15 +150,103 @@ class TestTheForceOfAFactorizedModel:
 
     def test_the_force_at_truncation_zero_is_the_dense_force(self):
         dense = self.h2().get_forces()
-        exact = self.h2(representation="double-factorized", truncation=0.0).get_forces()
+        exact_atoms = self.h2(representation="double-factorized", truncation=0.0)
+        exact = exact_atoms.get_forces()
         assert dense.shape == (2, 3)
         # the gate of the plan, 1e-9 Ha/Bohr, in eV/A
         assert exact == pytest.approx(dense, abs=5e-8)
+        # a model that drops no pair with weight has no gap to report and no crossing to measure
+        report = exact_atoms.calc.result.hamiltonian.two_body_report
+        assert not {key for key in report if key.startswith(("truncation_gap", "crossing"))}
 
-    def test_the_truncated_model_refuses_the_force_by_name(self):
-        atoms = self.h2(representation="double-factorized", truncation=0.05)
-        with pytest.raises(NotImplementedError, match="double-factorized") as refusal:
+    def test_the_truncated_model_has_an_analytic_force(self):
+        dense = self.h2().get_forces()
+        # 0.05 eV drops 129 of the 210 eigenpairs and moves the force by 4e-5 eV/A: the
+        # derivative of the truncated operator stays a force of this molecule, equal and opposite
+        # on the two atoms and along the bond.
+        small_atoms = self.h2(representation="double-factorized", truncation=0.05)
+        small = small_atoms.get_forces()
+        assert small.shape == (2, 3)
+        assert small.sum(axis=0) == pytest.approx(0.0, abs=1e-6)
+        assert small[:, :2] == pytest.approx(0.0, abs=1e-6)
+        assert small == pytest.approx(dense, abs=1e-3)
+        # 5 eV truncates the leaves of the bond (energy bound 2 eV): the force is that of the
+        # truncated operator, 0.18 eV/A from the dense one (the force of the dense model at the
+        # same state would equal `dense`); the Rust gate is the finite difference of the
+        # truncated energy at its fixed kept set (`tests/double_factorized_force.rs`).
+        large_atoms = self.h2(representation="double-factorized", truncation=5.0)
+        large = large_atoms.get_forces()
+        assert large.sum(axis=0) == pytest.approx(0.0, abs=1e-6)
+        assert abs(large - dense).max() > 1e-2
+        # Both forces were taken at a kept/dropped relative gap above 1e-5 (the refusal is that
+        # gap; the crossing distance is a report, not a refusal); the model reports the gap it
+        # was cut at and the crossing of its smallest-gap leaf.
+        for atoms in (small_atoms, large_atoms):
+            report = atoms.calc.result.hamiltonian.two_body_report
+            assert report["truncation_gap"] > 0.0
+            assert report["crossing_rate_per_bohr"] >= 0.0
+            assert report["crossing_distance_bohr"] > 0.0
+            assert report["crossing_gap"] >= report["truncation_gap"] * (1 - 1e-12)
+            assert report["crossing_distance_bohr"] == pytest.approx(
+                report["crossing_gap"] / report["crossing_rate_per_bohr"], rel=1e-12)
+
+    def test_an_unrestricted_reference_has_the_truncated_force(self):
+        """A doublet H3 on an unrestricted reference (three active electrons, so a nonzero
+        two-body density): the truncated leaves have their derivative on the unrestricted route
+        too (FF-5; the gate against the replay oracle is in ``tests/double_factorized_routes.rs``),
+        so the force is that of the truncated operator, which a large truncation moves away from
+        the dense force."""
+        def doublet(**two_body):
+            atoms = Atoms("H3", positions=[[2.5, 2.5, 1.7], [2.8, 2.5, 2.7], [2.5, 2.7, 3.6]],
+                          cell=[5.0] * 3)
+            atoms.calc = Mandacaru(
+                method="vqe", basis="PAW-LCAO", grid_spacing=0.4, active_space={"orbitals": 3},
+                trace=False,
+                optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
+                parallelization={"threads": 1},
+                two_body={"method": "cholesky", **two_body} if two_body else None)
+            atoms.get_potential_energy()
+            return atoms
+
+        dense = doublet().get_forces()
+        exact = doublet(representation="double-factorized", truncation=0.0).get_forces()
+        assert exact == pytest.approx(dense, abs=5e-8)
+        atoms = doublet(representation="double-factorized", truncation=5.0)
+        truncated = atoms.get_forces()
+        assert truncated.shape == (3, 3)
+        assert truncated.sum(axis=0) == pytest.approx(0.0, abs=1e-5)
+        assert abs(truncated - dense).max() > 1e-3
+        report = atoms.calc.result.hamiltonian.two_body_report
+        assert report["truncation_gap"] > 0.0
+        assert report["crossing_distance_bohr"] > 0.0
+
+    @staticmethod
+    def supercell(**two_body):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
+                      cell=[[3.0, 0, 0], [0, 6.0, 0], [0, 0, 6.0]], pbc=[True, False, False])
+        atoms.calc = Mandacaru(
+            method="vqe", basis="PAW-LCAO", grid_spacing=0.2, mapping="jordan_wigner",
+            kpts={"size": (2, 1, 1), "gamma": True}, crystal_orbitals="real-space",
+            trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
+            parallelization={"threads": 1},
+            two_body={"method": "cholesky", **two_body} if two_body else None)
+        atoms.get_potential_energy()
+        return atoms
+
+    def test_a_paw_supercell_model_has_the_dense_force_at_truncation_zero(self):
+        """At a truncation of exactly 0 the model equals the dense one and the supercell's
+        force is the dense route's (FF-5, G-F5: 0 against 1e-9 Ha/Bohr in
+        ``tests/double_factorized_routes.rs``)."""
+        dense = self.supercell().get_forces()
+        atoms = self.supercell(representation="double-factorized", truncation=0.0)
+        assert atoms.calc.result.hamiltonian.two_body_report["representation"] == "double-factorized"
+        assert atoms.get_forces() == pytest.approx(dense, abs=5e-8)
+
+    def test_a_paw_supercell_model_that_truncates_refuses_the_force_by_name(self):
+        """A model that drops pairs stores its Cholesky factors per translation orbit
+        (``Eri::Translated``), whose derivative is not implemented: its force raises by name."""
+        atoms = self.supercell(representation="double-factorized", truncation=0.05)
+        assert atoms.calc.result.hamiltonian.two_body_report["representation"] == "double-factorized"
+        with pytest.raises(NotImplementedError, match="translation orbit"):
             atoms.get_forces()
-        assert "analytic variational force" in str(refusal.value)
-        assert "truncation" in str(refusal.value)
         assert "forces" not in atoms.calc.results

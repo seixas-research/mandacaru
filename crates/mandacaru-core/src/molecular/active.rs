@@ -1,6 +1,8 @@
 //! Integral-direct orbital selection and frozen-natural-orbital Hamiltonians.
 use super::double_factorized::{DoubleFactorized, Replay, Representation};
-use super::{correlation, frame, invalid, scf, transform, MeanField, MolecularIntegrals};
+use super::{
+    correlation, frame, invalid, local_correlation, scf, transform, MeanField, MolecularIntegrals,
+};
 use crate::{math::linalg::real_eigen, product, quantum::C64, Result};
 use nalgebra::DMatrix;
 use serde_json::Value;
@@ -9,7 +11,29 @@ use std::sync::Arc;
 /// The active-space selection methods, in one place (the bibliography sweep reads them).
 pub const METHODS: &[&str] = &["energy", "mp2", "dlpno-mp2"];
 
-fn indices(value: &Value, m: usize) -> Result<Vec<usize>> {
+/// The number of core orbitals (doubly occupied spatial orbitals, or Kramers pairs of a spinor
+/// reference) that `frozen: "auto"` freezes: the filled shells below the valence of each atom.
+pub(super) fn core_orbitals(integrals: &MolecularIntegrals) -> usize {
+    if integrals.corrections.is_some() || integrals.paw_supercell.is_some() {
+        return 0;
+    }
+    integrals
+        .geometry
+        .numbers()
+        .iter()
+        .map(|z| match z {
+            0..=2 => 0,
+            3..=10 => 1,
+            11..=18 => 5,
+            19..=36 => 9,
+            37..=54 => 18,
+            55..=86 => 27,
+            _ => 43,
+        })
+        .sum()
+}
+
+pub(super) fn indices(value: &Value, m: usize) -> Result<Vec<usize>> {
     let mut out = if let Some(n) = value.as_u64() {
         if n > m as u64 {
             return Err(invalid("orbital count exceeds the basis"));
@@ -31,6 +55,42 @@ fn indices(value: &Value, m: usize) -> Result<Vec<usize>> {
     out.sort_unstable();
     out.dedup();
     Ok(out)
+}
+
+/// The local-correlation settings of the `pno_cutoff`, `full_domains` and `amplitude_tolerance`
+/// keys of a `dlpno-mp2` specification (the defaults of [`local_correlation::Options`] for a key
+/// left out); any of them with another method raises.
+fn local_options(spec: &Value, method: &str) -> Result<local_correlation::Options> {
+    let mut options = local_correlation::Options::default();
+    for key in ["pno_cutoff", "full_domains", "amplitude_tolerance"] {
+        let value = &spec[key];
+        if value.is_null() {
+            continue;
+        }
+        if method != "dlpno-mp2" {
+            return Err(invalid(format!(
+                "the active_space option {key:?} applies to the dlpno-mp2 method only"
+            )));
+        }
+        let number = |what: &str, allowed: fn(f64) -> bool| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && allowed(*v))
+                .ok_or_else(|| invalid(format!("active-space {key} must be {what}")))
+        };
+        match key {
+            "pno_cutoff" => options.pno_cutoff = number("a finite number >= 0", |v| v >= 0.)?,
+            "amplitude_tolerance" => {
+                options.amplitude_tolerance = number("a finite number > 0", |v| v > 0.)?
+            }
+            _ => {
+                options.full_domains = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("active-space full_domains must be a boolean"))?
+            }
+        }
+    }
+    Ok(options)
 }
 
 impl MeanField {
@@ -114,10 +174,24 @@ impl MeanField {
                 "frozen",
                 "symmetry",
                 "correlating_pairs",
+                "pno_cutoff",
+                "full_domains",
+                "amplitude_tolerance",
             ]
             .contains(&k.as_str())
         }) {
             return Err(invalid("unknown active_space option"));
+        }
+        if self.method == "ghf" {
+            if replay.is_some() {
+                return Err(crate::Error::Unsupported(
+                    "replaying the kept set of a double-factorized model is not available for a \
+                     spinor reference: its truncation drops whole groups of degenerate eigenvalues \
+                     and has no replay"
+                        .into(),
+                ));
+            }
+            return self.active_spinor_model(integrals, &spec, representation);
         }
         let pairs = match &spec["correlating_pairs"] {
             Value::Null => false,
@@ -152,9 +226,7 @@ impl MeanField {
                 "native active-space method {method:?} is not yet implemented"
             )));
         }
-        if self.method == "ghf" {
-            return Err(invalid("spatial active spaces do not apply to GHF spinors"));
-        }
+        let local = local_options(&spec, method)?;
         if !self.converged {
             return Err(invalid(
                 "active spaces require a converged mean-field state",
@@ -179,27 +251,7 @@ impl MeanField {
         let doubly = self.particles[0].min(self.particles[1]);
         let mut frozen = match &spec["frozen"] {
             Value::Null => vec![],
-            Value::String(s) if s == "auto" => {
-                let n = if integrals.corrections.is_some() || integrals.paw_supercell.is_some() {
-                    0
-                } else {
-                    integrals
-                        .geometry
-                        .numbers()
-                        .iter()
-                        .map(|z| match z {
-                            0..=2 => 0,
-                            3..=10 => 1,
-                            11..=18 => 5,
-                            19..=36 => 9,
-                            37..=54 => 18,
-                            55..=86 => 27,
-                            _ => 43,
-                        })
-                        .sum()
-                };
-                (0..n).collect()
-            }
+            Value::String(s) if s == "auto" => (0..core_orbitals(integrals)).collect(),
             value => indices(value, m)?,
         };
         if frozen.iter().any(|&i| i >= doubly) {
@@ -232,6 +284,7 @@ impl MeanField {
         let mut occupations = vec![];
         let mut correlation_energy = None;
         let mut occupied_density = None;
+        let mut selection = None;
         if method != "energy" {
             if occupied == 0 || occupied == m {
                 return Err(invalid("MP2 selection needs occupied and virtual orbitals"));
@@ -248,8 +301,12 @@ impl MeanField {
                     self.particles[1],
                 )?
             } else if method == "dlpno-mp2" {
-                super::local_correlation::calculate(integrals, self, &frozen, &Default::default())?
-                    .mp2
+                let mp2 = local_correlation::calculate(integrals, self, &frozen, &local)?.mp2;
+                selection = Some(local_correlation::Selection {
+                    options: local,
+                    frozen_core: frozen.len(),
+                });
+                mp2
             } else {
                 let co = c.columns(0, occupied).into_owned();
                 let cv = c.columns(occupied, m - occupied).into_owned();
@@ -511,6 +568,7 @@ impl MeanField {
                 matrix: rotation,
                 occupations,
                 correlation_energy: energy,
+                local: selection,
                 _memory: ctx.reserve(
                     product(&[m, m, 16])?
                         .checked_add(product(&[m, 8])?)

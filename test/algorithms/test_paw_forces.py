@@ -31,6 +31,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 from mandacaru.integrals import Grid
+from mandacaru.utils.logging import parse_output
 
 # The classical optimizer used below, with its budget and tolerance written
 # out.  `tol` is deliberately looser than the library default (1e-12): these
@@ -162,6 +163,77 @@ def test_the_force_is_analytic_with_the_orbital_response(h2):
     assert h2.details["energy_ha"] == pytest.approx(h2.energy, abs=1e-10)
 
 
+POLISH_STATUS = {
+    "polished", "off", "displaced, not polished",
+    "continued, not improved: the held state is kept",
+    "not needed: the parameter gradient is within its floor",
+    "not needed: the parameter gradient is force-grade",
+}
+
+
+def test_the_force_details_carry_the_polish_status_of_the_state(h2):
+    """Every quantum force says whether its state was continued to a force-grade gradient."""
+    polish = h2.details["polish"]
+    assert polish["status"] in POLISH_STATUS
+    assert ("polish_clause" in h2.details) == ("steps" in polish)
+
+
+@pytest.mark.parametrize("tol, status", [
+    (1e-12, "not needed: the parameter gradient is within its floor"),
+    (1e-5, "polished"),
+    (1e-3, "displaced, not polished"),
+])
+def test_a_loose_stop_is_polished_before_its_force_and_the_run_log_says_so(tmp_path, tol, status):
+    """A solver stop with ``1e-10 < |g| <= 1e-6`` is continued to a force-grade gradient before the
+    force is taken: the force, ``energy_ha`` and the stationarity belong to that polished state, the
+    reported energy stays the solver's, and the force block of the run log carries one clause."""
+    atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
+    path = tmp_path / "forces.txt"
+    optimizer = {"method": "BFGS", "maxiter": 6 if tol >= 1e-3 else 500, "tol": tol}
+    with Mandacaru(method="vqe", atoms=atoms, basis="PAW-LCAO", grid_spacing=.4, active_space={"orbitals": 2},
+                   optimizer=optimizer, txt=path, parallelization={"threads": 1}) as calc:
+        atoms.get_forces()
+        details = dict(calc.result.force_details)
+        reported = calc.result.energy_hartree
+    polish = details["polish"]
+    log = path.read_text()
+    assert polish["status"] == status
+    assert log.count("polish_clause:") == (status == "polished") and "polish: {" not in log
+    if status != "polished":
+        assert "polish_clause" not in details
+        assert "steps" not in polish
+        return
+    assert 1e-10 < polish["gradient_before"] <= 1e-6
+    assert polish["converged"] and polish["max_gradient_after"] <= 1e-11
+    assert polish["gradient_after"] <= polish["gradient_before"] and polish["steps"] > 0
+    assert polish["ensemble_change"] is None
+    # The force belongs to the polished state: its stationarity is that state's, and the energy of
+    # the force is the reported energy moved by the polish (a few 1e-12 Ha at most), which the
+    # force block names.
+    assert details["stationarity"] == "stationary"
+    assert details["parameter_gradient_norm"] == pytest.approx(polish["gradient_after"], abs=1e-12)
+    assert details["energy_ha"] == pytest.approx(reported + polish["energy_change"], abs=1e-12)
+    assert abs(details["energy_ha"] - reported) < 1e-9
+    clause = log.split("polish_clause:")[1].splitlines()[0]
+    assert "the force and energy_ha belong to the polished state" in clause
+    assert f"{polish['steps']} steps" in clause
+    # The clause holds a colon: the block still reads back.
+    assert float(parse_output(path)["forces"]["max_force"]) > 0
+
+
+def test_a_subspace_force_carries_the_polish_status_of_its_ensemble():
+    atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
+    with Mandacaru(method="subspace-vasqa", atoms=atoms, basis="PAW-LCAO", grid_spacing=.4, num_states=2,
+                   weights=[0.7, 0.3], max_steps=12, max_length=2, seed=1,
+                   parallelization={"threads": 1}) as calc:
+        atoms.calc = calc
+        atoms.get_forces()
+        polish = calc.result.force_details["polish"]
+        assert polish["status"] in POLISH_STATUS
+        if "steps" in polish:
+            assert polish["ensemble_change"] <= 1e-13
+
+
 def test_h2_raw_force_is_a_bond_force(h2):
     forces, raw = h2.forces, h2.raw
     assert np.abs(raw.sum(axis=0)).max() < 0.15      # grid egg-box only
@@ -289,6 +361,48 @@ def test_reduced_active_space_force_tracks_optimized_energy(mapping):
     assert atoms.calc.result.force_details["orbital_response"] == "CPHF-and-natural-orbital-Lagrangian"
 
     assert force == pytest.approx(energy_derivative(atoms, 1, 2, 0.005), abs=0.02)
+
+
+class TestDlpnoActiveSpaceForce:
+    """A force on a ``dlpno-mp2`` selection needs ``pno_cutoff=0``, full domains and an amplitude
+    tolerance of at most 1e-12 (``variational_gradient::require_force_grade_*``): there the
+    selector's natural orbitals are those of canonical MP2, whose response the force uses."""
+
+    FORCE_GRADE = {"pno_cutoff": 0.0, "full_domains": True, "amplitude_tolerance": 1e-12}
+
+    @staticmethod
+    def force(**space):
+        atoms = dimer("H2", 0.92, 8.0)
+        grid = Grid(center=atoms.positions.mean(axis=0), cell=np.eye(3) * 8.0, grid_spacing=0.35)
+        atoms.calc = Mandacaru(
+            method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "DZ"}, grid=grid,
+            grid_spacing=0.35, active_space={"orbitals": 2, **space}, pool="fermionic",
+            optimizer=LBFGS, max_iterations=20, convergence={"gradient": 1e-6},
+            project_translation=False, profile=False)
+        return atoms.get_forces()
+
+    def test_a_force_grade_selection_has_the_canonical_force(self):
+        local = self.force(method="dlpno-mp2", **self.FORCE_GRADE)
+        assert local == pytest.approx(self.force(method="mp2"), abs=1e-6)
+
+    @pytest.mark.parametrize("space, message", [
+        ({}, "is loose"),
+        ({"full_domains": True}, "is loose"),
+        ({"pno_cutoff": 0.0, "amplitude_tolerance": 1e-12}, "partial domains"),
+    ])
+    def test_any_other_selection_is_refused_by_name(self, space, message):
+        with pytest.raises(NotImplementedError, match=message):
+            self.force(method="dlpno-mp2", **space)
+
+    @pytest.mark.parametrize("space", [
+        {"method": "dlpno-mp2", "pno_cutoff": -1.0},
+        {"method": "dlpno-mp2", "amplitude_tolerance": 0.0},
+        {"method": "dlpno-mp2", "full_domains": 1},
+        {"method": "mp2", "pno_cutoff": 0.0},
+    ])
+    def test_a_bad_local_correlation_option_is_a_value_error(self, space):
+        with pytest.raises(ValueError, match="pno_cutoff|amplitude_tolerance|full_domains"):
+            self.force(**space)
 
 
 # --------------------------------------------------------------------------- #
@@ -436,11 +550,14 @@ def test_a_diffuse_basis_force_is_the_derivative_of_the_energy():
     """Diffuse shells are tabulated radial functions on their own grid; their
     Pulay terms take the same path as every other function's.  H2 in SZ plus
     one diffuse s shell per atom, in a cell that holds the shells, against a
-    central difference on the calculator's frozen grid."""
+    Richardson-extrapolated central difference (steps 4e-3 and 2e-3 Angstrom)
+    on the calculator's frozen grid.  Measured 2026-11-23: 4.5e-9 eV/Angstrom
+    (6.7e-9 with steps 2e-3 and 1e-3); the plain central difference at 5e-3,
+    which this test used to compare against with abs=5e-3, is off by 1.2e-3."""
     basis = {"name": "PAW-LCAO", "diffuse": True}
     atoms = dimer("H2", 0.75, 15.4)
     atoms.calc = calculator(grid_spacing=0.3, basis=basis)
     atoms.get_forces()
     raw = atoms.calc.result.forces()
-    numerical = energy_derivative(atoms, 1, 2, 0.005)
-    assert raw[1, 2] == pytest.approx(numerical, abs=5e-3)
+    numerical = richardson_derivative(atoms, 1, 2, (0.004, 0.002))
+    assert raw[1, 2] == pytest.approx(numerical, abs=1e-7)

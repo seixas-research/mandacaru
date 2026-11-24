@@ -6,7 +6,9 @@
 #![allow(dead_code)]
 
 use mandacaru_core::{
+    models::hubbard_request::Request,
     periodic::{
+        hubbard::Seed,
         setup::{
             parse::{create_setup, AtomSpec, SetupInput},
             PeriodicSetup,
@@ -14,6 +16,7 @@ use mandacaru_core::{
         solver::Options,
         spectrum, Crystal, PeriodicResult,
     },
+    quantum::C64,
     Context,
 };
 use nalgebra::{Matrix3, Vector3};
@@ -39,6 +42,11 @@ pub struct Cell {
     pub spin: bool,
     pub moments: Option<Vec<f64>>,
     pub charge: Option<f64>,
+    /// The `hubbard_u` request (JSON, eV) of a DFT+U cell, with the occupation per orbital that
+    /// seeds each of its shells, `[first channel, second channel]` in the order of the shells
+    /// (each seed is the identity times its number): an explicit seed keeps the sweep of integer
+    /// starts out of the gates.
+    pub hubbard_u: Option<(&'static str, Vec<[f64; 2]>)>,
     /// The k mesh of the whole listing: `(size, gamma)`.
     pub mesh: ([usize; 3], bool),
 }
@@ -129,11 +137,27 @@ pub fn build_with_setup(
         filter_cutoff: Some(std::f64::consts::PI / spacing),
         sigma: Some(1.4 * spacing),
         dataset_files: Some(files),
-        hubbard_u: None,
+        hubbard_u: cell
+            .hubbard_u
+            .as_ref()
+            .map(|(request, _)| Request::parse(request).unwrap()),
         charge: cell.charge,
     };
     let setup = create_setup(ctx, input, datasets).unwrap();
-    let crystal = setup.build(ctx).unwrap();
+    let mut crystal = setup.build(ctx).unwrap();
+    let spins = crystal.spins;
+    if let (Some(spec), Some((_, seeds))) = (crystal.hubbard.as_mut(), cell.hubbard_u.as_ref()) {
+        assert_eq!(spec.shells.len(), seeds.len(), "one seed per Hubbard shell");
+        for (shell, seed) in spec.shells.iter_mut().zip(seeds) {
+            let size = 2 * shell.l + 1;
+            let diagonal = |n: f64| -> Vec<C64> {
+                (0..size * size)
+                    .map(|i| C64::new(if i / size == i % size { n } else { 0. }, 0.))
+                    .collect()
+            };
+            shell.seed = Seed::Occupations(seed.iter().take(spins).map(|&n| diagonal(n)).collect());
+        }
+    }
     (setup, crystal)
 }
 
@@ -180,6 +204,7 @@ pub fn silicon(
         spin: false,
         moments: None,
         charge: None,
+        hubbard_u: None,
         mesh: ([2, 2, 2], true),
     };
     cell.move_atom(1, Vector3::new(0., 0., shift));
@@ -194,4 +219,52 @@ impl Cell {
             self.fractional[atom][a] += shift[a];
         }
     }
+}
+
+/// A Hubbard shell whose moment is below this is not a polarized shell (mu_B). The itinerant
+/// moment of fcc Ni on this model is 0.3, a flipped or collapsed state is below 0.1.
+pub const LEAST_MOMENT: f64 = 0.1;
+
+/// Which magnetic order a DFT+U state must have at every SCF of a gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    /// Every Hubbard shell moment positive.
+    Ferro,
+    /// The two shell moments opposite (the first positive) and the cell moment zero.
+    Anti,
+}
+
+/// The moment of every Hubbard shell, `tr n_up - tr n_down` (mu_B).
+pub fn shell_moments(c: &Crystal, r: &PeriodicResult) -> Vec<f64> {
+    let report = r.hubbard.as_ref().expect("a +U result");
+    c.hubbard
+        .as_ref()
+        .expect("a +U crystal")
+        .shells
+        .iter()
+        .enumerate()
+        .map(|(index, shell)| {
+            report.occupation_trace(0, index, shell.size())
+                - report.occupation_trace(1, index, shell.size())
+        })
+        .collect()
+}
+
+/// Panics unless the state of `r` has the magnetic `order`, so a flip of the state cannot corrupt
+/// a difference unseen.
+pub fn require_order(c: &Crystal, r: &PeriodicResult, order: Order) {
+    let moments = shell_moments(c, r);
+    let ok = match order {
+        Order::Ferro => moments.iter().all(|m| *m > LEAST_MOMENT),
+        Order::Anti => {
+            moments.len() == 2
+                && moments[0] > LEAST_MOMENT
+                && moments[1] < -LEAST_MOMENT
+                && r.magnetization.abs() < 0.1
+        }
+    };
+    assert!(
+        ok,
+        "the state lost its {order:?} order: shell moments {moments:?}"
+    );
 }

@@ -7,7 +7,7 @@
 //! | key                             | value                                  |
 //! |---------------------------------|----------------------------------------|
 //! | `mandacaru.format`              | `mandacaru-qubit-hamiltonian`          |
-//! | `mandacaru.version`             | `1`                                    |
+//! | `mandacaru.version`             | `1`, or `2` for a spinor model         |
 //! | `mandacaru.num_qubits`          | the register width, as text            |
 //! | `mandacaru.mapping`             | mapping name (default `jordan_wigner`) |
 //! | `mandacaru.num_particles`       | compact JSON, `null` or `[alpha,beta]` |
@@ -52,8 +52,9 @@ pub const COLUMN_REAL: &str = "real";
 /// Column holding the imaginary parts.
 pub const COLUMN_IMAG: &str = "imag";
 
-/// Schema version this build reads and writes.
-const VERSION: u64 = 1;
+/// The newest schema version this build reads. A file is written at the oldest version that holds
+/// it: 2 only when it records a spinor model (`metadata.spinor`), else 1.
+const VERSION: u64 = crate::persistence::HAMILTONIAN_VERSION as u64;
 /// Bytes charged per term for the JSON payload: one outer array element, the
 /// inner three-element array, the label's `String` header and allocator slack.
 const TERM_OVERHEAD: usize = 192;
@@ -353,6 +354,8 @@ pub struct TermsHeader<'a> {
     pub mapping: &'a str,
     pub num_particles: Option<[usize; 2]>,
     pub n_spatial_orbitals: Option<usize>,
+    /// Whether the model is a spinor one (`metadata_json` carries `"spinor":true`): schema version 2.
+    pub spinor: bool,
     /// The compact JSON text of the free-form metadata object.
     pub metadata_json: String,
 }
@@ -382,7 +385,10 @@ pub fn table_from_terms(
     };
     let mut metadata = BTreeMap::new();
     metadata.insert(KEY_FORMAT.to_owned(), HAMILTONIAN.to_owned());
-    metadata.insert(KEY_VERSION.to_owned(), VERSION.to_string());
+    metadata.insert(
+        KEY_VERSION.to_owned(),
+        (1 + u64::from(header.spinor)).to_string(),
+    );
     metadata.insert(KEY_NUM_QUBITS.to_owned(), header.num_qubits.to_string());
     metadata.insert(KEY_MAPPING.to_owned(), header.mapping.to_owned());
     metadata.insert(
@@ -432,7 +438,7 @@ pub(crate) fn table_from_payload(ctx: &Context, payload: &Value) -> Result<Table
         ));
     }
     let version = integer(&payload["version"], "schema version")?;
-    if version != VERSION as usize {
+    if !(1..=VERSION as usize).contains(&version) {
         return Err(invalid("unsupported snapshot schema version"));
     }
     let n = integer(&payload["num_qubits"], "qubit count")?;
@@ -445,7 +451,7 @@ pub(crate) fn table_from_payload(ctx: &Context, payload: &Value) -> Result<Table
 
     let mut metadata = BTreeMap::new();
     metadata.insert(KEY_FORMAT.to_owned(), HAMILTONIAN.to_owned());
-    metadata.insert(KEY_VERSION.to_owned(), VERSION.to_string());
+    metadata.insert(KEY_VERSION.to_owned(), version.to_string());
     metadata.insert(KEY_NUM_QUBITS.to_owned(), n.to_string());
     metadata.insert(
         KEY_MAPPING.to_owned(),

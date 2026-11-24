@@ -44,8 +44,9 @@ for pool in ("fermionic", "qubit", "qeb", "ceo"):
           f"{result.num_operators} operators")
 ```
 
-The `"qubit"` and `"spin-orbit"` pools do not conserve the particle number, so
-they run without the particle-number sector. Architecture search over the same
+The `"qubit"` pool conserves no particle number and the `"spin-orbit"` pool
+conserves the total number of electrons but mixes the two spins, so neither stays
+in the sector of fixed alpha and beta counts and both run without it. Architecture search over the same
 pools is [VASQA](vasqa.md), and its learned-proposal variant is
 [VALSQA](valsqa.md).
 

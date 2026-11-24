@@ -471,7 +471,7 @@ class TestMolecule:
         a Richardson-extrapolated central difference (steps 1e-3 and 5e-4 Angstrom) of energies
         reconverged at each displaced geometry, on the calculator's frozen grid.  The raw force is
         compared because the default projection removes the rigid part of the egg box, which a
-        finite difference on a fixed grid keeps.  Measured 2026-11-23: 3.6e-8 (O x) and 1.2e-9
+        finite difference on a fixed grid keeps.  Measured 2026-11-23: 3.6e-8 (O x) and 3.8e-8
         eV/A (H z) at 0.3 A spacing; the Rust gates reach 1e-7, so the route adds only conversions."""
         cell = 16.0
         center = np.array([cell / 2 + 0.013, cell / 2 - 0.021, cell / 2 + 0.007])

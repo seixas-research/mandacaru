@@ -206,6 +206,12 @@ the dataset files with the digest of their physics content (`content_sha256`).
         H       2      2
 ```
 
+A quantum method on a crystal solves the supercell of its `kpts` mesh, which the engine builds from the
+crystal's setup request; no basis recipe is resolved in Python, so its `[BASIS]` states only what the
+engine holds: `name`, `supercell` (the mesh and the number of primitive cells), `basis_functions` and
+`s_min` (of the supercell), `precision` and the `functions` table (per primitive cell). The resolved
+options, the datasets and the orbital radii of a PAW-LCAO supercell are not written.
+
 `content_sha256` is the SHA-256 of what a dataset says, not of the bytes of its file: the
 scalar record and the radial tables, without the format version and the core states that
 every dataset file (format 3, the only format) carries. A dataset file and its re-encoding with
@@ -304,7 +310,21 @@ not ask for a factorization says nothing about it. With
 active-space tensor, truncation ..., K of E eigenpairs in L of C leaves (N numbers), energy
 change bound ...`. It states the truncation you gave, the eigenpairs and leaves the model
 kept out of those the factorization produced, the numbers it stores, and the bound reached
-on the change of any energy, all energies in the log's unit. A run whose Hamiltonian was
+on the change of any energy, all energies in the log's unit. The truncation acts on the
+Cholesky leaves only: the correction leaves of a PAW molecule are kept whole, apart from
+their roundoff pairs. A model that dropped pairs adds `; smallest kept/dropped eigenvalue
+gap G (leaf N)`: the smallest relative gap in magnitude between a kept and a dropped
+eigenvalue over the Cholesky leaves, a number without unit, and the leaf that holds it. A
+model that dropped nothing (truncation 0) has no such pair and writes neither. After the
+model has taken an analytic force the line goes on with `, crossing of that leaf D Angstrom
+away` (Bohr with `atomic_units=True`): the gap of the leaf of the smallest gap over its
+rate of change with the nuclear coordinates at fixed orbital coefficients. It is a
+report; the force is refused when the smallest gap itself is below 1e-5
+([the force](#forces-crossing)). The log is written when the run ends,
+before a force of the same request is taken, so the clause appears in a line written after
+an earlier force on that model, and the model's `two_body_report` always carries
+`crossing_gap`, `crossing_rate_per_bohr` and `crossing_distance_bohr` once a force has
+passed. A run whose Hamiltonian was
 not built says `not built` after the truncation
 ([the double-factorized representation](#double-factorized-representation)). A run from a
 Hamiltonian file saved by such a model has no grid, yet still writes
@@ -849,7 +869,15 @@ Other schemes add their own lines after `scheme`:
 | `Analytic-Hellmann-Feynman-Pulay` | all-electron HF and Kohn-Sham | none |
 | `analytic` (mean field) | PAW-LCAO RHF, UHF and Kohn-Sham | `stationarity` |
 | `analytic excited-state Lagrangian (relaxed Z-vector) gradient of root <n> (<spin>, <approximation>)` | `excited_state=` ([one excited state as the calculation](#excited-states-surface)) | `excitation_ha`, `z_vector_residual`, `z_vector_iterations`, `nearest_root_separation_ha` (the two energies in Hartree, as the key names say) |
-| `analytic` (variational) | quantum methods, PAW-LCAO | `energy_ha`, `directions`, `orbital_response` (`CPHF-and-natural-orbital-Lagrangian`), `reference_stationarity`, `cphf_residual`, `coulomb_forms`, `stationarity`, `parameter_gradient_norm` (a variational state) and, for a corrected one, `z_vector_norm` and the Hessian solve (`hessian_parameters`, `hessian_exact`, `hessian_hamiltonian_actions`, `hessian_noise`, `hessian_cutoff`, the curvature extremes, `z_vector_dropped` and what it left out; see [the Z-vector correction](#forces-lagrangian)) |
+| `analytic` (variational) | quantum methods, PAW-LCAO | `energy_ha`, `directions`, `orbital_response` (`CPHF-and-natural-orbital-Lagrangian`), `reference_stationarity`, `cphf_residual`, `coulomb_forms`, `stationarity`, `parameter_gradient_norm` (a variational state) and, for a corrected one, `z_vector_norm` and the Hessian solve (`hessian_parameters`, `hessian_exact`, `hessian_hamiltonian_actions`, `hessian_noise`, `hessian_cutoff`, the curvature extremes, `z_vector_dropped` and what it left out; see [the Z-vector correction](#forces-lagrangian)) and, only when the force polished a loosely stopped state, `polish_clause` ([the polish](#forces-polish)) |
+
+`polish_clause` is one line, written by the native engine: `continued the loose stop:
+|g| <before> -> <after> Ha/rad (largest <number>), <n> steps, moved <number> rad, energy
+<change> Ha; the force and energy_ha belong to the polished state (the reported energy is
+the solver's)`, with `ensemble |g|` and a root and an ensemble energy change for a subspace
+state, and `continued without gain, kept the held state` when the continuation did not lower
+the gradient. A force that needed no polish writes no such line (its reason is in
+`force_details["polish"]`, not in the log).
 
 `net_force` is the sum of the force vectors, which a free molecule should not feel:
 it measures the discretization error. For one atom it is left out. The `convention`

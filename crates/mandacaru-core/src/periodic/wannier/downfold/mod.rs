@@ -21,6 +21,8 @@ pub mod problem;
 mod screened;
 mod streamed;
 
+pub use streamed::SupercellEngine;
+
 use self::{
     coulomb::{Cell, Kernel},
     functions::supercell_functions,

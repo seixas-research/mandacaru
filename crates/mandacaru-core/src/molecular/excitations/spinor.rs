@@ -67,7 +67,10 @@ pub struct Spinor<'a> {
     energies: Vec<f64>,
     orbitals: DMatrix<C64>,
     delta: Vec<f64>,
-    kernel: NoncollinearKernel,
+    /// The kernel of the four Pauli channels (`None` for two-component Hartree-Fock).
+    kernel: Option<NoncollinearKernel>,
+    /// The exact exchange of a Hartree-Fock or screened-hybrid reference.
+    exchange: Option<Exchange>,
     /// The orthonormal atomic functions on the grid, `[function][point]`.
     samples: Buffer<f64>,
     /// Whether the molecule carries a spin-orbit term.
@@ -77,6 +80,49 @@ pub struct Spinor<'a> {
     /// Whether `i` maps the zero modes onto themselves (one spin flips, as in a one-electron
     /// reference): then they are the zero modes of `A - B` and of `A` too.
     closed: bool,
+}
+
+/// The exact exchange of a spinor reference, on the pair factors of its SCF's exchange.
+enum Exchange {
+    /// Two-component Hartree-Fock: the Coulomb and exchange terms of the SCF's own pair factors
+    /// are the whole first-order Fock (there is no grid).
+    HartreeFock(std::sync::Arc<crate::molecular::integrals::Eri>),
+    /// A screened hybrid: `-fraction` of the short-range exchange of the four spin blocks of the
+    /// change on the screened factors, and, on PAW-LCAO, the spheres' polarization kernel of the
+    /// short-range semilocal exchange the hybrid replaces (at a Kramers-unpolarized reference).
+    Screened {
+        eri: std::sync::Arc<crate::molecular::integrals::Eri>,
+        fraction: f64,
+        spheres: Option<crate::paw::molecular::SphereKernels>,
+    },
+}
+
+/// `-a sum_st |s><t| (x) K[x_st]` (`2m x 2m`) on the pair factors `eri`, and with `coulomb` the
+/// Coulomb term `J[x_uu + x_dd]` of the charge on both spin diagonals: the exchange of the four
+/// spin blocks of a Hermitian change `x`, the spin-flip blocks included.
+fn pair_terms(
+    eri: &crate::molecular::integrals::Eri,
+    m: usize,
+    x: &DMatrix<C64>,
+    fraction: f64,
+    coulomb: bool,
+) -> DMatrix<C64> {
+    use crate::molecular::scf::jk;
+    let mut out = DMatrix::zeros(2 * m, 2 * m);
+    if coulomb {
+        let charge = noncollinear::component(x, m, 0);
+        let (j, _) = jk(eri, m, &charge);
+        noncollinear::assemble_into(&mut out, &[j], m);
+    }
+    for s in 0..2 {
+        for t in 0..2 {
+            let block = x.view((s * m, t * m), (m, m)).into_owned();
+            let (_, k) = jk(eri, m, &block);
+            let mut view = out.view_mut((s * m, t * m), (m, m));
+            view -= k * C64::new(fraction, 0.);
+        }
+    }
+    out
 }
 
 /// Where [`Spinor`] puts its spin-rotation zero modes (Hartree): far above every excitation, so the
@@ -148,17 +194,15 @@ impl<'a> Spinor<'a> {
     /// The operator of `reference`, a converged spinor Kohn-Sham state of `integrals`.
     pub fn new(integrals: &'a MolecularIntegrals, reference: &MeanField) -> Result<Self> {
         super::response::check_common(integrals, reference)?;
-        let name = reference.functional.as_deref().ok_or_else(|| {
-            invalid("two-component Hartree-Fock (method='ghf') has no response yet")
-        })?;
-        let definition = crate::models::functional(name)?;
+        let definition = reference
+            .functional
+            .as_deref()
+            .map(crate::models::functional)
+            .transpose()?;
         let unsupported = |what: &str| Err(crate::Error::Unsupported(what.into()));
-        if definition.requires_tau
-            || definition.screened_exchange.is_some()
-            || definition.nonlocal_b.is_some()
-        {
+        if definition.as_ref().is_some_and(|d| d.requires_tau) {
             return unsupported(
-                "the spinor response is implemented for xc='lda' and xc='pbe' (r2SCAN's local frame, a hybrid's spinor exchange and rVV10 are not)",
+                "the spinor response of a meta-GGA (r2SCAN) needs the noncollinear meta-GGA kernel, which the gradient reduction layer does not yet carry",
             );
         }
         let m = integrals.m();
@@ -174,8 +218,14 @@ impl<'a> Spinor<'a> {
             ));
         }
         let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
-        let evaluation = spinor_dft::spinor_response(integrals, d, name, spin_orbit.as_ref())?;
-        let fock = (&evaluation.fock + evaluation.fock.adjoint()) * C64::new(0.5, 0.);
+        let reference_fock = match reference.functional.as_deref() {
+            Some(name) => spinor_dft::spinor_response(integrals, d, name, spin_orbit.as_ref())?.fock,
+            None => integrals
+                .hartree_fock_operators("ghf", std::slice::from_ref(d))?
+                .1
+                .remove(0),
+        };
+        let fock = (&reference_fock + reference_fock.adjoint()) * C64::new(0.5, 0.);
         let (energies, orbitals) = eigen(fock)?;
         let projector = orbitals.columns(0, o) * orbitals.columns(0, o).adjoint();
         let stationarity = (projector - d).iter().fold(0f64, |a, z| a.max(z.norm()));
@@ -199,31 +249,57 @@ impl<'a> Spinor<'a> {
         let channels: Vec<DMatrix<f64>> = (0..4)
             .map(|a| noncollinear::component(d, m, a).map(|z| z.re))
             .collect();
-        let mut fields = ctx.allocate::<f64>(product(&[4, n])?)?;
-        for (a, matrix) in channels.iter().enumerate() {
-            density(
-                samples.as_slice(),
-                n,
-                m,
-                matrix,
-                &mut fields.as_mut_slice()[a * n..(a + 1) * n],
-            )?;
-        }
-        let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
-        if let Some(paw) = paw {
-            for k in 0..n {
-                fields.as_mut_slice()[k] += paw.core.as_slice()[k];
+        let mut kernel = None;
+        let mut exchange = None;
+        if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
+            let mut fields = ctx.allocate::<f64>(product(&[4, n])?)?;
+            for (a, matrix) in channels.iter().enumerate() {
+                density(
+                    samples.as_slice(),
+                    n,
+                    m,
+                    matrix,
+                    &mut fields.as_mut_slice()[a * n..(a + 1) * n],
+                )?;
             }
+            let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+            if let Some(paw) = paw {
+                for k in 0..n {
+                    fields.as_mut_slice()[k] += paw.core.as_slice()[k];
+                }
+            }
+            let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+                && matches!(definition.semilocal, "lda" | "pbe");
+            let built = NoncollinearKernel::new(
+                ctx,
+                &integrals.grid,
+                fields.as_slice(),
+                definition.semilocal,
+                relativistic,
+            )?;
+            if let Some(screening) = integrals.screening(name)? {
+                let spheres = match screening.spin.as_ref() {
+                    Some(terms) if built.unpolarized() => {
+                        let half = channels[0].clone() * 0.5;
+                        Some(terms.polarization_kernel(ctx, &half, &half)?)
+                    }
+                    Some(_) => {
+                        return unsupported(
+                            "the spinor response of a screened hybrid at a magnetized reference needs the second variation of the spheres' vector polarization of its short-range exchange, which the reduction layer does not provide; a Kramers-unpolarized reference runs",
+                        )
+                    }
+                    None => None,
+                };
+                exchange = Some(Exchange::Screened {
+                    eri: screening.eri.clone(),
+                    fraction: screening.fraction,
+                    spheres,
+                });
+            }
+            kernel = Some(built);
+        } else {
+            exchange = Some(Exchange::HartreeFock(integrals.eri()?));
         }
-        let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
-            && matches!(definition.semilocal, "lda" | "pbe");
-        let kernel = NoncollinearKernel::new(
-            ctx,
-            &integrals.grid,
-            fields.as_slice(),
-            definition.semilocal,
-            relativistic,
-        )?;
         let rotations = if spin_orbit.is_some() {
             vec![]
         } else {
@@ -254,6 +330,7 @@ impl<'a> Spinor<'a> {
             orbitals,
             delta,
             kernel,
+            exchange,
             samples,
             spin_orbit: spin_orbit.is_some(),
             rotations,
@@ -334,10 +411,19 @@ impl<'a> Spinor<'a> {
         let (integrals, m) = (self.integrals, self.m);
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
+        let Some(kernel) = self.kernel.as_ref() else {
+            // Two-component Hartree-Fock: the Coulomb and exchange of the pair factors.
+            return match &self.exchange {
+                Some(Exchange::HartreeFock(eri)) => {
+                    Ok((pair_terms(eri, m, x, 1., true), ctx.allocate::<f64>(0)?))
+                }
+                _ => Err(invalid("a spinor reference has neither a kernel nor exchange")),
+            };
+        };
         let delta = self.channel_densities(x)?;
         let mut xc = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut scratch = self.kernel.scratch(ctx)?;
-        self.kernel.apply(
+        let mut scratch = kernel.scratch(ctx)?;
+        kernel.apply(
             ctx,
             &integrals.grid,
             delta.as_slice(),
@@ -360,16 +446,54 @@ impl<'a> Spinor<'a> {
         if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
             let charge = noncollinear::component(x, m, 0).map(|z| z.re);
             let mut pairs = DMatrix::<C64>::zeros(m, m);
-            for (b, &w) in paw.pairs.factors.iter().zip(&paw.pairs.weights) {
+            for (w, b) in paw.pairs.iter() {
                 let weight = w * b.dot(&charge);
-                pairs += b.map(|y| C64::new(y * weight, 0.));
+                b.add_scaled(&mut pairs, C64::new(weight, 0.));
             }
             noncollinear::assemble_into(&mut fock, &[pairs], m);
+        }
+        if let Some(Exchange::Screened {
+            eri,
+            fraction,
+            spheres,
+        }) = &self.exchange
+        {
+            fock += pair_terms(eri, m, x, *fraction, false);
+            if let Some(spheres) = spheres {
+                fock -= self.sphere_change(spheres, x)? * C64::new(*fraction, 0.);
+            }
         }
         if let Some(hub) = integrals.corrections.as_ref().and_then(|c| c.hubbard.as_ref()) {
             fock += hub.spinor_linear(ctx, x)?;
         }
         Ok((fock, xc))
+    }
+    /// The first-order change of the spheres' polarization operators of a screened hybrid
+    /// (`sum_a sigma_a x dO^a`, before the hybrid's `-fraction`) along the Hermitian change `x`, at
+    /// a Kramers-unpolarized reference: the energy depends on the magnetization through `|m|^2`
+    /// there, so the charge and the three magnetization channels decouple and the three Pauli
+    /// directions share one kernel (the collinear one along each axis).
+    fn sphere_change(
+        &self,
+        kernels: &crate::paw::molecular::SphereKernels,
+        x: &DMatrix<C64>,
+    ) -> Result<DMatrix<C64>> {
+        let m = self.m;
+        let c: Vec<DMatrix<f64>> = (0..4)
+            .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
+            .collect();
+        let half = |matrix: &DMatrix<f64>| matrix * 0.5;
+        let [up, down] = kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
+        let mut channels = vec![half(&(&up + &down)), DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
+        channels.push(half(&(&up - &down)));
+        for a in 1..3 {
+            let [up, down] = kernels.apply(&half(&c[a]), &-half(&c[a]))?;
+            channels[a] = half(&(&up - &down));
+        }
+        let mut out = DMatrix::zeros(2 * m, 2 * m);
+        let complex: Vec<DMatrix<C64>> = channels.iter().map(|v| v.map(|y| C64::new(y, 0.))).collect();
+        noncollinear::assemble_into(&mut out, &complex, m);
+        Ok(out)
     }
     /// `Delta k + G(k)` (`plus`) or `Delta k - i G(i k)` on the columns of `block`.
     /// `A + B`, `A - B` or `A` (`plus`, `minus`, both) on the columns of `block`, on the

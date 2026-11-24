@@ -175,6 +175,87 @@ pub fn rdms<A: Amplitude>(
     Ok(Rdms { one, two })
 }
 
+/// The spin-orbital transition density matrices of a register whose modes are not spin-blocked (a
+/// spinor model: each mode is a two-component spinor), `one[p*n+q] = <bra| a+_p a_q |ket>` and
+/// `two[((p*n+q)*n+r)*n+s] = <bra| a+_p a+_q a_s a_r |ket>` over the `n = encoding.modes` modes.
+/// With `bra == ket` they are [`rdms`]. One pass over the determinants of `ket`, one partial: the
+/// memory is `n^2 + n^4` amplitudes whatever the thread count (the spin-summed
+/// [`spatial_transition_rdms`] holds one partial per worker).
+pub fn spin_orbital_transition_rdms(
+    ctx: &Context,
+    encoding: &Encoding,
+    basis: &Basis,
+    bra: &[C64],
+    ket: &[C64],
+) -> Result<Rdms> {
+    if basis.n != encoding.n_qubits() {
+        return Err(Error::Invalid(
+            "the basis is a tapered register: lift the state to the fermionic register first"
+                .into(),
+        ));
+    }
+    if bra.len() != basis.len() || ket.len() != basis.len() || !finite(bra) || !finite(ket) {
+        return Err(Error::Invalid(
+            "transition RDMs need two finite states in one register".into(),
+        ));
+    }
+    let n = encoding.modes;
+    let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
+    let mut two = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
+    let locate = |occupation| {
+        let encoded = encoding.encode(occupation);
+        if encoding.decode(encoded) != occupation {
+            None
+        } else {
+            basis.index(encoded)
+        }
+    };
+    for (column, &index) in basis.indices.as_slice().iter().enumerate() {
+        let amplitude = ket[column];
+        if amplitude == C64::default() {
+            continue;
+        }
+        let determinant = encoding.decode(index);
+        for r in 0..n {
+            let Some((first, sign_r)) = ladder(n, determinant, &[(r, false)]) else {
+                continue;
+            };
+            for p in 0..n {
+                if let Some((target, sign_p)) = ladder(n, first, &[(p, true)]) {
+                    if let Some(row) = locate(target) {
+                        one.as_mut_slice()[p * n + r] +=
+                            bra[row].conj() * amplitude * (sign_r * sign_p);
+                    }
+                }
+            }
+            for s in 0..n {
+                let Some((second, sign_s)) = ladder(n, first, &[(s, false)]) else {
+                    continue;
+                };
+                for q in 0..n {
+                    let Some((third, sign_q)) = ladder(n, second, &[(q, true)]) else {
+                        continue;
+                    };
+                    for p in 0..n {
+                        if let Some((target, sign_p)) = ladder(n, third, &[(p, true)]) {
+                            if let Some(row) = locate(target) {
+                                two.as_mut_slice()[((p * n + q) * n + r) * n + s] += bra[row]
+                                    .conj()
+                                    * amplitude
+                                    * (sign_r * sign_s * sign_q * sign_p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Rdms {
+        one,
+        two: Some(two),
+    })
+}
+
 /// Determinant columns per fixed chunk of the transition RDMs: the unit whose partial matrices
 /// are added in order, independent of the thread count.
 pub const RDM_CHUNK: usize = 4096;

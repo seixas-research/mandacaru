@@ -10,7 +10,8 @@
 //!   control: their difference is the pivot ripple, free of the truncation error of the step.
 //! * Rank of the full-basis Coulomb pair matrix against the tolerance on water.
 //! * The time and memory of the dense stages of `relaxed_densities` on water.
-//! * The refusal pin: a truncated double-factorized model asked for an analytic variational force.
+//! * The refusal pin: a truncated double-factorized model asked for a force on a route that has no
+//!   derivative of its truncated leaves.
 //!
 //! Every measurement prints tagged lines (`[G-F0 ...]`, `[rank]`, `[stage]`, `[refusal]`) and
 //! asserts only what is structural; the numbers are recorded in `dev_plan/MG_ZA_LOG.md`.
@@ -20,16 +21,14 @@ mod variational_forces_support;
 
 use mandacaru_core::{
     molecular::{
-        double_factorized::Representation,
-        response::{self, MeasuredDensities},
-        transform, variational_gradient, MeanField, MolecularIntegrals, ScfOptions,
+        response, transform, variational_gradient, MeanField, MolecularIntegrals, ScfOptions,
     },
     paw::molecular::Arrays,
     quantum::{lagrangian::Ansatz, properties, SolveOptions},
     Context, Error, Geometry, LengthUnit, Result,
 };
 use nalgebra::DMatrix;
-use paw_forces_support::synthetic::{integrals, H2};
+use paw_forces_support::synthetic::integrals;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1001,81 +1000,155 @@ fn relaxed_densities_stages_on_water_at_m54() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// A double-factorized H2 model on the synthetic PAW species, and its HF reference.
-fn double_factorized_h2(
-    ctx: &Context,
-    truncation: f64,
-) -> (MolecularIntegrals, MeanField, Arc<transform::Model>) {
-    let base = integrals(ctx, &H2, "lda");
-    let state = scf(&base, [1, 1]).unwrap();
-    let model = state
-        .active_model_with(
-            &base,
-            r#"{"orbitals": 4}"#,
-            Representation::DoubleFactorized { truncation },
-        )
+/// G-F3a (FF-3a, `FACTORIZED_FORCES_PLAN.md` section 4): the explicit derivative of the
+/// fixed-pivot Cholesky model through the Nystrom effective density `Gamma_eff` (and the Lowdin
+/// frame term of the pivot functions), against the fixed-pivot central difference, at a Cholesky
+/// tolerance loose enough that the exact-Coulomb derivative of the force path misses it. The force
+/// is that of `variational_gradient::relaxed_densities` (the response of the Cholesky model, as it
+/// always was) with `MolecularIntegrals::form_pair_action` and `pair_action_gradient` replacing the
+/// exact grid Hartree term of the forms. Cartesian directions: the state is stationary (a
+/// determinant or a converged ADAPT state), so no Lagrangian term enters.
+fn effective_density_row(
+    label: &str,
+    base: &MolecularIntegrals,
+    particles: [usize; 2],
+    spec: &str,
+    adapt: bool,
+) -> (f64, f64, f64) {
+    let ctx = &base.context;
+    let state = scf(base, particles).unwrap();
+    let model = Arc::new(state.active_model(base, spec).unwrap());
+    let problem = model
+        .problem(ctx, "jordan_wigner", true, false, true)
         .unwrap();
-    assert_eq!(model.representation(), "double-factorized");
-    (base, state, Arc::new(model))
+    let solved = adapt.then(|| {
+        problem
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    });
+    let (indices, theta): (Vec<usize>, Vec<f64>) = solved.map_or((vec![], vec![]), |s| {
+        (s.indices, s.parameters.iter().copied().collect())
+    });
+    let prepared = problem.prepare_state(&indices, &theta, true).unwrap();
+    let psi = prepared.complex128().unwrap();
+    let basis = problem.register("FF-3a effective density").unwrap();
+    let rdm = properties::spatial_rdms(ctx, &problem.encoding, basis, psi).unwrap();
+    let m = rdm.m;
+    // The Hermitian parts, as `response::gradient` takes them.
+    let one: Vec<f64> = (0..m * m)
+        .map(|k| 0.5 * (rdm.one.as_slice()[k] + rdm.one.as_slice()[(k % m) * m + k / m].conj()).re)
+        .collect();
+    let two: Vec<f64> = (0..m.pow(4))
+        .map(|k| {
+            let (p, q, r, s) = (k / (m * m * m), (k / (m * m)) % m, (k / m) % m, k % m);
+            0.5 * (rdm.two.as_slice()[k] + rdm.two.as_slice()[((r * m + s) * m + p) * m + q].conj())
+                .re
+        })
+        .collect();
+    let mut relaxed =
+        variational_gradient::relaxed_densities(base, &state, &model, &one, &two).unwrap();
+    let today = base.fixed_density_gradient(&relaxed.densities).unwrap();
+    let (extra, frame) = {
+        let action = base.form_pair_action(&relaxed.densities).unwrap();
+        base.pair_action_gradient(&action).unwrap()
+    };
+    relaxed.densities.weighted -= (&frame + frame.transpose()) * 0.5;
+    let consistent = base.fixed_density_gradient(&relaxed.densities).unwrap();
+    let ansatz = Ansatz {
+        indices: &indices,
+        parameters: &theta,
+        product_form: true,
+    };
+    let reference = oracle::gradient(
+        base,
+        &state,
+        &model,
+        &problem,
+        psi,
+        &oracle::Options {
+            active_spec: Some(spec),
+            ansatz: adapt.then_some(ansatz),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let worst = |values: &[f64]| {
+        values
+            .iter()
+            .zip(reference.gradient.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max)
+            * TO_EV_PER_ANGSTROM
+    };
+    let exact: Vec<f64> = today.total.as_slice().to_vec();
+    let fitted: Vec<f64> = consistent
+        .total
+        .as_slice()
+        .iter()
+        .zip(&extra)
+        .map(|(a, b)| a + b)
+        .collect();
+    let (miss_today, miss_fitted) = (worst(&exact), worst(&fitted));
+    let estimate = reference.estimate.unwrap() * TO_EV_PER_ANGSTROM;
+    println!(
+        "[G-F3a] {label} {spec} {}: rank {:?}, F_today - oracle {miss_today:.3e} eV/A, \
+         F_gamma_eff - oracle {miss_fitted:.3e} eV/A (oracle estimate {estimate:.2e} eV/A); \
+         |F_gamma_eff - F_today| {:.3e} eV/A",
+        if adapt { "adapt" } else { "determinant" },
+        base.eri().unwrap().report().cholesky,
+        exact
+            .iter()
+            .zip(&fitted)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max)
+            * TO_EV_PER_ANGSTROM
+    );
+    (miss_today, miss_fitted, estimate)
 }
 
 #[test]
-fn a_truncated_double_factorized_model_refuses_the_analytic_variational_force_by_name() {
-    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+#[ignore = "slow: 225 s (measured 2026-11-23); run: cargo test --profile release-test -p mandacaru-core --test cholesky_force_consistency -- --ignored --exact --nocapture h4_effective_density_force_at_a_loose_cholesky_tolerance"]
+fn h4_effective_density_force_at_a_loose_cholesky_tolerance() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        // 1e-3 Ha drops pairs. Truncation 0 drops only roundoff, equals the dense model and runs
-        // (`double_factorized_force.rs`, FF-4a); the refusal names the truncation it reads.
-        {
-            let truncation = 1e-3;
-            let (base, state, model) = double_factorized_h2(&ctx, truncation);
-            let problem = model
-                .problem(&ctx, "jordan_wigner", true, false, true)
-                .unwrap();
-            let prepared = problem.prepare_state(&[], &[], true).unwrap();
-            let psi = prepared.complex128().unwrap();
-            let refusal = response::gradient(
-                &base,
-                &state,
-                &model,
-                &problem,
-                psi,
-                &response::Options::default(),
-            )
-            .err()
-            .expect("the variational force of a double-factorized model must be refused");
-            println!("[refusal] truncation {truncation}: gradient: {refusal}");
+        let template = integrals(&ctx, &H4, "lda");
+        let base = at_tolerance(&template, 1e-4).unwrap();
+        for (spec, adapt) in [
+            (r#"{"orbitals": 6}"#, false),
+            (r#"{"orbitals": 6}"#, true),
+            (r#"{"orbitals": 5, "method": "mp2", "frozen": [0]}"#, true),
+        ] {
+            let (today, fitted, estimate) = effective_density_row("H4", &base, [2, 2], spec, adapt);
+            assert!(fitted < estimate.max(1e-6), "{fitted:.3e} eV/A");
             assert!(
-                matches!(&refusal, Error::Unsupported(message)
-                    if message.contains("analytic variational force")
-                        && message.contains("double-factorized")
-                        && message.contains("truncation")),
-                "{refusal}"
-            );
-            let n = model.m;
-            let (one, two) = (vec![0.; n * n], vec![0.; n.pow(4)]);
-            let device = response::device_gradient(
-                &base,
-                &state,
-                &model,
-                &MeasuredDensities {
-                    one: &one,
-                    two: &two,
-                    one_error: None,
-                    two_error: None,
-                },
-                None,
-                false,
-            )
-            .err()
-            .expect("the device force of a double-factorized model must be refused");
-            println!("[refusal] truncation {truncation}: device_gradient: {device}");
-            assert!(
-                matches!(&device, Error::Unsupported(message)
-                    if message.contains("analytic variational force")
-                        && message.contains("double-factorized")),
-                "{device}"
+                today > 1e-4,
+                "the exact-Coulomb force must miss: {today:.3e} eV/A"
             );
         }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+#[ignore = "slow: 93 s (measured 2026-11-23); run: cargo test --profile release-test -p mandacaru-core --test cholesky_force_consistency -- --ignored --exact --nocapture water_effective_density_force_at_a_loose_cholesky_tolerance"]
+fn water_effective_density_force_at_a_loose_cholesky_tolerance() {
+    let ctx = Context::new(Some(3), 1 << 30).unwrap();
+    {
+        let (template, particles) = water_gate_fixture(&ctx);
+        let base = at_tolerance(&template, 1e-4).unwrap();
+        let (today, fitted, estimate) =
+            effective_density_row("water", &base, particles, WATER_SPEC, true);
+        assert!(fitted < estimate.max(1e-6), "{fitted:.3e} eV/A");
+        assert!(
+            today > 1e-4,
+            "the exact-Coulomb force must miss: {today:.3e} eV/A"
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

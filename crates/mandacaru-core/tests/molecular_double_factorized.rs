@@ -202,9 +202,7 @@ fn the_representation_is_named_and_its_truncation_stated() {
 #[test]
 fn signed_augmentation_leaves_rebuild_the_tensor() {
     use mandacaru_core::molecular::{
-        double_factorized::DoubleFactorized,
-        integrals::{Eri, PairCorrection},
-        transform,
+        double_factorized::DoubleFactorized, integrals::Eri, pair_leaves::PairCorrection, transform,
     };
     use mandacaru_core::quantum::C64;
     use std::sync::Arc;
@@ -231,11 +229,10 @@ fn signed_augmentation_leaves_rebuild_the_tensor() {
     let eri = Eri::Augmented {
         m,
         base,
-        correction: Arc::new(PairCorrection {
-            factors,
-            weights: vec![0.3, -0.2, 0.05, -0.01],
-            memory: ctx.reserve(0).unwrap(),
-        }),
+        correction: Arc::new(PairCorrection::dense_only(
+            [0.3, -0.2, 0.05, -0.01].into_iter().zip(factors).collect(),
+            ctx.reserve(0).unwrap(),
+        )),
     };
     let c: DMatrix<C64> = state.model_orbitals.clone();
     let n = c.ncols();

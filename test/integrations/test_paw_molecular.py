@@ -114,3 +114,86 @@ def test_spin_orbit_ghf_and_vqe_run_with_spinor_reference():
         assert np.isfinite(e_q)
         assert e_q < e_ghf - 0.1
 
+
+
+def test_spin_orbit_ghf_force_is_the_analytic_spinor_gradient():
+    """``method="ghf"`` on a spin-orbit dataset has analytic forces (the spinor Hartree-Fock gradient
+    in Rust, gated against a fixed-density finite difference in ``molecular_spinor_hartree_fock_force``)."""
+    atoms = Atoms("HBr", positions=[[0, 0, 0], [0.05, 0.03, 1.41]], cell=[6.0, 6.0, 7.0])
+    atoms.center()
+    basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
+    atoms.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.35, trace=False)
+    forces = atoms.get_forces()
+    assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
+    assert atoms.calc.result.force_details["scheme"] == "analytic"
+    assert abs(forces[:, 2]).max() > 1e-3
+
+
+def _spin_orbit_hbr(stretch=0.0):
+    """The tilted HBr molecule with its bond stretched by ``stretch`` Angstrom: each atom moves by
+    half of it along the bond, so the centroid (and with it the grid) stays where it is."""
+    atoms = Atoms("HBr", positions=[[0, 0, 0], [0.05, 0.03, 1.41]], cell=[6.0, 6.0, 7.0])
+    atoms.center()
+    bond = _bond(atoms)
+    atoms.positions[0] -= stretch / 2 * bond
+    atoms.positions[1] += stretch / 2 * bond
+    return atoms
+
+
+def _bond(atoms):
+    bond = atoms.positions[1] - atoms.positions[0]
+    return bond / np.linalg.norm(bond)
+
+
+#: Three bond-stretch steps (Angstrom) of the central difference of the reconverged energy,
+#: Richardson-extrapolated (the extrapolation's own truncation estimate is added to the tolerance).
+#: The variational force of a PAW-LCAO molecule is the internal-direction projection of the energy
+#: gradient: translations and rotations are removed, so on a tilted molecule it is the derivative of
+#: the energy along the bond, not along a Cartesian axis (the Cartesian derivative keeps the torque
+#: of the anisotropic grid, 4.2e-4 eV/A at 0.35 Angstrom). The oracle is that derivative; the measured
+#: miss is 1.5e-9 eV/A (``vqe`` and ``adapt-vqe``), and the tolerance is 1e-6.
+FORCE_STEPS = (0.004, 0.002, 0.001)
+FORCE_TOLERANCE = 1e-6
+
+
+@pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])
+def test_spin_orbit_variational_force_is_the_derivative_of_the_energy(method):
+    """A VQE or ADAPT-VQE state on the spinor reference of a spin-orbit dataset has the analytic
+    variational force (the spinor orbital response, the spin-orbit projection term and the
+    deterministic Kramers-pair frame, gated in Rust in ``molecular_spinor_variational_force``): the
+    force returned is the internal-direction projection, so along the bond it is the Richardson-
+    extrapolated central difference of the reconverged energy under a symmetric bond stretch."""
+    basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
+    options = dict(
+        method=method, basis=basis_fr, grid_spacing=0.35, trace=False,
+        scf_options={"tolerance": 1e-12}, convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80,
+    )
+    atoms = _spin_orbit_hbr()
+    atoms.calc = Mandacaru(**options)
+    forces = atoms.get_forces()
+    assert atoms.calc.result.force_details["scheme"] == "analytic"
+    assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
+    assert abs(forces[:, 2]).max() > 1e-2
+    central = []
+    for step in FORCE_STEPS:
+        energies = []
+        for sign in (1, -1):
+            shifted = _spin_orbit_hbr(sign * step)
+            shifted.calc = Mandacaru(**options)
+            energies.append(shifted.get_potential_energy())
+        central.append(-(energies[0] - energies[1]) / (2 * step))
+    first = [(4 * b - a) / 3 for a, b in zip(central, central[1:])]
+    finite_difference = (16 * first[1] - first[0]) / 15
+    estimate = abs(first[1] - first[0]) / 15
+    along_bond = _bond(atoms) @ (forces[1] - forces[0]) / 2
+    print(f"{method}: analytic {along_bond:+.8f}, central {central}, Richardson {finite_difference:+.8f}, "
+          f"miss {abs(along_bond - finite_difference):.2e} eV/A, truncation estimate {estimate:.2e}")
+    assert along_bond == pytest.approx(finite_difference, abs=FORCE_TOLERANCE + estimate)
+
+
+def test_spin_orbit_variational_force_refuses_what_it_does_not_cover():
+    basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
+    atoms = _spin_orbit_hbr()
+    atoms.calc = Mandacaru(method="subspace-vqe", basis=basis_fr, grid_spacing=0.35, trace=False)
+    with pytest.raises(NotImplementedError, match="spinor"):
+        atoms.get_forces()

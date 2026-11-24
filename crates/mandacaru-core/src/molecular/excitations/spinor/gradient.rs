@@ -232,7 +232,11 @@ pub(in crate::molecular::excitations) fn state_gradient(
     }
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
-        if op.spin_orbit && !op.kernel.unpolarized() {
+        let kernel = op
+            .kernel
+            .as_ref()
+            .ok_or_else(|| invalid("a spinor excited-state gradient needs a Kohn-Sham kernel"))?;
+        if op.spin_orbit && !kernel.unpolarized() {
             return Err(crate::Error::Unsupported(
                 "excited-state forces of a magnetized spinor reference with spin-orbit coupling are \
                  not implemented: a Kramers doublet's moment direction is barely fixed by the \
@@ -241,7 +245,7 @@ pub(in crate::molecular::excitations) fn state_gradient(
                     .into(),
             ));
         }
-        if !op.kernel.unpolarized() && name != "lda" {
+        if !kernel.unpolarized() && name != "lda" {
             return Err(crate::Error::Unsupported(
                 "excited-state forces of a magnetized spinor reference with a gradient functional \
                  are not implemented: measured on H2+ and H3 with PBE, the gradient does not follow \
@@ -285,8 +289,7 @@ pub(in crate::molecular::excitations) fn state_gradient(
         let mut omega = (&fock * &delta).trace().re;
         for t in &directions {
             let (f, dv) = op.first_order_fock(t)?;
-            let sec = op
-                .kernel
+            let sec = kernel
                 .second_change(ctx, grid, op.channel_densities(t)?.as_slice())?;
             // `F2 = d^2 F / dt^2`, twice the second change's matrices.
             g_d += op.local_fock(sec.as_slice())? * C64::new(0.5, 0.);

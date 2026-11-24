@@ -421,6 +421,11 @@ impl Poisson {
         {
             return Err(invalid("Poisson density must be finite and match the grid"));
         }
+        self.load_density(|at| rho[at])
+    }
+    /// The padded workspace holding the transform of the density `rho(at)` (`at` the flat grid
+    /// index), zero outside the grid.
+    fn load_density(&mut self, rho: impl Fn(usize) -> C64) -> Result<()> {
         let [nx, ny, nz] = self.shape;
         let [_, ly, lz] = self.padded;
         self.workspace.as_mut_slice().fill(C64::default());
@@ -428,7 +433,7 @@ impl Poisson {
             for j in 0..ny {
                 for k in 0..nz {
                     self.workspace.as_mut_slice()[(i * ly + j) * lz + k] =
-                        rho[(i * ny + j) * nz + k];
+                        rho((i * ny + j) * nz + k);
                 }
             }
         }
@@ -461,8 +466,24 @@ impl Poisson {
             return Err(invalid("Poisson output must match its density"));
         }
         self.prepare_density(rho)?;
-        let [nx, ny, nz] = self.shape;
-        let [_, ly, lz] = self.padded;
+        self.convolve()?;
+        self.store(|at, value| out[at] = value);
+        Ok(())
+    }
+    /// The Hartree potential of a real density, in place: `field` holds the density on entry and
+    /// its potential on return (the real part of what [`Self::solve_into`] returns for the same
+    /// density). No complex copy of the grid exists on either side.
+    pub fn solve_real_in_place(&mut self, field: &mut [f64]) -> Result<()> {
+        if field.len() != product(&self.shape)? || field.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| C64::new(field[at], 0.))?;
+        self.convolve()?;
+        self.store(|at, value| field[at] = value.re);
+        Ok(())
+    }
+    /// The workspace times the kernel, transformed back.
+    fn convolve(&mut self) -> Result<()> {
         for (value, kernel) in self
             .workspace
             .as_mut_slice()
@@ -482,14 +503,22 @@ impl Poisson {
                 "Poisson convolution overflowed".into(),
             ));
         }
+        Ok(())
+    }
+    /// Hands every grid point of the convolved workspace to `out(at, value)`.
+    fn store(&self, mut out: impl FnMut(usize, C64)) {
+        let [nx, ny, nz] = self.shape;
+        let [_, ly, lz] = self.padded;
         for i in 0..nx {
             for j in 0..ny {
                 for k in 0..nz {
-                    out[(i * ny + j) * nz + k] = self.workspace.as_slice()[(i * ly + j) * lz + k];
+                    out(
+                        (i * ny + j) * nz + k,
+                        self.workspace.as_slice()[(i * ly + j) * lz + k],
+                    );
                 }
             }
         }
-        Ok(())
     }
 }
 pub fn spectral_laplacian(

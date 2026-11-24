@@ -305,6 +305,37 @@ pub fn dielectric(
     mesh: &MeshIndex,
     request: &Request,
 ) -> Result<Dielectric> {
+    tensor_of(sampler, mesh, request, true)
+}
+
+/// [`dielectric`] with the pair densities of the self-consistent field: the smooth part and the
+/// compensation charges, without the on-site remainder of the complete PAW augmentation. This is
+/// the pair density whose energy the crystal's SCF minimizes (the one-center terms are frozen at
+/// the reference atoms), so with `kernel="hartree"` it is the linear response of the functional
+/// the real-time run propagates. A test seam of the real-time against linear-response parity
+/// (`periodic_realtime_hubbard.rs`; `DECISIONS.md` 2026-11-22), not an option: the production
+/// route keeps the complete augmentation, and the Bethe-Salpeter kernel has no such variant.
+#[doc(hidden)]
+pub fn dielectric_without_remainders(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    request: &Request,
+) -> Result<Dielectric> {
+    if request.kernel == Kernel::Bse {
+        return Err(Error::Unsupported(
+            "the pair densities without the on-site remainder are a test seam of kernel='hartree';              the Bethe-Salpeter kernel has no such variant"
+                .into(),
+        ));
+    }
+    tensor_of(sampler, mesh, request, false)
+}
+
+fn tensor_of(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    request: &Request,
+    on_site_remainder: bool,
+) -> Result<Dielectric> {
     if request.kernel == Kernel::Bse {
         return super::bse::dielectric(sampler, mesh, request);
     }
@@ -313,7 +344,7 @@ pub fn dielectric(
             "alpha is the long-range kernel's: pass kernel='long-range'",
         ));
     }
-    let pairs = pairs(sampler, mesh, request)?;
+    let pairs = columns_with(sampler, mesh, request, None, on_site_remainder)?;
     let ctx = &sampler.crystal.context;
     let alpha = match request.kernel {
         Kernel::LongRange => Some(match request.alpha {
@@ -539,6 +570,18 @@ pub(super) fn columns(
     request: &Request,
     held: Option<&[Vec<crate::periodic::wannier::sampling::Frame>]>,
 ) -> Result<Pairs> {
+    columns_with(sampler, mesh, request, held, true)
+}
+
+/// [`columns`], the on-site remainders of the pair densities left out when
+/// `on_site_remainder` is false ([`dielectric_without_remainders`]).
+fn columns_with(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    request: &Request,
+    held: Option<&[Vec<crate::periodic::wannier::sampling::Frame>]>,
+    on_site_remainder: bool,
+) -> Result<Pairs> {
     check_crystal(sampler)?;
     check_inversion_closed(mesh)?;
     if mesh.origin.iter().any(|x| *x != 0.) {
@@ -637,7 +680,11 @@ pub(super) fn columns(
     })?;
     let paw = if rpa {
         let setup = Setup::new(crystal)?;
-        let remainders = Remainders::new(ctx, &setup)?;
+        let remainders = if on_site_remainder {
+            Remainders::new(ctx, &setup)?
+        } else {
+            Remainders::absent()
+        };
         Some((setup, remainders))
     } else {
         None

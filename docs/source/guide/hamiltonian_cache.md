@@ -101,7 +101,11 @@ file: any Parquet reader opens it, with `pauli` as a string column and `real` an
   the format version. The format, version and qubit-count entries of the
   key/value metadata are required: a file without the format entry is not a
   Mandacaru Hamiltonian, and a missing version or qubit count raises
-  `ValueError`, as does format version 0 or a version newer than 1. A missing
+  `ValueError`, as does format version 0 or a version newer than 2. Version 2 is the
+  file of a spinor model (`metadata.spinor`, written by a spin-orbit molecule's or a spinor
+  Wannier fragment's Hamiltonian): its spin slots are not spins, so it loads as a spinor problem
+  (total electron number, the `spin-orbit` pool) and a build that knows only version 1 refuses it.
+  A version-1 file whose terms mix the slots is refused by name in a per-spin sector. A missing
   mapping entry defaults to `jordan_wigner`; a missing particle count, orbital
   count or metadata entry loads as none, none and an empty dictionary. A cache
   with no terms still keeps its register width.

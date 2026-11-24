@@ -2,8 +2,11 @@
 //!
 //! A spinor state is one `2m x 2m` density matrix `D` in the orthonormal frame, alpha block first.
 //! Its Pauli components `D_a = noncollinear::component(D, m, a)` give the charge `n` (`a = 0`) and the
-//! magnetization `m_a` on the grid. The functional is the collinear one in the local spin frame
-//! ([`crate::models::noncollinear`], shared with the crystal engine).
+//! magnetization `m_a` on the grid. LDA, PBE, PBE+rVV10 and the semilocal part of HSE06 are
+//! evaluated on those four channels by the noncollinear gradient reduction
+//! ([`crate::models::noncollinear_xc`]): the collinear functional made exact for collinear states
+//! and smooth at every node of `m`, with no frame and no axis (RD3.24). A meta-GGA still takes a
+//! frame ([`crate::models::noncollinear`], shared with the crystal engine), below.
 //!
 //! Everything else the molecular PAW Kohn-Sham energy holds (the core Hamiltonian, Hartree, the
 //! PAW pair, one-body and core corrections) depends on the total density alone. So
@@ -16,24 +19,19 @@
 //! gradient `grad n_a = 2 sum Re D_a phi grad phi` (the molecular scalar meta-GGA's own choice),
 //! rotated into the frame with their frame terms, and its channel matrices carry
 //! `1/2 v_tau grad phi . grad phi + F . (phi grad phi + grad phi phi)` as the scalar Fock does.
-//! A gradient functional (PBE, rVV10, HSE06) takes one spin axis for the whole molecule (the
-//! principal axis of the magnetization, `models::noncollinear`), not the local frame of `|m|`, whose
-//! cone at every node of `m` stalled the Au-Be HSE06 SCF (RD3.17b, DECISIONS 2026-11-22). The axis
-//! describes a magnetization that points one way up to a small tilt (spin-orbit); the off-axis
-//! fraction and the gap of a state are reported in [`SpinorEvaluation::axis_scope`]. Nothing
-//! refuses a noncollinear state: its frame is replaced (RD3.24).
 //! A screened hybrid (HSE06, F2c) keeps the restricted evaluation's frozen sphere terms (linear in
 //! the charge) and replaces its exact exchange by that of the four spin blocks,
 //! `-(a/2) sum_st tr(D_ts K[D_st])` (spin-flip blocks included), and adds the spheres' vector
-//! polarization (`SpinTerms::vector_polarization`) in the SAME axis `u` as the grid: the
-//! spheres' `dP/du` joins the grid's in the one axis response of the Pauli potentials, so the
-//! Fock stays the derivative of the whole energy. Its force contracts the occupied spinors
-//! themselves (`paw::molecular::gradient::spinor_screened`), so it needs unit occupations. DFT+U
-//! raises by name until its package.
+//! polarization (`SpinTerms::vector_polarization`): the same function of the Pauli fields as the
+//! grid's, on each sphere's radial fields, so its operators are the whole derivative of its energy
+//! and the Fock stays the derivative of the whole energy (RD3.24 NC-3; the local frame's cone at
+//! every node of `m` had stalled the Au-Be HSE06 SCF, RD3.17b). Its force contracts the occupied
+//! spinors themselves (`paw::molecular::gradient::spinor_screened`), so it needs unit occupations.
+//! A semilocal functional takes DFT+U; a screened hybrid with DFT+U raises by name.
 use super::integrals::MolecularIntegrals;
 use crate::{
     math::storage::{RealSamples, SampleBlocks},
-    models::{noncollinear, xc},
+    models::{noncollinear, noncollinear_xc, xc},
     molecular::invalid,
     quantum::C64,
     Buffer, Result,
@@ -46,15 +44,13 @@ type Matrix = DMatrix<C64>;
 pub struct SpinorEvaluation {
     pub fock: Matrix,
     pub energy: f64,
-    /// The exchange-correlation energy in the local frame (`models::noncollinear`).
+    /// The exchange-correlation energy of the grid (the noncollinear gradient reduction, or a
+    /// meta-GGA's frame), without the spheres' polarization of a screened hybrid.
     pub xc: f64,
     /// The Hartree energy (of the charge alone).
     pub hartree: f64,
     pub hubbard_energy: Option<f64>,
     pub hubbard_report: Option<Vec<super::hubbard::MolecularHubbardReport>>,
-    /// How well one spin axis describes the magnetization (`None` for the local frame of LDA and
-    /// a meta-GGA, and for a state without a magnetization).
-    pub axis_scope: Option<noncollinear::AxisScope>,
 }
 
 /// Checks whether the spinor Kohn-Sham calculation stays within the supported scope.
@@ -169,8 +165,12 @@ fn meta_matrix(
 }
 
 /// The PAW spin-orbit term in the orthonormal frame, `(I_2 x L)^T h^SO (I_2 x L)` with `L` the
-/// integrals' Loewdin transform, or `None` for a molecule without one.
+/// integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
+/// the term it folded from its crystal ([`crate::molecular::periodic::paw::PawSupercell`]).
 pub fn spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
+    if let Some(source) = integrals.paw_supercell.as_ref() {
+        return Ok(source.spin_orbit.as_ref().map(|term| (**term).clone()));
+    }
     let Some(setup) = integrals.paw_setup.as_ref() else {
         return Ok(None);
     };
@@ -335,86 +335,98 @@ pub(in crate::molecular) fn spinor_parts(
             Ok((gradients, tau, slopes))
         })
         .transpose()?;
-    // A gradient functional takes one spin axis for the molecule (`models::noncollinear`): the
-    // local frame of `|m|` has a cone at every node of the magnetization (RD3.17b). LDA, whose
-    // energy is even and smooth in `|m|`, and a meta-GGA, whose frame is `zeta` and `eta`, keep the
-    // local frame.
-    let mut rotated = if meta.is_none() && crate::models::functional(name)?.semilocal != "lda" {
-        noncollinear::rotate_about_axis(ctx, n, grid.as_slice())?
+    let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+        && matches!(crate::models::functional(name)?.semilocal, "lda" | "pbe");
+    // LDA, PBE, PBE+rVV10 and the semilocal part of HSE06 take the noncollinear gradient
+    // reduction on the four Pauli channels (`models::noncollinear_xc`): no frame, no axis (RD3.24,
+    // NC-2 and NC-3). A meta-GGA keeps its frame of `zeta` and `eta` until NC-5.
+    let layered = meta.is_none()
+        && matches!(
+            crate::models::functional(name)?.semilocal,
+            "lda" | "pbe" | "hse06"
+        );
+    let (xc_energy, mut potentials, mut kinetic, frame_flux, frame_rotated, spheres) = if layered {
+        let pauli =
+            noncollinear_xc::evaluate(ctx, &integrals.grid, grid.as_slice(), name, relativistic)?;
+        // The spheres' non-collinear polarization of the short-range semilocal exchange the hybrid
+        // replaces (the restricted evaluation has none): the same function of the Pauli fields on
+        // each sphere's radial fields, so its operators are the whole derivative of its energy.
+        let mut spheres = None;
+        if let Some((screening, spin)) = shared
+            .screening
+            .as_ref()
+            .and_then(|s| s.spin.as_ref().map(|spin| (s, spin)))
+        {
+            let pauli: [DMatrix<f64>; 4] = std::array::from_fn(|a| channels[a].clone());
+            let (polarization, operators) = spin.vector_polarization(ctx, &pauli)?;
+            spheres = Some((screening.fraction, polarization, operators));
+        }
+        (pauli.energy, pauli.potentials, None, None, None, spheres)
     } else {
-        noncollinear::rotate(
+        // A meta-GGA: its frame of `zeta` and `eta`.
+        let Some((_, tau, _)) = meta.as_ref() else {
+            return Err(invalid(
+                "a spinor functional that is not a meta-GGA takes the noncollinear gradient reduction",
+            ));
+        };
+        let rotated = noncollinear::rotate(ctx, n, grid.as_slice(), Some(tau.as_slice()))?;
+        // The frame densities (and kinetic densities) are nonnegative up to roundoff, as the
+        // collinear grid fields are; the Pauli channels are not clamped.
+        let clamp = |values: &[f64]| -> Result<Buffer<f64>> {
+            let mut out = ctx.copy_slice(values)?;
+            for value in out.as_mut_slice() {
+                *value = value.max(0.);
+            }
+            Ok(out)
+        };
+        let frame = clamp(rotated.densities.as_slice())?;
+        let frame_tau = rotated
+            .tau
+            .as_ref()
+            .map(|t| clamp(t.as_slice()))
+            .transpose()?;
+        let frame_gradients = meta
+            .as_ref()
+            .map(|(_, _, slopes)| {
+                noncollinear::rotate_gradients(ctx, n, grid.as_slice(), &rotated, slopes.as_slice())
+            })
+            .transpose()?;
+        let terms = xc::evaluate_fields_relativistic(
+            ctx,
+            &integrals.grid,
+            frame.as_slice(),
+            frame_tau.as_ref().map(|t| t.as_slice()),
+            frame_gradients.as_ref().map(|g| g.as_slice()),
+            name,
+            relativistic,
+        )?;
+        let (potentials, kinetic) = noncollinear::unrotate(
             ctx,
             n,
             grid.as_slice(),
+            &rotated,
+            terms.potentials.as_slice(),
+            terms.tau_potentials.as_ref().map(|t| t.as_slice()),
             meta.as_ref().map(|(_, t, _)| t.as_slice()),
-        )?
+        )?;
+        (
+            terms.energy,
+            potentials,
+            kinetic,
+            terms.gradient_potentials,
+            Some(rotated),
+            None,
+        )
     };
-    let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
-        && matches!(crate::models::functional(name)?.semilocal, "lda" | "pbe");
-    // The frame densities (and kinetic densities) are nonnegative up to roundoff, as the
-    // collinear grid fields are; the Pauli channels are not clamped.
-    let clamp = |values: &[f64]| -> Result<Buffer<f64>> {
-        let mut out = ctx.copy_slice(values)?;
-        for value in out.as_mut_slice() {
-            *value = value.max(0.);
-        }
-        Ok(out)
-    };
-    let frame = clamp(rotated.densities.as_slice())?;
-    let frame_tau = rotated
-        .tau
-        .as_ref()
-        .map(|t| clamp(t.as_slice()))
-        .transpose()?;
-    let frame_gradients = meta
-        .as_ref()
-        .map(|(_, _, slopes)| {
-            noncollinear::rotate_gradients(ctx, n, grid.as_slice(), &rotated, slopes.as_slice())
-        })
-        .transpose()?;
-    let terms = xc::evaluate_fields_relativistic(
-        ctx,
-        &integrals.grid,
-        frame.as_slice(),
-        frame_tau.as_ref().map(|t| t.as_slice()),
-        frame_gradients.as_ref().map(|g| g.as_slice()),
-        name,
-        relativistic,
-    )?;
-    // The spheres' non-collinear polarization of the short-range semilocal exchange the hybrid
-    // replaces (the restricted evaluation has none), in the grid's own axis. Its `dP/du` joins the
-    // grid's before the one axis response is applied: `dE/du = -fraction dP/du`, per volume element.
-    let mut spheres = None;
-    if let Some((screening, spin)) = shared
-        .screening
-        .as_ref()
-        .and_then(|s| s.spin.as_ref().map(|spin| (s, spin)))
-    {
-        let Some(u) = rotated.spin_axis() else {
-            return Err(invalid(
-                "a screened hybrid's spheres take the one spin axis of a gradient functional",
-            ));
-        };
-        let pauli: [DMatrix<f64>; 4] = std::array::from_fn(|a| channels[a].clone());
-        let (polarization, operators, toward) = spin.vector_polarization(ctx, &pauli, u)?;
-        let scale = -screening.fraction / integrals.grid.index.dv();
-        rotated.add_axis_pull(toward.map(|g| scale * g))?;
-        spheres = Some((screening.fraction, polarization, operators));
-    }
-    let (mut potentials, mut kinetic) = noncollinear::unrotate(
-        ctx,
-        n,
-        grid.as_slice(),
-        &rotated,
-        terms.potentials.as_slice(),
-        terms.tau_potentials.as_ref().map(|t| t.as_slice()),
-        meta.as_ref().map(|(_, t, _)| t.as_slice()),
-    )?;
     let mut channel_fock: Vec<Matrix> = Vec::with_capacity(4);
     let mut meta_potentials = None;
     if let Some((gradients, tau, slopes)) = &meta {
-        let (frame_flux, kinetic) = match (terms.gradient_potentials.as_ref(), kinetic.as_mut()) {
-            (Some(f), Some(k)) => (f, k),
+        let (frame_flux, kinetic, rotated) = match (
+            frame_flux.as_ref(),
+            kinetic.as_mut(),
+            frame_rotated.as_ref(),
+        ) {
+            (Some(f), Some(k), Some(r)) => (f, k, r),
             _ => {
                 return Err(invalid(
                     "a meta-GGA evaluation returned no kinetic or gradient potentials",
@@ -425,7 +437,7 @@ pub(in crate::molecular) fn spinor_parts(
             ctx,
             n,
             grid.as_slice(),
-            &rotated,
+            rotated,
             slopes.as_slice(),
             frame_flux.as_slice(),
             potentials.as_mut_slice(),
@@ -513,12 +525,11 @@ pub(in crate::molecular) fn spinor_parts(
     Ok((
         SpinorEvaluation {
             fock: out,
-            energy: energy - restricted_xc + terms.energy + fixed + hubbard_energy.unwrap_or(0.),
-            xc: terms.energy,
+            energy: energy - restricted_xc + xc_energy + fixed + hubbard_energy.unwrap_or(0.),
+            xc: xc_energy,
             hartree,
             hubbard_energy,
             hubbard_report,
-            axis_scope: rotated.axis_scope(),
         },
         fields,
         ChannelPotentials {
@@ -530,9 +541,9 @@ pub(in crate::molecular) fn spinor_parts(
 
 impl MolecularIntegrals {
     /// Spinor Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals (the `ghf` state shape
-    /// with a functional). Two starts, the core guess and one with the frontier spinors rotated in
-    /// spin space, run through the SCF iteration [`MolecularIntegrals::iterate_start`] shared with
-    /// restricted and unrestricted Kohn-Sham; the converged lower one is kept.
+    /// with a functional). One start, the core guess (the orbitals of the core Hamiltonian with the
+    /// spin-orbit term), run through the SCF iteration [`MolecularIntegrals::iterate_start`] shared with
+    /// restricted and unrestricted Kohn-Sham.
     pub fn spinor_kohn_sham(
         &self,
         functional: &str,
@@ -740,18 +751,6 @@ impl MolecularIntegrals {
                 h += so;
             }
             let (core_levels, core) = crate::math::linalg::eigen(h)?;
-            // A start with the highest occupied and lowest empty spinors turned in spin space, so the
-            // iteration does not begin collinear.
-            let mut turned = core.clone();
-            if electrons < 2 * m {
-                let (i, a) = (electrons - 1, electrons);
-                let (cos, sin) = (0.4f64.cos(), 0.4f64.sin());
-                for k in 0..2 * m {
-                    let (ci, ca) = (core[(k, i)], core[(k, a)]);
-                    turned[(k, i)] = ci * cos + ca * C64::new(0., sin);
-                    turned[(k, a)] = ci * C64::new(0., sin) + ca * cos;
-                }
-            }
             let shared = Shared::new(self, functional)?;
             let evaluate = |d: &Matrix| -> Result<SpinorEvaluation> {
                 let mut e = spinor_parts(self, d, functional, spin_orbit.as_ref(), &shared)?.0;
@@ -761,72 +760,58 @@ impl MolecularIntegrals {
                 }
                 Ok(e)
             };
-            let starts: Vec<(Matrix, Vec<f64>)> = match &density {
+            // One start: the orbitals of the core Hamiltonian (with the spin-orbit term), or of the
+            // Fock matrix of the given density. A second start with the frontier spinors turned in
+            // spin space ran beside it until 2026-11-24; it never gave the lower state (15 cells,
+            // `dev_plan/SOC_PLAN.md`) and on Au-Be it did not converge in 600 iterations.
+            let (start, start_levels) = match &density {
                 Some(d) => {
-                    let (lv, co) = crate::math::linalg::eigen(evaluate(d)?.fock)?;
-                    vec![(co, lv)]
+                    let (levels, orbitals) = crate::math::linalg::eigen(evaluate(d)?.fock)?;
+                    (orbitals, levels)
                 }
-                None => vec![(core, core_levels.clone()), (turned, core_levels)],
+                None => (core, core_levels),
             };
-            let mut best: Option<(
-                super::scf::Candidate,
-                f64,
-                f64,
-                Option<(f64, Vec<super::hubbard::MolecularHubbardReport>)>,
-            )> = None;
-            for (start, start_levels) in starts {
-                let level_buf = [start_levels];
-                let filling = width.map(|w| super::dft::Filling {
-                    levels: &level_buf,
-                    width: w,
-                    degeneracy: 1.,
-                });
-                let run = self.iterate_start(&[start], &[electrons], filling, options, |d| {
-                    let e = evaluate(&d[0])?;
-                    Ok((vec![e.fock], e.energy))
-                })?;
-                let (c, d, history, converged) =
-                    (run.coefficients, run.densities, run.history, run.converged);
-                let value = evaluate(&d[0])?;
-                let (energies, _) = crate::math::linalg::eigen(value.fock.clone())?;
-                let column_levels: Vec<f64> = (0..c[0].ncols())
-                    .map(|j| (c[0].column(j).adjoint() * &value.fock * c[0].column(j))[(0, 0)].re)
-                    .collect();
-                let inversion = super::occupation::non_aufbau(
-                    &column_levels,
-                    &run.occupations[0],
-                    super::scf::AUFBAU_TOLERANCE,
-                )
-                .map(|(i, a)| column_levels[i] - column_levels[a]);
-                let mut order: Vec<usize> = (0..column_levels.len()).collect();
-                order.sort_by(|&a, &b| column_levels[a].total_cmp(&column_levels[b]));
-                let ordered: Vec<f64> = order.into_iter().map(|j| run.occupations[0][j]).collect();
-                let fractional = !super::occupation::is_integer(&ordered);
-                let candidate = super::scf::Candidate {
-                    energy: value.energy,
-                    converged,
-                    history,
-                    coefficients: c,
-                    densities: d,
-                    energies: vec![energies],
-                    unstable_pair: None,
-                    occupations: fractional.then_some(vec![ordered]),
-                    aufbau_inversion: inversion,
-                    entropy: run.entropy,
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(b, _, _, _)| candidate.beats(b, options.tolerance))
-                {
-                    best = Some((
-                        candidate,
-                        value.hartree,
-                        value.xc,
-                        value.hubbard_energy.zip(value.hubbard_report),
-                    ));
-                }
-            }
-            let (candidate, eh, exc, hubbard_data) = best.expect("a start ran");
+            let level_buf = [start_levels];
+            let filling = width.map(|w| super::dft::Filling {
+                levels: &level_buf,
+                width: w,
+                degeneracy: 1.,
+            });
+            let run = self.iterate_start(&[start], &[electrons], filling, options, |d| {
+                let e = evaluate(&d[0])?;
+                Ok((vec![e.fock], e.energy))
+            })?;
+            let (c, d, history, converged) =
+                (run.coefficients, run.densities, run.history, run.converged);
+            let value = evaluate(&d[0])?;
+            let (energies, _) = crate::math::linalg::eigen(value.fock.clone())?;
+            let column_levels: Vec<f64> = (0..c[0].ncols())
+                .map(|j| (c[0].column(j).adjoint() * &value.fock * c[0].column(j))[(0, 0)].re)
+                .collect();
+            let inversion = super::occupation::non_aufbau(
+                &column_levels,
+                &run.occupations[0],
+                super::scf::AUFBAU_TOLERANCE,
+            )
+            .map(|(i, a)| column_levels[i] - column_levels[a]);
+            let mut order: Vec<usize> = (0..column_levels.len()).collect();
+            order.sort_by(|&a, &b| column_levels[a].total_cmp(&column_levels[b]));
+            let ordered: Vec<f64> = order.into_iter().map(|j| run.occupations[0][j]).collect();
+            let fractional = !super::occupation::is_integer(&ordered);
+            let candidate = super::scf::Candidate {
+                energy: value.energy,
+                converged,
+                history,
+                coefficients: c,
+                densities: d,
+                energies: vec![energies],
+                unstable_pair: None,
+                occupations: fractional.then_some(vec![ordered]),
+                aufbau_inversion: inversion,
+                entropy: run.entropy,
+            };
+            let hubbard_data = value.hubbard_energy.zip(value.hubbard_report);
+            let (eh, exc) = (value.hartree, value.xc);
             let mut out = self.finish(
                 "ghf",
                 [electrons.div_ceil(2), electrons / 2],
@@ -950,7 +935,7 @@ impl MolecularIntegrals {
     /// ([`Self::spinor_kohn_sham`]): the shared PAW contraction of the charge (pseudo-orbitals of
     /// `Re(D_0)`, the W of the full spinor Fock, the exchange-correlation potential `v_0`), plus
     /// the magnetization channels' explicit term and the spin-orbit term's
-    /// (`Setup::spin_orbit_gradient`). LDA, PBE, PBE+rVV10 and r2SCAN.
+    /// (`Setup::spin_orbit_gradient`). LDA, PBE, PBE+rVV10, r2SCAN and HSE06.
     pub fn spinor_gradient(
         &self,
         state: &super::scf::MeanField,

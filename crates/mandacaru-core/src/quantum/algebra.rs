@@ -249,11 +249,20 @@ impl Operator {
         if self.n != other.n {
             return Err(invalid("operator register mismatch"));
         }
-        let _temporary = ctx.reserve(product(&[self.terms.len(), other.terms.len(), 32])?)?;
-        let mut terms = Vec::new();
+        let anticommutes =
+            |a: &Term, b: &Term| ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1;
+        // The pairs that anticommute are the only ones stored: count them first, so the reservation
+        // is the memory used and not the product of the two term counts.
+        let pairs: usize = self
+            .terms
+            .iter()
+            .map(|a| other.terms.iter().filter(|b| anticommutes(a, b)).count())
+            .sum();
+        let _temporary = ctx.reserve(product(&[pairs, 32])?)?;
+        let mut terms = Vec::with_capacity(pairs);
         for a in &self.terms {
             for b in &other.terms {
-                if ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 0 {
+                if !anticommutes(a, b) {
                     continue;
                 }
                 let (x, z) = (a.x ^ b.x, a.z ^ b.z);

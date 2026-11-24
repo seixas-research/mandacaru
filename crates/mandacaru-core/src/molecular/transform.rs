@@ -20,10 +20,9 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
     {
         let mut out = four(ctx, base, coefficients)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
-        for (factor, &weight) in correction.factors.iter().zip(&correction.weights) {
-            let b = factor.map(|v| C64::new(v, 0.));
-            let left = coefficients[0].adjoint() * &b * coefficients[2];
-            let right = coefficients[1].adjoint() * b * coefficients[3];
+        for (weight, factor) in correction.iter() {
+            let left = factor.block(coefficients[0], coefficients[2]);
+            let right = factor.block(coefficients[1], coefficients[3]);
             for p in 0..np {
                 for q in 0..nq {
                     for r in 0..nr {
@@ -117,6 +116,10 @@ pub struct Model {
     /// dense tensor; `two` is then empty and every reader of it goes through
     /// [`Model::dense_two`], which refuses by name.
     pub factorized: Option<std::sync::Arc<super::double_factorized::DoubleFactorized>>,
+    /// The double-factorized two-body representation of a spinor model
+    /// ([`super::spinor_factorized`]), held instead of the dense `(2m)^4` tensor; `two` is then
+    /// empty and every reader of it goes through [`Model::dense_two`].
+    pub spinor_factorized: Option<std::sync::Arc<super::spinor_factorized::SpinorFactorized>>,
     /// `v_M` (Hartree) of the Hamiltonian the model was built from
     /// ([`super::MolecularIntegrals::exchange_madelung`]): added to the occupied levels of the
     /// model's MP2 denominators; zero for a molecule.
@@ -127,6 +130,8 @@ pub struct OrbitalRotation {
     pub matrix: DMatrix<C64>,
     pub occupations: Vec<f64>,
     pub correlation_energy: f64,
+    /// How a local (DLPNO) selection was made; `None` for canonical MP2.
+    pub local: Option<super::local_correlation::Selection>,
     pub(crate) _memory: Reservation,
 }
 impl Model {
@@ -140,7 +145,10 @@ impl Model {
             .map(|(s, c)| serde_json::json!([s, c.re, c.im]))
             .collect();
         let groups:Vec<_>=operator.decomposition.iter().map(|g|serde_json::json!({"num_qubits":g.n,"terms":g.labels().into_iter().map(|(s,c)|serde_json::json!([s,c.re,c.im])).collect::<Vec<_>>()})).collect();
-        let mut value = serde_json::json!({"format":"mandacaru-qubit-hamiltonian","version":1,"num_qubits":operator.n,"mapping":mapping,"num_particles":self.particles,"n_spatial_orbitals":self.m,"metadata":{"energy_unit":"Ha","source_engine":"rust","groups":groups},"terms":terms});
+        let mut value = serde_json::json!({"format":"mandacaru-qubit-hamiltonian","version":1 + u64::from(self.spinor),"num_qubits":operator.n,"mapping":mapping,"num_particles":self.particles,"n_spatial_orbitals":self.m,"metadata":{"energy_unit":"Ha","source_engine":"rust","groups":groups},"terms":terms});
+        if self.spinor {
+            value["metadata"]["spinor"] = true.into();
+        }
         if let Some(record) = self.two_body_record() {
             value["metadata"]["two_body"] = record;
         }
@@ -186,6 +194,9 @@ impl Model {
             metadata_json.push_str("]}");
         }
         metadata_json.push_str(r#"],"source_engine":"rust""#);
+        if self.spinor {
+            metadata_json.push_str(r#","spinor":true"#);
+        }
         if let Some(record) = self.two_body_record() {
             metadata_json.push_str(r#","two_body":"#);
             metadata_json
@@ -204,6 +215,7 @@ impl Model {
                 mapping,
                 num_particles: Some(self.particles),
                 n_spatial_orbitals: Some(self.m),
+                spinor: self.spinor,
                 metadata_json,
             },
             terms,
@@ -249,6 +261,7 @@ impl Model {
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
             factorized: None,
+            spinor_factorized: None,
             exchange_madelung: 0.,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
@@ -283,33 +296,73 @@ impl Model {
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
             factorized: Some(std::sync::Arc::new(factorized)),
+            spinor_factorized: None,
             exchange_madelung: 0.,
             _memory: ctx.reserve(product(&[m, m, 64])?)?,
+        })
+    }
+    /// A spinor model whose two-body part is the double factorization `factorized` (no `(2m)^4`
+    /// tensor is held); `one` is `n x n` over its `n = 2m` spinors.
+    pub fn spinor_double_factorized(
+        ctx: &Context,
+        particles: [usize; 2],
+        one: Buffer<C64>,
+        factorized: super::spinor_factorized::SpinorFactorized,
+        constant: f64,
+    ) -> Result<Self> {
+        let n = factorized.n;
+        if n % 2 != 0
+            || one.as_slice().len() != product(&[n, n])?
+            || particles.iter().any(|p| *p > n / 2)
+            || !constant.is_finite()
+        {
+            return Err(invalid("invalid molecular model dimensions or occupation"));
+        }
+        Ok(Self {
+            m: n / 2,
+            particles,
+            one,
+            two: ctx.allocate(0)?,
+            constant,
+            spinor: true,
+            orbital_indices: (0..n).collect(),
+            frozen_indices: vec![],
+            orbital_rotation: None,
+            bloch_orbitals: None,
+            orbital_symmetry_sets: Vec::new(),
+            crystal_point_symmetry: None,
+            factorized: None,
+            spinor_factorized: Some(std::sync::Arc::new(factorized)),
+            exchange_madelung: 0.,
+            _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
     /// The `metadata.two_body` record a saved Hamiltonian carries for a double-factorized
     /// model (energies in eV, see [`crate::persistence::TwoBodyRecord`]); a dense one has none.
     fn two_body_record(&self) -> Option<serde_json::Value> {
-        self.factorized.as_ref().map(|f| {
-            serde_json::json!({
-                "representation": "double-factorized",
-                "truncation_ev": f.truncation * crate::units::HARTREE_TO_EV,
-                "error_bound_ev": f.error_bound * crate::units::HARTREE_TO_EV,
-            })
-        })
+        let (truncation, bound) = match (&self.factorized, &self.spinor_factorized) {
+            (Some(f), _) => (f.truncation, f.error_bound),
+            (None, Some(f)) => (f.truncation, f.error_bound),
+            (None, None) => return None,
+        };
+        Some(serde_json::json!({
+            "representation": "double-factorized",
+            "truncation_ev": truncation * crate::units::HARTREE_TO_EV,
+            "error_bound_ev": bound * crate::units::HARTREE_TO_EV,
+        }))
     }
     /// The name of the two-body representation: `"dense"` or `"double-factorized"`.
     pub fn representation(&self) -> &'static str {
-        if self.factorized.is_some() {
+        if self.factorized.is_some() || self.spinor_factorized.is_some() {
             "double-factorized"
         } else {
             "dense"
         }
     }
     /// Refuses a double-factorized model by name (`what` says who asked): for a reader of
-    /// every tensor element. The analytic forces ask [`Self::require_dense_force`] instead.
+    /// every tensor element. The analytic forces ask [`Self::require_factorized_force`] instead.
     pub fn require_dense(&self, what: &str) -> Result<()> {
-        if self.factorized.is_some() {
+        if self.factorized.is_some() || self.spinor_factorized.is_some() {
             return Err(crate::Error::Unsupported(format!(
                 "{what} needs the dense two-body representation, and this model holds the \
                  double-factorized one; use two_body representation 'dense'"
@@ -317,36 +370,44 @@ impl Model {
         }
         Ok(())
     }
-    /// Refuses an analytic variational force whose derivative is not that of this model's
-    /// two-body operator. The force path reads no two-body element: its derivative is that of the
-    /// dense Hamiltonian, so a double-factorized model passes only when its requested truncation
-    /// is exactly zero, where it drops the round-off pairs alone and equals the dense model. Any
-    /// larger truncation raises by name until the derivative of the truncated operator exists
-    /// (`FACTORIZED_FORCES_PLAN.md`, FF-4c): a bound on the energy is no bound on the force.
-    pub fn require_dense_force(&self, what: &str) -> Result<()> {
-        match &self.factorized {
-            Some(f) if f.truncation != 0. => Err(crate::Error::Unsupported(format!(
-                "{what} needs the dense two-body representation or a double-factorized \
-                 truncation of exactly 0, and this model's truncation is {:.3e} eV: the \
-                 derivative of the dense Hamiltonian is not that of the truncated one; use \
-                 two_body representation 'dense' or truncation 0",
-                f.truncation * crate::units::HARTREE_TO_EV
-            ))),
-            _ => Ok(()),
-        }
-    }
-    /// Refuses the analytic force of a double-factorized model on a PAW-LCAO supercell
-    /// (`supercell`: the integrals are one). [`Self::require_dense_force`] lifts the guard at
-    /// truncation 0 for the model, not for the Hamiltonian it sits on, and the supercell's
-    /// orbit-block factors have no replay gate yet (`FACTORIZED_FORCES_PLAN.md`, FF-5, G-F5): the
-    /// force stays refused there until that gate passes.
-    pub fn require_gated_factorized_force(&self, supercell: bool) -> Result<()> {
-        if supercell && self.factorized.is_some() {
+    /// Refuses the analytic force of a double-factorized model where its derivative does not
+    /// exist (`supercell`: the integrals are a PAW-LCAO supercell's). On a molecule every route
+    /// has it: at a truncation of exactly 0 the model equals the dense one, and the pivot-side
+    /// derivative of the truncated leaves (`cholesky_force`, `FACTORIZED_FORCES_PLAN.md` FF-4c and
+    /// FF-5) covers a truncation above zero, for the state-vector, subspace and device routes,
+    /// closed-shell and unrestricted. On a supercell the Cholesky factors are stored per
+    /// translation orbit ([`Eri::Translated`]), whose derivative is not implemented: a model that
+    /// drops pairs (a truncation above zero, or a replayed kept set that cuts) is refused, while a
+    /// truncation of 0 takes the dense route and equals it. A model over complex Bloch orbitals is
+    /// refused at every truncation: its density is lifted to a dense canonical view with no
+    /// factorization, so the force would silently be the dense one.
+    pub fn require_factorized_force(&self, supercell: bool) -> Result<()> {
+        let Some(f) = &self.factorized else {
+            return Ok(());
+        };
+        if self.bloch_orbitals.is_some() {
             return Err(crate::Error::Unsupported(
-                "an analytic force of a double-factorized PAW supercell model is not yet gated; \
-                 use two_body representation 'dense'"
+                "an analytic force of a double-factorized model over complex Bloch orbitals \
+                 (crystal_orbitals='k-space') is not implemented: its densities are lifted to the \
+                 real canonical orbitals of the supercell, which carry no factorization; use \
+                 two_body representation 'dense'"
                     .into(),
             ));
+        }
+        if supercell && (f.truncation != 0. || f.cut) {
+            return Err(crate::Error::Unsupported(format!(
+                "an analytic force of a double-factorized PAW supercell model needs the dense \
+                 two-body representation or a truncation of exactly 0, and this model's truncation \
+                 is {:.3e} eV{}: its Cholesky factors are stored per translation orbit \
+                 (Eri::Translated), whose derivative is not implemented; use two_body \
+                 representation 'dense' or truncation 0",
+                f.truncation * crate::units::HARTREE_TO_EV,
+                if f.truncation == 0. {
+                    " with a replayed kept set that drops pairs"
+                } else {
+                    ""
+                }
+            )));
         }
         Ok(())
     }
@@ -356,15 +417,99 @@ impl Model {
         self.require_dense(what)?;
         Ok(self.two.as_slice())
     }
-    /// Frozen doubly occupied spatial orbitals and an explicit active subspace.
+    /// Frozen core and active subspace of a spinor model by Kramers pairs: pair `k` is the model
+    /// slots `k` and `m + k`, the reference spinors `2k` and `2k + 1`. A frozen pair is fully
+    /// occupied; every occupied pair (the half-filled one of an odd electron count included) is
+    /// frozen or active, so the reference determinant keeps its slot layout. The one-body part
+    /// takes `sum_i (g_piqi - g_piiq)` of the core spinors `i` and the constant `sum_i h_ii + 1/2
+    /// sum_ij (g_ijij - g_ijji)`: a spinor has no spin factor.
+    fn reduce_pairs(&self, ctx: &Context, frozen: &[usize], active: &[usize]) -> Result<Self> {
+        let m = self.m;
+        let electrons = self.particles[0] + self.particles[1];
+        let mut seen = vec![false; m];
+        for &k in frozen.iter().chain(active) {
+            if k >= m || seen[k] {
+                return Err(invalid(
+                    "frozen/active Kramers pairs must be distinct valid pair indices",
+                ));
+            }
+            seen[k] = true;
+        }
+        if active.is_empty()
+            || frozen.iter().any(|&k| 2 * k + 1 >= electrons)
+            || (0..electrons.div_ceil(2)).any(|k| !seen[k])
+        {
+            return Err(invalid(
+                "a frozen Kramers pair must be fully occupied, every occupied pair must be frozen or active, and the active space must be nonempty",
+            ));
+        }
+        let two = self.dense_two("a frozen-core reduction of the model")?;
+        let n = 2 * m;
+        let core: Vec<usize> = frozen
+            .iter()
+            .copied()
+            .chain(frozen.iter().map(|&k| m + k))
+            .collect();
+        let slots: Vec<usize> = active
+            .iter()
+            .copied()
+            .chain(active.iter().map(|&k| m + k))
+            .collect();
+        let h = |p: usize, q: usize| self.one.as_slice()[p * n + q];
+        let g = |p: usize, q: usize, r: usize, s: usize| two[((p * n + q) * n + r) * n + s];
+        let mut constant = self.constant;
+        for &i in &core {
+            constant += h(i, i).re;
+            for &j in &core {
+                constant += 0.5 * (g(i, j, i, j) - g(i, j, j, i)).re;
+            }
+        }
+        let size = slots.len();
+        let mut one = ctx.allocate(product(&[size, size])?)?;
+        let mut reduced = ctx.allocate(product(&[size, size, size, size])?)?;
+        for (a, &p) in slots.iter().enumerate() {
+            for (b, &q) in slots.iter().enumerate() {
+                one.as_mut_slice()[a * size + b] = h(p, q)
+                    + core
+                        .iter()
+                        .map(|&i| g(p, i, q, i) - g(p, i, i, q))
+                        .sum::<C64>();
+                for (c, &r) in slots.iter().enumerate() {
+                    for (d, &s) in slots.iter().enumerate() {
+                        reduced.as_mut_slice()[((a * size + b) * size + c) * size + d] =
+                            g(p, q, r, s);
+                    }
+                }
+            }
+        }
+        let rest = electrons - core.len();
+        let mut result = Self::new(
+            ctx,
+            active.len(),
+            [rest.div_ceil(2), rest / 2],
+            one,
+            reduced,
+            constant,
+            true,
+        )?;
+        result.exchange_madelung = self.exchange_madelung;
+        result.orbital_indices = slots.iter().map(|&i| self.orbital_indices[i]).collect();
+        result.frozen_indices = self
+            .frozen_indices
+            .iter()
+            .copied()
+            .chain(core.iter().map(|&i| self.orbital_indices[i]))
+            .collect();
+        Ok(result)
+    }
+    /// Frozen doubly occupied spatial orbitals and an explicit active subspace; on a spinor model
+    /// the indices are Kramers pairs ([`Self::reduce_pairs`]).
     pub fn reduce(&self, ctx: &Context, frozen: &[usize], active: &[usize]) -> Result<Self> {
         if active.windows(2).any(|w| w[0] >= w[1]) {
             return Err(invalid("active orbital indices must be strictly ascending so reference occupations keep their order"));
         }
         if self.spinor {
-            return Err(invalid(
-                "spatial frozen-core reduction does not apply to GHF spinors",
-            ));
+            return self.reduce_pairs(ctx, frozen, active);
         }
         let two = self.dense_two("a frozen-core reduction of the model")?;
         let mut seen = vec![false; self.m];
@@ -458,6 +603,7 @@ impl Model {
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
             factorized: None,
+            spinor_factorized: None,
             exchange_madelung: 0.,
             _memory: ctx.reserve(64)?,
         })
@@ -504,6 +650,9 @@ impl Model {
         }
         let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
         if let Some(factorized) = &self.factorized {
+            return factorized.operator(ctx, &encoding, self.one.as_slice(), self.constant);
+        }
+        if let Some(factorized) = &self.spinor_factorized {
             return factorized.operator(ctx, &encoding, self.one.as_slice(), self.constant);
         }
         // Budget the finite polynomial expansion before constructing it.

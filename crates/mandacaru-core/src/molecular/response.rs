@@ -4,12 +4,15 @@
 //! Hartree-Fock, MP2 natural orbitals, frozen orbitals; `molecular::variational_gradient`) and
 //! contracted once with the derivative integrals of the PAW-LCAO model. No displaced SCF and no
 //! finite difference: the route it replaced is a test oracle (`tests/variational_forces_support`).
-use super::{invalid, transform::Model, variational_gradient, MeanField, MolecularIntegrals};
+use super::{
+    cholesky_force::PreparedPairAction, invalid, paw_forces::PreparedFixedDensity,
+    transform::Model, variational_gradient, MeanField, MolecularIntegrals,
+};
 use crate::{
     math::{assignment, rigid},
     product,
     quantum::{
-        lagrangian::{self, Ansatz, Residual, SubspaceResidual},
+        lagrangian::{self, Ansatz, Residual, SubspaceResidual, Verdict},
         properties, QuantumProblem, C64,
     },
     Buffer, Result,
@@ -45,6 +48,12 @@ pub struct Gradient {
     pub cphf_residual: f64,
     /// The Coulomb forms of the relaxed two-body density.
     pub forms: usize,
+    /// The force-grade polish the force was taken after (`None`: the state was used as given, see
+    /// `polish_skipped`). Then `energy` is the polished state's (a subspace root: the polished
+    /// root's), and `Polish::energy_change` its difference from the state that was given.
+    pub polish: Option<lagrangian::Polish>,
+    /// Why the polish left the state as it was (`None`: it ran, or no ansatz was given).
+    pub polish_skipped: Option<lagrangian::Skip>,
 }
 pub struct Options<'a> {
     /// The optimized ansatz of the state; `None` takes the state as exactly stationary.
@@ -69,7 +78,16 @@ pub fn orbitals(reference: &MeanField, model: &Model) -> Result<Matrix> {
     } else {
         source.clone()
     };
-    if model.spinor || model.orbital_indices.iter().any(|i| *i >= rotated.ncols()) {
+    if model.spinor {
+        return Err(crate::Error::Unsupported(
+            "an ansatz handover to another geometry (transfer=True) is not available on a spinor \
+             model: the handover follows the signs of real orbitals, and a complex spinor changes \
+             by a phase that the operator renaming does not carry (the spinor force itself has no \
+             such need)"
+                .into(),
+        ));
+    }
+    if model.orbital_indices.iter().any(|i| *i >= rotated.ncols()) {
         return Err(invalid(
             "spatial geometry response requires collinear molecular orbitals",
         ));
@@ -149,6 +167,11 @@ fn require_analytic_forces(integrals: &MolecularIntegrals) -> Result<()> {
         HamiltonianKind::PawMolecule if integrals.corrections.is_some() => Ok(()),
         // Bloch-VQE stage 6a: the explicit derivative through the crystal's engines at the mesh
         // (`molecular::periodic::paw::fixed_density_gradient`).
+        HamiltonianKind::PawSupercell if integrals.has_spin_orbit() => Err(crate::Error::Unsupported(
+            "the variational force of a spin-orbit PAW-LCAO supercell is not implemented: the \
+             derivative of the folded spin-orbit term has no engine yet"
+                .into(),
+        )),
         HamiltonianKind::PawSupercell => Ok(()),
         _ => Err(crate::Error::Unsupported(
             "variational forces are analytic and PAW-LCAO only; the all-electron (HAO) basis has none: \
@@ -176,10 +199,9 @@ fn validate_response_setup<'a>(
     state: &[C64],
     internal: bool,
 ) -> Result<(bool, &'a crate::quantum::Basis, f64)> {
-    model.require_dense_force("an analytic variational force")?;
     require_analytic_forces(integrals)?;
     let supercell = integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell;
-    model.require_gated_factorized_force(supercell)?;
+    model.require_factorized_force(supercell)?;
     if supercell {
         super::periodic::paw::require_gap(reference)?;
     }
@@ -215,7 +237,70 @@ fn validate_response_setup<'a>(
     Ok((supercell, basis, energy))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The rows of the Bloch orbitals in the canonical frame (the canonical orbitals they have
+/// weight on) below this fraction of the largest row norm are zero: a Bloch orbital is a
+/// combination of the canonical orbitals of one degenerate level (the eigenvectors of the
+/// Fock matrix inside a crystal-momentum block), so the rest of its column is eigensolver noise
+/// (measured 1.4e-14 at most, against rows of norm 1), and dropping it moves the lifted density
+/// by less than the noise it removes.
+const LIFT_SUPPORT: f64 = 1e-12;
+
+/// The slab `Gamma_T[., ., r, u]` (`t x t`) of the spin-summed density over `T = frozen + active`
+/// (the frozen orbitals first: `gamma_ii = 2`, `Gamma_ijkl = 4 d_ik d_jl - 2 d_il d_jk`, the
+/// Coulomb (`2 gamma`) and exchange (`-gamma`) blocks between a frozen orbital and the active
+/// density `one`, and the active density's Hermitian part `(Gamma_pqru + conj Gamma_rupq)/2` of
+/// `two`) for the last two indices `r`, `u`, written one slab at a time so the `t^4` array is
+/// never held.
+struct Slabs<'a> {
+    frozen: usize,
+    active: usize,
+    one: &'a [C64],
+    two: &'a [C64],
+}
+
+impl Slabs<'_> {
+    fn fill(&self, r: usize, u: usize, slab: &mut Matrix) {
+        let (f, m) = (self.frozen, self.active);
+        let double = C64::new(2., 0.);
+        slab.fill(C64::default());
+        if r < f && u < f {
+            slab[(r, u)] += C64::new(4., 0.);
+            slab[(u, r)] -= double;
+        }
+        for p in 0..m {
+            if r < f && u >= f {
+                let v = self.one[p * m + (u - f)];
+                slab[(r, f + p)] += v * double;
+                slab[(f + p, r)] -= v;
+            }
+            if r >= f && u < f {
+                let v = self.one[p * m + (r - f)];
+                slab[(f + p, u)] += v * double;
+                slab[(u, f + p)] -= v;
+            }
+        }
+        if r >= f && u >= f {
+            let (r, u) = (r - f, u - f);
+            for p in 0..m {
+                for q in 0..m {
+                    slab[(f + p, f + q)] = 0.5
+                        * (self.two[((p * m + q) * m + r) * m + u]
+                            + self.two[((r * m + u) * m + p) * m + q].conj());
+                }
+            }
+        }
+    }
+}
+
+/// The state's densities of a Bloch model in the real canonical orbitals of the reference, over
+/// the canonical orbitals the model's Bloch orbitals have weight on (`s` of the `m_full`:
+/// [`LIFT_SUPPORT`]), and the view of the reference that relaxes them: `gamma_ref`, `Gamma_ref`
+/// (`s x s`, `s^4`, row-major) and a canonical model whose active orbitals are those `s`. The
+/// density over the frozen and active Bloch orbitals (`t = frozen + active` of them) is rotated
+/// by the `s x t` block of the Bloch orbitals in the canonical frame in two sweeps of `t x t`
+/// slabs, the bra pair (`s^2 t^2` complex numbers) and then the ket pair, which is written as the
+/// real density after its imaginary part is checked: the `t^4` density is never held, and no
+/// `m_full^4` array exists unless the model spans the whole orbital space.
 fn lift_bloch_rdms(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
@@ -224,37 +309,11 @@ fn lift_bloch_rdms(
     m: usize,
     t1: &[C64],
     t2: &[C64],
-) -> Result<(Vec<f64>, Vec<f64>, Model)> {
+) -> Result<(Vec<f64>, Buffer<f64>, Model)> {
+    let ctx = &integrals.context;
     let m_full = integrals.m();
     let f = model.frozen_indices.len();
     let t = f + m;
-    let mut one_t = vec![C64::default(); t * t];
-    let mut two_t = vec![C64::default(); t * t * t * t];
-    let at_t = |p: usize, q: usize, r: usize, s: usize| ((p * t + q) * t + r) * t + s;
-    for i in 0..f {
-        one_t[i * t + i] = C64::new(2., 0.);
-        for j in 0..f {
-            two_t[at_t(i, j, i, j)] += C64::new(4., 0.);
-            two_t[at_t(i, j, j, i)] -= C64::new(2., 0.);
-        }
-    }
-    for p in 0..m {
-        for q in 0..m {
-            let v = t1[p * m + q];
-            one_t[(f + p) * t + (f + q)] = v;
-            for i in 0..f {
-                two_t[at_t(i, f + p, i, f + q)] += v * C64::new(2., 0.);
-                two_t[at_t(f + p, i, f + q, i)] += v * C64::new(2., 0.);
-                two_t[at_t(i, f + p, f + q, i)] -= v;
-                two_t[at_t(f + p, i, i, f + q)] -= v;
-            }
-            for r in 0..m {
-                for s in 0..m {
-                    two_t[at_t(f + p, f + q, f + r, f + s)] = t2[((p * m + q) * m + r) * m + s];
-                }
-            }
-        }
-    }
     let t_indices: Vec<usize> = model
         .frozen_indices
         .iter()
@@ -265,42 +324,159 @@ fn lift_bloch_rdms(
         return Err(invalid("Bloch orbital indices out of range for gradient"));
     }
     let c_sel = Matrix::from_fn(m_full, t, |r, c| c_bloch[(r, t_indices[c])]);
-    let rt = reference.model_orbitals.adjoint() * c_sel;
-    let gamma_t = Matrix::from_row_slice(t, t, &one_t);
-    let gamma_ref = rt.conjugate() * gamma_t * rt.transpose();
-    let mut current = two_t;
-    let mut shape = [t; 4];
-    for axis in 0..4 {
-        let old = shape;
-        shape[axis] = m_full;
-        let mut next = vec![C64::default(); shape.iter().product()];
-        for (flat, out) in next.iter_mut().enumerate() {
-            let mut idx = [0usize; 4];
-            let mut rest = flat;
-            for a in (0..4).rev() {
-                idx[a] = rest % shape[a];
-                rest /= shape[a];
-            }
-            let target = idx[axis];
-            let mut acc = C64::default();
-            for source in 0..t {
-                idx[axis] = source;
-                let o_flat = ((idx[0] * old[1] + idx[1]) * old[2] + idx[2]) * old[3] + idx[3];
-                let factor = if axis < 2 {
-                    rt[(target, source)].conj()
-                } else {
-                    rt[(target, source)]
-                };
-                acc += factor * current[o_flat];
-            }
-            *out = acc;
+    let lifted = reference.model_orbitals.adjoint() * c_sel;
+    let norms: Vec<f64> = (0..m_full).map(|r| lifted.row(r).norm()).collect();
+    let largest = norms.iter().fold(0f64, |a, &v| a.max(v));
+    let support: Vec<usize> = (0..m_full)
+        .filter(|&r| norms[r] > LIFT_SUPPORT * largest)
+        .collect();
+    let s = support.len();
+    let rt = Matrix::from_fn(s, t, |a, p| lifted[(support[a], p)]);
+    let mut one_t = vec![C64::default(); t * t];
+    for i in 0..f {
+        one_t[i * t + i] = C64::new(2., 0.);
+    }
+    for p in 0..m {
+        for q in 0..m {
+            one_t[(f + p) * t + (f + q)] = t1[p * m + q];
         }
-        current = next;
+    }
+    let gamma_ref = rt.conjugate() * Matrix::from_row_slice(t, t, &one_t) * rt.transpose();
+    let slabs = Slabs {
+        frozen: f,
+        active: m,
+        one: t1,
+        two: t2,
+    };
+    let bra = rt.conjugate();
+    let bra_transposed = bra.transpose();
+    let ket_transposed = rt.transpose();
+    // `Y[(a, b), (r, u)] = sum_pq conj rt[a, p] conj rt[b, q] Gamma_T[p, q, r, u]`.
+    let mut y = ctx.allocate::<C64>(product(&[s, s, t, t])?)?;
+    let mut slab = Matrix::zeros(t, t);
+    for r in 0..t {
+        for u in 0..t {
+            slabs.fill(r, u, &mut slab);
+            let rotated = &bra * &slab * &bra_transposed;
+            for a in 0..s {
+                for b in 0..s {
+                    y.as_mut_slice()[(a * s + b) * t * t + r * t + u] = rotated[(a, b)];
+                }
+            }
+        }
+    }
+    // `Gamma_ref[a, b, c, d] = sum_ru rt[c, r] rt[d, u] Y[(a, b), (r, u)]`, real.
+    let mut two = ctx.allocate::<f64>(product(&[s, s, s, s])?)?;
+    let (mut scale, mut imaginary) = (1f64, 0f64);
+    for ab in 0..s * s {
+        let block = Matrix::from_row_slice(t, t, &y.as_slice()[ab * t * t..(ab + 1) * t * t]);
+        let rotated = &rt * block * &ket_transposed;
+        for c in 0..s {
+            for d in 0..s {
+                let value = rotated[(c, d)];
+                scale = scale.max(value.norm());
+                imaginary = imaginary.max(value.im.abs());
+                two.as_mut_slice()[(ab * s + c) * s + d] = value.re;
+            }
+        }
+    }
+    if imaginary > 1e-10 * scale {
+        return Err(invalid(
+            "the analytic variational force needs real two-body Bloch densities",
+        ));
     }
     let one = real(gamma_ref.transpose().as_slice(), "one-body Bloch densities")?;
-    let two = real(&current, "two-body Bloch densities")?;
-    let canonical = Model::canonical_view(&integrals.context, m_full, reference.particles)?;
+    let mut canonical = Model::canonical_view(ctx, m_full, reference.particles)?;
+    canonical.orbital_indices = support;
     Ok((one, two, canonical))
+}
+
+/// What a route that contracts several densities of one model at one geometry keeps between them:
+/// the pair-side contraction of a truncated double-factorized model ([`PreparedPairAction`]) and
+/// the grid and PAW part of the fixed-density gradient ([`PreparedFixedDensity`]).
+#[derive(Default)]
+struct PreparedForce {
+    pair: Option<PreparedPairAction>,
+    grid: Option<PreparedFixedDensity>,
+}
+
+/// The explicit derivative (three per atom, Hartree per Bohr) of relaxed densities at fixed
+/// raw-atomic-orbital coefficients: the fixed-density gradient of `relaxed.densities` and, for a
+/// truncated double-factorized model, the pivot-side derivative of its truncated leaves
+/// ([`VariationalDensities::factorized`], taken out of `relaxed`) with the Lowdin-frame term of
+/// the pivot functions joined to the energy-weighted density first. The one contraction of the
+/// state-vector, subspace and device routes.
+///
+/// `prepared` is what the contraction takes from the model and the geometry alone ([`PreparedForce`]):
+/// a route that contracts several densities of one model (the device force) keeps it across calls
+/// and the first call that needs a part builds it; the routes that contract one density pass an
+/// empty one.
+fn explicit_gradient(
+    integrals: &MolecularIntegrals,
+    relaxed: &mut variational_gradient::VariationalDensities,
+    prepared: &mut PreparedForce,
+) -> Result<super::forces::Gradient> {
+    let truncated = match relaxed.factorized.take() {
+        Some(action) => {
+            if prepared.pair.is_none() {
+                prepared.pair = Some(integrals.prepare_pair_action(&action)?);
+            }
+            prepared
+                .pair
+                .as_ref()
+                .map(|held| integrals.pair_action_gradient_prepared(held, &action))
+                .transpose()?
+        }
+        None => None,
+    };
+    if let Some((_, frame)) = &truncated {
+        relaxed.densities.weighted -= (frame + frame.transpose()) * 0.5;
+    }
+    let grid = match prepared.grid.take() {
+        Some(held) => held,
+        None => integrals.prepare_fixed_density()?,
+    };
+    let mut analytic = integrals.fixed_density_gradient_prepared(&grid, &relaxed.densities)?;
+    prepared.grid = Some(grid);
+    if let Some(density) = &relaxed.spin_orbit {
+        let setup = integrals
+            .paw_setup
+            .as_ref()
+            .ok_or_else(|| invalid("the analytic variational force needs a PAW-LCAO setup"))?;
+        let values: Vec<f64> = setup
+            .spin_orbit_gradient(&integrals.context, integrals.geometry.positions(), density)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut buffer = integrals.context.allocate::<f64>(values.len())?;
+        for ((total, kept), value) in analytic
+            .total
+            .as_mut_slice()
+            .iter_mut()
+            .zip(buffer.as_mut_slice())
+            .zip(&values)
+        {
+            *total += value;
+            *kept = *value;
+        }
+        analytic.terms.push(("spin_orbit/projections", buffer));
+    }
+    if let Some((explicit, _)) = &truncated {
+        for (total, extra) in analytic.total.as_mut_slice().iter_mut().zip(explicit) {
+            *total += extra;
+        }
+    }
+    Ok(analytic)
+}
+
+/// The explicit derivative (three per atom, Hartree per Bohr) of relaxed densities of one density
+/// at one geometry: [`explicit_gradient`] with nothing prepared before.
+pub fn relaxed_gradient(
+    integrals: &MolecularIntegrals,
+    relaxed: &mut variational_gradient::VariationalDensities,
+) -> Result<Vec<f64>> {
+    let analytic = explicit_gradient(integrals, relaxed, &mut PreparedForce::default())?;
+    Ok(analytic.total.as_slice().to_vec())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -321,33 +497,44 @@ fn finish_analytic_gradient(
     let h1: Vec<C64> = (0..m * m)
         .map(|k| 0.5 * (t1[k] + t1[(k % m) * m + k / m].conj()))
         .collect();
-    let h2: Vec<C64> = (0..m.pow(4))
-        .map(|k| {
-            let (p, q, r, s) = (k / (m * m * m), (k / (m * m)) % m, (k / m) % m, k % m);
-            0.5 * (t2[k] + t2[((r * m + s) * m + p) * m + q].conj())
-        })
-        .collect();
-    let (relaxed, _canonical) = if let Some(c_bloch) = &model.bloch_orbitals {
+    // The Hermitian part of the two-body density, `(Gamma_pqrs + conj Gamma_rspq)/2`.
+    let hermitian_two = || -> Vec<C64> {
+        (0..m.pow(4))
+            .map(|k| {
+                let (p, q, r, s) = (k / (m * m * m), (k / (m * m)) % m, (k / m) % m, k % m);
+                0.5 * (t2[k] + t2[((r * m + s) * m + p) * m + q].conj())
+            })
+            .collect()
+    };
+    let mut relaxed = if model.spinor {
+        variational_gradient::relaxed_spinor_densities(
+            integrals,
+            reference,
+            model,
+            &h1,
+            &hermitian_two(),
+        )?
+    } else if let Some(c_bloch) = &model.bloch_orbitals {
         let (one, two, canonical) =
-            lift_bloch_rdms(integrals, reference, model, c_bloch, m, &h1, &h2)?;
-        (
-            variational_gradient::relaxed_densities(integrals, reference, &canonical, &one, &two)?,
-            Some(canonical),
-        )
+            lift_bloch_rdms(integrals, reference, model, c_bloch, m, &h1, t2)?;
+        variational_gradient::relaxed_densities(
+            integrals,
+            reference,
+            &canonical,
+            &one,
+            two.as_slice(),
+        )?
     } else {
         let one = real(&h1, "one-body density matrices")?;
-        let two = real(&h2, "two-body density matrices")?;
-        (
-            variational_gradient::relaxed_densities(integrals, reference, model, &one, &two)?,
-            None,
-        )
+        let two = real(&hermitian_two(), "two-body density matrices")?;
+        variational_gradient::relaxed_densities(integrals, reference, model, &one, &two)?
     };
     if (relaxed.energy - expected).abs() > 1e-7 {
         return Err(invalid(
             "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian energy",
         ));
     }
-    let analytic = integrals.fixed_density_gradient(&relaxed.densities)?;
+    let analytic = explicit_gradient(integrals, &mut relaxed, &mut PreparedForce::default())?;
     let size = 3 * integrals.geometry.numbers().len();
     let _workspace = ctx.reserve(product(&[size, size + 8, 16])?)?;
     let projector = if internal {
@@ -381,6 +568,8 @@ fn finish_analytic_gradient(
         reference_stationarity: relaxed.stationarity,
         cphf_residual: relaxed.cphf_residual,
         forms: relaxed.densities.two.len(),
+        polish: None,
+        polish_skipped: None,
     })
 }
 
@@ -404,8 +593,29 @@ pub fn gradient(
             state,
             options.internal,
         )?;
-        let residual = options
-            .ansatz
+        // A loose stop is continued to a force-grade gradient first, and the force belongs to the
+        // polished state and its energy (`lagrangian::Polishing`).
+        let polished = match options.ansatz {
+            Some(ansatz) => Some(problem.polish_verdict(&ansatz, state, &options.lagrangian)?),
+            None => None,
+        };
+        let (polished, skipped) = match polished {
+            Some(Verdict::Polished(polished)) => (Some(polished), None),
+            Some(Verdict::Skipped(skip)) => (None, Some(skip)),
+            None => (None, None),
+        };
+        let (state, energy, ansatz) = match (&polished, options.ansatz) {
+            (Some(p), Some(ansatz)) => (
+                p.state.complex128()?,
+                p.energy,
+                Some(Ansatz {
+                    parameters: &p.parameters,
+                    ..ansatz
+                }),
+            ),
+            (_, ansatz) => (state, energy, ansatz),
+        };
+        let residual = ansatz
             .map(|ansatz| problem.lagrangian(&ansatz, state, &options.lagrangian))
             .transpose()?;
         // E - z . g in one pass: with psi' the exact tangent along z (psi± = psi ± s psi'), the
@@ -428,7 +638,24 @@ pub fn gradient(
             _ => (None, energy),
         };
         let ket = chi.as_ref().map_or(state, |c| c.as_slice());
-        let rdm = properties::spatial_transition_rdms(ctx, &problem.encoding, basis, state, ket)?;
+        // A spinor model's modes are not spin-blocked: the densities are over its `2m` spinors.
+        let (rdm_modes, rdm_one, rdm_two) = if model.spinor {
+            let rdm = properties::spin_orbital_transition_rdms(
+                ctx,
+                &problem.encoding,
+                basis,
+                state,
+                ket,
+            )?;
+            let two = rdm
+                .two
+                .ok_or_else(|| invalid("the spinor transition densities have no two-body part"))?;
+            (problem.encoding.modes, rdm.one, two)
+        } else {
+            let rdm =
+                properties::spatial_transition_rdms(ctx, &problem.encoding, basis, state, ket)?;
+            (rdm.m, rdm.one, rdm.two)
+        };
         drop(chi);
         let stationarity = match &residual {
             None => Stationarity::Assumed,
@@ -441,7 +668,7 @@ pub fn gradient(
                 solve: z.solve.clone(),
             },
         };
-        finish_analytic_gradient(
+        let mut out = finish_analytic_gradient(
             integrals,
             reference,
             model,
@@ -449,12 +676,27 @@ pub fn gradient(
             options.internal,
             energy,
             expected,
-            rdm.m,
-            rdm.one.as_slice(),
-            rdm.two.as_slice(),
+            rdm_modes,
+            rdm_one.as_slice(),
+            rdm_two.as_slice(),
             stationarity,
-        )
+        )?;
+        out.polish = polished.map(|p| p.report);
+        out.polish_skipped = skipped;
+        Ok(out)
     })
+}
+
+/// The refusal of the routes that read spin-summed spatial densities, for a spinor model.
+fn require_collinear_model(model: &Model, route: &str) -> Result<()> {
+    if model.spinor {
+        return Err(crate::Error::Unsupported(format!(
+            "{route} is not available on a spinor model: its densities are over spinors, not \
+             spin-summed spatial orbitals (only the single-state variational force runs on a \
+             spinor reference)"
+        )));
+    }
+    Ok(())
 }
 
 /// The analytic nuclear gradient (Hartree per Bohr) of any Rayleigh–Ritz eigenstate
@@ -468,6 +710,7 @@ pub fn subspace_gradient(
     eigenstate: &[C64],
     options: &SubspaceOptions<'_>,
 ) -> Result<Gradient> {
+    require_collinear_model(model, "the subspace variational force")?;
     integrals.context.run(|| {
         let ctx = &integrals.context;
         let (supercell, basis, energy) = validate_response_setup(
@@ -478,6 +721,33 @@ pub fn subspace_gradient(
             eigenstate,
             options.internal,
         )?;
+        // A loose stop of the ensemble is continued to a force-grade ensemble gradient first, and
+        // the force belongs to the polished root and its energy (`lagrangian::Polishing`).
+        let polished = match options.ansatz {
+            Some(ansatz) => Some(problem.subspace_polish_verdict(
+                &ansatz,
+                options.weights,
+                eigenstate,
+                &options.lagrangian,
+            )?),
+            None => None,
+        };
+        let (polished, skipped) = match polished {
+            Some(Verdict::Polished(polished)) => (Some(polished), None),
+            Some(Verdict::Skipped(skip)) => (None, Some(skip)),
+            None => (None, None),
+        };
+        let (eigenstate, energy, ansatz) = match (&polished, options.ansatz) {
+            (Some(p), Some(ansatz)) => (
+                p.state.complex128()?,
+                p.energy,
+                Some(Ansatz {
+                    parameters: &p.parameters,
+                    ..ansatz
+                }),
+            ),
+            (_, ansatz) => (eigenstate, energy, ansatz),
+        };
         let rdm = properties::spatial_transition_rdms(
             ctx,
             &problem.encoding,
@@ -489,8 +759,7 @@ pub fn subspace_gradient(
         let mut t1 = rdm.one.as_slice().to_vec();
         let mut t2 = rdm.two.as_slice().to_vec();
         drop(rdm);
-        let residual = options
-            .ansatz
+        let residual = ansatz
             .map(|ansatz| {
                 problem.subspace_lagrangian(
                     &ansatz,
@@ -550,7 +819,7 @@ pub fn subspace_gradient(
                 )
             }
         };
-        finish_analytic_gradient(
+        let mut out = finish_analytic_gradient(
             integrals,
             reference,
             model,
@@ -562,7 +831,10 @@ pub fn subspace_gradient(
             &t1,
             &t2,
             stationarity,
-        )
+        )?;
+        out.polish = polished.map(|p| p.report);
+        out.polish_skipped = skipped;
+        Ok(out)
     })
 }
 
@@ -623,10 +895,10 @@ pub fn device_gradient(
     correction: Option<&DeviceCorrection<'_>>,
     internal: bool,
 ) -> Result<DeviceGradient> {
-    model.require_dense_force("an analytic variational force")?;
+    require_collinear_model(model, "the device force")?;
     require_analytic_forces(integrals)?;
     let supercell = integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell;
-    model.require_gated_factorized_force(supercell)?;
+    model.require_factorized_force(supercell)?;
     if supercell {
         super::periodic::paw::require_gap(reference)?;
         if internal {
@@ -709,9 +981,11 @@ pub fn device_gradient(
                 None => values.to_vec(),
             }
         };
-        let force = |one: &[f64], two: &[f64]| -> Result<(Vec<f64>, variational_gradient::VariationalDensities)> {
-            let relaxed = variational_gradient::relaxed_densities(integrals, reference, model, one, two)?;
-            let g = integrals.fixed_density_gradient(&relaxed.densities)?;
+        // One model, one geometry, dozens of densities: the pair-side contraction is prepared once.
+        let mut prepared = PreparedForce::default();
+        let mut force = |one: &[f64], two: &[f64]| -> Result<(Vec<f64>, variational_gradient::VariationalDensities)> {
+            let mut relaxed = variational_gradient::relaxed_densities(integrals, reference, model, one, two)?;
+            let g = explicit_gradient(integrals, &mut relaxed, &mut prepared)?;
             let projected = if supercell {
                 super::periodic::paw::per_cell(integrals, g.total.as_slice())?
                     .as_slice()

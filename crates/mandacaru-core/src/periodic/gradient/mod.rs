@@ -77,7 +77,8 @@
 //! full `2M x 2M` density of the frozen state, once per k-point, in [`pulay::contract`]
 //! (`Breakdown::spin_orbit_rows` / `spin_orbit_columns`). A provider without spin-orbit data
 //! raises `Unsupported`, never a zero term. [`gradient`] differentiates the spinor of every
-//! supported functional; DFT+U and float32 raise with their cause. The exact-exchange response of
+//! supported functional, with the +U operator of the [`Hubbard`] hook included (a hybrid with +U
+//! that this table leaves out raises with its cause, and so does float32). The exact-exchange response of
 //! a spinor is in the scalar frame of one spin block ([`exchange`]).
 pub mod core;
 pub mod electrostatic;

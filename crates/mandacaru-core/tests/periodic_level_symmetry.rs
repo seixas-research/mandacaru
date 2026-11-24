@@ -34,6 +34,7 @@ fn fcc_aluminum(grid: usize, mesh: usize) -> Cell {
         spin: false,
         moments: None,
         charge: None,
+        hubbard_u: None,
         mesh: ([mesh; 3], true),
     }
 }
@@ -61,6 +62,7 @@ fn wurtzite_aln(functional: &'static str, mesh: [usize; 3]) -> Cell {
         spin: false,
         moments: None,
         charge: None,
+        hubbard_u: None,
         mesh: (mesh, true),
     }
 }

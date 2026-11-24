@@ -88,15 +88,9 @@ impl MolecularIntegrals {
             let (_, k) = scf::jk(base, m, density);
             pieces.grid -= 0.5 * a * (density * &k).trace().re * spins;
             let real = density.map(|v| v.re);
-            for (index, (factor, weight)) in correction
-                .factors
-                .iter()
-                .zip(&correction.weights)
-                .enumerate()
-            {
-                let product = &real * factor;
-                let value = -0.5 * a * weight * (&product * &product).trace() * spins;
-                if index < screening.one_center_factors {
+            for (index, (weight, factor)) in correction.iter().enumerate() {
+                let value = -0.5 * a * weight * factor.trace_square(&real) * spins;
+                if index < correction.centered_count() {
                     pieces.one_center += value;
                 } else {
                     pieces.compensation += value;

@@ -13,7 +13,7 @@ do not carry.
 | --- | --- | --- | --- | --- | --- |
 | `rhf` | Restricted Hartree-Fock on the real-space grid | no | yes | no | Needs equal alpha and beta populations; an open-shell system raises `ValueError`. |
 | `uhf` | Unrestricted Hartree-Fock | no | yes | no | Spin populations come from the electron count and the initial magnetic moments. |
-| `ghf` | Generalized (complex spinor) Hartree-Fock | no | no | no | `get_forces()` raises `PropertyNotImplementedError`. |
+| `ghf` | Generalized (complex spinor) Hartree-Fock | no | yes | no | Analytic forces on a PAW-LCAO molecule, with or without a spin-orbit dataset; an all-electron basis raises `NotImplementedError` at `get_forces()`. |
 | `dft` | Kohn-Sham density functional theory | no | yes | yes | Functionals are `lda`, `pbe`, `r2scan`, `hse06`, `pbe+rvv10` and `r2scan+rvv10`. A geometry with a periodic axis runs the crystal solver (see below); `spin=True` or `unrestricted=True` separates the spin channels at equal populations. `hubbard_u=` adds the on-site DFT+U correction to a crystal or to a molecule on a PAW-LCAO basis, energy and analytic forces ([DFT+U](../guide/dft_u.md); [molecules](#dft-u-molecules)). |
 | `vqe` | Variational quantum eigensolver with a fixed ansatz | yes | yes | yes | UCCSD by default, or `ansatz={"name": "hva", ...}`. The only method with `energy_levels()`. On a crystal, see "Periodic" below. |
 | `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp` and `spin-orbit`. |
@@ -36,17 +36,26 @@ dynamics](#forces-available) owns the full list; the conditions per family:
 - PAW-LCAO RHF, UHF and Kohn-Sham (`lda`, `pbe`, `r2scan`, `hse06` and the rVV10
   pairings): the analytic gradient of the converged state, in Rust, with no
   displaced SCF ([PAW-LCAO forces](#forces-paw-lcao)). `precision="float32"` is
-  accepted. GHF and an unconverged state raise.
+  accepted. An unconverged state raises.
 - PAW-LCAO `dft` on a spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`):
   spinor Kohn-Sham with analytic forces in Rust for `lda`, `pbe`, `pbe+rvv10`,
-  `r2scan` and `hse06`. A molecule on such a dataset runs only `dft`: every other
-  method raises `NotImplementedError` ("a molecule with a spin-orbit dataset
-  needs method='dft' (spinor Kohn-Sham)"). Its stress raises
-  `PropertyNotImplementedError`, and `hubbard_u` raises.
+  `r2scan` and `hse06`. A molecule on such a dataset runs `dft`, `ghf` (spinor
+  Hartree-Fock, with analytic forces) and the quantum methods, which build
+  a complex generalized-orbital model from the spinor reference. `vqe`,
+  `adapt-vqe`, `vasqa` and `valsqa` run with the `"spin-orbit"` pool, which is their
+  default there (the pools that keep the spin of an excitation raise); the four
+  `subspace-*` methods raise `NotImplementedError`.
+  `rhf` and `uhf` raise `NotImplementedError` ("spin-collinear Hartree-Fock on a
+  spin-orbit dataset needs method='ghf', a variational solver, or 'dft'"). The
+  stress of a molecule raises `PropertyNotImplementedError`; `hubbard_u` takes
+  `dft` on such a dataset, forces included, and a hybrid (`hse06`) with it raises.
 - The quantum methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`): on a PAW-LCAO
   basis, an analytic force from the relaxed reduced density matrices of the
   variational state, with the orbital response and the Z-vector correction
-  ([forces of a VQE or ADAPT-VQE state](#forces-variational)). On a circuit device
+  ([forces of a VQE or ADAPT-VQE state](#forces-variational)); a
+  double-factorized `two_body` ([its force](#forces-factorized)), a `dlpno-mp2`
+  active space ([its force](#forces-dlpno)) and a basis with diffuse shells
+  ([their forces](#forces-diffuse)) have conditions of their own. On a circuit device
   (`execute_circuits=True`, `shots > 0`) `vqe` and `adapt-vqe` take the same force
   on the density matrices measured on the device, with a propagated statistical
   error; `vasqa` and `valsqa` have no force there. `precision="float32"` raises
@@ -63,7 +72,9 @@ orbitals with momentum-conserving excitations) or `"real-space"` (the real orbit
 supercell). On a PAW-LCAO supercell `get_forces()` is analytic; on an HAO or Gaussian basis it
 is a central finite difference of the energy per cell (`vasqa` and `valsqa` need `seed=`), and is
 refused when the active space splits an exactly degenerate orbital group. A UPAW-LCAO basis, and a
-PAW-LCAO supercell with a spin-orbit dataset, `hubbard_u` or `precision="float32"`, raise; the
+PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
+spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) is a spinor model on a generalized
+Hartree-Fock reference; it takes `crystal_orbitals="real-space"`, and its `get_forces()` raises. The
 `get_stress()` of a quantum method raises `NotImplementedError` for every basis (see
 [the crystal guide](../guide/bloch.md)). `subspace-vqe`, `subspace-adapt-vqe`, `rhf`,
 `uhf` and `ghf` raise on a crystal. `dft` forces and stress on a crystal are supported
@@ -75,9 +86,12 @@ or halved by time reversal; a magnetic spinor hybrid runs on the whole mesh or o
 reduced by its magnetic group (see `symmetry` in the `Mandacaru` docstring and
 [the DFT guide](../guide/dft.md)).
 `hubbard_u` is accepted for a crystal and for a molecule with `method="dft"` on a PAW-LCAO
-basis, with energy and analytic forces ([molecules](#dft-u-molecules)); a
-molecule with another method raises `ValueError`, and a screened hybrid or a spin-orbit dataset
-raises `NotImplementedError` (the full list is in [DFT+U](../guide/dft_u.md)).
+basis, with energy and analytic forces ([molecules](#dft-u-molecules)), and a crystal also has
+analytic stress; `xc="hse06"` takes it for a collinear molecule or crystal (SCF, forces and, for a
+crystal, stress: [the hybrid](#dft-u-hybrid-crystals)). A molecule with another method raises
+`ValueError`, and a spinor hybrid, `hubbard_response` on a hybrid, or `precision="float32"` raises
+(`NotImplementedError` for the first two, `ValueError` for the last; the full list is in
+[DFT+U](../guide/dft_u.md)).
 
 **Excited states.** `get_excitations()` is a post-SCF request on a converged `rhf` or
 `uhf` state or on a `dft` state with `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"`, with or
@@ -96,7 +110,7 @@ basis) makes `get_potential_energy()` and `get_forces()` those of one root
 
 **Real time.** `get_real_time()` is a post-SCF request on a converged molecule with `rhf`,
 `uhf` or a `dft` state with `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"` (with `hubbard_u=`
-where the ground state accepts it): it kicks the orbitals and propagates them, and the
+for the first three; `hse06` with it raises): it kicks the orbitals and propagates them, and the
 returned view holds the dipole trace and its spectra. An insulating crystal (`lda`, `pbe` or
 `r2scan`, with or without `hubbard_u`) is propagated in the velocity gauge, and
 `get_dielectric_function()` gives its frequency-domain response (it also takes a spinor

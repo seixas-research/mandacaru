@@ -1,10 +1,12 @@
 //! The Coulomb kernels of the variational gradient, contracted through the factors of the pair
 //! matrix: `(pq|rs) = sum_P w_P B^P_pq B^P_rs` (the Cholesky vectors of the energy calculation
-//! with weight 1, then the signed separable corrections). One `m x m` factor lives at a time and
-//! every quantity the gradient needs is accumulated from it, so nothing larger than the
-//! `m x m` matrices of one factor and the result itself exists: the dense `m^4` tensor of the
-//! canonical frame is never formed.
-use crate::molecular::integrals::{Eri, PairCorrection};
+//! with weight 1, then the signed separable corrections). One `m x m` Cholesky column lives at a
+//! time and every quantity the gradient needs is accumulated from it; the corrections' one-center
+//! leaves are applied in their factored form (an atom's `m x r` frame and a small core), so
+//! nothing larger than the `m x m` matrices of one column and the result itself exists: the dense
+//! `m^4` tensor of the canonical frame is never formed.
+use crate::molecular::integrals::Eri;
+use crate::molecular::pair_leaves::{PairCorrection, PairFactor};
 use crate::{Error, Result};
 use nalgebra::DMatrix;
 
@@ -45,14 +47,15 @@ impl<'a> Factors<'a> {
         self.m
     }
 
-    /// Calls `visit(w, B)` for every factor, one `m x m` symmetric matrix at a time.
-    pub fn for_each(&self, mut visit: impl FnMut(f64, &DMatrix<f64>)) {
+    /// Calls `visit(w, B)` for every factor: a Cholesky column as one transient `m x m` matrix, a
+    /// stored leaf as it is held.
+    pub fn for_each(&self, mut visit: impl FnMut(f64, PairFactor<'_>)) {
         for column in 0..self.count {
             let factor = self.base.factor(column);
-            visit(1., &factor);
+            visit(1., PairFactor::Dense(&factor));
         }
         if let Some(correction) = self.correction {
-            for (factor, &weight) in correction.factors.iter().zip(&correction.weights) {
+            for (weight, factor) in correction.iter() {
                 visit(weight, factor);
             }
         }
@@ -72,7 +75,7 @@ impl<'a> Factors<'a> {
             .collect();
         self.for_each(|weight, factor| {
             for (block, (left, right)) in blocks.iter_mut().zip(pairs) {
-                *block = left.tr_mul(&(factor * *right));
+                *block = factor.block(left, right);
             }
             visit(weight, &blocks);
         });
@@ -81,10 +84,9 @@ impl<'a> Factors<'a> {
     /// `J(d)_pq = sum_rs d_rs (pq|rs)` of a symmetric `d` (orthonormal basis).
     pub fn coulomb(&self, d: &DMatrix<f64>) -> DMatrix<f64> {
         let mut j = DMatrix::zeros(self.m, self.m);
-        let dt = d.transpose();
         self.for_each(|weight, factor| {
-            let charge = factor.component_mul(&dt).sum();
-            j += factor * (weight * charge);
+            let charge = factor.trace_with(d);
+            factor.add_scaled(&mut j, weight * charge);
         });
         j
     }

@@ -15,9 +15,9 @@
 //! * a result that carries a DFT+U report and a crystal that has no table (the snapshot saved
 //!   without it, the plain functional on reload) are refused by name, and so is the converse; a
 //!   snapshot without its `setup` block is refused naming the block;
-//! * the scope of the in-memory engine holds on the route: two spin channels, a spinor and a mesh
-//!   the space group reduces beyond time reversal are each refused by name by `forces` and by
-//!   `stress`.
+//! * the scope of the in-memory engine holds on the route: a spinor is refused by name by
+//!   `forces` and by `stress` (a spin-polarized crystal and a reduced mesh are gated in
+//!   `periodic_hubbard_hybrid_polarized.rs` and `periodic_hubbard_hybrid_reduced_mesh.rs`).
 //!
 //! Needs `MANDACARU_PAW_PATH`. Each test is run alone: `MANDACARU_PAW_PATH=... cargo test
 //! --profile release-test -p mandacaru-core --test periodic_hubbard_hybrid_response -- --ignored
@@ -32,9 +32,7 @@ use mandacaru_core::{
     },
     Context, Error,
 };
-use periodic_hubbard_hybrid_support::{
-    axial_cuh, build, build_on, context, skew_cuh, solve, tight, Mesh, CU_D,
-};
+use periodic_hubbard_hybrid_support::{build, context, skew_cuh, solve, tight, Mesh, CU_D};
 use serde_json::Value;
 
 /// Cu 3d, Liechtenstein, `U = 4 eV`, `J = 0.5 eV` (the form with a nonzero exchange).
@@ -290,17 +288,6 @@ fn a_snapshot_without_its_table_or_its_setup_block_is_refused_by_name() {
             );
         }
     };
-    again.spins = 2;
-    named(&again, "two spin channels");
-    again.spins = 1;
     again.spinor = true;
     named(&again, "spinor");
-    // A mesh the space group reduces beyond time reversal: the axial cell on PBE + U keeps C4v on
-    // a 2 x 2 x 1 mesh and its snapshot loads; with its functional edited to the hybrid it is
-    // refused by name.
-    let (_, axial) = build_on(&ctx, &axial_cuh(), "pbe", Some(CU_D), [2, 2, 1]);
-    let mut reduced = reload(&ctx, &snapshot(&axial, "axial"));
-    assert!(reduced.permutations.len() > 1 && reduced.points.len() > 1);
-    reduced.functional = "hse06".into();
-    named(&reduced, "beyond time reversal");
 }

@@ -269,13 +269,12 @@ pub fn term_energies(
         &corrections.dft.as_ref().unwrap().pairs
     };
     let ao_factors: Vec<DMatrix<f64>> = pairs
-        .factors
         .iter()
-        .map(|f| &half_overlap * f * &half_overlap)
+        .map(|(_, f)| f.block(&half_overlap, &half_overlap))
         .collect();
     let mut coulomb = 0.;
     let mut exchange = 0.;
-    for (factor, &weight) in ao_factors.iter().zip(&pairs.weights) {
+    for (factor, weight) in ao_factors.iter().zip(pairs.weights()) {
         let moment: f64 = ao.density.iter().map(|d| trace(d, factor)).sum::<f64>() * f;
         coulomb += 0.5 * weight * moment * moment;
         if hf {
@@ -344,8 +343,8 @@ pub fn term_energies(
             .screened_exchange(x, omega)
             .unwrap();
         let mut screened_pairs = 0.;
-        for (factor, &weight) in screened.pairs.factors.iter().zip(&screened.pairs.weights) {
-            let factor = &half_overlap * factor * &half_overlap;
+        for (weight, factor) in screened.pairs.iter() {
+            let factor = factor.block(&half_overlap, &half_overlap);
             screened_pairs -= 0.5
                 * f
                 * weight

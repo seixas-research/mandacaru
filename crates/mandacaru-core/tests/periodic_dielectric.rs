@@ -412,9 +412,14 @@ fn the_independent_tensor_is_the_real_time_spectrum() {
 #[test]
 #[ignore = "E2, recorded (not a gate): local fields against TD-Hartree (LiH) and the cRPA head (H2 chain); about 2 min"]
 fn the_static_limit_against_td_hartree_and_the_rpa_head() {
-    // The frequency RPA with local fields and the real-time TD-Hartree run treat the same
-    // Hartree kernel on different vector sets (|G| <= cutoff against the whole grid, and the PAW
-    // one-center Hartree terms only in the second); the cRPA head is the same polarizability at a
+    // The frequency RPA with local fields and the real-time TD-Hartree run are two models of one
+    // Hartree response, not one kernel on two vector sets: the frequency side sums |G| <= cutoff
+    // and adds the on-site remainder of the complete PAW augmentation to every pair density,
+    // while the real-time side sums the whole grid and propagates the functional the SCF
+    // minimizes, whose one-center terms are frozen at the reference atoms. They agree only with
+    // the remainder left out and the cutoff converged (`periodic_realtime_hubbard.rs`,
+    // `the_hubbard_kick_is_the_linear_response_tensor`, DECISIONS.md 2026-11-22), so the numbers
+    // printed here are recorded, not a gate. The cRPA head is the same polarizability at a
     // finite q = 0.02 along each axis, in the length form of the pair densities, so it differs
     // from the k . p head by the basis's length/velocity defect (R13: 1.022 against 1.187).
     let solved = solve(&lih("lda-sr"));

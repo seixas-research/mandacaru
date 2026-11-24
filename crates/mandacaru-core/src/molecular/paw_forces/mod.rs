@@ -34,6 +34,9 @@ use nalgebra::DMatrix;
 mod densities;
 mod frame;
 mod grid;
+mod spinor_hartree_fock;
+
+pub(crate) use densities::PreparedFixedDensity;
 
 /// The frozen description of a converged state that the force contraction consumes.
 pub(crate) struct Frozen {
@@ -48,7 +51,7 @@ pub(crate) struct Frozen {
     pub xc: Option<crate::models::xc::Xc>,
     pub orbitals: Vec<Occupied>,
     pub stationarity: f64,
-    /// Whether the contraction includes a hybrid's exact exchange of `orbitals`. A spinor state
+    /// Whether the contraction includes the exact exchange of `orbitals` (a hybrid's, or Hartree-Fock's pairs). A spinor state
     /// contracts its own ([`MolecularIntegrals::spinor_exchange_terms`]): its pseudo-orbitals
     /// carry the charge, not the exchange pairs.
     pub exact_exchange: bool,
@@ -177,7 +180,6 @@ impl MolecularIntegrals {
         let atoms = self.geometry.numbers().len();
         let _workspace = ctx.reserve(product(&[3 * atoms, 64])?)?;
         // The Fock matrices and grid potentials of the converged densities.
-        let mut poisson = Poisson::isolated(ctx, &self.grid)?;
         let (fock, valence, hartree, xc, reference) = if let Some(name) =
             state.functional.as_deref()
         {
@@ -193,6 +195,8 @@ impl MolecularIntegrals {
             let (core, fock) = self.hartree_fock_operators(&state.method, &state.densities)?;
             let energy = scf::energy(&state.densities, &fock, &core, &state.method);
             let valence = dft::grid_densities(self, &state.densities)?;
+            // Only Hartree-Fock solves here: a Kohn-Sham state's potentials come with its fields.
+            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
             let mut source = ctx.allocate::<C64>(n)?;
             let mut solved = ctx.allocate::<C64>(n)?;
             for k in 0..n {
@@ -237,7 +241,6 @@ impl MolecularIntegrals {
         let atoms = self.geometry.numbers().len();
         let hf = frozen.hf;
         let _workspace = ctx.reserve(product(&[3 * atoms, 64])?)?;
-        let mut poisson = Poisson::isolated(ctx, &self.grid)?;
         let Frozen {
             valence,
             hartree,
@@ -272,6 +275,7 @@ impl MolecularIntegrals {
             },
             hf,
             frozen_unrestricted,
+            exact_exchange,
         )?;
         let corrections = self
             .corrections
@@ -369,7 +373,10 @@ impl MolecularIntegrals {
                 grid::contract(self, occupied, points.as_slice(), action.as_slice()),
             )
         };
-        if hf {
+        if hf && exact_exchange {
+            // The solver exists only for the exact exchange of Hartree-Fock, once the grid
+            // potentials of the other terms are gone.
+            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
             contract_exchange(self, occupied, psi.as_slice(), &mut poisson, &mut action)?;
             terms.push(contract("exchange/basis", &action));
             let compensation = response.exchange_action()?;
@@ -493,13 +500,18 @@ impl MolecularIntegrals {
         let exchange = setup.spinor_hybrid(self, omega, fraction, &pseudo, psi.as_slice())?;
         drop(psi);
         let points = grid::points(self)?;
+        let full_range = omega == 0.;
         let mut terms = vec![
             (
-                "hybrid_grid/basis",
+                if full_range { "exchange/basis" } else { "hybrid_grid/basis" },
                 grid::contract(self, &pseudo, points.as_slice(), exchange.grid.as_slice()),
             ),
             (
-                "hybrid_pairs/compensation_basis",
+                if full_range {
+                    "pairs_exchange/compensation_basis"
+                } else {
+                    "hybrid_pairs/compensation_basis"
+                },
                 grid::contract(
                     self,
                     &pseudo,

@@ -1147,7 +1147,7 @@ fn the_hartree_fock_excited_state_gradient_follows_its_energy() {
 }
 
 #[test]
-#[ignore = "slow: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hartree_fock_excited_state_gradients_of_h3"]
+#[ignore = "slow (74 s with 3 threads, timed alone 2026-11-23): run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hartree_fock_excited_state_gradients_of_h3"]
 fn the_hartree_fock_excited_state_gradients_of_h3_follow_their_energies() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
@@ -2227,19 +2227,93 @@ fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
 }
 
 /// The noncollinear kernel of LDA and PBE (T8) against a Richardson central difference of the
-/// spinor Pauli-channel potentials themselves (`noncollinear::rotate` for LDA and
-/// `noncollinear::rotate_about_axis` for PBE, the collinear potentials of the frame densities,
-/// `noncollinear::unrotate`): on a magnetization that turns in space, and on an unpolarized state,
-/// where the energy depends on `|dm|` and the kernel is the collinear spin kernel along each
-/// axis: exact for LDA along any change and for PBE along a change whose magnetization keeps one
-/// direction and sign. On a magnetization that turns in space the PBE kernel is exact too, the
-/// response of the one spin axis (`du = R dS u`, the transverse term and the axis shift of
-/// `NoncollinearKernel`) included (RD3.17d); along a turning change from an unpolarized state the
-/// PBE difference is not linear in the change (the energy depends on `|dm|`), and that one row is
-/// printed, not gated.
+/// spinor Pauli-channel potentials themselves (`noncollinear_xc::evaluate`, the reduction layer
+/// of RD3.24): on a magnetization that turns in space, on a collinear one, and on an unpolarized
+/// state. The energy is analytic in `m` everywhere (a function of the polynomial invariants), so
+/// every row is a derivative, a turning change from an unpolarized reference included (RD3.24
+/// NC-2: with a spin axis or a local frame it was not, and that row was printed, not gated). Each
+/// row also checks that the potentials are the derivative of the layer's energy (`dE/dt` along
+/// the change against a Richardson difference of `E`).
 #[test]
 fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
-    use mandacaru_core::models::{noncollinear, xc};
+    noncollinear_kernel_gate(false);
+}
+
+/// The same rows for the semilocal part of HSE06 (RD3.24 NC-3), with the collinear HSE06 kernel on
+/// a collinear state of the same density as the control for the hole function's kink at `t = 1`.
+#[test]
+#[ignore = "slow: 159 s (measured 2026-11-24; the hole function's Hessians at every point of the unpolarized references); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact --nocapture the_noncollinear_hse06_kernel_is_the_derivative_of_the_spinor_potential"]
+fn the_noncollinear_hse06_kernel_is_the_derivative_of_the_spinor_potential() {
+    noncollinear_kernel_gate(true);
+}
+
+/// The potentials of the reduction layer on the grid do not depend on the workers (NC-3b): the
+/// points are independent and the energy is summed in point order, so one worker and three give the
+/// same bits, for a state that turns in space (the mixture), a collinear one and an unpolarized one
+/// (the corner), LDA, PBE and the semilocal part of HSE06.
+#[test]
+fn the_noncollinear_potentials_are_the_same_bits_on_one_worker_and_on_three() {
+    use mandacaru_core::models::noncollinear_xc;
+    let (serial, workers) = (
+        Context::new(Some(1), 256 << 20).unwrap(),
+        Context::new(Some(3), 256 << 20).unwrap(),
+    );
+    {
+        let geometry = Geometry::new(
+            vec![1],
+            vec![[3., 3., 3.]],
+            [[6., 0., 0.], [0., 6., 0.], [0., 0., 6.]],
+            [false; 3],
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        let grid = SpatialGrid::from_geometry(&geometry, [0.4; 3], false, false).unwrap();
+        let n = grid.index.points();
+        // more points than one block of the loop, so that the blocks are stored in order
+        assert!(n > 2048, "{n} points");
+        let mut turning = vec![0.; 4 * n];
+        let mut collinear = vec![0.; 4 * n];
+        let mut unpolarized = vec![0.; 4 * n];
+        for k in 0..n {
+            let r = grid.point(k);
+            let d2 = |c: [f64; 3]| -> f64 { (0..3).map(|a| (r[a] - c[a]).powi(2)).sum() };
+            let e =
+                0.3 * (-d2([3., 3., 3.]) / 1.2).exp() + 0.2 * (-d2([3.3, 2.8, 3.1]) / 1.0).exp();
+            let (theta, phi) = (0.6 + 0.3 * (r[0] - 3.), 0.4 * (r[1] - 3.) + 0.2 * r[2]);
+            for state in [&mut turning, &mut collinear, &mut unpolarized] {
+                state[k] = e + 1e-3;
+            }
+            turning[n + k] = 0.5 * e * theta.sin() * phi.cos();
+            turning[2 * n + k] = 0.5 * e * theta.sin() * phi.sin();
+            turning[3 * n + k] = 0.5 * e * theta.cos();
+            for a in 0..3 {
+                collinear[(a + 1) * n + k] = 0.5 * e * [1., 2., 2.][a] / 3.;
+            }
+        }
+        for name in ["lda", "pbe", "hse06"] {
+            for (label, fields) in [
+                ("turning", &turning),
+                ("collinear", &collinear),
+                ("unpolarized", &unpolarized),
+            ] {
+                let one = noncollinear_xc::evaluate(&serial, &grid, fields, name, false).unwrap();
+                let three =
+                    noncollinear_xc::evaluate(&workers, &grid, fields, name, false).unwrap();
+                assert_eq!(one.energy, three.energy, "{name} {label}: the energy");
+                assert_eq!(
+                    one.potentials.as_slice(),
+                    three.potentials.as_slice(),
+                    "{name} {label}: the potentials"
+                );
+            }
+        }
+    }
+    assert_eq!(serial.memory_used(), 0);
+    assert_eq!(workers.memory_used(), 0);
+}
+
+fn noncollinear_kernel_gate(hybrid: bool) {
+    use mandacaru_core::models::noncollinear_xc;
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
         let geometry = Geometry::new(
@@ -2258,31 +2332,11 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
             (-d2 / width).exp()
         };
         let potential = |name: &str, fields: &[f64]| -> Vec<f64> {
-            let rotated = if name == "lda" {
-                noncollinear::rotate(&ctx, n, fields, None).unwrap()
-            } else {
-                noncollinear::rotate_about_axis(&ctx, n, fields).unwrap()
-            };
-            let frame: Vec<f64> = rotated
-                .densities
+            noncollinear_xc::evaluate(&ctx, &grid, fields, name, false)
+                .unwrap()
+                .potentials
                 .as_slice()
-                .iter()
-                .map(|v| v.max(0.))
-                .collect();
-            let terms =
-                xc::evaluate_fields_relativistic(&ctx, &grid, &frame, None, None, name, false)
-                    .unwrap();
-            let (v, _) = noncollinear::unrotate(
-                &ctx,
-                n,
-                fields,
-                &rotated,
-                terms.potentials.as_slice(),
-                None,
-                None,
-            )
-            .unwrap();
-            v.as_slice().to_vec()
+                .to_vec()
         };
         let mut charge = vec![0.; n];
         let mut turning = vec![0.; 4 * n];
@@ -2317,32 +2371,112 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
                 fixed[(a + 1) * n + k] = amplitude * [1., 2., 2.][a] / 3.;
             }
         }
-        for (label, name, state, change, gated) in [
-            ("LDA turning", "lda", &turning, &general, true),
-            ("PBE turning", "pbe", &turning, &general, true),
-            (
-                "PBE collinear, general change",
-                "pbe",
-                &collinear,
-                &general,
-                true,
-            ),
-            ("LDA unpolarized", "lda", &unpolarized, &general, true),
-            (
-                "PBE unpolarized, one direction",
-                "pbe",
-                &unpolarized,
-                &fixed,
-                true,
-            ),
-            (
-                "PBE unpolarized, turning change",
-                "pbe",
-                &unpolarized,
-                &general,
-                false,
-            ),
-        ] {
+        let rows: Vec<(&str, &str, &Vec<f64>, &Vec<f64>)> = if hybrid {
+            vec![
+                ("HSE06 turning", "hse06", &turning, &general),
+                (
+                    "HSE06 collinear, general change",
+                    "hse06",
+                    &collinear,
+                    &general,
+                ),
+                (
+                    "HSE06 unpolarized, one direction",
+                    "hse06",
+                    &unpolarized,
+                    &fixed,
+                ),
+                (
+                    "HSE06 unpolarized, turning change",
+                    "hse06",
+                    &unpolarized,
+                    &general,
+                ),
+            ]
+        } else {
+            vec![
+                ("LDA turning", "lda", &turning, &general),
+                ("PBE turning", "pbe", &turning, &general),
+                ("PBE collinear, general change", "pbe", &collinear, &general),
+                ("LDA unpolarized", "lda", &unpolarized, &general),
+                (
+                    "PBE unpolarized, one direction",
+                    "pbe",
+                    &unpolarized,
+                    &fixed,
+                ),
+                (
+                    "PBE unpolarized, turning change",
+                    "pbe",
+                    &unpolarized,
+                    &general,
+                ),
+            ]
+        };
+        if hybrid {
+            // The control for the hole function's slope kink where a spin channel's reduced gradient
+            // crosses one: the same Richardson stencil on the collinear HSE06 kernel at a collinear
+            // state of the same charge and spin density (`n_up/dn = (n +- s) / 2`, `s` the length of
+            // the collinear magnetization), moved along the spin change of the first Pauli channel.
+            // Printed, not gated: a miss of the rows above that the control shares is the point
+            // function's, not the layer's.
+            let n_total = collinear[..n].to_vec();
+            let spin: Vec<f64> = (0..n)
+                .map(|k| {
+                    (1..4)
+                        .map(|a| collinear[a * n + k].powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .collect();
+            let densities = |t: f64| -> Vec<f64> {
+                (0..n)
+                    .map(|k| 0.5 * (n_total[k] + t * general[k] + spin[k] + t * general[n + k]))
+                    .chain((0..n).map(|k| {
+                        0.5 * (n_total[k] + t * general[k] - spin[k] - t * general[n + k])
+                    }))
+                    .collect()
+            };
+            let reference = densities(0.);
+            let kernel = Kernel::new(&ctx, &grid, &reference, "hse06", false).unwrap();
+            let mut scratch = kernel.scratch(&ctx).unwrap();
+            let spins: Vec<f64> = (0..n)
+                .map(|k| 0.5 * (general[k] + general[n + k]))
+                .chain((0..n).map(|k| 0.5 * (general[k] - general[n + k])))
+                .collect();
+            let mut analytic = vec![0.; 2 * n];
+            kernel
+                .apply(&grid, &spins, &mut analytic, &mut scratch)
+                .unwrap();
+            let potential = |t: f64| -> Vec<f64> {
+                mandacaru_core::models::xc::evaluate_fields_relativistic(
+                    &ctx,
+                    &grid,
+                    &densities(t),
+                    None,
+                    None,
+                    "hse06",
+                    false,
+                )
+                .unwrap()
+                .potentials
+                .as_slice()
+                .to_vec()
+            };
+            let central = |h: f64| -> Vec<f64> {
+                let (a, b) = (potential(h), potential(-h));
+                (0..2 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
+            };
+            let (coarse, fine) = (central(2e-3), central(1e-3));
+            let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
+            let worst = (0..2 * n)
+                .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
+                .fold(0f64, f64::max);
+            println!(
+                "control, the collinear HSE06 kernel on a collinear state: max |dv - FD| = {worst:.3e} of max |dv| = {scale:.3e}"
+            );
+        }
+        for (label, name, state, change) in rows {
             let kernel = NoncollinearKernel::new(&ctx, &grid, state, name, false).unwrap();
             let mut scratch = kernel.scratch(&ctx).unwrap();
             let mut analytic = vec![0.; 4 * n];
@@ -2362,36 +2496,37 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
                 (0..4 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
             };
             let (coarse, fine) = (central(2e-3), central(1e-3));
-            // The potential has no transverse part where `|m|` is at or below the floor
-            // (`noncollinear::NORM_FLOOR`), so a magnetization channel is compared only where the
-            // smaller step's `|m|` clears it by 1e3 at both ends.
-            let clear = |k: usize| {
-                let point = k % n;
-                k < n
-                    || [-1e-3, 1e-3].iter().all(|t| {
-                        (1..4)
-                            .map(|a| (state[a * n + point] + t * change[a * n + point]).powi(2))
-                            .sum::<f64>()
-                            .sqrt()
-                            > 1e3 * noncollinear::NORM_FLOOR
-                    })
-            };
             let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
             let worst = (0..4 * n)
-                .filter(|&k| clear(k))
                 .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
                 .fold(0f64, f64::max);
-            let skipped = (n..4 * n).filter(|&k| !clear(k)).count();
-            println!(
-                "{label}: max |dv - FD| = {worst:.3e} of max |dv| = {scale:.3e} ({skipped} of {} magnetization values below the floor)",
-                3 * n
+            println!("{label}: max |dv - FD| = {worst:.3e} of max |dv| = {scale:.3e}");
+            assert!(
+                scale > 0. && worst < 1e-6 * scale,
+                "{label}: {worst:.3e} of {scale:.3e}"
             );
-            if gated {
-                assert!(
-                    scale > 0. && worst < 1e-6 * scale,
-                    "{label}: {worst:.3e} of {scale:.3e}"
-                );
-            }
+            // The potentials are the derivative of the energy of the same layer: `dE/dt = dv sum
+            // v . change` against a Richardson central difference of `E(state + t change)` (the
+            // grid-level G2, with no sphere and no exact exchange in it).
+            let energy_at = |t: f64| -> f64 {
+                let fields: Vec<f64> = (0..4 * n).map(|k| state[k] + t * change[k]).collect();
+                noncollinear_xc::evaluate(&ctx, &grid, &fields, name, false)
+                    .unwrap()
+                    .energy
+            };
+            let at_state = potential(name, state);
+            let predicted =
+                grid.index.dv() * (0..4 * n).map(|k| at_state[k] * change[k]).sum::<f64>();
+            let difference = |h: f64| (energy_at(h) - energy_at(-h)) / (2. * h);
+            let measured = (4. * difference(1e-3) - difference(2e-3)) / 3.;
+            println!(
+                "{label}: dE/dt from the potentials {predicted:+.10e}, from the energy {measured:+.10e}, miss {:.2e}",
+                measured - predicted
+            );
+            assert!(
+                (measured - predicted).abs() < 1e-7 * (1. + predicted.abs()),
+                "{label}: the potentials are not the derivative of the energy: {predicted} against {measured}"
+            );
         }
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -2402,11 +2537,22 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
 /// charge: `d/ds K(f + s e) delta = [c(e + delta) - c(e - delta)] / 2` for a charge change `e`
 /// (the reference stays unpolarized) and a change `delta` whose magnetization turns, against
 /// Richardson differences of `apply` (LDA, PBE); and at magnetized references whose axis turns in
-/// space, one of them through a node of `m`, along a change `e` with magnetization (the turn of
-/// the local spin axis; LDA only, PBE's one spin axis does not turn with `e` in `second_change`:
-/// its second-order response is not derived, RD3.24 replaces the frame).
+/// space, one of them through a node of `m`, along a change `e` with magnetization, for LDA and
+/// PBE alike (the reduction layer of RD3.24 has no frame: the second change is the exact
+/// derivative of the kernel at every reference).
 #[test]
 fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
+    noncollinear_second_change_gate(&["lda", "pbe"]);
+}
+
+/// The same references and changes for the semilocal part of HSE06 (RD3.24 NC-3).
+#[test]
+#[ignore = "slow: 494 s (measured 2026-11-24, two pairs of steps; the Hessians of the hole function at every point of four kernels per row); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact --nocapture the_noncollinear_second_change_of_hse06_is_the_derivative_of_its_kernel"]
+fn the_noncollinear_second_change_of_hse06_is_the_derivative_of_its_kernel() {
+    noncollinear_second_change_gate(&["hse06"]);
+}
+
+fn noncollinear_second_change_gate(names: &[&str]) {
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
         let geometry = Geometry::new(
@@ -2469,7 +2615,7 @@ fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
             ("magnetized", &magnetized, &e_m, false),
             ("magnetized through a node", &node, &e_m, false),
         ] {
-            for name in ["lda", "pbe"] {
+            for &name in names {
                 let kernel = NoncollinearKernel::new(&ctx, &grid, reference, name, false).unwrap();
                 assert_eq!(kernel.unpolarized(), unpolarized);
                 let change = |x: &[f64], sign: f64| -> Vec<f64> {
@@ -2500,25 +2646,32 @@ fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
                     let (a, b) = (action(h), action(-h));
                     (0..4 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
                 };
-                let (coarse, fine) = (central(2e-3), central(1e-3));
-                let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
-                let channel = |c: usize| {
-                    (c * n..(c + 1) * n)
-                        .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
-                        .fold(0f64, f64::max)
+                // The Richardson pair of steps; a hybrid also takes a finer pair, and the gate is the
+                // finest one: its Gauss rule of the small regimes is not smooth in the state where
+                // the hole function's slope kink crosses a node, so a coarse step can straddle it.
+                let pairs: &[(f64, f64)] = if name == "hse06" {
+                    &[(2e-3, 1e-3), (2e-4, 1e-4)]
+                } else {
+                    &[(2e-3, 1e-3)]
                 };
-                let misses: Vec<f64> = (0..4).map(channel).collect();
-                println!(
-                    "{label} {name}: second change of {scale:.3e}, misses per channel {misses:?}"
-                );
-                // A gradient functional's magnetized reference is the spin axis held fixed: the
-                // axis turns with the reference along `e`, which `second_change` leaves out.
-                if unpolarized || name == "lda" {
-                    assert!(
-                        scale > 0. && misses.iter().all(|&w| w < 1e-6 * scale),
-                        "{label} {name}: {misses:?} of {scale:.3e}"
+                let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let mut misses = Vec::new();
+                for &(wide, narrow) in pairs {
+                    let (coarse, fine) = (central(wide), central(narrow));
+                    let channel = |c: usize| {
+                        (c * n..(c + 1) * n)
+                            .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
+                            .fold(0f64, f64::max)
+                    };
+                    misses = (0..4).map(channel).collect();
+                    println!(
+                        "{label} {name}: second change of {scale:.3e}, steps {wide:e} and {narrow:e}, misses per channel {misses:?}"
                     );
                 }
+                assert!(
+                    scale > 0. && misses.iter().all(|&w| w < 1e-6 * scale),
+                    "{label} {name}: {misses:?} of {scale:.3e}"
+                );
             }
         }
     }
@@ -3016,3 +3169,128 @@ fn casida_where_both_spins_flip_holds_the_spin_conserving_roots_at_displaced_geo
         );
     }
 }
+
+// The memory of the excited-state force: each test below is one half of the 1.3x rule, run
+// alone in a fresh process under `/usr/bin/time -l` on the test binary (not on `cargo`): the
+// `energy` half is the SCF and the excitation solve, the `force` half is `excited_state` (the same
+// solve and the analytic gradient of the root). Compare the two `maximum resident set size` lines
+// of a pair; run: `<binary> --ignored --exact <name>`.
+
+/// One memory case: the molecule, the reference method, the electrons of each spin and the request.
+type MemoryCase = (MolecularIntegrals, Method, [usize; 2], Request);
+
+/// The irregular H4 of the gates (Hartree-Fock: TDHF singlet; Kohn-Sham: LDA TDA singlet).
+fn memory_h4(ctx: &Context, hartree_fock: bool) -> MemoryCase {
+    let (method, approximation) = if hartree_fock {
+        (Method::Hf("rhf"), Approximation::Casida)
+    } else {
+        (Method::Ks("lda"), Approximation::TammDancoff)
+    };
+    (
+        integrals(ctx, &H4, "lda"),
+        method,
+        [2, 2],
+        request(Spin::Singlet, approximation),
+    )
+}
+
+/// The library's LiH of the gates (Hartree-Fock: TDHF triplet; Kohn-Sham: LDA TDA singlet).
+fn memory_lih(ctx: &Context, hartree_fock: bool) -> MemoryCase {
+    use paw_molecular_support::{analytic_shells, dataset, molecule};
+    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "Li"));
+    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
+    let (method, request) = if hartree_fock {
+        (
+            Method::Hf("rhf"),
+            request(Spin::Triplet, Approximation::Casida),
+        )
+    } else {
+        (
+            Method::Ks("lda"),
+            request(Spin::Singlet, Approximation::TammDancoff),
+        )
+    };
+    (
+        molecule(
+            ctx,
+            &[3, 1],
+            &[[0.1, -0.05, -1.5], [-0.05, 0.08, 1.52]],
+            12.,
+            0.5,
+            (vec![li, h], vec![0, 1], arrays),
+            "raw",
+            &analytic_shells(&[0, 1]),
+        ),
+        method,
+        [1, 1],
+        request,
+    )
+}
+
+fn excited_memory(system: fn(&Context, bool) -> MemoryCase, hartree_fock: bool, force: bool) {
+    let ctx = Context::new(Some(3), 1 << 30).unwrap();
+    {
+        let (base, method, particles, request) = system(&ctx, hartree_fock);
+        let state = solve(&base, method, particles);
+        // The root's energy and, for the force half, its gradient to every digit: the numbers a
+        // change of memory must leave as they were.
+        let (omega, gradient) = if force {
+            let excited = excited_state(&base, &state, &request, 0).unwrap();
+            (
+                excited.excitation,
+                excited.gradient.total.as_slice().to_vec(),
+            )
+        } else {
+            (
+                excitations(&base, &state, &request).unwrap().energies[0],
+                vec![],
+            )
+        };
+        println!(
+            "omega {omega:?} Ha, m {}, reserved peak {:.1} MB, gradient {gradient:?}",
+            base.m(),
+            ctx.memory_peak() as f64 / 1048576.
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+macro_rules! excited_memory_pair {
+    ($system:ident, $hartree_fock:expr, $energy:ident, $force:ident) => {
+        #[test]
+        #[ignore = "memory half: run alone under /usr/bin/time -l, see the comment above"]
+        fn $energy() {
+            excited_memory($system, $hartree_fock, false);
+        }
+        #[test]
+        #[ignore = "memory half: run alone under /usr/bin/time -l, see the comment above"]
+        fn $force() {
+            excited_memory($system, $hartree_fock, true);
+        }
+    };
+}
+excited_memory_pair!(
+    memory_h4,
+    true,
+    h4_hartree_fock_excitation_peak_rss,
+    h4_hartree_fock_excited_state_force_peak_rss
+);
+excited_memory_pair!(
+    memory_h4,
+    false,
+    h4_kohn_sham_excitation_peak_rss,
+    h4_kohn_sham_excited_state_force_peak_rss
+);
+excited_memory_pair!(
+    memory_lih,
+    true,
+    lih_hartree_fock_excitation_peak_rss,
+    lih_hartree_fock_excited_state_force_peak_rss
+);
+excited_memory_pair!(
+    memory_lih,
+    false,
+    lih_kohn_sham_excitation_peak_rss,
+    lih_kohn_sham_excited_state_force_peak_rss
+);

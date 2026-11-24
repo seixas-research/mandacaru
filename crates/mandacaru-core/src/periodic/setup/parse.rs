@@ -60,10 +60,24 @@ pub struct SetupInput {
     pub projector_basis: String,
 }
 
-/// Construct a [`PeriodicSetup`] from structured inputs and loaded datasets.
+/// Construct a [`PeriodicSetup`] from structured inputs and loaded datasets. Every initial moment
+/// points along `+z` (its sign is the moment's): [`create_setup_directed`] aims them.
 pub fn create_setup(
     ctx: &Context,
+    input: SetupInput,
+    datasets: Vec<Arc<PawDataset>>,
+) -> Result<PeriodicSetup> {
+    let directions = vec![[0., 0., 1.]; input.atoms.len()];
+    create_setup_directed(ctx, input, directions, datasets)
+}
+
+/// [`create_setup`] with the initial moment of atom `a` along the unit vector `directions[a]`
+/// (length `|moment|`): the start of a noncollinear spinor crystal. The magnetic group keeps the
+/// operations that map the moment vectors onto themselves ([`Symmetry::new_magnetic_spinor`]).
+pub fn create_setup_directed(
+    ctx: &Context,
     mut input: SetupInput,
+    directions: Vec<[f64; 3]>,
     datasets: Vec<Arc<PawDataset>>,
 ) -> Result<PeriodicSetup> {
     // The request as given, before the mesh is reduced: what `PeriodicSetup::with_geometry`
@@ -71,6 +85,15 @@ pub fn create_setup(
     let recipe = input.clone();
     if input.atoms.is_empty() {
         return Err(invalid("periodic setup needs at least one atom"));
+    }
+    if directions.len() != input.atoms.len()
+        || directions
+            .iter()
+            .any(|d| (d.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 1e-9)
+    {
+        return Err(invalid(
+            "one unit direction per atom is needed for the initial moments",
+        ));
     }
     if input.mesh.is_some() != input.kpoints_frac.is_empty() {
         return Err(invalid(
@@ -425,6 +448,15 @@ pub fn create_setup(
 
     // Symmetry operations
     let magnetic = input.atoms.iter().any(|a| a.moment != 0.);
+    if !input.spinor
+        && directions
+            .iter()
+            .any(|d| d[0].abs() > 1e-9 || d[1].abs() > 1e-9)
+    {
+        return Err(crate::Error::Unsupported(
+            "an initial moment off the z axis needs a spinor crystal (a spin-orbit dataset)".into(),
+        ));
+    }
     let spins = if input.spinor {
         1
     } else if input.spin || magnetic {
@@ -467,7 +499,22 @@ pub fn create_setup(
                 symprec: 1e-4,
                 max_l,
             };
-            Some(Symmetry::new_magnetic_spinor(&geom, &moments)?)
+            let vectors: Vec<[f64; 3]> = moments
+                .iter()
+                .zip(&directions)
+                .map(|(&m, d)| [m * d[0], m * d[1], m * d[2]])
+                .collect();
+            // Measured: with every Pauli component of the moments live, the magnetic group's SCF
+            // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997
+            // (`dev_plan/SOC_PLAN.md`, SOC-12); the cause is not found, so the case is refused.
+            if (0..3).all(|axis| vectors.iter().any(|v| v[axis].abs() > 1e-9)) {
+                return Err(crate::Error::Unsupported(
+                    "initial moments with all three components nonzero need symmetry=False: the \
+                     magnetic group of such a start converges to a different state"
+                        .into(),
+                ));
+            }
+            Some(Symmetry::new_magnetic_spinor(&geom, &vectors)?)
         } else {
             let mut keys: Vec<(u32, i64)> = Vec::new();
             let labels: Vec<u32> = atomic_numbers
@@ -535,18 +582,9 @@ pub fn create_setup(
         input.kpoints_frac = reduced.points.clone();
         input.weights = reduced.weights.clone();
     }
-    // A hybrid keeps its operations only when they reduce the mesh beyond time reversal, so
-    // `symmetry` is set exactly for a reduced mesh. A hybrid + U crystal outside the gated cases
-    // (spin-polarized or reduced mesh, spinor) is refused by name.
+    // A hybrid + U crystal outside the gated cases (a spinor) is refused by name.
     if input.hubbard_u.is_some() {
-        crate::models::hubbard_request::check_crystal_case(
-            &input.functional,
-            crate::models::hubbard_request::CrystalCase {
-                spinor: input.spinor,
-                spins,
-                reduced_mesh: hybrid && symmetry.is_some(),
-            },
-        )?;
+        crate::models::hubbard_request::check_crystal_case(&input.functional, input.spinor)?;
     }
 
     // Convert fractional k-points to Cartesian k-points: k = 2 pi (lattice^-1)^T f
@@ -705,6 +743,7 @@ pub fn create_setup(
         relativistic,
         spins,
         moments,
+        directions,
         spinor: input.spinor,
         time_reversal: input.spinor && !input.spin && !magnetic,
         spin_orbit_projectors,
@@ -720,6 +759,46 @@ pub fn create_setup(
 }
 
 /// Parse a JSON `"periodic-paw-input"` specification into [`SetupInput`].
+/// The initial moment of an atom request and the unit direction it points along. A number is a
+/// moment along `+z` (signed); a vector of three is a moment of its length along its direction, a
+/// vector along `z` being the number `m_z`.
+fn moment_of(value: Option<&Value>) -> Result<(f64, [f64; 3])> {
+    let bad = || invalid("atom moment must be finite: a number or a vector of three numbers");
+    let Some(value) = value else {
+        return Ok((0., [0., 0., 1.]));
+    };
+    if let Some(m) = value.as_f64() {
+        return if m.is_finite() {
+            Ok((m, [0., 0., 1.]))
+        } else {
+            Err(bad())
+        };
+    }
+    let mut vector = [0.; 3];
+    let entries = value.as_array().filter(|a| a.len() == 3).ok_or_else(bad)?;
+    for (to, entry) in vector.iter_mut().zip(entries) {
+        *to = entry.as_f64().filter(|x| x.is_finite()).ok_or_else(bad)?;
+    }
+    if vector[0] == 0. && vector[1] == 0. {
+        return Ok((vector[2], [0., 0., 1.]));
+    }
+    let length = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+    Ok((length, vector.map(|x| x / length)))
+}
+
+/// The unit direction of each atom's initial moment in a request (see [`create_setup_directed`]).
+pub fn parse_directions_json(v: &Value) -> Result<Vec<[f64; 3]>> {
+    v["atoms"]
+        .as_array()
+        .map(|atoms| {
+            atoms
+                .iter()
+                .map(|item| moment_of(item.get("moment")).map(|(_, direction)| direction))
+                .collect()
+        })
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
 pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
     if v.get("diffuse").is_some_and(|d| !d.is_null() && d != false) {
         return Err(invalid(
@@ -816,13 +895,7 @@ pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
                     .to_string(),
             };
             let fractional = triple(&item["fractional"], "atom fractional")?;
-            let moment = match item.get("moment") {
-                None => 0.,
-                Some(value) => value
-                    .as_f64()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| invalid("atom moment must be finite"))?,
-            };
+            let (moment, _) = moment_of(item.get("moment"))?;
             atoms.push(AtomSpec {
                 species,
                 symbol,

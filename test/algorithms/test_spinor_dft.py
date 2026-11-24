@@ -75,8 +75,9 @@ class TestMomentVectors:
             atoms.get_potential_energy()
         crystal = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[4, 4, 4], pbc=True)
         crystal.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [0.0] * 3])
-        with pytest.raises(NotImplementedError, match="a crystal takes collinear moments"):
-            Mandacaru(method="dft", atoms=crystal, basis=SZ, grid_spacing=0.4)
+        crystal.calc = Mandacaru(method="dft", basis=SZ, grid_spacing=0.4, trace=False)
+        with pytest.raises(NotImplementedError, match="spin-orbit dataset"):
+            crystal.get_potential_energy()
 
     def test_the_spinor_force_is_the_derivative_of_its_energy(self):
         moments = [[0.0, 0.5, 0.0], [0.0, 0.5, 0.0]]
@@ -156,9 +157,13 @@ class TestASpinOrbitCrystal:
         assert calc.get_number_of_spins() == 1
         # 8 spatial functions: 16 spinor bands of one electron each.
         assert calc.get_eigenvalues(kpt=0).shape == (16,)
-        # Point-group averaging is off for spinors, so the 2x2x2 Gamma mesh
-        # (all time-reversal-invariant points) keeps its eight points.
-        assert len(calc.get_ibz_k_points()) == 8
+        # A nonmagnetic spinor crystal keeps its whole space group (the charge carries no spin
+        # rotation) and time reversal, so the eight points of the 2x2x2 Gamma mesh (all of them
+        # time-reversal invariant) fall into the stars of Gamma (1), L (4) and X (3) of the fcc
+        # zone. The energy on the whole mesh (``symmetry=False``, eight points) is the same to
+        # 3e-14 Ha (measured on this cell, LDA, tolerance 1e-10).
+        assert len(calc.get_ibz_k_points()) == 3
+        assert calc.get_k_point_weights() == pytest.approx([0.125, 0.5, 0.375])
         for f in snapshot["occupations"][0]:
             assert np.max(f) <= 1.0 + 1e-12
             assert np.sum(f) == pytest.approx(8.0, abs=1e-8)
@@ -317,3 +322,101 @@ def test_bi2te3_spin_orbit_coupling_opens_band_gap():
     assert atoms.calc.result.scf.spin_orbit_energy * HARTREE_TO_EV < -0.5
     gamma = atoms.calc.get_eigenvalues(kpt=0)
     assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-10)
+
+
+def _h2_crystal(moments, symmetry):
+    """H2 stretched to 2 A along z in a cubic periodic box at Gamma, on ``lda-fr`` (two H atoms that
+    do not bind: the triplet stays magnetic). The point group is ``D4h``, so the magnetic group of
+    a moment along ``x`` or ``z`` is a proper subgroup of the space group."""
+    atoms = Atoms("H2", cell=[6.0] * 3, pbc=True, positions=[[3.0, 3.0, 2.0], [3.0, 3.0, 4.0]])
+    atoms.set_initial_magnetic_moments(moments)
+    atoms.calc = Mandacaru(
+        method="dft", xc="lda", paw_dataset="lda-fr", grid_spacing=0.45, trace=False,
+        basis={**SZ, "filter_cutoff": 200}, kpts={"size": (1, 1, 1), "gamma": True},
+        symmetry=symmetry, periodic_scf_options={"max_iterations": 200, "tolerance": 1e-9})
+    atoms.get_potential_energy()
+    return atoms
+
+
+class TestCrystalMomentVectors:
+    """One moment vector per atom starts a crystal on a spin-orbit dataset from a noncollinear
+    magnetization. The coupling of hydrogen is tiny, so the energy of the converged state does not
+    depend on the direction the start points along, whether the magnetic group is used or not
+    (``crates/mandacaru-core/tests/setup_symmetry_magnetic.rs`` counts the group itself)."""
+
+    @pytest.fixture(scope="class")
+    def along_z(self):
+        return _h2_crystal([1.0, 1.0], symmetry=False).get_potential_energy()
+
+    def test_all_three_components_with_the_magnetic_group_refuse_by_name(self):
+        with pytest.raises(NotImplementedError, match="symmetry=False"):
+            _h2_crystal([[1.0, 2.0, 2.0]] * 2, symmetry=True)
+
+    def test_a_vector_along_z_is_the_scalar_start(self, along_z):
+        atoms = _h2_crystal([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], symmetry=False)
+        assert atoms.get_potential_energy() == pytest.approx(along_z, abs=1e-9)
+
+    # The magnetic group of a direction with all three components nonzero is 2 or 4 operations;
+    # with it on, the converged state sits 1.7e-6 eV above (its moment 1.999997): so that
+    # case runs with `symmetry=False` only (open: the constrained state is not the collinear one).
+    @pytest.mark.parametrize(
+        ("direction", "symmetry"),
+        [([1.0, 0.0, 0.0], False), ([1.0, 0.0, 0.0], True), ([1.0, 1.0, 0.0], True),
+         ([0.3, 0.0, 1.0], True), ([1.0, 2.0, 2.0], False)],
+    )
+    def test_every_start_direction_reaches_the_same_state(self, along_z, direction, symmetry):
+        atoms = _h2_crystal([direction, direction], symmetry=symmetry)
+        snapshot = atoms.calc.result.snapshot()
+        assert snapshot["converged"] and snapshot["spinor"]
+        assert atoms.get_potential_energy() == pytest.approx(along_z, abs=1e-7)
+        assert snapshot["magnetic_moment"] == pytest.approx(2.0, abs=0.01)
+
+
+def _cuh(charge=0, moments=None, **options):
+    """CuH on ``lda-fr`` with a Cu 3d Hubbard shell at ``U = 0`` (the reference of the response)."""
+    atoms = Atoms("CuH", positions=[[4.0, 4.0, 3.25], [4.0, 4.0, 4.75]], cell=[8.0] * 3, pbc=False)
+    if moments is not None:
+        atoms.set_initial_magnetic_moments(moments)
+    atoms.calc = Mandacaru(
+        method="dft", xc="lda", paw_dataset="lda-fr", basis=SZ, grid_spacing=0.35,
+        hubbard_u={"Cu": {"l": "d", "U": 0.0}}, charge=charge, trace=False, **options)
+    atoms.get_potential_energy()
+    return atoms
+
+
+class TestSpinorMoleculeLinearResponse:
+    """A molecule on a spin-orbit dataset takes ``smearing=`` (Fermi-Dirac) and its
+    ``hubbard_response`` runs on the smeared spinor reference (the sum over states and the
+    magnetic case are gated in ``crates/mandacaru-core/tests/molecular_hubbard_response.rs``)."""
+
+    def test_the_response_runs_on_a_smeared_spinor_reference(self):
+        atoms = _cuh(smearing={"method": "fermi-dirac", "width": 0.01 * HARTREE_TO_EV})
+        snapshot = atoms.calc.native_reference.snapshot()
+        assert snapshot["method"] == "ghf" and snapshot["smearing_width"] == pytest.approx(0.01)
+        coarse = atoms.calc.hubbard_response(alphas=(0.05,))
+        fine = atoms.calc.hubbard_response(alphas=(0.025,))
+        assert coarse.channels == 1 and coarse.u_charge[0, 0] > 0.0
+        assert np.allclose(coarse.chi0, fine.chi0, rtol=2e-3)
+
+    def test_a_fractional_spinor_state_refuses_forces_by_name(self):
+        atoms = _cuh(smearing={"method": "fermi-dirac", "width": 0.3})
+        with pytest.raises(NotImplementedError, match="integer-occupation"):
+            atoms.get_forces()
+
+    def test_a_magnetic_cation_has_two_spin_channels_and_a_j(self):
+        # A Fermi-Dirac filling is time-reversal symmetric: the magnetic state is the noncollinear start's.
+        atoms = _cuh(charge=1, moments=[[0.36, 0.48, 0.8], [0.0] * 3])
+        resp = atoms.calc.hubbard_response(alphas=(0.05,))
+        assert resp.channels == 2 and resp.j_response is not None
+
+    def test_other_smearings_and_noncollinear_starts_refuse_by_name(self):
+        atoms = Atoms("CuH", positions=[[4.0, 4.0, 3.25], [4.0, 4.0, 4.75]], cell=[8.0] * 3)
+        atoms.calc = Mandacaru(method="dft", xc="lda", paw_dataset="lda-fr", basis=SZ, grid_spacing=0.35,
+                               smearing={"method": "gaussian", "width": 0.1}, trace=False)
+        with pytest.raises(NotImplementedError, match="Fermi-Dirac"):
+            atoms.get_potential_energy()
+        atoms.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [0.0] * 3])
+        atoms.calc = Mandacaru(method="dft", xc="lda", basis=SZ, grid_spacing=0.35, trace=False,
+                               smearing={"method": "fermi-dirac", "width": 0.1})
+        with pytest.raises(NotImplementedError, match="noncollinear start"):
+            atoms.get_potential_energy()

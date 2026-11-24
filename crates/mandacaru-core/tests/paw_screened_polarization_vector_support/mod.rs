@@ -1,9 +1,10 @@
-//! Shared by `paw_screened_polarization_vector*`: a toy species (two channels of two partial waves
-//! on a uniform grid), Pauli-component density matrices in its projector layout and an independent
-//! oracle of the non-collinear remainder. The oracle rebuilds the radial fields from the waves,
-//! applies the local-rotation prescription pointwise on the whole grid (or, given an axis `u`, the
-//! signed projection `u . m` of the magnetization on it) and calls the hole model directly: it
-//! shares no code with `Polarization::evaluate_vector` and `evaluate_vector_about_axis`.
+//! Shared by `paw_screened_polarization_vector*` and `paw_screened_polarization_gradient`: a toy
+//! species (two channels of two partial waves on a uniform grid), Pauli-component density matrices
+//! in its projector layout and two independent oracles of the non-collinear remainder. Both
+//! rebuild the radial fields from the waves and call the hole model directly: [`oracle`] applies
+//! the local-rotation prescription pointwise on the whole grid, [`oracle_gradient`] the closed
+//! form of the noncollinear gradient functional's mixture. They share no code with
+//! `Polarization::evaluate_vector` and `evaluate_vector_gradient`.
 #![allow(dead_code)]
 
 use mandacaru_core::{
@@ -207,17 +208,6 @@ pub struct Seen {
 
 /// `P` from the radial fields, all-electron minus smooth, on the whole grid, in the local frame.
 pub fn oracle(ctx: &Context, toy: &Toy, q: &Pauli, total: Total) -> Seen {
-    oracle_in(ctx, toy, q, total, None)
-}
-
-/// [`oracle`] in the frame of the one spin axis `axis` when given: `n_pm = (n_0 +- u . m) / 2`.
-pub fn oracle_in(
-    ctx: &Context,
-    toy: &Toy,
-    q: &Pauli,
-    total: Total,
-    axis: Option<[f64; 3]>,
-) -> Seen {
     let w = &toy.waves;
     let mut seen = Seen {
         energy: 0.,
@@ -252,10 +242,7 @@ pub fn oracle_in(
         }
         let nodes = n0.len();
         let mag: Vec<f64> = (0..nodes)
-            .map(|k| match axis {
-                Some(u) => u[0] * mx[k] + u[1] * my[k] + u[2] * mz[k],
-                None => (mx[k] * mx[k] + my[k] * my[k] + mz[k] * mz[k]).sqrt(),
-            })
+            .map(|k| (mx[k] * mx[k] + my[k] * my[k] + mz[k] * mz[k]).sqrt())
             .collect();
         let plus: Vec<f64> = (0..nodes)
             .map(|k| ((n0[k] + mag[k]) / 2.).max(0.))
@@ -297,4 +284,126 @@ pub fn oracle_in(
 pub fn derivative(toy: &Toy, q: &Pauli, dq: &Pauli, step: f64, f: &dyn Fn(&Pauli) -> f64) -> f64 {
     let at = |e: f64| f(&toy.shifted(q, dq, e));
     (-at(2. * step) + 8. * at(step) - 8. * at(-step) + at(-2. * step)) / (12. * step)
+}
+
+/// `P` of the molecule's noncollinear gradient functional from the radial fields, all-electron
+/// minus smooth, on the whole grid, written from the closed form of the mixture and sharing no code
+/// with the sphere's evaluation or the reduction layer: with `g = n_0'^2`, `C = sum_a m_a'^2`,
+/// `w_a = n_0' m_a'`, `mu = |m|`, `omega = |w|`, `kappa = w . m`, `c = kappa / (mu omega)`,
+///
+/// `f = sum_b (1 + b c) / 2 h_b`, `h_b = (F[2 n_+] + F[2 n_-]) / 2` with the spin gradients
+/// `4 s_uu = g + C + 2 b omega`, `4 s_dd = g + C - 2 b omega` (the spin-scaled pair has no
+/// `s_ud`), `n_pm = max((n_0 +- mu) / 2, 0)`, gradients zero where `n_+ + n_- <= 1e-10`; then
+/// `P = 4 pi int r^2 f dr - F[max(n_0, 0)]`. It is the generic-point form: it needs `mu` and
+/// `omega` away from zero. `axis` only counts the sign changes of the signed projection `axis . m`
+/// of the state (`Seen::sign_changes`).
+pub fn oracle_gradient(ctx: &Context, toy: &Toy, q: &Pauli, axis: [f64; 3]) -> Seen {
+    let w = &toy.waves;
+    let mut seen = Seen {
+        energy: 0.,
+        clamped: 0,
+        sign_changes: 0,
+    };
+    for (waves, sign) in [(&w.ae, 1.), (&w.ps, -1.)] {
+        let field = |a: usize| -> Vec<f64> {
+            (0..w.knots.len())
+                .map(|k| {
+                    let mut value = 0.;
+                    for (i, pi) in toy.projectors.iter().enumerate() {
+                        for (j, pj) in toy.projectors.iter().enumerate() {
+                            if pi.channel == pj.channel && pi.m == pj.m {
+                                value += q[a][(i, j)]
+                                    * waves[pi.channel][pi.radial][k]
+                                    * waves[pj.channel][pj.radial][k]
+                                    / (4. * PI);
+                            }
+                        }
+                    }
+                    value
+                })
+                .collect()
+        };
+        let mut n0 = field(0);
+        let m: [Vec<f64>; 3] = [field(1), field(2), field(3)];
+        if sign < 0. {
+            for (n, core) in n0.iter_mut().zip(&w.core) {
+                *n += core;
+            }
+        }
+        let nodes = n0.len();
+        let slope_n = gradient_first_edge(&w.knots, &n0).unwrap();
+        let slope_m: Vec<Vec<f64>> = m
+            .iter()
+            .map(|c| gradient_first_edge(&w.knots, c).unwrap())
+            .collect();
+        let pair = |rho: f64, sigma: f64| -> f64 {
+            exchange_hole_batch(ctx, &[rho, sigma.max(0.)], OMEGA)
+                .unwrap()
+                .as_slice()[0]
+        };
+        let mut density = vec![0.; nodes];
+        for k in 0..nodes {
+            let mu = (m[0][k].powi(2) + m[1][k].powi(2) + m[2][k].powi(2)).sqrt();
+            let (np, nm) = (((n0[k] + mu) / 2.).max(0.), ((n0[k] - mu) / 2.).max(0.));
+            let weighted = np + nm > 1e-10;
+            let g = if weighted { slope_n[k].powi(2) } else { 0. };
+            let c_tr = if weighted {
+                (0..3).map(|a| slope_m[a][k].powi(2)).sum::<f64>()
+            } else {
+                0.
+            };
+            let wv: Vec<f64> = (0..3)
+                .map(|a| {
+                    if weighted {
+                        slope_n[k] * slope_m[a][k]
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            let omega = wv.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let kappa: f64 = (0..3).map(|a| wv[a] * m[a][k]).sum();
+            let c = if mu * omega > 0. {
+                (kappa / (mu * omega)).clamp(-1., 1.)
+            } else {
+                0.
+            };
+            let branch = |b: f64| -> f64 {
+                0.5 * (pair(2. * np, g + c_tr + 2. * b * omega)
+                    + pair(2. * nm, g + c_tr - 2. * b * omega))
+            };
+            density[k] = (0.5 * (1. + c) * branch(1.) + 0.5 * (1. - c) * branch(-1.))
+                * 4.
+                * PI
+                * w.knots[k]
+                * w.knots[k];
+        }
+        let clamped_total: Vec<f64> = n0.iter().map(|v| v.max(0.)).collect();
+        let slope = gradient_first_edge(&w.knots, &clamped_total).unwrap();
+        let values: Vec<f64> = clamped_total
+            .iter()
+            .zip(&slope)
+            .flat_map(|(n, s)| [*n, s * s])
+            .collect();
+        let hole = exchange_hole_batch(ctx, &values, OMEGA).unwrap();
+        let total: Vec<f64> = (0..nodes)
+            .map(|k| hole.as_slice()[3 * k] * 4. * PI * w.knots[k] * w.knots[k])
+            .collect();
+        seen.energy += sign * (trapezoid(&w.knots, &density) - trapezoid(&w.knots, &total));
+        if sign > 0. {
+            let inside = w.knots.iter().take_while(|r| **r <= RADIUS).count();
+            seen.clamped = (0..inside)
+                .filter(|&k| {
+                    let mu = (m[0][k].powi(2) + m[1][k].powi(2) + m[2][k].powi(2)).sqrt();
+                    n0[k] - mu < 0.
+                })
+                .count();
+            let signed: Vec<f64> = (0..nodes)
+                .map(|k| axis[0] * m[0][k] + axis[1] * m[1][k] + axis[2] * m[2][k])
+                .filter(|v| v.abs() > 1e-10)
+                .collect();
+            seen.sign_changes = signed.windows(2).filter(|s| s[0] * s[1] < 0.).count();
+        }
+    }
+    seen
 }

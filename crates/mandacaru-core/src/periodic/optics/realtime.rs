@@ -28,8 +28,11 @@
 //! two adiabatic ramps) and the correction uses that.
 //!
 //! The kernels: the functional's own (`Adiabatic`), the exchange-correlation potential frozen at
-//! the ground state (`Hartree`: TD-Hartree, RPA with local fields), or the whole Hamiltonian frozen
-//! (`Independent`).
+//! the ground state (`Hartree`: TD-Hartree, the linear response of the functional the SCF
+//! minimizes, whose PAW one-center terms are frozen at the reference atoms; the frequency tensor
+//! of `optics::dielectric` is the random-phase approximation on the complete pair densities, with
+//! the on-site remainder, and the two agree only without that remainder,
+//! `periodic_realtime_hubbard.rs`), or the whole Hamiltonian frozen (`Independent`).
 //!
 //! **A meta-GGA reads the gauge-invariant `tau~ = tau - |j|^2 / (2 n)`** (owner decision Q19a,
 //! section 13.6.1; T6c-c): `j` is the current of the propagated Bloch orbitals, from their Bloch
@@ -47,7 +50,10 @@
 //! `formulation="moved"` or `kernel="hartree"`, `formulation="moved"` with a time-dependent `A`,
 //! metals and fractional occupations (Q25), a charged cell, float32, a mesh not closed under
 //! `-k`, and a snapshot without a setup recipe. DFT+U is not refused with `formulation="moved"`
-//! or `kernel="hartree"`; `periodic_realtime.rs` checks only the energy drift of those runs.
+//! or `kernel="hartree"`: `periodic_realtime_hubbard.rs` gates the Hartree run against the linear
+//! response of the pair densities of the self-consistent field (`dielectric_without_remainders`)
+//! and the moved run's first moment for its independence of the kick strength and, as a ratio to
+//! the fixed one, of U, besides the energy drift of `periodic_realtime.rs`.
 use super::{
     super::{
         bloch_mesh::{MeshIndex, Sampler},

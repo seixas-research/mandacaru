@@ -227,8 +227,9 @@ impl Request {
     }
 
     /// Refuses what a crystal's SCF does not take ([`Use::CrystalScf`]): a precision other than
-    /// float64 (unvalidated). A screened hybrid takes the +U layer here; the crystals of a hybrid
-    /// that the arm leaves out are refused by [`check_crystal_case`], which needs the crystal.
+    /// float64 (unvalidated). A screened hybrid takes the +U layer here; the one crystal of a
+    /// hybrid that the arm leaves out (a spinor) is refused by [`check_crystal_case`], which
+    /// needs the crystal.
     pub fn require_scope(&self, xc: &str, precision: &str) -> Result<()> {
         check_scope(xc, precision, Use::CrystalScf)
     }
@@ -350,43 +351,15 @@ pub fn check_scope(xc: &str, precision: &str, scope: Use) -> Result<()> {
     Ok(())
 }
 
-/// What a crystal is, as far as the scope of a hybrid + U crystal depends on it
-/// ([`check_crystal_case`]): the setup and the snapshot loader fill it from what each knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CrystalCase {
-    /// Two-component (spinor) bands.
-    pub spinor: bool,
-    /// Collinear spin channels: 2 for a spin-polarized or magnetic cell.
-    pub spins: usize,
-    /// The k mesh is reduced by space-group operations beyond time reversal (the whole mesh and
-    /// its time-reversal half are not).
-    pub reduced_mesh: bool,
-}
-
-/// Refuses the crystals the hybrid arms of [`Use::CrystalScf`], [`Use::CrystalForce`] and
-/// [`Use::CrystalStress`] leave out, by name: a spinor ([`Use::Spinor`]), two spin channels and a
-/// mesh reduced beyond time reversal. Call it after [`check_scope`] with one of those uses, for a
-/// calculation that carries a `hubbard_u` request; a semilocal functional has no such case.
-pub fn check_crystal_case(xc: &str, case: CrystalCase) -> Result<()> {
-    if !is_hybrid(xc) {
-        return Ok(());
-    }
-    if case.spinor {
+/// Refuses the crystal the hybrid arms of [`Use::CrystalScf`], [`Use::CrystalForce`] and
+/// [`Use::CrystalStress`] leave out, by name: a spinor ([`Use::Spinor`]). Every collinear crystal
+/// is in scope: one spin channel or two (a spin-polarized or antiferromagnetic cell), on the whole
+/// mesh, on its time-reversal half or on the mesh the space-group operations reduce. Call it after
+/// [`check_scope`] with one of those uses, for a calculation that carries a `hubbard_u` request; a
+/// semilocal functional has no such case.
+pub fn check_crystal_case(xc: &str, spinor: bool) -> Result<()> {
+    if spinor && is_hybrid(xc) {
         return Err(refuse_hybrid(xc, Use::Spinor.name()));
-    }
-    if case.spins != 1 {
-        return Err(refuse_hybrid(
-            xc,
-            "a crystal with two spin channels (a spin-polarized or antiferromagnetic cell): only \
-             the unpolarized crystal is gated",
-        ));
-    }
-    if case.reduced_mesh {
-        return Err(refuse_hybrid(
-            xc,
-            "a crystal whose k mesh the space-group operations reduce beyond time reversal \
-             (symmetry=False keeps the whole mesh or its time-reversal half)",
-        ));
     }
     Ok(())
 }

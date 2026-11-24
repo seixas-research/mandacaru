@@ -61,6 +61,11 @@ impl Remainders {
         }
         Ok(Self { atoms })
     }
+    /// No remainders: the pair densities of the self-consistent field, which has none
+    /// (`optics::dielectric::dielectric_without_remainders`).
+    pub(in crate::periodic) fn absent() -> Self {
+        Self { atoms: vec![] }
+    }
     /// For each atom with projectors: its columns and `E_ab(Q)` at `vectors`,
     /// `[(a * m + b) * vectors.len() + v]`.
     pub fn tables(&self, vectors: &[[f64; 3]]) -> Result<Vec<(&[usize], Vec<C64>)>> {

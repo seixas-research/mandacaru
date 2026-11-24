@@ -1,9 +1,7 @@
 //! The `hubbard_u` option as Rust reads it: the typed request, its units, its form field and
 //! every refusal (each names `hubbard_u`, and the element when there is one).
 use mandacaru_core::models::hubbard::{shell_l, shell_letter, Form};
-use mandacaru_core::models::hubbard_request::{
-    check_crystal_case, check_scope, CrystalCase, Request, Use,
-};
+use mandacaru_core::models::hubbard_request::{check_crystal_case, check_scope, Request, Use};
 use mandacaru_core::units::HARTREE_TO_EV;
 use mandacaru_core::Error;
 
@@ -291,44 +289,25 @@ fn the_request_checks_the_scope_of_a_crystal_and_takes_a_hybrid_there() {
     }
 }
 
-fn case(spinor: bool, spins: usize, reduced_mesh: bool) -> CrystalCase {
-    CrystalCase {
-        spinor,
-        spins,
-        reduced_mesh,
-    }
-}
-
 #[test]
-fn a_hybrid_crystal_is_gated_for_one_unpolarized_block_on_the_whole_or_halved_mesh() {
-    // The cases the hybrid arms of the crystal SCF, force and stress take: one block, the mesh as
-    // listed.
-    check_crystal_case("hse06", case(false, 1, false)).unwrap();
-    // Each case it leaves out is refused by name, with the cause.
-    for (what, cause) in [
-        (case(true, 1, false), Use::Spinor.name()),
-        (case(false, 2, false), "two spin channels"),
-        (case(false, 1, true), "beyond time reversal"),
-    ] {
-        match check_crystal_case("hse06", what) {
-            Err(Error::Unsupported(m)) => assert!(
-                m.contains("hubbard_u")
-                    && m.contains("hybrid functional 'hse06'")
-                    && m.contains(cause),
-                "{what:?}: {m}"
-            ),
-            other => panic!("{what:?}: {other:?}"),
-        }
-    }
-    // A spinor takes the spinor arm of the table first, whatever else it is.
-    match check_crystal_case("hse06", case(true, 2, true)) {
-        Err(Error::Unsupported(m)) => assert!(m.contains(Use::Spinor.name()), "{m}"),
+fn a_hybrid_crystal_is_gated_for_every_collinear_cell_and_refuses_a_spinor_by_name() {
+    // Every collinear crystal is in scope: its spin channels and its mesh are not a case of the
+    // table (the setup and the snapshot loader pass no more than the spinor flag).
+    check_crystal_case("hse06", false).unwrap();
+    // A spinor is refused by name, with the cause.
+    match check_crystal_case("hse06", true) {
+        Err(Error::Unsupported(m)) => assert!(
+            m.contains("hubbard_u")
+                && m.contains("hybrid functional 'hse06'")
+                && m.contains(Use::Spinor.name()),
+            "{m}"
+        ),
         other => panic!("{other:?}"),
     }
     // A semilocal functional has no such case: every crystal the options allow is in scope.
     for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10"] {
-        for what in [case(true, 1, true), case(false, 2, true)] {
-            check_crystal_case(xc, what).unwrap();
+        for spinor in [false, true] {
+            check_crystal_case(xc, spinor).unwrap();
         }
     }
 }

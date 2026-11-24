@@ -472,9 +472,11 @@ DFT+U operator, the exact exchange of a hybrid and the meta-GGA kinetic potentia
 inside the states that are diagonalized again at each k-point. No functional needs its
 own Berry code. `lda`, `pbe`, `r2scan`, `pbe+rvv10` and `hse06` run, with `vdw="ts"`
 (a dispersion energy that does not change the states, so the Berry quantities are the
-same) and with `hubbard_u=`. The SCF of a hybrid or a spin-orbit crystal runs on a mesh
-reduced by the space group. What the crystal SCF itself refuses stays refused: DFT+U with a hybrid or on a
-spinor crystal does not run ([DFT](dft.md), [DFT+U](dft_u.md)).
+same) and with `hubbard_u=`, a collinear `hse06` crystal included (its bands and Berry frames carry
+the exchange and the +U operator together: [DFT+U on a hybrid crystal](#dft-u-hybrid-crystals)). The SCF
+of a hybrid or a spin-orbit crystal runs on a mesh reduced by the space group. What the crystal SCF
+itself refuses stays refused: DFT+U with a hybrid on a spinor crystal does not run
+([DFT](dft.md), [DFT+U](dft_u.md)).
 
 (berry-refusals)=
 ## What raises

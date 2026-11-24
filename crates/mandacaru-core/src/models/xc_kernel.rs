@@ -13,7 +13,6 @@
 //! Atomic units: densities in Bohr^-3, potentials in Hartree.
 use super::{invalid, xc};
 use crate::{math::SpatialGrid, product, Buffer, Context, Result};
-use nalgebra::{Matrix3, Vector3};
 
 /// The packed upper triangle of a symmetric 5 x 5 matrix.
 const PACKED: usize = 15;
@@ -548,64 +547,26 @@ pub fn second_change_meta(
     Ok(buffer)
 }
 
+/// The adiabatic noncollinear kernel of a spinor reference on a molecular grid: the derivative of
+/// the four Pauli-channel potentials `(v_0, v_x, v_y, v_z)` of the reference
+/// ([`noncollinear_xc::evaluate`](super::noncollinear_xc::evaluate)) along a change of the four
+/// channel densities `(dn, dm)`, and its second change.
+///
+/// LDA, PBE and the semilocal part of HSE06 take the (b2) reduction layer
+/// ([`super::noncollinear_gga`]), the same function of the sixteen Pauli quantities for every
+/// reference, magnetized or not: the kernel is the exact derivative of that potential, the second
+/// change the exact derivative of the kernel, at a Kramers-unpolarized reference (`m = 0`) as at any
+/// other (the energy is analytic in `m` there). The hybrid's exact exchange and the spheres'
+/// polarization are not part of it.
+pub struct NoncollinearKernel {
+    kernel: super::noncollinear_xc::Kernel,
+    points: usize,
+    unpolarized: bool,
+}
+
 /// The largest `|m|`, relative to the largest charge, of a reference the noncollinear kernel
 /// takes as unpolarized: a closed-shell spinor SCF leaves a magnetization of roundoff size.
 pub const UNPOLARIZED: f64 = 1e-10;
-
-/// The adiabatic noncollinear kernel of LDA, PBE or HSE06's semilocal part on a molecular grid:
-/// the derivative of the Pauli-channel potentials `(v_0, v_x, v_y, v_z)` of a spinor state
-/// (`models::noncollinear`: `E = E_coll[(n +- |m|) / 2]`, `v_a = (v_up - v_dn) m_a / 2|m|`)
-/// along a change `(dn, dm)`. The longitudinal change `m_hat . dm` goes through the collinear
-/// [`Kernel`] of the frame densities; the transverse change turns `m_hat` and takes the weight
-/// `(v_up - v_dn) / 2|m|`.
-///
-/// A gradient functional takes the molecule's one spin axis instead
-/// (`models::noncollinear::rotate_about_axis`): `E = E_coll[(n +- u . m) / 2]`, with `w = (v_up -
-/// v_dn) / 2` the Pauli potentials are `v_a(x) = w u_a + (u . m) r_a + (r . m) u_a`, `r = R T`,
-/// `T = sum_x w m` and `R` the resolvent of `S = sum_x m m^T` on the plane perpendicular to `u`
-/// (`noncollinear::SpinAxis::resolvent`): the axis turns with the magnetization, globally. The
-/// kernel is the exact derivative of that potential: `du = R dS u`, `dS = sum_x (m dm^T +
-/// dm m^T)`, the frame densities move by `(dn +- (u . dm + du . m)) / 2` through the collinear
-/// [`Kernel`] (`dw`), `dT = sum_x (dw m + w dm)` and
-/// `dR = R dS R - dl R^2 - R^2 dS u u^T - u u^T dS R^2` (`dl = u^T dS u`) give `dr = dR T + R dT`,
-/// and `dv_a = dw u_a + w du_a + (du . m + u . dm) r_a + (u . m) dr_a + (dr . m + r . dm) u_a +
-/// (r . m) du_a`. At a collinear reference `r = 0` and `du` is the whole transverse response
-/// `w du_a`. Its second change ([`Self::second_change`]) still holds the axis fixed (no axis response).
-/// Where every `|m|` is at or below [`UNPOLARIZED`] times the largest
-/// charge (a Kramers-unpolarized reference, whose magnetization is roundoff) the
-/// energy depends on `|dm|`, which is not differentiable for a gradient functional; the
-/// kernel is then the collinear spin kernel along each axis, the derivative along every change
-/// whose magnetization keeps one direction and sign (`dev_plan/DECISIONS.md`, T8).
-pub struct NoncollinearKernel {
-    collinear: Kernel,
-    points: usize,
-    /// The frame densities `(n +- |m|) / 2` the collinear kernel sees, the smooth core included.
-    frame: Buffer<f64>,
-    name: String,
-    relativistic: bool,
-    /// `[axis][point]`: `m / |m|`, zero at or below the floor.
-    axes: Buffer<f64>,
-    /// `(v_up - v_dn) / 2|m|`, zero at or below the floor.
-    transverse: Buffer<f64>,
-    /// `|m|`, zero at or below the floor.
-    norms: Buffer<f64>,
-    isotropic: bool,
-    /// The molecule's one spin axis of a magnetized gradient-functional reference.
-    axis_frame: Option<AxisFrame>,
-}
-
-/// What the kernel of a gradient functional's one spin axis needs of its reference (struct docs).
-struct AxisFrame {
-    u: Vector3<f64>,
-    /// `R`, the resolvent of `S` perpendicular to `u`.
-    resolvent: Matrix3<f64>,
-    /// `[axis][point]`: the reference's magnetization.
-    magnetization: Buffer<f64>,
-    /// `w = (v_up - v_dn) / 2` per point.
-    spin: Buffer<f64>,
-    /// `r = R T`, `T = sum_x w m`.
-    shift: Vector3<f64>,
-}
 
 impl NoncollinearKernel {
     /// The kernel of the semilocal functional `name` at the Pauli-channel densities `fields`
@@ -617,14 +578,13 @@ impl NoncollinearKernel {
         name: &str,
         relativistic: bool,
     ) -> Result<Self> {
-        use super::noncollinear::{rotate, rotate_about_axis, NORM_FLOOR};
         let n = grid.index.points();
         if fields.len() != product(&[4, n])? {
             return Err(invalid(
                 "the noncollinear kernel needs four Pauli-channel densities",
             ));
         }
-        let largest = |values: &[f64]| values.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let largest = fields[..n].iter().fold(0f64, |a, v| a.max(v.abs()));
         let norm = (0..n)
             .map(|k| {
                 (1..4)
@@ -633,309 +593,40 @@ impl NoncollinearKernel {
                     .sqrt()
             })
             .fold(0f64, f64::max);
-        let isotropic = norm <= UNPOLARIZED * largest(&fields[..n]);
-        // An unpolarized reference is its charge alone: the roundoff magnetization has no axis.
-        let mut fields = fields.to_vec();
-        if isotropic {
-            fields[n..].fill(0.);
-        }
-        let fields = fields.as_slice();
-        let fixed_axis = !isotropic && super::functional(name)?.semilocal != "lda";
-        let rotated = if fixed_axis {
-            rotate_about_axis(ctx, n, fields)?
-        } else {
-            rotate(ctx, n, fields, None)?
-        };
-        // The frame densities as the spinor potential sees them: nonnegative up to roundoff.
-        let mut frame = ctx.copy_slice(rotated.densities.as_slice())?;
-        for value in frame.as_mut_slice() {
-            *value = value.max(0.);
-        }
-        let collinear = Kernel::new(ctx, grid, frame.as_slice(), name, relativistic)?;
-        let terms = xc::evaluate_fields_relativistic(
-            ctx,
-            grid,
-            frame.as_slice(),
-            None,
-            None,
-            name,
-            relativistic,
-        )?;
-        let v = terms.potentials.as_slice();
-        let norms = rotated.norms.as_slice();
-        let mut axes = ctx.allocate::<f64>(product(&[3, n])?)?;
-        let mut transverse = ctx.allocate::<f64>(n)?;
-        let mut kept = ctx.allocate::<f64>(n)?;
-        let axis_frame = if let Some(frame) = rotated.spin_frame().filter(|_| fixed_axis) {
-            let r = frame.resolvent();
-            let resolvent = Matrix3::from_fn(|a, b| r[a][b]);
-            let mut spin = ctx.allocate::<f64>(n)?;
-            let mut pull = Vector3::zeros();
-            for k in 0..n {
-                spin.as_mut_slice()[k] = 0.5 * (v[k] - v[n + k]);
-                for a in 0..3 {
-                    pull[a] += spin.as_slice()[k] * fields[(a + 1) * n + k];
-                }
-            }
-            Some(AxisFrame {
-                u: Vector3::from(frame.direction()),
-                resolvent,
-                magnetization: ctx.copy_slice(&fields[n..])?,
-                spin,
-                shift: resolvent * pull,
-            })
-        } else {
-            None
-        };
-        for k in (0..n).filter(|_| !fixed_axis) {
-            if norms[k] > NORM_FLOOR {
-                kept.as_mut_slice()[k] = norms[k];
-                transverse.as_mut_slice()[k] = 0.5 * (v[k] - v[n + k]) / norms[k];
-                for a in 0..3 {
-                    axes.as_mut_slice()[a * n + k] = fields[(a + 1) * n + k] / norms[k];
-                }
-            }
-        }
+        let unpolarized = norm <= UNPOLARIZED * largest;
         Ok(Self {
-            collinear,
+            kernel: super::noncollinear_xc::Kernel::new(ctx, grid, fields, name, relativistic)?,
             points: n,
-            frame,
-            name: name.to_string(),
-            relativistic,
-            axes,
-            transverse,
-            norms: kept,
-            isotropic,
-            axis_frame,
+            unpolarized,
         })
     }
     pub fn points(&self) -> usize {
         self.points
     }
-    /// Whether the reference is Kramers-unpolarized (the isotropic kernel).
+    /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
     pub fn unpolarized(&self) -> bool {
-        self.isotropic
+        self.unpolarized
     }
     /// Half the second change of the Pauli-channel potentials along `delta` (`4 x points`): the
     /// `t^2` coefficient of `(v_0, v_x, v_y, v_z)` along the change, the third-order term of the
     /// excited-state gradient (`d^2 v / dt^2 = 2 out`). It is the derivative of [`Self::apply`]
-    /// along the charge of the reference. At a Kramers-unpolarized reference each axis is the
-    /// collinear [`second_change`] of the frame change `(dn +- dm_a) / 2`: its spin part is
-    /// `v_a`'s, and the charge part, counted once per axis, loses the twice-extra pure charge
-    /// term. Odd orders in the magnetization vanish there, so the axes do not mix.
-    ///
-    /// At a magnetized reference the frame densities `(n + t dn +- |m + t dm|) / 2` move by
-    /// `t r1 + t^2 r2`, with `r1 = (dn +- s) / 2` (`s = m_hat . dm`) and `r2 = +-|dm_perp|^2 / 4|m|`,
-    /// and the axis turns by `t u1 + t^2 u2`, `u1 = dm_perp / |m|` and
-    /// `u2 = -(s dm_perp + m_hat |dm_perp|^2 / 2) / |m|^2`. With the collinear potentials
-    /// `V = V0 + t K[r1] + t^2 (K[r2] + S[r1])` (`S` the collinear second change) and
-    /// `w = (V_up - V_dn) / 2`, the `t^2` coefficients are `v_0: (V_up + V_dn) / 2` and
-    /// `v_a: w2 m_hat_a + w1 u1_a + w0 u2_a`. Points at or below the norm floor keep no
-    /// magnetization response, as in [`Self::apply`].
+    /// along the charge of the reference.
     pub fn second_change(
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
         delta: &[f64],
     ) -> Result<Buffer<f64>> {
-        let n = self.points;
-        if delta.len() != 4 * n {
-            return Err(invalid(
-                "the noncollinear second change needs four Pauli-channel changes",
-            ));
-        }
-        let mut spins = ctx.allocate::<f64>(2 * n)?;
-        if let Some(frame) = &self.axis_frame {
-            // The frame densities move linearly with `u . dm`: the collinear second change along
-            // the axis, `v_a = (V2_up - V2_dn) u_a / 2`, the axis itself not turning.
-            let u = &frame.u;
-            for k in 0..n {
-                let s = (0..3).map(|a| u[a] * delta[(a + 1) * n + k]).sum::<f64>();
-                spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
-                spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
-            }
-            let v2 = second_change(
-                ctx,
-                grid,
-                self.frame.as_slice(),
-                &self.name,
-                self.relativistic,
-                spins.as_slice(),
-            )?;
-            let v2 = v2.as_slice();
-            let mut out = ctx.allocate::<f64>(4 * n)?;
-            for k in 0..n {
-                out.as_mut_slice()[k] = 0.5 * (v2[k] + v2[n + k]);
-                for a in 0..3 {
-                    out.as_mut_slice()[(a + 1) * n + k] = 0.5 * (v2[k] - v2[n + k]) * u[a];
-                }
-            }
-            return Ok(out);
-        }
-        if !self.isotropic {
-            let (axes, norms) = (self.axes.as_slice(), self.norms.as_slice());
-            let along = |k: usize| {
-                (0..3)
-                    .map(|a| axes[a * n + k] * delta[(a + 1) * n + k])
-                    .sum::<f64>()
-            };
-            let perp = |k: usize, a: usize| delta[(a + 1) * n + k] - axes[a * n + k] * along(k);
-            let squared = |k: usize| (0..3).map(|a| perp(k, a).powi(2)).sum::<f64>();
-            let mut curve = ctx.allocate::<f64>(2 * n)?;
-            for k in 0..n {
-                let s = along(k);
-                spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
-                spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
-                let bend = if norms[k] > 0. {
-                    0.25 * squared(k) / norms[k]
-                } else {
-                    0.
-                };
-                curve.as_mut_slice()[k] = bend;
-                curve.as_mut_slice()[n + k] = -bend;
-            }
-            let mut v2 = second_change(
-                ctx,
-                grid,
-                self.frame.as_slice(),
-                &self.name,
-                self.relativistic,
-                spins.as_slice(),
-            )?;
-            let mut scratch = self.collinear.scratch(ctx)?;
-            let mut response = ctx.allocate::<f64>(2 * n)?;
-            self.collinear.apply(
-                grid,
-                curve.as_slice(),
-                response.as_mut_slice(),
-                &mut scratch,
-            )?;
-            for (a, b) in v2.as_mut_slice().iter_mut().zip(response.as_slice()) {
-                *a += b;
-            }
-            self.collinear.apply(
-                grid,
-                spins.as_slice(),
-                response.as_mut_slice(),
-                &mut scratch,
-            )?;
-            let (v2, v1) = (v2.as_slice(), response.as_slice());
-            let transverse = self.transverse.as_slice();
-            let mut out = ctx.allocate::<f64>(4 * n)?;
-            let o = out.as_mut_slice();
-            for k in 0..n {
-                o[k] = 0.5 * (v2[k] + v2[n + k]);
-                if norms[k] > 0. {
-                    let (s, p2, norm) = (along(k), squared(k), norms[k]);
-                    let (w2, w1, w0) = (
-                        0.5 * (v2[k] - v2[n + k]),
-                        0.5 * (v1[k] - v1[n + k]),
-                        transverse[k] * norm,
-                    );
-                    for a in 0..3 {
-                        let (u, d) = (axes[a * n + k], perp(k, a));
-                        o[(a + 1) * n + k] =
-                            w2 * u + w1 * d / norm - w0 * (s * d + 0.5 * u * p2) / (norm * norm);
-                    }
-                }
-            }
-            return Ok(out);
-        }
-        let mut collinear = |spin: Option<usize>| -> Result<Buffer<f64>> {
-            for k in 0..n {
-                let s = spin.map_or(0., |a| delta[a * n + k]);
-                spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
-                spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
-            }
-            second_change(
-                ctx,
-                grid,
-                self.frame.as_slice(),
-                &self.name,
-                self.relativistic,
-                spins.as_slice(),
-            )
-        };
-        let mut out = ctx.allocate::<f64>(4 * n)?;
-        let charge = collinear(None)?;
-        for k in 0..n {
-            let c = charge.as_slice();
-            out.as_mut_slice()[k] = -(c[k] + c[n + k]);
-        }
-        for a in 1..4 {
-            let r = collinear(Some(a))?;
-            let r = r.as_slice();
-            for k in 0..n {
-                out.as_mut_slice()[k] += 0.5 * (r[k] + r[n + k]);
-                out.as_mut_slice()[a * n + k] = 0.5 * (r[k] - r[n + k]);
-            }
-        }
-        Ok(out)
+        self.kernel.second_change(ctx, grid, delta)
     }
-    /// [`Self::apply`] about the one spin axis (struct docs).
-    fn apply_about_axis(
-        &self,
-        ctx: &Context,
-        grid: &SpatialGrid,
-        frame: &AxisFrame,
-        delta: &[f64],
-        out: &mut [f64],
-        scratch: &mut Scratch,
-    ) -> Result<()> {
-        let n = self.points;
-        let (m, w) = (frame.magnetization.as_slice(), frame.spin.as_slice());
-        let magnetization = |k: usize| Vector3::new(m[k], m[n + k], m[2 * n + k]);
-        let change = |k: usize| Vector3::new(delta[n + k], delta[2 * n + k], delta[3 * n + k]);
-        let (u, resolvent, r) = (&frame.u, &frame.resolvent, &frame.shift);
-        // `dS = sum_x (m dm^T + dm m^T)`, the axis `du = R dS u` and `dl = u^T dS u`.
-        let mut ds = Matrix3::zeros();
-        for k in 0..n {
-            let (a, b) = (magnetization(k), change(k));
-            ds += a * b.transpose() + b * a.transpose();
-        }
-        let du = resolvent * (ds * u);
-        let dl = u.dot(&(ds * u));
-        // The collinear kernel of the frame change `(dn +- (u . dm + du . m)) / 2`.
-        let mut spins = ctx.allocate::<f64>(2 * n)?;
-        let mut response = ctx.allocate::<f64>(2 * n)?;
-        for k in 0..n {
-            let s = u.dot(&change(k)) + du.dot(&magnetization(k));
-            spins.as_mut_slice()[k] = 0.5 * (delta[k] + s);
-            spins.as_mut_slice()[n + k] = 0.5 * (delta[k] - s);
-        }
-        self.collinear
-            .apply(grid, spins.as_slice(), response.as_mut_slice(), scratch)?;
-        let v = response.as_slice();
-        let dw = |k: usize| 0.5 * (v[k] - v[n + k]);
-        // `dT = sum_x (dw m + w dm)` and `dr = dR T + R dT`.
-        let mut dt = Vector3::zeros();
-        let mut t = Vector3::zeros();
-        for k in 0..n {
-            dt += dw(k) * magnetization(k) + w[k] * change(k);
-            t += w[k] * magnetization(k);
-        }
-        let r2 = resolvent * resolvent;
-        let uut = u * u.transpose();
-        let dr_matrix = resolvent * ds * resolvent - dl * r2 - r2 * ds * uut - uut * ds * r2;
-        let dr = dr_matrix * t + resolvent * dt;
-        for k in 0..n {
-            let (mk, dk) = (magnetization(k), change(k));
-            out[k] = 0.5 * (v[k] + v[n + k]);
-            let vector = dw(k) * u
-                + w[k] * du
-                + (du.dot(&mk) + u.dot(&dk)) * r
-                + u.dot(&mk) * dr
-                + (dr.dot(&mk) + r.dot(&dk)) * u
-                + r.dot(&mk) * du;
-            for a in 0..3 {
-                out[(a + 1) * n + k] = vector[a];
-            }
-        }
-        Ok(())
-    }
-    /// Work arrays for [`Self::apply`].
+    /// Work arrays for [`Self::apply`]: none (the reduction layer works per point), kept so that
+    /// the callers' signature is that of the collinear [`Kernel`].
     pub fn scratch(&self, ctx: &Context) -> Result<Scratch> {
-        self.collinear.scratch(ctx)
+        Ok(Scratch {
+            slopes: ctx.allocate(0)?,
+            flux: ctx.allocate(0)?,
+            work: ctx.allocate(0)?,
+        })
     }
     /// `out = d(v_0, v_x, v_y, v_z)` (`4 x points`) along the change `delta` of the four
     /// Pauli-channel densities.
@@ -945,63 +636,8 @@ impl NoncollinearKernel {
         grid: &SpatialGrid,
         delta: &[f64],
         out: &mut [f64],
-        scratch: &mut Scratch,
+        _scratch: &mut Scratch,
     ) -> Result<()> {
-        let n = self.points;
-        if delta.len() != 4 * n || out.len() != 4 * n {
-            return Err(invalid(
-                "the noncollinear kernel and its change disagree in size",
-            ));
-        }
-        let mut spins = ctx.allocate::<f64>(2 * n)?;
-        let mut response = ctx.allocate::<f64>(2 * n)?;
-        // The collinear kernel of the frame change `(dn +- ds) / 2`: `(dv_up + dv_dn) / 2` and
-        // `(dv_up - dv_dn) / 2`.
-        let mut collinear = |charge: &dyn Fn(usize) -> f64,
-                             spin: &dyn Fn(usize) -> f64,
-                             out: &mut dyn FnMut(usize, f64, f64)|
-         -> Result<()> {
-            for k in 0..n {
-                spins.as_mut_slice()[k] = 0.5 * (charge(k) + spin(k));
-                spins.as_mut_slice()[n + k] = 0.5 * (charge(k) - spin(k));
-            }
-            self.collinear
-                .apply(grid, spins.as_slice(), response.as_mut_slice(), scratch)?;
-            let r = response.as_slice();
-            for k in 0..n {
-                out(k, 0.5 * (r[k] + r[n + k]), 0.5 * (r[k] - r[n + k]));
-            }
-            Ok(())
-        };
-        out.fill(0.);
-        if self.isotropic {
-            // Unpolarized: charge and spin decouple, each axis takes the collinear spin kernel.
-            for a in 1..4 {
-                let charge = |k: usize| if a == 1 { delta[k] } else { 0. };
-                let spin = |k: usize| delta[a * n + k];
-                collinear(&charge, &spin, &mut |k, average, half| {
-                    out[k] += average;
-                    out[a * n + k] = half;
-                })?;
-            }
-            return Ok(());
-        }
-        if let Some(frame) = &self.axis_frame {
-            return self.apply_about_axis(ctx, grid, frame, delta, out, scratch);
-        }
-        let (axes, transverse) = (self.axes.as_slice(), self.transverse.as_slice());
-        let along = |k: usize| {
-            (0..3)
-                .map(|a| axes[a * n + k] * delta[(a + 1) * n + k])
-                .sum::<f64>()
-        };
-        collinear(&|k| delta[k], &along, &mut |k, average, half| {
-            out[k] = average;
-            let s = along(k);
-            for a in 0..3 {
-                let u = axes[a * n + k];
-                out[(a + 1) * n + k] = u * half + transverse[k] * (delta[(a + 1) * n + k] - u * s);
-            }
-        })
+        self.kernel.apply(ctx, grid, delta, out)
     }
 }

@@ -9,8 +9,8 @@
 //! `S(k)`, `fixed(k)` and projections `C(k)` recovered from the folded supercell blocks to 1e-12
 //! at every point of the Gamma-centered mesh; the folded `S` and `fixed` real (time reversal; the
 //! projections keep the complex harmonics of the projectors), the overlap symmetric positive
-//! definite and a function of `R - R'` only, and a spin-orbit setup refused by name. Needs
-//! `MANDACARU_PAW_PATH`.
+//! definite and a function of `R - R'` only. A spin-orbit setup is in
+//! `molecular_paw_supercell_spinor`. Needs `MANDACARU_PAW_PATH`.
 mod paw_supercell_support;
 mod setup_shells_support;
 
@@ -247,16 +247,6 @@ fn the_supercell_blocks_unfold_to_the_crystal_matrices_at_every_mesh_point() {
             "{mesh:?}"
         );
     }
-}
-
-#[test]
-fn a_spin_orbit_setup_is_refused_by_name() {
-    let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let setup = lithium_hydride(&ctx, "lda-fr", true);
-    let error = PawSupercell::new(&ctx, &setup, [2, 1, 1])
-        .err()
-        .expect("a spinor setup is refused");
-    assert!(error.to_string().contains("spin-orbit"), "{error}");
 }
 
 /// The fold's convention against an independent build: the 2 x 1 x 1 supercell's folded `S` and

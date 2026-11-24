@@ -7,6 +7,7 @@ use super::{
     Occupied,
 };
 use crate::{molecular::MolecularIntegrals, Result};
+use nalgebra::{DMatrix, DMatrixView};
 
 /// The width of the Gaussian that splits the ionic potential in the setup.
 pub(super) fn sigma(integrals: &MolecularIntegrals) -> f64 {
@@ -149,6 +150,165 @@ pub(super) fn local_force(
         });
     });
     Ok(total)
+}
+
+/// The short-range local potential's pair integrals around one atom: the basis functions that reach
+/// its sphere (`orbitals`) and, per axis, `pairs[(s, t)] = sum_p 2 g(p) d phi_s(p) / d axis phi_t(p)`
+/// over the quadrature of the sphere. [`local_apply`] contracts it with a density matrix.
+pub(super) struct LocalPairs {
+    pub orbitals: Vec<usize>,
+    pub pairs: [DMatrix<f64>; 3],
+}
+
+impl LocalPairs {
+    pub fn bytes(&self) -> usize {
+        8 * (self.orbitals.len() + 3 * self.pairs[0].len())
+    }
+}
+
+/// The points of the sphere whose basis values are formed at once before they are contracted.
+const LOCAL_BLOCK: usize = 256;
+
+/// [`local_force`] split at the density: the pair integrals of every atom's sphere, which depend on
+/// the model and the geometry alone. `local_apply(.., D)` is the force of the density matrix `D`.
+pub(super) fn local_pairs(
+    setup: &Setup,
+    integrals: &MolecularIntegrals,
+) -> Result<Vec<LocalPairs>> {
+    let positions = integrals.geometry.positions();
+    let n_atoms = setup.atoms.len();
+    let sigma = sigma(integrals);
+
+    let compute_atom = |a: usize| -> Result<LocalPairs> {
+        let species = &setup.species[setup.atoms[a]];
+        let (radius, edges) = local_sphere(species, sigma);
+        let active: Vec<(usize, f64)> = integrals
+            .basis
+            .orbitals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, orbital)| {
+                let r_cut = match &orbital.radial {
+                    crate::basis::Radial::Tabulated(table) => {
+                        *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
+                    }
+                    _ => f64::INFINITY,
+                };
+                let d = distance(positions[a], orbital.center);
+                if d <= radius + r_cut {
+                    Some((
+                        i,
+                        if r_cut.is_finite() {
+                            r_cut * r_cut
+                        } else {
+                            f64::INFINITY
+                        },
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let na = active.len();
+        let mut pairs = [(); 3].map(|_| DMatrix::<f64>::zeros(na, na));
+        let mut values = vec![0.; na * LOCAL_BLOCK];
+        let mut slopes = [(); 3].map(|_| vec![0.; na * LOCAL_BLOCK]);
+        let mut held = 0;
+        let flush =
+            |held: usize, values: &[f64], slopes: &[Vec<f64>; 3], pairs: &mut [DMatrix<f64>; 3]| {
+                if held == 0 {
+                    return;
+                }
+                let phi = DMatrixView::from_slice(&values[..na * held], na, held);
+                for (axis, pair) in pairs.iter_mut().enumerate() {
+                    let gradient = DMatrixView::from_slice(&slopes[axis][..na * held], na, held);
+                    pair.gemm(1., &gradient, &phi.transpose(), 1.);
+                }
+            };
+        sphere_panels(
+            radius,
+            &edges,
+            LOCAL[0],
+            LOCAL[1],
+            LOCAL[2],
+            |offset, r, weight| {
+                let g_r = species.local(r) - long_range(species.charge, sigma, r);
+                if g_r.abs() < 1e-15 {
+                    return Ok(());
+                }
+                let g = weight * g_r;
+                let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+                for (t, &(i, support2)) in active.iter().enumerate() {
+                    let orbital = &integrals.basis.orbitals[i];
+                    let r2 = (point[0] - orbital.center[0]).powi(2)
+                        + (point[1] - orbital.center[1]).powi(2)
+                        + (point[2] - orbital.center[2]).powi(2);
+                    let slot = held * na + t;
+                    if r2 <= support2 {
+                        values[slot] = orbital.evaluate(point);
+                        let gradient = orbital.gradient(point);
+                        for axis in 0..3 {
+                            slopes[axis][slot] = 2. * g * gradient[axis];
+                        }
+                    } else {
+                        values[slot] = 0.;
+                        for slope in &mut slopes {
+                            slope[slot] = 0.;
+                        }
+                    }
+                }
+                held += 1;
+                if held == LOCAL_BLOCK {
+                    flush(held, &values, &slopes, &mut pairs);
+                    held = 0;
+                }
+                Ok(())
+            },
+        )?;
+        flush(held, &values, &slopes, &mut pairs);
+        Ok(LocalPairs {
+            orbitals: active.iter().map(|&(i, _)| i).collect(),
+            pairs,
+        })
+    };
+
+    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
+    if workers <= 1 {
+        return (0..n_atoms).map(compute_atom).collect();
+    }
+    integrals.context.run(|| {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n_atoms)
+                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(a)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    })
+}
+
+/// The force of [`local_force`] for the density matrix `density` (`sum_o weight_o a_o a_o^T`), from
+/// the `pairs` of [`local_pairs`].
+pub(super) fn local_apply(
+    integrals: &MolecularIntegrals,
+    pairs: &[LocalPairs],
+    density: &DMatrix<f64>,
+) -> Vec<f64> {
+    let mut force = vec![0.; 3 * integrals.geometry.positions().len()];
+    for (a, around) in pairs.iter().enumerate() {
+        for (axis, pair) in around.pairs.iter().enumerate() {
+            for (s, &i) in around.orbitals.iter().enumerate() {
+                let value: f64 = around
+                    .orbitals
+                    .iter()
+                    .enumerate()
+                    .map(|(t, &j)| density[(i, j)] * pair[(s, t)])
+                    .sum();
+                force[3 * a + axis] += value;
+                force[3 * integrals.basis.orbitals[i].atom + axis] -= value;
+            }
+        }
+    }
+    force
 }
 
 /// The force from moving the long-range ionic potential of each atom against

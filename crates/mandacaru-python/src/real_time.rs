@@ -151,8 +151,10 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// `mesh`, `kpoints`, `initial_density_change`, and the request. A spinor meta-GGA, hybrid or
 /// rVV10 crystal, a meta-GGA with `kernel="hartree"` or `formulation="moved"`, a metal, a
 /// charged cell and a snapshot without a setup raise `NotImplementedError`. DFT+U is not
-/// refused, with any kernel or formulation; only the energy drift of a `"hartree"` or
-/// `"moved"` run is checked.
+/// refused, with any kernel or formulation. A `"hartree"` run is the linear response of the
+/// functional the SCF minimizes (the on-site remainder of the PAW pair densities absent), which
+/// `get_dielectric_function(kernel="hartree")` agrees with only without that remainder; a
+/// `"moved"` run's first moment is about 1.48 times the fixed one in a finite basis, whatever U.
 #[pyfunction]
 #[pyo3(signature=(result, *, direction, strength, time_step, duration, atomic_units=false,
                   kick="density", gauge=None, kernel="adiabatic", propagator="etrs",

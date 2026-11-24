@@ -81,6 +81,10 @@ impl PyIntegrals {
         self.inner.m()
     }
     #[getter]
+    fn has_spin_orbit(&self) -> bool {
+        self.inner.has_spin_orbit()
+    }
+    #[getter]
     fn grid(&self) -> PySpatialGrid {
         PySpatialGrid {
             inner: self.inner.grid.clone(),
@@ -252,7 +256,9 @@ impl PyIntegrals {
     }
     /// Spinor (noncollinear) Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals, the
     /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.
-    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, excited_state=None))]
+    /// `smearing="fermi-dirac"` fills the spinors with Fermi-Dirac occupations of `width` Hartree
+    /// (the reference of `hubbard_response`); another smearing raises.
+    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing=None, width=mandacaru_core::molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham(
         &self,
@@ -263,6 +269,8 @@ impl PyIntegrals {
         tolerance: f64,
         diis: bool,
         guesses: usize,
+        smearing: Option<&str>,
+        width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
         let options = ScfOptions {
@@ -274,9 +282,18 @@ impl PyIntegrals {
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
             .detach(|| -> mandacaru_core::Result<_> {
-                let inner = self
-                    .inner
-                    .spinor_kohn_sham(functional, electrons, &options)?;
+                let inner = match smearing {
+                    None => self.inner.spinor_kohn_sham(functional, electrons, &options)?,
+                    Some("fermi-dirac") => {
+                        self.inner
+                            .spinor_kohn_sham_smeared(functional, electrons, width, &options)?
+                    }
+                    Some(other) => {
+                        return Err(mandacaru_core::Error::Unsupported(format!(
+                            "a spinor molecule fills its spinors with Fermi-Dirac occupations only, not {other:?}"
+                        )))
+                    }
+                };
                 self.excited(inner, target)
             })
             .map_err(error)?;
@@ -342,6 +359,51 @@ pub struct PyMeanField {
     /// snapshot's and `gradient()`'s; the excitations of `get_excitations` stay the reference's.
     pub(crate) excited: Option<Arc<Excited>>,
 }
+/// The force-grade polish of a quantum force (`molecular::response::Gradient::polish`): `None`
+/// without an ansatz (the state is taken as stationary), else `{"status": ...}` with the numbers
+/// of the polish when it ran. The force, its `energy_ha` and the stationarity block belong to the
+/// polished state.
+fn polish_dict<'py>(
+    py: Python<'py>,
+    response: &mandacaru_core::molecular::response::Gradient,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use mandacaru_core::quantum::lagrangian::Skip;
+    let out = PyDict::new(py);
+    match (&response.polish, response.polish_skipped) {
+        (Some(polish), _) => {
+            out.set_item(
+                "status",
+                if polish.kept {
+                    "polished"
+                } else {
+                    "continued, not improved: the held state is kept"
+                },
+            )?;
+            out.set_item("gradient_before", polish.gradient_before)?;
+            out.set_item("gradient_after", polish.gradient_after)?;
+            out.set_item("max_gradient_after", polish.max_gradient_after)?;
+            out.set_item("energy_change", polish.energy_change)?;
+            out.set_item("ensemble_change", polish.ensemble_change)?;
+            out.set_item("distance", polish.distance)?;
+            out.set_item("steps", polish.steps)?;
+            out.set_item("evaluations", polish.evaluations)?;
+            out.set_item("converged", polish.converged)?;
+            out.set_item("message", polish.message.as_str())?;
+        }
+        (None, Some(skip)) => out.set_item(
+            "status",
+            match skip {
+                Skip::Off => "off",
+                Skip::Stationary => "not needed: the parameter gradient is within its floor",
+                Skip::ForceGrade => "not needed: the parameter gradient is force-grade",
+                Skip::Displaced => "displaced, not polished",
+            },
+        )?,
+        (None, None) => return Ok(None),
+    }
+    Ok(Some(out))
+}
+
 fn quantum_gradient_dict<'py>(
     py: Python<'py>,
     response: mandacaru_core::molecular::response::Gradient,
@@ -361,6 +423,10 @@ fn quantum_gradient_dict<'py>(
     out.set_item("reference_stationarity", response.reference_stationarity)?;
     out.set_item("cphf_residual", response.cphf_residual)?;
     out.set_item("coulomb_forms", response.forms)?;
+    out.set_item("polish", polish_dict(py, &response)?)?;
+    if let Some(polish) = &response.polish {
+        out.set_item("polish_clause", polish.clause())?;
+    }
     match response.stationarity {
         Stationarity::Assumed => {
             out.set_item("stationarity", "assumed")?;
@@ -398,7 +464,6 @@ fn quantum_gradient_dict<'py>(
 fn prepare_variational_inputs<'py>(
     integrals: &mandacaru_core::molecular::MolecularIntegrals,
     problem: &PyQuantumProblem,
-    model: &PyModel,
     state: &PyReadonlyArray1<'py, C64>,
     indices: &Option<Vec<usize>>,
     parameters: &Option<PyReadonlyArray1<'py, f64>>,
@@ -409,10 +474,8 @@ fn prepare_variational_inputs<'py>(
     Option<(Vec<usize>, Vec<f64>, mandacaru_core::Reservation)>,
     mandacaru_core::quantum::lagrangian::Options,
 )> {
-    model
-        .inner()
-        .require_dense_force("an analytic variational force")
-        .map_err(error)?;
+    // The refusal of a truncated double-factorized model is the core's, per force route
+    // (`response::validate_response_setup`): the state-vector force has its derivative.
     if problem.inner.precision != mandacaru_core::math::storage::Precision::Float64 {
         return Err(PyValueError::new_err(
             "quantum forces need a complex128 state: the parameter Hessian of the Lagrangian \
@@ -531,7 +594,6 @@ impl PyMeanField {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
-            model,
             &state,
             &indices,
             &parameters,
@@ -581,7 +643,6 @@ impl PyMeanField {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
-            model,
             &eigenstate,
             &indices,
             &parameters,
@@ -1324,6 +1385,24 @@ impl PyModel {
             out.set_item("kept", f.kept)?;
             out.set_item("stored_numbers", f.stored_numbers())?;
             out.set_item("error_bound_ha", f.error_bound)?;
+            if let Some(gap) = f.truncation_gap {
+                out.set_item("truncation_gap", gap.relative)?;
+                out.set_item("truncation_gap_leaf", gap.leaf)?;
+            }
+            if let Some(crossing) = f.crossing() {
+                out.set_item("crossing_leaf", crossing.leaf)?;
+                out.set_item("crossing_gap", crossing.gap)?;
+                out.set_item("crossing_rate_per_bohr", crossing.rate)?;
+                out.set_item("crossing_distance_bohr", crossing.distance)?;
+            }
+        } else if let Some(f) = &model.spinor_factorized {
+            out.set_item("truncation_ha", f.truncation)?;
+            out.set_item("leaves", f.leaves.len())?;
+            out.set_item("candidates", f.candidates)?;
+            out.set_item("eigenpairs", f.eigenpairs)?;
+            out.set_item("kept", f.kept)?;
+            out.set_item("stored_numbers", f.stored_numbers())?;
+            out.set_item("error_bound_ha", f.error_bound)?;
         }
         Ok(out)
     }
@@ -1506,7 +1585,10 @@ impl PyModel {
             })
             .map_err(error)?
             .with_precision(precision);
-        if pool != "fermionic" {
+        // The model's own pool (the collinear fermionic one, or the spinor model's spin-orbit one)
+        // stays as built; any other name replaces it, and a spinor model refuses the names that
+        // keep the spin of an excitation.
+        if pool != inner.pool_name {
             py.detach(|| inner.use_pool(pool, include_singles))
                 .map_err(error)?;
         }

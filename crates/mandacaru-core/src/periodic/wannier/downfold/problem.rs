@@ -44,7 +44,8 @@ pub struct Problem {
     pub wannier: Basis,
     pub natural: Basis,
     /// Occupations of the natural orbitals, most occupied first, per spin channel, and the
-    /// orbitals as columns in the fragment's functions.
+    /// orbitals as columns in the fragment's functions. A spinor fragment's are in the slots of
+    /// its quantum model ([`spinor_slots`]), not in that order.
     pub occupations: Vec<Vec<f64>>,
     pub rotation: Vec<Matrix>,
     pub num_particles: [usize; 2],
@@ -195,6 +196,12 @@ pub fn assemble(
     let mut rotation = vec![];
     for s in 0..spins {
         let (values, vectors) = natural_orbitals(&gamma[s], &kohn_sham[s])?;
+        if spinor {
+            let slots = spinor_slots(n);
+            occupations.push(slots.iter().map(|&j| values[j]).collect());
+            rotation.push(Matrix::from_fn(n, n, |i, j| vectors[(i, slots[j])]));
+            continue;
+        }
         occupations.push(values);
         rotation.push(vectors);
     }
@@ -234,6 +241,22 @@ fn real_columns(vectors: &mut Matrix) {
             }
         }
     }
+}
+
+/// The natural spinors of a spinor fragment, in the slots of the quantum model: spinor `2k` of the
+/// order most occupied first goes to slot `k` and spinor `2k + 1` to slot `n/2 + k`. The model's
+/// reference determinant fills slots `0..ceil(N/2)` and `n/2..n/2 + floor(N/2)`, which are then
+/// exactly the `N` most occupied spinors (the frame of a molecular spinor model, `MeanField`).
+pub fn spinor_slots(n: usize) -> Vec<usize> {
+    (0..n)
+        .map(|slot| {
+            if slot < n / 2 {
+                2 * slot
+            } else {
+                2 * (slot - n / 2) + 1
+            }
+        })
+        .collect()
 }
 
 /// `(occupations, C)`: the eigenvectors of `gamma` (columns, in the fragment's functions), most

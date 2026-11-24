@@ -62,6 +62,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mandacaru_core::quantum::periodic_response::FORCE_STEP,
     )?;
     m.add("EV_TO_HARTREE", mandacaru_core::units::EV_TO_HARTREE)?;
+    m.add(
+        "DEFAULT_CHOLESKY_TOLERANCE_EV",
+        mandacaru_core::molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_EV,
+    )?;
     // The defaults of the basis options, one definition, in Rust.
     m.add(
         "DEFAULT_ENERGY_SHIFT",

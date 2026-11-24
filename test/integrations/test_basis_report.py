@@ -18,8 +18,8 @@ from mandacaru import _native
 from mandacaru.integrations import basis_report as report
 from mandacaru.integrations.basis_report import basis_report
 
-H2 = SimpleNamespace(numbers=(1, 1))
-LIH = SimpleNamespace(numbers=(3, 1))
+H2 = SimpleNamespace(numbers=(1, 1), pbc=(False, False, False))
+LIH = SimpleNamespace(numbers=(3, 1), pbc=(False, False, False))
 
 
 @pytest.fixture
@@ -33,7 +33,8 @@ def native(monkeypatch):
 
 def driver(basis="HAO", spec=None, **options):
     values = dict(basis=basis, _basis_spec={"name": "HAO"} if spec is None else spec,
-                  integrals=object(), _precision="float64", method="rhf")
+                  integrals=object(), _precision="float64", method="rhf",
+                  capabilities=SimpleNamespace(quantum=False))
     values.update(options)
     return SimpleNamespace(**values)
 

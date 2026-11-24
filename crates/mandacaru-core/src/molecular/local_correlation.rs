@@ -2,12 +2,18 @@
 use super::{correlation::Mp2Result, invalid, transform, MeanField, MolecularIntegrals};
 use crate::{math::linalg::real_eigen, product, quantum::C64, Reservation, Result};
 use nalgebra::DMatrix;
-#[derive(Clone)]
+/// The largest `amplitude_tolerance` at which the natural orbitals of a local selection are those
+/// of canonical MP2 closely enough for the analytic force (`pno_cutoff` 0 and full domains are
+/// the other two conditions of [`Selection::force_shortfalls`]).
+pub const FORCE_AMPLITUDE_TOLERANCE: f64 = 1e-12;
+#[derive(Clone, Debug)]
 pub struct Options {
     pub full_domains: bool,
     pub pno_cutoff: f64,
     pub doi_cutoff: f64,
     pub domain_population: f64,
+    /// The coupled-amplitude iteration stops when the largest residual element is below this.
+    pub amplitude_tolerance: f64,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -16,7 +22,39 @@ impl Default for Options {
             pno_cutoff: 1e-8,
             doi_cutoff: 1e-2,
             domain_population: 0.02,
+            amplitude_tolerance: 1e-8,
         }
+    }
+}
+/// How a local selection was made: what the analytic force reads to decide whether the selector's
+/// natural orbitals are those of canonical MP2.
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub options: Options,
+    /// The frozen orbitals the local MP2 left out of its correlation (not the orbitals a
+    /// threshold or an occupied count froze afterwards).
+    pub frozen_core: usize,
+}
+impl Selection {
+    /// The settings that keep a force from being available, each with its value; empty at
+    /// force-grade settings (`pno_cutoff` 0, full domains, `amplitude_tolerance` at most
+    /// [`FORCE_AMPLITUDE_TOLERANCE`]).
+    pub fn force_shortfalls(&self) -> Vec<String> {
+        let o = &self.options;
+        let mut out = vec![];
+        if !o.full_domains {
+            out.push("full_domains is false".to_string());
+        }
+        if o.pno_cutoff != 0. {
+            out.push(format!("pno_cutoff is {:e}", o.pno_cutoff));
+        }
+        if o.amplitude_tolerance > FORCE_AMPLITUDE_TOLERANCE {
+            out.push(format!(
+                "amplitude_tolerance is {:e}",
+                o.amplitude_tolerance
+            ));
+        }
+        out
     }
 }
 pub struct LocalResult {
@@ -84,6 +122,11 @@ pub fn calculate(
     {
         return Err(invalid(
             "local-correlation cutoffs must be nonnegative and finite",
+        ));
+    }
+    if !options.amplitude_tolerance.is_finite() || options.amplitude_tolerance <= 0. {
+        return Err(invalid(
+            "the local-correlation amplitude_tolerance must be positive and finite",
         ));
     }
     let ctx = &integrals.context;
@@ -301,7 +344,7 @@ pub fn calculate(
             pair.t = t;
         }
         iterations = iteration + 1;
-        if largest < 1e-8 {
+        if largest < options.amplitude_tolerance {
             converged = true;
             break;
         }

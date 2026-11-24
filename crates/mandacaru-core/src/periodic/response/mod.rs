@@ -13,11 +13,11 @@
 //! state that is not converged is refused: the force is first order in the SCF residual.
 //!
 //! What is refused, with its cause (the engines' own words): float32 data, a DFT+U hybrid that is
-//! spin-polarized, spinor or on a mesh reduced beyond time reversal, more than two spin channels,
-//! a mesh reduced by symmetry in a snapshot without its operations, a magnetic spin-orbit crystal
-//! on a reduced mesh whose snapshot carries no magnetic group, a hybrid without its PAW spheres
-//! and projectors in the dual basis. A DFT+U crystal is differentiated, a hybrid one when it is
-//! unpolarized and scalar.
+//! a spinor, more than two spin channels, a mesh reduced by symmetry in a snapshot without its
+//! operations, a magnetic spin-orbit crystal on a reduced mesh whose snapshot carries no magnetic
+//! group, a hybrid without its PAW spheres and projectors in the dual basis. A DFT+U crystal is
+//! differentiated, a hybrid one when it is collinear (one or two spin channels, on any mesh the
+//! setup builds).
 //!
 //! A DFT+U crystal is rebuilt from three parts of its snapshot: the `hubbard` table (shells, `U`,
 //! `J`, the form and the seed), the `sites` block the hybrid's PAW spheres and projectors are

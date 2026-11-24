@@ -853,15 +853,6 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
         );
     }
     let error = |r: mandacaru_core::Result<Crystal>| r.err().expect("must raise").to_string();
-    // a hybrid functional takes the table (`tests/periodic_hubbard_hybrid.rs`, 2026-11-22) on one
-    // unpolarized block; two spin channels are refused by name
-    let message = error(try_load(&ctx, "cuh_7_spin", |m| {
-        m["functional"] = "hse06".into()
-    }));
-    assert!(
-        message.contains("hubbard_u") && message.contains("two spin channels"),
-        "{message}"
-    );
     // float32 samples
     let message = error(try_load(&ctx, "cuh_7", |m| {
         m["precision"] = "float32".into()

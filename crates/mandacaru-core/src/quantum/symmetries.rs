@@ -81,47 +81,25 @@ impl QuantumProblem {
             self.encoding.modes,
             self.encoding.particles,
         )?;
-        let m_half = self.encoding.modes / 2;
-        let is_spinor_total = self.basis.as_ref().is_some_and(|b| {
-            b.len() < (1usize << b.n)
-                && b.indices.as_slice().iter().any(|&enc| {
-                    let occ = self.encoding.decode(enc);
-                    (occ >> m_half).count_ones() as usize != self.encoding.particles[0]
-                })
-        });
         let sector = self
             .basis
             .as_ref()
             .is_some_and(|b| b.len() < (1usize << b.n));
-        let mut out = if self.is_register_free() {
-            Self::new_in(
-                ctx,
-                encoding,
-                self.hamiltonian.copy_into(ctx)?,
-                super::Space::Pauli {
-                    number_conserving: !self.conserved.is_empty(),
-                },
-                false,
-                false,
-            )?
-        } else if is_spinor_total {
-            Self::spinor_in(
-                ctx,
-                encoding,
-                self.hamiltonian.copy_into(ctx)?,
-                super::Space::Sector,
-                self.dense.is_some(),
-                false,
-            )?
+        let space = if self.is_register_free() {
+            super::Space::Pauli {
+                number_conserving: !self.conserved.is_empty(),
+            }
+        } else if sector {
+            super::Space::Sector
         } else {
-            Self::new(
-                ctx,
-                encoding,
-                self.hamiltonian.copy_into(ctx)?,
-                sector,
-                self.dense.is_some(),
-                false,
-            )?
+            super::Space::Register
+        };
+        let hamiltonian = self.hamiltonian.copy_into(ctx)?;
+        let dense = self.dense.is_some();
+        let mut out = if self.total_number {
+            Self::spinor_in(ctx, encoding, hamiltonian, space, dense, false)?
+        } else {
+            Self::new_in(ctx, encoding, hamiltonian, space, dense, false)?
         };
         let mut copied_pool = Vec::with_capacity(self.pool.len());
         for g in &self.pool {
