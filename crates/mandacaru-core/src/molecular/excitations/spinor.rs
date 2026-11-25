@@ -1,7 +1,11 @@
-//! The two-component linear response of a spinor Kohn-Sham PAW-LCAO molecule
-//! (`dev_plan/TDDFT_PLAN.md`, T8): Tamm-Dancoff and Casida excitations of a reference whose
-//! orbitals are complex spinors (a spin-orbit dataset, or noncollinear moments), with the
-//! noncollinear semilocal kernel ([`NoncollinearKernel`]).
+//! The two-component linear response of a spinor PAW-LCAO molecule (`dev_plan/TDDFT_PLAN.md`,
+//! T8): Tamm-Dancoff and Casida excitations of a reference whose orbitals are complex spinors (a
+//! spin-orbit dataset, or noncollinear moments). The kernel is the noncollinear semilocal one
+//! ([`NoncollinearKernel`]: LDA, PBE and the semilocal part of HSE06) with, for a screened hybrid,
+//! the exchange of the four spin blocks on the screened pair factors and the spheres' polarization
+//! kernel (at a Kramers-unpolarized reference), or, for two-component Hartree-Fock (`ghf` without a
+//! functional), the Coulomb and exchange of the SCF's own pair factors. r2SCAN and the nonlocal
+//! rVV10 correlation raise by name.
 //!
 //! The response is over the complex amplitudes `k` (occupied x empty) of the Hermitian change
 //! `dD(k) = sum_ia k_ia |a><i| + conj(k_ia) |i><a|`. With `G(k)_ia = <a| F1[dD(k)] |i>` (the
@@ -56,6 +60,82 @@ pub struct Spinors {
     pub minus: Vec<DMatrix<C64>>,
     /// The spinors (columns, ascending) over the nonorthogonal atomic basis, spin-up block first.
     pub atomic_orbitals: DMatrix<C64>,
+}
+
+impl Spinors {
+    fn state(&self, root: usize) -> Result<(&DMatrix<C64>, &DMatrix<C64>)> {
+        match (self.plus.get(root), self.minus.get(root)) {
+            (Some(plus), Some(minus)) => Ok((plus, minus)),
+            _ => Err(invalid("excitation root out of range")),
+        }
+    }
+    /// The transition density matrix of state `root` over the nonorthogonal atomic basis
+    /// (`2m x 2m`, spin-up block first): `P = sum_ia X_ia |a><i| + conj(Y_ia) |i><a|` of the spinors
+    /// `|p> = sum_mu A_mu,p |mu>`, so that `sum_mu,nu P_(mu s),(nu s') chi_mu chi_nu` is the
+    /// spin-resolved transition density `<0| psi+_s' psi_s |n>` and its Pauli components
+    /// ([`noncollinear::component`]) are the charge and the magnetization transition densities.
+    /// One matrix gives both moments: `tr(P O)` is `<0|r|n>` for the position integrals `O` (the `Y`
+    /// term enters with `+conj`) and `<0|grad|n>` for the gradient integrals (`-conj`, the operator
+    /// being antihermitian).
+    pub fn transition_density_matrix(&self, root: usize) -> Result<DMatrix<C64>> {
+        let (plus, minus) = self.state(root)?;
+        let (o, v) = plus.shape();
+        let half = C64::new(0.5, 0.);
+        let (x, y) = ((plus + minus) * half, (plus - minus) * half);
+        let (occupied, empty) = (
+            self.atomic_orbitals.columns(0, o),
+            self.atomic_orbitals.columns(o, v),
+        );
+        Ok(empty * x.transpose() * occupied.adjoint() + occupied * y.conjugate() * empty.adjoint())
+    }
+    /// The natural transition orbitals of state `root`: weights (descending, summing to one) and
+    /// the hole and particle spinors over the nonorthogonal atomic basis (`2m x o` columns),
+    /// from the singular values of `X + Y` (`X + Y = U S W^+`, hole `sum_i conj(U_ik) |i>`,
+    /// particle `sum_a conj(W_ak) |a>`, so that `sum_ia (X + Y)_ia |a><i| = sum_k s_k |p_k><h_k|`).
+    /// Each pair carries one phase, fixed so that the hole's largest atomic coefficient is real
+    /// and positive.
+    pub fn natural_transition_orbitals(
+        &self,
+        root: usize,
+    ) -> Result<(Vec<f64>, DMatrix<C64>, DMatrix<C64>)> {
+        let (t, _) = self.state(root)?;
+        let (o, v) = t.shape();
+        let (values, u) = eigen(t * t.adjoint())?;
+        let total: f64 = values.iter().map(|x| x.max(0.)).sum();
+        if !(total > 0.) {
+            return Err(invalid("an excitation amplitude vanishes"));
+        }
+        let (occupied, empty) = (
+            self.atomic_orbitals.columns(0, o),
+            self.atomic_orbitals.columns(o, v),
+        );
+        let rows = self.atomic_orbitals.nrows();
+        let mut weights = Vec::with_capacity(o);
+        let mut holes = DMatrix::zeros(rows, o);
+        let mut particles = DMatrix::zeros(rows, o);
+        for (column, k) in (0..o).rev().enumerate() {
+            let sigma = values[k].max(0.).sqrt();
+            weights.push(values[k].max(0.) / total);
+            let uk = u.column(k).map(|z| z.conj());
+            let mut hole = occupied * &uk;
+            let mut particle = if sigma > 1e-12 {
+                empty * (t.transpose() * &uk) / C64::new(sigma, 0.)
+            } else {
+                nalgebra::DVector::zeros(rows)
+            };
+            let pivot = (0..rows)
+                .max_by(|&a, &b| hole[a].norm().total_cmp(&hole[b].norm()))
+                .unwrap_or(0);
+            if hole[pivot].norm() > 0. {
+                let phase = hole[pivot].conj() / C64::new(hole[pivot].norm(), 0.);
+                hole *= phase;
+                particle *= phase;
+            }
+            holes.set_column(column, &hole);
+            particles.set_column(column, &particle);
+        }
+        Ok((weights, holes, particles))
+    }
 }
 
 /// The paired operators of a spinor reference, on `(Re k, Im k)`.
@@ -219,7 +299,9 @@ impl<'a> Spinor<'a> {
         }
         let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
         let reference_fock = match reference.functional.as_deref() {
-            Some(name) => spinor_dft::spinor_response(integrals, d, name, spin_orbit.as_ref())?.fock,
+            Some(name) => {
+                spinor_dft::spinor_response(integrals, d, name, spin_orbit.as_ref())?.fock
+            }
             None => integrals
                 .hartree_fock_operators("ghf", std::slice::from_ref(d))?
                 .1
@@ -417,7 +499,9 @@ impl<'a> Spinor<'a> {
                 Some(Exchange::HartreeFock(eri)) => {
                     Ok((pair_terms(eri, m, x, 1., true), ctx.allocate::<f64>(0)?))
                 }
-                _ => Err(invalid("a spinor reference has neither a kernel nor exchange")),
+                _ => Err(invalid(
+                    "a spinor reference has neither a kernel nor exchange",
+                )),
             };
         };
         let delta = self.channel_densities(x)?;
@@ -463,7 +547,11 @@ impl<'a> Spinor<'a> {
                 fock -= self.sphere_change(spheres, x)? * C64::new(*fraction, 0.);
             }
         }
-        if let Some(hub) = integrals.corrections.as_ref().and_then(|c| c.hubbard.as_ref()) {
+        if let Some(hub) = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.hubbard.as_ref())
+        {
             fock += hub.spinor_linear(ctx, x)?;
         }
         Ok((fock, xc))
@@ -483,15 +571,23 @@ impl<'a> Spinor<'a> {
             .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
             .collect();
         let half = |matrix: &DMatrix<f64>| matrix * 0.5;
-        let [up, down] = kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
-        let mut channels = vec![half(&(&up + &down)), DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
+        let [up, down] =
+            kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
+        let mut channels = vec![
+            half(&(&up + &down)),
+            DMatrix::zeros(m, m),
+            DMatrix::zeros(m, m),
+        ];
         channels.push(half(&(&up - &down)));
         for a in 1..3 {
             let [up, down] = kernels.apply(&half(&c[a]), &-half(&c[a]))?;
             channels[a] = half(&(&up - &down));
         }
         let mut out = DMatrix::zeros(2 * m, 2 * m);
-        let complex: Vec<DMatrix<C64>> = channels.iter().map(|v| v.map(|y| C64::new(y, 0.))).collect();
+        let complex: Vec<DMatrix<C64>> = channels
+            .iter()
+            .map(|v| v.map(|y| C64::new(y, 0.)))
+            .collect();
         noncollinear::assemble_into(&mut out, &complex, m);
         Ok(out)
     }
@@ -702,7 +798,8 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
 const ZERO_SQUARE: f64 = 1e-10;
 
 /// The lowest `request.num_states` excitations of the spinor reference `reference` (Tamm-Dancoff or
-/// Casida; adiabatic LDA or PBE), completed to whole groups of equal roots.
+/// Casida; the adiabatic kernel of LDA, PBE, HSE06 or Hartree-Fock), completed to whole groups of
+/// equal roots.
 pub(super) fn spinor_excitations(
     integrals: &MolecularIntegrals,
     reference: &MeanField,

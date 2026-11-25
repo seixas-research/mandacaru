@@ -79,6 +79,11 @@ enum Omega {
     Small(f64, f64),
     /// Everything zero.
     NoGradients,
+    /// Every gradient (`grad n` and `grad m`, free directions) a factor in `(lo, hi)` of its
+    /// natural size `n^(4/3)`: the round-off gradients of a symmetry point (the bond midpoint of a
+    /// molecule), where the ratio `omega~` of the contractions is of order one and says nothing
+    /// (RD3.24 NC-2c: the mixture quotient `(h_+ - h_-) / (2 mu omega)` had no digits there).
+    Weak(f64, f64),
 }
 
 fn noncollinear(rng: &mut Rng, mu: Mu, om: Omega, density: (f64, f64)) -> Fields {
@@ -137,6 +142,13 @@ fn noncollinear(rng: &mut Rng, mu: Mu, om: Omega, density: (f64, f64)) -> Fields
         Omega::NoGradients => {
             grad_n = [0.; 3];
             rows = [[0.; 3]; 3];
+        }
+        Omega::Weak(lo, hi) => {
+            let factor = rng.log_between(lo, hi);
+            grad_n = grad_n.map(|x| x * factor);
+            for row in &mut rows {
+                *row = row.map(|x| x * factor);
+            }
         }
     }
     // grad_m[i][a]
@@ -512,6 +524,22 @@ fn classes() -> Vec<Class> {
             name: "omega~ at the floor",
             mu: Mu::Lin(0.01, 0.9),
             om: Omega::Small(5e-9, 1e-7),
+        },
+        // the gradients of a symmetry point, with omega~ of order one (NC-2c)
+        Class {
+            name: "weak gradients 1e-30..1e-14 of n^(4/3), mu/n 0.01..0.9",
+            mu: Mu::Lin(0.01, 0.9),
+            om: Omega::Weak(1e-30, 1e-14),
+        },
+        Class {
+            name: "weak gradients 1e-14..1e-6 of n^(4/3), mu/n 0.01..0.9",
+            mu: Mu::Lin(0.01, 0.9),
+            om: Omega::Weak(1e-14, 1e-6),
+        },
+        Class {
+            name: "weak gradients 1e-14..1e-6 of n^(4/3), mu/n 1e-6..1e-2",
+            mu: Mu::Log(1e-6, 1e-2),
+            om: Omega::Weak(1e-14, 1e-6),
         },
     ]
 }
@@ -2067,7 +2095,7 @@ fn small_argument_sweep(potential_gate: f64, directional_gate: f64) {
                 .max(group_miss(&slope_array[..4], &e.tangent[..4]))
                 .max(group_miss(&slope_array[4..], &e.tangent[4..]));
             asymmetry = asymmetry.max(e.asymmetry);
-            auto = mandacaru_core::models::noncollinear_gga::regime_of(&f);
+            auto = mandacaru_core::models::noncollinear_gga::regime_of(&Model, &f).unwrap();
         }
         (potential, flux, tangent, asymmetry, auto)
     });
@@ -2265,7 +2293,7 @@ fn second_change_gate(name: &str, gate: f64) {
             *regimes
                 .entry(format!(
                     "{:?}",
-                    mandacaru_core::models::noncollinear_gga::regime_of(&f)
+                    mandacaru_core::models::noncollinear_gga::regime_of(&p, &f).unwrap()
                 ))
                 .or_default() += 1;
             worst = worst.max(miss);

@@ -16,7 +16,7 @@ do not carry.
 | `ghf` | Generalized (complex spinor) Hartree-Fock | no | yes | no | Analytic forces on a PAW-LCAO molecule, with or without a spin-orbit dataset; an all-electron basis raises `NotImplementedError` at `get_forces()`. |
 | `dft` | Kohn-Sham density functional theory | no | yes | yes | Functionals are `lda`, `pbe`, `r2scan`, `hse06`, `pbe+rvv10` and `r2scan+rvv10`. A geometry with a periodic axis runs the crystal solver (see below); `spin=True` or `unrestricted=True` separates the spin channels at equal populations. `hubbard_u=` adds the on-site DFT+U correction to a crystal or to a molecule on a PAW-LCAO basis, energy and analytic forces ([DFT+U](../guide/dft_u.md); [molecules](#dft-u-molecules)). |
 | `vqe` | Variational quantum eigensolver with a fixed ansatz | yes | yes | yes | UCCSD by default, or `ansatz={"name": "hva", ...}`. The only method with `energy_levels()`. On a crystal, see "Periodic" below. |
-| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp` and `spin-orbit`. |
+| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp` and `spin-orbit`; on a spinor model (a spin-orbit dataset) the default is `spin-orbit` and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise. |
 | `subspace-vqe` | Shared-unitary VQE for the lowest `num_states` states | yes | no | no | Levels are bare expectations, not Ritz values of the final subspace. |
 | `subspace-adapt-vqe` | ADAPT-VQE over the same shared subspace | yes | no | no | The pool gradient is the weighted sum over all references. |
 | `vasqa` | VASQA (Variational Adaptive Stochastic Quantum Algorithm): Markov-chain search over ansatz architectures | yes | yes | yes | The search controls are `max_steps` (default 200), `max_length`, `seed`, `temperature` and `move_weights`; `replicas` (with `replica_spacing`) is opt-in ([the VASQA tutorial](../tutorial/vasqa.md)). Supports local state-vector simulation, circuit execution (`execute_circuits=True`, `shots`), and chain checkpointing/resumption (`checkpoint=`, `resume=`). |
@@ -43,8 +43,14 @@ dynamics](#forces-available) owns the full list; the conditions per family:
   Hartree-Fock, with analytic forces) and the quantum methods, which build
   a complex generalized-orbital model from the spinor reference. `vqe`,
   `adapt-vqe`, `vasqa` and `valsqa` run with the `"spin-orbit"` pool, which is their
-  default there (the pools that keep the spin of an excitation raise); the four
-  `subspace-*` methods raise `NotImplementedError`.
+  default there (the pools that keep the spin of an excitation, `fermionic`, `qeb`,
+  `ceo` and `ceo-ovp`, raise `NotImplementedError` naming it); the four
+  `subspace-*` methods raise `NotImplementedError`. A frozen core and an active space
+  select Kramers pairs of spinors ([the spinor active space](#spinor-active-space)),
+  a supplied, loaded or Wannier-downfolded Hamiltonian that mixes alpha and beta
+  spin orbitals builds the same spinor model, and `vqe` and `adapt-vqe` have an
+  analytic force on it ([the spinor force](#forces-variational-spinor)). `ghf` has an
+  analytic force on a PAW-LCAO molecule too.
   `rhf` and `uhf` raise `NotImplementedError` ("spin-collinear Hartree-Fock on a
   spin-orbit dataset needs method='ghf', a variational solver, or 'dft'"). The
   stress of a molecule raises `PropertyNotImplementedError`; `hubbard_u` takes
@@ -74,7 +80,9 @@ is a central finite difference of the energy per cell (`vasqa` and `valsqa` need
 refused when the active space splits an exactly degenerate orbital group. A UPAW-LCAO basis, and a
 PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
 spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) is a spinor model on a generalized
-Hartree-Fock reference; it takes `crystal_orbitals="real-space"`, and its `get_forces()` raises. The
+Hartree-Fock reference with the `spin-orbit` pool by default; it takes `crystal_orbitals="real-space"`
+(`"k-space"` raises `ValueError`), and its `get_forces()`, unfolded bands, spectral function and
+`finite_size_correction()` raise, as do the subspace methods. The
 `get_stress()` of a quantum method raises `NotImplementedError` for every basis (see
 [the crystal guide](../guide/bloch.md)). `subspace-vqe`, `subspace-adapt-vqe`, `rhf`,
 `uhf` and `ghf` raise on a crystal. `dft` forces and stress on a crystal are supported
@@ -99,11 +107,14 @@ without `hubbard_u=` where the ground state accepts it (molecules, closed
 or open shell; an open shell gives the spin-conserving excitations of both spins with
 `<S^2>` of each root, and takes `spin=None`); a spinor Kohn-Sham reference (a spin-orbit
 dataset or noncollinear initial moments) gets its two-component response with `lda` or
-`pbe`; and an insulating `lda` or `pbe` crystal (closed shell, spin-polarized, or spinor, with
+`pbe`, or with `hse06` at a Kramers-unpolarized reference (a magnetized spinor reference with a
+hybrid raises); `method="ghf"` gets two-component Hartree-Fock (TDHF) roots;
+and an insulating `lda` or `pbe` crystal (closed shell, spin-polarized, or spinor, with
 or without spin-orbit coupling) gets Bethe-Salpeter excitons, Tamm-Dancoff or, with
 `approximation="casida"`, in the coupling form (dense, at most 1500 transitions).
 Every other method raises, the rVV10 pairings (`pbe+rvv10`, `r2scan+rvv10`) raise because
-the nonlocal kernel is not implemented, and `energy_levels()` stays the quantum route.
+the nonlocal kernel is not implemented (and r2SCAN on a spinor reference, for the missing
+noncollinear meta-GGA kernel), and `energy_levels()` stays the quantum route.
 Giving the calculator `excited_state=` (`rhf`, `uhf` or `dft` on a molecule with a PAW-LCAO
 basis) makes `get_potential_energy()` and `get_forces()` those of one root
 ([Excited states of molecules](../guide/excited_states.md)).
@@ -114,8 +125,10 @@ for the first three; `hse06` with it raises): it kicks the orbitals and propagat
 returned view holds the dipole trace and its spectra. An insulating crystal (`lda`, `pbe` or
 `r2scan`, with or without `hubbard_u`) is propagated in the velocity gauge, and
 `get_dielectric_function()` gives its frequency-domain response (it also takes a spinor
-crystal, with or without spin-orbit coupling, which `get_real_time()` refuses). The rVV10
-pairings, spin-orbit datasets, fractional occupations and `precision="float32"` raise, so do
+crystal, with or without spin-orbit coupling, which `get_real_time()` refuses). A molecule on
+a spin-orbit dataset (a spinor reference) propagates with `lda`, `pbe` or `hse06` and a density
+kick; r2SCAN, a spin kick and plain `method="ghf"` raise for it. The rVV10
+pairings, fractional occupations and `precision="float32"` raise, so do
 a metal, a hybrid or an rVV10 crystal and (in `get_real_time()` only) a spinor crystal, and
 every quantum method raises `ValueError`
 ([Real-time TD-DFT of molecules](../guide/real_time.md)).
@@ -143,8 +156,12 @@ A few more conditions are checked against the method:
 - `ansatz="hva"` is accepted only with `method="vqe"` and `pool="fermionic"`.
 - `pool=` left out resolves by method: `"ceo"` for `adapt-vqe` and `subspace-adapt-vqe`,
   `"fermionic"` for `vqe`, `subspace-vqe`, `vasqa` and `valsqa`
-  (the fixed ansatz and the search methods are built on the fermionic excitations). An explicit
-  `pool=` always wins; the log's `pool:` line reports the one used.
+  (the fixed ansatz and the search methods are built on the fermionic excitations); on a
+  spinor model (a spin-orbit dataset, a spin-mixing supplied, loaded or downfolded
+  Hamiltonian) it is `"spin-orbit"` for every quantum method, written back so the log's
+  `pool:` line states the one that ran. An explicit
+  `pool=` always wins, except that `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise on a
+  spinor model.
 - `energy_levels()` raises `ValueError` unless the calculator is `vqe`.
 - Architecture-search controls (`max_steps`, `record`, `screen_insertions`,
   `proposal_model`, `replicas`, `replica_spacing`) are accepted only by `vasqa` and `valsqa`; `proposal_model`

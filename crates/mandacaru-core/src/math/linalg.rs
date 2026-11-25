@@ -415,8 +415,7 @@ fn jacobi(mut a: DMatrix<f64>) -> Option<(DVector<f64>, DMatrix<f64>)> {
 /// full bound, exactly as in [`verified_hermitian`], so the real and the complex path resolve a
 /// matrix alike. Callers feed this path to tolerance-gated loops (Davidson subspaces, response
 /// canonicalization, Fock blocks of the local-correlation domains), whose stationarity is no
-/// better than the eigenvectors. Measured 2026-11-23
-/// (`dev_plan/reports/EIGENSOLVER_FALLBACK_2026-11-23.md`): accurate QR results sit near
+/// better than the eigenvectors. Measured 2026-11-23: accurate QR results sit near
 /// `2.5e-16 n` relative error, so a tenth is still 40 times rounding. Of the 1363 real calls of
 /// the H3 excited-state gradient fixture, 66 fell back at the full bound and 46 more (3.4 %) lay
 /// in the 0.1 to 1 band that now falls back. The Jacobi result of the 13 real `n = 12` matrices of

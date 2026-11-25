@@ -169,6 +169,23 @@ that map, and what is refused is in [the forces guide](#forces-factorized):
   a Cholesky tolerance of $10^{-12}$ Ha; a looser tolerance leaves an error of the
   order of the tolerance in the force, as it does for the dense route.
 
+**A spinor model.** A molecule on a spin-orbit dataset takes the same representation for its
+energy ([quantum methods on a spin-orbit dataset](#spinor-quantum-model)). Each leaf is
+projected on the complex spinors, which makes it a complex Hermitian $n \times n$ matrix
+($n$ the number of spinors, no spin sum), diagonalized, and truncated the same way; the
+bound is a quarter of the spin-free one, $\tfrac12 \sum_l (S_l^2 - R_l^2)$, and the
+eigenvalues of a Kramers doublet are dropped together, so the truncated Hamiltonian keeps
+time-reversal symmetry. A leaf stores $2n + 1$ real numbers per kept eigenpair against
+$2n^4$ for the dense complex tensor. At 16 spinors (HBr, `pbe-fr`) the model has 269 leaves,
+239 of them PAW augmentation factors that are kept whole, and holds 120 thousand to 123
+thousand real numbers against the dense 131 thousand: **no saving at that size**, and no
+peak process memory was measured; the representation is for larger $n$, where $n^4$
+outgrows the number of leaves times $n^2$. At a truncation of 0 its ground energy equals the
+dense model's to 6e-12 Ha on 16 spinors and 4e-14 Ha with a frozen pair; at truncations of
+1e-6 to 1e-2 Ha the change of the exact ground energy (1.8e-11 to 1.5e-5 Ha) stays inside the
+bound (4.6e-9 to 9.6e-3 Ha). Its force and its `measurement_scheme="double-factorized"`
+raise (`NotImplementedError` and `ValueError`).
+
 (scalability-force-memory)=
 ### The force and the four-index tensor
 

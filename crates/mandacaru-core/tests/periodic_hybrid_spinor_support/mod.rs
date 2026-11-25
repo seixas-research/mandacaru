@@ -42,7 +42,7 @@ pub fn read(name: &str) -> Value {
         .map(|folder| root.join(folder).join(name))
         .find(|p| p.exists())
         .unwrap_or_else(|| {
-            panic!("no fixture {name}: re-freeze it with periodic_freeze_hybrid_spinor.rs")
+            panic!("missing pre-frozen hybrid-spinor fixture {name} in test/migration/")
         });
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }

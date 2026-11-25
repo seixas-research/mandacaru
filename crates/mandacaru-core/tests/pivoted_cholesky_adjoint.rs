@@ -2,7 +2,6 @@
 //! gated on dense random positive semidefinite families against Romberg differences of the
 //! factors themselves (G-F1a, any `M`), and the closed Nystrom form against the adjoint with
 //! `M = Gamma L` and against a difference of an independently computed approximant (G-F1b).
-//! `FACTORIZED_FORCES_PLAN.md` sections 2.2, 2.4 and 4.
 use mandacaru_core::math::pivoted_cholesky::{nystrom_gradient, PivotGradient, PivotedCholesky};
 use nalgebra::DMatrix;
 

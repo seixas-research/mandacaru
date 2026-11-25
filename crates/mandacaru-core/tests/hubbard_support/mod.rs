@@ -1,6 +1,6 @@
-//! Loader for the DFT+U crystal fixtures written by `tests/periodic_freeze_hubbard.rs`: a small
-//! metadata JSON beside a git-ignored `.npz` that holds the arrays the metadata names by key.
-//! Only what `np.savez` writes is read (stored entries, optional zip64 extra field, `.npy`
+//! Loader for the pre-frozen DFT+U crystal fixtures under `test/migration/reference/hubbard`:
+//! a small metadata JSON beside a git-ignored `.npz` that holds the arrays the metadata names by
+//! key. Only what `np.savez` writes is read (stored entries, optional zip64 extra field, `.npy`
 //! version 1 or 2).
 #![allow(dead_code)]
 
@@ -111,8 +111,7 @@ pub fn try_load_in(
 ) -> mandacaru_core::Result<Crystal> {
     let json = dir.join(format!("{case}.json"));
     let npz = dir.join(format!("{case}.npz"));
-    let generate =
-        "Generate the fixtures with the ignored `periodic_freeze_hubbard` test (its module doc)";
+    let generate = "Expected pre-frozen DFT+U crystal fixtures in test/migration/reference/hubbard";
     let text = std::fs::read_to_string(&json)
         .unwrap_or_else(|e| panic!("{}: {e}. {generate}", json.display()));
     let bytes =

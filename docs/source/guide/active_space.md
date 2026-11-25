@@ -297,9 +297,10 @@ and truncated as for a spin-free model, with the eigenvalues of a Kramers double
 dropped together; the frozen core is folded in from the whole leaves. Its energy
 equals the dense model's at a truncation of 0 (to the 1e-12 Hartree cutoff of the
 Pauli coefficients, a few 1e-12 Ha on 16 spinors) and stays inside its error bound,
-`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it, and
-`measurement_scheme="double-factorized"` on a spinor model, raise
-`NotImplementedError`.
+`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it raises
+`NotImplementedError`, and `measurement_scheme="double-factorized"` on a spinor model
+raises `ValueError` ("needs a spin-free model"); the memory of the representation is in
+[the scalability guide](scalability.md).
 A partition that cuts an exactly degenerate group of spinors (levels within
 1e-8 Ha, more than one pair) raises `NotImplementedError` naming the group:
 choose the counts or indices so that the cut falls between groups.

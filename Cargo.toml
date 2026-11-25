@@ -4,7 +4,7 @@ default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels"]
 resolver = "2"
 
 [workspace.package]
-version = "26.11.25"
+version = "26.11.26"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -31,18 +31,27 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 pyo3-build-config = "0.30"
 
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "unwind"
+strip = "debuginfo"
 
-# Tests: the release optimizations without whole-program LTO. Each of the ~250 integration-test
-# binaries links mandacaru-core, and a fat-LTO link per binary made the test build take 25 minutes.
-# LTO and codegen units do not change IEEE results (no FMA contraction by default). The wheel
-# keeps `[profile.release]`.
+# Tests: release optimizations without whole-program LTO, debug symbols, or multi-GB incremental
+# caches across the integration-test binaries. The wheel keeps `[profile.release]`.
 [profile.release-test]
 inherits = "release"
 lto = false
 codegen-units = 16
-incremental = true
+debug = 0
+strip = "debuginfo"
+incremental = false

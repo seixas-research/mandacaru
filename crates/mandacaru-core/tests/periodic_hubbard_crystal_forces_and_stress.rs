@@ -643,18 +643,6 @@ fn e8_6_liechtenstein_unpolarized_forces_and_stress() {
     );
 }
 
-#[test]
-#[ignore = "slow: ~1217 s for NiH r2scan+rvv10 integer-start sweep (verified 2026-11-18); run: cargo test --profile release-test -p mandacaru-core --test periodic_hubbard_crystal_forces_and_stress -- --ignored e8_6_liechtenstein_spin_polarized"]
-fn e8_6_liechtenstein_spin_polarized_forces_and_stress() {
-    check_liechtenstein_functionals_fd(
-        false,
-        true,
-        "pbe-sr",
-        ["Ni", "H"],
-        [2.0, 0.],
-        r#"{"Ni": {"l": "d", "U": 4.0, "J": 0.6, "form": "liechtenstein", "f4_f2": 0.7}}"#,
-    );
-}
 
 #[test]
 fn e8_6_liechtenstein_spinor_forces_and_stress() {

@@ -124,7 +124,12 @@ the fermionic excitations, `subspace-vqe`, `vasqa` and `valsqa`), on a molecule 
 crystal alike. The fermionic pool can stop above the exact energy: on
 the 4-cell metallic hydrogen chain it stops 0.0196 eV above it, where `qubit` and `ceo`
 reach it. The price of `ceo` is a larger pool, with the same measurement cost per gradient.
-An explicit `pool=` always wins.
+An explicit `pool=` always wins, with one exception: on a spinor model (a molecule or a
+crystal supercell on a spin-orbit dataset, or a Hamiltonian that mixes alpha and beta spin
+orbitals) the default is `spin-orbit` for every method, and `fermionic`, `qeb`, `ceo` and
+`ceo-ovp` raise, because their generators keep the spin of an excitation and a spinor
+model has none to keep. On HBr the CEO pool stops 5.0e-4 Ha above the exact ground state of
+the spinor model, where the `spin-orbit` pool reaches it to better than $10^{-13}$ Ha.
 
 Fermionic excitation generators preserve the specified electron counts. A
 single Pauli term extracted from an excitation need not do so; a qubit-pool
@@ -137,7 +142,10 @@ except `qubit` and `spin-orbit`.
 The `spin-orbit` pool contains both $T - T^\dagger$ and $i(T + T^\dagger)$ for
 spin-changing singles and doubles, so the ansatz can mix $\alpha$ and $\beta$
 spin. It conserves the total particle number but not the spin populations, and it
-needs the untapered register: it refuses `mapping="parity_reduced"`.
+needs the untapered register: it refuses `mapping="parity_reduced"`. It is the pool of a
+spinor model, whose only conserved number is the electron count: the sector is the
+total-number one, and the Kramers pairs of the reference are the units of an active space
+([spinor active spaces](../guide/active_space.md)).
 
 The `ceo` pool follows Ramôa *et al.*, *npj Quantum Information* **11**, 86
 (2025). A set of four spin-orbitals admits more than one qubit excitation, and every

@@ -31,7 +31,8 @@ print(result.acceptance_by_move)   # {"insert": (accepted, proposed), ...}
 ```
 
 The pool is any of those ADAPT-VQE uses: `"fermionic"`, `"qubit"`, `"qeb"`,
-`"ceo"`, `"ceo-ovp"` or `"spin-orbit"`. The problem setup (basis, grid, mapping,
+`"ceo"`, `"ceo-ovp"` or `"spin-orbit"` (on a spin-orbit dataset `"spin-orbit"` is the default and
+`"fermionic"`, `"qeb"`, `"ceo"` and `"ceo-ovp"` raise; [quantum methods on a spin-orbit dataset](#spinor-quantum-model)). The problem setup (basis, grid, mapping,
 active space, sector, `sparse`) is shared with ADAPT-VQE. The search uses local
 state vectors and starts from the empty sequence: `min_length` must be `0`, and
 circuit execution (`shots`, a non-default `device`) and `resume=` raise

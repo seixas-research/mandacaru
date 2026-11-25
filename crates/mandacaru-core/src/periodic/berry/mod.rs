@@ -1,6 +1,5 @@
 //! Berry phases, Wilson loops, Berry curvature, Chern numbers, the electric polarization and the
-//! anomalous Hall conductivity of a converged crystal. Atomic units; `dev_plan/BERRY_PLAN.md`
-//! holds the formulas and conventions.
+//! anomalous Hall conductivity of a converged crystal. Atomic units.
 //!
 //! Everything is built on the shared Bloch-mesh sampler ([`crate::periodic::bloch_mesh`]):
 //! [`Frame::from_point`] re-diagonalizes at a k-point

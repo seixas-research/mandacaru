@@ -1245,7 +1245,10 @@ class Mandacaru(ASEProperties, Calculator):
         magnetized reference with ``xc="pbe"`` or a spin-orbit dataset raises
         ``NotImplementedError`` by name; ``"casida"`` where both spins flip, a
         reference with electrons of both spins such as H3, is solved densely); other references
-        raise ``NotImplementedError`` by name, a crystal included, as does a
+        raise ``NotImplementedError`` by name, a crystal included (among them a spinor
+        ``xc="hse06"``, ``"r2scan"`` or rVV10 reference and two-component Hartree-Fock,
+        ``method="ghf"``, whose excitation energies ``get_excitations`` gives but whose
+        excited-state forces do not exist yet), as does a
         root within 1e-6 Ha of another (a multiplet has no single gradient),
         except on a spinor reference, where such a group takes the mean of its
         roots and their gradients (the state-averaged energy and forces).

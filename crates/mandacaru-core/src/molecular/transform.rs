@@ -373,7 +373,7 @@ impl Model {
     /// Refuses the analytic force of a double-factorized model where its derivative does not
     /// exist (`supercell`: the integrals are a PAW-LCAO supercell's). On a molecule every route
     /// has it: at a truncation of exactly 0 the model equals the dense one, and the pivot-side
-    /// derivative of the truncated leaves (`cholesky_force`, `FACTORIZED_FORCES_PLAN.md` FF-4c and
+    /// derivative of the truncated leaves (`cholesky_force`, FF-4c and
     /// FF-5) covers a truncation above zero, for the state-vector, subspace and device routes,
     /// closed-shell and unrestricted. On a supercell the Cholesky factors are stored per
     /// translation orbit ([`Eri::Translated`]), whose derivative is not implemented: a model that

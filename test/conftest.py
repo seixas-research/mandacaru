@@ -40,9 +40,9 @@ import pytest
 # set their own with monkeypatch.
 os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 
-TEST_LIMIT_S = 180.0
-SESSION_LIMIT_S = 1200.0
-RSS_LIMIT_GB = 8.0
+TEST_LIMIT_S = 30.0
+SESSION_LIMIT_S = 180.0
+RSS_LIMIT_GB = 4.0
 #: Rows of the per-test table shown in the terminal (the file has them all).
 TERMINAL_ROWS = 25
 

@@ -117,6 +117,33 @@ respect to the two spin densities, three density-gradient contractions and two
 kinetic-energy densities. The molecular solver forms these fields from its
 current density matrices on every SCF evaluation.
 
+(dft-noncollinear)=
+### Noncollinear exchange-correlation of a spinor molecule
+
+A spinor Kohn–Sham state (a spin-orbit dataset or noncollinear initial moments,
+[open shells](open_shell.md)) carries the charge and three magnetization components, and
+the functional above is a function of two spin densities. For a molecule, `lda`, `pbe`,
+`pbe+rvv10` and `hse06` (its semilocal short-range part on the grid and in the PAW
+spheres) take the collinear point function through one smooth completion: it is built
+from polynomial invariants of the charge, the magnetization and their gradients,
+evaluated as a two-branch mixture of the collinear function, a smoothed form of the variables of Scalmani and Frisch (*J. Chem. Theory
+Comput.* **8**, 2193 (2012),
+[doi:10.1021/ct300441z](https://doi.org/10.1021/ct300441z)). It contains no
+$|m|$, magnetization direction or sign, so a node of the magnetization is a regular
+point, and it chooses no global spin axis: fragments with different moment directions are
+each described correctly, and a global spin rotation changes the energy by roundoff
+(about 1e-15 Ha). It is exact in the collinear limit: a collinear state embedded in the
+spinor model has the unrestricted energy to 1.4e-13 Ha (HSE06) and 5.7e-14 Ha (PBE) and
+the unrestricted force to 1.2e-13 Ha/Bohr. The same function serves the grid, the spheres
+and the response kernel, so the kernel is the derivative of the potential it follows.
+The gold-beryllium dimer with spin-orbit coupling has an analytic HSE06 force within
+2.8e-7 eV/Å of its fixed-density finite difference.
+
+The price is time: the closed-shell HSE06 spinor SCF of a small molecule takes about 5 to 6
+times as long as it did before this formulation, and the spin-orbit gold-beryllium cell about
+the same time.
+A crystal and the molecular `r2scan` keep the local spin frame of the earlier form.
+
 ### Meta-GGA response
 
 For each spin channel,
@@ -225,8 +252,11 @@ solves the adiabatic linear-response (TD-DFT) equations for the lowest excitatio
 oscillator strengths, transition dipoles and natural transition orbitals. An open shell
 (unrestricted Kohn-Sham) gives the spin-conserving excitations of both spins, with `<S^2>`
 of each root, and leaves `spin` unset. A spinor reference (a spin-orbit dataset or
-noncollinear initial moments) has its own two-component response with `lda` and `pbe`. The
-rVV10 pairings raise, and so does a spinor reference with `r2scan` or `hse06`. An insulating
+noncollinear initial moments) has its own two-component response with `lda` and `pbe`, and
+with `hse06` at a Kramers-unpolarized reference (a closed shell); `method="ghf"` gives the
+two-component Hartree–Fock roots. The
+rVV10 pairings raise, and so does a spinor reference with `r2scan`, or with `hse06` at a
+magnetized reference. An insulating
 `lda` or `pbe` crystal, closed shell, spin-polarized or spinor (with or without spin-orbit
 coupling), solves the Bethe-Salpeter equation instead, in the Tamm-Dancoff form or, with
 `approximation="casida"`, in the coupling form. `excited_state=` makes the
@@ -419,3 +449,5 @@ the rVV10 nonlocal correlation functional described above (`pbe+rvv10` or
   [doi:10.1103/PhysRevB.87.041108](https://doi.org/10.1103/PhysRevB.87.041108).
 - Román-Pérez and Soler, *Physical Review Letters* **103**, 096102 (2009),
   [doi:10.1103/PhysRevLett.103.096102](https://doi.org/10.1103/PhysRevLett.103.096102).
+- Scalmani and Frisch, *Journal of Chemical Theory and Computation* **8**, 2193 (2012),
+  [doi:10.1021/ct300441z](https://doi.org/10.1021/ct300441z).

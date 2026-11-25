@@ -8,7 +8,7 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
-use paw_supercell_support::{cells_with_basis, silicon_cell, Primitive};
+use paw_supercell_support::{cells_with_basis, hydrogen_chain_cell, silicon_cell, Primitive};
 
 use mandacaru_core::{
     molecular::{periodic::paw::SUPERCELL_CHOLESKY_TOLERANCE, MolecularIntegrals, ScfOptions},
@@ -85,12 +85,19 @@ fn silicon(basis: &str, _mesh: [usize; 3]) -> Arc<mandacaru_core::periodic::setu
     ))
 }
 
+fn hydrogen_chain(basis: &str) -> Arc<mandacaru_core::periodic::setup::PeriodicSetup> {
+    let ctx = Context::new(Some(2), 3 << 30).unwrap();
+    let cell: Primitive = hydrogen_chain_cell();
+    Arc::new(cells_with_basis(
+        &ctx, "lda-sr", false, &cell, 1, [0.; 3], basis,
+    ))
+}
+
 /// Si 2 x 1 x 1 at SZ (`m = 16`, 136 pairs): measured against the reference 1e-12 (rank 136),
 /// 1e-6 drops four pairs and moves the RHF energy per cell by +2.69e-7 and the correlation by
 /// -2.17e-9 Hartree; 1e-5 drops 30 and moves them by +2.39e-5 and +5.09e-7: the energy follows
 /// the tolerance, and the default is exact on this cell. (Re-measured 2026-11-23 after the
-/// v26.11.22-23 model changes, `dev_plan/reports/SURFACE_MOVES_2026-11-23.md`; the bounds
-/// below were not changed.)
+/// v26.11.22-23 model changes; the bounds below were not changed.)
 #[test]
 fn the_energy_per_cell_follows_the_tolerance_on_silicon_sz() {
     let setup = silicon("SZ", [2, 1, 1]);
@@ -170,16 +177,17 @@ fn the_default_tolerance_holds_the_energy_per_cell_on_silicon_dzp() {
     assert!((got.correlation - reference.correlation).abs() < 1e-8);
 }
 
-/// Si 2 x 2 x 1 at DZP (`m = 104`, 5460 pairs), the largest production-basis mesh whose RHF
-/// reference runs: the default against the tolerance 1e-10 (which keeps 72 % of the pairs).
+/// H2 chain 2 x 2 x 1 at DZP (`m = 40`, 820 pairs), a four-cell polarization-shell supercell:
+/// the default tolerance against the 1e-12 reference.
 #[test]
-#[ignore = "slow: about 20 min (two factorizations and RHF runs on m = 104); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_supercell_tolerance -- --ignored silicon_dzp_four --nocapture"]
-fn the_default_tolerance_holds_the_energy_per_cell_on_silicon_dzp_four_cells() {
-    let setup = silicon("DZP", [2, 2, 1]);
-    let reference = run(&setup, [2, 2, 1], Some(1e-10), false);
+#[ignore = "slow: 10 s (measured 2026-11-24 in release-test; H2 DZP 2x2x1); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_supercell_tolerance -- --ignored --exact the_default_tolerance_holds_the_energy_per_cell_on_hydrogen_dzp_four_cells --nocapture"]
+fn the_default_tolerance_holds_the_energy_per_cell_on_hydrogen_dzp_four_cells() {
+    let setup = hydrogen_chain("DZP");
+    let reference = run(&setup, [2, 2, 1], Some(REFERENCE), false);
     let got = run(&setup, [2, 2, 1], None, false);
+    let pairs = 40 * 41 / 2;
     println!(
-        "Si DZP 2x2x1: default {SUPERCELL_CHOLESKY_TOLERANCE:e}: rank {} of 5460 (1e-10: {}), RHF/cell {:+.2e}",
+        "H2 DZP 2x2x1: default {SUPERCELL_CHOLESKY_TOLERANCE:e}: rank {} of {pairs} (reference {}), RHF/cell {:+.2e}",
         got.rank,
         reference.rank,
         got.rhf - reference.rhf

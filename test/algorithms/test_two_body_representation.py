@@ -129,7 +129,7 @@ class TestASavedFactorizedHamiltonian:
 class TestTheForceOfAFactorizedModel:
     """The analytic variational force of a double-factorized model: at truncation ``0`` the
     representation drops only roundoff pairs and equals the dense model, so its force equals the
-    dense force (``FACTORIZED_FORCES_PLAN.md`` FF-4a, gate G-F4a). A truncation above ``0`` has
+    dense force (FF-4a, gate G-F4a). A truncation above ``0`` has
     the exact derivative of its truncated operator at a fixed kept set (FF-4c, gate G-F4c, against
     the reconverged finite difference of the truncated energy: ``tests/double_factorized_force.rs``)
     on a closed-shell and an unrestricted Hartree-Fock reference, and on the subspace and device

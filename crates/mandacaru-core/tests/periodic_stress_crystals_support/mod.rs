@@ -1,8 +1,8 @@
-//! Shared by the `periodic_stress_crystals*` tests: the frozen real-crystal strain cases of
-//! `periodic_freeze_snapshot.rs` (`reference/periodic_strain/<case>.json` with the unstrained
-//! snapshot `<case>.snapshot.json`; a second step family `<case>_b.json` shares the snapshot), the
-//! crystal built from them with the force tests' loader, the pins asserted, and the gate of one
-//! strain entry from its measured floor.
+//! Shared by the `periodic_stress_crystals*` tests: the pre-frozen real-crystal strain cases
+//! (`reference/periodic_strain/<case>.json` with the unstrained snapshot `<case>.snapshot.json`; a
+//! second step family `<case>_b.json` shares the snapshot), the crystal built from them with the
+//! force tests' loader, the pins asserted, and the gate of one strain entry from its measured
+//! floor.
 //!
 //! The oracle is `+dF/d eps_ab` of the Rust SCF's free energy (Hartree, one entry at a time,
 //! unsymmetrized), Richardson over the three steps of the manifest.
@@ -12,8 +12,8 @@
 //! grid step by default, so a strain difference that lets it follow the strained grid is not the
 //! derivative the stress is: it missed the zz stress of the skew LiH cell by 3.6e-6 eV/A^3 (PBE
 //! and HSE06 alike), in proportion to the strain derivative of the third lattice vector's length.
-//! Every oracle pins sigma (`PeriodicSetup::with_cell`; the Python route's `ion_width` hook);
-//! `periodic_freeze_hybrid.rs` re-freezes the hybrid cases that way.
+//! Every oracle pins sigma (`PeriodicSetup::with_cell`; the Python route's `ion_width` hook), and
+//! the hybrid strain reference cases record that pinned sigma.
 #![allow(dead_code)]
 
 use crate::periodic_gradient_crystals_support::{paw_root, Data};
@@ -35,7 +35,7 @@ pub fn root() -> PathBuf {
 pub fn read(name: &str) -> Value {
     let path = root().join(name);
     let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{path:?}: {e} (re-freeze it with periodic_freeze_snapshot.rs, MANDACARU_FREEZE_KIND=strain)"));
+        .unwrap_or_else(|e| panic!("{path:?}: {e} (missing pre-frozen strain reference fixture)"));
     serde_json::from_str(&text).unwrap()
 }
 

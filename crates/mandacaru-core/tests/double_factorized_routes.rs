@@ -1,5 +1,5 @@
 //! The analytic variational force of a double-factorized model on every route that has it
-//! (`dev_plan/FACTORIZED_FORCES_PLAN.md`, FF-5, gates G-F5 and the route gates of section 14).
+//! (FF-5, gates G-F5 and the route gates).
 //!
 //! FF-4a and FF-4c gave the state-vector force of a closed-shell molecule: equal to the dense force at
 //! a truncation of exactly 0, and the exact derivative of the truncated leaves (at a fixed kept set,

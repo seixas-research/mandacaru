@@ -140,18 +140,100 @@ fn a_spinor_double_factorization_without_truncation_is_the_dense_model() {
 }
 
 #[test]
-#[ignore = "slow: 751 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_factorized -- --ignored --exact a_truncated_spinor_double_factorization_stays_inside_its_error_bound"]
 fn a_truncated_spinor_double_factorization_stays_inside_its_error_bound() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    use mandacaru_core::molecular::{
+        integrals::Eri, spinor_factorized::SpinorFactorized, transform::Model,
+    };
+    let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
-        let base = hbr(&ctx);
-        let reference = state(&base);
-        let e_dense = energy(&ctx, &reference.active_model(&base, "{}").unwrap());
+        let (m, rank) = (4usize, 6usize);
+        let n = 2 * m;
+        let pairs = m * (m + 1) / 2;
+        let mut factors = vec![0.; pairs * rank];
+        for p in 0..m {
+            for q in 0..=p {
+                let pq = p * (p + 1) / 2 + q;
+                for k in 0..rank {
+                    let scale = 0.8 * 0.25f64.powi(k as i32);
+                    factors[pq * rank + k] = scale * (((pq * 7 + k * 13 + 1) as f64) * 0.43).sin();
+                }
+            }
+        }
+        let eri = Eri::Cholesky {
+            m,
+            rank,
+            factors: ctx.copy_slice(&factors).unwrap(),
+            residual: Some(0.),
+            pivots: ctx.copy_slice(&(0..rank).collect::<Vec<_>>()).unwrap(),
+        };
+        // A complex spin-mixing unitary matrix (2m x n).
+        let seed = DMatrix::from_fn(n, n, |i, j| match i.cmp(&j) {
+            std::cmp::Ordering::Equal => C64::new((i as f64 + 1.) * 0.3, 0.),
+            std::cmp::Ordering::Less => C64::new(
+                ((i * 11 + j * 5 + 1) as f64 * 0.37).sin() * 0.4,
+                ((i * 3 + j * 17 + 1) as f64 * 0.29).sin() * 0.4,
+            ),
+            std::cmp::Ordering::Greater => C64::new(
+                ((j * 11 + i * 5 + 1) as f64 * 0.37).sin() * 0.4,
+                -((j * 3 + i * 17 + 1) as f64 * 0.29).sin() * 0.4,
+            ),
+        });
+        let (_, spinors) = eigen(seed).unwrap();
+        let (up, down) = (spinors.rows(0, m), spinors.rows(m, m));
+        let mut two_dense = vec![C64::default(); n * n * n * n];
+        for k in 0..rank {
+            let factor = eri.factor(k).map(|x| C64::new(x, 0.));
+            let leaf = up.adjoint() * &factor * &up + down.adjoint() * &factor * &down;
+            for p in 0..n {
+                for r in 0..n {
+                    let l_pr = leaf[(p, r)];
+                    for q in 0..n {
+                        for s in 0..n {
+                            two_dense[((p * n + q) * n + r) * n + s] += l_pr * leaf[(q, s)];
+                        }
+                    }
+                }
+            }
+        }
+        let mut one_vec = vec![C64::default(); n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let v = if i == j {
+                    C64::new(-1.2 + 0.3 * i as f64, 0.)
+                } else {
+                    C64::new(
+                        ((i * 7 + j * 3 + 1) as f64 * 0.41).sin() * 0.15,
+                        ((i * 5 + j * 11 + 1) as f64 * 0.23).sin() * 0.1,
+                    )
+                };
+                one_vec[i * n + j] = v;
+                one_vec[j * n + i] = v.conj();
+            }
+        }
+        let dense = Model::new(
+            &ctx,
+            m,
+            [1, 1],
+            ctx.copy_slice(&one_vec).unwrap(),
+            ctx.copy_slice(&two_dense).unwrap(),
+            0.,
+            true,
+        )
+        .unwrap();
+        let e_dense = energy(&ctx, &dense);
         let mut last_kept = usize::MAX;
         for truncation in [1e-6, 1e-4, 1e-3, 1e-2] {
-            let factorized = reference
-                .active_model_with(&base, "{}", Representation::DoubleFactorized { truncation })
-                .unwrap();
+            let (df, core) =
+                SpinorFactorized::from_eri(&ctx, &eri, &spinors, 0, truncation).unwrap();
+            assert_eq!(core.constant, 0.);
+            let factorized = Model::spinor_double_factorized(
+                &ctx,
+                [1, 1],
+                ctx.copy_slice(&one_vec).unwrap(),
+                df,
+                0.,
+            )
+            .unwrap();
             let e = energy(&ctx, &factorized);
             let df = factorized.spinor_factorized.as_ref().unwrap();
             let miss = (e - e_dense).abs();

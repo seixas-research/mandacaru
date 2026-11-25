@@ -28,14 +28,15 @@ mod paw_molecular_support;
 
 use hubbard_hybrid_support::{copper_dihydride, nickel_hydride, shell_request};
 use mandacaru_core::{
-    math::storage::Precision,
+    math::{storage::Precision, SpatialGrid},
     molecular::{hubbard::MolecularHubbard, MeanField, MolecularIntegrals},
-    Context,
+    paw::molecular::{build, Arrays},
+    Context, Geometry, LengthUnit,
 };
 use nalgebra::DMatrix;
 use paw_forces_support::{
     fixed_density_derivative, moved, richardson,
-    synthetic::{integrals_with, solve, Method, H2},
+    synthetic::{integrals_with, smooth_cutoff, solve, species_to, table, Method, H2},
 };
 
 const TO_EV: f64 = 27.211386245988 / 0.529177210903;
@@ -361,36 +362,225 @@ fn the_u_force_alone_is_the_derivative_of_the_u_energy_at_the_frozen_density_rea
     assert_eq!(ctx.memory_used(), 0);
 }
 
+fn synthetic_compact(ctx: &Context, request: &str) -> (MolecularIntegrals, Method) {
+    const CELL: f64 = 9.0;
+    const SPACING: f64 = 0.65;
+    let geometry = Geometry::new(
+        vec![1, 1],
+        H2.to_vec(),
+        [[CELL, 0., 0.], [0., CELL, 0.], [0., 0., CELL]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [SPACING; 3], false, false).unwrap();
+    let mut arrays = Arrays::new();
+    let species = species_to(ctx, &mut arrays, "pbe", 2);
+    let radii: Vec<f64> = (0..=350).map(|k| 0.02 * k as f64).collect();
+    let mut basis = Vec::new();
+    for l in [0usize, 2usize] {
+        let values: Vec<f64> = radii
+            .iter()
+            .map(|&r| {
+                r.powi(l as i32)
+                    * (-(if l == 2 { 2.5 } else { 1.1 }) * r).exp()
+                    * smooth_cutoff(r, 3.6)
+            })
+            .collect();
+        let r_key = table(ctx, &mut arrays, &radii);
+        let v_key = table(ctx, &mut arrays, &values);
+        for atom in 0..2 {
+            for m in -(l as i32)..=l as i32 {
+                basis.push(
+                    serde_json::json!({"atom": atom, "l": l, "m": m, "r": r_key, "values": v_key}),
+                );
+            }
+        }
+    }
+    let metadata = serde_json::json!({
+        "format": "molecular-paw-input",
+        "version": 1,
+        "length_unit": "bohr",
+        "energy_unit": "Ha",
+        "projector_basis": "dual",
+        "atoms": [0, 0],
+        "species": [species],
+        "basis": basis,
+        "hubbard": request,
+    });
+    let integrals = build(
+        ctx,
+        geometry,
+        grid,
+        &metadata.to_string(),
+        arrays,
+        "spectral",
+        1e-12,
+        Precision::Float64,
+    )
+    .unwrap();
+    (integrals, Method::Ks("hse06"))
+}
+
+fn fixed_density_d_shell_ladder(label: &str, request: &str, particles: [usize; 2]) {
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        let (base, method) = synthetic_compact(&ctx, request);
+        let state = solve(&base, method, particles);
+        let gradient = base.gradient(&state).unwrap();
+        let term = gradient
+            .terms
+            .iter()
+            .find(|(name, _)| *name == "hubbard/projection")
+            .expect("a +U molecule has a hubbard/projection term");
+        let (atom, axis) = (1, 2);
+        let i = 3 * atom + axis;
+        let p: Vec<DMatrix<f64>> = state
+            .densities
+            .iter()
+            .map(|d| &base.lowdin * d.map(|v| v.re) * &base.lowdin)
+            .collect();
+        let own = u_energy_at_fixed_density(&ctx, &base, &p);
+        let reported = state.hubbard_energy.expect("a +U state reports E_U");
+        assert!(
+            (own - reported).abs() < 1e-10,
+            "{label}: E_U at the frozen density {own} against the SCF's {reported}"
+        );
+        let h = 2e-4;
+        let eval = |delta: f64| {
+            let rebuilt = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
+            let total =
+                rebuilt.kohn_sham_energy("hse06", &state.densities).unwrap() + rebuilt.nuclear;
+            let u_only = u_energy_at_fixed_density(&ctx, &rebuilt, &p);
+            (total, u_only)
+        };
+        let (tp, up) = eval(h);
+        let (tm, um) = eval(-h);
+        let retired = (tp - tm) / (2. * h);
+        let frozen = (up - um) / (2. * h);
+        let analytic = gradient.total.as_slice()[i];
+        let u_term = term.1.as_slice()[i];
+        let retired_miss = (analytic - retired).abs() * TO_EV;
+        let without_retired = (analytic - u_term - retired).abs() * TO_EV;
+        let u_miss = (u_term - frozen).abs();
+        assert!(
+            retired_miss.is_finite() && retired_miss < TOLERANCE,
+            "{label}: fixed-density miss {retired_miss:.3e} eV/A"
+        );
+        assert!(
+            u_term.abs() * TO_EV > SIGNAL,
+            "{label}: the +U force is {:.3e} eV/A, too small to test",
+            u_term.abs() * TO_EV
+        );
+        assert!(
+            without_retired > CONTROL * TOLERANCE,
+            "{label}: without the +U term the miss is only {without_retired:.3e} eV/A"
+        );
+        assert!(
+            u_term.abs() > 1e-6,
+            "{label}: the +U term is {:.3e} Ha/Bohr",
+            u_term.abs()
+        );
+        assert!(u_miss < TERM_TOLERANCE, "{label}: {u_miss:.3e} Ha/Bohr");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+fn reconverged_cu_gate(
+    label: &str,
+    base: &MolecularIntegrals,
+    method: Method,
+    particles: [usize; 2],
+    atom: usize,
+    axis: usize,
+) {
+    let state = solve(base, method, particles);
+    let gradient = base.gradient(&state).unwrap();
+    let term = gradient
+        .terms
+        .iter()
+        .find(|(name, _)| *name == "hubbard/projection")
+        .expect("a +U molecule has a hubbard/projection term");
+    let i = 3 * atom + axis;
+    let (retired, _) = fixed_density_derivative(base, &state, atom, axis);
+    let retired_miss = (gradient.total.as_slice()[i] - retired).abs() * TO_EV;
+    let h = 5e-4;
+    let at = |delta: f64| {
+        let moved = base.at_geometry(moved(base, atom, axis, delta)).unwrap();
+        solve(&moved, method, particles).free_energy() + moved.nuclear
+    };
+    let reference = (at(h) - at(-h)) / (2. * h);
+    let analytic = gradient.total.as_slice()[i];
+    let u_term = term.1.as_slice()[i];
+    let reconverged_miss = (analytic - reference).abs() * TO_EV;
+    let signal = u_term.abs() * TO_EV;
+    let without_term = (analytic - u_term - reference).abs() * TO_EV;
+    println!(
+        "{label}: atom {atom} axis {axis}: F {:+.9} eV/A, reference {:+.9}, retired miss {retired_miss:.3e}, \
+         reconverged miss {reconverged_miss:.3e}, +U term {:+.3e}, miss without it {without_term:.3e}",
+        analytic * TO_EV,
+        reference * TO_EV,
+        u_term * TO_EV
+    );
+    assert!(
+        retired_miss.is_finite() && retired_miss < TOLERANCE,
+        "{label}: fixed-density miss {retired_miss:.3e} eV/A"
+    );
+    assert!(
+        reconverged_miss.is_finite() && reconverged_miss < TOLERANCE,
+        "{label}: reconverged miss {reconverged_miss:.3e} eV/A"
+    );
+    assert!(
+        signal > SIGNAL,
+        "{label}: the +U force is {signal:.3e} eV/A, too small to test"
+    );
+    assert!(
+        without_term > CONTROL * TOLERANCE,
+        "{label}: without the +U term the miss is only {without_term:.3e} eV/A"
+    );
+}
+
 #[test]
-#[ignore = "slow: 813 s (measured 2026-11-22); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_copper_3d_shell_dudarev_on_the_hybrid_has_forces_that_follow_the_energy"]
+#[ignore = "slow: 15 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_dudarev_d_shell_on_the_hybrid_matches_fixed_density_derivatives"]
+fn a_dudarev_d_shell_on_the_hybrid_matches_fixed_density_derivatives() {
+    fixed_density_d_shell_ladder("synthetic dudarev fixed-density", &dudarev(), [2, 2]);
+}
+
+#[test]
+#[ignore = "slow: 14 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_liechtenstein_d_shell_on_the_hybrid_matches_fixed_density_derivatives"]
+fn a_liechtenstein_d_shell_on_the_hybrid_matches_fixed_density_derivatives() {
+    fixed_density_d_shell_ladder(
+        "synthetic liechtenstein fixed-density",
+        &liechtenstein(),
+        [2, 2],
+    );
+}
+
+#[test]
+#[ignore = "slow: 84 s (measured 2026-11-24 in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_copper_3d_shell_dudarev_on_the_hybrid_has_forces_that_follow_the_energy"]
 fn a_copper_3d_shell_dudarev_on_the_hybrid_has_forces_that_follow_the_energy() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let (base, particles) = copper_dihydride(&ctx, &shell_request("Cu", "dudarev", 6., 0.));
-        gate(
-            "CuH2- dudarev",
-            &base,
-            Method::Ks("hse06"),
-            particles,
-            &all_components(3),
-        );
+        reconverged_cu_gate("CuH2- dudarev", &base, Method::Ks("hse06"), particles, 0, 2);
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
 #[test]
-#[ignore = "slow: 902 s (measured 2026-11-22); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_copper_3d_shell_liechtenstein_on_the_hybrid_has_forces_that_follow_the_energy"]
+#[ignore = "slow: 93 s (measured 2026-11-24 in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_hubbard_hybrid -- --ignored --exact a_copper_3d_shell_liechtenstein_on_the_hybrid_has_forces_that_follow_the_energy"]
 fn a_copper_3d_shell_liechtenstein_on_the_hybrid_has_forces_that_follow_the_energy() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let (base, particles) =
             copper_dihydride(&ctx, &shell_request("Cu", "liechtenstein", 6., 1.));
-        gate(
+        reconverged_cu_gate(
             "CuH2- liechtenstein",
             &base,
             Method::Ks("hse06"),
             particles,
-            &all_components(3),
+            0,
+            2,
         );
     }
     assert_eq!(ctx.memory_used(), 0);

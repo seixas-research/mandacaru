@@ -224,13 +224,12 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
         };
         let definition = crate::models::functional(name)?;
         if definition.requires_tau
-            || definition.screened_exchange.is_some()
             || definition.nonlocal_b.is_some()
-            || !matches!(name, "lda" | "pbe")
+            || !matches!(name, "lda" | "pbe" | "hse06")
         {
             return unsupported(format!(
-                "spinor real-time propagation supports 'lda' and 'pbe' functionals (with or without \
-                 hubbard_u), not xc='{name}'"
+                "spinor real-time propagation supports 'lda', 'pbe' and 'hse06' (the semilocal ones \
+                 with or without hubbard_u), not xc='{name}'"
             ));
         }
     }

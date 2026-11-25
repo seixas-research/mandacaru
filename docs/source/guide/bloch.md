@@ -141,6 +141,7 @@ kept changes and the energy jumps (6 to 30 meV per cell in the second difference
 percent uniaxial strain of the H2 chain). Crystal stress comes from `method="dft"` with a
 PAW-LCAO basis.
 
+(bloch-spin-orbit)=
 **A spin-orbit crystal.** A PAW-LCAO dataset with a spin-orbit term (`paw_dataset="lda-fr"` or
 `"pbe-fr"`) gives a spinor supercell. The crystal's spin-orbit matrix at each mesh point is folded
 onto the supercell like the overlap (a complex Hermitian `2 N m` matrix of the supercell's real
@@ -149,7 +150,10 @@ cannot carry the term), and the quantum model is a spinor one: only the total el
 conserved, so the default pool is `spin-orbit` and the sector is the total-number one, as for a
 spin-orbit molecule. The two-body integrals are the spin-free Coulomb ones of the scalar supercell.
 It takes `crystal_orbitals="real-space"`; the analytic force, the k-space orbitals, the unfolded
-bands, the spectral function and the finite-size corrections raise by name.
+bands, the spectral function and the finite-size corrections raise by name. The subspace
+methods raise on a spinor model, and the initial moments of the atoms are a start for
+`method="dft"` ([noncollinear moments](open_shell.md)): the supercell's generalized Hartree-Fock
+does not start from them.
 
 ## Validation
 
@@ -341,7 +345,8 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 - on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): analytic forces, the
   unfolded mean-field bands, the spectral function and `finite_size_correction()` (each raises
   `NotImplementedError`), and `crystal_orbitals="k-space"` (`ValueError` naming `"real-space"`);
-  the energy and the quantum methods run with `crystal_orbitals="real-space"`, see below;
+  the energy and the quantum methods run with `crystal_orbitals="real-space"`, see
+  [the spin-orbit crystal](#bloch-spin-orbit) (the subspace methods raise on a spinor model);
 - stress (`NotImplementedError` for every basis) and analytic forces on HAO/Gaussian (their forces
   are finite differences; PAW-LCAO supercell forces are analytic, but not with a
   double-factorized `two_body` that drops pairs);

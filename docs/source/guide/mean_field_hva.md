@@ -43,11 +43,16 @@ two-component spinors with no assumption that an orbital has a definite
 $S_z$. It is the Hartree-Fock reference for a spin-orbit dataset
 (`paw_dataset="lda-fr"`). Without spin-orbit coupling a closed shell gives the
 RHF determinant back; an open shell ends at or below UHF, since GHF may break
-collinearity. A spatial `active_space` does not apply to it.
+collinearity. A spatial `active_space` does not apply to it: a spinor reference
+selects pairs of spinors ([the spinor active space](#spinor-active-space)).
 
-The hand-off from a GHF result to the quantum solvers is listed as unfinished in
-the [native coverage](../development/native_cutover.md), so this page does not
-describe it as usable.
+`method="ghf"` has analytic forces on a PAW-LCAO molecule
+([Forces](forces_relaxation.md)), and `get_excitations` gives its two-component
+Hartree–Fock (TDHF) roots ([Excited states](excited_states.md)). The quantum
+methods take the same reference whenever a molecule is on a spin-orbit dataset: they
+build a spinor model from it, with the `spin-orbit` pool as the default and the
+pools that keep the spin of an excitation refused by name, and `vqe` and `adapt-vqe`
+have an analytic force on it ([the spinor force](#forces-variational-spinor)).
 
 ## HVA as a VQE ansatz
 

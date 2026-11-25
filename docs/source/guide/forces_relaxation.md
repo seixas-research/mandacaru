@@ -30,14 +30,14 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `rhf`, `uhf`, `dft` with an all-electron basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
 | `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions |
-| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor); frozen orbitals, active spaces, `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
+| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model, `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
 | `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
 | `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron basis raises `NotImplementedError`; stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device; a tapered register on a device | not available |
-| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust; a circuit run (shots, a device) raises |
+| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust; a circuit run (shots, a device) raises, and so does the supercell of a spin-orbit dataset (`NotImplementedError`: the derivative of the folded spin-orbit term has no engine yet) |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), HAO or Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
 | `dft` on periodic structures (crystals) | analytic Rust gradient for LDA, PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling; stress tensor via `get_stress()` for the same functionals; a DFT+U crystal takes them too, with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the whole mesh, its time-reversal half or a mesh the space group reduces ([hybrid crystals](#dft-u-hybrid-crystals)); a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` |
 
@@ -382,11 +382,15 @@ The conditions, each a `NotImplementedError` naming it:
   spinors, and a pair the axis does not resolve, keep the refusal: a
   generalized-Fock element above 1e-5 Ha between two such spinors raises, and
   the message reports the element and the level;
-- a known residual, shared with the collinear route: with the numerical PAW-LCAO basis of the Python route (HBr, `SZ`)
-  the variational force differs from the central difference of the reconverged energy by 1.6e-3, 4.2e-4 and 1.6e-5
-  eV/angstrom at `grid_spacing` 0.5, 0.35 and 0.25, the same 4.2e-4 for a collinear `vqe` on `pbe-sr` and for a spinor
-  one on `pbe-fr` (the mean-field force agrees to 7.5e-9 eV/angstrom, the Rust gates on analytic shells to 1e-7; a
-  tighter Cholesky tolerance does not move it); the cause is open;
+- the force is the gradient along the internal directions of the molecule
+  ([`project_translation`](#forces-translation)), as for every variational force on a PAW-LCAO
+  basis, so check it against the central difference of the reconverged energy along a bond
+  stretch with the centroid and the grid fixed, not against a Cartesian displacement of a
+  tilted molecule: that one keeps the torque of the anisotropic grid and differs from the
+  shipped force by a few 1e-4 eV/angstrom at `grid_spacing` 0.35 (HBr, `SZ`), for a collinear
+  `vqe` on `pbe-sr` as much as for a spinor one on `pbe-fr`. On the bond stretch (steps of
+  0.004, 0.002 and 0.001 angstrom, Richardson) `vqe` and `adapt-vqe` on `pbe-fr` agree with
+  the force to 1.6e-9 and 1.5e-9 eV/angstrom;
 - `subspace-*` methods and a measured device force are refused on a spinor
   model, and `transfer=True` raises at the second geometry (the handover follows
   the signs of real orbitals, and a spinor changes by a phase).

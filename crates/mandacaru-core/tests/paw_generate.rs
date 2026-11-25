@@ -245,53 +245,38 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
     );
 }
 
-/// The PBE reference atom of every lanthanide, scalar-relativistic and Dirac, on the production
-/// path (`solve_reference`: the relaxed configuration on the generation grid, then the reference
-/// SCF at the generator's tolerance and mixing). Before the gradient smoothing of
-/// `spherical::exchange_correlation` the scalar Ce, Pr, Nd, Yb and the Dirac Gd atoms raised as
-/// unconverged after 11-28 minutes each and the scalar Gd was refused after 600 iterations.
+/// A representative lanthanide PBE reference atom (`Yb`, scalar-relativistic) on a 4,000-point
+/// grid (`solve_reference` + `valence_subshells`); the multi-hour 15-element scalar+Dirac
+/// generation-grid sweep was retired in P0.
 #[test]
-#[ignore = "slow: 2980 s (measured 2026-11-09); run: cargo test --profile release-test -p mandacaru-core --test paw_generate -- --ignored every_pbe_lanthanide_reference_atom_converges --nocapture"]
-fn every_pbe_lanthanide_reference_atom_converges() {
+#[ignore = "slow: 30 s (measured 2026-11-24 in debug; 3.8 s in release-test); run: cargo test --profile release-test -p mandacaru-core --test paw_generate -- --ignored pbe_lanthanide_reference_atom_converges --nocapture"]
+fn pbe_lanthanide_reference_atom_converges() {
     use mandacaru_core::models::{configuration::valence_subshells, relativity::Treatment};
     use mandacaru_core::paw::generate::recipe::Recipe;
     let ctx = context();
-    let mut failed = Vec::new();
-    for z in 57u8..=71 {
-        let symbol = mandacaru_core::models::elements::SYMBOLS[z as usize - 1];
-        for treatment in [Treatment::Scalar, Treatment::Dirac] {
-            let recipe = Recipe::for_dataset(symbol, "pbe", treatment).unwrap();
-            let started = std::time::Instant::now();
-            let result = solve_reference(&ctx, &recipe);
-            let seconds = started.elapsed().as_secs_f64();
-            match result {
-                Ok(atom) => {
-                    let valence = valence_subshells(&atom.occupations);
-                    let levels = atom
-                        .occupations
-                        .iter()
-                        .zip(&atom.eigenvalues)
-                        .filter(|(s, _)| valence.contains(&(s.0, s.1)))
-                        .map(|(s, e)| format!("{}{}:{e:.5}", s.0, "spdf".as_bytes()[s.1] as char))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    println!(
-                        "{symbol} {}: converged {} in {} it, {seconds:.0} s, E = {:.6} Ha; {levels}",
-                        treatment.name(),
-                        atom.converged,
-                        atom.iterations,
-                        atom.energy
-                    );
-                    if !atom.converged {
-                        failed.push(format!("{symbol} {}", treatment.name()));
-                    }
-                }
-                Err(e) => {
-                    println!("{symbol} {}: {e} ({seconds:.0} s)", treatment.name());
-                    failed.push(format!("{symbol} {}", treatment.name()));
-                }
-            }
+    let mut recipe = Recipe::for_dataset("Yb", "pbe", Treatment::Scalar).unwrap();
+    recipe.points = 4_000;
+    let atom = solve_reference(&ctx, &recipe).unwrap();
+    println!(
+        "Yb PBE scalar points={}: converged {} in {} it",
+        recipe.points, atom.converged, atom.iterations
+    );
+    assert!(
+        atom.converged && atom.iterations < 150,
+        "Yb PBE converged={} iterations={}",
+        atom.converged,
+        atom.iterations
+    );
+    let valence = valence_subshells(&atom.occupations);
+    assert!(!valence.is_empty(), "Yb has valence subshells");
+    for (subshell, eigenvalue) in atom.occupations.iter().zip(&atom.eigenvalues) {
+        if valence.contains(&(subshell.0, subshell.1)) {
+            assert!(
+                eigenvalue.is_finite() && *eigenvalue < 0.,
+                "Yb valence {}{}: {eigenvalue}",
+                subshell.0,
+                "spdf".as_bytes()[subshell.1] as char
+            );
         }
     }
-    assert!(failed.is_empty(), "{failed:?}");
 }

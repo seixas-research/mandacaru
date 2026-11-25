@@ -37,8 +37,8 @@ options and hands the dataset and the basis recipe to it.
 | --- | --- |
 | Methods | `rhf`, `uhf`, `ghf`, `dft` (`lda`, `pbe`, `r2scan` and the screened hybrid `hse06`), and the variational methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) |
 | Frozen-core exchange (Hartree–Fock, screened hybrids, variational) | an empty core or any core of closed subshells whose `core_states` the dataset stores (`1s 2s 2p` for Si and Cu, closed `1s` for Li/Na) |
-| Forces | RHF, UHF and Kohn–Sham, `hse06` included, with or without `diffuse` shells ([Forces](forces_relaxation.md), [diffuse shells](#forces-diffuse)) |
-| Spin-orbit datasets | a molecule on `lda-fr` or `pbe-fr` runs spinor Kohn–Sham with `method="dft"` (supporting `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `hse06`, and analytic forces) or spinor variational methods (`ghf`, `vqe`, `adapt-vqe`, `vasqa`, `valsqa`) via a spinor `ghf` reference |
+| Forces | RHF, UHF, GHF and Kohn–Sham, `hse06` included, with or without `diffuse` shells ([Forces](forces_relaxation.md), [diffuse shells](#forces-diffuse)); the variational methods on the spinor reference of a spin-orbit dataset ([the spinor force](#forces-variational-spinor)) |
+| Spin-orbit datasets | a molecule on `lda-fr` or `pbe-fr` runs spinor Kohn–Sham with `method="dft"` (supporting `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `hse06`, and analytic forces), spinor Hartree–Fock with `method="ghf"` (analytic forces) or the quantum methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) on the spinor model of that `ghf` reference. A crystal on a spin-orbit dataset runs the same spinor Kohn–Sham, with one initial moment vector per atom, and its quantum methods run on the PAW-LCAO supercell ([crystals](bloch.md)) |
 | Geometry | molecules; a crystal reads its own datasets through the periodic setup |
 
 The following raise, or are not yet available ([open items](#not-yet-available)):
@@ -196,9 +196,51 @@ Running a Kohn–Sham functional on the other functional's set works but warns
 about the mismatch. `paw_dataset=` with a basis that reads no
 library is refused. A missing folder or an unset variable raises
 `LibraryPathError`, naming the `mandacaru-paw --set` command that fixes it. The spin-orbit sets serve two-component (spinor) calculations: Kohn–Sham on a
-crystal or molecule (`method="dft"`), as well as molecular `ghf` and variational
-quantum methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`); `rhf` and `uhf` on a
-molecule raise (above).
+crystal or molecule (`method="dft"`), as well as molecular `ghf`, the quantum
+methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) on a molecule or a crystal's supercell
+and, for a crystal, one initial moment vector per atom; `rhf` and `uhf` on a
+molecule raise (above). The next section says what the quantum methods do there.
+
+(spinor-quantum-model)=
+### Quantum methods on a spin-orbit dataset
+
+On `lda-fr` or `pbe-fr` the mean field is generalized Hartree–Fock: `2m` complex
+spinors whose spin is not a good quantum number, so the model that the quantum
+methods build from it conserves the electron count and not the alpha and beta counts
+separately. Everything that follows is a consequence of that.
+
+```python
+Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
+          basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"},
+          grid_spacing=0.35)                     # HBr: 10 qubits, 8 electrons
+```
+
+- **The pool.** Left out, `pool=` is `"spin-orbit"` for every quantum method on a spinor
+  model (`adapt-vqe` is otherwise `ceo`, `vqe` `fermionic`), and the run log's `pool:` line
+  says so. The pools that keep the spin of an excitation, `fermionic`, `qeb`, `ceo` and
+  `ceo-ovp`, raise `NotImplementedError` naming `spin-orbit`, because they cannot reach
+  the ground state: on HBr the CEO pool stops 5.0e-4 Ha above it. The sector is the total
+  electron number unless `sector=` says otherwise. `pool="qubit"` and `ansatz="hva"` on a
+  spinor model have no test.
+- **What reaches the exact ground state.** On that HBr model `vqe` and `adapt-vqe` match the
+  exact level of the same operator to 1e-6 Ha; `vasqa` and `valsqa` to 3e-6 Ha at
+  `max_steps=600` and `max_length=24` (`valsqa` with no trained proposal model is `vasqa`).
+- **What raises.** The four `subspace-*` methods, which stopped 2.7e-3 Ha above the exact
+  excited levels of that model, `mapping="parity_reduced"` (a spinor state has no fixed
+  alpha parity) and tapering with the `spin-orbit` pool.
+- **Active space and frozen core.** The unit is a Kramers pair of consecutive spinors
+  ([the spinor active space](#spinor-active-space)).
+- **Two-body model.** The double-factorized `two_body` is available for the energy; its
+  force and its `measurement_scheme="double-factorized"` raise
+  ([Scalability](scalability.md)).
+- **Forces.** `ghf` has an analytic force and `vqe` and `adapt-vqe` have the variational
+  one ([the spinor force](#forces-variational-spinor)).
+- **Other routes to the same model.** A supplied, loaded or Wannier-downfolded Hamiltonian
+  that mixes alpha and beta spin orbitals builds a spinor problem too, and a saved one
+  carries a flag (schema version 2) so that it loads as one
+  ([Hamiltonian caches](hamiltonian_cache.md), [Wannier downfolding](wannier_downfolding.md)).
+  A crystal on a spin-orbit dataset runs its quantum methods on the PAW-LCAO supercell with
+  `crystal_orbitals="real-space"` ([crystals](bloch.md)).
 
 ### Dataset files
 

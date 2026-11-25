@@ -245,11 +245,20 @@ pub(in crate::molecular::excitations) fn state_gradient(
                     .into(),
             ));
         }
-        if !kernel.unpolarized() && name != "lda" {
+        if name != "lda" && !kernel.unpolarized() {
+            // The third derivative of the reduction layer is exact (its second change is the
+            // derivative of its kernel), but two measured misses keep the gate open: the spin-flip
+            // gradient of H2+ (one electron, no minority spin) misses reconverged energies by
+            // 4e-2 to 1.2e-1 Ha/Bohr, and the first-order Fock of H2 with three electrons misses
+            // the derivative of its builder by 7.4e-3 of its scale at every step (the roots of its
+            // spin-conserving states are the unrestricted ones to 3e-14). The bent H3 (two up, one
+            // down) follows reconverged energies to 4e-10 Ha/Bohr and its Fock to 5e-7 of its scale.
             return Err(crate::Error::Unsupported(
                 "excited-state forces of a magnetized spinor reference with a gradient functional \
-                 are not implemented: measured on H2+ and H3 with PBE, the gradient does not follow \
-                 its energy (the noncollinear GGA's third derivative); use xc='lda'"
+                 are not implemented: the PBE kernel follows reconverged energies on the bent H3 \
+                 (4e-10 Ha/Bohr) but not on H2+ (4e-2 to 1.2e-1, no minority spin) nor on H2 with \
+                 three electrons (its first-order Fock misses the builder's derivative by 7.4e-3); \
+                 use xc='lda'"
                     .into(),
             ));
         }

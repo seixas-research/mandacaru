@@ -15,7 +15,7 @@
 //! force engine's algebra with a strain tangent instead of an atom displacement (rows are NOT
 //! owner-masked: every function, projector and node moves; the matrices themselves are never
 //! formed: each term is contracted with `D` or `W` first, along the strain directions below);
-//! the derivatives are of the DISCRETIZED functional at the pins of `ANALYTIC_STRESS_PLAN` section 2 (node counts, ion
+//! the derivatives are of the DISCRETIZED functional at the stress pins (node counts, ion
 //! width, filter cutoff, lattice operations of the alias averages, integer triples of every
 //! cutoff list, sphere rules).
 //!

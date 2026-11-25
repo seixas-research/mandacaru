@@ -13,16 +13,21 @@ own. The references that run are `method="dft"` with `xc="lda"`, `"pbe"`, `"r2sc
 with the first three of those functionals, and `xc="hse06"` with `hubbard_u` raises
 (its SCF and forces run, its propagation does not: [DFT+U on a hybrid](#dft-u-hybrid)).
 A spinor Kohn-Sham reference (a spin-orbit dataset) also propagates, with `xc="lda"`
-or `"pbe"`, with or without `hubbard_u`; another functional raises, and every other check of
-[what raises](#real-time-refusals) applies to it as to any reference. This guide covers molecules. The same call propagates an insulating crystal in
+or `"pbe"`, with or without `hubbard_u`, or with `xc="hse06"` (without `hubbard_u`); another
+functional raises, and every other check of
+[what raises](#real-time-refusals) applies to it as to any reference. The spinor HSE06
+run (gated on a synthetic H2 and H3 molecule without spin-orbit coupling; a spin-orbit dataset has
+no dedicated test, and neither does the Python call) uses the same Fock builder as its ground state, the exchange of the four spin blocks and
+the vector polarization of the PAW spheres; it is held against the restricted run of a closed
+shell (dipole to 2.2e-11 of the peak), against the unrestricted run of a magnetized state
+(7.2e-11) and, for a closed shell, against the spinor linear response (an error of 5.1e-4 of the
+largest `alpha` at a step of 0.1 atomic units and 1.3e-4 at 0.05, second order). This guide covers molecules. The same call propagates an insulating crystal in
 the velocity gauge, and `get_dielectric_function` gives its frequency-domain response; this
 guide has no section on them beyond [how the two compare](#real-time-crystal-lr), and the docstrings of `Mandacaru.get_real_time` and
 `Mandacaru.get_dielectric_function` ([the API reference](#options-reference)) list the
 crystal keywords (`kpts=`, `kernel=`) and what a crystal refuses. `get_real_time` refuses
-a spinor meta-GGA crystal (a spinor crystal is one on a spin-orbit dataset; a crystal given
-moment vectors is refused at setup), because the noncollinear kinetic-density current is
-not implemented; a spinor crystal with `xc="lda"` or `"pbe"` propagates, and has no dedicated
-accuracy test yet. `get_dielectric_function` takes a spinor crystal. `get_dielectric_function` takes `kernel="hartree"` (the
+a spinor meta-GGA crystal (a spinor crystal is one on a spin-orbit dataset), because the noncollinear kinetic-density current is
+not implemented; a spinor crystal with `xc="lda"` or `"pbe"` propagates (xenon with `kernel="hartree"` is held against the dielectric function without the PAW on-site remainder to within 2.1e-4 at the converged cutoff (gate 1e-3)). `get_dielectric_function` takes a spinor crystal. `get_dielectric_function` takes `kernel="hartree"` (the
 default: the random-phase approximation with local fields), `"independent"` (independent
 particles), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets: local fields
 and the statically screened electron-hole attraction) or `"long-range"` (local fields and the
@@ -363,7 +368,7 @@ raises `ValueError` and names the accepted ones.
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the propagation needs a mean-field state |
 | `method="ghf"` | `ValueError` |
-| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"` or `"pbe"`, with or without `hubbard_u`; any other functional raises `NotImplementedError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
+| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"` or `"pbe"`, with or without `hubbard_u`, or `xc="hse06"` without it; any other functional (`r2scan`, the rVV10 pairings) raises `NotImplementedError`, and `kick="spin"`, which splits collinear channels, raises `ValueError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
 | `xc="pbe+rvv10"` or `"r2scan+rvv10"` | `NotImplementedError`: the nonlocal correlation is not implemented in real time |
 | `kpts=`, or a `kernel` other than `"adiabatic"`, or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for the other two: they are options of a crystal |
 | A crystal that is a spinor meta-GGA, a hybrid or an rVV10 one, a metal, fractional occupations, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |

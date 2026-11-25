@@ -1,6 +1,6 @@
 //! Model-free Fourier/Wannier interpolation of `H(k)`, `dH/dk`, position matrices `A(k)`, and
 //! Wang-Yates-Souza-Vanderbilt (PRB 74, 195118 (2006)) Berry curvature and anomalous Hall
-//! conductivity (`dev_plan/WANNIER_PLAN.md` sections W3-W4).
+//! conductivity (W3-W4).
 //!
 //! Operates solely on replica vectors and R-space operator blocks (`no crystal`, no setup).
 use super::{invalid, Matrix};

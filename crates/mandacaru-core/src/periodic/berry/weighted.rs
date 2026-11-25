@@ -1,6 +1,6 @@
 //! The occupation-weighted lattice field of a metal (model-free): on every plaquette the bands up
 //! to a cap are cut into groups, and each group contributes its occupation times its
-//! Fukui-Hatsugai-Suzuki flux. `dev_plan/BERRY_PLAN.md` section 9 holds the derivation.
+//! Fukui-Hatsugai-Suzuki flux.
 //!
 //! - A cut between bands `n - 1` and `n` is allowed where they are more than
 //!   [`SEPARATION`](super::SEPARATION) apart at all four corners; touching or degenerate bands

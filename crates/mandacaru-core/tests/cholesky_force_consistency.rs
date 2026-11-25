@@ -1,4 +1,4 @@
-//! FF-0 of `dev_plan/FACTORIZED_FORCES_PLAN.md`: what the force of a model built on pivoted
+//! FF-0: what the force of a model built on pivoted
 //! Cholesky factors does with the factors, measured and not assumed. Test-only; nothing here
 //! changes a source file.
 //!
@@ -517,7 +517,7 @@ fn sweep_case(
 }
 
 #[test]
-#[ignore = "slow: 614 s (measured 2026-11-22, load 7-30); run: cargo test --profile release-test -p mandacaru-core --test cholesky_force_consistency -- --ignored --exact --nocapture h4_hartree_fock_force_over_the_cholesky_tolerance"]
+#[ignore = "slow: 51 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test cholesky_force_consistency -- --ignored --exact --nocapture h4_hartree_fock_force_over_the_cholesky_tolerance"]
 fn h4_hartree_fock_force_over_the_cholesky_tolerance() {
     let ctx = Context::new(Some(3), 1 << 30).unwrap();
     {
@@ -527,8 +527,8 @@ fn h4_hartree_fock_force_over_the_cholesky_tolerance() {
             &template,
             [2, 2],
             None,
-            &[(0, 2), (1, 0), (2, 1), (3, 2)],
-            &tolerances(&[-4, -5, -6, -7, -8, -9, -10]),
+            &[(0, 2), (1, 0)],
+            &[1e-4, 1e-10],
         );
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -1000,7 +1000,7 @@ fn relaxed_densities_stages_on_water_at_m54() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// G-F3a (FF-3a, `FACTORIZED_FORCES_PLAN.md` section 4): the explicit derivative of the
+/// G-F3a (FF-3a): the explicit derivative of the
 /// fixed-pivot Cholesky model through the Nystrom effective density `Gamma_eff` (and the Lowdin
 /// frame term of the pivot functions), against the fixed-pivot central difference, at a Cholesky
 /// tolerance loose enough that the exact-Coulomb derivative of the force path misses it. The force

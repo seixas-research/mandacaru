@@ -1,5 +1,5 @@
-//! The algebra of `molecular::cholesky_force` (FF-3a and FF-4c of
-//! `dev_plan/FACTORIZED_FORCES_PLAN.md`) on small dense matrices, before any grid: the pivot-side
+//! The algebra of `molecular::cholesky_force` (FF-3a and FF-4c) on small dense matrices, before
+//! any grid: the pivot-side
 //! pieces `(Z, C)` against the adjoint of `math::pivoted_cholesky` (the triangle convention, the
 //! pair multiplicity), the derivative of `S^-1/2` against a difference of two overlaps, and the
 //! Frechet map of an eigenvalue truncation against a difference of the truncated matrix.

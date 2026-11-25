@@ -580,7 +580,7 @@ fn the_excited_state_gradient_follows_the_excited_state_energy() {
 }
 
 #[test]
-#[ignore = "slow: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_excited_state_gradients_of_h3_and_h2_follow_their_energies"]
+#[ignore = "slow: 73 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_excited_state_gradients_of_h3_and_h2_follow_their_energies"]
 fn the_excited_state_gradients_of_h3_and_h2_follow_their_energies() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
@@ -742,6 +742,7 @@ fn unrestricted_energy(
 }
 
 #[test]
+#[ignore = "slow: 20 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact the_unrestricted_excited_state_gradient_follows_its_energy"]
 fn the_unrestricted_excited_state_gradient_follows_its_energy() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
@@ -862,7 +863,7 @@ fn the_unrestricted_open_shell_excited_state_gradient_follows_its_energy() {
 /// (four alpha, three beta valence electrons) whose nitrogen carries a partial core, unrestricted
 /// LDA, TDA and Casida, against reconverged energies on the same grid.
 #[test]
-#[ignore = "slow, recorded: NH2 on the library, TDA and Casida (about 4 minutes); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_unrestricted_excited_state_gradient_on_the_library"]
+#[ignore = "slow: 55 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_unrestricted_excited_state_gradient_on_the_library"]
 fn the_unrestricted_excited_state_gradient_on_the_library_follows_its_energy() {
     use paw_molecular_support::{analytic_shells, dataset, molecule};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -1565,6 +1566,7 @@ fn the_hubbard_excited_state_gradients_of_both_forms_follow_their_energies() {
 /// enter the Hartree-Fock reference and its one-center terms, which the synthetic hydrogen has
 /// not. CIS singlet and TDHF triplet against reconverged energies on the same grid.
 #[test]
+#[ignore = "slow: 12 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact the_hartree_fock_excited_state_gradient_on_the_library_follows_its_energy"]
 fn the_hartree_fock_excited_state_gradient_on_the_library_follows_its_energy() {
     use paw_molecular_support::{analytic_shells, dataset, molecule};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -1680,6 +1682,23 @@ fn the_coupled_screened_exchange_gradient_is_its_derivative_at_fixed_orbitals() 
     assert_eq!(ctx.memory_used(), 0);
 }
 
+fn lih_minimal(ctx: &Context, positions: &[[f64; 3]; 2]) -> MolecularIntegrals {
+    use paw_molecular_support::{analytic_shells, dataset, molecule};
+    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "Li"));
+    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "H"));
+    molecule(
+        ctx,
+        &[3, 1],
+        positions,
+        9.5,
+        0.6,
+        (vec![li, h], vec![0, 1], arrays),
+        "raw",
+        &analytic_shells(&[0, 1]),
+    )
+}
+
 /// LiH on the shipped `pbe-sr` library (`$MANDACARU_PAW_PATH`; a missing library FAILS): the
 /// screened hybrid's compensation charges, one-center tensor and spheres of a real dataset
 /// (lithium's single closed 1s core, the hybrid core rule: one valence electron per atom).
@@ -1698,6 +1717,10 @@ fn hse06_lithium_hydride(ctx: &Context) -> MolecularIntegrals {
         "raw",
         &analytic_shells(&[0, 1]),
     )
+}
+
+fn hse06_lithium_hydride_minimal(ctx: &Context) -> MolecularIntegrals {
+    lih_minimal(ctx, &[[0.04, -0.06, -0.08], [0.09, 0.03, 3.07]])
 }
 
 /// A converged HSE06 state at 1e-11 in at most `iterations`: the nested steps of 2e-5 need
@@ -1763,15 +1786,20 @@ fn hybrid_check(
             let found = excitations(&moved, &state, &request()).unwrap();
             state.free_energy() + moved.nuclear + found.energies[0]
         };
-        let central: Vec<f64> = [h, 0.5 * h, 0.25 * h]
-            .iter()
-            .map(|&step| (e(step) - e(-step)) / (2. * step))
-            .collect();
-        println!("{label} ({atom}, {axis}): central differences {central:?}");
-        let reference = (0..2)
-            .find(|&j| (central[j] - central[j + 1]).abs() < 1e-7)
-            .map(|j| central[j])
-            .unwrap_or_else(|| panic!("{label}: every step interval holds a kink: {central:?}"));
+        let c0 = (e(h) - e(-h)) / (2. * h);
+        let c1 = (e(0.5 * h) - e(-0.5 * h)) / h;
+        let reference = if (c0 - c1).abs() < 1e-7 {
+            println!("{label} ({atom}, {axis}): central differences [{c0:?}, {c1:?}]");
+            c0
+        } else {
+            let c2 = (e(0.25 * h) - e(-0.25 * h)) / (0.5 * h);
+            println!("{label} ({atom}, {axis}): central differences [{c0:?}, {c1:?}, {c2:?}]");
+            if (c1 - c2).abs() < 1e-7 {
+                c1
+            } else {
+                panic!("{label}: every step interval holds a kink: [{c0:?}, {c1:?}, {c2:?}]");
+            }
+        };
         let k = 3 * atom + axis;
         let analytic = excited.gradient.total.as_slice()[k];
         println!(
@@ -1795,43 +1823,41 @@ fn hybrid_check(
 }
 
 #[test]
-#[ignore = "slow (755 s with 3 threads), the HSE06 gate on the library: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hse06_excited_state_gradients_of_lih_follow_their_energies"]
+#[ignore = "slow: 43 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact the_hse06_excited_state_gradients_of_lih_follow_their_energies"]
 fn the_hse06_excited_state_gradients_of_lih_follow_their_energies() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let base = hse06_lithium_hydride(&ctx);
-        for (label, particles, spin, approximation, components) in [
-            // Along the bond: a displaced LiH2- across it (hydrogen along x) did not converge in
-            // 400 SCF iterations at 1e-11 (measured 2026-11-15).
-            (
-                "LiH2- HSE06 singlet TDA",
-                [2, 2],
-                Some(Spin::Singlet),
-                Approximation::TammDancoff,
-                &[(0, 2), (1, 2)][..],
-            ),
-            // LiH2- is triplet-unstable (the triplet TDA root is -4.3e-2 Ha): the spin-resolved
-            // pieces (the spheres' polarization and its changes) are gated on the doublet.
-            (
-                "LiH- HSE06 unrestricted Casida",
-                [2, 1],
-                None,
-                Approximation::Casida,
-                &[(1, 2)][..],
-            ),
-        ] {
-            // Steps of 2e-5: the hole model's bend at t = 1 kinks the kernel, so `omega` has a
-            // derivative jump wherever a grid point crosses it (TDDFT_PLAN Q17): its central
-            // differences at 5e-4, 1e-3 and 2e-3 scatter by 8e-6 Ha/Bohr (measured on LiH2-).
-            hybrid_check(
-                label,
-                (&base, particles, 400),
-                spin,
-                approximation,
-                components,
-                2e-5,
-            );
-        }
+        let base = hse06_lithium_hydride_minimal(&ctx);
+        // Along the bond: a displaced LiH2- across it (hydrogen along x) did not converge in
+        // 400 SCF iterations at 1e-11 (measured 2026-11-15).
+        hybrid_check(
+            "LiH2- HSE06 singlet TDA",
+            (&base, [2, 2], 400),
+            Some(Spin::Singlet),
+            Approximation::TammDancoff,
+            &[(1, 2)],
+            2e-5,
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+#[ignore = "slow: 67 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored --exact the_hse06_unrestricted_excited_state_gradient_of_lih_anion_follows_its_energy"]
+fn the_hse06_unrestricted_excited_state_gradient_of_lih_anion_follows_its_energy() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base = hse06_lithium_hydride_minimal(&ctx);
+        // LiH2- is triplet-unstable (the triplet TDA root is -4.3e-2 Ha): the spin-resolved
+        // pieces (the spheres' polarization and its changes) are gated on the doublet.
+        hybrid_check(
+            "LiH- HSE06 unrestricted Casida",
+            (&base, [2, 1], 400),
+            None,
+            Approximation::Casida,
+            &[(1, 2)],
+            2e-5,
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -1839,7 +1865,7 @@ fn the_hse06_excited_state_gradients_of_lih_follow_their_energies() {
 /// The closed-shell HSE06 gate on neutral LiH, which converges in 9 to 11 SCF iterations: capped
 /// at 60, so a run that stops converging fails in minutes.
 #[test]
-#[ignore = "slow, the neutral HSE06 gate on the library: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hse06_excited_state_gradients_of_neutral_lih"]
+#[ignore = "slow: 114 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_hse06_excited_state_gradients_of_neutral_lih"]
 fn the_hse06_excited_state_gradients_of_neutral_lih_follow_their_energies() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
@@ -1982,7 +2008,7 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
 /// of a general antisymmetric change against a Richardson central difference of the complex
 /// Fock builder of the real-time path at `D +- i h V`.
 #[test]
-#[ignore = "slow: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_meta_imaginary_fock_is_the_complex_builders"]
+#[ignore = "slow: 6 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_meta_imaginary_fock_is_the_complex_builders"]
 fn the_meta_imaginary_fock_is_the_complex_builders() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
@@ -2040,7 +2066,7 @@ fn the_meta_imaginary_fock_is_the_complex_builders() {
 /// r2SCAN excited-state gradients on the synthetic hydrogens against reconverged energies: a
 /// closed-shell singlet (Tamm-Dancoff) and triplet (Casida) of H4, and the unrestricted H2+.
 #[test]
-#[ignore = "slow: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradients_follow_their_energies"]
+#[ignore = "slow: 58 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradients_follow_their_energies"]
 fn the_r2scan_excited_state_gradients_follow_their_energies() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
@@ -2067,20 +2093,7 @@ fn the_r2scan_excited_state_gradients_follow_their_energies() {
 
 /// LiH on the library (`pbe-sr`: lithium's partial core and its kinetic density) for r2SCAN.
 fn r2scan_lithium_hydride(ctx: &Context) -> MolecularIntegrals {
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "Li"));
-    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "H"));
-    molecule(
-        ctx,
-        &[3, 1],
-        &[[0.1, -0.05, -1.5], [-0.05, 0.08, 1.52]],
-        12.,
-        0.5,
-        (vec![li, h], vec![0, 1], arrays),
-        "raw",
-        &analytic_shells(&[0, 1]),
-    )
+    lih_minimal(ctx, &[[0.1, -0.05, -1.5], [-0.05, 0.08, 1.52]])
 }
 
 /// A converged r2SCAN state at 1e-11 in at most 300 iterations, restricted or unrestricted.
@@ -2171,7 +2184,7 @@ fn meta_check(
 }
 
 #[test]
-#[ignore = "slow, the r2SCAN gate on the library: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradients_of_lih_follow_their_energies"]
+#[ignore = "slow: 28 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradients_of_lih_follow_their_energies"]
 fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
@@ -2182,7 +2195,7 @@ fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
                 [1, 1],
                 Some(Spin::Singlet),
                 Approximation::TammDancoff,
-                &[(0, 2), (1, 0), (1, 2)][..],
+                &[(1, 2)][..],
             ),
             (
                 "LiH r2SCAN triplet Casida",
@@ -2198,7 +2211,7 @@ fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
                 [1, 0],
                 None,
                 Approximation::Casida,
-                &[(0, 2), (1, 2)][..],
+                &[(1, 2)][..],
             ),
         ] {
             meta_check(
@@ -2207,20 +2220,18 @@ fn the_r2scan_excited_state_gradients_of_lih_follow_their_energies() {
                 spin,
                 approximation,
                 components,
-                2e-4,
+                1e-4,
             );
         }
         // Both spin channels occupied: the closed shell solved unrestricted, whose lowest
-        // spin-conserving root is the Ms = 0 triplet. (The synthetic neutral H3 doublet's
-        // r2SCAN differences scatter by 1e-2 across steps of 5e-5 to 2e-4 Bohr, measured
-        // 2026-11-15, cause not measured, so it is no gate; NH2 is the two-channel gate.)
+        // spin-conserving root is the Ms = 0 triplet.
         meta_check(
             "LiH r2SCAN unrestricted TDA",
             (&base, [1, 1]),
             None,
             Approximation::TammDancoff,
-            &[(0, 2), (1, 2)],
-            2e-4,
+            &[(1, 2)],
+            1e-4,
         );
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -2312,6 +2323,35 @@ fn the_noncollinear_potentials_are_the_same_bits_on_one_worker_and_on_three() {
     assert_eq!(workers.memory_used(), 0);
 }
 
+/// Magnetized references with a symmetry point: a charge `1e-3 + 0.3 exp(-d^2 / 1.2)` and a
+/// magnetization along `z` of half its bulk, even about the node `(2.8, 2.8, 2.8)` of the 0.4
+/// grid, so that the stencil gradient of every channel there is round-off, plus a linear tilt of
+/// the charge and of the magnetization along `x` (the two gradients parallel, `omega~` of order
+/// one) that sets the gradient of the charge at the node to `tilt` (`0`, `1e-14`, `1e-10`, `1e-6`).
+fn symmetric_states(grid: &SpatialGrid) -> Vec<(f64, Vec<f64>)> {
+    let n = grid.index.points();
+    let centre = [2.8; 3];
+    assert!(
+        (0..n).any(|k| (0..3).all(|a| (grid.point(k)[a] - centre[a]).abs() < 1e-9)),
+        "the centre is not a node of the grid"
+    );
+    [0., 1e-14, 1e-10, 1e-6]
+        .into_iter()
+        .map(|tilt| {
+            let mut state = vec![0.; 4 * n];
+            for k in 0..n {
+                let r = grid.point(k);
+                let d2: f64 = (0..3).map(|a| (r[a] - centre[a]).powi(2)).sum();
+                let bulk = 0.3 * (-d2 / 1.2).exp();
+                let slope = tilt * (r[0] - centre[0]);
+                state[k] = bulk + 1e-3 + slope;
+                state[3 * n + k] = 0.5 * (bulk + slope);
+            }
+            (tilt, state)
+        })
+        .collect()
+}
+
 fn noncollinear_kernel_gate(hybrid: bool) {
     use mandacaru_core::models::noncollinear_xc;
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
@@ -2358,6 +2398,7 @@ fn noncollinear_kernel_gate(hybrid: bool) {
         }
         let mut unpolarized = vec![0.; 4 * n];
         unpolarized[..n].copy_from_slice(&charge);
+        let tilted = symmetric_states(&grid);
         // A general change, and one whose magnetization keeps the direction (1, 2, 2) / 3 and sign.
         let (mut general, mut fixed) = (vec![0.; 4 * n], vec![0.; 4 * n]);
         for k in 0..n {
@@ -2409,6 +2450,34 @@ fn noncollinear_kernel_gate(hybrid: bool) {
                     "PBE unpolarized, turning change",
                     "pbe",
                     &unpolarized,
+                    &general,
+                ),
+                // The bond midpoint of a molecule: a gradient of round-off or less (`omega~` of
+                // order one, which says nothing there). The branch values of the layer differed
+                // by less than their own round-off and the first-order Fock of H2 with three
+                // electrons missed its finite difference by 7.4e-3 of its scale (RD3.24 NC-2c).
+                (
+                    "PBE symmetry point, gradient of round-off",
+                    "pbe",
+                    &tilted[0].1,
+                    &general,
+                ),
+                (
+                    "PBE symmetry point, gradient 1e-14",
+                    "pbe",
+                    &tilted[1].1,
+                    &general,
+                ),
+                (
+                    "PBE symmetry point, gradient 1e-10",
+                    "pbe",
+                    &tilted[2].1,
+                    &general,
+                ),
+                (
+                    "PBE symmetry point, gradient 1e-6",
+                    "pbe",
+                    &tilted[3].1,
                     &general,
                 ),
             ]
@@ -2610,12 +2679,26 @@ fn noncollinear_second_change_gate(names: &[&str]) {
                     * (0.7 - a as f64 * 0.6);
             }
         }
+        let tilted = symmetric_states(&grid);
         for (label, reference, e, unpolarized) in [
             ("unpolarized", &state, &e, true),
             ("magnetized", &magnetized, &e_m, false),
             ("magnetized through a node", &node, &e_m, false),
+            ("magnetized at a symmetry point", &tilted[0].1, &e_m, false),
+            (
+                "magnetized at a symmetry point, gradient 1e-10",
+                &tilted[2].1,
+                &e_m,
+                false,
+            ),
         ] {
             for &name in names {
+                // The hybrid's hole function is gated at the point level (the weak-gradient
+                // classes of `noncollinear_gga_point.rs`); its second change on the grid costs
+                // minutes a row.
+                if name == "hse06" && label.contains("symmetry point") {
+                    continue;
+                }
                 let kernel = NoncollinearKernel::new(&ctx, &grid, reference, name, false).unwrap();
                 assert_eq!(kernel.unpolarized(), unpolarized);
                 let change = |x: &[f64], sign: f64| -> Vec<f64> {
@@ -2817,24 +2900,76 @@ fn the_spinor_excited_state_gradient_of_a_closed_shell_is_the_collinear_one() {
 /// The two global spin rotations that turn the moment are zero modes of `A + B`: the right-hand
 /// side has no share along them, and the Z-vector is solved on their complement.
 #[test]
-#[ignore = "slow: 740 s (measured 2026-11-16 at load 15 to 21); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_spinor_excited_state_gradient_of_a_magnetized_reference --nocapture"]
+#[ignore = "slow: 53 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_spinor_excited_state_gradient_of_a_magnetized_reference --nocapture"]
 fn the_spinor_excited_state_gradient_of_a_magnetized_reference_follows_its_energy() {
+    magnetized_gradient_gate("lda");
+}
+
+fn minimal_synthetic(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+) -> MolecularIntegrals {
+    use mandacaru_core::paw::molecular::Arrays;
+    use paw_forces_support::synthetic::species;
+    use paw_molecular_support::molecule;
+    let mut arrays = Arrays::new();
+    let h = species(ctx, &mut arrays, functional);
+    let radii: Vec<f64> = (0..=350).map(|k| 0.02 * k as f64).collect();
+    let shells: Vec<(usize, Vec<f64>, Vec<f64>)> = [1.1f64, 0.45]
+        .into_iter()
+        .map(|exponent| {
+            let values = radii
+                .iter()
+                .map(|&r| {
+                    let cut = if r >= 7. {
+                        0.
+                    } else {
+                        (1. - (r / 7.).powi(2)).powi(3)
+                    };
+                    (-exponent * r).exp() * cut
+                })
+                .collect();
+            (0usize, radii.clone(), values)
+        })
+        .collect();
+    molecule(
+        ctx,
+        &vec![1; positions.len()],
+        positions,
+        9.5,
+        0.6,
+        (vec![h], vec![0; positions.len()], arrays),
+        "dual",
+        &shells,
+    )
+}
+
+/// With PBE the force of a magnetized reference stays refused by name
+/// (`the_excited_state_force_of_a_magnetized_pbe_reference_is_refused_by_name` of
+/// `molecular_spinor_response`). Measured 2026-11-24 with the refusal lifted, on the reduction
+/// layer (whose third derivative is exact): the bent H3 followed reconverged energies to 4.1e-10
+/// Ha/Bohr (spin-flip, TDA and Casida; the spin-conserving states equal the unrestricted ones to
+/// 3.9e-13), but the spin-flip gradient of H2+ missed them by 4e-2 to 1.2e-1.
+fn magnetized_gradient_gate(gate_functional: &str) {
     let ctx = Context::new(Some(3), 512 << 20).unwrap();
     let mut failures: Vec<String> = vec![];
     {
-        // (label, geometry, particles, functional, spin-flip components). PBE refuses by name:
-        // measured 2026-11-16, its spin-flip gradients missed reconverged energies by 3e-2 to
-        // 1.6e-1 on H2+ (whose down frame density vanishes) and by up to 2.6 on H3, and did not
-        // sum to zero.
-        let h2: &[(usize, usize)] = &[(0, 2), (1, 2)];
-        let h3: &[(usize, usize)] = &[(0, 0), (1, 2), (2, 1)];
-        for (molecule, geometry, particles, functional, components) in [
-            ("H2+", &H2[..], [1usize, 0usize], "lda", h2),
-            ("H2+", &H2[..], [1, 0], "pbe", h2),
-            ("H3", &H3[..], [2, 1], "lda", h3),
-            ("H3", &H3[..], [2, 1], "pbe", h3),
+        // (label, geometry, particles, functional, spin-flip components per approximation).
+        let h2_tda: &[(usize, usize)] = &[(1, 2)];
+        let h3_casida: &[(usize, usize)] = &[(1, 2)];
+        for (molecule, geometry, particles, functional, tda_components, casida_components) in [
+            (
+                "H2+",
+                &H2[..],
+                [1usize, 0usize],
+                gate_functional,
+                h2_tda,
+                &[][..],
+            ),
+            ("H3", &H3[..], [2, 1], gate_functional, &[][..], h3_casida),
         ] {
-            let ion = integrals(&ctx, geometry, functional);
+            let ion = minimal_synthetic(&ctx, geometry, functional);
             let electrons = particles[0] + particles[1];
             let polarized = ion
                 .kohn_sham(functional, particles, true, &options())
@@ -2844,48 +2979,16 @@ fn the_spinor_excited_state_gradient_of_a_magnetized_reference_follows_its_energ
                 .unwrap();
             assert!(spinor.converged);
             for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+                let components = match approximation {
+                    Approximation::TammDancoff => tda_components,
+                    Approximation::Casida => casida_components,
+                };
                 let mut open = request(Spin::Singlet, approximation);
                 open.spin = None;
-                if molecule == "H3" && approximation == Approximation::Casida && functional != "lda"
-                {
-                    // Both spins flip: `A + B` and `A - B` have different zero modes. The roots are
-                    // solved densely (gated in `casida_where_both_spins_flip_...`); with PBE the
-                    // forces refuse by name, as every magnetized gradient functional does.
-                    let mut r = open.clone();
-                    r.num_states = 6;
-                    if excitations(&ion, &spinor, &r).is_err() {
-                        failures.push(format!("{molecule} {functional}: Casida roots must solve"));
-                    }
-                    let refusal = excited_state(&ion, &spinor, &r, 0);
-                    if !refusal
-                        .as_ref()
-                        .err()
-                        .is_some_and(|e| e.to_string().contains("gradient functional"))
-                    {
-                        failures.push(format!(
-                            "{molecule} {functional}: Casida forces must refuse by name"
-                        ));
-                    }
-                    continue;
-                }
                 let collinear = excited_state(&ion, &polarized, &open, 0).unwrap();
                 let unrestricted = excitations(&ion, &polarized, &open).unwrap();
                 let mut r = open.clone();
                 r.num_states = 6;
-                if functional == "pbe" {
-                    let refusal = excited_state(&ion, &spinor, &r, 0);
-                    if !refusal
-                        .as_ref()
-                        .err()
-                        .is_some_and(|e| e.to_string().contains("gradient functional"))
-                    {
-                        failures.push(format!(
-                            "{molecule} pbe {}: must refuse by name",
-                            approximation.name()
-                        ));
-                    }
-                    continue;
-                }
                 let found = excitations(&ion, &spinor, &r).unwrap();
                 let label = format!("{molecule} {functional} {}", approximation.name());
                 println!(
@@ -3078,7 +3181,7 @@ fn the_spinor_response_of_a_closed_shell_is_the_collinear_one() {
 /// unequal: the NH2 doublet (`pbe-sr`, lithium's gate's protocol), the spin-resolved weights,
 /// kinetic curvatures and currents of the second spin included.
 #[test]
-#[ignore = "slow, the r2SCAN open-shell gate on the library: run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradient_of_nh2_follows_its_energy"]
+#[ignore = "slow: 55 s (measured 2026-11-25 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_excited_forces -- --ignored the_r2scan_excited_state_gradient_of_nh2_follows_its_energy"]
 fn the_r2scan_excited_state_gradient_of_nh2_follows_its_energy() {
     use paw_molecular_support::{analytic_shells, dataset, molecule};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();

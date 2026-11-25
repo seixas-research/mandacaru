@@ -12,7 +12,8 @@ arithmetic of its own. Closed-shell and open-shell (spin-unrestricted) molecules
 supported, with the `lda`, `pbe`, `r2scan` and `hse06` functionals and Hartree-Fock,
 and with the on-site DFT+U correction (`hubbard_u=`, Dudarev and Liechtenstein forms; not with `hse06`). A
 spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) has its
-own two-component response with `lda` and `pbe`
+own two-component response with `lda` and `pbe`, and with `hse06` at a Kramers-unpolarized
+reference, and so does two-component Hartree-Fock, `method="ghf"`
 ([spinor references](#excited-states-spinor)). Any of these states can also be the surface
 a calculation runs on: `excited_state=` makes the energy and the forces those of one root
 ([one excited state as the calculation](#excited-states-surface)).
@@ -352,7 +353,7 @@ exchange-type, not a function of the density of each transition: between the tra
 occupied pair `(i, j)` and of the empty pair `(a, b)`, and its `B` element one of `(i, b)`
 and `(a, j)` (Dudarev form, up to the factor `U_eff`). So it enters `A - B` as well as
 `A + B`, and a state with `hubbard_u` has no density-only kernel. The request follows the limits of the ground state's `hubbard_u`: `method="dft"` on a
-PAW-LCAO basis, no screened hybrid, no spin-orbit dataset, no `float32`
+PAW-LCAO basis, no screened hybrid, no `float32`
 ([DFT+U on molecules](#dft-u-molecules)). The test suite exercises the response with
 `xc="lda"` on copper hydride and its cation.
 
@@ -392,9 +393,9 @@ large the +U contribution is.
 A molecule whose Kohn-Sham state is a spinor has two-component orbitals that mix the spins:
 `method="dft"` on a spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`,
 [PAW-LCAO bases](pseudopotentials.md)), or a start from one 3-vector of initial magnetic
-moment per atom ([noncollinear moments](#noncollinear-moments)). `get_excitations` follows
-the reference it finds, as for open shells, and solves the two-component response of
-that state:
+moment per atom ([noncollinear moments](#noncollinear-moments)), or `method="ghf"`, two-component
+Hartree-Fock. `get_excitations` follows the reference it finds, as for open shells, and solves
+the two-component response of that state:
 
 ```python
 from ase import Atoms
@@ -415,10 +416,24 @@ What is solved:
 
 - **The Tamm-Dancoff and the Casida forms with the adiabatic noncollinear kernel of `lda` or
   `pbe`:** the Hartree kernel of the charge, the PAW compensation pairs and the
-  semilocal kernel of the four Pauli channels (charge and magnetization). The amplitudes
+  semilocal kernel of the four Pauli channels (charge and magnetization), the derivative of
+  the smooth noncollinear functional of [the Kohn-Sham guide](#dft-noncollinear). The amplitudes
   are complex: the view has one channel of spinors, `view.spin == "spinor"`, and
   `spin_squared`, `reference_spin_squared`, `one_center_hartree` and `one_center_xc` are
   `None`.
+- **A screened hybrid, `xc="hse06"`, at a Kramers-unpolarized reference** (a closed shell, with
+  or without spin-orbit coupling): the semilocal part, minus the fraction of the short-range
+  exchange of the four spin blocks on the SCF's screened factors, plus the polarization
+  kernel of the PAW spheres. A closed shell stays unpolarized under the response, so the
+  charge and the three magnetization channels decouple and the three spin directions share
+  one sphere kernel; without spin-orbit coupling its roots are the restricted twin's, singlets
+  once and triplets three times (to 8e-13 Ha for the six lowest roots of H2). The gates ran
+  on a synthetic H2 and H3 molecule without spin-orbit coupling; a spin-orbit dataset has no
+  dedicated test of the hybrid response, and none of these two routes has a Python test yet.
+- **Two-component Hartree-Fock (`method="ghf"`), TDHF on GHF:** the Coulomb kernel of the
+  charge block and the exchange of the four spin blocks, with no grid. Its roots of a
+  collinear state are the unrestricted ones to 1e-14 Ha, and those of a closed shell without
+  spin-orbit coupling are the restricted singlets once and the triplets three times.
 - **Complex transition moments.** `transition_dipoles` is complex, and the phase of each
   state is a convention, so read the strengths and the moduli, not the sign. The
   length-gauge and the velocity-gauge strengths are both computed.
@@ -438,14 +453,15 @@ What is solved:
   transitions with `spin=None`, in the order of ascending spinor energy; `amplitudes(root)`
   returns the complex `(X + Y, X - Y)` of the one channel, and `nto_weights(root)` the
   weights of the natural transition orbital pairs. `natural_transition_orbitals`,
-  `transition_density_matrix` and `transition_density` raise `NotImplementedError`: they
-  are complex two-component matrices, which are not provided yet.
+  `transition_density_matrix` and `transition_density` raise `NotImplementedError`: the
+  engine forms the complex two-component transition density, but the Python interface does
+  not expose it yet.
 
 The request must leave `spin` unset (a spinor reference mixes the spins) and `kernel` at
-`"adiabatic"`; both raise `ValueError` otherwise. `xc="r2scan"`, `"hse06"` and the rVV10
-pairings raise `NotImplementedError` naming what the spinor response lacks (r2SCAN's local
-frame, a hybrid's spinor exchange and the nonlocal kernel), and `method="ghf"` without a
-functional raises `ValueError`: two-component Hartree-Fock has no response. A spinor
+`"adiabatic"`; both raise `ValueError` otherwise. `xc="r2scan"` and the rVV10
+pairings raise `NotImplementedError` naming what the spinor response lacks (the noncollinear
+meta-GGA kernel and the nonlocal kernel), and so does `xc="hse06"` at a magnetized reference,
+which needs the second variation of the spheres' short-range exchange for the magnetization. A spinor
 reference that is not a converged projector of its own Fock matrix raises `ValueError`,
 and one that is not the lowest of its symmetry (a root that is not positive) raises
 `ValueError` advising to converge the spinor SCF to its lowest state.
@@ -466,6 +482,13 @@ The dense solve takes `lda` and `pbe` like the rest of the spinor response, and
 the other rules above (a reference that is not the lowest of its symmetry raises
 `ValueError`) hold. Spin-orbit coupling and a Kramers-unpolarized reference (a closed shell)
 are not affected: they keep the Davidson solver.
+
+The magnetized PBE response has one open measured defect. For H2 with three electrons the
+first-order Fock of the kernel misses the derivative of the potential by 7e-3 of its size,
+at every step, while the spin-conserving roots of that state equal the unrestricted ones to
+3e-14 Ha; the transverse (spin-flip) part is the suspect, so the spin-flip roots of a
+magnetized `pbe` reference are not gated. Such a reference therefore has its roots, but not
+its forces ([below](#excited-states-surface)).
 
 (excited-states-surface)=
 ## One excited state as the calculation: `excited_state=`
@@ -534,8 +557,10 @@ for Kohn–Sham (LDA); larger systems were not measured.
 | `method="uhf"` | unset |
 | `method="dft"` spinor Kohn-Sham (a spin-orbit dataset or noncollinear initial moments), `xc="lda"` or `"pbe"` | unset |
 
-A spinor reference has an extra rule for its forces. A Kramers-unpolarized one (a closed
-shell, with or without spin-orbit coupling) has them for `lda` and `pbe`, with `"tda"` or
+A spinor reference has an extra rule for its forces. A spinor `hse06` reference has roots but
+no excited-state force (it raises `NotImplementedError`), and two-component Hartree-Fock has
+roots but no `excited_state=` at all (`ValueError` at construction). A
+Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit coupling) has them for `lda` and `pbe`, with `"tda"` or
 `"casida"`. A magnetized one has them only with `xc="lda"` and no spin-orbit dataset,
 which means a start from noncollinear initial moments. Its forces with `xc="pbe"`, or
 with a spin-orbit dataset, raise `NotImplementedError` by name when they are requested (the
@@ -684,11 +709,11 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | Request | What happens |
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the response needs a mean-field state |
-| `method="ghf"` (two-component Hartree-Fock, no functional) | `ValueError`: a two-component state is not a restricted or unrestricted reference, and it has no response yet |
-| A spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) with `xc="r2scan"`, `"hse06"` or an rVV10 pairing | `NotImplementedError` naming what the spinor response lacks: r2SCAN's local frame, a hybrid's spinor exchange, the nonlocal kernel. `lda` and `pbe` run ([spinor references](#excited-states-spinor)) |
+| `excited_state=` on `method="ghf"` | `ValueError` at construction, as for any method other than `dft`, `rhf` and `uhf`: two-component Hartree-Fock has roots (`get_excitations`) but no excited-state force |
+| A spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) with `xc="r2scan"` or an rVV10 pairing, or with `xc="hse06"` at a magnetized reference | `NotImplementedError` naming what the spinor response lacks: the noncollinear meta-GGA kernel, the nonlocal kernel, the second variation of the spheres' vector polarization. `lda`, `pbe` and `hse06` at a Kramers-unpolarized reference run ([spinor references](#excited-states-spinor)) |
 | A spinor reference with `spin="singlet"` or `"triplet"`, or with `kernel="hartree"` or `"independent"` | `ValueError`: a spinor reference mixes the spins (leave `spin` unset); the response follows the adiabatic kernel |
 | `approximation="casida"` on a magnetized spinor reference without spin-orbit coupling where both spins flip, or whose magnetization is noncollinear, with more than 3000 real amplitudes (twice the occupied times the empty spinors) | `NotImplementedError`: the dense solve is limited to 3000; use `approximation="tda"`. Below the limit it runs ([spinor references](#excited-states-spinor-casida)) |
-| A spinor reference's transition density, transition density matrix or natural transition orbitals | `NotImplementedError`: complex two-component matrices are not provided yet |
+| A spinor reference's transition density, transition density matrix or natural transition orbitals | `NotImplementedError`: the Python interface does not expose the complex two-component transition density yet |
 | `transition_density(root)` (`channel=None`) of a closed-shell triplet | `ValueError`: a triplet has no charge transition density; pass `channel=0` for the spatial factor of each spin's change |
 | `spin="singlet"` or `"triplet"` on an unrestricted reference (an open shell, `method="uhf"`, `spin=True` or `unrestricted=True`) | `ValueError`: an unrestricted reference has spin-conserving excitations of both spins, and the spin adaptation is that of a closed shell; leave `spin` unset |
 | An unrestricted reference with no gap between the highest occupied and lowest empty orbital of one spin | `ValueError` naming the spin channel |

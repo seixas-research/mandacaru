@@ -90,6 +90,16 @@ class TestTheOptionChecks:
         with pytest.raises(ValueError, match=f"use method='{name[6:]}'"):
             Mandacaru(method=name)
 
+    def test_noncollinear_initial_moments_are_refused_by_name_not_dropped(self):
+        """The supercell takes one moment per atom; a vector per atom used to be passed on as
+        zeros, so the run converged to the nonmagnetic state with no error."""
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),
+                      pbc=[True, False, False])
+        atoms.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, trace=False, **REAL)
+        with pytest.raises(NotImplementedError, match="noncollinear initial moments"):
+            atoms.get_potential_energy()
+
     @pytest.mark.parametrize("method", ["vqe", "adapt-vqe", "vasqa", "valsqa"])
     def test_a_crystal_without_kpts_runs_at_gamma(self, method):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),

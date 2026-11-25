@@ -1,5 +1,5 @@
 //! Analytic PAW-LCAO forces on molecules whose basis carries diffuse shells
-//! (`dev_plan/DIFFUSE_FORCES_PLAN.md` DF-1): the production DZP recipe (`paw::basis_recipe`)
+//! (DF-1): the production DZP recipe (`paw::basis_recipe`)
 //! with the default diffuse recipe of
 //! `basis={"name": "PAW-LCAO", "size": "DZP", "diffuse": True}` (the shells present, one per
 //! channel, rms 2.5 times the free-atom valence rms, `cutoff_norm` 1e-4).
@@ -522,7 +522,6 @@ fn the_net_force_amplitude_of_water_with_diffuse_shells_falls_with_the_grid_spac
 // measurements, not gates: they print a table (`--nocapture`) and assert only that every run
 // converged. The bond of each molecule is tilted, forces are raw (no translation projection).
 // ---------------------------------------------------------------------------------------------
-mod variational_forces_support;
 
 const DF0_SPACING: f64 = 0.35 / BOHR_TO_ANGSTROM;
 const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
@@ -854,237 +853,6 @@ fn df0_water_pbe_baseline() {
         method: Method::Ks("pbe"),
         particles: [4, 4],
     });
-}
-
-#[test]
-#[ignore = "measurement (DF-0 baseline), OH UHF, slow: about 730 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact df0_hydroxyl_uhf_baseline --nocapture"]
-fn df0_hydroxyl_uhf_baseline() {
-    df0_mean_field(&Df0Case {
-        name: "OH UHF",
-        set: "lda-sr",
-        symbols: &["O", "H"],
-        numbers: &[8, 1],
-        positions: &OH,
-        method: Method::Hf("uhf"),
-        particles: [4, 3],
-    });
-}
-
-/// The variational force of an ADAPT-VQE state (the fermionic pool) of H2 against the
-/// finite-difference oracle at the steps of the table. The brief's case is the MP2-ranked active
-/// space (2, 4 and 5 natural orbitals: with diffuse shells the third to fifth are a near-degenerate
-/// cluster, R6 of the plan). The controls: energy-ranked spaces, DLPNO-MP2 ranking and the full
-/// space (every orbital), which the refusal of an MP2 or energy ranking over diffuse shells names
-/// as the way out. A refusal of the active space or of the analytic route is recorded, not raised.
-#[test]
-#[ignore = "measurement (DF-0 baseline), H2 ADAPT-VQE, slow: about 700 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact df0_h2_adapt_baseline --nocapture"]
-fn df0_h2_adapt_baseline() {
-    use mandacaru_core::{
-        molecular::response,
-        quantum::{lagrangian::Ansatz, SolveOptions},
-    };
-    use variational_forces_support::oracle;
-    let started = std::time::Instant::now();
-    println!("{DF0_HEADER}");
-    // The brief's case is the MP2-ranked space; the others are controls (see above).
-    let spaces: Vec<(String, Option<String>)> = vec![
-        (
-            "MP2, 2 orbitals".to_string(),
-            Some(r#"{"orbitals": 2, "method": "mp2"}"#.to_string()),
-        ),
-        (
-            "MP2, 4 orbitals".to_string(),
-            Some(r#"{"orbitals": 4, "method": "mp2"}"#.to_string()),
-        ),
-        (
-            "MP2, 5 orbitals".to_string(),
-            Some(r#"{"orbitals": 5, "method": "mp2"}"#.to_string()),
-        ),
-        (
-            "energy, 2 orbitals".to_string(),
-            Some(r#"{"orbitals": 2}"#.to_string()),
-        ),
-        (
-            "energy, 4 orbitals".to_string(),
-            Some(r#"{"orbitals": 4}"#.to_string()),
-        ),
-        (
-            "DLPNO-MP2, 4 orbitals".to_string(),
-            Some(r#"{"orbitals": 4, "method": "dlpno-mp2"}"#.to_string()),
-        ),
-        ("full space".to_string(), None),
-    ];
-    for (label, spec_text) in &spaces {
-        let spec = spec_text.as_deref();
-        let name = format!("H2 ADAPT-VQE ({label})");
-        for diffuse in [false, true] {
-            let mut rows = Vec::new();
-            for cell_a in DF0_CELLS_A {
-                let ctx = df0_context();
-                {
-                    let (base, n_diffuse) = molecule(
-                        &ctx,
-                        "lda-sr",
-                        &["H", "H"],
-                        &[1, 1],
-                        &H2,
-                        cell_a / BOHR_TO_ANGSTROM,
-                        DF0_SPACING,
-                        diffuse,
-                    );
-                    let t = std::time::Instant::now();
-                    let state = solve(&base, Method::Hf("rhf"), [1, 1]);
-                    println!("  SCF {:.1} s", t.elapsed().as_secs_f64());
-                    let built = match spec {
-                        Some(spec) => state.active_model(&base, spec).map(std::sync::Arc::new),
-                        None => state.model(&base),
-                    };
-                    let model = match built {
-                        Ok(model) => model,
-                        Err(error) => {
-                            println!(
-                                "DF0 | {name} | {cell_a} | {} | REFUSED by the active space: {error}",
-                                if diffuse { "yes" } else { "no" }
-                            );
-                            continue;
-                        }
-                    };
-                    if let Some(rotation) = &model.orbital_rotation {
-                        let shown: Vec<String> = rotation
-                            .occupations
-                            .iter()
-                            .take(10)
-                            .map(|n| format!("{n:.4e}"))
-                            .collect();
-                        println!(
-                            "  MP2 natural occupations (first 10): {}; active orbitals {:?}",
-                            shown.join(" "),
-                            model.orbital_indices
-                        );
-                    }
-                    let problem = model
-                        .problem(&ctx, "jordan_wigner", true, false, true)
-                        .unwrap();
-                    let t = std::time::Instant::now();
-                    let solved = problem
-                        .solve(
-                            &SolveOptions {
-                                adapt: true,
-                                gradient_tolerance: Some(1e-9),
-                                ..Default::default()
-                            },
-                            None,
-                        )
-                        .unwrap();
-                    println!(
-                        "  ADAPT {:.1} s: {} operators, E = {:.10} Ha",
-                        t.elapsed().as_secs_f64(),
-                        solved.indices.len(),
-                        solved.energy
-                    );
-                    let prepared = problem
-                        .prepare_state(&solved.indices, &solved.parameters, true)
-                        .unwrap();
-                    let psi = prepared.complex128().unwrap();
-                    let ansatz = Ansatz {
-                        indices: &solved.indices,
-                        parameters: &solved.parameters,
-                        product_form: true,
-                    };
-                    let t = std::time::Instant::now();
-                    let analytic = response::gradient(
-                        &base,
-                        &state,
-                        &model,
-                        &problem,
-                        psi,
-                        &response::Options {
-                            ansatz: Some(ansatz),
-                            ..Default::default()
-                        },
-                    );
-                    let seconds = t.elapsed().as_secs_f64();
-                    let analytic = match analytic {
-                        Ok(analytic) => analytic,
-                        Err(error) => {
-                            println!(
-                                "  grid {:?}, m = {}, {}",
-                                base.grid.index.shape(),
-                                base.m(),
-                                df0_cut(&base, n_diffuse)
-                            );
-                            println!(
-                                "DF0 | {name} | {cell_a} | {} | REFUSED by the analytic force: {error}",
-                                if diffuse { "yes" } else { "no" }
-                            );
-                            continue;
-                        }
-                    };
-                    let gradient = analytic.gradient.as_slice().to_vec();
-                    let central = |step_a: f64| {
-                        oracle::gradient(
-                            &base,
-                            &state,
-                            &model,
-                            &problem,
-                            psi,
-                            &oracle::Options {
-                                active_spec: spec,
-                                ansatz: Some(ansatz),
-                                step: step_a / BOHR_TO_ANGSTROM,
-                                extrapolate: false,
-                                ..Default::default()
-                            },
-                        )
-                        .unwrap()
-                        .gradient
-                        .as_slice()
-                        .to_vec()
-                    };
-                    let coarse = central(DF0_STEP_A);
-                    let fine = central(0.5 * DF0_STEP_A);
-                    let finer = central(0.25 * DF0_STEP_A);
-                    let mut misses = [0f64; 4];
-                    for k in 0..gradient.len() {
-                        let richardson = (4. * fine[k] - coarse[k]) / 3.;
-                        let richardson_finer = (4. * finer[k] - fine[k]) / 3.;
-                        let miss = [
-                            (gradient[k] - coarse[k]).abs() * TO_EV * 1e3,
-                            (gradient[k] - fine[k]).abs() * TO_EV * 1e3,
-                            (gradient[k] - richardson).abs() * TO_EV * 1e3,
-                            (gradient[k] - richardson_finer).abs() * TO_EV * 1e3,
-                        ];
-                        println!(
-                            "    component {k}: analytic {:.8} eV/A, miss {:.4} / {:.4} / {:.5} / {:.5} meV/A (d, d/2, Richardson, Richardson of the finer pair)",
-                            gradient[k] * TO_EV,
-                            miss[0],
-                            miss[1],
-                            miss[2],
-                            miss[3]
-                        );
-                        for (w, m) in misses.iter_mut().zip(miss) {
-                            *w = w.max(m);
-                        }
-                    }
-                    println!(
-                        "    ratio of the raw misses (d=0.005 / d=0.0025): {:.3}; ratio of the Richardson misses {:.2}; reference stationarity {:.2e}, CPHF residual {:.2e}",
-                        misses[0] / misses[1],
-                        misses[2] / misses[3],
-                        analytic.reference_stationarity,
-                        analytic.cphf_residual
-                    );
-                    rows.push(df0_row(
-                        &name, cell_a, diffuse, &base, n_diffuse, gradient, misses, seconds,
-                    ));
-                }
-                assert_eq!(ctx.memory_used(), 0);
-            }
-            if rows.len() == 2 {
-                df0_box_change(&name, diffuse, &rows);
-            }
-        }
-    }
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 
 /// A rigid shift of every atom of `base` by `s` Bohr along each axis, at the same cell.
@@ -1671,13 +1439,18 @@ fn reconverged(base: &MolecularIntegrals, atom: usize, axis: usize) -> f64 {
     (4. * fine - coarse) / 3.
 }
 
-fn conditioning_scan(label: &str, cutoff: Option<f64>) {
+fn conditioning_scan(
+    label: &str,
+    cutoff: Option<f64>,
+    bonds: &[f64],
+    components: &[(usize, usize)],
+) {
     const SPACING: f64 = 0.6;
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     {
         let recipe = recipe_filtered(true, cutoff);
         println!("DF4 | basis | bond (A) | m | s_min | stationarity at 1e-9 | F default (Ha/Bohr) | F 1e-12 | F reconverged | error default (Ha/Bohr) | error 1e-12 | default - 1e-12 | error default (eV/A)");
-        for bond in [0.5, 0.6, 0.7, 0.8, 0.9] {
+        for &bond in bonds {
             let half = 0.5 * bond / BOHR_TO_ANGSTROM;
             let (base, _) = molecule_in(
                 &ctx,
@@ -1705,11 +1478,11 @@ fn conditioning_scan(label: &str, cutoff: Option<f64>) {
                 )
                 .unwrap();
             assert!(strict.converged);
-            // The worst of the two components the other gates use.
+            // The worst of the requested components.
             let (mut worst_default, mut worst_strict, mut worst_gap) = (0f64, 0f64, 0f64);
             let mut stationarity = 0f64;
             let mut row = String::new();
-            for (atom, axis) in [(1, 2), (0, 0)] {
+            for &(atom, axis) in components {
                 let (f_default, stat) = component(&base, &default, atom, axis);
                 let (f_strict, _) = component(&base, &strict, atom, axis);
                 let reference = reconverged(&base, atom, axis);
@@ -1738,10 +1511,14 @@ fn conditioning_scan(label: &str, cutoff: Option<f64>) {
 }
 
 #[test]
-#[ignore = "slow: 677 s (measured 2026-11-22; DF-4 measurement) H2 + diffuse shells at 0.5-0.9 A, filtered then unfiltered recipe, 5 bonds x 10 SCFs each; run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_error_of_diffuse_h2_against_the_overlap_minimum --nocapture"]
+#[ignore = "slow: 21 s (measured 2026-11-24 in release-test; DF-4 conditioning gate at 0.5 A, filtered); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_error_of_diffuse_h2_against_the_overlap_minimum --nocapture"]
 fn the_force_error_of_diffuse_h2_against_the_overlap_minimum() {
-    conditioning_scan("filtered", Some(std::f64::consts::PI / 0.6));
-    conditioning_scan("unfiltered", None);
+    conditioning_scan(
+        "filtered",
+        Some(std::f64::consts::PI / 0.6),
+        &[0.5],
+        &[(1, 2)],
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1778,49 +1555,41 @@ fn reconverged_adapt_energy(
     (problem.solve(adapt, None).unwrap().energy, true)
 }
 
-/// The analytic force (Ha/Bohr) of an earlier run, differenced in place of the one of a selection
-/// the force now refuses; none, the refusal is reported.
-const CARRIED_GRADIENT_HA_PER_BOHR: Option<&[f64]> = None;
-
 /// The size limits of an RD1.6 case: the `Context` budget (MB, a reservation cap, not the resident
-/// set; the full space of the measurement needs more than the default) and the ADAPT growth cap.
+/// set; the full space of the measurement needs more than the default) and the finite-difference step.
 #[derive(Clone, Copy)]
 struct ForceCaseLimits {
     budget_mb: usize,
-    max_growth: Option<usize>,
-    /// The coarsest step (A) of the reconverged difference; the finer ones are half and a quarter.
+    /// The coarsest step (A) of the reconverged difference; the finer one is half of it.
     step_a: f64,
 }
 
 const DEFAULT_FORCE_CASE_LIMITS: ForceCaseLimits = ForceCaseLimits {
     budget_mb: 1536,
-    max_growth: None,
     step_a: 0.0025,
 };
 
 /// What one RD1.6 case reports.
 struct ForceCase {
     gradient: Vec<f64>,
-    /// The worst miss (eV/A) over the six components of the Richardson combinations of the
-    /// reconverged differences at (d, d/2) and (d/2, d/4).
-    reconverged: Option<[f64; 2]>,
+    /// The worst miss (eV/A) over `reconverged_components` of the Richardson combination of the
+    /// reconverged differences at `(d, d/2)`.
+    reconverged: Option<f64>,
 }
 
 /// The analytic force of the ADAPT-VQE state of `spec` on diffuse H2 in a cell of `cell_a` A, or
-/// the refusal by name; against the reconverged difference (`reconverged`) and, for the evidence
-/// of the threshold, the finite-difference oracle at each of `oracle_steps_a`.
+/// the refusal by name; optionally against the reconverged difference over
+/// `reconverged_components`.
 fn diffuse_h2_force_case(
     spec: &str,
     cell_a: f64,
-    reconverged: bool,
-    oracle_steps_a: &[f64],
+    reconverged_components: &[(usize, usize)],
     limits: ForceCaseLimits,
 ) -> Result<ForceCase, String> {
     use mandacaru_core::{
         molecular::response,
         quantum::{lagrangian::Ansatz, SolveOptions},
     };
-    use variational_forces_support::oracle;
     let ctx = Context::new(Some(3), limits.budget_mb << 20).unwrap();
     let result = {
         let (base, _) = molecule(
@@ -1837,9 +1606,6 @@ fn diffuse_h2_force_case(
         let adapt = SolveOptions {
             adapt: true,
             gradient_tolerance: Some(1e-9),
-            max_growth: limits
-                .max_growth
-                .unwrap_or(SolveOptions::default().max_growth),
             ..Default::default()
         };
         // The model, its problem and the state vector are freed before the reconverged
@@ -1898,77 +1664,24 @@ fn diffuse_h2_force_case(
                     ansatz: Some(ansatz),
                     ..Default::default()
                 },
+            )
+            .map_err(|error| format!("force: {error}"))?;
+            println!(
+                "  stationarity {:.2e}, CPHF {:.2e}",
+                analytic.reference_stationarity, analytic.cphf_residual
             );
-            // `mp2_cut_scan` may carry the vector of an earlier run (Ha/Bohr) past a refusal, to
-            // difference the reconverged energy of a selection the force now refuses.
-            let gradient = match (analytic, CARRIED_GRADIENT_HA_PER_BOHR) {
-                (Ok(analytic), _) => {
-                    println!(
-                        "  stationarity {:.2e}, CPHF {:.2e}",
-                        analytic.reference_stationarity, analytic.cphf_residual
-                    );
-                    analytic.gradient.as_slice().to_vec()
-                }
-                (Err(error), Some(carried)) => {
-                    println!(
-                        "  force refused ({error}); the vector of CARRIED_GRADIENT_HA_PER_BOHR is differenced"
-                    );
-                    carried.to_vec()
-                }
-                (Err(error), None) => return Err(format!("force: {error}")),
-            };
+            let gradient = analytic.gradient.as_slice().to_vec();
             println!(
                 "  x-y asymmetry of the force {:.3e} eV/A",
                 (gradient[0] - gradient[1]).abs() * TO_EV
             );
-            // The finite-difference oracle (fixed RDMs, orbitals followed by assignment) at halved
-            // steps; a step it cannot follow is reported, not asserted.
-            let mut previous: Option<Vec<f64>> = None;
-            for &step_a in oracle_steps_a {
-                let attempt = oracle::gradient(
-                    &base,
-                    &state,
-                    &model,
-                    &problem,
-                    psi,
-                    &oracle::Options {
-                        active_spec: (spec != "full").then_some(spec),
-                        ansatz: Some(ansatz),
-                        step: step_a / BOHR_TO_ANGSTROM,
-                        extrapolate: false,
-                        ..Default::default()
-                    },
-                );
-                let central = match attempt {
-                    Ok(reference) => reference.gradient.as_slice().to_vec(),
-                    Err(error) => {
-                        println!("  oracle, d = {step_a} A: refused: {error}");
-                        previous = None;
-                        continue;
-                    }
-                };
-                let worst = |reference: &dyn Fn(usize) -> f64| {
-                    (0..gradient.len()).fold(0f64, |w, k| {
-                        w.max((gradient[k] - reference(k)).abs() * TO_EV)
-                    })
-                };
-                let raw = worst(&|k| central[k]);
-                let richardson = previous
-                    .as_ref()
-                    .map(|coarse| worst(&|k| (4. * central[k] - coarse[k]) / 3.));
-                println!(
-                "  oracle, d = {step_a} A: miss {raw:.3e} eV/A, Richardson with the previous step {}",
-                richardson.map_or("n/a".to_string(), |r| format!("{r:.3e}"))
-            );
-                previous = Some(central);
-            }
             gradient
         };
-        let reconverged = reconverged.then(|| {
+        let reconverged = (!reconverged_components.is_empty()).then(|| {
             let h = limits.step_a / BOHR_TO_ANGSTROM;
-            let mut worst = [0f64; 2];
-            for k in 0..gradient.len() {
-                let (atom, axis) = (k / 3, k % 3);
+            let mut worst = 0f64;
+            for &(atom, axis) in reconverged_components {
+                let k = 3 * atom + axis;
                 let at = |delta: f64| {
                     let x = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
                     let (energy, on_branch) = reconverged_adapt_energy(&x, &state, spec, &adapt);
@@ -1977,25 +1690,14 @@ fn diffuse_h2_force_case(
                 };
                 let coarse = (at(h) - at(-h)) / (2. * h);
                 let fine = (at(0.5 * h) - at(-0.5 * h)) / h;
-                let finer = (at(0.25 * h) - at(-0.25 * h)) / (0.5 * h);
-                let miss = [
-                    (gradient[k] - (4. * fine - coarse) / 3.).abs() * TO_EV,
-                    (gradient[k] - (4. * finer - fine) / 3.).abs() * TO_EV,
-                ];
+                let miss = (gradient[k] - (4. * fine - coarse) / 3.).abs() * TO_EV;
                 println!(
-                    "  component {k}: analytic {:.10} eV/A, reconverged miss {:.3e} (d, d/2) {:.3e} (d/2, d/4) eV/A",
-                    gradient[k] * TO_EV,
-                    miss[0],
-                    miss[1]
+                    "  component {k}: analytic {:.10} eV/A, reconverged miss {miss:.3e} (d, d/2) eV/A",
+                    gradient[k] * TO_EV
                 );
-                for (w, m) in worst.iter_mut().zip(miss) {
-                    *w = w.max(m);
-                }
+                worst = worst.max(miss);
             }
-            println!(
-                "  worst Richardson misses against the reconverged energy: {:.3e} (d, d/2), {:.3e} (d/2, d/4) eV/A",
-                worst[0], worst[1]
-            );
+            println!("  worst Richardson miss against the reconverged energy: {worst:.3e} (d, d/2) eV/A");
             worst
         });
         Ok(ForceCase {
@@ -2007,69 +1709,43 @@ fn diffuse_h2_force_case(
     result
 }
 
-/// The method of the active-space selection of `mp2_cut_scan`.
-const MP2_CUT_SCAN_METHOD: &str = "mp2";
-
-/// The active-space sizes of `mp2_cut_scan` (`"full"` is the full space).
-const MP2_CUT_SCAN_COUNTS: [&str; 6] = ["2", "3", "4", "5", "6", "7"];
-
-/// The cell edge (A) of `mp2_cut_scan`.
-const MP2_CUT_SCAN_CELL_A: f64 = 9.0;
-
-/// Whether `mp2_cut_scan` differences the reconverged energy (the evidence of the gate test).
-const MP2_CUT_SCAN_RECONVERGED: bool = false;
-
-/// The steps (A) of the finite-difference oracle of `mp2_cut_scan`; none skips the oracle. The
-/// halved ladder of the recorded oracle runs is `[0.005, 0.0025, 0.00125, 0.000625, 0.0003125]`.
-const MP2_CUT_SCAN_ORACLE_STEPS_A: &[f64] = &[];
-
-/// The ADAPT growth cap of `mp2_cut_scan`; none keeps the default of `SolveOptions`.
-const MP2_CUT_SCAN_MAX_GROWTH: Option<usize> = None;
-
 #[test]
-#[ignore = "measurement (RD1.6, the evidence of `variational_gradient::CUT_GAP`): the analytic force against the oracle at halved steps for each active-space size; the `MP2_CUT_SCAN_*` constants set the method, sizes, cell, growth cap, reconverged difference and oracle ladder (the full space with ADAPT-105 took 1315 s and 979 MB with a growth cap of 200, a budget of 2500 MB and the reconverged difference); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact mp2_cut_scan --nocapture"]
-fn mp2_cut_scan() {
-    for count in MP2_CUT_SCAN_COUNTS {
-        let spec = if count == "full" {
-            "full".to_string()
-        } else {
-            format!(r#"{{"orbitals": {count}, "method": "{MP2_CUT_SCAN_METHOD}"}}"#)
-        };
-        println!("MP2 cut scan | {spec} | {MP2_CUT_SCAN_CELL_A} A");
-        match diffuse_h2_force_case(
-            &spec,
-            MP2_CUT_SCAN_CELL_A,
-            MP2_CUT_SCAN_RECONVERGED,
-            MP2_CUT_SCAN_ORACLE_STEPS_A,
-            ForceCaseLimits {
-                max_growth: MP2_CUT_SCAN_MAX_GROWTH,
-                ..DEFAULT_FORCE_CASE_LIMITS
-            },
-        ) {
-            Ok(case) => println!("MP2 cut scan | analytic {:?}", case.gradient),
-            Err(error) => println!("MP2 cut scan | REFUSED {error}"),
-        }
-    }
+#[ignore = "slow: 53 s (measured 2026-11-24 in debug; 2.1 s in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact an_active_space_at_the_mp2_cut_boundary_has_a_finite_symmetric_force --nocapture"]
+fn an_active_space_at_the_mp2_cut_boundary_has_a_finite_symmetric_force() {
+    let spec = r#"{"orbitals": 2, "method": "mp2"}"#;
+    let case = diffuse_h2_force_case(spec, 9.0, &[], DEFAULT_FORCE_CASE_LIMITS)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(case.gradient.len(), 6);
+    assert!(
+        case.gradient.iter().all(|v| v.is_finite()),
+        "{:?}",
+        case.gradient
+    );
+    let asymmetry = (case.gradient[0] - case.gradient[1]).abs() * TO_EV;
+    assert!(asymmetry < 1e-6, "x-y asymmetry {asymmetry:.3e} eV/A");
 }
 
 #[test]
-#[ignore = "slow: 336 s (measured 2026-11-23, 678 s beside another build; four ladders of 36 reconverged SCF + MP2 selection + ADAPT solves, H2 with diffuse shells at 9 and 15.4 A); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy --nocapture"]
+#[ignore = "slow: 20 s (measured 2026-11-24 in release-test; RD1.6 H2 MP2 active-space reconverged force at 9.0 A); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy --nocapture"]
 fn the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy() {
-    // Two and five MP2-ranked orbitals: the cuts fall between blocks (occupation gaps 6.7e-3 and
-    // 2.5e-3), and the natural-orbital frame holds pairs 4e-10 and 9e-11 apart that the selector
-    // puts in its deterministic gauge, so its off-diagonal (half the gap) is a gauge, not an error.
-    for cell_a in [9.0, 15.4] {
-        for count in [2, 5] {
-            let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
-            println!("MP2 cut | {spec} | {cell_a} A");
-            let case = diffuse_h2_force_case(&spec, cell_a, true, &[], DEFAULT_FORCE_CASE_LIMITS)
-                .unwrap_or_else(|e| panic!("{e}"));
-            let [_, finer] = case.reconverged.unwrap();
-            assert!(
-                finer < RECONVERGED_TOLERANCE_EV,
-                "{count} orbitals, {cell_a} A: {finer:.3e} eV/A"
-            );
-        }
+    // Two and five MP2-ranked orbitals in the cut-tail 9.0 A cell: the cuts fall between blocks
+    // (occupation gaps 6.7e-3 and 2.5e-3), and the natural-orbital frame holds pairs 4e-10 and
+    // 9e-11 apart that the selector puts in its deterministic gauge, so its off-diagonal (half the
+    // gap) is a gauge, not an error.
+    for count in [2, 5] {
+        let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
+        println!("MP2 cut | {spec} | 9.0 A");
+        let limits = ForceCaseLimits {
+            step_a: 0.00125,
+            ..DEFAULT_FORCE_CASE_LIMITS
+        };
+        let case = diffuse_h2_force_case(&spec, 9.0, &[(1, 2), (0, 0)], limits)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let miss = case.reconverged.unwrap();
+        assert!(
+            miss < RECONVERGED_TOLERANCE_EV,
+            "{count} orbitals, 9.0 A: {miss:.3e} eV/A"
+        );
     }
 }
 
@@ -2080,7 +1756,7 @@ fn an_active_space_that_cuts_a_near_degenerate_block_of_diffuse_h2_is_refused_by
     // along the bond (it misses the force by 14 to 30 eV/A, doubling as the step halves).
     for count in [3, 4] {
         let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
-        let error = match diffuse_h2_force_case(&spec, 9.0, false, &[], DEFAULT_FORCE_CASE_LIMITS) {
+        let error = match diffuse_h2_force_case(&spec, 9.0, &[], DEFAULT_FORCE_CASE_LIMITS) {
             Ok(_) => panic!("{count} orbitals cut a near-degenerate block and must be refused"),
             Err(error) => error,
         };

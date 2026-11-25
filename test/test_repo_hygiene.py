@@ -70,14 +70,15 @@ _BARE_WRITE = re.compile(
 
 
 def test_the_development_plans_live_in_their_folder():
-    """``DFT_PLAN.md``, ``PAW_SAGA.md``, ``VALSQA_PLAN.md`` and the other
+    """``TDDFT_PLAN.md``, ``PAW_SAGA.md``, ``VALSQA_PLAN.md`` and the other
     plans are in ``dev_plan/``, not in the root, and the folder holds only
     Markdown."""
     folder = os.path.join(REPO, DEV_PLAN_DIR)
     if not os.path.isdir(folder):
         pytest.skip("no dev_plan/ folder in this checkout")
     others = sorted(name for _dirpath, _dirs, names in os.walk(folder)
-                    for name in names if not name.endswith(".md"))
+                    for name in names
+                    if not name.endswith(".md") and not name.startswith(".DS"))
     assert not others, f"dev_plan/ holds non-Markdown files: {others}"
     assert not any(name.endswith("_PLAN.md") or name == "PAW_SAGA.md"
                    for name in os.listdir(REPO)), \
@@ -169,3 +170,28 @@ def test_no_file_names_another_code():
     assert not hits, (
         f"files naming another electronic-structure code: {hits}. Name a "
         "scheme by what it does (CLAUDE.md hard rule).")
+
+
+def test_no_rust_test_exceeds_ten_minutes():
+    """No Rust test may carry a recorded runtime >= 600 s (10 minutes)."""
+    ignore_re = re.compile(r'#\[ignore\s*=\s*"([^"]+)"\]')
+    time_re = re.compile(r"(\d+(?:\.\d+)?)\s*s\b")
+    offenders = []
+    crates_dir = os.path.join(REPO, "crates")
+    for dirpath, _dirs, names in os.walk(crates_dir):
+        for name in names:
+            if not name.endswith(".rs"):
+                continue
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+            for match in ignore_re.finditer(text):
+                tm = time_re.search(match.group(1))
+                if tm and float(tm.group(1)) >= 600.0:
+                    offenders.append(
+                        f"{os.path.relpath(path, REPO)}: {tm.group(1)}s"
+                    )
+    assert not offenders, (
+        f"Rust tests exceeding the 10-minute (600 s) ceiling: {offenders}. "
+        "Delete or shrink them (dev_plan/REFACTOR.md Phase P0)."
+    )

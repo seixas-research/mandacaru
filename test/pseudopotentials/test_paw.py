@@ -480,7 +480,7 @@ class TestAtomic:
         and ghost-free (at the old repair's 5 Ha; the repair now shortens
         aluminum's local radius below its s cutoff instead).  The radii are given:
         the library's are 2.35/2.35 Bohr since the sphere-against-bond decision
-        (PAW_REGENERATION_PLAN.md, 2026-11-12), where r_cl lies inside both."""
+        (2026-11-12), where r_cl lies inside both."""
         pp = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII,
                           local_shift=5.0, relativity="none")
         s, p = pp.channels[0], pp.channels[1]

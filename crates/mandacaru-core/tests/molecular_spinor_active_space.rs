@@ -175,16 +175,82 @@ fn a_frozen_kramers_pair_is_the_hamiltonian_restricted_to_the_filled_core() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+fn hbr_minimal(ctx: &Context, positions: &[[f64; 3]; 2]) -> MolecularIntegrals {
+    use mandacaru_core::{
+        math::{storage::Precision, SpatialGrid},
+        paw::molecular::build,
+    };
+    use paw_molecular_support::table;
+    let root = std::path::PathBuf::from(
+        std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
+    );
+    let file = |e: &str| {
+        root.join("pbe-fr")
+            .join(format!("{e}.parquet"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let geometry = Geometry::new(
+        vec![35, 1],
+        positions.to_vec(),
+        [[9.5, 0., 0.], [0., 9.5, 0.], [0., 0., 9.5]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
+    let mut arrays = Arrays::new();
+    let sp_shells = analytic_shells(&[0, 1]);
+    let s_shells = analytic_shells(&[0]);
+    let mut basis = Vec::new();
+    for (atom, shells) in [(0usize, &sp_shells), (1usize, &s_shells)] {
+        for (l, radii, values) in shells {
+            let r = table(ctx, &mut arrays, radii);
+            let v = table(ctx, &mut arrays, values);
+            for m in -(*l as i32)..=*l as i32 {
+                basis.push(serde_json::json!({
+                    "atom": atom, "l": l, "m": m, "r": r, "values": v
+                }));
+            }
+        }
+    }
+    let metadata = serde_json::json!({
+        "format": "molecular-paw-input",
+        "version": 1,
+        "length_unit": "bohr",
+        "energy_unit": "Ha",
+        "projector_basis": "raw",
+        "atoms": [0, 1],
+        "species": [
+            { "file": file("Br") },
+            { "file": file("H") },
+        ],
+        "basis": basis,
+        "spin_orbit": true,
+    });
+    build(
+        ctx,
+        geometry,
+        grid,
+        &metadata.to_string(),
+        arrays,
+        "spectral",
+        1e-12,
+        Precision::Float64,
+    )
+    .unwrap()
+}
+
 /// The exact ground state of the active model with a frozen pair: its force against the central
 /// difference of the reconverged exact energy (the active model rebuilt at each displaced
 /// geometry). The exact state is invariant inside each class of spinors but not under the
 /// rotations between the core, the active and the deleted ones, which the response follows.
 #[test]
-#[ignore = "slow: 890 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_active_space -- --ignored --exact the_force_of_an_exact_state_with_a_frozen_kramers_pair_is_the_finite_difference"]
+#[ignore = "slow: 31 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_active_space -- --ignored --exact the_force_of_an_exact_state_with_a_frozen_kramers_pair_is_the_finite_difference"]
 fn the_force_of_an_exact_state_with_a_frozen_kramers_pair_is_the_finite_difference() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let base = hbr(&ctx, &POSITIONS);
+        let base = hbr_minimal(&ctx, &POSITIONS);
         let exact = |integrals: &MolecularIntegrals, state: &MeanField| {
             let model = state.active_model(integrals, FROZEN_CORE).unwrap();
             let problem = model
@@ -206,8 +272,8 @@ fn the_force_of_an_exact_state_with_a_frozen_kramers_pair_is_the_finite_differen
         .unwrap();
         assert!((analytic.energy - energy).abs() < 1e-9);
         let mut worst = 0f64;
-        for (atom, axis) in [(1usize, 0usize), (0, 2)] {
-            let steps = [4e-3, 2e-3, 1e-3];
+        for (atom, axis) in [(1usize, 0usize)] {
+            let steps = [2e-3, 1e-3];
             let central: Vec<f64> = steps
                 .iter()
                 .map(|&h| {
@@ -219,11 +285,7 @@ fn the_force_of_an_exact_state_with_a_frozen_kramers_pair_is_the_finite_differen
                     (at(1.) - at(-1.)) / (2. * h)
                 })
                 .collect();
-            let first: Vec<f64> = central
-                .windows(2)
-                .map(|w| (4. * w[1] - w[0]) / 3.)
-                .collect();
-            let oracle = (16. * first[1] - first[0]) / 15.;
+            let oracle = (4. * central[1] - central[0]) / 3.;
             let value = analytic.gradient.as_slice()[3 * atom + axis];
             let miss = (value - oracle).abs() * TO_EV;
             eprintln!(

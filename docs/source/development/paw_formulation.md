@@ -92,6 +92,7 @@ polynomial shape $g_L(r) \propto r^L (1 - r^2 / r_g^2)^3$. On molecules:
   name (`core_refusal` / `ValueError`).
 - **Spin-orbit (`lda-fr`, `pbe-fr`) molecules:** `method="dft"` runs spinor
   Kohn–Sham with the PAW spin-orbit projector term (including analytic forces),
-  and `ghf`, `vqe`, `adapt-vqe`, `vasqa`, and `valsqa` run via the spinor `ghf`
-  reference. Spin-restricted/unrestricted `rhf`/`uhf` and molecular DFT+U raise
-  on spin-orbit datasets.
+  and `ghf` (with analytic forces), `vqe`, `adapt-vqe`, `vasqa`, and `valsqa` run
+  via the spinor `ghf` reference. Spin-restricted/unrestricted `rhf`/`uhf` raise on
+  spin-orbit datasets, and molecular DFT+U takes `method="dft"` there with a semilocal
+  functional (`hse06` with `hubbard_u` raises).

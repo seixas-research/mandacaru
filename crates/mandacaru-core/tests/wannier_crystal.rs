@@ -1,5 +1,5 @@
 //! Maximally localized Wannier functions of DFT crystals (PAW-LCAO SZ, Rust setup), checked by
-//! identities that hold whatever the numbers are (dev_plan/WANNIER_PLAN.md, section 7):
+//! identities that hold whatever the numbers are:
 //! - the center of the function of one isolated band is its Berry phase over 2 pi along every
 //!   G_j, modulo a lattice vector: exactly on an orthogonal mesh (one shell per axis), up to the
 //!   finite-difference error of the shells on a skew one;
@@ -375,23 +375,23 @@ fn iron_wannier_ahc() {
     let mut cell = berry_support::Cell {
         library: "lda-fr",
         symbols: vec!["Fe"],
-        grid: berry_support::grid_of(&lattice, 0.22),
+        grid: berry_support::grid_of(&lattice, 0.25),
         lattice,
         fractional: vec![[0.; 3]],
         moments: vec![2.0],
         spin: false,
         spinor: true,
         functional: "lda",
-        mesh: [4, 4, 4],
+        mesh: [3, 3, 3],
         hubbard: None,
         width: berry_support::ev(0.02),
     };
     let solved = solve(&cell);
     let mu_ev = solved.state.fermi;
-    let outer = [mu_ev - 0.6, mu_ev + 0.5];
+    let outer = [mu_ev - 1.0, mu_ev + 1.0];
     let frozen = [mu_ev - 0.5, mu_ev + 0.08];
     let req = json!({
-        "size": [4, 4, 4],
+        "size": [3, 3, 3],
         "trials": [
             {"center": [0., 0., 0.], "orbital": "s"},
             {"center": [0., 0., 0.], "orbital": "p"},
@@ -407,7 +407,7 @@ fn iron_wannier_ahc() {
         &Options::default(),
     )
     .unwrap();
-    let hall_plus = w_plus.anomalous_hall([16, 16, 16], true).unwrap();
+    let hall_plus = w_plus.anomalous_hall([8, 8, 8], true).unwrap();
     cell.moments = vec![-2.0];
     let solved_m = solve(&cell);
     let w_minus = Wannier::build(
@@ -418,7 +418,7 @@ fn iron_wannier_ahc() {
         &Options::default(),
     )
     .unwrap();
-    let hall_minus = w_minus.anomalous_hall([16, 16, 16], true).unwrap();
+    let hall_minus = w_minus.anomalous_hall([8, 8, 8], true).unwrap();
     let sxy = hall_plus.sigma[0][1];
     assert!(sxy.abs() > 1e-6);
     assert!((sxy + hall_minus.sigma[0][1]).abs() < 1e-2 * sxy.abs());

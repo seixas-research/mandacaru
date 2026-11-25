@@ -1,5 +1,5 @@
 //! The analytic derivative of a fixed-pivot Cholesky model of the two-electron integrals, and of
-//! its double-factorized truncation (`dev_plan/FACTORIZED_FORCES_PLAN.md`, FF-3a and FF-4c).
+//! its double-factorized truncation (FF-3a and FF-4c).
 //!
 //! A fixed-pivot pivoted Cholesky is the Nystrom approximant `W_chol = W[:,S] W[S,S]^-1 W[S,:]`
 //! of the pair matrix `W` of the pseudo-grid Coulomb integrals (`math::pivoted_cholesky`). With
@@ -77,8 +77,7 @@ pub struct PairAction<'a> {
 /// identity (`2 c` numbers), `O(r + m q)` bytes, reserved from the context
 /// ([`Self::bytes`]). The grid orbitals, the Poisson plan and the pivot products are rebuilt per
 /// application on purpose: they cost 15 ms of a 0.6 s application (bent H4) and hold `(m + q) g`
-/// numbers, far above the `r m^2` of the factors that bound what a force may keep
-/// (`FACTORIZED_FORCES_PLAN.md` section 18).
+/// numbers, far above the `r m^2` of the factors that bound what a force may keep.
 pub struct PreparedPairAction {
     pivots: Vec<usize>,
     frame: DMatrix<f64>,
@@ -135,7 +134,7 @@ const SINGULAR_GAP: f64 = 1e-12;
 /// a kept `t` and a dropped `s` eigenvalue ([`straddling_gap`]), below which the force of a
 /// truncated model is refused: the two are degenerate to this tolerance, which of them the model
 /// keeps is not defined, and the truncated energy can jump within a displacement as small as the
-/// gap's. No gap at which the force fails was reached (`FACTORIZED_FORCES_PLAN.md` 15.2): on cuts
+/// gap's. No gap at which the force fails was reached (FF-4e): on cuts
 /// of leaf 64 of water the force matches the replay oracle to 1e-6 eV/A down to a gap of 1.7e-6
 /// (7.5e-7 eV/A at an oracle step of 3.5e-7 Bohr), and below it the oracle's own noise, about
 /// 3.5e-13 eV/A divided by its step, hides any force error at every gap measured down to 1.4e-7.
@@ -216,7 +215,7 @@ pub fn pivot_adjoint(
 /// The Frechet derivative of the truncation `A -> A~ = sum_{t kept} lambda_t u_t u_t^T` of a leaf,
 /// applied (it is self-adjoint) to a symmetric `g`: `g_ts` in the eigenbasis is kept as it is
 /// between two kept eigenpairs, multiplied by `lambda_t / (lambda_t - lambda_s)` between a kept
-/// `t` and a dropped `s`, and dropped between two dropped ones (`FACTORIZED_FORCES_PLAN.md` 2.7).
+/// `t` and a dropped `s`, and dropped between two dropped ones.
 /// `gap` takes the smallest magnitude gap `||lambda_t| - |lambda_s|| / |lambda_t|` met
 /// ([`straddling_gap`]: the replay swaps a kept and a dropped eigenpair when their magnitudes
 /// cross, a `+` and a `-` pair included); a kept and a dropped eigenvalue that coincide raise by

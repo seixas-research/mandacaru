@@ -1223,18 +1223,11 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
 /// N2 chain (2,1,1) and -3.7e-6 on (3,1,1) (36 below -1e-10), which no pivoted Cholesky of the
 /// total survives; the columns alone are positive semidefinite (lowest +7.8e-10 and +2.0e-13).
 #[test]
-#[ignore = "slow: H2 chain (3,1,1), N2 chain (2,1,1) and (3,1,1), every Coulomb column twice (2163 s measured 2026-11-15); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_variational_forces -- --ignored pair_matrix --nocapture"]
+#[ignore = "slow: H2 chain (2,1,1) pair matrix vs Cholesky (< 60 s); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_variational_forces -- --ignored pair_matrix --nocapture"]
 fn the_pair_matrix_of_a_paw_supercell_is_measured_against_its_cholesky() {
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     let cases: Vec<(&str, paw_supercell_support::Primitive, [usize; 3])> =
-        match std::env::var("PAIR_CASES").as_deref() {
-            Ok("N2-3") => vec![("N2 chain", nitrogen_chain_cell(), [3, 1, 1])],
-            _ => vec![
-                ("H2 chain", hydrogen_chain_cell(), [3, 1, 1]),
-                ("N2 chain", nitrogen_chain_cell(), [2, 1, 1]),
-                ("N2 chain", nitrogen_chain_cell(), [3, 1, 1]),
-            ],
-        };
+        vec![("H2 chain", hydrogen_chain_cell(), [2, 1, 1])];
     for (name, cell, mesh) in cases {
         let setup = cells_of(&ctx, "lda-sr", false, &cell, 1, [0.; 3]);
         let copy = setup

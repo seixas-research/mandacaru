@@ -2,7 +2,7 @@
 //! against the reconverged free-energy finite difference of the SAME discretized energy. The
 //! oracle (`periodic_freeze_snapshot.rs`) strains the cell one entry `eps_ab` at a time
 //! (unsymmetrized, all nine, both orders of every shear), solves the Rust SCF on each strained
-//! cell with the pins of `ANALYTIC_STRESS_PLAN.md` section 2 held (node counts, ion width, filter
+//! cell with the manifest's pins held (node counts, ion width, filter
 //! cutoff, the dense list of the unstrained cell, the alias operation set, the k fractions), and
 //! extrapolates in the step (Richardson). The gate of an entry is 100x its measured floor, never
 //! looser than the plan's. This file: the skew LiH cell (one k-point), with the equation of

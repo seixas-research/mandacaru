@@ -161,7 +161,7 @@ atoms.calc = Mandacaru(
     basis={"name": "PAW-LCAO", "size": "DZP"},
     grid_spacing=0.15,
     active_space={"method": "mp2", "orbitals": 6},          # 6 MP2 natural orbitals reach the register; "energy" ranks by orbital energy
-    pool="ceo",                                             # the default; alternatives: "fermionic", "qubit", "qeb", "ceo-ovp", "spin-orbit"
+    pool="ceo",                                             # the default (on a spin-orbit dataset: "spin-orbit"); alternatives: "fermionic", "qubit", "qeb", "ceo-ovp", "spin-orbit"
     mapping="jordan_wigner",                                # alternatives: "parity", "bravyi_kitaev", "parity_reduced" (two fewer qubits)
     optimizer={"method": "SLSQP", "maxiter": 2000, "tol": 1e-12},  # also "BFGS", "L-BFGS", "CG", "COBYLA", "Nelder-Mead", "SPSA"
     convergence={"gradient": 1e-3, "energy": 1e-3},         # stop at a largest pool gradient (Ha) or energy change (eV) below these
@@ -216,9 +216,10 @@ error. It never selects a different calculation.
 
 - Molecular RHF, UHF, GHF and Kohn-Sham with the six functionals (`lda`, `pbe`,
   `r2scan`, `hse06`, `pbe+rvv10`, `r2scan+rvv10`), the integrals, and the
-  analytic forces of RHF, UHF and Kohn-Sham.
+  analytic forces of RHF, UHF, GHF and Kohn-Sham, spin-orbit molecules included.
 - Molecular excited states: linear-response TD-DFT and CIS/TDHF
-  (`get_excitations`), real-time propagation after a delta kick (`get_real_time`),
+  (`get_excitations`, two-component Hartree-Fock and HSE06 on a spinor reference
+  included), real-time propagation after a delta kick (`get_real_time`),
   and the energy and analytic forces of one excited state (`excited_state=`).
 - The PAW machinery of a calculation: dataset generation (the installed library
   is its format-3 output), dataset reading, basis construction, projectors,
@@ -241,8 +242,8 @@ error. It never selects a different calculation.
    and Hartree-Fock frozen-core exchange for a partially filled core subshell.
 4. Complete the quantum methods on crystals: the stress, which raises for
    every basis.
-5. Extend circuit execution to the multi-reference methods, continue device
-   runs, and hand a GHF reference to the quantum methods.
+5. Extend circuit execution to the multi-reference methods and continue device
+   runs.
 6. Parallelize the rest of the crystal engine over the new `parallelization`
    layout (forces and stress, post-processing, an automatic layout).
 7. Write the SCF log while the run proceeds, not only when it ends.

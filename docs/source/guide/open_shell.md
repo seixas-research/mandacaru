@@ -40,6 +40,10 @@ calculation of a molecule with `method="dft"`. The steps are:
 3. Spinor (two-component) Kohn–Sham starts from that density. It includes the
    spin-orbit term of a spin-orbit dataset if there is one.
 
+A spinor molecule without moment vectors (a spin-orbit dataset on its own) starts once,
+from the core guess. A nearly degenerate or noncollinear ground state that the core guess
+misses is reached by giving moment vectors.
+
 ```python
 from ase import Atoms
 from mandacaru import Mandacaru
@@ -58,7 +62,16 @@ direction gives the collinear energy, with the spin moment along it (H2+: the
 same energy to 1e-12 Ha along z, x and a tilted direction). The analytic force
 is the derivative of the spinor energy.
 
-Spinor Kohn–Sham fills integer occupations. A nearly degenerate frontier,
+The exchange-correlation of the noncollinear state is the same smooth function of the
+charge and the three magnetization components for `lda`, `pbe`, `pbe+rvv10` and `hse06`
+([Kohn–Sham guide](#dft-noncollinear)): it has no global spin axis, so far-apart
+fragments with different moment directions are described correctly, and it is
+exact in the collinear limit (a state with every moment along one direction has the
+unrestricted energy and force). `r2scan` keeps its older local-frame form, and so does a
+crystal.
+
+Spinor Kohn–Sham fills integer occupations unless `smearing=` asks for Fermi–Dirac ones
+(not from a moment-vector start, which refuses it). A nearly degenerate frontier,
 which collinear Kohn–Sham shares fractionally
 ([Occupations](#dft-degenerate-shell)), is therefore not the same state.
 Other methods raise `NotImplementedError` for moment vectors. A crystal on a
@@ -89,7 +102,12 @@ naming the dataset.
   orbitals. That determinant need not be a stationary point of the many-electron
   energy in that basis, so single excitations can carry a non-zero gradient.
   After the run `calc.num_particles` reports the occupations of the quantum
-  problem.
+  problem. On a spin-orbit dataset (`lda-fr`, `pbe-fr`) the reference is the
+  generalized (spinor) Hartree–Fock determinant, whose spin is not conserved: the model
+  keeps only the electron count, the default pool is `spin-orbit` and the pools
+  that keep the spin of an excitation raise
+  ([quantum methods on a spin-orbit dataset](#spinor-quantum-model)). Moment vectors
+  start spinor Kohn–Sham only, so a quantum method refuses them on a molecule.
 
 Open-shell MP2 active-space selection is not yet available
 ([open items](#not-yet-available)).

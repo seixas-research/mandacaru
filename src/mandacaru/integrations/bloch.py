@@ -38,6 +38,12 @@ def check_geometry(calculation, geometry):
             "valsqa, subspace-vasqa or subspace-valsqa for a crystal"
         )
     _check_supercell_options(calculation)
+    if geometry.moment_vectors is not None and geometry.moment_vectors.any():
+        raise NotImplementedError(
+            "noncollinear initial moments (one vector per atom) start the spinor crystal of "
+            "method='dft' only: the supercell of a quantum method takes its electron counts from "
+            "one moment per atom and its reference has no directed start; pass numbers or no moments"
+        )
     spec = calculation._kpts_spec
     if not (spec.get("gamma") or all(n % 2 == 1 for n in spec.get("size", (1, 1, 1)))):
         raise ValueError(

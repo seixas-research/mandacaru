@@ -32,8 +32,8 @@ fn vectors<'py>(py: Python<'py>, rows: &[[f64; 3]]) -> PyResult<Array<'py, f64>>
 /// `aliased_weight` (the bare weight above `pi / dt`), `builds`, `corrector_iterations`, and
 /// the request. A periodic supercell, float32, an unconverged, fractional-occupation or
 /// non-aufbau reference and nonlocal correlation are refused; a spinor (`ghf`) reference runs
-/// under the same checks, with the density kick and an `lda` or `pbe` functional (a spin kick,
-/// a hybrid and a meta-GGA are refused for it).
+/// under the same checks, with the density kick and an `lda`, `pbe` or `hse06` functional (a spin
+/// kick, a meta-GGA and nonlocal correlation are refused for it).
 #[pyfunction]
 #[pyo3(signature=(mean_field, *, direction, strength, time_step, duration, atomic_units=false,
                   kick="density", gauge=None, propagator="etrs", corrector_tolerance=1e-6,

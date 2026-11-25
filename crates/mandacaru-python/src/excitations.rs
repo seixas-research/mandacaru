@@ -415,7 +415,8 @@ pub(crate) fn refuse_excited_state(
     match target {
         Some(_) => Err(PyNotImplementedError::new_err(
             "excited_state follows one root of a Kohn-Sham or Hartree-Fock reference; \
-             two-component Hartree-Fock (method='ghf' without a functional) has no response yet",
+             two-component Hartree-Fock (method='ghf' without a functional) has excitation \
+             energies but no excited-state force yet",
         )),
         None => Ok(()),
     }

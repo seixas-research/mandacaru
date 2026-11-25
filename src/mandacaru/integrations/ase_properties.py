@@ -228,12 +228,16 @@ class ASEProperties:
         transition density as a volumetric field (``transition_density``). The view holds
         the length-form strengths and the velocity form (with the PAW one-center part of the
         gradient), which agree only as the basis is completed. A spinor reference (a spin-orbit
-        dataset or noncollinear moments; ``xc="lda"`` or ``"pbe"``, ``kernel="adiabatic"``,
+        dataset or noncollinear moments; ``xc="lda"``, ``"pbe"`` or ``"hse06"``, ``kernel="adiabatic"``,
         ``spin`` unset) gives the two-component excitations with the noncollinear kernel: one
         channel of spinors, complex transition moments and amplitudes (the phase of each state
         is a convention) and ``spin == "spinor"``; its transition densities and natural
         transition orbitals raise ``NotImplementedError`` and ``one_center_hartree`` and
-        ``one_center_xc`` are ``None``. rVV10, fractional occupations and ``precision="float32"`` raise.
+        ``one_center_xc`` are ``None``. ``xc="hse06"`` (the screened exchange of the four spin
+        blocks) needs a Kramers-unpolarized reference (no magnetization) and raises
+        ``NotImplementedError`` at a magnetized one; ``method="ghf"`` (two-component
+        Hartree-Fock, no functional) gives CIS (``"tda"``) or TDHF (``"casida"``). r2SCAN, rVV10,
+        fractional occupations and ``precision="float32"`` raise.
         ``kernel=None`` is ``"adiabatic"`` on a molecule.
 
         On a crystal (``method="dft"``, ``xc="lda"`` or ``"pbe"``; closed shell, spin-polarized or
@@ -296,6 +300,12 @@ class ASEProperties:
         (4 for ETRS, 1 for the others). The run raises when the energy drifts by more than
         ``max_energy_drift`` kick energies (``None`` checks nothing). The view's
         ``strength_function`` and ``polarizability`` are the spectra.
+
+        A molecular spinor reference (a spin-orbit dataset or noncollinear moments) propagates
+        its complex spinors with ``xc="lda"``, ``"pbe"`` or ``"hse06"`` (the screened exchange
+        of the four spin blocks, at a Kramers-unpolarized or a magnetized reference) and
+        ``kick="density"``; ``kick="spin"`` raises ``ValueError``, r2SCAN and rVV10
+        ``NotImplementedError``.
 
         A crystal (an insulator; ``xc="lda"``, ``"pbe"`` or ``"r2scan"``, with or without
         ``hubbard_u``) runs in the velocity gauge: a uniform

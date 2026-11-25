@@ -1,6 +1,6 @@
 //! B3: Born effective charges and the clamped-ion (proper) piezoelectric tensor, by central
 //! finite differences of the Berry-phase polarization over perturbed self-consistent crystals
-//! (`dev_plan/BERRY_PLAN.md` section 10). Atomic units.
+//! Atomic units.
 //!
 //! A perturbation (an atom displaced along a Cartesian axis, or a Voigt strain of the cell) is
 //! applied to the setup by a [`Perturber`], the perturbed crystal is solved from the converged

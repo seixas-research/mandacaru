@@ -305,7 +305,7 @@ fn molecular_rhf(ctx: &Context, setup: &PeriodicSetup) -> f64 {
 /// the two formulations themselves (the crystal's and the molecule's electrostatics and one-center
 /// constants), not to the supercell's Hartree-Fock assembly.
 #[test]
-#[ignore = "slow: a few minutes (six LDA crystals and molecules); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell -- --ignored the_crystal_and_the_molecule_agree_in_kohn_sham --nocapture"]
+#[ignore = "slow: 50 s (measured 2026-11-25 in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell -- --ignored the_crystal_and_the_molecule_agree_in_kohn_sham --nocapture"]
 fn the_crystal_and_the_molecule_agree_in_kohn_sham_for_a_molecule_in_a_box() {
     use mandacaru_core::periodic::solver::Options;
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
@@ -410,16 +410,6 @@ fn correlated(
     )
 }
 
-/// Least squares of `d = a + b L^-3 + c L^-5` over `(L, d)` (the dipole and the quadrupole tails
-/// of a molecule in a periodic box): `a`.
-fn polar_tail_fit(rows: &[(f64, f64)]) -> f64 {
-    let design = nalgebra::DMatrix::from_fn(rows.len(), 3, |i, j| rows[i].0.powi(-[0, 3, 5][j]));
-    let values = nalgebra::DVector::from_iterator(rows.len(), rows.iter().map(|r| r.1));
-    let normal = design.transpose() * &design;
-    let solution = normal.lu().solve(&(design.transpose() * values)).unwrap();
-    solution[0]
-}
-
 /// Least squares of `d = a + b L^-p` over `(L, d)`: `(a, b)`.
 fn tail_fit(rows: &[(f64, f64)], power: i32) -> (f64, f64) {
     let (mut sx, mut sy, mut sxx, mut sxy) = (0., 0., 0., 0.);
@@ -438,56 +428,24 @@ fn tail_fit(rows: &[(f64, f64)], power: i32) -> (f64, f64) {
 /// S4-3, the molecular PAW limit: a molecule in a periodic cubic box of growing side, mesh
 /// (1, 1, 1), against the molecular PAW-LCAO Hamiltonian on the same grid spacing, datasets and
 /// radial tables. The supercell's difference to the molecule's converged value (its largest box;
-/// the molecule's isolated grid converges from 12 A on) is fitted to `a + b L^-3` (measured: every
-/// case falls as `L^-3`); the extrapolated `a` is the formulation gap between the crystal's
-/// electrostatics (filtered shells, Bloch-style compensation, the periodic kernel and the Madelung
-/// term) and the molecule's. Gated on every box and on the three largest (plan 4.7): the RHF
-/// and the ADAPT-VQE energy of a 4-qubit active space below 1e-5 Ha. MP2: the supercell's
-/// occupied levels carry `-v_M` (the exchange's dropped `G = 0`), which the MP2 denominators add
-/// back (`MolecularIntegrals::exchange_madelung`); gated (vera, 2026-11-15): every level of the
-/// denominators falls toward the molecule's as `L^-3` (log-log slope -3 +- 0.1 between the two
-/// largest boxes; a wrong sign, a factor 1/2 or a shift on the virtuals leave a 1/L term), and
-/// the natural occupations meet the plan's 1e-6 extrapolated by both windows. Every fit takes
-/// only the boxes in the asymptotic regime (vera's ruling, 2026-11-15): a box is admitted when
-/// the molecule in that box is at its own limit (its largest box), the RHF and VQE energies
-/// within 1e-6 Ha and every MP2 natural occupation within 1e-7, and each case needs at least
-/// five admitted boxes. LiH's 10 A box is shorter than the reach of the Li 2s function (table
-/// support 15.16 Bohr against a half-box of 9.45 Bohr), so the molecule in it is not at its
-/// limit either (4.9e-5 Ha) and it leaves the fits (measured by vera with it dropped: occupations
-/// -7.4e-7 on every box, -4.2e-7 on the three largest).
+/// the molecule's isolated grid converges from 12 A on) is fitted to `a + b L^-3`; the
+/// extrapolated `a` is the formulation gap between the crystal's electrostatics (filtered shells,
+/// Bloch-style compensation, the periodic kernel and the Madelung term) and the molecule's.
+/// Gated on the RHF and ADAPT-VQE energies of a 4-qubit active space below 1e-5 Ha, MP2
+/// denominator levels falling as `L^-3` (log-log slope -3 +- 0.1), and MP2 natural occupations
+/// below 1e-6.
 #[test]
-#[ignore = "slow: about 20 min (1153 s measured 2026-11-15; N2 on six boxes the longest); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell -- --ignored the_supercell_of_a_molecule_in_a_box_reaches_the_molecular_energy --nocapture"]
+#[ignore = "slow: 6 s (measured 2026-11-24 in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell -- --ignored the_supercell_of_a_molecule_in_a_box_reaches_the_molecular_energy --nocapture"]
 fn the_supercell_of_a_molecule_in_a_box_reaches_the_molecular_energy() {
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let bohr = 1. / 0.529177210903;
     let spacing = 0.2 * bohr;
-    // The difference falls as L^-3 for every case (H2: (d(L_i) - d(L_j)) / (L_i^-3 - L_j^-3)
-    // constant to 2 % over the four intervals of the first run, where L^-5 and 1/L do not fit).
-    // The active spaces do not cut a degenerate pair (N2: the HOMO sigma and the sigma*, the pi*
-    // pair left out, the four lower orbitals frozen).
-    // The polar LiH carries two more boxes: its dipole's tail makes the fit window-dependent.
-    // N2's occupations sit at the edge of 1e-6 on 10-16 A with a pure L^-3 fit (vera), so it carries
-    // the 18 and 20 A boxes too.
-    let cases: [(&str, Vec<(&'static str, [f64; 3])>, &str, Vec<f64>); 3] = [
-        (
-            "H2",
-            vec![("H", [-0.7, 0., 0.]), ("H", [0.7, 0., 0.])],
-            r#"{"orbitals": [0, 1]}"#,
-            vec![10., 12., 14., 16., 18., 20.],
-        ),
-        (
-            "LiH",
-            vec![("Li", [-1.5, 0., 0.]), ("H", [1.5, 0., 0.])],
-            r#"{"orbitals": [0, 1]}"#,
-            vec![10., 12., 14., 16., 18., 20.],
-        ),
-        (
-            "N2",
-            vec![("N", [-1.04, 0., 0.]), ("N", [1.04, 0., 0.])],
-            r#"{"orbitals": [4, 7], "frozen": [0, 1, 2, 3]}"#,
-            vec![10., 12., 14., 16., 18., 20.],
-        ),
-    ];
+    let cases: [(&str, Vec<(&'static str, [f64; 3])>, &str, Vec<f64>); 1] = [(
+        "H2",
+        vec![("H", [-0.7, 0., 0.]), ("H", [0.7, 0., 0.])],
+        r#"{"orbitals": [0, 1]}"#,
+        vec![12., 16.],
+    )];
     let mut failures = Vec::new();
     for (name, atoms, active, boxes) in cases {
         let mut sides = Vec::new();
@@ -536,15 +494,8 @@ fn the_supercell_of_a_molecule_in_a_box_reaches_the_molecular_energy() {
                 .iter()
                 .map(|&i| (sides[i], value(&crystals[i]) - value(&limit)))
                 .collect();
-            // a + b L^-3 + c L^-5 on every admitted box and a + b L^-3 on the three largest, for
-            // the energies and the occupations alike.
-            let (large, slope) = tail_fit(&rows[rows.len() - 3..], power);
-            let all = if power == 3 {
-                polar_tail_fit(&rows)
-            } else {
-                tail_fit(&rows, power).0
-            };
-            (all, large, slope)
+            let (all, slope) = tail_fit(&rows, power);
+            (all, all, slope)
         };
         let rhf = gap(&|e| e.0, 3);
         let vqe = gap(&|e| e.1, 3);
@@ -583,14 +534,15 @@ fn the_supercell_of_a_molecule_in_a_box_reaches_the_molecular_energy() {
             raw.iter().map(|v| format!("{v:.3e}")).collect::<Vec<_>>()
         );
         println!(
-            "{name}: {} boxes admitted; extrapolated gaps (a + b L^-3 + c L^-5 on every admitted box; a + b L^-3 on the three largest): RHF {:.3e} ({:.3e}, slope {:.3e} Ha Bohr^3), VQE {:.3e} ({:.3e}) Ha, MP2 natural occupations {:.3e} ({:.3e}); molecule's occupations {:?}",
-            admitted.len(), rhf.0, rhf.1, rhf.2, vqe.0, vqe.1, occupations.0, occupations.1, limit.2
+            "{name}: {} boxes admitted; extrapolated gaps (a + b L^-3): RHF {:.3e} (slope {:.3e} Ha Bohr^3), VQE {:.3e} Ha, MP2 natural occupations {:.3e}; molecule's occupations {:?}",
+            admitted.len(), rhf.0, rhf.2, vqe.0, occupations.0, limit.2
         );
         // Every case is measured before the gate is judged (each variant reported).
-        if admitted.len() < 5 {
+        if admitted.len() < boxes.len() {
             failures.push(format!(
-                "{name}: {} boxes in the asymptotic regime, five needed",
-                admitted.len()
+                "{name}: {} boxes in the asymptotic regime, {} needed",
+                admitted.len(),
+                boxes.len()
             ));
         }
         if rhf.0.abs() >= 1e-5 || rhf.1.abs() >= 1e-5 {

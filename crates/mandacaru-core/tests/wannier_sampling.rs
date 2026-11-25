@@ -239,7 +239,7 @@ fn quadrature_one_center(
 
 #[test]
 fn the_exact_one_center_plane_wave_matches_a_direct_quadrature_and_the_first_order_term_does_not() {
-    // D1 of dev_plan/WANNIER_PLAN.md: the one-center part of <psi_k| e^{-ib.r} |psi_k+b> needs the
+    // D1: the one-center part of <psi_k| e^{-ib.r} |psi_k+b> needs the
     // whole plane wave, not its first order, for the second moments of a spread.
     let solved = solve_in(&lih("lda-sr"), "dual");
     let c = &*solved.crystal;
@@ -337,7 +337,7 @@ fn the_exact_one_center_plane_wave_is_one_operator_in_the_raw_and_dual_projector
 
 #[test]
 fn shells_are_exact_single_shells_without_parallel_steps() {
-    // D2 of dev_plan/WANNIER_PLAN.md: a mesh whose shortest steps are along the axes takes one
+    // D2: a mesh whose shortest steps are along the axes takes one
     // shell per independent direction, weight 1 / (2 |b|^2) for a +-b pair, and no step parallel
     // to an accepted one (the minimum-norm solve used to give 80% of the x weight to 2b).
     for (cell, size) in [

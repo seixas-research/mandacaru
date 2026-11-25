@@ -1,5 +1,5 @@
 //! The analytic variational force of a double-factorized model at a truncation of exactly zero
-//! (`dev_plan/FACTORIZED_FORCES_PLAN.md`, FF-4a, gate G-F4a). At `truncation = 0` the
+//! (FF-4a, gate G-F4a). At `truncation = 0` the
 //! representation drops only the round-off pairs and equals the dense model, and the force path
 //! reads no two-body element, so the force must equal the dense force. A truncation above zero has
 //! the exact derivative of its truncated operator on the state-vector route of a closed-shell
@@ -11,18 +11,18 @@
 //! same state: the Hartree-Fock determinant, the converged ADAPT state, and a fixed ansatz
 //! (VQE) at displaced parameters, whose Lagrangian correction enters the force.
 //!
-//! FF-4b (`FACTORIZED_FORCES_PLAN.md` section 10) adds, in the same file: the refusal of a
+//! FF-4b adds, in the same file: the refusal of a
 //! double-factorized PAW supercell force at truncation 0 (`a_double_factorized_supercell_...`), the
 //! replay seam (`*_replay_seam_...`: kept counts replayed at a rebuilt geometry), the operator-build
 //! memory probe, the option (A) baseline and the `delta_min` scan of the replay oracle.
 //!
-//! FF-4c (`FACTORIZED_FORCES_PLAN.md` section 12) adds gate G-F4c: the analytic force of the truncated
+//! FF-4c adds gate G-F4c: the analytic force of the truncated
 //! model against the replay oracle at 1e-4, 1e-3 and 1e-2 Ha (`water_truncated_force_...`,
 //! `h4_truncated_force_...`), the refusal of a kept set within a gap tolerance of a crossing, the
 //! route of a replayed cut at a truncation of zero, and the axis-aligned water.
 //!
-//! FF-4d (`FACTORIZED_FORCES_PLAN.md` section 13) replaced the fixed relative gap of that refusal
-//! by the crossing distance of the cut leaves; FF-4e (section 15) measures the force error against
+//! FF-4d replaced the fixed relative gap of that refusal
+//! by the crossing distance of the cut leaves; FF-4e measures the force error against
 //! the relative gap (`water_force_error_against_the_gap`), deletes the distance refusal and keeps
 //! the crossing as a reported number: every G-F4c row prints the crossing its force measured and
 //! records a refusal instead of stopping (`water_a_cut_near_a_crossing_...`,
@@ -753,7 +753,7 @@ fn operator_build_probe() {
 /// Hartree per Bohr to eV per Angstrom.
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
 
-/// FF-4b item 3, option (A) of `FACTORIZED_FORCES_PLAN.md` 3.2: the force of the untruncated
+/// FF-4b item 3, option (A): the force of the untruncated
 /// model at the RDMs of the truncated state. Defined here as the dense model on its own problem
 /// (`response::gradient`, no ansatz: stationarity assumed, rigid internal directions) evaluated at
 /// the ADAPT state vector of the truncated problem; the reference is the replay oracle on the same
@@ -924,7 +924,7 @@ fn spectra(model: &transform::Model) -> Vec<Vec<f64>> {
 /// The relative gap of the cut that keeps the `keep` largest `|lambda|` of a leaf and drops the
 /// rest: `(|lambda_keep| - |lambda_keep+1|) / |lambda_keep|`. The replay switches kept sets when
 /// magnitudes cross, a `+` and a `-` eigenvalue included, so the gap is the magnitude one; it is
-/// the inverse of the amplification of the Frechet map of `FACTORIZED_FORCES_PLAN.md` 2.7 (which
+/// the inverse of the amplification of the Frechet map (which
 /// for a `+`/`-` pair of equal magnitude is the larger signed gap, so this is the smaller).
 fn relative_gap(spectrum: &[f64], keep: usize) -> f64 {
     (spectrum[keep - 1].abs() - spectrum[keep].abs()) / spectrum[keep - 1].abs()
@@ -1114,7 +1114,7 @@ fn water_truncation_gap_scan() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The linear H4 of `FACTORIZED_FORCES_PLAN.md` FF-0, bent so that no orbital pair is degenerate
+/// The linear H4 of FF-0, bent so that no orbital pair is degenerate
 /// (the exactly degenerate pi pairs of the linear chain are a different test, FF-4a).
 const BENT_H4: [[f64; 3]; 4] = [
     [0., 0., -2.5],
@@ -1125,7 +1125,7 @@ const BENT_H4: [[f64; 3]; 4] = [
 
 /// The smallest relative magnitude gap `(|lambda_t| - |lambda_s|) / |lambda_t|` between a kept
 /// and a dropped eigenvalue over the Cholesky leaves of a truncated model: how close the kept set
-/// is to a crossing (`FACTORIZED_FORCES_PLAN.md` 10.5).
+/// is to a crossing.
 fn minimum_gap(base: &MolecularIntegrals, reference: &MeanField, model: &transform::Model) -> f64 {
     let eri = base.eri().unwrap();
     let orbitals = response::orbitals(reference, model).unwrap().map(|v| v.re);
@@ -2012,7 +2012,7 @@ fn worst_ev(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// FF-4e: the error of the analytic force of a cut against its replay oracle as the relative gap
-/// closes (`FACTORIZED_FORCES_PLAN.md` 15). The four cuts of FF-4b (leaves 43, 64, 12, 120 keep 1
+/// closes (FF-4e). The four cuts of FF-4b (leaves 43, 64, 12, 120 keep 1
 /// of 6, gaps 1.5e-3 to 1.9e-2) at oracle steps of 3e-4 and 1e-4 Bohr, then cuts of leaf 64 moved
 /// by a displacement along the scan's direction to smaller gaps, at oracle steps inside their
 /// crossing distance. A cut within `MIN_TRUNCATION_GAP` is refused by name. The raw error of a
@@ -2098,7 +2098,7 @@ fn water_force_error_against_the_gap() {
 /// The displacements (Bohr) along the scan direction at which the cut of leaf 64 has a relative gap
 /// of 9.6e-5 (a row that must pass) and 5.4e-6 (below `MIN_TRUNCATION_GAP`, a row that must be
 /// refused). The measurement with the tolerance lowered to 1e-12 went on to 1.7e-6, 6.7e-7, 2.0e-7
-/// and 1.4e-7 (`FACTORIZED_FORCES_PLAN.md` 15.2).
+/// and 1.4e-7.
 const MOVES: [f64; 2] = [3.9549e-3, 4.2047e-3];
 
 /// At a Cholesky tolerance of 1e-4 Ha the factors are far from complete and the force of the

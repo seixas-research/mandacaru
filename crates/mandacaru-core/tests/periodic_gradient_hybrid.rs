@@ -160,15 +160,22 @@ fn si_hse06_with_gygi_baldereschi_is_the_reconverged_finite_difference() {
     check("si_hse06_gb");
 }
 
-/// The worst miss over the frozen coordinates of the force of `case` solved at `options`.
-fn miss_at(data: &Data, cores: &[Option<Core<'_>>], options: &Options) -> f64 {
+/// The analytic force of the crystal solved at `options`, at every frozen coordinate, with the
+/// frozen oracle's derivative there: `(force, rr)` pairs (Ha/Bohr), and the density residual the
+/// SCF stopped at.
+fn forces_at(
+    data: &Data,
+    cores: &[Option<Core<'_>>],
+    options: &Options,
+) -> (Vec<(f64, f64)>, f64) {
     let result = data.crystal.solve(options).unwrap();
     assert!(result.converged);
+    let stopped_at = result.history.last().expect("an SCF iterates").residual;
     let provider = provider(data, cores);
     let forces = gradient(&provider, &data.state(&result), None)
         .unwrap()
         .forces();
-    data.manifest["coordinates"]
+    let pairs = data.manifest["coordinates"]
         .as_array()
         .unwrap()
         .iter()
@@ -177,8 +184,18 @@ fn miss_at(data: &Data, cores: &[Option<Core<'_>>], options: &Options) -> f64 {
                 e["atom"].as_u64().unwrap() as usize,
                 e["axis"].as_u64().unwrap() as usize,
             );
-            (forces[atom][axis] + e["rr"].as_f64().unwrap()).abs()
+            (forces[atom][axis], e["rr"].as_f64().unwrap())
         })
+        .collect();
+    (pairs, stopped_at)
+}
+
+/// The worst miss over the frozen coordinates of the force of `case` solved at `options`.
+fn miss_at(data: &Data, cores: &[Option<Core<'_>>], options: &Options) -> f64 {
+    forces_at(data, cores, options)
+        .0
+        .iter()
+        .map(|(force, rr)| (force + rr).abs())
         .fold(0., f64::max)
 }
 
@@ -186,11 +203,11 @@ fn miss_at(data: &Data, cores: &[Option<Core<'_>>], options: &Options) -> f64 {
 /// the exchange operators the SCF stops at), so a force at the gate needs a converged state.
 /// LiH solved at three tolerances.
 #[test]
-#[ignore = "slow: 36 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_gradient_hybrid -- --ignored the_hybrid_force_follows_the_scf_residual"]
+#[ignore = "slow: 38 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test periodic_gradient_hybrid -- --ignored the_hybrid_force_follows_the_scf_residual"]
 fn the_hybrid_force_follows_the_scf_residual() {
     let data = Data::load("lih_hse06");
     let cores = data.cores();
-    let misses: Vec<f64> = [(1e-4, 1e-3), (1e-7, 1e-5), (1e-11, 1e-9)]
+    let runs: Vec<(Vec<(f64, f64)>, f64)> = [(1e-4, 1e-3), (1e-7, 1e-5), (1e-11, 1e-9)]
         .iter()
         .map(|&(tolerance, density)| {
             let options = Options {
@@ -198,19 +215,54 @@ fn the_hybrid_force_follows_the_scf_residual() {
                 density_tolerance: density,
                 ..data.options.clone()
             };
-            let miss = miss_at(&data, &cores, &options);
-            eprintln!("LiH HSE06 SCF density tolerance {density:e}: worst miss {miss:.2e} Ha/Bohr");
-            miss
+            forces_at(&data, &cores, &options)
         })
         .collect();
+    let misses: Vec<f64> = runs
+        .iter()
+        .map(|(row, _)| {
+            row.iter()
+                .map(|(force, rr)| (force + rr).abs())
+                .fold(0., f64::max)
+        })
+        .collect();
+    // What the SCF residual does to the force, free of the oracle: the distance of each state's
+    // force to the tightest state's (the same crystal, the same discretization), and the density
+    // residual each SCF reports where it stops.
+    let moves: Vec<f64> = runs[..2]
+        .iter()
+        .map(|(row, _)| {
+            row.iter()
+                .zip(&runs[2].0)
+                .map(|((force, _), (tight, _))| (force - tight).abs())
+                .fold(0., f64::max)
+        })
+        .collect();
+    let stopped_at: Vec<f64> = runs.iter().map(|(_, residual)| *residual).collect();
+    let per_residual: Vec<f64> = moves.iter().zip(&stopped_at).map(|(m, r)| m / r).collect();
+    eprintln!(
+        "LiH HSE06 SCF density tolerances 1e-3, 1e-5, 1e-9: worst miss {misses:?}, worst move from the 1e-9 state {moves:?} Ha/Bohr, density residual at the stop {stopped_at:?}, move per unit residual {per_residual:?}"
+    );
     assert!(
         misses[0] > 2. * PLAN_GATE && misses[0] > 100. * misses[2],
         "the loose state is not outside the gate: {misses:?}"
     );
-    // The two tight states are at the floor of the oracle (re-frozen 2026-11-10: 3.4e-6, 4.1e-9,
-    // 7.0e-9 Ha/Bohr, the last two the same to the oracle's accuracy), so only the loose state
-    // is ordered against them.
-    assert!(misses[0] > 100. * misses[1].max(misses[2]), "{misses:?}");
+    // The miss of a tight state is the oracle's own floor plus what the SCF residual adds, with
+    // the sign of each: it does not order the states (the 1e-5 row reads 3.7e-8 against 1.5e-8
+    // for the 1e-9 row on the 2026-11-24 oracle, 2.2e-8 of it the move below; the 2026-11-10
+    // oracle read 4.1e-9 against 7.0e-9, the move cancelling part of the floor). The force
+    // follows the residual through its move from the tightest state: the loose state moves
+    // further, and the move per unit of the density residual each SCF stops at is the same for
+    // the two states to within a factor of 3 (measured 4.5e-3 and 2.5e-3 Ha/Bohr, a ratio of
+    // 1.8: the residuals at the stop are 7.8e-4 and 8.7e-6, each just under its tolerance, so the
+    // band lets the stopping point move by a third of a tolerance and still rejects a second-order
+    // dependence, which would make the two values differ by the 90 of the residuals).
+    assert!(moves[0] > moves[1], "{moves:?}");
+    let ratio = per_residual[0] / per_residual[1];
+    assert!(
+        ratio > 1. / 3. && ratio < 3.,
+        "the force does not follow the residual: {per_residual:?}"
+    );
     assert!(misses[1] < PLAN_GATE && misses[2] < PLAN_GATE, "{misses:?}");
 }
 

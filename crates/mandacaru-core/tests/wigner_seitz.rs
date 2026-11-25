@@ -1,7 +1,7 @@
 //! Wigner-Seitz minimum-image kernel, voxel self-potential and real-kernel transform
 //! (`math/wigner_seitz.rs`): parity with the frozen pre-port Python numbers in
 //! `test/migration/reference/finite_size/{ws_kernel,voxel,madelung,mpc_n1}.json` and the
-//! independent checks of `dev_plan/FINITE_SIZE_PLAN.md` T1-T4.
+//! independent checks T1-T4.
 //!
 //! Not checked here (stated, not hidden): the full `ws_kernel.npz` arrays and their sha256 are
 //! checked by `test/migration/freeze_finite_size.py verify --full` (the npz is deflated, and a

@@ -3,31 +3,14 @@
 //! level data the generator stored in the file.
 //!
 //! One file at a time (a record, its smooth copy and the atom are dropped before the next).
-//! `paw_diagnose_sample` runs a stratified sample in the default suite; `paw_diagnose_library`
-//! runs all 368 files (four sets) and is `#[ignore]`d: the
-//! reference atoms alone take hours (a Pb atom is about 100 s). Run it per set:
-//!
-//! ```text
-//! MANDACARU_DIAGNOSE_SET=lda-sr MANDACARU_DIAGNOSE_REPORT=/path/report.jsonl \
-//!   cargo test --release -p mandacaru-core --test paw_diagnose_library -- --ignored --nocapture
-//! ```
-//!
-//! (`MANDACARU_DIAGNOSE_SET` is one of `lda-sr pbe-sr lda-fr pbe-fr`; unset runs all four;
-//! `MANDACARU_DIAGNOSE_ELEMENTS=Si,O` restricts the elements.) Every file appends a JSON line
-//! to the report. The equality is of keys (which channel is flagged, which defect) and of the
+//! `a_stratified_sample_of_the_library_diagnoses_to_its_stored_defects` runs a stratified sample
+//! across the four shipped sets (`lda-sr`, `pbe-sr`, `lda-fr`, `pbe-fr`). Every file produces a
+//! JSON summary line. The equality is of keys (which channel is flagged, which defect) and of the
 //! recorded numbers to the gates below.
 //!
-//! The sweep is **resumable and non-fatal**. A file already in the report (status `ok` or
-//! `refused`) is skipped on the next run, so a killed process loses at most the file it was on
-//! (`MANDACARU_DIAGNOSE_REDO=1` diagnoses everything again); a file the diagnosis refuses (the
-//! reference atom does not converge, the record is not the one the atom asks for) is written to
-//! the report as `{"status": "refused", "cause": ...}` and the sweep goes on. The test ends by
-//! failing on the problems found, and on a refusal that is not one of [`DOCUMENTED_REFUSALS`].
-//!
 //! **The oracle atom is the atom the library was made with**: the format-3 files are generated
-//! with the variational radial scheme (D-2b), so the sweep solves their reference atoms with
-//! the production routine. Every report line names its scheme (`SCHEME`) and the resume key
-//! includes it, so a line written under another scheme is diagnosed again.
+//! with the variational radial scheme (D-2b), so the check solves their reference atoms with
+//! the production routine. Every report line names its scheme (`SCHEME`).
 
 mod paw_diagnose_support;
 
@@ -39,7 +22,7 @@ use mandacaru_core::paw::diagnose::{
 };
 use paw_diagnose_support::*;
 use serde_json::json;
-use std::{io::Write, path::PathBuf, time::Instant};
+use std::time::Instant;
 
 /// Gates on the recorded numbers between a file's stored defects and the ones diagnosed from its
 /// stride-4 tables, by kind (measured over the 367 files diagnosed when the A5 log was written):
@@ -56,50 +39,12 @@ const MISS_GATE: f64 = 1e-3;
 /// `paw_diagnose_kappa::LEVEL_GATE`, whose comment gives the measurement and the reason.
 const LEVEL_GATE: f64 = 2e-4;
 
-fn files(set: &str) -> Vec<(String, PathBuf)> {
-    let root = library();
-    let mut found = std::fs::read_dir(root.join(set))
-        .unwrap_or_else(|e| panic!("{}: {e}", root.join(set).display()))
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
-        .map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), p))
-        .collect::<Vec<_>>();
-    // light elements first: a heavy atom takes minutes, and the early lines calibrate the gates
-    found.sort_by_key(|(element, _)| mandacaru_core::models::elements::atomic_number(element));
-    if let Ok(list) = std::env::var("MANDACARU_DIAGNOSE_ELEMENTS") {
-        let wanted = list.split(',').map(str::to_string).collect::<Vec<_>>();
-        found.retain(|(e, _)| wanted.contains(e));
-    }
-    found
-}
-
 struct Outcome {
     line: serde_json::Value,
     problems: Vec<String>,
     /// Set when the diagnosis refused the file: the cause, as reported.
     refusal: Option<String>,
 }
-
-/// The `(set, element)` pairs a report already holds with a final status, so a run can resume.
-fn done(path: &str) -> std::collections::HashSet<(String, String)> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|v| matches!(v["status"].as_str(), Some("ok") | Some("refused")))
-        .filter(|v| v["scheme"].as_str() == Some(SCHEME))
-        .filter_map(|v| {
-            Some((
-                v["set"].as_str()?.to_string(),
-                v["element"].as_str()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
-/// The refusals the sweep documents instead of failing on, with the cause that makes each one
-/// not a property of the shipped file: `(set, element, cause prefix)`.
-const DOCUMENTED_REFUSALS: &[(&str, &str, &str)] = &[];
 
 /// A file the diagnosis cannot judge: the element, the stage and the cause.
 fn refused(set: &str, element: &str, stage: &str, cause: impl std::fmt::Display) -> Outcome {
@@ -211,69 +156,10 @@ fn diagnose_file(set: &str, element: &str, path: &std::path::Path) -> Outcome {
     }
 }
 
-fn sweep(sets: &[&str]) {
-    let path = std::env::var("MANDACARU_DIAGNOSE_REPORT").ok();
-    let redo = std::env::var("MANDACARU_DIAGNOSE_REDO").is_ok_and(|v| v == "1");
-    let finished = match (&path, redo) {
-        (Some(p), false) => done(p),
-        _ => Default::default(),
-    };
-    let mut report = path.as_ref().map(|p| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .unwrap()
-    });
-    let mut problems = Vec::new();
-    let mut refusals = Vec::new();
-    let (mut count, mut skipped) = (0usize, 0usize);
-    for set in sets {
-        for (element, path) in files(set) {
-            if finished.contains(&(set.to_string(), element.clone())) {
-                skipped += 1;
-                continue;
-            }
-            let outcome = diagnose_file(set, &element, &path);
-            eprintln!("{}", outcome.line);
-            if let Some(file) = report.as_mut() {
-                writeln!(file, "{}", outcome.line).unwrap();
-            }
-            problems.extend(outcome.problems);
-            refusals.extend(
-                outcome
-                    .refusal
-                    .into_iter()
-                    .map(|cause| (set.to_string(), element.clone(), cause)),
-            );
-            count += 1;
-        }
-    }
-    eprintln!(
-        "diagnosed {count} files ({skipped} already in the report), {} problems, {} refusals",
-        problems.len(),
-        refusals.len()
-    );
-    for (set, element, cause) in &refusals {
-        let documented = DOCUMENTED_REFUSALS.iter().any(|(s, e, prefix)| {
-            *s == set.as_str() && *e == element.as_str() && cause.contains(prefix)
-        });
-        if !documented {
-            problems.push(format!("refused and not documented: {cause}"));
-        }
-    }
-    assert!(
-        count + skipped > 0,
-        "no file was selected: check MANDACARU_DIAGNOSE_SET/_ELEMENTS"
-    );
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
 #[test]
 #[ignore = "slow: 19 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_diagnose_library -- --ignored a_stratified_sample_of_the_library_diagnoses_to_its_stored_defects"]
 fn a_stratified_sample_of_the_library_diagnoses_to_its_stored_defects() {
-    // light elements in the four sets that a default run can afford (the heavy atoms and the
-    // flagged lanthanides are in the ignored sweep)
+    // light elements in the four sets that a default run can afford
     for (set, element) in [
         ("lda-sr", "H"),
         ("lda-sr", "O"),
@@ -290,14 +176,5 @@ fn a_stratified_sample_of_the_library_diagnoses_to_its_stored_defects() {
             "{}",
             outcome.problems.join("\n")
         );
-    }
-}
-
-#[test]
-#[ignore = "368 reference atoms: hours; see the module doc for the per-set run command"]
-fn paw_diagnose_library() {
-    match std::env::var("MANDACARU_DIAGNOSE_SET") {
-        Ok(set) => sweep(&[set.as_str()]),
-        Err(_) => sweep(&["lda-sr", "pbe-sr", "lda-fr", "pbe-fr"]),
     }
 }

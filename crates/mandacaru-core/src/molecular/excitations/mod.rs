@@ -227,7 +227,9 @@ impl Excitations {
         if self.spinor.is_some() {
             return Err(crate::Error::Unsupported(
                 "the transition density and natural transition orbitals of a spinor reference \
-                 are complex two-component matrices, which are not provided yet"
+                 are complex two-component matrices, which the interface does not expose yet \
+                 (the core provides them as `spinor_transition_field` and \
+                 `spinor_natural_transition_orbitals`)"
                     .into(),
             ));
         }
@@ -278,6 +280,56 @@ impl Excitations {
             (None, Spin::Spinor) => self.transition_density(root, 0)?,
         };
         super::observables::sample_pairs(integrals, grid, &t)
+    }
+    /// The transition density of the spinor state `root` sampled on the isolated `grid`: the
+    /// Pauli component `component` (0 the charge, 1 to 3 the magnetization along x, y, z) of the
+    /// complex transition density `<0| psi+ sigma psi |n>`, as its real and imaginary parts
+    /// (each with its integral, norm, moments and PAW one-center parts: the charge's
+    /// `moment + augmentation_dipole` is [`Spinors::transition_dipoles`](spinor::Spinors) of the
+    /// root, real part plus `i` times the imaginary part).
+    pub fn spinor_transition_field(
+        &self,
+        integrals: &MolecularIntegrals,
+        root: usize,
+        component: usize,
+        grid: &crate::math::SpatialGrid,
+    ) -> Result<[super::observables::PairField; 2]> {
+        let spinors = self
+            .spinor
+            .as_ref()
+            .ok_or_else(|| invalid("this is not a spinor reference's excitations"))?;
+        if component > 3 {
+            return Err(invalid(
+                "a spinor transition density has four components: charge, x, y, z",
+            ));
+        }
+        let m = integrals.m();
+        let p = spinors.transition_density_matrix(root)?;
+        let channel = crate::models::noncollinear::component(&p, m, component);
+        // The field `sum t_ab chi_a chi_b` sees the symmetric part of `t` only.
+        let part = |f: fn(&crate::quantum::C64) -> f64| {
+            let t = channel.map(|z| f(&z));
+            (&t + t.transpose()) * 0.5
+        };
+        Ok([
+            super::observables::sample_pairs(integrals, grid, &part(|z| z.re))?,
+            super::observables::sample_pairs(integrals, grid, &part(|z| z.im))?,
+        ])
+    }
+    /// The natural transition orbitals of the spinor state `root`: weights and the hole and
+    /// particle spinors over the nonorthogonal atomic basis ([`spinor::Spinors::natural_transition_orbitals`]).
+    pub fn spinor_natural_transition_orbitals(
+        &self,
+        root: usize,
+    ) -> Result<(
+        Vec<f64>,
+        DMatrix<crate::quantum::C64>,
+        DMatrix<crate::quantum::C64>,
+    )> {
+        self.spinor
+            .as_ref()
+            .ok_or_else(|| invalid("this is not a spinor reference's excitations"))?
+            .natural_transition_orbitals(root)
     }
     /// The natural transition orbitals of `root` in `channel`: weights (within the channel) and
     /// the occupied and empty orbital pairs (columns in the nonorthogonal atomic basis), in

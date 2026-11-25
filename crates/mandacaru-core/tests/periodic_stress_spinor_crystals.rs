@@ -1,7 +1,7 @@
 //! AS-8: the analytic stress of a spinor (spin-orbit) LDA/PBE crystal on a REAL converged SCF state
 //! against the Richardson-reconverged free energy of the same discretized spinor functional
 //! (`periodic_freeze_snapshot.rs`: each strained cell a fresh Rust setup solved by the Rust SCF, all
-//! nine entries unsymmetrized, the pins of `ANALYTIC_STRESS_PLAN.md` section 2 held).
+//! nine entries unsymmetrized, the manifest's pins held).
 //!
 //! * `si_ldafr_tr3`: the displaced `lda-fr` Si on a 3x1x1 mesh that time reversal halves to two
 //!   points (weights 2/3 and 1/3): the spin-orbit share is small here and is reported;

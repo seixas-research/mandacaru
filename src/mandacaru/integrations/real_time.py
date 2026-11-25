@@ -21,7 +21,7 @@ def _reference(calculation):
     mean field, or a crystal's native periodic result (``periodic=True``)."""
     if calculation.capabilities.quantum:
         raise ValueError(
-            "get_real_time propagates a mean-field state: it needs method='dft', 'rhf' or 'uhf', "
+            "get_real_time propagates a mean-field state: it needs method='dft', 'rhf', 'uhf' or 'ghf', "
             f"not the correlated quantum state of method={calculation.method!r}"
         )
     if calculation.result is None:

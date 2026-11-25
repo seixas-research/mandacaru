@@ -109,6 +109,20 @@
 //! coincide, `w`, `kappa` and the fluxes vanish, and the layer takes one evaluation of the point
 //! function (`gradient_free`), value-identical to the general path.
 //!
+//! `omega~` is a ratio, so it says nothing about a point whose gradients are themselves round-off
+//! (the bond midpoint of a molecule, a symmetry point: `|grad n|` of `1e-14` with `omega~` of order
+//! one): there the branch values `h_+` and `h_-` differ by `omega f_beta`, far below their own
+//! round-off, and the mixture quotient `(h_+ - h_-) / (2 mu omega)` has no digits (it multiplied
+//! `m_a d_i n` in the flux of `m_a`, and the first-order Fock of a magnetized H2 with PBE missed by
+//! 7e-3 of its scale, RD3.24 NC-2c). The regime is therefore chosen by `omega~` **as the branch
+//! values resolve it**, `|h_+ - h_-| / ((|h_+| + |h_-|) mu~)` (the relative separation of the
+//! branches over `mu~`, which is `omega~` up to the share of the energy that depends on the gradient
+//! contraction), whenever that falls below [`NOISE_BELOW`] (and `mu~` is above [`FLOOR`]): the point
+//! then takes the small-`omega` rule and, below [`FLOOR`], the Hessian, whose partials are evaluated
+//! directly at the tiny contractions and carry no difference of branches. Above [`NOISE_BELOW`] the
+//! choice is the ratios' own, so a state whose gradients are not negligible against its density
+//! keeps the regimes it had.
+//!
 //! Two thresholds trade two errors against each other. [`SERIES_BELOW`] balances the mixture
 //! quotient's round-off (falling as `1 / omega~`) against the rule's truncation (rising as
 //! `omega~^8`). [`ORIGIN`] balances the corner's value-only `d`, whose slope would need a third
@@ -163,6 +177,10 @@ pub const SERIES_BELOW: f64 = 3e-2;
 /// the point Hessian instead of a quotient of first partials (about the square root of the
 /// round-off, where the quotient's error and the series' truncation meet).
 pub const FLOOR: f64 = 2e-8;
+/// The resolved `omega~` (the branches' relative separation over `mu~`) below which `omega` is
+/// taken as small whatever the ratio `omega~` of the contractions says: the mixture quotient then
+/// carries `1e-16 / (mu~ NOISE_BELOW)` of relative error at best.
+pub const NOISE_BELOW: f64 = 1e-5;
 /// `mu / n` and `omega~` both below which `d` is the Hessian's mixed derivative (a value: its slope
 /// is not carried, so the directional derivative errs by about this much).
 pub const ORIGIN: f64 = 3e-8;
@@ -883,6 +901,22 @@ fn ratios<S: Real>(inv: &Invariants<S>) -> (f64, f64) {
     )
 }
 
+/// `omega~` as the branch values `h_+` and `h_-` resolve it: their relative separation over `mu~`
+/// when that is below [`NOISE_BELOW`] (the smaller of it and the ratio `om_t`), else `om_t`. A
+/// point with `mu~` below [`FLOOR`] keeps its ratio (its `d` multiplies `m`).
+fn resolved_omega(mu_t: f64, om_t: f64, h_plus: f64, h_minus: f64) -> f64 {
+    let scale = h_plus.abs() + h_minus.abs();
+    if mu_t < FLOOR || scale <= 0. {
+        return om_t;
+    }
+    let resolved = (h_plus - h_minus).abs() / scale / mu_t;
+    if resolved < NOISE_BELOW {
+        om_t.min(resolved)
+    } else {
+        om_t
+    }
+}
+
 fn select(mu_t: f64, om_t: f64) -> Regime {
     if mu_t.max(om_t) < ORIGIN {
         Regime::Corner
@@ -972,9 +1006,12 @@ fn omega_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec
 }
 
 /// The estimate [`reduce`] uses at a point.
-pub fn regime_of(fields: &Fields) -> Regime {
-    let (mu_t, om_t) = ratios(&invariants(&plain(fields)));
-    select(mu_t, om_t)
+pub fn regime_of<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Regime> {
+    let inv = invariants(&plain(fields));
+    let bp = branch(point, [inv.np, inv.nm, inv.suu, inv.sud, inv.sdd], inv.ind)?;
+    let bm = branch(point, [inv.np, inv.nm, inv.sdd, inv.sud, inv.suu], inv.ind)?;
+    let (mu_t, om_t) = ratios(&inv);
+    Ok(select(mu_t, resolved_omega(mu_t, om_t, bp.h, bm.h)))
 }
 
 /// One branch of the collinear function: its value, the derivatives with respect to
@@ -1149,7 +1186,8 @@ fn reduce<S: Real, P: CollinearPoint>(point: &P, f: &Field<S>, force: Regime) ->
     let wm = (one - c).scale(0.5);
     let energy = wp.re() * bp.h.re() + wm.re() * bm.h.re();
 
-    let (mu_t, om_t) = ratios(&inv);
+    let (mu_t, om_ratio) = ratios(&inv);
+    let om_t = resolved_omega(mu_t, om_ratio, bp.h.re(), bm.h.re());
     let regime = if force == Regime::Auto {
         select(mu_t, om_t)
     } else {

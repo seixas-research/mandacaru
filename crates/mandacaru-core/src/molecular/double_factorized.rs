@@ -24,7 +24,7 @@
 //! 153 augmentation leaves of 363, 0.01 to 1 eV): truncating every leaf lost a pair in 74 to 121
 //! of the augmentation leaves; keeping them whole costs 0.6 to 4.7 percent more stored numbers,
 //! and the peak resident set of the operator build is the same within its noise
-//! (`FACTORIZED_FORCES_PLAN.md`, FF-4b item 2).
+//! (FF-4b item 2).
 //!
 //! The qubit Hamiltonian is built leaf by leaf. The one-body operator
 //! `O_l = sum_sigma sum_pr L~^l_pr a^dag_p,sigma a_r,sigma` of the truncated leaf `L~^l` is mapped
@@ -123,7 +123,7 @@ pub struct CutGap {
 /// atoms and directions (per Bohr) of the Hellmann-Feynman derivative of its two eigenvalues at
 /// fixed orbital coefficients (the response of the orbitals is not in it), and the distance
 /// `gap / rate` at which the gap would close linearly. A report: the force is refused by gap,
-/// not by this distance (`FACTORIZED_FORCES_PLAN.md` 15).
+/// not by this distance (FF-4e).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossing {
     pub leaf: usize,

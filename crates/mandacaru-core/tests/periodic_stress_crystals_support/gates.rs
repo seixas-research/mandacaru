@@ -1,5 +1,5 @@
-//! The gates of the real-crystal stress tests: the plan's numbers (`ANALYTIC_STRESS_PLAN.md`
-//! section 9 rung 4: 3e-6 eV/A^3 on a diagonal entry, 5e-8 eV/A^3 on a shear), the rule of the
+//! The gates of the real-crystal stress tests: the plan's numbers (rung 4: 3e-6 eV/A^3 on a
+//! diagonal entry, 5e-8 eV/A^3 on a shear), the rule of the
 //! force freeze for an entry's own gate (about 100x the measured Richardson floor, never looser
 //! than the plan's), and the bite of a wrong variant.
 #![allow(dead_code)]

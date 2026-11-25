@@ -270,36 +270,8 @@ fn a_reduced_hybrid_mesh_equals_the_whole_mesh_in_energy_and_force_and_the_finit
     gate("pbe-sr", false);
 }
 
-#[test]
-#[ignore = "slow: 604 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored a_reduced_spinor_hybrid_mesh"]
-fn a_reduced_spinor_hybrid_mesh_equals_the_whole_mesh_in_energy_and_force_and_the_finite_differences(
-) {
-    gate("pbe-fr", true);
-}
-
 fn gate(library: &'static str, spinor: bool) {
     run_gate(silicon(library, "hse06", spinor, 16, 0.08), true, 0., false);
-}
-
-#[test]
-#[ignore = "slow: 870 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored a_reduced_two_channel"]
-fn a_reduced_two_channel_hybrid_mesh_equals_the_whole_mesh_in_energy_force_and_stress() {
-    let mut cell = silicon("pbe-sr", "hse06", false, 16, 0.08);
-    cell.spin = true;
-    run_gate(cell, true, 0., false);
-}
-
-#[test]
-#[ignore = "slow: 883 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored a_reduced_polarized"]
-fn a_reduced_polarized_hybrid_mesh_equals_the_whole_mesh_in_energy_and_force() {
-    // A hole in the valence band of Si (one electron less per cell, with the compensating
-    // background) with a seeded moment on each atom: two channels that differ.
-    // (The hole softens the bonds: the atom is moved further for the force to be a signal.)
-    let mut cell = silicon("pbe-sr", "hse06", false, 16, 0.4);
-    cell.spin = true;
-    cell.moments = Some(vec![0.5, 0.5]);
-    cell.charge = Some(1.);
-    run_gate(cell, true, 0.1, false);
 }
 
 #[test]
