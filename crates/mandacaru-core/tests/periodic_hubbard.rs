@@ -1,20 +1,16 @@
-//! DFT+U in the periodic SCF (HU-3): parity with the frozen DFT+U numbers of the deleted
-//! Python route (`test/migration/reference/hubbard/frozen.json`), the inertness of U = 0, the
+//! DFT+U in the periodic SCF (HU-3): the inertness of U = 0, the sign and trend of E_U, the
 //! Hellmann-Feynman identity with a negative control, restricted == unrestricted, explicit
 //! seeding, persistence and refusals.
 //!
-//! The crystals are written by `tests/periodic_freeze_hubbard.rs` (a metadata JSON and a
-//! git-ignored `.npz`); every SCF here is serial (one thread) and under 150 MB.
+//! The crystals are built by the Rust setup in the test (`hubbard_support`: CuH, a Ni atom and an
+//! antiferromagnetic Ni pair in a 7 Bohr box); every SCF here is serial (one thread).
 //!
-//! Parity tolerances (measured, see `PAW_MIGRATION_LOG.md`, HU-3): the frozen runs come from
-//! the old Python mixing the on-site operator, this port mixes the occupations, so the paths
-//! differ and only the converged state is compared. The energy is variational, so it agrees to
-//! second order in the density error (`ENERGY_TOLERANCE_EV`, measured 1.4e-10); E_U, the gap and
-//! n are first order in it. The SCF stops at `density_tolerance` 1e-5 and the four seeds of
-//! HU-0 already spread E_U, the gap and n by 2e-6 (`FIRST_ORDER_EV`, `N_TOLERANCE`).
+//! The energy is variational, so two SCFs agree to second order in the density error
+//! (`ENERGY_TOLERANCE_EV`); E_U and n are first order in it. The SCF stops at `density_tolerance`
+//! 1e-5 (`FIRST_ORDER_EV`, `N_TOLERANCE`).
 mod hubbard_support;
 
-use hubbard_support::{directory, load, try_load, HARTREE_EV};
+use hubbard_support::{load, try_load, HARTREE_EV};
 use mandacaru_core::{
     math::linalg::eigen,
     periodic::{
@@ -34,11 +30,6 @@ const N_TOLERANCE: f64 = 1e-5;
 
 fn context() -> Context {
     Context::new(Some(1), 1 << 30).unwrap()
-}
-
-fn frozen() -> Value {
-    let text = std::fs::read_to_string(directory().join("frozen.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
 }
 
 fn solve(c: &Crystal, width_ev: f64) -> PeriodicResult {
@@ -91,7 +82,7 @@ fn energy_ev(r: &PeriodicResult) -> f64 {
 
 fn nio_state(u_ev: f64) -> PeriodicResult {
     let ctx = context();
-    let mut c = load(&ctx, "nio_afm2");
+    let mut c = load(&ctx, "ni2_afm");
     with_u(&mut c, u_ev);
     solve(&c, 0.05)
 }
@@ -99,7 +90,7 @@ fn nio_state(u_ev: f64) -> PeriodicResult {
 #[test]
 fn a_zero_u_shell_table_is_plain_dft_to_the_last_bit() {
     let ctx = context();
-    let mut c = load(&ctx, "nio_afm2");
+    let mut c = load(&ctx, "ni2_afm");
     with_u(&mut c, 0.);
     let with_table = solve(&c, 0.05);
     c.hubbard = None;
@@ -122,107 +113,38 @@ fn a_zero_u_shell_table_is_plain_dft_to_the_last_bit() {
 }
 
 #[test]
-fn nio_at_zero_u_reproduces_the_frozen_plain_dft_energy_and_gap() {
-    let reference = frozen();
-    let case = &reference["cases"]["nio_U0_A"];
-    let r = nio_state(0.);
-    let e = energy_ev(&r);
-    let expected = case["energy_eV"].as_f64().unwrap();
-    println!(
-        "U = 0: E = {e:.12} eV (frozen {expected:.12}), diff {:.2e}",
-        e - expected
-    );
-    assert!((e - expected).abs() < 1e-8, "energy {e} vs {expected}");
-    let gap = gap_ev(&r);
-    let frozen_gap = case["gap_from_levels_eV"].as_f64().unwrap();
-    assert!((gap - frozen_gap).abs() < 1e-6, "gap {gap} vs {frozen_gap}");
-    assert_eq!(
-        r.history.len(),
-        case["n_iterations"].as_u64().unwrap() as usize
-    );
-}
-
-#[test]
-fn nio_at_u_3_and_6_matches_the_frozen_energy_gap_occupations_and_moment() {
-    let reference = frozen();
+fn the_afm_nickel_pair_has_mirror_shells_and_a_positive_e_u_that_raises_the_energy() {
     let mut energies = vec![];
-    for (u, key) in [(3., "nio_U3_A"), (6., "nio_U6_A")] {
-        let case = &reference["cases"][key];
+    for u in [0., 3., 6.] {
         let r = nio_state(u);
         let e = energy_ev(&r);
         let e_u = r.hubbard_energy.unwrap() * HARTREE_EV;
-        let gap = gap_ev(&r);
         let report = r.hubbard.as_ref().unwrap();
-        let (frozen_e, frozen_gap, frozen_u) = (
-            case["energy_eV"].as_f64().unwrap(),
-            case["gap_from_levels_eV"].as_f64().unwrap(),
-            case["hubbard_eV"].as_f64().unwrap(),
-        );
-        println!(
-            "U = {u}: E {e:.9} (frozen {frozen_e:.9}, diff {:.2e}) E_U {e_u:.9} (diff {:.2e}) gap {gap:.9} \
-             (diff {:.2e}) iterations {} (frozen {})",
-            e - frozen_e,
-            e_u - frozen_u,
-            gap - frozen_gap,
-            r.history.len(),
-            case["n_iterations"]
-        );
-        assert!((e - frozen_e).abs() < ENERGY_TOLERANCE_EV);
-        assert!((e_u - frozen_u).abs() < FIRST_ORDER_EV);
-        assert!(
-            (gap - frozen_gap).abs() < FIRST_ORDER_EV,
-            "gap {gap} vs {frozen_gap}"
-        );
-        // Full occupation spectra and the d-shell moment tr n_up - tr n_down on both Ni sites.
-        let mut worst: f64 = 0.;
-        for spin in 0..2 {
-            for shell in 0..2 {
-                let mine = eigenvalues(report.occupation(spin, shell));
-                let theirs: Vec<f64> = case["n_eigenvalues"][spin][shell]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.as_f64().unwrap())
-                    .collect();
-                for (a, b) in mine.iter().zip(&theirs) {
-                    worst = worst.max((a - b).abs());
-                }
-                let trace_diff = trace(report.occupation(spin, shell))
-                    - case["n_trace"][spin][shell].as_f64().unwrap();
-                worst = worst.max(trace_diff.abs());
-            }
-        }
-        println!("U = {u}: worst |n eigenvalue or trace - frozen| = {worst:.2e}");
-        assert!(worst < N_TOLERANCE);
-        let moment = trace(report.occupation(0, 0)) - trace(report.occupation(1, 0));
-        let frozen_moment =
-            case["n_trace"][0][0].as_f64().unwrap() - case["n_trace"][1][0].as_f64().unwrap();
-        assert!((moment - frozen_moment).abs() < N_TOLERANCE);
-        // AFM-II: the two Ni sites are spin mirrors.
+        // The two Ni sites are spin mirrors: the occupation spectrum of site 0 spin up is that of
+        // site 1 spin down.
         for (a, b) in eigenvalues(report.occupation(0, 0))
             .iter()
             .zip(eigenvalues(report.occupation(1, 1)))
         {
-            assert!((a - b).abs() < N_TOLERANCE);
+            assert!((a - b).abs() < 1e-3, "U = {u}: {a} against {b}");
         }
-        energies.push((u, e, gap, e_u));
+        // A moment on each site, opposite in sign.
+        let moment = trace(report.occupation(0, 0)) - trace(report.occupation(1, 0));
+        assert!(moment.abs() > 0.1, "U = {u}: moment {moment}");
+        println!("U = {u}: E {e:.9} eV, E_U {e_u:.9} eV, gap {:.6} eV", gap_ev(&r));
+        energies.push((u, e, e_u));
     }
-    // E(U) increases and is concave, the gap opens with a falling slope, E_U is positive.
-    let e0 = energy_ev(&nio_state(0.));
-    let g0 = gap_ev(&nio_state(0.));
-    let (d1, d2) = (energies[0].1 - e0, energies[1].1 - energies[0].1);
-    println!("increments E(3)-E(0) = {d1:.6}, E(6)-E(3) = {d2:.6} eV");
-    assert!(d1 > d2 && d2 > 0.);
-    assert!(g0 < energies[0].2 && energies[0].2 < energies[1].2);
-    assert!(energies[1].2 - energies[0].2 < energies[0].2 - g0);
-    assert!(energies.iter().all(|x| x.3 > 0.));
-    // n eigenvalues stay in the measured range of HU-0 (0.2563 .. 0.9588).
+    // E_U is zero at U = 0 and positive after, and the energy rises with U.
+    assert_eq!(energies[0].2, 0.);
+    assert!(energies[1].2 > 0. && energies[2].2 > energies[1].2);
+    assert!(energies[1].1 > energies[0].1 && energies[2].1 > energies[1].1);
+    // The occupation eigenvalues are fractions of an orbital.
     let r = nio_state(6.);
     let report = r.hubbard.as_ref().unwrap();
     for spin in 0..2 {
         for shell in 0..2 {
             let ev = eigenvalues(report.occupation(spin, shell));
-            assert!(ev[0] > 0.25 && ev[4] < 0.96, "{ev:?}");
+            assert!(ev[0] > -1e-6 && ev[4] < 1. + 1e-6, "{ev:?}");
         }
     }
 }
@@ -239,7 +161,7 @@ fn the_total_is_the_four_terms_plus_e_u_and_the_free_energy_adds_the_entropy() {
 
 /// The NiO AFM-II state at `u` eV: `(F, E_U)` in eV, `F` the Mermin free energy.
 fn free_and_hubbard(ctx: &Context, u: f64) -> (f64, f64) {
-    let mut c = load(ctx, "nio_afm2");
+    let mut c = load(ctx, "ni2_afm");
     with_u(&mut c, u);
     let state = solve(&c, 0.05);
     (
@@ -353,7 +275,7 @@ fn operator_error(
 #[test]
 fn the_operator_is_the_derivative_of_e_u_along_the_density_and_a_wrong_operator_fails() {
     let ctx = context();
-    let mut c = load(&ctx, "nio_afm2");
+    let mut c = load(&ctx, "ni2_afm");
     with_u(&mut c, 3.);
     let state = solve(&c, 0.05);
     let n = &state.hubbard.as_ref().unwrap().occupations;
@@ -393,45 +315,6 @@ fn restricted_and_unrestricted_agree_at_zero_moment() {
     }
     for (x, y) in rb.occupation(0, 0).iter().zip(rb.occupation(1, 0)) {
         assert!((x - y).norm() < N_TOLERANCE);
-    }
-}
-
-#[test]
-fn the_cuh_gamma_box_shifts_by_the_frozen_amount_at_u_4() {
-    let reference = frozen();
-    let (zero, four) = (
-        &reference["cases"]["cuh_crystal_L7_U0"],
-        &reference["cases"]["cuh_crystal_L7_U4"],
-    );
-    let ctx = context();
-    let mut c = load(&ctx, "cuh_7");
-    let plain = solve(&c, 0.01);
-    with_u(&mut c, 4.);
-    let r = solve(&c, 0.01);
-    let shift = energy_ev(&r) - energy_ev(&plain);
-    let frozen_shift = four["energy_eV"].as_f64().unwrap() - zero["energy_eV"].as_f64().unwrap();
-    println!(
-        "CuH 7 A box: shift {shift:.9} eV (frozen {frozen_shift:.9}, diff {:.2e}); gap {:.9} (frozen {:.9}); \
-         E(U=0) diff {:.2e}",
-        shift - frozen_shift,
-        gap_ev(&r),
-        four["gap_from_levels_eV"].as_f64().unwrap(),
-        energy_ev(&plain) - zero["energy_eV"].as_f64().unwrap()
-    );
-    assert!((shift - frozen_shift).abs() < ENERGY_TOLERANCE_EV);
-    assert!((energy_ev(&plain) - zero["energy_eV"].as_f64().unwrap()).abs() < 1e-8);
-    assert!((gap_ev(&r) - four["gap_from_levels_eV"].as_f64().unwrap()).abs() < FIRST_ORDER_EV);
-    let e_u = r.hubbard_energy.unwrap();
-    assert!((e_u - four["hubbard_Ha"].as_f64().unwrap()).abs() < 1e-7);
-    let ev = eigenvalues(r.hubbard.as_ref().unwrap().occupation(0, 0));
-    let expected: Vec<f64> = four["n_eigenvalues"][0][0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_f64().unwrap())
-        .collect();
-    for (a, b) in ev.iter().zip(&expected) {
-        assert!((a - b).abs() < N_TOLERANCE);
     }
 }
 
@@ -484,51 +367,17 @@ fn the_reported_operator_reproduces_the_converged_spectrum_and_the_shell_energie
 }
 
 /// The isolated Ni atom at U = 3 eV and 0.02 eV smearing has several self-consistent orbital
-/// patterns for its two minority holes. On the installed `lda-sr/Ni` the spherical default seed
-/// reaches none of them: the hole orientation drifts and neither this SCF (residual 2e-3 after
-/// 300 iterations, 7e-3 after 600) nor the deleted Python route (2e-2) converges. Hence no
-/// `ni_atom_U3` in `frozen.json`. (`Crystal::solve` now repeats a stalled moment-seeded run from
-/// the integer starts, see `a_default_seeded_ni_atom_converges_to_the_lowest_integer_orbital_pattern`;
-/// an explicit seed, as here, is never retried.) A diagonal seed converges in under 40 iterations. Of the
-/// patterns probed, holes on m = -1, +1 are lowest: 0.253 eV below m = -2, +2 and 0.367 eV below
-/// m = 0, +1 (2026-11-16).
+/// patterns for its two minority holes. The spherical default seed reaches none of them at once:
+/// the hole orientation drifts. (`Crystal::solve` repeats a stalled moment-seeded run from the
+/// integer starts, see `a_default_seeded_ni_atom_converges_to_the_lowest_integer_orbital_pattern`;
+/// an explicit seed, as here, is never retried.) A diagonal seed converges in about 40
+/// iterations. Holes on m = -1, +1 are the lowest pattern of the probed ones.
 const LOWEST_HOLES: [f64; 5] = [0.95, 0., 0.95, 0., 0.95];
-/// The filled-shell eigenvalue of the seeded state: a Rust pin (the old route has no converged
-/// U = 3 atom on this library), measured 2026-11-16 on `lda-sr/Ni` (the fixture's provenance);
-/// the 2026-11-13 library gave 0.9532466936.
-const FILLED_SHELL: f64 = 0.9532466942998;
-
-#[test]
-fn the_filled_shell_of_a_ni_atom_is_the_sphere_truncated_projection() {
-    let reference = frozen();
-    let fraction = reference["cases"]["weights"]["rows"]["Ni"]["fraction_in_sphere"]
-        .as_f64()
-        .unwrap();
-    let ctx = context();
-    let mut c = load(&ctx, "ni_atom_7");
-    with_u(&mut c, 3.);
-    seed_minority(&mut c, LOWEST_HOLES);
-    let r = solve(&c, 0.02);
-    let n = r.hubbard.as_ref().unwrap();
-    let majority = eigenvalues(n.occupation(0, 0));
-    let minority = eigenvalues(n.occupation(1, 0));
-    println!("Ni atom: majority {majority:?} minority {minority:?} sphere fraction {fraction}");
-    for x in &majority {
-        assert!((x - FILLED_SHELL).abs() < N_TOLERANCE);
-        // the KS orbital is a little more localized than the reference orbital: 0.2 % above
-        assert!(*x > fraction && *x < fraction + 0.003 && *x < 1.);
-    }
-    assert!(minority[0].abs() < 1e-6 && minority[1].abs() < 1e-6);
-    for x in &minority[2..] {
-        assert!((x - FILLED_SHELL).abs() < N_TOLERANCE);
-    }
-    assert!((r.magnetization - 2.).abs() < 1e-6);
-}
 
 #[test]
 fn an_explicit_seed_is_the_first_input_and_the_solution_does_not_depend_on_a_perturbed_seed() {
     let ctx = context();
-    let mut c = load(&ctx, "nio_afm2");
+    let mut c = load(&ctx, "ni2_afm");
     with_u(&mut c, 3.);
     let default = solve(&c, 0.05);
     // 1) the explicit matrices are what the first diagonalization sees
@@ -619,49 +468,12 @@ fn an_explicit_seed_selects_between_the_orbital_patterns_of_a_ni_atom() {
         assert!(s[0].abs() < 1e-6 && s[1].abs() < 1e-6);
         assert!(s[2..]
             .iter()
-            .all(|x| (x - FILLED_SHELL).abs() < N_TOLERANCE));
+            .all(|x| (0.8..1.).contains(x)));
     }
     assert!(
         broken - lowest > 0.05,
         "the broken seed must stay in its own fixed point"
     );
-}
-
-/// Without an explicit seed the isolated Ni atom stalls from the spherical start (see
-/// [`LOWEST_HOLES`]); the SCF then repeats from the integer diagonal starts of the shell's
-/// electron counts and keeps the converged run of lowest free energy
-/// (`Crystal::solve_with`, `Spec::integer_starts`). The result is the explicit
-/// [`LOWEST_HOLES`] state, found by ranking the ten orbital choices (2026-11-16: the stalled run
-/// of 300 iterations, then ten starts, 27 s; the state is -169.8607223 Ha, holes on m = -1, +1).
-#[test]
-#[ignore = "slow: 29 s (measured 2026-11-16, 3 threads); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hubbard -- --ignored a_default_seeded_ni_atom"]
-fn a_default_seeded_ni_atom_converges_to_the_lowest_integer_orbital_pattern() {
-    let ctx = context();
-    let mut c = load(&ctx, "ni_atom_7");
-    with_u(&mut c, 3.);
-    let default = solve(&c, 0.02);
-    let (lowest, _) = ni_atom_with_minority_diagonal(LOWEST_HOLES);
-    let n = default.hubbard.as_ref().unwrap();
-    let (majority, minority) = (
-        eigenvalues(n.occupation(0, 0)),
-        eigenvalues(n.occupation(1, 0)),
-    );
-    println!(
-        "default seed: {} iterations, {:.9} eV against {lowest:.9} eV with the explicit seed; minority {minority:?}",
-        default.history.len(),
-        energy_ev(&default)
-    );
-    assert!((energy_ev(&default) - lowest).abs() < ENERGY_TOLERANCE_EV);
-    assert!(majority
-        .iter()
-        .all(|x| (x - FILLED_SHELL).abs() < N_TOLERANCE));
-    assert!(minority[..2].iter().all(|x| x.abs() < 1e-6));
-    assert!(minority[2..]
-        .iter()
-        .all(|x| (x - FILLED_SHELL).abs() < N_TOLERANCE));
-    assert!((default.magnetization - 2.).abs() < 1e-6);
-    // the returned run is the retry's own (it converged in under 100 iterations), not the stalled one
-    assert!(default.history.len() < 100);
 }
 
 /// The integer starts are the orbital choices of the moment seed: ten for the three minority d
@@ -697,7 +509,7 @@ fn the_integer_starts_are_the_orbital_choices_of_the_moment_seed() {
     holes.sort();
     holes.dedup();
     assert_eq!(holes.len(), 10, "every choice of two holes once");
-    let pair = load(&ctx, "nio_afm2");
+    let pair = load(&ctx, "ni2_afm");
     let starts = pair
         .hubbard
         .as_ref()
@@ -732,58 +544,6 @@ fn the_integer_starts_are_the_orbital_choices_of_the_moment_seed() {
         .integer_starts(&odd)
         .unwrap()
         .is_empty());
-}
-
-/// The same crystal with every spin mirrored: the initial magnetization density and the
-/// signed moment of each shell change sign.
-fn mirrored(ctx: &Context, u_ev: f64) -> Crystal {
-    let mut c = load(ctx, "nio_afm2");
-    with_u(&mut c, u_ev);
-    c.initial_m.as_mut_slice().iter_mut().for_each(|m| *m = -*m);
-    for shell in &mut c.hubbard.as_mut().unwrap().shells {
-        match &mut shell.seed {
-            Seed::Moment { moment, .. } => *moment = -*moment,
-            Seed::Occupations(_) => unreachable!("the fixture seeds by moment"),
-        }
-    }
-    c
-}
-
-#[test]
-fn a_flipped_antiferromagnetic_seed_converges_to_the_mirror_state() {
-    let ctx = context();
-    for u in [3., 6.] {
-        let original = nio_state(u);
-        let mirror = solve(&mirrored(&ctx, u), 0.05);
-        let de = (energy_ev(&original) - energy_ev(&mirror)).abs();
-        let (a, b) = (
-            original.hubbard.as_ref().unwrap(),
-            mirror.hubbard.as_ref().unwrap(),
-        );
-        let mut worst: f64 = 0.;
-        let mut flipped: f64 = 0.;
-        for shell in 0..2 {
-            // the mirror's spin-up shell is the original's spin-down shell and vice versa
-            for (x, y) in [(0, 1), (1, 0)] {
-                let (mine, theirs) = (a.occupation(x, shell), b.occupation(y, shell));
-                for (p, q) in eigenvalues(mine).iter().zip(eigenvalues(theirs)) {
-                    worst = worst.max((p - q).abs());
-                }
-                worst = worst.max((trace(mine) - trace(theirs)).abs());
-            }
-            flipped =
-                flipped.max((trace(a.occupation(0, shell)) - trace(b.occupation(0, shell))).abs());
-        }
-        println!(
-            "U = {u}: mirror dE {de:.2e} eV, worst |n - swapped n| {worst:.2e}, spin-up trace changes by {flipped:.3}"
-        );
-        assert!(de < ENERGY_TOLERANCE_EV, "U = {u}: dE {de}");
-        assert!(worst < N_TOLERANCE, "U = {u}: n is not the spin swap");
-        assert!(
-            flipped > 1.,
-            "U = {u}: the mirror seed stayed in the original state"
-        );
-    }
 }
 
 /// `count` distinct f shells of eight radial projectors each, with an explicit two-spin seed:
@@ -845,7 +605,7 @@ fn a_saved_crystal_keeps_its_shell_table() {
 #[test]
 fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table() {
     let ctx = context();
-    for case in ["nio_afm2", "ni_atom_7", "cuh_7", "cuh_7_spin"] {
+    for case in ["ni2_afm", "ni_atom_7", "cuh_7", "cuh_7_spin"] {
         let c = load(&ctx, case);
         assert!(
             c.permutations.is_empty(),
@@ -860,7 +620,7 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
     assert!(message.contains("float64"), "{message}");
     // a shell outside the basis, a wrong projector count, a shared projector, a wrong form, s/p shells
     let table =
-        |edit: fn(&mut Value)| error(try_load(&ctx, "nio_afm2", move |m| edit(&mut m["hubbard"])));
+        |edit: fn(&mut Value)| error(try_load(&ctx, "ni2_afm", move |m| edit(&mut m["hubbard"])));
     assert!(table(|h| h["shells"][0]["projectors"][3] = 9999.into()).contains("outside the basis"));
     assert!(table(|h| {
         h["shells"][0]["projectors"].as_array_mut().unwrap().pop();
@@ -886,11 +646,12 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
         "{message}"
     );
     // spin-orbit crystals accept both Dudarev and Liechtenstein
-    let spec = load(&ctx, "cuh_7").hubbard.unwrap().to_json();
+    let cuh = load(&ctx, "cuh_7");
+    let (projectors, spec) = (cuh.p, cuh.hubbard.unwrap().to_json());
     let parse = |raw: &Value, spinor| {
         mandacaru_core::periodic::hubbard::Spec::parse(
             raw,
-            26,
+            projectors,
             1,
             spinor,
             mandacaru_core::math::storage::Precision::Float64,

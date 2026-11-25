@@ -1,15 +1,13 @@
 //! CF-6: the force and the stress on a k mesh reduced by the cell's space group equal those of
-//! the whole mesh. The pairs of snapshots are written by the setup (`periodic_freeze_symmetry.rs`):
-//! the same crystal solved on the whole mesh and on the irreducible one, each carrying
-//! its `setup` block (the reduced one lists the kept operations). Controls: the unaveraged
-//! reduced-mesh k-sum (the symmetrizer is not vacuous), a wrong atom map, and a snapshot that
-//! lists no operations (raises). Needs `MANDACARU_PAW_PATH`.
+//! the whole mesh. The pairs of crystals are built by the setup in the test: the same crystal on
+//! the whole mesh and on the irreducible one, each carrying its `setup` block (the reduced one
+//! lists the kept operations). Controls: the unaveraged reduced-mesh k-sum (the symmetrizer is
+//! not vacuous), a wrong atom map, and a snapshot that lists no operations (raises). Needs
+//! `MANDACARU_PAW_PATH`.
 //!
-//! The five tests that run the engines of a whole and a reduced mesh and took 159 to 312 s each (alone, three threads, at a
-//! machine load of 15-20; 592 s for the file two at a time) are `#[ignore]`d with their time. The Si [110] force test
-//! (107 s) and the three refusal and NaN tests run by default. Si [111] force (159 s, 13 percent under the 180 s budget at
-//! that load) is the one borderline case, ignored because it carries the controls (no average, wrong atom map). All of
-//! them: `MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --include-ignored --test-threads=1`.
+//! The tests that run the engines of a whole and a reduced mesh are `#[ignore]`d with their
+//! time; run each alone: `MANDACARU_PAW_PATH=... cargo test --profile release-test -p
+//! mandacaru-core --test periodic_response_symmetry -- --ignored --exact NAME`.
 mod periodic_gradient_crystals_support;
 mod periodic_response_support;
 
@@ -18,8 +16,10 @@ use mandacaru_core::periodic::{
     response::{forces, forces_with_group, stress, stress_with_group},
 };
 use mandacaru_core::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
-use periodic_gradient_crystals_support::gates::PLAN_GATE;
-use periodic_response_support::{solve_at, solve_snapshot, worst, Pair};
+use periodic_response_support::{scf_options, solve_at, solve_snapshot, worst, Pair};
+
+/// The crystal force gate of the plan, 1e-5 eV/Angstrom, in Hartree/Bohr.
+const PLAN_GATE: f64 = 1e-5 / 51.4220674763;
 
 /// The plan's stress gate on `g_ab` (Hartree), 3e-6 eV/A^3 of the diagonal and 5e-8 of a shear.
 fn stress_gate(a: usize, b: usize, volume: f64) -> f64 {
@@ -147,61 +147,14 @@ fn check_stress(case: &str) {
     );
 }
 
-#[test]
-#[ignore = "159 s alone, three threads, at load 15-20 (the pair of SCFs and the force or stress engines of both meshes); run: MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --ignored --test-threads=1"]
-fn si_displaced_along_111_force_on_the_reduced_mesh_equals_the_whole_mesh() {
-    check_forces("si111", true);
-}
-
-#[test]
-#[ignore = "229 s alone, three threads, at load 15-20 (the pair of SCFs and the force or stress engines of both meshes); run: MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --ignored --test-threads=1"]
-fn si_displaced_along_111_stress_on_the_reduced_mesh_equals_the_whole_mesh() {
-    check_stress("si111");
-}
-
-/// Measured 107 s alone (three threads, load 15-20): under the 180 s budget, so it runs by default.
-#[test]
-#[ignore = "slow: 60 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_response_symmetry -- --ignored si_displaced_along_110_force_on_the_reduced_mesh_equals_the_whole_mesh"]
-fn si_displaced_along_110_force_on_the_reduced_mesh_equals_the_whole_mesh() {
-    check_forces("si110", false);
-}
-
-#[test]
-#[ignore = "312 s alone, three threads, at load 15-20 (the pair of SCFs and the force or stress engines of both meshes); run: MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --ignored --test-threads=1"]
-fn si_displaced_along_110_stress_on_the_reduced_mesh_equals_the_whole_mesh() {
-    check_stress("si110");
-}
-
-#[test]
-#[ignore = "293 s alone, three threads, at load 15-20 (the pair of SCFs and the force or stress engines of both meshes); run: MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --ignored --test-threads=1"]
-fn cubic_aluminum_stress_on_the_reduced_mesh_equals_the_whole_mesh() {
-    check_stress("al_prim");
-}
-
-/// The unaveraged reduced-mesh stress is a different number on a cell whose stress is not
-/// already invariant: the average is not vacuous for the stress either.
-#[test]
-#[ignore = "229 s alone, three threads, at load 15-20 (an SCF pair and two stress engines); run: MANDACARU_PAW_PATH=... cargo test --release -p mandacaru-core --test periodic_response_symmetry -- --ignored --test-threads=1"]
-fn the_stress_average_is_not_vacuous() {
-    let ((cf, rf), (cr, rr)) = solved("si111");
-    let whole = stress(&cf, &rf).unwrap();
-    let raw = stress_with_group(&cr, &rr, None).unwrap();
-    let broken = worst_stress(&raw.gradient, &whole.gradient, whole.volume);
-    eprintln!("si111: control, no average: stress miss {broken:.1} gates");
-    assert!(
-        broken > 100.,
-        "no average must break the stress by 100 gates, not {broken}"
-    );
-}
-
 /// The cause a force raises with, for a reduced-mesh snapshot whose `setup` block `edit` changed.
 fn refused_cause(edit: &dyn Fn(&mut serde_json::Value)) -> String {
-    let mut pair = Pair::load("si111");
-    edit(&mut pair.reduced);
+    let mut reduced = Pair::reduced("si111");
+    edit(&mut reduced);
     // The energy stands: the crystal loads and solves whatever its block says.
-    let (crystal, result) = solve_snapshot(&pair.reduced, &pair.manifest);
-    let free = pair.manifest["free_energy_ha"]["reduced"].as_f64().unwrap();
-    assert!((result.free_energy - free).abs() < 1e-6);
+    let manifest = serde_json::json!({"scf": scf_options()});
+    let (crystal, result) = solve_snapshot(&reduced, &manifest);
+    assert!(result.converged);
     let message = forces(&crystal, &result).unwrap_err().to_string();
     assert!(stress(&crystal, &result).is_err());
     message

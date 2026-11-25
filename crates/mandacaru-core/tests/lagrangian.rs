@@ -166,15 +166,38 @@ fn the_exact_z_vector_matches_the_differenced_hessian_and_its_tangent_gives_z_do
     assert_eq!(context.memory_used(), 0);
 }
 
-/// The register-free H2 of the migration fixture (4 qubits, singles and doubles pool).
+/// The register-free H2 (0.74 Angstrom, HAO, 4 qubits, singles and doubles pool), built from its
+/// integrals.
 fn h2_register_free(context: &Context) -> QuantumProblem {
-    use mandacaru_core::persistence::{Document, HAMILTONIAN};
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
-    let problem = Document::read(context, &fixture, HAMILTONIAN)
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        context,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap();
+    let problem = reference
+        .model(&integrals)
         .unwrap()
         .problem_in(
             context,
+            "jordan_wigner",
             mandacaru_core::quantum::Space::Pauli {
                 number_conserving: true,
             },

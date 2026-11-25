@@ -1,14 +1,10 @@
-"""The self-consistent atom: the Python interface of the native solver, the frozen
-parity cases and the reference-configuration rule of
+"""The self-consistent atom: the Python interface of the native solver, published
+reference eigenvalues and the reference-configuration rule of
 :func:`mandacaru.basis.atomic_solver.solve_atom`.
 
 The Pulay mixer, the convergence measure and the configuration helpers live in Rust and are
-tested in ``crates/mandacaru-core/tests/atom_solver.rs``, which also runs the same frozen
-cases (``test/migration/reference/paw/atomic_solver.npz``) through the core directly.
+tested in ``crates/mandacaru-core/tests/atom_solver.rs``.
 """
-import json
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -28,108 +24,6 @@ from mandacaru.basis.atomic_solver import (hartree_potential, lda_correlation,
                                            relaxed_configuration, solve_atom,
                                            solve_radial)
 
-REFERENCE = Path(__file__).resolve().parents[1] / "migration" / "reference" / "paw"
-
-
-def _frozen():
-    with np.load(REFERENCE / "atomic_solver.npz") as data:
-        arrays = {key: data[key] for key in data.files}
-    with open(REFERENCE / "atomic_solver.json") as handle:
-        return arrays, json.load(handle)
-
-
-ARRAYS, INPUTS = _frozen()
-CASES = sorted(INPUTS["cases"], key=lambda key: (int(key.split("/")[0]), key))
-#: Heavy relativistic atoms: the Numerov polish of gold runs for about a minute.
-SLOW = {key for key in CASES
-        if key.startswith("79/") and not key.endswith("/none")}
-
-
-class TestFrozenPythonAtoms:
-    """Every number below was produced by the pre-port Python solver (git
-    ``241d688^``, ``basis/atomic_solver.py``) on the grid recorded in the JSON and is
-    reproduced by the native solver to the SCF tolerance (1e-8 there)."""
-
-    @pytest.mark.parametrize("key", [pytest.param(k, marks=pytest.mark.slow)
-                                     if k in SLOW else k for k in CASES])
-    def test_the_native_atom_reproduces_the_python_one(self, key):
-        z, xc, relativity = key.split("/")
-        atom = solve_atom(int(z), points=INPUTS["points"], r_max=INPUTS["r_max"],
-                          tolerance=INPUTS["tolerance"], mixing=INPUTS["mixing"],
-                          max_iterations=INPUTS["max_iterations"],
-                          polish=INPUTS["polish"], xc=xc, relativity=relativity)
-        case = INPUTS["cases"][key]
-        assert atom.converged == case["converged"]
-        assert atom.xc == xc and atom.relativity == relativity
-        nl = ARRAYS[key + "/nl"]
-        frozen = ARRAYS[key + "/eigenvalues"]
-        assert sorted(atom.eigenvalues) == sorted(map(tuple, nl.tolist()))
-        assert [atom.occupations[tuple(k)] for k in nl.tolist()] == \
-            ARRAYS[key + "/occupations"].tolist()
-        if relativity == "dirac":
-            assert len(atom.eigenvalues_j) == len(ARRAYS[key + "/nlk"])
-        else:
-            assert not atom.eigenvalues_j
-        if xc == "pbe":
-            return self._pbe_moves_by_the_scheme_difference(key, atom, case, nl, frozen)
-        assert atom.total_energy == pytest.approx(case["total_energy"], rel=2e-8)
-        for (n, l), want in zip(nl.tolist(), frozen):
-            assert atom.eigenvalues[(n, l)] == pytest.approx(want, rel=2e-8)
-        if relativity == "dirac":
-            for (n, l, k), want in zip(ARRAYS[key + "/nlk"].tolist(),
-                                       ARRAYS[key + "/eigenvalues_j"]):
-                assert atom.eigenvalues_j[(n, l, k)] == pytest.approx(want, rel=2e-8)
-        # Fields on every 20th node: the grid is r_i = i h, h = r_max / (points + 1).
-        # The far tail (rho < 1e-8) is not controlled by the SCF test, which weighs the
-        # change by 4 pi r^2, so there only absolute agreement at 5e-6 Hartree is asked.
-        # Below the exchange floor (rho < 2e-12, beyond about 14 Bohr) the variational
-        # scheme drops exchange where the earlier scheme of the freeze continued the
-        # uniform gas: a step of 1.86e-4 Hartree in v_xc and v_effective that belongs to
-        # the production scheme (PAW_MIGRATION_LOG.md, "G0 / XC-SW"); that window (rho
-        # below 4e-12, as for PBE's two density floors) is excluded from the potentials.
-        stride = slice(0, None, 20)
-        rho = ARRAYS[key + "/density"]
-        keep = rho > 4e-12
-        for name in ("density", "v_effective", "v_hartree", "v_xc"):
-            got = np.asarray(getattr(atom, name))[stride]
-            want = ARRAYS[key + "/" + name]
-            atol = 1e-8 * float(np.max(np.abs(want))) if name == "density" else 5e-6
-            mask = keep if name in ("v_effective", "v_xc") else np.ones_like(keep)
-            np.testing.assert_allclose(got[mask], want[mask], rtol=1e-5, atol=atol,
-                                       err_msg=name)
-        last = tuple(ARRAYS[key + "/last_nl"].tolist())
-        got = atom.orbitals[last][stride]
-        want = ARRAYS[key + "/u_last"]
-        np.testing.assert_allclose(got, want, rtol=1e-5,
-                                   atol=1e-7 * float(np.max(np.abs(want))))
-
-    @staticmethod
-    def _pbe_moves_by_the_scheme_difference(key, atom, case, nl, frozen):
-        """A PBE atom is solved with the variational radial scheme (the scheme of the
-        molecular PAW path, D-2b), and the freeze is the earlier atom-solver scheme (kept
-        unchanged as a record; no code reproduces it any more).  The
-        two differ by a measured amount (``PAW_MIGRATION_LOG.md``, "G0 / XC-SW" and "A7 /
-        S2"): the total energy by 1.5e-7 (helium) to 6.8e-5 relative, the eigenvalues by up to 4.2e-4,
-        the density by 1.5e-3 of its maximum, v_hartree by 1.3e-4.  So the test asserts the
-        move is inside 3 times that and above round-off: an atom still solved with the old
-        scheme would sit at 1e-12, a broken one far outside."""
-        energy = abs(atom.total_energy / case["total_energy"] - 1.0)
-        assert 1e-8 < energy < 2e-4, energy
-        eigenvalues = max(abs(atom.eigenvalues[(n, l)] / w - 1.0)
-                          for (n, l), w in zip(nl.tolist(), frozen))
-        assert 1e-8 < eigenvalues < 1.3e-3, eigenvalues
-        stride = slice(0, None, 20)
-        # The first node (where the earlier scheme extrapolated: 24 Ha apart for oxygen) and
-        # the tail below the exchange floor are not part of the comparison of v_effective.
-        inside = ARRAYS[key + "/density"] > 4e-12
-        inside[0] = False
-        for name, bound in (("density", 5e-3), ("v_hartree", 4e-4), ("v_effective", 8e-3)):
-            got = np.asarray(getattr(atom, name))[stride]
-            want = ARRAYS[key + "/" + name]
-            mask = inside if name == "v_effective" else np.ones_like(inside)
-            scale = float(np.max(np.abs(want)))
-            assert float(np.max(np.abs(got - want)[mask])) / scale < bound, name
-
 
 class TestRelaxedConfiguration:
     def test_no_f_shell_returns_the_aufbau_filling(self):
@@ -138,19 +32,22 @@ class TestRelaxedConfiguration:
 
     def test_an_unbound_f_shell_gives_up_one_electron_to_the_d_shell(self):
         """At 1500 points in a 60 Bohr box lanthanum's aufbau ``4f`` is a box state
-        (-0.0006 Ha in the frozen Python run); 5d^1 6s^2 is chosen."""
-        want = INPUTS["relaxed"]["relax3:57,1500,60.0"]
+        (-0.0006 Ha in an earlier run); 5d^1 6s^2 is chosen."""
         chosen = relaxed_configuration(57, r_max=60.0, points=1500)
-        assert {f"{n},{l}": q for (n, l), q in chosen.items()} == want
         assert chosen[(5, 2)] == 1 and (4, 3) not in chosen
+        assert chosen[(6, 0)] == 2 and sum(chosen.values()) == 57
 
-    @pytest.mark.parametrize("name", ["relax2:57,3000,25.0", "relax2:90,6000,30.0",
-                                      "relax3:89,800,60.0", "relax3:91,600,60.0"])
-    def test_a_bound_f_shell_keeps_the_aufbau_filling(self, name):
-        _, rest = name.split(":")
-        z, points, r_max = rest.split(",")
-        chosen = relaxed_configuration(int(z), r_max=float(r_max), points=int(points))
-        assert {f"{n},{l}": q for (n, l), q in chosen.items()} == INPUTS["relaxed"][name]
+    @pytest.mark.parametrize("z,points,r_max,f_shell,f_count", [
+        (57, 3000, 25.0, (4, 3), 1), (90, 6000, 30.0, (5, 3), 2),
+        (89, 800, 60.0, (5, 3), 1), (91, 600, 60.0, (5, 3), 3)])
+    def test_a_bound_f_shell_keeps_the_aufbau_filling(self, z, points, r_max,
+                                                      f_shell, f_count):
+        chosen = relaxed_configuration(z, r_max=r_max, points=points)
+        assert chosen[f_shell] == f_count
+        assert sum(chosen.values()) == z
+        # the f electron is not moved to the d shell above it
+        d_above = (f_shell[0] + 1, 2)
+        assert d_above not in chosen
 
 
 class TestSolveAtomInterface:

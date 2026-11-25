@@ -541,7 +541,7 @@ mod tests {
     };
     use std::{
         fs,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -570,10 +570,6 @@ mod tests {
 
     fn context() -> Context {
         Context::new(Some(1), 256 << 20).unwrap()
-    }
-
-    fn fixtures() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/migration/reference/parquet")
     }
 
     fn payload() -> Value {
@@ -732,9 +728,36 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
-    fn read_error(name: &str) -> String {
+    /// A one-term table of the three Hamiltonian columns with the footer entries `kv`.
+    fn bad_table(ctx: &Context, label: &str, real: f64, kv: &[(&str, &str)]) -> Table {
+        Table {
+            columns: vec![
+                (
+                    COLUMN_PAULI.into(),
+                    Column::Utf8(Utf8Column::from_strs(ctx, &[label]).unwrap()),
+                ),
+                (
+                    COLUMN_REAL.into(),
+                    Column::Double(ctx.copy_slice(&[real]).unwrap()),
+                ),
+                (
+                    COLUMN_IMAG.into(),
+                    Column::Double(ctx.copy_slice(&[0.0]).unwrap()),
+                ),
+            ],
+            metadata: kv
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    /// The error of `Document::read` on `table` written to a Parquet file.
+    fn read_error(name: &str, table: &Table) -> String {
         let ctx = context();
-        let path = fixtures().join(name);
+        let dir = Directory::new();
+        let path = dir.file(&format!("{name}.parquet"));
+        parquet::write_table(&ctx, &path, table, &parquet::WriteOptions::default()).unwrap();
         let error = Document::read(&ctx, &path, HAMILTONIAN)
             .err()
             .unwrap_or_else(|| panic!("{name} should not load"));
@@ -742,24 +765,27 @@ mod tests {
         error.to_string()
     }
 
-    #[test]
-    fn a_missing_column_names_what_was_found() {
-        let message = read_error("negative/hamiltonian_missing_imag.parquet");
-        assert!(
-            message.ends_with("is missing the 'imag' column (found ['pauli', 'real'])"),
-            "{message}"
-        );
-        assert!(message.starts_with('\''), "{message}");
-    }
+    const REQUIRED: [(&str, &str); 3] = [
+        (KEY_FORMAT, HAMILTONIAN),
+        (KEY_VERSION, "1"),
+        (KEY_NUM_QUBITS, "4"),
+    ];
 
     #[test]
     fn a_foreign_file_is_not_a_hamiltonian() {
-        for name in [
-            "negative/hamiltonian_no_kv.parquet",
-            "negative/hamiltonian_kv_wrong_format.parquet",
-            "negative/hamiltonian_kv_missing_format.parquet",
+        let ctx = context();
+        let wrong = [
+            (KEY_FORMAT, "something-else"),
+            (KEY_VERSION, "1"),
+            (KEY_NUM_QUBITS, "4"),
+        ];
+        let missing = [(KEY_VERSION, "1"), (KEY_NUM_QUBITS, "4")];
+        for (name, kv) in [
+            ("no_kv", &[][..]),
+            ("wrong_format", &wrong[..]),
+            ("missing_format", &missing[..]),
         ] {
-            let message = read_error(name);
+            let message = read_error(name, &bad_table(&ctx, "IIII", 1.0, kv));
             assert!(
                 message.contains("is not a Mandacaru qubit-Hamiltonian Parquet file"),
                 "{name}: {message}"
@@ -769,68 +795,125 @@ mod tests {
 
     #[test]
     fn the_hamiltonian_rules_still_run_on_a_parquet_payload() {
-        let expected = [
+        let ctx = context();
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut kv = REQUIRED.to_vec();
+            kv.extend_from_slice(extra);
+            kv
+        };
+        let long = "I".repeat(51);
+        let mut no_version = REQUIRED.to_vec();
+        no_version.remove(1);
+        let mut no_qubits = REQUIRED.to_vec();
+        no_qubits.remove(2);
+        let cases: Vec<(&str, Table, &str)> = vec![
             (
-                "hamiltonian_qubits_51",
+                "qubits_51",
+                bad_table(
+                    &ctx,
+                    &long,
+                    1.0,
+                    &[
+                        (KEY_FORMAT, HAMILTONIAN),
+                        (KEY_VERSION, "1"),
+                        (KEY_NUM_QUBITS, "51"),
+                    ],
+                ),
                 "Pauli-string files support at most 50 qubits",
             ),
-            ("hamiltonian_bad_letter", "invalid Pauli letter"),
             (
-                "hamiltonian_energy_unit_ev",
+                "bad_letter",
+                bad_table(&ctx, "IIQZ", 1.0, &REQUIRED),
+                "invalid Pauli letter",
+            ),
+            (
+                "energy_unit_ev",
+                bad_table(
+                    &ctx,
+                    "IIZZ",
+                    1.0,
+                    &with(&[("mandacaru.metadata", "{\"energy_unit\":\"eV\"}")]),
+                ),
                 "snapshot energies must be in Ha",
             ),
             (
-                "hamiltonian_kv_version_0",
+                "version_0",
+                bad_table(
+                    &ctx,
+                    "IIZZ",
+                    1.0,
+                    &[
+                        (KEY_FORMAT, HAMILTONIAN),
+                        (KEY_VERSION, "0"),
+                        (KEY_NUM_QUBITS, "4"),
+                    ],
+                ),
                 "unsupported snapshot schema version",
             ),
             (
-                "hamiltonian_kv_version_2",
-                "uses Hamiltonian format version 2, but this build understands up to 1",
-            ),
-            (
-                "hamiltonian_kv_unknown_mapping",
+                "unknown_mapping",
+                bad_table(
+                    &ctx,
+                    "IIZZ",
+                    1.0,
+                    &with(&[("mandacaru.mapping", "no_such_mapping")]),
+                ),
                 "unsupported snapshot mapping",
             ),
             (
-                "hamiltonian_kv_num_qubits_mismatch",
-                "snapshot qubits disagree with mapping and orbitals",
-            ),
-            (
-                "hamiltonian_wrong_pauli_length",
+                "wrong_pauli_length",
+                bad_table(&ctx, "IIZ", 1.0, &REQUIRED),
                 "Pauli labels must match the register and coefficients must be finite",
             ),
             (
-                "hamiltonian_kv_missing_version",
+                "missing_version",
+                bad_table(&ctx, "IIZZ", 1.0, &no_version),
                 "lacks the mandacaru.version entry",
             ),
             (
-                "hamiltonian_kv_missing_num_qubits",
+                "missing_num_qubits",
+                bad_table(&ctx, "IIZZ", 1.0, &no_qubits),
                 "lacks the mandacaru.num_qubits entry",
             ),
             (
-                "hamiltonian_kv_metadata_not_json",
+                "metadata_not_json",
+                bad_table(
+                    &ctx,
+                    "IIZZ",
+                    1.0,
+                    &with(&[("mandacaru.metadata", "not json")]),
+                ),
                 "unreadable mandacaru.metadata entry",
             ),
-            ("hamiltonian_nonfinite_inf", "non-finite coefficient"),
+            (
+                "nonfinite_inf",
+                bad_table(&ctx, "IIZZ", f64::INFINITY, &REQUIRED),
+                "non-finite coefficient",
+            ),
         ];
-        for (name, fragment) in expected {
-            let message = read_error(&format!("negative/{name}.parquet"));
+        for (name, table, fragment) in &cases {
+            let message = read_error(name, table);
             assert!(message.contains(fragment), "{name}: {message}");
         }
-        for name in [
-            "null_in_pauli_pyarrow",
-            "null_in_real_pyarrow",
-            "null_in_real_fastparquet",
-        ] {
-            let message = read_error(&format!("negative/{name}.parquet"));
-            assert!(message.contains("null"), "{name}: {message}");
-        }
+        // A missing column names what was found.
+        let mut no_imag = bad_table(&ctx, "IIZZ", 1.0, &REQUIRED);
+        no_imag.columns.pop();
+        let message = read_error("missing_imag", &no_imag);
+        assert!(
+            message.ends_with("is missing the 'imag' column (found ['pauli', 'real'])"),
+            "{message}"
+        );
+        assert!(message.starts_with('\''), "{message}");
     }
 
     #[test]
     fn a_checkpoint_kind_refuses_a_parquet_file() {
         let ctx = context();
-        let path = fixtures().join("hamiltonian/fastparquet_zstd.parquet");
+        let dir = Directory::new();
+        let path = dir.file("h.parquet");
+        document(&ctx, &payload())
+            .save_parquet(&ctx, &path, Codec::Zstd)
+            .unwrap();
         let error = Document::read(&ctx, &path, crate::persistence::CHECKPOINT)
             .err()
             .unwrap();
@@ -843,7 +926,15 @@ mod tests {
     #[test]
     fn missing_optional_entries_take_their_defaults() {
         let ctx = context();
-        let path = fixtures().join("hamiltonian/semantic_kv_defaults_only_required.parquet");
+        let dir = Directory::new();
+        let path = dir.file("required_only.parquet");
+        parquet::write_table(
+            &ctx,
+            &path,
+            &bad_table(&ctx, "IIZZ", 1.0, &REQUIRED),
+            &parquet::WriteOptions::default(),
+        )
+        .unwrap();
         let doc = Document::read(&ctx, &path, HAMILTONIAN).unwrap();
         let p = doc.payload();
         assert_eq!(p["mapping"], json!("jordan_wigner"));
@@ -895,187 +986,6 @@ mod tests {
         }
         assert_eq!(tiny.memory_used(), 0);
         assert_eq!(roomy.memory_used(), 0);
-    }
-
-    // ----- bit-for-bit comparison with the frozen old-reader results -----
-
-    fn python_hex(x: f64) -> String {
-        let bits = x.to_bits();
-        let sign = if bits >> 63 == 1 { "-" } else { "" };
-        let exponent = ((bits >> 52) & 0x7ff) as i64;
-        let mantissa = bits & ((1u64 << 52) - 1);
-        if exponent == 0 && mantissa == 0 {
-            format!("{sign}0x0.0p+0")
-        } else if exponent == 0 {
-            format!("{sign}0x0.{mantissa:013x}p-1022")
-        } else {
-            format!("{sign}0x1.{mantissa:013x}p{:+}", exponent - 1023)
-        }
-    }
-
-    fn sha256_hex(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let mut message = data.to_vec();
-        message.push(0x80);
-        while message.len() % 64 != 56 {
-            message.push(0);
-        }
-        message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-        for block in message.chunks(64) {
-            let mut w = [0u32; 64];
-            for (i, word) in block.chunks(4).enumerate() {
-                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let mut v = h;
-            for i in 0..64 {
-                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-                let t1 = v[7]
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-                let t2 = s0.wrapping_add(maj);
-                v = [
-                    t1.wrapping_add(t2),
-                    v[0],
-                    v[1],
-                    v[2],
-                    v[3].wrapping_add(t1),
-                    v[4],
-                    v[5],
-                    v[6],
-                ];
-            }
-            for (a, b) in h.iter_mut().zip(v) {
-                *a = a.wrapping_add(b);
-            }
-        }
-        h.iter().map(|x| format!("{x:08x}")).collect()
-    }
-
-    #[test]
-    fn the_sha256_helper_is_correct() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(python_hex(0.75), "0x1.8000000000000p-1");
-        assert_eq!(python_hex(0.0), "0x0.0p+0");
-        assert_eq!(python_hex(-2.0), "-0x1.0000000000000p+1");
-    }
-
-    /// Terms of a payload in the old reader's shape: duplicate labels summed in
-    /// file order, sorted by label, as `[label, real.hex(), imag.hex()]`.
-    fn merged_terms(payload: &Value) -> Vec<(String, String, String)> {
-        let mut sums: BTreeMap<String, (f64, f64)> = BTreeMap::new();
-        for term in payload["terms"].as_array().unwrap() {
-            let entry = sums
-                .entry(term[0].as_str().unwrap().to_owned())
-                .or_default();
-            entry.0 += term[1].as_f64().unwrap();
-            entry.1 += term[2].as_f64().unwrap();
-        }
-        sums.into_iter()
-            .map(|(label, (re, im))| (label, python_hex(re), python_hex(im)))
-            .collect()
-    }
-
-    #[test]
-    fn every_frozen_hamiltonian_fixture_matches_the_old_reader_bit_for_bit() {
-        let frozen: Value =
-            serde_json::from_slice(&fs::read(fixtures().join("old_api_results.json")).unwrap())
-                .unwrap();
-        let mut compared = 0;
-        let mut names: Vec<_> = frozen["fixtures"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        for name in names.iter().filter(|n| n.starts_with("hamiltonian/")) {
-            let results = &frozen["fixtures"][name]["load_hamiltonian"];
-            let ctx = context();
-            let path = fixtures().join(name);
-            let loaded = Document::read(&ctx, &path, HAMILTONIAN);
-            let expected = ["pyarrow", "fastparquet"]
-                .iter()
-                .map(|engine| &results[*engine])
-                .find(|r| r["ok"] == json!(true));
-            let Some(expected) = expected else {
-                // Neither old engine could load it (unannotated binary, missing
-                // optional entries): the native reader is more tolerant, never
-                // wrong. Only check that it loads.
-                assert!(loaded.is_ok(), "{name}: {:?}", loaded.err());
-                continue;
-            };
-            let expected = &expected["result"];
-            let doc = loaded.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let p = doc.payload();
-            assert_eq!(p["num_qubits"], expected["num_qubits"], "{name}");
-            assert_eq!(p["mapping"], expected["mapping"], "{name}");
-            assert_eq!(p["num_particles"], expected["num_particles"], "{name}");
-            assert_eq!(
-                p["n_spatial_orbitals"], expected["n_spatial_orbitals"],
-                "{name}"
-            );
-            assert_eq!(p["metadata"], expected["metadata"], "{name}");
-            let terms = merged_terms(p);
-            assert_eq!(
-                terms.len() as u64,
-                expected["n_terms"].as_u64().unwrap(),
-                "{name}"
-            );
-            let text: Vec<String> = terms
-                .iter()
-                .map(|(label, re, im)| format!("{label} {re} {im}"))
-                .collect();
-            assert_eq!(
-                sha256_hex(text.join("\n").as_bytes()),
-                expected["terms_sha256"].as_str().unwrap(),
-                "{name}"
-            );
-            if let Some(list) = expected["terms"].as_array() {
-                assert_eq!(list.len(), terms.len(), "{name}");
-                for (want, got) in list.iter().zip(&terms) {
-                    assert_eq!(want, &json!([got.0, got.1, got.2]), "{name}");
-                }
-            }
-            drop(doc);
-            assert_eq!(ctx.memory_used(), 0, "{name}");
-            compared += 1;
-        }
-        assert!(compared >= 20, "only {compared} fixtures compared");
     }
 
     #[test]
@@ -1164,63 +1074,63 @@ mod tests {
     fn read_header_rejects_invalid_headers() {
         let ctx = context();
 
-        // 1. Missing column (fixture missing imag)
-        let err = Document::read_header(
-            &ctx,
-            &fixtures().join("negative/hamiltonian_missing_imag.parquet"),
-            HAMILTONIAN,
-        )
-        .err()
-        .expect("missing imag should fail");
-        assert!(
-            err.to_string()
-                .contains("is missing the 'imag' column (found ['pauli', 'real'])"),
-            "{err}"
-        );
-
-        // 2. Version 0
-        let err = Document::read_header(
-            &ctx,
-            &fixtures().join("negative/hamiltonian_kv_version_0.parquet"),
-            HAMILTONIAN,
-        )
-        .err()
-        .expect("version 0 should fail");
-        assert!(
-            err.to_string()
-                .contains("unsupported snapshot schema version"),
-            "{err}"
-        );
-
-        // 3. More than 50 qubits
-        let err = Document::read_header(
-            &ctx,
-            &fixtures().join("negative/hamiltonian_qubits_51.parquet"),
-            HAMILTONIAN,
-        )
-        .err()
-        .expect("51 qubits should fail");
-        assert!(
-            err.to_string()
-                .contains("Pauli-string files support at most 50 qubits"),
-            "{err}"
-        );
-
-        // 4. Bad mapping
-        let err = Document::read_header(
-            &ctx,
-            &fixtures().join("negative/hamiltonian_kv_unknown_mapping.parquet"),
-            HAMILTONIAN,
-        )
-        .err()
-        .expect("bad mapping should fail");
-        assert!(
-            err.to_string().contains("unsupported snapshot mapping"),
-            "{err}"
-        );
+        let dir = Directory::new();
+        let long = "I".repeat(51);
+        let mut no_imag = bad_table(&ctx, "IIZZ", 1.0, &REQUIRED);
+        no_imag.columns.pop();
+        let mut mapping = REQUIRED.to_vec();
+        mapping.push(("mandacaru.mapping", "no_such_mapping"));
+        let cases: Vec<(&str, Table, &str)> = vec![
+            (
+                "missing imag",
+                no_imag,
+                "is missing the 'imag' column (found ['pauli', 'real'])",
+            ),
+            (
+                "version 0",
+                bad_table(
+                    &ctx,
+                    "IIZZ",
+                    1.0,
+                    &[
+                        (KEY_FORMAT, HAMILTONIAN),
+                        (KEY_VERSION, "0"),
+                        (KEY_NUM_QUBITS, "4"),
+                    ],
+                ),
+                "unsupported snapshot schema version",
+            ),
+            (
+                "51 qubits",
+                bad_table(
+                    &ctx,
+                    &long,
+                    1.0,
+                    &[
+                        (KEY_FORMAT, HAMILTONIAN),
+                        (KEY_VERSION, "1"),
+                        (KEY_NUM_QUBITS, "51"),
+                    ],
+                ),
+                "Pauli-string files support at most 50 qubits",
+            ),
+            (
+                "bad mapping",
+                bad_table(&ctx, "IIZZ", 1.0, &mapping),
+                "unsupported snapshot mapping",
+            ),
+        ];
+        for (name, table, fragment) in &cases {
+            let path = dir.file(&format!("{}.parquet", name.replace(' ', "_")));
+            parquet::write_table(&ctx, &path, table, &parquet::WriteOptions::default()).unwrap();
+            let err = Document::read_header(&ctx, &path, HAMILTONIAN)
+                .err()
+                .unwrap_or_else(|| panic!("{name} should fail"));
+            assert!(err.to_string().contains(fragment), "{name}: {err}");
+        }
+        drop(cases);
 
         // Also test programmatic creation for wrong column type and wrong format
-        let dir = Directory::new();
         // Wrong column type: real is Utf8
         let mut meta = BTreeMap::new();
         meta.insert(KEY_FORMAT.into(), HAMILTONIAN.into());

@@ -245,38 +245,3 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
     );
 }
 
-/// A representative lanthanide PBE reference atom (`Yb`, scalar-relativistic) on a 4,000-point
-/// grid (`solve_reference` + `valence_subshells`); the multi-hour 15-element scalar+Dirac
-/// generation-grid sweep was retired in P0.
-#[test]
-#[ignore = "slow: 30 s (measured 2026-11-24 in debug; 3.8 s in release-test); run: cargo test --profile release-test -p mandacaru-core --test paw_generate -- --ignored pbe_lanthanide_reference_atom_converges --nocapture"]
-fn pbe_lanthanide_reference_atom_converges() {
-    use mandacaru_core::models::{configuration::valence_subshells, relativity::Treatment};
-    use mandacaru_core::paw::generate::recipe::Recipe;
-    let ctx = context();
-    let mut recipe = Recipe::for_dataset("Yb", "pbe", Treatment::Scalar).unwrap();
-    recipe.points = 4_000;
-    let atom = solve_reference(&ctx, &recipe).unwrap();
-    println!(
-        "Yb PBE scalar points={}: converged {} in {} it",
-        recipe.points, atom.converged, atom.iterations
-    );
-    assert!(
-        atom.converged && atom.iterations < 150,
-        "Yb PBE converged={} iterations={}",
-        atom.converged,
-        atom.iterations
-    );
-    let valence = valence_subshells(&atom.occupations);
-    assert!(!valence.is_empty(), "Yb has valence subshells");
-    for (subshell, eigenvalue) in atom.occupations.iter().zip(&atom.eigenvalues) {
-        if valence.contains(&(subshell.0, subshell.1)) {
-            assert!(
-                eigenvalue.is_finite() && *eigenvalue < 0.,
-                "Yb valence {}{}: {eigenvalue}",
-                subshell.0,
-                "spdf".as_bytes()[subshell.1] as char
-            );
-        }
-    }
-}

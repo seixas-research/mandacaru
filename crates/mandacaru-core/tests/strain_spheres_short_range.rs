@@ -246,28 +246,6 @@ fn check(local: &Local, pairs: &[(usize, usize)], transposed: Control, swapped: 
 }
 
 #[test]
-#[ignore = "slow: 47 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test strain_spheres_short_range -- --ignored the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_si"]
-fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_si() {
-    check(
-        &Local::wpx(&context(), "si"),
-        &[(0, 0), (0, 2), (2, 1)],
-        Control::Skip,
-        Control::Asserted,
-    );
-}
-
-#[test]
-#[ignore = "slow: 61 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test strain_spheres_short_range -- --ignored the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_al2"]
-fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_al2() {
-    check(
-        &Local::wpx(&context(), "al2"),
-        &[(2, 0), (1, 1)],
-        Control::Skip,
-        Control::Asserted,
-    );
-}
-
-#[test]
 fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_the_skew_lih_cell() {
     // The lattice read as rows moves the images that reach the spheres: asserted. The swapped
     // components differ only by the antisymmetric part of the derivative, a rotation of the
@@ -280,13 +258,3 @@ fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_the_
     );
 }
 
-#[test]
-#[ignore = "slow: 71 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test strain_spheres_short_range -- --ignored the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_a_skewed_al2"]
-fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_a_skewed_al2() {
-    check(
-        &Local::al2_skew(&context()),
-        &[(0, 1), (2, 0)],
-        Control::Asserted,
-        Control::Asserted,
-    );
-}

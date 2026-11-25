@@ -133,8 +133,7 @@ shares it between the Fock matrix and the kernel), and a water request takes abo
 after an SCF of about 8.6 s, on two threads.
 
 The lowest roots of this water molecule (PAW-LCAO DZP, grid spacing 0.25 Angstrom, 4
-Angstrom of vacuum, residual tolerance `1e-8`) are frozen in
-`test/migration/reference/excitations.json`. Energies in eV; the length-gauge oscillator
+Angstrom of vacuum, residual tolerance `1e-8`) are below. Energies in eV; the length-gauge oscillator
 strength of the first singlet root is in parentheses:
 
 | | singlet, TDA | singlet, Casida | triplet, TDA | triplet, Casida |
@@ -304,8 +303,7 @@ shell, whose roots are pure singlets or triplets.
 The channel-resolved views take `channel=0` (alpha) or `channel=1` (beta): `amplitudes(root,
 channel)`, `natural_transition_orbitals(root, channel)` and `transition_density_matrix(root,
 channel)`; `transitions(root)` carries the spin in each record. The first root of NH2
-(PAW-LCAO DZP, grid spacing 0.25 Angstrom, 4 Angstrom of vacuum, residual tolerance `1e-8`,
-frozen in `test/migration/reference/excitations.json`) is, in eV, with its length-gauge
+(PAW-LCAO DZP, grid spacing 0.25 Angstrom, 4 Angstrom of vacuum, residual tolerance `1e-8`) is, in eV, with its length-gauge
 oscillator strength and `<S^2>` in parentheses:
 
 | | TDA | Casida |
@@ -357,7 +355,7 @@ PAW-LCAO basis, no screened hybrid, no `float32`
 ([DFT+U on molecules](#dft-u-molecules)). The test suite exercises the response with
 `xc="lda"` on copper hydride and its cation.
 
-The CuH roots frozen in `test/migration/reference/excitations.json` come from `xc="lda"`
+The CuH roots below come from `xc="lda"`
 with the Dudarev correction on the copper d shell, U = 4 eV, a 1.46 Angstrom bond in a 9
 Angstrom cell, PAW-LCAO DZP and grid spacing 0.25 Angstrom:
 

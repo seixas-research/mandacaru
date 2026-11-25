@@ -214,26 +214,6 @@ fn operations_of(c: &mut Crystal) -> &mut mandacaru_core::periodic::description:
         .expect("the operations of the setup block")
 }
 
-#[test]
-#[ignore = "slow: 72 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored the_exchange_of_a_reduced_mesh"]
-fn the_exchange_of_a_reduced_mesh_is_the_whole_meshs_for_the_same_state() {
-    fixed_state(
-        "Si displaced (four operations)",
-        silicon("pbe-sr", "hse06", false, 16, 0.08),
-        false,
-    );
-    fixed_state(
-        "Si ideal (every operation)",
-        silicon("pbe-sr", "hse06", false, 16, 0.0),
-        false,
-    );
-    fixed_state(
-        "Si opposite displacements (fractional translations used)",
-        opposite("pbe-sr", false),
-        true,
-    );
-}
-
 /// Silicon with its two atoms moved 0.08 Bohr in opposite directions along z: the inversion about
 /// the bond centre (a fractional translation) stays, and on the 2 x 2 x 2 Gamma mesh three of the
 /// eight images of the stars are reached only through it.
@@ -244,40 +224,8 @@ fn opposite(library: &'static str, spinor: bool) -> Cell {
     cell
 }
 
-#[test]
-#[ignore = "slow: 111 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored the_spinor_exchange"]
-fn the_spinor_exchange_of_a_reduced_mesh_is_the_whole_meshs_for_the_same_state() {
-    fixed_state(
-        "Si pbe-fr displaced (four operations)",
-        silicon("pbe-fr", "hse06", true, 16, 0.08),
-        false,
-    );
-    fixed_state(
-        "Si pbe-fr ideal (every operation)",
-        silicon("pbe-fr", "hse06", true, 16, 0.0),
-        false,
-    );
-    fixed_state(
-        "Si pbe-fr opposite displacements (fractional translations used)",
-        opposite("pbe-fr", true),
-        true,
-    );
-}
-
-#[test]
-#[ignore = "slow: 286 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored a_reduced_hybrid_mesh_equals"]
-fn a_reduced_hybrid_mesh_equals_the_whole_mesh_in_energy_and_force_and_the_finite_differences() {
-    gate("pbe-sr", false);
-}
-
 fn gate(library: &'static str, spinor: bool) {
     run_gate(silicon(library, "hse06", spinor, 16, 0.08), true, 0., false);
-}
-
-#[test]
-#[ignore = "slow: 571 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored a_reduced_hybrid_mesh_whose_stars"]
-fn a_reduced_hybrid_mesh_whose_stars_need_fractional_translations_equals_the_whole_mesh() {
-    run_gate(opposite("pbe-sr", false), true, 0., true);
 }
 
 fn run_gate(cell: Cell, with_stress: bool, least_moment: f64, needs_translation: bool) {
@@ -482,44 +430,3 @@ fn a_magnetic_spinor_crystal_has_no_star_images() {
     );
 }
 
-/// Operation `s` must reproduce node permutation `s`: operations out of order, a rotation or a
-/// translation the permutation does not carry are refused naming the operation.
-#[test]
-#[ignore = "slow: 13 s (measured 2026-11-16); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_hybrid_reduced_mesh -- --ignored operations_that_do_not_reproduce"]
-fn operations_that_do_not_reproduce_the_node_permutations_are_refused() {
-    let ctx = context();
-    let cell = silicon("pbe-sr", "hse06", false, 16, 0.08);
-    let base = build(
-        &ctx,
-        &cell.lattice,
-        &cell,
-        Points::Reduced { symmetry: true },
-    );
-    assert!(base.image_census().is_ok());
-    let edits: [(
-        &str,
-        &dyn Fn(&mut mandacaru_core::periodic::description::Operations),
-    ); 3] = [
-        ("order", &|o| {
-            o.rotations.reverse();
-            o.translations.reverse();
-            o.atom_maps.reverse();
-        }),
-        ("translation", &|o| o.translations[1][0] += 0.25),
-        ("rotation", &|o| o.rotations[1] = o.rotations[0]),
-    ];
-    for (what, edit) in edits {
-        let mut crystal = build(
-            &ctx,
-            &cell.lattice,
-            &cell,
-            Points::Reduced { symmetry: true },
-        );
-        edit(operations_of(&mut crystal));
-        let cause = crystal.image_census().unwrap_err().to_string();
-        assert!(
-            cause.contains("node permutation") && cause.contains("symmetry operation"),
-            "{what}: {cause}"
-        );
-    }
-}

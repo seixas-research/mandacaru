@@ -1,3 +1,5 @@
+mod setup_support;
+
 use mandacaru_core::{
     math::fft::Fft3,
     periodic::{fields, Crystal, Options},
@@ -6,10 +8,9 @@ use mandacaru_core::{
 };
 use nalgebra::DMatrix;
 
+/// The Si crystal the Rust setup builds (SZ, `lda-sr`, 10^3 grid, the 2 x 2 x 2 wedge).
 fn crystal(context: &Context) -> Crystal {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5/si_crystal.json");
-    Crystal::load(context, path.to_str().unwrap()).unwrap()
+    setup_support::silicon().crystal(context)
 }
 
 #[test]

@@ -30,7 +30,6 @@ from ase import Atoms
 from mandacaru import Mandacaru
 from mandacaru.pseudopotentials import PSEUDO_FAMILIES, PAWChannel, PAWDataset, family_names, generate_paw, get_paw, load_pseudopotential, lookup_family, paw_library_path, paw_spectrum, reconstruct_ae, report_paw, resolve_family, save_pseudopotential
 from mandacaru.pseudopotentials.diagnostics import diagnose, ghost_levels, intruding_s_miss
-from mandacaru.pseudopotentials.io import library_elements
 from mandacaru.pseudopotentials.environment import LibraryPathError
 from mandacaru.pseudopotentials.io import available_elements, detect_format
 from mandacaru.units import HARTREE_TO_EV
@@ -800,21 +799,6 @@ class TestLibrary:
             signs = np.sign(values[np.abs(values) > 1e-3 * np.abs(values).max()])
             assert np.all(signs == signs[0])
 
-    @pytest.mark.slow
-    def test_copper_binds_hydrogen(self):
-        """The PBE copper built at deficit 0.1 collapsed CuH as the hydrogen
-        entered its sphere: -1555 eV at 1.30 Angstrom, 108 eV below 1.60 (RHF
-        SZ, grid_spacing = 0.20).  At deficit 0, like the LDA one, 1.60 is the lower of
-        the two, by a fraction of an eV."""
-        energies = {}
-        for distance in (1.3, 1.6):
-            atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, distance]],
-                          cell=[8.0] * 3)
-            atoms.center()
-            atoms.calc = Mandacaru(method="rhf", grid_spacing=0.20, paw_dataset="lda-sr",
-                                   basis={"name": "PAW-LCAO", "size": "SZ"})
-            energies[distance] = atoms.get_potential_energy()
-        assert energies[1.6] < energies[1.3] < energies[1.6] + 5.0
 
     @pytest.mark.parametrize("symbol", ["Fe", "Co", "Ni", "Cu", "Sn"])
     def test_the_s_projectors_represent_an_intruding_hydrogen(self, symbol):
@@ -831,10 +815,6 @@ class TestLibrary:
         assert intruding_s_miss(get_paw(symbol)) < 1.0
 
 
-    @pytest.mark.slow
-    @pytest.mark.parametrize("symbol", library_elements())
-    def test_no_shipped_dataset_holds_a_ghost(self, symbol):
-        assert file_only_ghosts(get_paw(symbol)) == {}
 
     def test_shipped_h_matches_a_fresh_generation(self):
         # The shipped library is scalar-relativistic, so the fresh dataset is

@@ -138,26 +138,3 @@ fn silicon_two_cells_dzp_stays_under_the_estimate() {
     );
 }
 
-/// Si 2 x 2 x 1 at DZP: `m = 104`.
-#[test]
-#[ignore = "slow: about 1.5 min (the columns of the factorization); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_supercell_memory -- --ignored silicon_four --nocapture"]
-fn silicon_four_cells_dzp_stays_under_the_estimate() {
-    assert_eq!(
-        peak(&silicon_cell(), "DZP", [2, 2, 1], BUDGET, None, false),
-        104
-    );
-}
-
-/// Si 2 x 2 x 2 at DZP: `m = 208`, the production size, at the default tolerance (the
-/// calculator's), under the 2 GB budget (measured 2026-11-16: rank 8852 directions kept from 1135
-/// stored vectors, reserved peak 1239 MB under the factorization's bound of 1264 MB (held 1030 MB
-/// plus 234 MB), peak resident set 1.19 GB (footprint 1.40 GB), 8.0 min; 2721 MB and 37.5 min
-/// before the factors were stored per orbit).
-#[test]
-#[ignore = "slow: about 8 min (the columns of the factorization); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_supercell_memory -- --ignored silicon_eight --nocapture"]
-fn silicon_eight_cells_dzp_stays_under_the_budget() {
-    assert_eq!(
-        peak(&silicon_cell(), "DZP", [2, 2, 2], BUDGET, None, false),
-        208
-    );
-}

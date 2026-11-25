@@ -9,6 +9,7 @@ import pytest
 from mandacaru import Mandacaru, _native
 from mandacaru.core.checkpoint import WavefunctionCheckpoint
 from mandacaru.core.mapping import PauliSum
+from mandacaru.core.serialization import load_hamiltonian, save_hamiltonian
 
 
 def test_checkpoint_preserves_small_hamiltonian_and_generator_terms(tmp_path):
@@ -26,38 +27,46 @@ def test_checkpoint_preserves_small_hamiltonian_and_generator_terms(tmp_path):
     assert np.allclose(loaded.state_vector(), original.state_vector(), atol=1e-14)
 
 
-def test_saved_solver_view_can_resume_a_hamiltonian_with_small_terms(tmp_path):
-    reference = Path(__file__).parents[1] / "migration/reference/h2_hamiltonian.json"
-    payload = json.loads(reference.read_text())
+def test_saved_solver_view_can_resume_a_hamiltonian_with_small_terms(
+    tmp_path, h2_hamiltonian
+):
+    record = load_hamiltonian(h2_hamiltonian.path)
+    hpath = save_hamiltonian(
+        tmp_path / "hamiltonian.json",
+        record.hamiltonian,
+        mapping=record.mapping,
+        num_particles=record.num_particles,
+        n_spatial_orbitals=record.n_spatial_orbitals,
+    )
+    payload = json.loads(Path(hpath).read_text())
     payload["terms"].extend([["IZZZ", 5e-13, 0.0], ["ZZZI", 3e-14, 0.0]])
-    hpath = tmp_path / "hamiltonian.json"
-    hpath.write_text(json.dumps(payload))
+    Path(hpath).write_text(json.dumps(payload))
+    options = dict(
+        method="adapt-vqe",
+        load_hamiltonian=hpath,
+        trace=False,
+        parallelization={"threads": 1},
+    )
     checkpoint = tmp_path / "checkpoint.json"
-    with Mandacaru(
-        method="adapt-vqe", load_hamiltonian=hpath, parallelization={"threads": 1}
-    ) as calc:
+    with Mandacaru(**options) as calc:
         result = calc.run()
         assert result.success
         energy = result.energy_hartree
         calc.solver.checkpoint.save(checkpoint)
-    with Mandacaru(
-        method="adapt-vqe",
-        load_hamiltonian=hpath,
-        resume=checkpoint,
-        parallelization={"threads": 1},
-    ) as calc:
+    with Mandacaru(resume=checkpoint, **options) as calc:
         resumed = calc.run()
         assert resumed.success
         assert resumed.energy_hartree == pytest.approx(energy, abs=1e-12)
 
 
 @pytest.mark.parametrize("method", ["adapt-vqe", "subspace-adapt-vqe"])
-def test_public_result_retains_inner_failures_and_honors_growth_budget(method):
-    reference = Path(__file__).parents[1] / "migration/reference/h2_hamiltonian.json"
+def test_public_result_retains_inner_failures_and_honors_growth_budget(
+    method, h2_hamiltonian
+):
     with Mandacaru(
         method=method,
         pool="fermionic",   # one operator per growth step: ``ceo`` may append two per step
-        load_hamiltonian=reference,
+        load_hamiltonian=h2_hamiltonian.path,
         max_iterations=3,
         optimizer={"method": "BFGS", "maxiter": 0},
         parallelization={"threads": 1},
@@ -98,7 +107,8 @@ def test_spin_orbit_pool_handles_complex_spin_mixing_and_checkpoint_resume(
     with Mandacaru(**options) as calc:
         result = calc.run()
         assert result.success
-        assert calc.problem.dimension == 16
+        # A spin-mixing model runs in the total-number sector: one electron in four slots.
+        assert calc.problem.dimension == 4
         assert result.energy_hartree == pytest.approx(-0.2 - np.sqrt(0.29), abs=1e-11)
         gamma, _ = calc.problem.rdms(result.state(), two_body=False)
         assert np.trace(gamma).real == pytest.approx(1.0, abs=1e-12)
@@ -114,6 +124,8 @@ def test_spin_orbit_pool_handles_complex_spin_mixing_and_checkpoint_resume(
         calc.solver.checkpoint.save(checkpoint)
     with Mandacaru(**options, resume=checkpoint) as calc:
         assert calc.run().success
-    with Mandacaru(**options, sector=True) as calc:
-        with pytest.raises(ValueError, match="sector"):
-            calc.run()
+    # sector=False asks for the whole register; the energy is the same.
+    with Mandacaru(**options, sector=False) as calc:
+        whole = calc.run()
+        assert calc.problem.dimension == 16
+        assert whole.energy_hartree == pytest.approx(-0.2 - np.sqrt(0.29), abs=1e-11)

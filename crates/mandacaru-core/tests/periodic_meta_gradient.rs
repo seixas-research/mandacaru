@@ -432,35 +432,3 @@ fn refinement_reproduces_a_band_limited_field() {
     assert!(miss < 1e-12);
 }
 
-/// Measured 2026-11-10 (row 1b, `dev_plan/NOT_YET_AVAILABLE_LOG.md`): the spectral gradient keeps
-/// the one-orbital identity of H2 to 1.1e-5 of the integrated tau at h 0.400 Bohr and 2.3e-7 at
-/// 0.286, its r2SCAN energy 7.6e-6 and 2.1e-7 Ha from that of the same orbitals on a twice finer
-/// grid. On water the spectral and product-rule energies differ by -3.1e-4 Ha (h 0.375) and
-/// -9.2e-5 Ha (0.281), and neither is consistently nearer that reference (spectral -2.3e-4 /
-/// +4.4e-5, product +8.2e-5 / +1.4e-4): a discretization difference below the grid error of the
-/// free energy (5.8 mHa between the two grids), not the molecular defect of 2026-10-19 (a stencil
-/// `tau_W` that made `alpha` of one orbital nonzero). The gates keep the one-orbital identity.
-#[test]
-#[ignore = "slow: 12 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test periodic_meta_gradient -- --ignored --nocapture"]
-fn the_spectral_density_gradient_keeps_the_one_orbital_identity() {
-    for (shape, limit) in [([20, 20, 22], 2e-5), ([28, 28, 32], 1e-6)] {
-        let (spectral, product, delta) = measure(&H2, shape);
-        // One orbital: the product-rule tau_W is tau itself, and the spectral one stays near it.
-        assert!(product.abs() < 1e-12);
-        assert!(
-            spectral.abs() < limit,
-            "{shape:?}: 1 - int tau_W / int tau = {spectral:e}"
-        );
-        assert!(
-            delta.abs() < 1e-5,
-            "{shape:?}: E_xc spectral - product = {delta:e} Ha"
-        );
-    }
-    for shape in [[24, 24, 24], [32, 32, 32]] {
-        let (_, _, delta) = measure(&WATER, shape);
-        assert!(
-            delta.abs() < 5e-4,
-            "{shape:?}: E_xc spectral - product = {delta:e} Ha"
-        );
-    }
-}

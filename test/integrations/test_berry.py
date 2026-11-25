@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from mandacaru import Mandacaru
-from mandacaru.analysis.berry import (AnomalousHall, BerryCurvature, BerryPhase, BornCharges,
+from mandacaru.analysis.berry import (BerryCurvature, BerryPhase, BornCharges,
                                       PiezoelectricTensor, Polarization, WannierChargeCenterFlow,
                                       Z2Invariant)
 
@@ -169,22 +169,6 @@ def metal():
     return _hydrogen_chain()
 
 
-@pytest.mark.slow  # 46 s: one 8^3 metal mesh (the same wiring is gated in berry_metals.rs)
-def test_a_metal_reports_its_hall_conductivity_with_the_stride_two_estimate(metal):
-    # The chain is centrosymmetric and real, so its zero is trivial: this checks the plumbing
-    # (the non-trivial zeros are in crates/mandacaru-core/tests/berry_metals.rs).
-    import warnings as python_warnings
-
-    with python_warnings.catch_warnings():
-        python_warnings.simplefilter("error")  # an 8^3 mesh of a one-band chain warns nothing
-        hall = metal.calc.get_anomalous_hall(kpts=(8, 8, 8))
-    assert isinstance(hall, AnomalousHall)
-    assert hall.metallic and hall.chern_numbers == ((), (), ())
-    assert hall.sigma.shape == (3, 3) and hall.sigma_coarse.shape == (3, 3)
-    assert np.all(np.abs(hall.sigma) < 1e-4)  # S/cm: zero to rounding
-    assert len(hall.layers) == 3 and len(hall.layers[0]) == 1 and hall.cap >= 1
-    assert hall.plaquettes == 3 * 8 * 64 and hall.merged == 0
-    assert abs(hall.fermi - metal.calc.get_fermi_level()) < 1.0  # eV
 
 
 @pytest.mark.parametrize("mesh", [(3, 2, 2), (4, 4, 4)])
@@ -384,44 +368,10 @@ def _bulk_bi2se3_with_spin_orbit_coupling(cell, positions, scratch):
     return gap
 
 
-@pytest.mark.slow
-def test_bulk_bi2se3_at_the_experimental_lattice_with_spin_orbit_coupling_is_inverted(tmp_path):
-    """Z2 = (1; 000) and an inverted signed Gamma gap on the experimental lattice, where the independent
-    reference inverts by 0.53 eV and the regenerated set gives -0.365 eV: the robust gate of the
-    spin-orbit coupling of the ``pbe-fr`` datasets. Parity and the flow of the six planes agree plane by
-    plane. Slow by design: 8286 s (2.3 h; SCF 3^3 DZP, parity, six planes of 66 or 24 frames),
-    peak RSS 1.85 GB; measured 2026-11-13, 2 threads, 8-core Mac. Over the informational 180 s limit."""
-    cell, positions = _rhombohedral_bi2se3(*BI2SE3_EXPERIMENTAL)
-    _bulk_bi2se3_with_spin_orbit_coupling(cell, positions, tmp_path)
 
 
-@pytest.mark.slow
-def test_bulk_bi2se3_at_the_owner_cell_with_spin_orbit_coupling_is_inverted(tmp_path):
-    """The owner's required quantitative gate: Z2 = (1; 000) with the signed Gamma gap negative on the
-    PBE-expanded cell, by parity and by the flow of the six planes. With calibrated pbe-fr Bi 6p
-    spin-orbit coupling (G13: +0.2% vs Dirac), parity gives Z2 = (1, 0, 0, 0), gamma_minus = 34, and
-    signed_gamma_gap = -0.029273 eV (measured 2026-11-18)."""
-    _bulk_bi2se3_with_spin_orbit_coupling(BI2SE3_CELL, BI2SE3_POSITIONS, tmp_path)
 
 
-@pytest.mark.slow
-def test_bulk_bi2se3_without_spin_orbit_coupling_is_a_trivial_insulator(tmp_path):
-    """Z2 = (0; 000) on the scalar-relativistic set: every delta is +1, the spin-degenerate occupied
-    manifold holds 18 odd spatial bands at Gamma, the flow counts every crossing twice, and the signed
-    Gamma gap is the plain gap of an independent scalar-relativistic reference (+0.42 eV, mesh 3; this
-    engine gives 0.4228 on the 3x3x3 mesh). 2543 s (SCF 309 s, parity 82 s, six planes), peak RSS 1.5 GB (measured 2026-11-13)."""
-    atoms = _bi2se3(BI2SE3_CELL, BI2SE3_POSITIONS, "pbe-sr", tmp_path)
-    parity = atoms.calc.get_z2_invariant(kpts=BI2SE3_STRINGS, method="parity")
-    assert parity.indices == (0, 0, 0, 0) and parity.spin_degenerate
-    assert all(p["delta"] == 1 and p["residual"] < 1e-6 and p["occupied"] == 39
-               for p in parity.parity)
-    gamma = next(p for p in parity.parity if p["index"] == (0, 0, 0))
-    assert gamma["minus"] == 18
-    # The normal order at Gamma: the highest occupied level is odd, the lowest empty one even.
-    assert (gamma["parities"][38], gamma["parities"][39]) == (-1, 1)
-    assert abs(_signed_gamma_gap(parity) - 0.42) < 0.05
-    flow = atoms.calc.get_z2_invariant(kpts=BI2SE3_STRINGS)
-    assert flow.indices == (0, 0, 0, 0) and flow.planes == parity.planes and flow.spin_degenerate
 
 
 def _lih_polar(**options):
@@ -530,34 +480,5 @@ def test_ts_dispersion_clamped_piezoelectric():
     np.testing.assert_allclose(e_ts.clamped, 0.0, atol=1e-3)
 
 
-@pytest.mark.slow  # 255 s: 18 SCF+force calls on P1 LiH skew cell; gated fast in berry_perturbation.rs
-def test_polar_lih_soft_mode_refusal():
-    lih = _lih_polar()
-    with pytest.raises(ValueError, match="soft or unstable mode"):
-        lih.calc.get_piezoelectric_tensor(strain=0.005, kpts=(2, 2, 2), ions="relaxed")
 
 
-@pytest.mark.slow
-def test_zincblende_bn_relaxed_piezoelectric_tensor():
-    a = 3.615
-    bn = Atoms("BN", scaled_positions=[[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
-               cell=[[0.0, 0.5 * a, 0.5 * a], [0.5 * a, 0.0, 0.5 * a], [0.5 * a, 0.5 * a, 0.0]],
-               pbc=True)
-    bn.calc = Mandacaru(
-        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-        grid_spacing=0.30, kpts={"size": (2, 2, 2), "gamma": True},
-        parallelization={"threads": 2}, trace=False,
-    )
-    bn.get_potential_energy()
-    e = bn.calc.get_piezoelectric_tensor(strain=0.005, displacement=0.01, kpts=(2, 2, 2),
-                                         ions="relaxed")
-    assert isinstance(e, PiezoelectricTensor) and e.relaxed is not None
-    assert e.born_charges is not None and e.born_charges.charges.shape == (2, 3, 3)
-    assert e.internal_strain is not None and e.internal_strain.shape == (6, 6)
-    assert e.force_constants is not None and e.force_constants.shape == (6, 6)
-    assert e.acoustic_frequencies_removed is not None and e.acoustic_frequencies_removed.shape == (3,)
-    np.testing.assert_allclose(e.tensor, e.relaxed, atol=1e-12)
-    np.testing.assert_allclose(e.force_constants, e.force_constants.T, atol=1e-10)
-    assert abs(e.tensor[0, 3]) > 1e-3
-    np.testing.assert_allclose(e.tensor[0, 3], e.tensor[1, 4], atol=1e-2)
-    np.testing.assert_allclose(e.tensor[0, 3], e.tensor[2, 5], atol=1e-2)

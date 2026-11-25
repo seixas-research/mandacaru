@@ -1,7 +1,7 @@
 //! Projector spheres and the projections of the Bloch sums (`periodic::setup::spheres`):
-//! the quadrature rule, `C(k) = <chi_k | p>` against a plain sum over the points, and the frozen
-//! `C` of `si_crystal.json`, `local_split.json` and `kpoint_matrices.json` (Si and Al, SZ,
-//! `lda-sr`, raw projectors). Needs `MANDACARU_PAW_PATH`.
+//! the quadrature rule, `C(k) = <chi_k | p>` against a plain sum over the points, the refusals of
+//! the projections and the weighted Gram of the short-range local matrix (Si, SZ, `lda-sr`, raw
+//! projectors). Needs `MANDACARU_PAW_PATH`.
 mod setup_shells_support;
 
 use mandacaru_core::{
@@ -18,15 +18,9 @@ use num_complex::Complex64;
 use setup_shells_support::*;
 use std::f64::consts::PI;
 
-const T2: f64 = 1e-9;
-
 /// A cell with no symmetry beyond inversion: the point group leaves the product rule as it is.
 fn skew() -> Matrix3<f64> {
     Matrix3::new(9., 1.1, 0.7, 0., 10., 0.9, 0., 0., 11.)
-}
-
-fn cartesian(v: &serde_json::Value) -> Vec<[f64; 3]> {
-    triples(&real_array(v))
 }
 
 #[test]
@@ -190,91 +184,19 @@ fn projectors_table(
         .to_vec()
 }
 
-fn frozen_c(snapshot: &serde_json::Value, k: usize) -> Vec<Complex64> {
-    pairs(&snapshot["kpoints"][k]["projections"])
-}
-
 #[test]
-fn the_projections_equal_the_frozen_c_of_the_boundary_snapshot() {
+fn the_dual_projectors_give_another_projection_than_the_raw_ones() {
     let ctx = context();
     let cell = Cell::read("si_sz");
     let ds = dataset(&ctx, "lda-sr", "Si");
     let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
     let raw = projector_list(&ctx, &ds, &cell.centers, true);
-    // The projector table agrees with the frozen cutoffs and labels.
-    let table = reference("basis_table.json");
-    let frozen = table["si_sz"]["projectors"].as_array().unwrap();
-    assert_eq!(frozen.len(), raw.len());
-    for (f, p) in frozen.iter().zip(&raw) {
-        assert_eq!(f["atom"].as_u64().unwrap() as usize, p.atom);
-        assert_eq!(
-            (
-                f["l"].as_u64().unwrap() as usize,
-                f["m"].as_i64().unwrap() as i32
-            ),
-            (p.l, p.m)
-        );
-        assert!((f["r_cut"].as_f64().unwrap() - p.r_cut).abs() < 1e-14);
-    }
-    let snap = snapshot("si_crystal.json");
-    let entries = snap["kpoints"].as_array().unwrap();
-    let ks: Vec<[f64; 3]> = entries
-        .iter()
-        .map(|e| {
-            let k = reals(&e["k"]);
-            [k[0], k[1], k[2]]
-        })
-        .collect();
-    let c = projections(&ctx, &basis.shells, &cell.lattice, &ks, &raw).unwrap();
-    let size = basis.shells.functions() * raw.len();
-    for k in 0..ks.len() {
-        let error = relative(&c.as_slice()[k * size..(k + 1) * size], &frozen_c(&snap, k));
-        eprintln!("si_crystal.json C at k{k}: {error:e}");
-        assert!(error < T2, "{error:e}");
-    }
-    // The dual projectors give another C: the frozen file pins the raw basis.
     let dual = projector_list(&ctx, &ds, &cell.centers, false);
+    let ks = probe().kpoints;
+    let c = projections(&ctx, &basis.shells, &cell.lattice, &ks[..1], &raw).unwrap();
     let other = projections(&ctx, &basis.shells, &cell.lattice, &ks[..1], &dual).unwrap();
-    assert!(relative(other.as_slice(), &frozen_c(&snap, 0)) > 1e-3);
-}
-
-#[test]
-fn the_projections_equal_the_frozen_c_at_off_mesh_k() {
-    let ctx = context();
-    let all = reference("kpoint_matrices.json");
-    for (name, cell_name, symbol) in [("si", "si_sz", "Si"), ("al", "al_sz", "Al")] {
-        let cell = Cell::read(cell_name);
-        let ds = dataset(&ctx, "lda-sr", symbol);
-        let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
-        let raw = projector_list(&ctx, &ds, &cell.centers, true);
-        let ks = cartesian(&all[name]["k_cartesian"]);
-        let c = projections(&ctx, &basis.shells, &cell.lattice, &ks, &raw).unwrap();
-        let want = complex_array(&all[name]["projections"]);
-        let error = relative(c.as_slice(), &want);
-        eprintln!("kpoint_matrices.json {name} C at three irrational k: {error:e}");
-        assert!(error < T2, "{error:e}");
-    }
-    // The two Gamma-centered half-mesh points of local_split.json.
-    let ctx = context();
-    let cell = Cell::read("si_sz");
-    let ds = dataset(&ctx, "lda-sr", "Si");
-    let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
-    let raw = projector_list(&ctx, &ds, &cell.centers, true);
-    let split = reference("local_split.json");
-    for point in split["points"].as_array().unwrap() {
-        let k = reals(&point["k_cartesian"]);
-        let c = projections(
-            &ctx,
-            &basis.shells,
-            &cell.lattice,
-            &[[k[0], k[1], k[2]]],
-            &raw,
-        )
-        .unwrap();
-        let error = relative(c.as_slice(), &complex_array(&point["C"]));
-        eprintln!("local_split.json C: {error:e}");
-        assert!(error < T2, "{error:e}");
-    }
+    assert_eq!(c.as_slice().len(), basis.shells.functions() * raw.len());
+    assert!(relative(other.as_slice(), c.as_slice()) > 1e-3);
 }
 
 #[test]
@@ -299,26 +221,17 @@ fn bad_projections_raise_and_a_small_budget_is_released() {
 }
 
 #[test]
-fn the_short_range_local_matrix_equals_the_frozen_v_sr() {
+fn the_weighted_gram_of_the_short_range_potential_is_the_same_with_the_set_as_its_own_ket() {
     let ctx = context();
     let cell = Cell::read("si_sz");
     let ds = dataset(&ctx, "lda-sr", "Si");
     let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
-    let sigma = reference("basis_table.json")["si_sz"]["sigma"]
-        .as_f64()
-        .unwrap();
+    // The Gaussian width of the local-potential split: 1.4 of the grid spacing.
+    let sigma = 1.4 * cell.lattice.column(0).norm() / 10.;
     let potential = LocalPotential::from_dataset(&ctx, &ds).unwrap();
     let radius = potential.reach(sigma).unwrap();
     let m = basis.shells.functions();
-    let split = reference("local_split.json");
-    let points = split["points"].as_array().unwrap();
-    let ks: Vec<[f64; 3]> = points
-        .iter()
-        .map(|p| {
-            let k = reals(&p["k_cartesian"]);
-            [k[0], k[1], k[2]]
-        })
-        .collect();
+    let ks: Vec<[f64; 3]> = probe().kpoints[..2].to_vec();
     let mut total = vec![Complex64::new(0., 0.); ks.len() * m * m];
     for center in &cell.centers {
         // 32 x 16 x 36 points on two panels split at the local cutoff.
@@ -375,13 +288,14 @@ fn the_short_range_local_matrix_equals_the_frozen_v_sr() {
             }
         }
     }
-    for (k, point) in points.iter().enumerate() {
-        let error = relative(
-            &total[k * m * m..(k + 1) * m * m],
-            &complex_array(&point["V_sr"]),
-        );
-        eprintln!("local_split.json V_sr at k{k} (radius {radius:.4}): {error:e}");
-        assert!(error < T2, "{error:e}");
+    // The short-range matrix is Hermitian at every k (the weights are real).
+    for k in 0..ks.len() {
+        let block = &total[k * m * m..(k + 1) * m * m];
+        let adjoint: Vec<Complex64> = (0..m * m)
+            .map(|i| block[(i % m) * m + i / m].conj())
+            .collect();
+        assert!(relative(block, &adjoint) < 1e-10);
+        assert!(block.iter().any(|v| v.norm() > 1e-6), "radius {radius:.4}");
     }
     // A weight per point is required.
     let sphere = Sphere::projector(&ctx, &skew(), [0.; 3], 1.).unwrap();

@@ -14,23 +14,33 @@ summary table -- the :data:`TERMINAL_ROWS` slowest tests -- is printed at the
 end of the session (in the terminal summary, and with ``pytest -s``), and the
 complete table is written to ``test/.resource_report.txt``.
 
-Budget every run must stay within (the report flags any breach; shrink the
+Budget a default run must stay within (the report flags any breach; shrink the
 grid or the cell of the offending test rather than the limits):
 
-* every single test  < :data:`TEST_LIMIT_S` (3 minutes),
-* the whole session  < :data:`SESSION_LIMIT_S` (20 minutes),
-* peak RSS           < :data:`RSS_LIMIT_GB` (8 GB).
+* every single test  < :data:`TEST_LIMIT_S` (30 s),
+* the whole session  < :data:`SESSION_LIMIT_S` (3 minutes),
+* peak RSS           < :data:`RSS_LIMIT_GB` (4 GB).
 
-The budget was set for the pseudopotential tests (``test_paw``, ...), which
-are the heaviest; it now covers the whole suite.
+Beyond that report sits a rule that is enforced, on every run, the ``slow``
+tier included: no test takes :data:`HARD_LIMIT_S` (10 minutes) or more.  A
+test still running at that mark fails with :class:`TimeLimitExceeded` (the
+timer covers its setup, call and teardown), and the session exit status is
+nonzero if any test's measured wall time reached it.  Shrink or delete a test
+that does; a longer limit is not an option.
 """
 
 from __future__ import annotations
 
+import contextlib
+import faulthandler
 import os
 import resource
+import signal
 import sys
+import threading
 import time
+from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -40,9 +50,18 @@ import pytest
 # set their own with monkeypatch.
 os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 
+#: The clock, bound at import: a test that patches ``time.perf_counter`` (the profiling tests
+#: feed it a fixed sequence) must not feed the harness's own timers.
+_now = time.perf_counter
+
 TEST_LIMIT_S = 30.0
 SESSION_LIMIT_S = 180.0
 RSS_LIMIT_GB = 4.0
+#: The 10-minute rule: a hard ceiling for every test, slow tier included.
+HARD_LIMIT_S = 600.0
+#: Grace before the watchdog ends a process stuck inside native code, where the
+#: Python-level timer cannot interrupt (it fires once the call returns).
+WATCHDOG_GRACE_S = 30.0
 #: Rows of the per-test table shown in the terminal (the file has them all).
 TERMINAL_ROWS = 25
 
@@ -61,14 +80,14 @@ class ResourceLog:
 
     def __init__(self):
         self.records: list[tuple[str, float, int]] = []
-        self.session_start = time.perf_counter()
+        self.session_start = _now()
         self.session_wall: float | None = None
 
     def add(self, nodeid: str, seconds: float):
         self.records.append((nodeid, seconds, peak_rss_bytes()))
 
     def finish(self):
-        self.session_wall = time.perf_counter() - self.session_start
+        self.session_wall = _now() - self.session_start
 
     @property
     def peak_rss(self) -> int:
@@ -77,7 +96,7 @@ class ResourceLog:
     def table(self, rows: int | None = None) -> str:
         """The report; ``rows`` limits the per-test table to the slowest ones."""
         total = self.session_wall if self.session_wall is not None else \
-            time.perf_counter() - self.session_start
+            _now() - self.session_start
         width = max((len(n) for n, _s, _r in self.records), default=20)
         width = min(max(width, 20), 96)
         shown = sorted(self.records, key=lambda r: -r[1])
@@ -91,7 +110,8 @@ class ResourceLog:
                  f"{'test':<{width}} {'wall (s)':>10} {'peak RSS (MB)':>15}",
                  "-" * (width + 30)]
         for nodeid, seconds, rss in shown:
-            flag = "  OVER LIMIT" if seconds > TEST_LIMIT_S else ""
+            flag = ("  OVER 10 MIN" if seconds >= HARD_LIMIT_S else
+                    "  OVER LIMIT" if seconds > TEST_LIMIT_S else "")
             name = nodeid if len(nodeid) <= width else "..." + nodeid[-(width - 3):]
             lines.append(f"{name:<{width}} {seconds:>10.2f} "
                          f"{rss / 1e6:>15.1f}{flag}")
@@ -104,7 +124,10 @@ class ResourceLog:
                      f"{SESSION_LIMIT_S:.0f} s)")
         lines.append(f"peak RSS: {peak_gb:.3f} GB (limit {RSS_LIMIT_GB:.0f} GB)")
         breaches = []
-        if slowest > TEST_LIMIT_S:
+        if slowest >= HARD_LIMIT_S:
+            breaches.append(f"a test reached the {HARD_LIMIT_S:.0f} s rule "
+                            "(the session fails)")
+        elif slowest > TEST_LIMIT_S:
             breaches.append("a test exceeded the per-test limit")
         if total > SESSION_LIMIT_S:
             breaches.append("the session exceeded its limit")
@@ -122,7 +145,7 @@ _LOG = ResourceLog()
 @pytest.fixture(scope="session", autouse=True)
 def resource_report():
     """Session-wide resource log; prints and writes the summary at teardown."""
-    _LOG.session_start = time.perf_counter()
+    _LOG.session_start = _now()
     yield _LOG
     _LOG.finish()
     text = _LOG.table()
@@ -135,12 +158,82 @@ def resource_report():
     print(_LOG.table(TERMINAL_ROWS))
 
 
+class TimeLimitExceeded(BaseException):
+    """A test ran into the 10-minute rule (:data:`HARD_LIMIT_S`).
+
+    A ``BaseException`` so a test's own ``except Exception`` cannot swallow it;
+    pytest reports it as that test's failure.
+    """
+
+
+#: Start of the test now running, shared by its three stage timers.
+_TEST_START = {"t": 0.0}
+
+
+@contextlib.contextmanager
+def _ceiling(item, stage):
+    """Arm the 10-minute timer for what is left of ``item``'s budget.
+
+    ``SIGALRM`` raises :class:`TimeLimitExceeded` in the test; a watchdog ends
+    the process if the test is inside native code that never returns to Python
+    (the handler could not run).  Where the signal does not exist (Windows) or
+    this is not the main thread, nothing is armed; the measured wall time still
+    sets the exit status.
+    """
+    if not hasattr(signal, "setitimer") or \
+            threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    remaining = max(HARD_LIMIT_S - (_now() - _TEST_START["t"]), 0.001)
+
+    def expired(_signum, _frame):
+        raise TimeLimitExceeded(
+            f"{item.nodeid} reached the 10-minute rule ({HARD_LIMIT_S:.0f} s) "
+            f"during {stage}: shrink the test or delete it")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    faulthandler.dump_traceback_later(remaining + WATCHDOG_GRACE_S, exit=True)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        faulthandler.cancel_dump_traceback_later()
+        signal.signal(signal.SIGALRM, previous)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Time the whole protocol (setup + call + teardown) of one test."""
-    start = time.perf_counter()
+    start = _now()
+    _TEST_START["t"] = start
     yield
-    _LOG.add(item.nodeid, time.perf_counter() - start)
+    _LOG.add(item.nodeid, _now() - start)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_setup(item):
+    with _ceiling(item, "setup"):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    with _ceiling(item, "the test call"):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    with _ceiling(item, "teardown"):
+        yield
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """A test that took 10 minutes or more fails the session, even if it passed."""
+    if any(seconds >= HARD_LIMIT_S for _n, seconds, _r in _LOG.records) \
+            and exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -150,6 +243,36 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         _LOG.finish()
     for line in _LOG.table(TERMINAL_ROWS).splitlines():
         terminalreporter.write_line(line)
+
+
+class H2Hamiltonian(NamedTuple):
+    """A saved H2 qubit Hamiltonian and the energy of the run that wrote it."""
+
+    path: Path
+    energy_ev: float
+    energy_hartree: float
+
+
+@pytest.fixture(scope="session")
+def h2_hamiltonian(tmp_path_factory):
+    """H2 in a 5 A box (HAO, ``grid_spacing=0.35``): its Hamiltonian file and energy.
+
+    One public-API run (``Mandacaru(method="adapt-vqe", save_hamiltonian=...)``)
+    builds the file the quantum-method tests load; its reported energy is the
+    number those tests hold the loaded runs to.
+    """
+    import numpy as np
+
+    from mandacaru import Geometry, Mandacaru
+
+    path = tmp_path_factory.mktemp("h2") / "h2_hamiltonian.parquet"
+    geometry = Geometry((1, 1), np.array([[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]]),
+                        np.eye(3) * 5)
+    with Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35, trace=False,
+                   max_iterations=1, save_hamiltonian=path,
+                   parallelization={"threads": 1}) as calc:
+        result = calc.run(geometry)
+        return H2Hamiltonian(path, result.optimal_energy, result.energy_hartree)
 
 
 def pytest_sessionstart(session):

@@ -19,44 +19,54 @@ fn j_projectors(l: usize, real: bool) -> (DMatrix<C64>, DMatrix<C64>) {
 }
 
 #[test]
-fn the_j_projectors_from_the_angular_operator_are_the_frozen_ones() {
-    let doc = freeze();
+fn the_j_projectors_from_the_angular_operator_are_orthogonal_projectors_of_the_right_rank() {
     for (name, l) in [("d", 2usize), ("f", 3)] {
-        let (hi, lo) = j_projectors(l, false);
-        let d = hi.nrows();
-        assert!(max_abs(&(&hi * &hi - &hi)) < 1e-14 && max_abs(&(&lo * &lo - &lo)) < 1e-14);
-        assert!((hi.trace().re - (2 * l + 2) as f64).abs() < 1e-13);
-        assert!((lo.trace().re - (2 * l) as f64).abs() < 1e-13);
-        let frozen = &doc[name]["so_atom"]["projectors"];
-        for (key, mine) in [("j=l+1/2", &hi), ("j=l-1/2", &lo)] {
-            let rows = frozen[key]["P_real_part"].as_array().unwrap();
-            let stored = DMatrix::from_fn(d, d, |i, j| C64::new(rows[i][j].as_f64().unwrap(), 0.));
-            // The frozen Clebsch-Gordan layout is the layout of angular().
-            assert!(max_abs(&(mine - stored)) < 1e-14, "{name} {key}");
+        for real in [false, true] {
+            let (hi, lo) = j_projectors(l, real);
+            let d = hi.nrows();
+            let one = DMatrix::<C64>::identity(d, d);
+            assert!(max_abs(&(&hi * &hi - &hi)) < 1e-14 && max_abs(&(&lo * &lo - &lo)) < 1e-14);
+            // Complementary, orthogonal to each other and Hermitian.
+            assert!(max_abs(&(&hi + &lo - &one)) < 1e-14, "{name} real={real}");
+            assert!(max_abs(&(&hi * &lo)) < 1e-14, "{name} real={real}");
+            assert!(max_abs(&(&hi - hi.adjoint())) < 1e-14, "{name} real={real}");
+            assert!((hi.trace().re - (2 * l + 2) as f64).abs() < 1e-13);
+            assert!((lo.trace().re - (2 * l) as f64).abs() < 1e-13);
         }
     }
 }
 
 #[test]
 fn the_atomic_limit_reproduces_the_exact_fractions_in_both_bases() {
-    let doc = freeze();
     let hb = hub(1.0, 0.);
+    // The occupations (j = l + 1/2, j = l - 1/2) of the atomic cases: filled, empty, half and
+    // fractional shells.
+    let cases = [
+        (1., 0.),
+        (0., 1.),
+        (1., 1.),
+        (0.5, 0.5),
+        (1. / 3., 2. / 3.),
+        (0.25, 0.75),
+        (1., 0.5),
+    ];
     for (name, l) in [("d", 2usize), ("f", 3)] {
         for real in [false, true] {
             let (hi, lo) = j_projectors(l, real);
             let lay = layout(l, real);
             let p = lay.width();
             let mut control_moved = false;
-            for case in doc[name]["so_atom"]["cases"].as_array().unwrap() {
-                let occupations = case["occupation_per_state"].as_object().unwrap();
-                let f = |key: &str| occupations.get(key).map_or(0., fraction);
-                let (f_hi, f_lo) = (f("j=l+1/2"), f("j=l-1/2"));
+            for (f_hi, f_lo) in cases {
                 let n = &hi * C64::new(f_hi, 0.) + &lo * C64::new(f_lo, 0.);
                 let e = eval(&hb, lay, &n);
-                let exact = fraction(&case["E_U_over_U_eff_exact"]);
+                // n has the eigenvalue f_hi on 2l + 2 states and f_lo on 2l: E_U / U_eff is
+                // half the sum of lambda (1 - lambda).
+                let exact = 0.5
+                    * ((2 * l + 2) as f64 * f_hi * (1. - f_hi)
+                        + (2 * l) as f64 * f_lo * (1. - f_lo));
                 assert!(
                     (e.energy - exact).abs() < 1e-13,
-                    "{name} real={real} {case}"
+                    "{name} real={real} ({f_hi}, {f_lo})"
                 );
                 let v = &hi * C64::new(0.5 - f_hi, 0.) + &lo * C64::new(0.5 - f_lo, 0.);
                 assert!(max_abs(&(potential(&e) - v)) < 1e-13);
@@ -66,12 +76,6 @@ fn the_atomic_limit_reproduces_the_exact_fractions_in_both_bases() {
                         dropped[(a, p + b)] = C64::default();
                         dropped[(p + a, b)] = C64::default();
                     }
-                }
-                if !real {
-                    let stored = case["control_spin_flip_blocks_dropped_E_U_over_U_eff"]
-                        .as_f64()
-                        .unwrap();
-                    assert!((eval(&hb, lay, &dropped).energy - stored).abs() < 1e-12);
                 }
                 control_moved |= (eval(&hb, lay, &dropped).energy - exact).abs() > 0.05;
             }

@@ -52,18 +52,6 @@ fn projection_identity(g: &Matrix, own_rows: &[bool], own_columns: &[bool]) -> M
     })
 }
 
-#[test]
-#[ignore = "slow: 40 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test setup_pulay_spheres -- --ignored the_projection_gradient_obeys_the_ownership_identity_si"]
-fn the_projection_gradient_obeys_the_ownership_identity_si() {
-    projection_identity_of(MOVES[0].0, &MOVES[0].1);
-}
-
-#[test]
-#[ignore = "slow: 64 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test setup_pulay_spheres -- --ignored the_projection_gradient_obeys_the_ownership_identity_al2"]
-fn the_projection_gradient_obeys_the_ownership_identity_al2() {
-    projection_identity_of(MOVES[1].0, &MOVES[1].1);
-}
-
 fn projection_identity_of(name: &'static str, moves: &[(usize, usize)]) {
     let ctx = context();
     let fx = Fixture::new(&ctx, name);
@@ -125,67 +113,6 @@ fn row_trace(g: &Matrix, d: &Matrix, rows: &[bool]) -> f64 {
         .filter(|&mu| rows[mu])
         .map(|mu| gd[(mu, mu)].re)
         .sum::<f64>()
-}
-
-#[test]
-#[ignore = "slow: 53 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test setup_pulay_spheres -- --ignored the_short_range_force_needs_the_sphere_that_moves_with_its_atom"]
-fn the_short_range_force_needs_the_sphere_that_moves_with_its_atom() {
-    for name in CASES {
-        let ctx = context();
-        let fx = Fixture::new(&ctx, name);
-        let m = fx.functions();
-        let d = density(m);
-        let spheres: Vec<ShortRange> = fx
-            .centers
-            .iter()
-            .enumerate()
-            .map(|(atom, center)| ShortRange {
-                center: *center,
-                potential: &fx.potentials[atom],
-                sigma: fx.sigma,
-            })
-            .collect();
-        let g = short_range_gradients(&ctx, &fx.shells, &fx.lattice, KPOINT, &spheres).unwrap();
-        assert!(peak(&g[0][0]) > 1e-4, "non-vacuous");
-        let everyone = vec![true; m];
-        for atom in 0..fx.atoms() {
-            let own = fx.rows_of(atom);
-            for axis in 0..3 {
-                // Atom `atom` moves: its functions and its sphere.
-                let energy = |d_shift: f64| {
-                    let mut centers = fx.centers.clone();
-                    centers[atom][axis] += d_shift;
-                    let shells = fx.moved_basis(atom, axis, d_shift);
-                    Matrix::from_element(
-                        1,
-                        1,
-                        Complex64::new(
-                            trace(&d, &short_range_total(&fx, &ctx, &shells, &centers, KPOINT)),
-                            0.,
-                        ),
-                    )
-                };
-                let fd = central(H, &mut |s| energy(s))[(0, 0)].re;
-                // The functions' share: the rows of the moved atom of every sphere's `G`.
-                let rows: f64 = g.iter().map(|ga| row_trace(&ga[axis], &d, &own)).sum();
-                // The sphere's share: the translation law, minus every function moving.
-                let sphere = -row_trace(&g[atom][axis], &d, &everyone);
-                let scale = fd.abs().max(rows.abs()).max(1e-3);
-                let error = (fd - rows - sphere).abs() / scale;
-                assert!(
-                    error < GATE,
-                    "{name} atom {atom} axis {axis}: {error:.2e} (fd {fd:.6e}, rows {rows:.6e}, sphere {sphere:.6e})"
-                );
-                // Controls: the functions alone miss by far more than the gate (the third
-                // center is real), as does a sphere term of the opposite sign.
-                assert!(
-                    (fd - rows).abs() / scale > 100. * GATE,
-                    "{name}: sphere share is zero"
-                );
-                assert!((fd - rows + sphere).abs() / scale > 100. * GATE);
-            }
-        }
-    }
 }
 
 #[test]

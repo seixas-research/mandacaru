@@ -1,107 +1,79 @@
-//! The periodic setup's symmetry against the frozen `reference/periodic/{symmetry,
-//! mesh_wedge}.json` and `phase5/si_crystal.json`: operations and atom maps T0,
-//! permutations by sha256 T0, harmonic rotations and the multipole average T2,
-//! mesh wedges (representatives, weights, mapping) T0 including the generic-k
-//! meshes whose points are not their own negatives.
+//! The periodic setup's symmetry of the Si, Al and Mg cells: the operations kept (the space group
+//! of the cell compatible with the grid), the atom maps and node permutations as a group, the
+//! harmonic rotations (unitary, the inversion is `(-1)^L`), the mesh wedges (orbits by brute
+//! force, weights, the generic-k meshes whose points are not their own negatives) and the
+//! multipole average.
 mod setup_symmetry_support;
-#[path = "paw_record_support/sha.rs"]
-mod sha;
 
 use mandacaru_core::Context;
+use nalgebra::Matrix3;
 use num_complex::Complex64;
-use serde_json::Value;
 use setup_symmetry_support::*;
-use std::path::PathBuf;
 
 #[test]
-fn the_frozen_operations_atom_maps_and_permutations() {
-    let body = reference("symmetry.json");
-    for (name, cell) in [("al", aluminum()), ("si", silicon(10))] {
-        let frozen = &body[name];
+fn the_kept_operations_atom_maps_and_permutations_form_a_group() {
+    for (name, cell, kept) in [("al", aluminum(), 48), ("si", silicon(10), 24)] {
         let sym = cell.symmetry();
         println!(
             "{name}: {} of {} operations kept",
             sym.len(),
             sym.n_space_group
         );
-        assert_eq!(
-            sym.n_space_group,
-            frozen["n_space_group"].as_u64().unwrap() as usize
-        );
-        assert_eq!(sym.len(), frozen["n_operations"].as_u64().unwrap() as usize);
-        let index = frozen_index(&sym, frozen);
-        let maps = ints(&frozen["atom_maps"]["data"]);
+        assert_eq!(sym.n_space_group, 48, "{name}");
+        assert_eq!(sym.len(), kept, "{name}");
         let n_atoms = cell.fractional.len();
         let mut map = vec![0; n_atoms];
-        for (k, &j) in index.iter().enumerate() {
+        for k in 0..sym.len() {
             sym.atom_map(k, &mut map);
-            let want: Vec<usize> = maps[j * n_atoms..(j + 1) * n_atoms]
-                .iter()
-                .map(|&v| v as usize)
-                .collect();
-            assert_eq!(map, want, "{name} atom map {k}");
+            let mut seen = map.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n_atoms).collect::<Vec<_>>(), "{name} atom map {k}");
         }
-        // The permutation table in the frozen order, as int64 little-endian bytes.
+        // The first operation is the identity, and the permutations close under composition.
+        assert_eq!(*sym.rotation(0), Matrix3::<i32>::identity(), "{name}");
         let nodes: usize = cell.grid.iter().product();
-        let mut order = vec![0; sym.len()];
-        for (k, &j) in index.iter().enumerate() {
-            order[j] = k;
-        }
-        let mut bytes = Vec::with_capacity(8 * nodes * sym.len());
-        let mut perm = vec![0; nodes];
-        for &k in &order {
-            sym.permutation(k, &mut perm);
-            bytes.extend(perm.iter().flat_map(|&p| (p as i64).to_le_bytes()));
-        }
-        assert_eq!(
-            sha::Sha256::digest(&bytes),
-            frozen["permutations_sha256"].as_str().unwrap(),
-            "{name}"
-        );
+        let mut identity = vec![0; nodes];
+        sym.permutation(0, &mut identity);
+        assert_eq!(identity, (0..nodes).collect::<Vec<_>>(), "{name}");
+        closed_under_composition(&sym, nodes);
     }
 }
 
 #[test]
-fn the_frozen_harmonic_rotations() {
-    let body = reference("symmetry.json");
-    let al = &body["al"];
-    let (cell, sym) = (aluminum(), aluminum().symmetry());
-    let index = frozen_index(&sym, al);
-    let mut worst = 0f64;
-    for l in 0..=4usize {
-        let size = 2 * l + 1;
-        for (k, &j) in index.iter().enumerate() {
-            let want = matrix(&al["harmonic_rotations"][l.to_string()], j, size);
-            let got = sym.harmonic(k, l);
-            for (i, w) in want.iter().enumerate() {
-                worst = worst.max((got[(i / size, i % size)] - w).norm());
+fn the_harmonic_rotations_are_unitary_and_the_inversion_is_the_parity_of_l() {
+    for (name, cell) in [("al", aluminum()), ("si", silicon(10))] {
+        let sym = cell.symmetry();
+        let inversion = (0..sym.len()).find(|&k| *sym.rotation(k) == -Matrix3::<i32>::identity());
+        let mut worst = 0f64;
+        for l in 0..=4usize {
+            let size = 2 * l + 1;
+            for k in 0..sym.len() {
+                let d = sym.harmonic(k, l);
+                assert_eq!((d.nrows(), d.ncols()), (size, size));
+                let defect = (d * d.adjoint() - nalgebra::DMatrix::<Complex64>::identity(size, size))
+                    .iter()
+                    .map(|v| v.norm())
+                    .fold(0., f64::max);
+                worst = worst.max(defect);
+            }
+        }
+        println!("{name}: largest unitarity defect of T^L, L <= 4: {worst:.2e}");
+        assert!(worst < 1e-12, "{name}");
+        // Only the Al cell keeps the inversion about an atom; its table is (-1)^L.
+        if name == "al" {
+            let k = inversion.expect("fcc Al keeps the inversion");
+            for l in 0..=4usize {
+                let size = 2 * l + 1;
+                let sign = if l % 2 == 0 { 1. } else { -1. };
+                for i in 0..size {
+                    for j in 0..size {
+                        let want = if i == j { sign } else { 0. };
+                        assert!((sym.harmonic(k, l)[(i, j)] - Complex64::new(want, 0.)).norm() < 1e-12);
+                    }
+                }
             }
         }
     }
-    println!("Al fcc 48 operations, L <= 4: largest difference {worst:.2e}");
-    assert!(worst < T2);
-    // Si shares fcc's lattice: each of its operations picks an Al operation.
-    let si = &body["si"];
-    let sym = silicon(10).symmetry();
-    let pick = ints(&si["harmonic_rotations_are_fcc_operations"]);
-    let index = frozen_index(&sym, si);
-    let mut worst = 0f64;
-    for l in 0..=4usize {
-        let size = 2 * l + 1;
-        for (k, &j) in index.iter().enumerate() {
-            let want = matrix(
-                &al["harmonic_rotations"][l.to_string()],
-                pick[j] as usize,
-                size,
-            );
-            for (i, w) in want.iter().enumerate() {
-                worst = worst.max((sym.harmonic(k, l)[(i / size, i % size)] - w).norm());
-            }
-        }
-    }
-    println!("Si 24 operations, L <= 4: largest difference {worst:.2e}");
-    assert!(worst < T2);
-    drop(cell);
 }
 
 /// Cartesian operation of kept operation `k`.
@@ -148,67 +120,21 @@ fn orbits(mesh: &[f64], rotations: &[[i32; 9]]) -> Vec<usize> {
 }
 
 #[test]
-fn the_mesh_wedges_equal_the_frozen_representatives_weights_and_mapping() {
-    let body = reference("mesh_wedge.json");
+fn the_mesh_wedges_are_the_orbits_of_the_full_mesh() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    for name in [
-        "si_3x3x3",
-        "si_shifted_2x2x2",
-        "si_2x1x1",
-        "al_2x2x2",
-        "al_shifted_4x4x4",
+    for (name, size, gamma) in [
+        ("si_3x3x3", [3, 3, 3], true),
+        ("si_shifted_2x2x2", [2, 2, 2], false),
+        ("si_2x1x1", [2, 1, 1], true),
+        ("al_2x2x2", [2, 2, 2], true),
+        ("al_shifted_4x4x4", [4, 4, 4], false),
     ] {
-        let case = &body[name];
-        let size: Vec<usize> = ints(&case["size"]).iter().map(|&v| v as usize).collect();
-        let (size, gamma) = (
-            [size[0], size[1], size[2]],
-            case["gamma"].as_bool().unwrap(),
-        );
         let sym = wedge_cell(name)
             .symmetry()
             .keeping_mesh(size, gamma)
             .unwrap();
-        assert_eq!(
-            sym.len(),
-            case["n_operations_kept"].as_u64().unwrap() as usize,
-            "{name}"
-        );
         let wedge = sym.mesh(&ctx, size, gamma).unwrap();
-        let points: Vec<f64> = wedge.points.iter().flatten().copied().collect();
-        assert_eq!(
-            points,
-            reals(&case["reduced"]["data"]),
-            "{name} representatives"
-        );
-        assert_eq!(
-            wedge.weights,
-            reals(&case["weights"]["data"]),
-            "{name} weights"
-        );
-        let mapping: Vec<i64> = wedge.mapping.iter().map(|&v| v as i64).collect();
-        assert_eq!(
-            mapping,
-            ints(&case["mesh_wedge_mapping"]["data"]),
-            "{name} mapping"
-        );
-        assert_eq!(
-            wedge.full.iter().flatten().copied().collect::<Vec<_>>(),
-            reals(&case["mesh"]["data"]),
-            "{name} full mesh"
-        );
-        // Time reversal alone: no operation reaches the reduction.
-        let alone = mandacaru_core::periodic::spectrum::mesh(&ctx, size, gamma, &[], true).unwrap();
-        assert_eq!(
-            alone.points.iter().flatten().copied().collect::<Vec<_>>(),
-            reals(&case["time_reversal_only"]["points"]["data"]),
-            "{name}"
-        );
-        assert_eq!(
-            alone.weights,
-            reals(&case["time_reversal_only"]["weights"]["data"]),
-            "{name}"
-        );
-        // Independent: orbit sizes by brute force, weight x N_k = orbit size.
+        // Orbit sizes by brute force, weight x N_k = orbit size.
         let label = orbits(&points_of(&wedge.full), &sym.distinct_rotations());
         let mut sizes: Vec<usize> = (0..label.len())
             .filter(|&i| label[i] == i)
@@ -222,7 +148,15 @@ fn the_mesh_wedges_equal_the_frozen_representatives_weights_and_mapping() {
         sizes.sort();
         got.sort();
         assert_eq!(sizes, got, "{name} orbits");
+        assert_eq!(wedge.full.len(), size.iter().product::<usize>(), "{name}");
         assert!((wedge.weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
+        // Every point of the full mesh maps to a representative.
+        assert_eq!(wedge.mapping.len(), wedge.full.len(), "{name}");
+        assert!(wedge.mapping.iter().all(|&m| (m as usize) < wedge.points.len()));
+        // Time reversal alone never reduces below the wedge.
+        let alone = mandacaru_core::periodic::spectrum::mesh(&ctx, size, gamma, &[], true).unwrap();
+        assert!(alone.points.len() >= wedge.points.len(), "{name}");
+        assert!((alone.weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
         let generic = wedge
             .points
             .iter()
@@ -234,10 +168,6 @@ fn the_mesh_wedges_equal_the_frozen_representatives_weights_and_mapping() {
             wedge.points.len(),
             wedge.full.len()
         );
-        assert_eq!(
-            generic as u64,
-            case["check"]["n_k_with_k_ne_minus_k"].as_u64().unwrap()
-        );
         if ["si_3x3x3", "si_shifted_2x2x2", "al_shifted_4x4x4"].contains(&name) {
             assert!(generic > 0, "{name} must exercise k != -k");
         }
@@ -248,20 +178,11 @@ fn points_of(full: &[[f64; 3]]) -> Vec<f64> {
 }
 
 #[test]
-fn the_multipole_average_equals_the_frozen_crystal_and_is_a_projector() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5/si_crystal.json");
-    let frozen: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let channels: Vec<(usize, usize, i32)> = frozen["channel_labels"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            (
-                c[0].as_u64().unwrap() as usize,
-                c[1].as_u64().unwrap() as usize,
-                c[2].as_i64().unwrap() as i32,
-            )
+fn the_multipole_average_is_a_projector() {
+    // The compensation channels of two Si atoms: l <= 2, m = -l..l.
+    let channels: Vec<(usize, usize, i32)> = (0..2)
+        .flat_map(|atom| {
+            (0..=2usize).flat_map(move |l| (-(l as i32)..=l as i32).map(move |m| (atom, l, m)))
         })
         .collect();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
@@ -272,22 +193,14 @@ fn the_multipole_average_equals_the_frozen_crystal_and_is_a_projector() {
     assert_eq!(sym.len(), 24);
     let q = sym.qsym(&ctx, &channels).unwrap();
     let n = channels.len();
-    let want: Vec<Complex64> = frozen["qsym"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| Complex64::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
-        .collect();
-    let worst = q
-        .as_slice()
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).norm())
-        .fold(0., f64::max);
+    assert_eq!(n, 18);
     let m = nalgebra::DMatrix::from_row_slice(n, n, q.as_slice());
     let idempotent = (&m * &m - &m).iter().map(|v| v.norm()).fold(0., f64::max);
-    println!("qsym 18 x 18: difference to the frozen {worst:.2e} (T2), projector defect {idempotent:.1e}");
-    assert!(worst < T2 * 1e2 && idempotent < 1e-12);
+    println!("qsym 18 x 18: projector defect {idempotent:.1e}");
+    assert!(idempotent < 1e-12);
+    // The projector is Hermitian and not the identity (the group is not trivial).
+    assert!((&m - m.adjoint()).iter().all(|v| v.norm() < 1e-12));
+    assert!((&m - nalgebra::DMatrix::identity(n, n)).iter().any(|v| v.norm() > 0.1));
     // A trivial group is the identity and takes no rotation table.
     let single = Cell::new(
         [[5., 0., 0.], [0., 5.7, 0.], [0., 0., 6.1]],

@@ -161,7 +161,7 @@ does not start from them.
 | --- | --- |
 | Rigid sub-grid translation of the crystal (Rust, H2 chain, `grid_spacing` 0.25 and 0.15 A) | energy unchanged to 1e-9 Ha (Python: 3e-12 eV per cell) |
 | Grid refinement 0.3, 0.25, 0.2, 0.15 A (Rust) | energy decreases monotonically |
-| H chain, a = 2.0 A, (2,1,1) | -13.382786723 eV per cell, the exact ground state; the removed Python engine and the first native supercell gave -12.4222 on the point-sampled Hamiltonian (`test/migration/test_native_bloch.py` lists every moved pin) |
+| H chain, a = 2.0 A, (2,1,1) | -13.382786723 eV per cell, the exact ground state; the removed Python engine and the first native supercell gave -12.4222 on the point-sampled Hamiltonian |
 | Insulating H2 chain, a = 3.0 A, d = 0.74 A, (1,1,1) and (2,1,1) | -29.101976 and -27.979588 eV per cell (point-sampled: -29.315 and -28.142) |
 | VQE against exact diagonalization, H chain (2,1,1), 4 qubits | equal to 1e-8 eV |
 | VASQA and VALSQA, seeds 0-4, H chain (2,1,1) and (3,1,1) | every run at the exact ground state (1e-8 eV); (4,1,1), fermionic pool: -12.382599787 eV per cell, spread 1e-15 eV |

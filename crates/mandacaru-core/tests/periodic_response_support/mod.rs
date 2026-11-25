@@ -1,19 +1,32 @@
 //! Shared by the `periodic_response*` tests: a snapshot that carries its own `setup` block (the
-//! frozen sidecar of a force case turned into the block, or a snapshot the Python setup wrote with
-//! the block and the symmetry operations of a reduced mesh), solved with the oracle's options.
+//! crystal the Rust setup builds in the test, saved and read back as JSON), solved at the SCF
+//! tolerances of a derivative gate, and the pair of one crystal on the whole mesh and on the mesh
+//! its space group reduces.
 #![allow(dead_code)]
 
-use crate::periodic_gradient_crystals_support::{paw_root, root, setup_block, snapshot_of};
+use crate::periodic_gradient_crystals_support::{spec_of, support};
 use mandacaru_core::{
     periodic::{
         screened_exchange::ExxDivTreatment, spectrum::Smearing, Crystal, Options, PeriodicResult,
     },
     Context,
 };
-use serde_json::Value;
-use std::path::PathBuf;
+use nalgebra::{Matrix3, Vector3};
+use serde_json::{json, Value};
 
-/// A frozen force case: its manifest and its snapshot with the `setup` block of the sidecar.
+/// The tolerances of the SCFs a force or a stress is read from.
+pub fn scf_options() -> Value {
+    json!({
+        "max_iterations": 200,
+        "tolerance": 1e-11,
+        "density_tolerance": 1e-9,
+        "width_ha": 0.001,
+        "mixing": 0.25,
+        "history": 7,
+    })
+}
+
+/// A force case: the options of its SCF and the snapshot of its crystal with the `setup` block.
 pub struct ForceCase {
     pub manifest: Value,
     pub snapshot: Value,
@@ -21,16 +34,16 @@ pub struct ForceCase {
 
 impl ForceCase {
     pub fn load(case: &str) -> Self {
-        let text = std::fs::read_to_string(root().join(format!("{case}.json")))
-            .unwrap_or_else(|e| panic!("{case}.json: {e}"));
-        let manifest: Value = serde_json::from_str(&text).unwrap();
-        let mut snapshot = snapshot_of(case, &manifest);
-        snapshot["setup"] = setup_block(&manifest);
-        Self { manifest, snapshot }
+        let ctx = Context::new(Some(1), 1 << 30).unwrap();
+        let crystal = spec_of(case).crystal(&ctx);
+        Self {
+            manifest: json!({"scf": scf_options()}),
+            snapshot: support::snapshot_json(&crystal),
+        }
     }
 }
 
-/// The SCF options of a manifest's `scf` object (the oracle's tolerances).
+/// The SCF options of a manifest's `scf` object.
 pub fn options_of(scf: &Value) -> Options {
     let exxdiv = match scf["exxdiv_treatment"].as_str() {
         Some(name) => ExxDivTreatment::parse(name).unwrap(),
@@ -71,17 +84,12 @@ pub fn solve_at(
         options.density_tolerance = density;
     }
     let result = crystal.solve(&options).unwrap();
-    assert!(result.converged, "the oracle SCF must converge");
+    assert!(result.converged, "the SCF must converge");
     (crystal, result)
 }
 
-pub fn symmetry_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/periodic_symmetry")
-}
-
-/// A crystal written twice by the setup (`periodic_freeze_symmetry.rs`): the whole mesh
-/// and the mesh reduced by its space group, both with their `setup` block.
+/// A crystal built twice by the setup: the whole mesh and the mesh reduced by its space group,
+/// both with their `setup` block.
 pub struct Pair {
     pub manifest: Value,
     pub full: Value,
@@ -89,26 +97,65 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// `al_prim` (fcc Al), `si111` and `si110` (diamond Si with the second atom displaced along
+    /// the cubic [111] or [110] axis, which keeps a subgroup of the cell's operations).
     pub fn load(case: &str) -> Self {
-        let read = |name: String| -> Value {
-            let path = symmetry_root().join(name);
-            serde_json::from_str(
-                &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}")),
-            )
-            .unwrap()
-        };
-        let snapshot = |kind: &str| {
-            let mut value = read(format!("{case}.{kind}.snapshot.json"));
-            for d in value["sites"]["datasets"].as_array_mut().unwrap() {
-                let relative = d["file"].as_str().unwrap().to_string();
-                d["file"] = Value::String(paw_root().join(relative).to_str().unwrap().into());
-            }
-            value
-        };
+        let ctx = Context::new(Some(1), 1 << 30).unwrap();
+        let spec = Self::spec(case);
+        let build = |spec: &support::Spec| support::snapshot_json(&spec.crystal(&ctx));
         Self {
-            manifest: read(format!("{case}.json")),
-            full: snapshot("full"),
-            reduced: snapshot("reduced"),
+            manifest: json!({"scf": scf_options()}),
+            full: build(&support::Spec {
+                reduce: false,
+                ..spec.clone()
+            }),
+            reduced: build(&support::Spec {
+                reduce: true,
+                ..spec
+            }),
+        }
+    }
+
+    /// The snapshot of the reduced mesh alone.
+    pub fn reduced(case: &str) -> Value {
+        let ctx = Context::new(Some(1), 1 << 30).unwrap();
+        let spec = support::Spec {
+            reduce: true,
+            ..Self::spec(case)
+        };
+        support::snapshot_json(&spec.crystal(&ctx))
+    }
+
+    fn spec(case: &str) -> support::Spec {
+        match case {
+            "al_prim" => {
+                let mut al = support::silicon();
+                al.symbols = vec!["Al"];
+                al.fractional = vec![[0.; 3]];
+                al.moments = vec![0.];
+                let a = 4.05 / 0.529177210903 / 2.;
+                al.lattice = Matrix3::from_columns(&[
+                    Vector3::new(0., a, a),
+                    Vector3::new(a, 0., a),
+                    Vector3::new(a, a, 0.),
+                ]);
+                al.grid = [8, 8, 8];
+                al
+            }
+            "si111" | "si110" => {
+                let mut si = support::silicon();
+                let direction = if case == "si111" {
+                    Vector3::new(1., 1., 1.) / 3f64.sqrt()
+                } else {
+                    Vector3::new(1., 1., 0.) / 2f64.sqrt()
+                };
+                let shift = si.lattice.try_inverse().unwrap() * (0.25 * direction);
+                for k in 0..3 {
+                    si.fractional[1][k] += shift[k];
+                }
+                si
+            }
+            other => panic!("no symmetry pair named {other}"),
         }
     }
 }

@@ -114,7 +114,6 @@ path = "build_hooks/native.py"
 [tool.hatch.build.targets.sdist]
 # Traverse only source inputs; local Cargo caches and scratch trees can be large.
 only-include = ["src/mandacaru", "crates", "build_hooks", "Cargo.toml", "Cargo.lock",
-                "pyproject.toml", "README.md", "LICENSE",
-                "test/migration/reference/h2_hamiltonian.json", "test/migration/phase5/si_crystal.json"]
+                "pyproject.toml", "README.md", "LICENSE"]
 exclude = ["**/target/**", "**/build/**", "**/__pycache__/**",
            "**/*.dylib", "**/*.dll", "**/*.so"]

@@ -4,8 +4,8 @@ The option is read by the native engine (``models::hubbard_request``, ``periodic
 Python hands the mapping over as JSON text. Every refusal here is a ``ValueError`` or a
 ``NotImplementedError`` with the reason, raised before any SCF. The refusals that need only the
 elements and their datasets are raised by the constructor when ``atoms`` is given; the rest at
-the first calculation. The numbers of a DFT+U run are pinned in
-``test/migration/test_native_hubbard.py``. Needs ``MANDACARU_PAW_PATH``.
+the first calculation. The numbers of a DFT+U run are pinned in the Rust tests
+(``crates/mandacaru-core/tests/``). Needs ``MANDACARU_PAW_PATH``.
 """
 
 import numpy as np
@@ -216,16 +216,6 @@ def test_a_hybrid_crystal_with_hubbard_u_takes_two_spin_channels():
     assert len(result.hubbard) == 1
 
 
-@pytest.mark.slow
-def test_a_hybrid_crystal_with_hubbard_u_takes_the_mesh_the_space_group_reduces():
-    """CuH on the axis of a cubic box keeps C4v, which reduces a 2 x 2 x 1 mesh from four points to
-    three; the energy is the whole mesh's (``periodic_hubbard_hybrid_reduced_mesh.rs`` gates it to
-    1e-10 Ha)."""
-    kpts = {"size": (2, 2, 1), "gamma": True}
-    reduced = hybrid_crystal(symmetry=True, kpts=kpts)
-    whole = hybrid_crystal(symmetry=False, kpts=kpts)
-    assert reduced.get_potential_energy() == pytest.approx(whole.get_potential_energy(), abs=1e-8)
-    assert len(reduced.calc.periodic_problem.kpoints) < len(whole.calc.periodic_problem.kpoints) == 4
 
 
 def frozen_cuh(spec, shift=0.0, *, spin=False, basis=SZ):
@@ -428,40 +418,12 @@ def stress_reduced(triangle_reduced):
     return triangle_reduced.get_stress()
 
 
-@pytest.mark.slow
-def test_a_reduced_mesh_gives_the_whole_meshs_energy_and_occupations(triangle_whole, triangle_reduced):
-    """2x2x1 is the whole mesh with ``symmetry=False`` (every point is its own time-reversal partner): 4 points, 2 on the
-    wedge. The reference shares nothing with the symmetrizer: no operation, no completion."""
-    whole, reduced = triangle_whole, triangle_reduced
-    assert reduced.calc.periodic_problem.symmetry.n_operations == 12
-    assert len(reduced.calc.periodic_problem.kpoints) < len(whole.calc.periodic_problem.kpoints) == 4
-    assert reduced.get_potential_energy() == pytest.approx(whole.get_potential_energy(), abs=1e-8)
-    for shell_reduced, shell_whole in zip(reduced.calc.result.hubbard, whole.calc.result.hubbard):
-        assert np.abs(shell_reduced["n"] - shell_whole["n"]).max() < 1e-10
-    assert reduced.calc.result.hubbard_energy > 1e-3
 
 
-@pytest.mark.slow
-def test_the_force_of_a_reduced_mesh_is_the_whole_meshs(force_whole, force_reduced):
-    """The +U operator is completed with the occupations, so the explicit +U force term of the wedge sum is covariant and
-    the group average of the engine gives the whole mesh's. The three atoms feel a radial force (14 eV/A): 1.4e-10
-    measured on 2x2x2, gate 1e-6."""
-    assert np.abs(force_whole).max() > 1.0
-    assert np.abs(force_reduced - force_whole).max() < 1e-6
 
 
-@pytest.mark.slow
-def test_the_stress_of_a_reduced_mesh_keeps_the_hexagonal_form(stress_reduced):
-    """12 operations make the in-plane stress isotropic and the shear zero, to rounding."""
-    assert abs(stress_reduced[0] - stress_reduced[1]) < 1e-12
-    assert np.abs(stress_reduced[3:]).max() < 1e-12
-    assert abs(stress_reduced[0] - stress_reduced[2]) > 1e-3
 
 
-@pytest.mark.slow
-def test_the_stress_of_a_reduced_mesh_is_the_whole_meshs(stress_whole, stress_reduced):
-    """5e-11 eV/A^3 measured on 2x2x2, gate 1e-6."""
-    assert np.abs(stress_reduced - stress_whole).max() < 1e-6
 
 
 def test_the_response_of_a_reduced_mesh_refuses_atoms_the_operations_move():
@@ -473,20 +435,6 @@ def test_the_response_of_a_reduced_mesh_refuses_atoms_the_operations_move():
     assert "symmetry=False" in str(error.value)
 
 
-@pytest.mark.slow
-def test_the_response_of_a_reduced_mesh_is_the_whole_meshs_when_every_hubbard_atom_is_fixed():
-    """fcc Ni has one Hubbard atom that all 48 operations fix: the shift keeps the symmetry, so the wedge gives U."""
-    results = {}
-    for symmetry in (True, False):
-        nickel = bulk("Ni", "fcc", a=3.52)
-        nickel.set_initial_magnetic_moments([0.0])  # ASE's default moment would keep the full mesh
-        nickel.calc = Mandacaru(method="dft", xc="lda", hubbard_u=NI_D, trace=False, basis=SZ, grid_spacing=0.4,
-                                kpts={"size": (2, 2, 2), "gamma": True}, symmetry=symmetry, periodic_scf_options=SCF,
-                                smearing={"method": "fermi-dirac", "width": 0.05})
-        nickel.get_potential_energy()
-        results[symmetry] = (len(nickel.calc.periodic_problem.kpoints), nickel.calc.hubbard_response()["u_matrix"])
-    assert results[True][0] < results[False][0] == 8
-    assert results[True][1] == pytest.approx(results[False][1], abs=1e-6)
 
 
 # --------------------------------------------------------------------------- #

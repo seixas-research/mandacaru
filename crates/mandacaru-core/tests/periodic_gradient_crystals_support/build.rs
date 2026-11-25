@@ -1,73 +1,21 @@
-//! Building the Rust setup of a frozen case from its manifest and the dataset files: the basis of
-//! the sidecar as shells, the raw projectors of every atom, and the block-diagonal `q` and
-//! `D_ion` in the raw projector basis.
+//! Building the derivative inputs of a case from the dataset files: the raw projectors of every
+//! atom, and the block-diagonal `q` and `D_ion` in the raw projector basis.
 #![allow(dead_code)]
 
 use mandacaru_core::{
     paw::record::PawDataset,
     periodic::setup::{
         pulay::Matrix,
-        shells::{Radial, Shell, Shells},
+        shells::Radial,
         spheres::Projector,
     },
     Context,
 };
 use num_complex::Complex64;
-use serde_json::Value;
 use std::sync::Arc;
 
-use super::reals;
-
-/// The basis of the sidecar as shells (one per atom and table) and the atom of each function.
-pub fn basis(ctx: &Context, setup: &Value) -> (Shells, Vec<usize>) {
-    let tables: Vec<(usize, Arc<Radial>)> = setup["basis_radial_tables"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t["l"].as_u64().unwrap() as usize,
-                Arc::new(
-                    Radial::new(ctx, &reals(&t["r"]["re"]), &reals(&t["values"]["re"]), None)
-                        .unwrap(),
-                ),
-            )
-        })
-        .collect();
-    let mut shells: Vec<Shell> = Vec::new();
-    let mut owner = Vec::new();
-    for (row, f) in setup["basis_functions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        let (table, m) = (
-            f["table"].as_u64().unwrap() as usize,
-            f["m"].as_i64().unwrap() as i32,
-        );
-        let c = reals(&f["center_bohr"]);
-        let center = [c[0], c[1], c[2]];
-        owner.push(f["atom"].as_u64().unwrap() as usize);
-        match shells.last_mut() {
-            Some(s) if s.center == center && Arc::ptr_eq(&s.radial, &tables[table].1) => {
-                s.ms.push(m);
-                s.rows.push(row);
-            }
-            _ => shells.push(Shell {
-                center,
-                l: tables[table].0,
-                ms: vec![m],
-                rows: vec![row],
-                radial: tables[table].1.clone(),
-            }),
-        }
-    }
-    (Shells::new(shells).unwrap(), owner)
-}
-
-/// The raw projectors of one atom, in the order of the Python crystal (`l`, then `m`, then the
-/// radial index).
+/// The raw projectors of one atom, in the order of the crystal (`l`, then `m`, then the radial
+/// index).
 pub fn projector_list(ctx: &Context, ds: &PawDataset, center: [f64; 3]) -> Vec<Projector> {
     let mut out = Vec::new();
     for (&l, channel) in &ds.channels {

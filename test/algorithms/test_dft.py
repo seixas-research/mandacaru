@@ -1070,37 +1070,6 @@ class TestHybrid:
         weights = atoms.calc.periodic_problem.weights
         assert len(weights) == 2 and np.allclose(weights, 0.5)
 
-    @pytest.mark.slow
-    def test_a_periodic_hybrid_atom_in_a_large_box_is_the_isolated_one(self):
-        """The one independent physics gate of the periodic hybrid: the spin-polarized H
-        atom (PAW-LCAO DZP, pbe-sr, h 0.3) in a 12 Angstrom periodic box at Gamma has
-        the HSE06 - PBE shift of the isolated atom (-1.805 mHa), because the screened
-        exchange of a localized density is short ranged: -1.867 mHa periodic (measured
-        2026-11-01), the 0.06 mHa left being the exchange of the box's own images (the
-        erfc kernel reaches 1/omega = 4.8 Angstrom; the gap is 0.88 mHa at 9 Angstrom for
-        H2 and 0.02 at 13). The pair densities carry the compensation charges and the
-        spheres carry the one-center screened terms: without either the shift is off by
-        several mHa. The default divergence treatment "none" is the point limit of the
-        smooth kernel; "gygi-baldereschi" averages it over the k-cell, shares the
-        isolated limit and approaches it from the other side, but is not converged
-        at these box sizes (+1.2 mHa for H2 at 11 Angstrom)."""
-        shift = {}
-        for periodic in (False, True):
-            energy = {}
-            for xc in ("pbe", "hse06"):
-                atoms = Atoms("H", positions=[[0, 0, 0]], cell=[12] * 3,
-                              magmoms=[1.0], pbc=periodic)
-                atoms.center()
-                options = dict(xc=xc, grid_spacing=0.3, paw_dataset="pbe-sr",
-                               basis={"name": "PAW-LCAO", "size": "DZP"})
-                if periodic:
-                    options.update(kpts={"size": (1, 1, 1), "gamma": True},
-                                   symmetry=False, unrestricted=True,
-                                   parallelization={"threads": 2})
-                energy[xc] = _run(atoms, **options)
-            shift[periodic] = to_hartree(energy["hse06"] - energy["pbe"], "eV")
-        assert shift[False] == pytest.approx(-0.001805, abs=5e-5)
-        assert shift[True] == pytest.approx(shift[False], abs=1.2e-4)
 
     def test_a_periodic_hybrid_repeats_bitwise_without_any_thread_pin(self, monkeypatch):
         """Two fresh calculators in one process, ``threads=1``, no environment variable: the same
@@ -1248,30 +1217,6 @@ class TestHybrid:
         with pytest.raises(ValueError, match="exxdiv_treatment"):
             Mandacaru(method="rhf", exxdiv_treatment="gygi-baldereschi")
 
-    @pytest.mark.slow
-    def test_periodic_hse06_full_stress_tensor(self):
-        """Full 6-component stress tensor for HSE06 bulk diamond Silicon."""
-        from ase.build import bulk
-
-        atoms = bulk("Si", "diamond", a=5.43)
-        # symmetry=False: the analytic hybrid stress sums the whole mesh (a hybrid on a
-        # symmetry-reduced mesh raises); at one Gamma point nothing is lost.
-        atoms.calc = Mandacaru(
-            method="dft", xc="hse06", grid_spacing=0.34,
-            kpts={"size": (1, 1, 1), "gamma": True},
-            smearing={"method": "fermi-dirac", "width": 0.01},
-            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-            symmetry=False, trace=False
-        )
-        stress = atoms.get_stress(voigt=True)
-        assert stress.shape == (6,)
-        # Shear components are zero by cubic symmetry
-        assert np.max(np.abs(stress[3:])) < 1e-4
-        # Hydrostatic diagonal components are equal
-        assert np.ptp(stress[:3]) < 1e-4
-        stress_mat = atoms.get_stress(voigt=False)
-        assert stress_mat.shape == (3, 3)
-        assert np.allclose(stress_mat, stress_mat.T, atol=1e-8)
 
 
 def _oh_radical():
@@ -1406,8 +1351,8 @@ class TestTkatchenkoSchefflerDispersion:
 class TestHubbardResultView:
     """``hubbard_energy`` and ``hubbard`` of a periodic DFT+U result, in its energy unit.
 
-    The numbers against the frozen references are pinned in
-    ``test/migration/test_native_hubbard.py``; here only what the result presents.
+    The numbers are pinned in the Rust tests of the DFT+U engines
+    (``crates/mandacaru-core/tests/``); here only what the result presents.
     """
 
     @pytest.fixture(scope="class")

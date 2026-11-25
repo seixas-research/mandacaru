@@ -1,7 +1,8 @@
 //! The compensation charges in the periodic screened exact exchange (W-E4P / P1), on the Si, Al,
-//! H2 and spinor Si fixtures of `test/migration/phase5` made hybrids on a whole mesh: the
-//! unit-charge sum rule, the independent direct Fourier sum, Hermiticity and positivity, and the
-//! old operator reproduced bit for bit when no compensation is attached.
+//! H2 and spinor Si fixture crystals (`setup_support::fixture_spec`) made hybrids on a whole mesh:
+//! the unit-charge sum rule, the independent direct Fourier sum, Hermiticity and positivity, and
+//! the per-point operator equal to the whole operator bit for bit when no compensation is
+//! attached.
 //!
 //! The states are the occupied generalized eigenvectors of each point's fixed Hamiltonian
 //! (a mechanics state, not an SCF one). Needs `MANDACARU_PAW_PATH` for the compensation radii.
@@ -169,47 +170,14 @@ fn k_is_hermitian_and_positive_semidefinite() {
 }
 
 #[test]
-fn without_compensation_the_old_operator_is_reproduced_bit_for_bit() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/periodic/exchange_pseudo_pair.json");
-    let frozen: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    for case in frozen["cases"].as_array().unwrap() {
-        let name = case["fixture"].as_str().unwrap();
-        let gamma = case["gamma"].as_bool().unwrap();
+fn without_compensation_the_per_point_operator_is_the_whole_operator_bit_for_bit() {
+    for (name, gamma, occupied) in CASES {
         let ctx = Context::new(Some(1), 512 << 20).unwrap();
         let c = hybrid(&ctx, name, gamma);
-        let m = case["m"].as_u64().unwrap() as usize;
-        let d: Vec<Matrix> = case["densities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| from_bits(m, m, v))
-            .collect();
+        let d = densities(&c, occupied);
         for (label, exxdiv) in [("none", ExxDivTreatment::None), ("gb", GB)] {
-            let want = &case[label];
             let with =
                 exchange_operators_with(&c, &d, Screening::of(&c).unwrap(), exxdiv, None).unwrap();
-            let (ops, energy) = (&with.operators, with.energy);
-            assert_eq!(
-                energy.to_bits(),
-                want["energy"].as_u64().unwrap(),
-                "{name} {label} energy"
-            );
-            for (k, (op, frozen)) in ops
-                .iter()
-                .zip(want["operators"].as_array().unwrap())
-                .enumerate()
-            {
-                let frozen = from_bits(m, m, frozen);
-                assert!(
-                    op.iter()
-                        .zip(frozen.iter())
-                        .all(|(a, b)| a.re.to_bits() == b.re.to_bits()
-                            && a.im.to_bits() == b.im.to_bits()),
-                    "{name} {label} K[{k}]"
-                );
-            }
             let mut at = 0;
             for spin in 0..c.spins {
                 for point in &c.points {
@@ -223,10 +191,10 @@ fn without_compensation_the_old_operator_is_reproduced_bit_for_bit() {
                         None,
                     )
                     .unwrap();
-                    let frozen = from_bits(m, m, &want["at_k"][at]);
+                    let whole = &with.operators[at];
                     assert!(
                         got.iter()
-                            .zip(frozen.iter())
+                            .zip(whole.iter())
                             .all(|(a, b)| a.re.to_bits() == b.re.to_bits()
                                 && a.im.to_bits() == b.im.to_bits()),
                         "{name} {label} at_k {at}"
@@ -235,6 +203,5 @@ fn without_compensation_the_old_operator_is_reproduced_bit_for_bit() {
                 }
             }
         }
-        println!("{name}: grid-pair operator and energy bit for bit with the frozen pre-augmentation numbers");
     }
 }

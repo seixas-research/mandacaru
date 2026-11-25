@@ -11,8 +11,6 @@ properties of the ``A sin(Br)/r`` form with ``Br_c`` kept inside ``(0, pi)``,
 and both are checked directly.
 """
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -171,76 +169,3 @@ class TestThePartialCoreDensity:
         assert "never exceeds" in details["reason"]
 
 
-@pytest.mark.slow
-class TestInTheGenerators:
-    """What the correction changes about a PAW-LCAO dataset, end to end."""
-
-    @pytest.fixture(scope="class")
-    def oxygen(self):
-        from mandacaru.pseudopotentials.paw import generate_paw
-
-        with_nlcc = generate_paw("O", points=4000, r_max=20.0)
-        without = generate_paw("O", points=4000, r_max=20.0, nlcc=False)
-        return with_nlcc, without
-
-    def test_it_is_on_by_default_and_recorded(self, oxygen):
-        with_nlcc, without = oxygen
-        assert with_nlcc.nlcc["applied"] and not without.nlcc["applied"]
-        assert with_nlcc.nlcc["r_nlcc"] > 0.0
-
-    def test_the_partial_core_holds_less_than_the_true_core(self, oxygen):
-        record = oxygen[0].nlcc
-        assert 0.0 < record["partial_core_electrons"] < record["core_electrons"]
-        assert record["core_electrons"] == pytest.approx(2.0, abs=1e-9)
-
-    def test_it_changes_the_ionic_local_potential(self, oxygen):
-        """The correction acts in the unscreening; if it did not move
-        v_local it would not be doing anything (oxygen's smooth core is
-        small, 7e-5 electrons, and moves it by ~1e-5 Ha)."""
-        with_nlcc, without = oxygen
-        assert np.max(np.abs(with_nlcc.v_local - without.v_local)) > 1e-6
-
-    def test_switching_it_off_reproduces_the_uncorrected_potential(self, oxygen):
-        from mandacaru.pseudopotentials.paw import generate_paw
-
-        again = generate_paw("O", points=4000, r_max=20.0, nlcc=False)
-        assert np.array_equal(again.v_local, oxygen[1].v_local)
-
-    def test_hydrogen_has_no_core_to_correct(self):
-        from mandacaru.pseudopotentials.paw import generate_paw
-
-        pp = generate_paw("H", points=3000, r_max=20.0)
-        assert not pp.nlcc["applied"]
-        assert "no core" in pp.nlcc["reason"]
-
-
-REFERENCE = (Path(__file__).resolve().parents[1] / "migration" / "reference"
-             / "paw" / "core_correction.npz")
-
-
-class TestFrozenPythonOutputs:
-    """The Rust routines reproduce what the Python ones gave on the shipped
-    lda-sr core and valence densities (``test/migration/reference/paw``)."""
-
-    @pytest.mark.parametrize("symbol", ["H", "C", "O", "Si", "Cu"])
-    def test_the_crossover_and_the_partial_core(self, symbol):
-        frozen = np.load(REFERENCE)
-        r, core = frozen[f"{symbol}_r"], frozen[f"{symbol}_core"]
-        valence = frozen[f"{symbol}_valence"]
-        for tag, ratio in (("crossover", 1.0), ("crossover2", 2.0)):
-            expected = frozen[f"out_{symbol}_{tag}"][0]
-            radius = crossover_radius(r, core, valence, ratio)
-            if np.isnan(expected):
-                assert radius is None
-            else:
-                assert radius == pytest.approx(expected, rel=1e-12)
-        for tag, options in (("auto", {}), ("ratio2", {"ratio": 2.0}),
-                             ("fixed", {"r_nlcc": 0.9})):
-            if f"out_{symbol}_{tag}_error" in frozen.files:
-                with pytest.raises(ValueError):
-                    partial_core_density(r, core, valence, **options)
-                continue
-            density, _details = partial_core_density(r, core, valence, **options)
-            reference = frozen[f"out_{symbol}_{tag}_rho"]
-            assert np.abs(density - reference).max() <= 1e-12 * max(
-                np.abs(reference).max(), 1e-300)

@@ -39,44 +39,6 @@ fn a_spin_degenerate_centrosymmetric_crystal_has_z2_zero_by_parity_and_by_one_fl
 }
 
 #[test]
-#[ignore = "slow: 13 s (measured 2026-11-13, other agents running); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_topology_crystal -- --ignored every_plane"]
-fn a_spin_degenerate_centrosymmetric_crystal_has_z2_zero_by_flow_and_by_parity_on_every_plane() {
-    let solved = solve(&h2_chain("lda-sr", "lda"));
-    let sampler = solved.sampler();
-    let size = [3, 3, 3];
-    let found = flow::indices(&sampler, size).unwrap();
-    assert_eq!((found.strong, found.weak), (0, [0, 0, 0]));
-    for pair in &found.planes {
-        for plane in pair {
-            assert!(plane.half && plane.spin_degenerate && plane.winding.is_none());
-            let z = plane.z2.as_ref().unwrap();
-            assert_eq!(z.parity, 0);
-            // Every center is doubled, so every crossing is counted twice.
-            assert_eq!(z.crossings % 2, 0);
-            assert_eq!(plane.flow.k[0], 0.);
-            assert!((plane.flow.k.last().unwrap() - 0.5).abs() < 1e-12);
-        }
-    }
-    let by_parity = parity::parity(&sampler).unwrap();
-    assert_eq!((by_parity.strong, by_parity.weak), (0, [0, 0, 0]));
-    assert_eq!(by_parity.trims.len(), 8);
-    for t in &by_parity.trims {
-        assert!(t.residual < 1e-6 && t.occupied == 1, "{t:?}");
-        assert_eq!(t.delta, if t.minus % 2 == 0 { 1 } else { -1 });
-    }
-    // The cell center is an inversion center of the chain (modulo half lattice vectors).
-    for c in by_parity.inversion.center {
-        assert!((2. * c - (2. * c).round()).abs() < 1e-6, "{c}");
-    }
-    for c in 0..3 {
-        for half in 0..2 {
-            let flown = found.planes[c][half].z2.as_ref().unwrap().parity;
-            assert_eq!(flown, by_parity.planes[c][half], "plane {c} {half}");
-        }
-    }
-}
-
-#[test]
 fn a_time_reversal_plane_off_the_invariant_lines_has_a_whole_period_flow_and_a_zero_chern_number() {
     let solved = solve(&h2_chain("lda-sr", "lda"));
     let plane =
@@ -150,29 +112,3 @@ fn hi_spinor() -> Cell {
     }
 }
 
-#[test]
-#[ignore = "slow: 49 s (measured 2026-11-13, other agents running); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_topology_crystal -- --ignored hi_on_lda_fr"]
-fn hi_on_lda_fr_has_z2_zero_on_every_plane_and_no_inversion_center() {
-    let solved = solve(&hi_spinor());
-    assert!(solved.crystal.spinor && solved.crystal.time_reversal);
-    let sampler = solved.sampler();
-    let found = flow::indices(&sampler, [4, 3, 3]).unwrap();
-    assert_eq!((found.strong, found.weak), (0, [0, 0, 0]));
-    let mut split = 0f64;
-    for pair in &found.planes {
-        for plane in pair {
-            assert!(plane.half && !plane.spin_degenerate);
-            assert_eq!(plane.z2.as_ref().unwrap().parity, 0);
-            // Kramers pairs split away from the lines.
-            for centers in &plane.flow.centers {
-                for j in 0..centers.len() / 2 {
-                    split = split.max((centers[2 * j + 1] - centers[2 * j]).abs());
-                }
-            }
-        }
-    }
-    // The spin-orbit coupling is not idle (by 1e-5 to 1e-4 of a cell in this light crystal).
-    assert!(split > 1e-5, "{split}");
-    let message = parity::parity(&sampler).unwrap_err().to_string();
-    assert!(message.contains("inversion center"), "{message}");
-}

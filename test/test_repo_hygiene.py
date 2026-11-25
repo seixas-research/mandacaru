@@ -172,26 +172,67 @@ def test_no_file_names_another_code():
         "scheme by what it does (CLAUDE.md hard rule).")
 
 
-def test_no_rust_test_exceeds_ten_minutes():
-    """No Rust test may carry a recorded runtime >= 600 s (10 minutes)."""
-    ignore_re = re.compile(r'#\[ignore\s*=\s*"([^"]+)"\]')
-    time_re = re.compile(r"(\d+(?:\.\d+)?)\s*s\b")
-    offenders = []
-    crates_dir = os.path.join(REPO, "crates")
-    for dirpath, _dirs, names in os.walk(crates_dir):
-        for name in names:
+#: The ceiling no test may reach, in seconds (the 10-minute rule; ``conftest.HARD_LIMIT_S``
+#: enforces it on the Python side at run time).
+CEILING_S = 600.0
+
+#: An ``#[ignore ...]`` attribute that starts a line, with its optional reason string (which
+#: may span lines and hold escaped quotes).
+_IGNORE_START = re.compile(r"^[ \t]*#\[ignore\b", re.MULTILINE)
+_IGNORE_FULL = re.compile(
+    r'^[ \t]*#\[ignore\b\s*(?:=\s*"((?:[^"\\]|\\.)*)")?\s*\]', re.MULTILINE | re.DOTALL)
+#: A recorded runtime: a digit-written number and a unit (``25 s``, ``~15 min``, ``about 1.5
+#: hours``).  Spelled-out amounts ("two minutes", "several minutes") are not a recorded time.
+_RECORDED_TIME = re.compile(
+    r"(?<![\w.^,])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|min|mins|minutes?|h|hr|hrs|hours?)\b")
+_UNIT_SECONDS = {"s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
+                 "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+                 "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0}
+
+
+def recorded_seconds(reason: str) -> list[float]:
+    """Every runtime a reason string records, in seconds (minutes and hours converted)."""
+    return [float(number.replace(",", "")) * _UNIT_SECONDS[unit]
+            for number, unit in _RECORDED_TIME.findall(reason)]
+
+
+def _rust_ignores():
+    """``(file, line, reason or None, understood)`` of every ``#[ignore ...]`` under ``crates/``."""
+    found = []
+    for dirpath, _dirs, names in os.walk(os.path.join(REPO, "crates")):
+        for name in sorted(names):
             if not name.endswith(".rs"):
                 continue
             path = os.path.join(dirpath, name)
             with open(path, encoding="utf-8", errors="ignore") as fh:
                 text = fh.read()
-            for match in ignore_re.finditer(text):
-                tm = time_re.search(match.group(1))
-                if tm and float(tm.group(1)) >= 600.0:
-                    offenders.append(
-                        f"{os.path.relpath(path, REPO)}: {tm.group(1)}s"
-                    )
+            understood = {m.start(): m for m in _IGNORE_FULL.finditer(text)}
+            for start in _IGNORE_START.finditer(text):
+                line = text.count("\n", 0, start.start()) + 1
+                match = understood.get(start.start())
+                found.append((os.path.relpath(path, REPO), line,
+                              match.group(1) if match else None, match is not None))
+    return found
+
+
+def test_the_recorded_time_parser_reads_seconds_minutes_and_hours():
+    assert recorded_seconds("slow: 91 s (measured 2026-11-22)") == [91.0]
+    assert recorded_seconds("slow (~15 min); run: cargo test") == [900.0]
+    assert recorded_seconds("slow: about 12 minutes of SCF") == [720.0]
+    assert recorded_seconds("takes about 10 minutes") == [600.0]
+    assert recorded_seconds("slow: 1.5 hours") == [5400.0]
+    assert recorded_seconds("slow: 2 h") == [7200.0]
+    assert recorded_seconds("slow: 1,500 s") == [1500.0]
+    assert recorded_seconds("slow: 4^3 meshes, h=0.25 ws spacing, two minutes") == []
+
+
+def test_no_rust_test_exceeds_ten_minutes():
+    """No Rust test may carry a recorded runtime >= 600 s (10 minutes), whether the reason
+    writes it in seconds, minutes or hours, on one line or several."""
+    offenders = [f"{path}:{line}: {max(recorded_seconds(reason)):.0f} s"
+                 for path, line, reason, _ok in _rust_ignores()
+                 if reason and recorded_seconds(reason)
+                 and max(recorded_seconds(reason)) >= CEILING_S]
     assert not offenders, (
-        f"Rust tests exceeding the 10-minute (600 s) ceiling: {offenders}. "
-        "Delete or shrink them (dev_plan/REFACTOR.md Phase P0)."
-    )
+        f"Rust tests recorded at the 10-minute (600 s) ceiling or above: {offenders}. "
+        "Shrink them or delete them.")

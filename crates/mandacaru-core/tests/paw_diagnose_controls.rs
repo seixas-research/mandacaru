@@ -173,48 +173,6 @@ fn phases(b: &Bench) -> Vec<(usize, f64, f64)> {
         .collect()
 }
 
-#[test]
-#[ignore = "slow: 31 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_diagnose_controls -- --ignored scaling_the_screened_coupling_by_one_point_three_scatters_wrongly"]
-fn scaling_the_screened_coupling_by_one_point_three_scatters_wrongly() {
-    // vera's figures for this change are the s channel's phase error: 0.19 rad (O), 1.18 rad (Fe).
-    for (element, vera) in [("O", 0.19), ("Fe", 1.18)] {
-        let mut b = bench("lda-sr", element);
-        let clean = phases(&b);
-        for channel in b.smooth.channels.values_mut() {
-            channel.coupling.iter_mut().for_each(|d| *d *= 1.3);
-        }
-        let wrong = phases(&b);
-        eprintln!("{element}: coupling x1.3, per channel (l, near, far) clean -> wrong:");
-        for (c, w) in clean.iter().zip(&wrong) {
-            eprintln!(
-                "  l={}: ({:.3e}, {:.3e}) -> ({:.4}, {:.4})",
-                c.0, c.1, c.2, w.1, w.2
-            );
-        }
-        // The shipped dataset scatters inside the tolerances it was accepted with.
-        for (l, near, far) in &clean {
-            assert!(
-                *near < PHASE_TOLERANCE && *far < RESONANCE_TOLERANCE,
-                "{element} l={l}: the shipped channel scatters like the atom"
-            );
-        }
-        let s = wrong.iter().find(|p| p.0 == 0).unwrap();
-        assert!(
-            (s.1 - vera).abs() < 0.005,
-            "{element}: s channel {} rad against vera's {vera}",
-            s.1
-        );
-        // Every channel is wrong by more than 100 gates of the agreement across table resolutions.
-        for (c, w) in clean.iter().zip(&wrong) {
-            assert!(
-                (w.1 - c.1) / PHASE_AGREEMENT > 100.,
-                "{element} l={}: the miss must exceed 100 gates",
-                c.0
-            );
-        }
-    }
-}
-
 /// Remove projector `k` of channel `l` of `b` and report `(offset, distance)` of that channel
 /// from `reference_offsets` / `missing_states`; the dataset is restored.
 fn remove_projector(b: &mut Bench, l: usize, k: usize) -> (f64, Option<f64>) {

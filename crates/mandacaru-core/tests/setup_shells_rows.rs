@@ -43,12 +43,12 @@ impl RowSink for Rounding {
 fn each_row_is_put_once_and_a_sink_can_round_it() {
     let ctx = context();
     let (cell, basis) = silicon(&ctx);
-    let frozen = frozen_orbitals();
-    let (functions, n) = (basis.shells.functions(), frozen.points.len());
-    let exact = bloch(&ctx, &basis, &cell, &frozen.kpoints, &frozen.points);
-    let region = region_for(&cell, &frozen.points);
+    let probe = probe();
+    let (functions, n) = (basis.shells.functions(), probe.points.len());
+    let exact = bloch(&ctx, &basis, &cell, &probe.kpoints, &probe.points);
+    let region = region_for(&cell, &probe.points);
     let columns: Vec<Vec<f64>> = (0..3)
-        .map(|axis| frozen.points.iter().map(|p| p[axis]).collect())
+        .map(|axis| probe.points.iter().map(|p| p[axis]).collect())
         .collect();
     let mut sink = Rounding {
         seen: Vec::new(),
@@ -63,7 +63,7 @@ fn each_row_is_put_once_and_a_sink_can_round_it() {
             &Sampling {
                 lattice: &cell.lattice,
                 region,
-                kpoints: &frozen.kpoints,
+                kpoints: &probe.kpoints,
             },
             [&columns[0], &columns[1], &columns[2]],
             &mut sink,
@@ -71,7 +71,7 @@ fn each_row_is_put_once_and_a_sink_can_round_it() {
         .unwrap();
     let mut seen = sink.seen.clone();
     seen.sort_unstable();
-    let all: Vec<_> = (0..frozen.kpoints.len())
+    let all: Vec<_> = (0..probe.kpoints.len())
         .flat_map(|k| (0..functions).map(move |row| (k, row)))
         .collect();
     assert_eq!(seen, all, "every (k, row) exactly once");
@@ -90,14 +90,14 @@ fn each_row_is_put_once_and_a_sink_can_round_it() {
 fn the_derivative_axes_are_central_differences_of_the_sums() {
     let ctx = context();
     let (cell, basis) = silicon(&ctx);
-    let frozen = frozen_orbitals();
-    let (functions, n) = (basis.shells.functions(), frozen.points.len());
+    let probe = probe();
+    let (functions, n) = (basis.shells.functions(), probe.points.len());
     let step = 1e-5;
-    let region = region_for(&cell, &frozen.points);
+    let region = region_for(&cell, &probe.points);
     let columns: Vec<Vec<f64>> = (0..3)
-        .map(|axis| frozen.points.iter().map(|p| p[axis]).collect())
+        .map(|axis| probe.points.iter().map(|p| p[axis]).collect())
         .collect();
-    let ks = &frozen.kpoints[..1];
+    let ks = &probe.kpoints[..1];
     for axis in 0..3 {
         let mut slope = vec![Complex64::new(0., 0.); functions * n];
         basis
@@ -115,7 +115,7 @@ fn the_derivative_axes_are_central_differences_of_the_sums() {
             )
             .unwrap();
         let moved = |sign: f64| {
-            let points: Vec<[f64; 3]> = frozen
+            let points: Vec<[f64; 3]> = probe
                 .points
                 .iter()
                 .map(|p| {
@@ -197,7 +197,6 @@ fn long_tails_and_high_l_equal_the_image_sum_at_the_same_support() {
         lattice,
         centers: vec![],
         filter_wavevector: 0.,
-        orbitals: vec![],
     };
     let points = [
         [0.31, 0.77, 1.02],
@@ -308,17 +307,17 @@ fn images_are_the_lattice_vectors_inside_the_reach() {
 fn bad_input_and_a_small_budget_raise() {
     let ctx = context();
     let (cell, basis) = silicon(&ctx);
-    let frozen = frozen_orbitals();
+    let probe = probe();
     let columns: Vec<Vec<f64>> = (0..3)
-        .map(|axis| frozen.points.iter().map(|p| p[axis]).collect())
+        .map(|axis| probe.points.iter().map(|p| p[axis]).collect())
         .collect();
     let sampling = Sampling {
         lattice: &cell.lattice,
-        region: region_for(&cell, &frozen.points),
-        kpoints: &frozen.kpoints,
+        region: region_for(&cell, &probe.points),
+        kpoints: &probe.kpoints,
     };
-    let mut out = vec![Complex64::new(0., 0.); 3 * 8 * frozen.points.len()];
-    let mut sink = DenseRows::new(&mut out, 8, frozen.points.len());
+    let mut out = vec![Complex64::new(0., 0.); 3 * 8 * probe.points.len()];
+    let mut sink = DenseRows::new(&mut out, 8, probe.points.len());
     // No points, ragged coordinates, no k-point, a NaN coordinate, an axis beyond z.
     let empty: [&[f64]; 3] = [&[], &[], &[]];
     assert!(basis

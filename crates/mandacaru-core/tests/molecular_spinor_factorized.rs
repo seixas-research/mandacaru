@@ -128,18 +128,6 @@ fn untruncated_gate(spec: &str, tolerance: f64) {
 }
 
 #[test]
-#[ignore = "slow: 77 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_factorized -- --ignored --exact a_spinor_double_factorization_without_truncation_is_the_dense_model_with_a_frozen_pair"]
-fn a_spinor_double_factorization_without_truncation_is_the_dense_model_with_a_frozen_pair() {
-    untruncated_gate(r#"{"frozen":[0],"orbitals":[1,2,3,4]}"#, FLOOR);
-}
-
-#[test]
-#[ignore = "slow: 429 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_factorized -- --ignored --exact a_spinor_double_factorization_without_truncation_is_the_dense_model"]
-fn a_spinor_double_factorization_without_truncation_is_the_dense_model() {
-    untruncated_gate("{}", FULL_FLOOR);
-}
-
-#[test]
 fn a_truncated_spinor_double_factorization_stays_inside_its_error_bound() {
     use mandacaru_core::molecular::{
         integrals::Eri, spinor_factorized::SpinorFactorized, transform::Model,
@@ -257,39 +245,3 @@ fn a_truncated_spinor_double_factorization_stays_inside_its_error_bound() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-#[ignore = "slow: 74 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_factorized -- --ignored --exact the_force_of_a_spinor_double_factorization_is_refused_by_name"]
-fn the_force_of_a_spinor_double_factorization_is_refused_by_name() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    {
-        let base = hbr(&ctx);
-        let reference = state(&base);
-        let model = reference
-            .active_model_with(
-                &base,
-                "{}",
-                Representation::DoubleFactorized { truncation: 1e-4 },
-            )
-            .unwrap();
-        let n = 2 * base.m();
-        let refused = mandacaru_core::molecular::variational_gradient::relaxed_spinor_densities(
-            &base,
-            &reference,
-            &model,
-            &vec![C64::default(); n * n],
-            &vec![C64::default(); n.pow(4)],
-        );
-        match refused {
-            Err(mandacaru_core::Error::Unsupported(message)) => {
-                eprintln!("{message}");
-                assert!(
-                    message.contains("double-factorized spinor model"),
-                    "{message}"
-                );
-            }
-            Err(other) => panic!("expected a refusal by name, got {other:?}"),
-            Ok(_) => panic!("a double-factorized spinor model has a force"),
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}

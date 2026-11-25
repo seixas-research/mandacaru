@@ -6,7 +6,6 @@ Needs ``MANDACARU_PAW_PATH``.
 """
 import json
 import os
-import pathlib
 
 import pytest
 from ase import Atoms
@@ -76,62 +75,8 @@ def _rust_tables(tmp_path, symbol, options):
     return payload["setup"]["tables"]
 
 
-#: A regression pin of the Rust ``paw::basis_recipe``: its tables on the PAW library regenerated
-#: 2026-11-13 (56650af; 8a6e977 on 2026-11-16 changed only ``v_local``), re-frozen 2026-11-22
-#: (RD3.16) at every ``stride``-th node (4; 8 for Si, whose regenerated radial grid is twice as
-#: dense). Parity with the retired Python builder was established on the earlier library
-#: (reproduced bit for bit on 2026-11-22); this file pins the recipe, not that builder.
-FROZEN = json.loads((pathlib.Path(__file__).resolve().parents[1] / "migration" / "reference"
-                     / "basis_recipe.json").read_text())["cases"]
-CRYSTAL_CASES = [i for i, c in enumerate(FROZEN) if "diffuse" not in c["options"]]
-
-
-def _close(r, values, frozen, label):
-    import numpy as np
-    r, values = np.asarray(r)[::frozen["stride"]], np.asarray(values)[::frozen["stride"]]
-    assert np.allclose(r, frozen["r"], rtol=0, atol=1e-12), label
-    want = np.asarray(frozen["values"])
-    assert np.max(np.abs(values - want)) < 1e-8 * np.max(np.abs(want)), label
-
-
-@pytest.mark.parametrize("case", range(len(FROZEN)),
-                         ids=[f"{c['symbol']}-{i}" for i, c in enumerate(FROZEN)])
-def test_the_molecular_basis_matches_its_frozen_recipe(case):
-    """``pseudo_basis`` (the Rust recipe) equals its frozen tables, shell for shell."""
-    from mandacaru.basis.filtering import resolve_filter_cutoff
-    from mandacaru.pseudopotentials.orbitals import pseudo_basis
-    from mandacaru.pseudopotentials.paw import get_paw
-    record = FROZEN[case]
-    symbol, options = record["symbol"], dict(record["options"])
-    cutoff = (None if options["filter_cutoff"] is False
-              else resolve_filter_cutoff(options["filter_cutoff"]))
-    functions, _ = pseudo_basis([symbol], [[0.0, 0.0, 0.0]], {symbol: get_paw(symbol, "lda-sr")},
-                                options=options, filter_wavevector=cutoff)
-    shells, seen = [], set()
-    for f in functions:
-        key = (f.n, f.l, f.zeta, f.polarization, f.diffuse)
-        if key not in seen:
-            seen.add(key)
-            shells.append(f)
-    assert [(f.n, f.l, f.zeta, f.polarization, f.diffuse) for f in shells] == [
-        (s["n"], s["l"], s["zeta"], s["polarization"], s["diffuse"]) for s in record["shells"]]
-    for f, frozen in zip(shells, record["shells"]):
-        _close(f.table.r, f.table.values, frozen, (symbol, f.n, f.l, f.zeta))
-
-
-@pytest.mark.parametrize("case", CRYSTAL_CASES,
-                         ids=[f"{FROZEN[i]['symbol']}-{i}" for i in CRYSTAL_CASES])
-def test_the_crystal_basis_matches_its_frozen_recipe(tmp_path, case):
-    """The Rust crystal setup's tables equal the frozen recipe tables for the same options."""
-    record = FROZEN[case]
-    tables = _rust_tables(tmp_path, record["symbol"], {"name": "PAW-LCAO", **record["options"]})
-    assert [t["l"] for t in tables] == [s["l"] for s in record["shells"]]
-    for table, frozen in zip(tables, record["shells"]):
-        _close(table["r"], table["values"], frozen, (record["symbol"], frozen["n"], frozen["l"]))
-
-
 def test_the_options_reach_the_rust_basis(tmp_path):
-    """Non-vacuity of the parity above: a smaller shift and a softer wall change the tables."""
+    """A smaller shift and a softer wall change the crystal's tables."""
     import numpy as np
     default = _rust_tables(tmp_path, "Si", {"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200})
     for change in ({"energy_shift": 0.02}, {"confinement_potential": (3.0, 0.3)}):

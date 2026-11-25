@@ -38,7 +38,7 @@ pub fn silicon() -> Silicon {
     let ds = dataset(&ctx, "lda-fr", "Si");
     let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
     let (projectors, couplings) = spin_orbit_list(&ctx, &ds, &cell.centers);
-    let row_owner: Vec<usize> = cell.orbitals.iter().map(|o| o.0).collect();
+    let row_owner = owners(&basis, &cell.centers);
     assert_eq!(row_owner.len(), basis.shells.functions());
     Silicon {
         ctx,

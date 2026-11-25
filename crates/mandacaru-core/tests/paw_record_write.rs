@@ -98,23 +98,6 @@ fn pb_pbe_fr_rewrites_at_stride_1_bit_for_bit_with_both_codecs() {
 }
 
 #[test]
-#[ignore = "slow: 29 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_record_write -- --ignored the_whole_library_rewrites_at_stride_1_one_file_at_a_time"]
-fn the_whole_library_rewrites_at_stride_1_one_file_at_a_time() {
-    let ctx = context();
-    let dir = TempDir::new("all");
-    let files = files_of(&library(), &SETS);
-    let mut bytes = 0u64;
-    for (_, path) in &files {
-        bytes += rewrite_at_stride_1(&ctx, path, &dir, Codec::Uncompressed).0;
-    }
-    println!(
-        "stride-1 rewrite: {} files ({} MB read) reproduce their columns bit for bit and their payload as parsed JSON",
-        files.len(),
-        bytes >> 20
-    );
-}
-
-#[test]
 fn stride_4_keeps_every_fourth_point_to_ten_digits() {
     let ctx = context();
     let dir = TempDir::new("stride");

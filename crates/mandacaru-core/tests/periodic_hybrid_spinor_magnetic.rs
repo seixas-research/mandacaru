@@ -20,7 +20,6 @@ use mandacaru_core::{
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 use serde_json::{json, Value};
-use setup_support::{library_of, sites};
 
 const FIXTURE: &str = "h_spin_lda.json";
 
@@ -36,7 +35,6 @@ fn options() -> Options {
 fn hybrid(edit: &dyn Fn(&mut Value)) -> (Crystal, Value) {
     let mut v = periodic_screened_augmentation_support::fixture(FIXTURE);
     v["functional"] = json!("hse06");
-    v["sites"] = sites(&v, library_of(FIXTURE));
     edit(&mut v);
     let ctx = Context::new(Some(1), 768 << 20).unwrap();
     (Crystal::from_json(&ctx, &v.to_string()).unwrap(), v)

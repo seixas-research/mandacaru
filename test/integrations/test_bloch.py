@@ -69,7 +69,7 @@ class TestTheSupercellHamiltonian:
         """Measured 2026-11-10: -13.382786723210 eV per cell for both solvers, the exact
         ground state of the band-limited supercell Hamiltonian. It was -12.422242881249 on
         the point-sampled Hamiltonian, which reproduced the removed periodic engine and depended
-        on where the atom sat on the grid; see ``test/migration/test_native_bloch.py``.
+        on where the atom sat on the grid.
         """
         energy = solved(method).get_potential_energy()
         assert energy == pytest.approx(-13.382786723210, abs=1e-7)

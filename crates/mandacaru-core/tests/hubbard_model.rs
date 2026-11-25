@@ -1,5 +1,5 @@
 //! Hubbard functional model: the Dudarev fully-localized-limit energy and operator,
-//! the exactly solvable 2x2 and dimer models against the frozen analytic values,
+//! the exactly solvable 2x2 and dimer models against their analytic values,
 //! rotation invariance, Hellmann-Feynman building blocks and refusals.
 use mandacaru_core::models::hubbard::{
     self, double_counting, eigenvalue_range, evaluate, interaction, Evaluation, Hubbard, Spin,
@@ -7,16 +7,6 @@ use mandacaru_core::models::hubbard::{
 use mandacaru_core::{Context, Error};
 use nalgebra::{DMatrix, SymmetricEigen};
 use num_complex::Complex64 as C64;
-use serde_json::Value;
-
-fn models() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/migration/reference/hubbard/frozen.json"
-    );
-    let frozen: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    frozen["cases"]["models"].clone()
-}
 
 fn context() -> Context {
     Context::new(Some(1), 64 << 20).unwrap()
@@ -84,36 +74,18 @@ fn max_diff(a: &DMatrix<C64>, b: &DMatrix<C64>) -> f64 {
     (a - b).iter().map(|x| x.norm()).fold(0., f64::max)
 }
 
-fn json_matrix(v: &Value) -> Vec<C64> {
-    let re = v["re"].as_array().unwrap();
-    let im = v["im"].as_array().unwrap();
-    let p = re.len();
-    let mut out = Vec::new();
-    for i in 0..p {
-        for j in 0..p {
-            out.push(C64::new(
-                re[i][j].as_f64().unwrap(),
-                im[i][j].as_f64().unwrap(),
-            ));
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- the functional
 
 #[test]
-fn the_frozen_occupation_matrix_reproduces_the_stored_energy_and_operator() {
-    let pure = &models()["pure"];
-    let n = json_matrix(&pure["n"]);
-    let u = pure["U"].as_f64().unwrap();
-    let e = eval1(&hub(u), 1, &n);
-    assert!((e.energy - pure["E"].as_f64().unwrap()).abs() < 1e-14);
-    let frozen_v = json_matrix(&pure["V"]);
-    for (got, want) in e.potentials[0].as_slice().iter().zip(&frozen_v) {
-        assert!((got - want).norm() < 1e-14);
-    }
-    // The empty second channel contributes nothing to E and V = U/2.
+fn an_empty_channel_adds_no_energy_and_the_potential_half_u() {
+    // A Hermitian occupation matrix with eigenvalues in [0, 1] in the first channel; the
+    // second channel is empty.
+    let mut rng = Lcg(7);
+    let u = 4.1;
+    let n = hermitian(3, &[0.9, 0.5, 0.1], &mut rng);
+    let e = eval1(&hub(u), 1, &flat(&n));
+    let want_e = 0.5 * u * [0.9f64, 0.5, 0.1].iter().map(|x| x * (1. - x)).sum::<f64>();
+    assert!((e.energy - want_e).abs() < 1e-14);
     for k in 0..9 {
         let want = if k % 4 == 0 { 0.5 * u } else { 0. };
         assert!((e.potentials[1].as_slice()[k] - C64::new(want, 0.)).norm() < 1e-15);
@@ -122,16 +94,18 @@ fn the_frozen_occupation_matrix_reproduces_the_stored_energy_and_operator() {
 
 #[test]
 fn the_half_filling_identity_holds() {
-    let pure = &models()["pure"]["half_filling_identity"];
-    let l = pure["l"].as_u64().unwrap() as usize;
-    let p = 2 * l + 1;
-    let n: Vec<C64> = (0..p * p)
-        .map(|k| C64::new(if k / p == k % p { 0.5 } else { 0. }, 0.))
-        .collect();
-    let e = eval1(&hub(0.3), l, &n);
-    // One filled channel at n = 1/2; the empty one contributes zero.
-    assert!((e.energy - pure["expected"].as_f64().unwrap()).abs() < 1e-15);
-    assert!((e.energy - 0.3 / 2. * p as f64 / 4.).abs() < 1e-15);
+    for l in 0..=3usize {
+        let p = 2 * l + 1;
+        let n: Vec<C64> = (0..p * p)
+            .map(|k| C64::new(if k / p == k % p { 0.5 } else { 0. }, 0.))
+            .collect();
+        let e = eval1(&hub(0.3), l, &n);
+        // One filled channel at n = 1/2; the empty one contributes zero.
+        assert!(
+            (e.energy - 0.3 / 2. * p as f64 / 4.).abs() < 1e-15,
+            "l = {l}"
+        );
+    }
 }
 
 #[test]
@@ -440,48 +414,69 @@ fn two_by_two(u: f64, seed: f64) -> (f64, f64) {
 
 #[test]
 fn the_two_by_two_model_reaches_the_analytic_stationary_points_including_both_fixed_points() {
-    let frozen = models();
-    let runs = frozen["two_by_two"]["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 12);
+    // The closed form E(n) = 2 (e_d n + e_l (1 - n) + 2 t sqrt(n (1 - n))) + U n (1 - n) and
+    // its derivative, whose minima are the stable fixed points of the SCF.
+    let energy = |u: f64, n: f64| {
+        2. * (-0.3 * n - 0.2 * (1. - n) + 2. * -0.15 * (n * (1. - n)).sqrt()) + u * n * (1. - n)
+    };
+    let slope = |u: f64, n: f64| {
+        2. * (-0.3 + 0.2 - 0.3 * (1. - 2. * n) / (2. * (n * (1. - n)).sqrt())) + u * (1. - 2. * n)
+    };
+    // The minima: a sign change of the slope from negative to positive, refined by bisection.
+    let minima = |u: f64| {
+        let steps = 200_000;
+        let at = |i: usize| 1e-6 + (1. - 2e-6) * i as f64 / steps as f64;
+        let mut found = Vec::new();
+        for i in 0..steps {
+            let (mut lo, mut hi) = (at(i), at(i + 1));
+            if slope(u, lo) < 0. && slope(u, hi) >= 0. {
+                for _ in 0..200 {
+                    let mid = 0.5 * (lo + hi);
+                    if slope(u, mid) < 0. {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                found.push(0.5 * (lo + hi));
+            }
+        }
+        found
+    };
     let mut fixed_points_at_1p2 = Vec::new();
-    for run in runs {
-        let u = run["U"].as_f64().unwrap();
-        let seed = run["seed_n"].as_f64().unwrap();
-        let (e, n) = two_by_two(u, seed);
-        let want: f64 = run["matched_E"].as_str().unwrap().parse().unwrap();
-        assert!(
-            (e - want).abs() < 1e-12,
-            "U = {u}, seed {seed}: E {e} vs {want}"
-        );
-        // The closed form E(n) at the converged n is the SCF energy.
-        let closed = 2. * (-0.3 * n - 0.2 * (1. - n) + 2. * -0.15 * (n * (1. - n)).sqrt())
-            + u * n * (1. - n);
-        assert!((closed - e).abs() < 1e-13);
-        let point = run["analytic_stationary_points"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| (p["E"].as_str().unwrap().parse::<f64>().unwrap() - want).abs() < 1e-14)
-            .unwrap();
-        let want_n: f64 = point["n"].as_str().unwrap().parse().unwrap();
-        assert!((n - want_n).abs() < 1e-9, "U = {u}: n {n} vs {want_n}");
-        assert!(point["minimum"].as_bool().unwrap());
-        if (u - 1.2).abs() < 1e-12 {
-            fixed_points_at_1p2.push((seed, e));
+    for u in [0.3, 0.6, 0.9, 1.2, 1.5, 2.0] {
+        let analytic = minima(u);
+        assert!(!analytic.is_empty(), "U = {u}");
+        for seed in [0.95, 0.5, 0.05] {
+            let (e, n) = two_by_two(u, seed);
+            // The closed form E(n) at the converged n is the SCF energy.
+            assert!((energy(u, n) - e).abs() < 1e-13, "U = {u}, seed {seed}");
+            // The converged point is one of the analytic minima.
+            let point = analytic
+                .iter()
+                .find(|m| (**m - n).abs() < 1e-8)
+                .unwrap_or_else(|| {
+                    panic!("U = {u}, seed {seed}: n {n} is no minimum of {analytic:?}")
+                });
+            assert!(
+                (energy(u, *point) - e).abs() < 1e-12,
+                "U = {u}, seed {seed}"
+            );
+            if (u - 1.2f64).abs() < 1e-12 {
+                fixed_points_at_1p2.push((seed, e));
+            }
         }
     }
-    // U = 1.2 has two stable fixed points 0.17 Ha apart; the seed picks one.
+    // U = 1.2 has two stable fixed points more than 0.17 Ha apart; the seed picks one.
+    assert_eq!(minima(1.2).len(), 2);
     let by_seed = |s: f64| fixed_points_at_1p2.iter().find(|x| x.0 == s).unwrap().1;
-    assert!((by_seed(0.95) - -0.6638344263865393).abs() < 1e-12);
-    assert!((by_seed(0.5) - -0.6638344263865393).abs() < 1e-12);
-    assert!((by_seed(0.05) - -0.4922831674410936).abs() < 1e-12);
+    assert!((by_seed(0.95) - by_seed(0.5)).abs() < 1e-12);
     assert!((by_seed(0.5) - by_seed(0.05)).abs() > 0.17);
 }
 
 #[test]
 fn without_hopping_the_levels_shift_by_minus_and_plus_half_u() {
-    for case in models()["level_shift_t0"].as_array().unwrap() {
-        let u = case["U"].as_f64().unwrap();
+    for u in [0.1, 0.5, 1.0, 3.0, 6.0] {
         let h = hub(u);
         let level = |n: f64| {
             -0.3 + evaluate(&context(), &h, 0, Spin::Restricted, &[&real(n)])
@@ -490,9 +485,8 @@ fn without_hopping_the_levels_shift_by_minus_and_plus_half_u() {
                 .as_slice()[0]
                 .re
         };
-        assert!((level(1.) - case["eps_d_occ"].as_f64().unwrap()).abs() < 1e-14);
-        assert!((level(1.) - case["expect_occ"].as_f64().unwrap()).abs() < 1e-14);
-        assert!((level(0.) - case["expect_empty"].as_f64().unwrap()).abs() < 1e-14);
+        assert!((level(1.) - (-0.3 - 0.5 * u)).abs() < 1e-14, "U = {u}");
+        assert!((level(0.) - (-0.3 + 0.5 * u)).abs() < 1e-14, "U = {u}");
     }
 }
 
@@ -553,31 +547,21 @@ fn dimer(t: f64, u: f64, a: f64) -> (f64, f64, f64) {
 
 #[test]
 fn the_dimer_reproduces_the_nonmagnetic_and_antiferromagnetic_energies() {
-    let frozen = models();
-    let t = frozen["dimer"]["t"].as_f64().unwrap();
-    assert_eq!(t, -0.5);
-    for run in frozen["dimer"]["runs"].as_array().unwrap() {
-        let u = run["U"].as_f64().unwrap();
-        let analytic = &run["analytic"];
+    let t = -0.5;
+    for u in [0.4, 0.8, 1.0, 1.5, 2.5, 4.0] {
         // Non-magnetic state: n = 1/2 on every site, V = 0 exactly.
         let (e_nm, _, _) = dimer(t, u, 0.5);
-        let want_nm = analytic["E_NM"].as_f64().unwrap();
-        assert!(
-            (want_nm - (-2. * t.abs() + u / 2.)).abs() < 1e-15,
-            "frozen E_NM at U = {u}"
-        );
+        let want_nm = -2. * t.abs() + u / 2.;
         assert!((e_nm - want_nm).abs() < 1e-14, "U = {u}");
         if (u - 2. * t.abs()).abs() < 1e-12 {
             continue; // the critical point converges too slowly to gate on
         }
         let (e, m, gap) = dimer(t, u, 0.9);
         if u > 2. * t.abs() {
-            let want_e = analytic["E_AFM"].as_f64().unwrap();
-            assert!((want_e - -2. * t * t / u).abs() < 1e-15);
+            let want_e = -2. * t * t / u;
             assert!((e - want_e).abs() < 1e-12, "U = {u}: E {e} vs {want_e}");
             let want_m = (1. - (2. * t / u).powi(2)).sqrt();
             assert!((m - want_m).abs() < 1e-9, "U = {u}: m {m} vs {want_m}");
-            assert!((m - analytic["m"].as_f64().unwrap()).abs() < 1e-9);
             assert!((gap - u).abs() < 1e-10, "U = {u}: gap {gap}");
             assert!(
                 e < e_nm,

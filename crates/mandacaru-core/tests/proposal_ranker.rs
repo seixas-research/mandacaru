@@ -1,43 +1,59 @@
-//! MG-Q8: the pairwise ranker of VALSQA's decision A (`quantum::search::learning::ranker`) against
-//! the deleted Python ranker it restores (`test/migration/reference/ranker.json`,
-//! `freeze_ranker.py`, which runs the Python functions verbatim from commit 241d688's parent):
-//! the standardization exactly, the pair count, and the weights at the accuracy of SciPy's
-//! L-BFGS-B, whose stopping tolerance is looser than the Newton solve here. The Rust weights are
-//! checked to be the minimizer to round-off independently: the objective's gradient vanishes.
+//! MG-Q8: the pairwise ranker of VALSQA's decision A (`quantum::search::learning::ranker`): the
+//! standardization, the pair count and the weights. The weights are checked to be the minimizer
+//! to round-off independently: the gradient of the objective vanishes at them.
 use mandacaru_core::quantum::search::learning::ranker::{Ranker, Sample, DESCRIPTORS};
-use serde_json::Value;
 
-fn frozen() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/ranker.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+/// Deterministic pseudo-random numbers in [-1, 1).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 11) as f64 / (1u64 << 53) as f64) * 2. - 1.
+    }
 }
 
-fn floats(v: &Value) -> Vec<f64> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_f64().unwrap())
+type State = (Vec<[f64; DESCRIPTORS]>, Vec<f64>);
+
+/// Six states of eight candidates: random descriptors with a constant fifth column, and a target
+/// that follows a hidden linear score with noise, with one tied pair per state.
+fn states() -> Vec<State> {
+    let mut rng = Lcg(2024);
+    let hidden = [0.8, -0.5, 0.3, 0.9, 0., -0.2, 0.4, 0.1];
+    (0..6)
+        .map(|_| {
+            let rows: Vec<[f64; DESCRIPTORS]> = (0..8)
+                .map(|_| {
+                    std::array::from_fn(|c| {
+                        if c == 4 {
+                            1.
+                        } else {
+                            rng.next() * (1. + c as f64)
+                        }
+                    })
+                })
+                .collect();
+            let mut targets: Vec<f64> = rows
+                .iter()
+                .map(|r| {
+                    -r.iter()
+                        .zip(hidden.iter().cycle())
+                        .map(|(x, w)| x * w)
+                        .sum::<f64>()
+                        + 0.2 * rng.next()
+                })
+                .collect();
+            targets[1] = targets[0];
+            (rows, targets)
+        })
         .collect()
 }
 
 #[test]
-fn the_ranker_is_the_deleted_python_one() {
-    let reference = frozen();
-    let states: Vec<(Vec<[f64; DESCRIPTORS]>, Vec<f64>)> = reference["states"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            let rows = s["descriptors"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| floats(r).try_into().unwrap())
-                .collect();
-            (rows, floats(&s["targets"]))
-        })
-        .collect();
+fn the_ranker_is_the_minimizer_of_its_pairwise_objective() {
+    let states = states();
     let samples: Vec<Sample> = states
         .iter()
         .map(|(d, t)| Sample {
@@ -45,30 +61,32 @@ fn the_ranker_is_the_deleted_python_one() {
             targets: t,
         })
         .collect();
-    let l2 = reference["l2"].as_f64().unwrap();
+    let l2 = 1e-2;
     let ranker = Ranker::fit(&samples, l2).unwrap().unwrap();
-    assert_eq!(ranker.pairs, reference["pairs"].as_u64().unwrap() as usize);
-    let (mean, std, weights) = (
-        floats(&reference["mean"]),
-        floats(&reference["std"]),
-        floats(&reference["weights"]),
-    );
-    let worst = |a: &[f64], b: &[f64]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f64, f64::max)
-    };
-    assert!(worst(&ranker.mean, &mean) <= 1e-14 && worst(&ranker.std, &std) <= 1e-14);
-    let miss = worst(&ranker.weights, &weights);
-    println!(
-        "weights {:?}\n  miss against the Python L-BFGS-B weights {miss:.1e}",
-        ranker.weights
-    );
-    assert!(miss <= 1e-4, "{miss:e}");
+    // Every pair of different targets inside a state counts once.
+    let pairs: usize = states
+        .iter()
+        .map(|(_, t)| {
+            (0..t.len())
+                .flat_map(|a| (a + 1..t.len()).map(move |b| (a, b)))
+                .filter(|&(a, b)| t[a] != t[b])
+                .count()
+        })
+        .sum();
+    assert_eq!(ranker.pairs, pairs);
+    // The standardization is the mean over all candidates.
+    let count = states.iter().map(|(rows, _)| rows.len()).sum::<usize>() as f64;
+    for c in 0..DESCRIPTORS {
+        let mean = states
+            .iter()
+            .flat_map(|(rows, _)| rows.iter().map(move |r| r[c]))
+            .sum::<f64>()
+            / count;
+        assert!((ranker.mean[c] - mean).abs() <= 1e-12, "mean of column {c}");
+    }
     // The constant column carries no weight.
     assert_eq!(ranker.weights[4], 0.);
-    // The objective's gradient at the Rust weights vanishes: the minimizer, independently of SciPy.
+    // The objective's gradient at the weights vanishes: they are the minimizer.
     let standard = |row: &[f64; DESCRIPTORS]| -> Vec<f64> {
         (0..DESCRIPTORS)
             .map(|c| (row[c] - ranker.mean[c]) / ranker.std[c])
@@ -100,17 +118,19 @@ fn the_ranker_is_the_deleted_python_one() {
         }
     }
     let norm = gradient.iter().fold(0f64, |m, g| m.max(g.abs()));
-    println!("  gradient at the Rust weights {norm:.1e}");
+    println!("gradient at the Rust weights {norm:.1e}");
     assert!(norm <= 1e-9, "{norm:e}");
-    // A higher score is a larger predicted decrease: the best candidate of the first state ranks first.
-    let (rows, targets) = &states[0];
-    let best = (0..targets.len())
-        .min_by(|&a, &b| targets[a].total_cmp(&targets[b]))
-        .unwrap();
-    let top = (0..targets.len())
-        .max_by(|&a, &b| ranker.score(&rows[a]).total_cmp(&ranker.score(&rows[b])))
-        .unwrap();
-    println!("  first state: best observed {best}, top scored {top}");
+    // A higher score is a larger predicted decrease: on the data the score was learned from, the
+    // best candidate of a state ranks above the worst.
+    for (rows, targets) in &states {
+        let best = (0..targets.len())
+            .min_by(|&a, &b| targets[a].total_cmp(&targets[b]))
+            .unwrap();
+        let worst = (0..targets.len())
+            .max_by(|&a, &b| targets[a].total_cmp(&targets[b]))
+            .unwrap();
+        assert!(ranker.score(&rows[best]) > ranker.score(&rows[worst]));
+    }
 }
 
 #[test]

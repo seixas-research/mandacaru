@@ -155,38 +155,6 @@ fn the_branches_scatter_like_the_dirac_atom_and_a_scaled_coupling_does_not() {
     );
 }
 
-#[test]
-#[ignore = "a Dirac lead atom takes minutes; run with --ignored"]
-fn the_two_dirac_equations_of_lead_scatter_differently_and_each_branch_fits_its_own() {
-    let ctx = context();
-    let ds = read(&ctx, &dataset_path("lda-fr", "Pb"));
-    let own = worst_branch_phase(&ctx, &ds, |_| {});
-    let swapped = worst_branch_phase(&ctx, &ds, |set| {
-        let keys = set.channels.keys().copied().collect::<Vec<_>>();
-        for key in keys {
-            let mut channel = set.channels.remove(&key).unwrap();
-            let kappa = if key.kappa == Some(key.l as i32) {
-                -(key.l as i32 + 1)
-            } else {
-                key.l as i32
-            };
-            channel.kappa = Some(kappa);
-            set.channels.insert(
-                Key {
-                    l: key.l,
-                    kappa: Some(kappa),
-                },
-                channel,
-            );
-        }
-    });
-    eprintln!("Pb branches: own kappa {own:.3e} rad, swapped kappa {swapped:.3e} rad");
-    assert!(
-        (swapped - own) / PHASE_AGREEMENT > 100.,
-        "the swapped kappa must bite"
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // The ghosts of the j branches (DEC-03 default (b): visible, flagged; Repair refuses).
 // ---------------------------------------------------------------------------------------------

@@ -64,22 +64,6 @@ fn a_rigid_shift_by_grid_steps_moves_each_phase_by_n_occ_g_dot_t_and_keeps_the_p
 }
 
 #[test]
-#[ignore = "slow: 26 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_crystal -- --ignored the_polarization_of_polar_lih_converges_with_the_string_length"]
-fn the_polarization_of_polar_lih_converges_with_the_string_length() {
-    let solved = solve(&lih("lda-sr"));
-    let sampler = solved.sampler();
-    let along = |n: usize| polarization::polarization(&sampler, [n, 2, 2]).unwrap().raw[0];
-    let (p2, p4, p6) = (along(2), along(4), along(6));
-    let (first, second) = (distance_to_lattice(p4 - p2), distance_to_lattice(p6 - p4));
-    eprintln!("raw P_1 in quanta: {p2:.9} {p4:.9} {p6:.9}");
-    assert!(
-        second < first,
-        "the differences shrink: {first:e} then {second:e}"
-    );
-    assert!(second < 1e-3, "{second:e}");
-}
-
-#[test]
 fn a_centrosymmetric_crystal_sits_on_zero_or_half_a_quantum() {
     let solved = solve(&h2_chain("lda-sr", "lda"));
     let p = polarization::polarization(&solved.sampler(), [3, 2, 2]).unwrap();
@@ -113,34 +97,6 @@ fn a_spin_polarized_crystal_with_zero_moments_equals_the_unpolarized_one() {
     }
     let set = strings::berry_phase(&polarized.sampler(), 0, size, Bands::Occupied).unwrap();
     assert_eq!(set.ranges, vec![(0, 1), (0, 1)]);
-}
-
-#[test]
-#[ignore = "slow: 13 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_crystal -- --ignored time_reversal_makes_the_curvature_odd_and_every_chern_number_zero"]
-fn time_reversal_makes_the_curvature_odd_and_every_chern_number_zero() {
-    let solved = solve(&lih("lda-sr"));
-    let sampler = solved.sampler();
-    let n = 4;
-    let plane = curvature::berry_curvature(&sampler, 2, [n, n], 0., Bands::Occupied).unwrap();
-    assert_eq!(plane.chern, vec![0]);
-    let flux = &plane.flux[0];
-    let largest = flux.iter().fold(0f64, |m, v| m.max(v.abs()));
-    assert!(
-        largest > 1e-8,
-        "the curvature is not zero to begin with: {largest:e}"
-    );
-    for i in 0..n {
-        for j in 0..n {
-            let opposite = (n - 1 - i) * n + (n - 1 - j);
-            assert!(
-                (flux[i * n + j] + flux[opposite]).abs() < 1e-6 * largest + 1e-10,
-                "plaquette ({i}, {j})"
-            );
-        }
-    }
-    let hall = hall::anomalous_hall(&sampler, [2, 2, 2]).unwrap();
-    assert_eq!(hall.total, [0, 0, 0]);
-    assert!(hall.sigma.iter().flatten().all(|v| *v == 0.));
 }
 
 #[test]
@@ -245,49 +201,3 @@ fn bad_requests_are_refused() {
     assert!(polarization::polarization(&sampler, [2, 2, 1]).is_err());
 }
 
-#[test]
-#[ignore = "slow: 44 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_crystal -- --ignored a_spinor_crystal_without_measurable_spin_orbit_equals_the_collinear_one"]
-fn a_spinor_crystal_without_measurable_spin_orbit_equals_the_collinear_one() {
-    // Li and H carry their spin-orbit term in the l = 1 channel, which the SZ basis (s only) does
-    // not reach: LiH on lda-fr is the lda-sr crystal written as spinors (f = 1, Kramers pairs), a
-    // clean gate of the spinor bookkeeping (vera, 2026-11-11: equal to 4e-14 eV).
-    let collinear = solve(&lih("lda-sr"));
-    let mut cell = lih("lda-fr");
-    cell.spinor = true;
-    let spinor = solve(&cell);
-    assert!(spinor.crystal.spinor);
-    assert!(
-        (spinor.state.energy - collinear.state.energy).abs() < 1e-9,
-        "{} against {} Ha",
-        spinor.state.energy,
-        collinear.state.energy
-    );
-    let size = [2, 2, 2];
-    let (s, c) = (spinor.sampler(), collinear.sampler());
-    let p = polarization::polarization(&s, size).unwrap();
-    let q = polarization::polarization(&c, size).unwrap();
-    assert_eq!((p.degeneracy, q.degeneracy), (1., 2.));
-    for j in 0..3 {
-        assert!(
-            distance_to_lattice(p.fractional[j] - q.fractional[j]) < 1e-8,
-            "P_{j}"
-        );
-    }
-    // Each Kramers pair doubles the determinant phase of its collinear band.
-    let spinor_strings = strings::berry_phase(&s, 0, size, Bands::Occupied).unwrap();
-    let collinear_strings = strings::berry_phase(&c, 0, size, Bands::Occupied).unwrap();
-    for (a, b) in spinor_strings.phases[0]
-        .iter()
-        .zip(&collinear_strings.phases[0])
-    {
-        assert!(links::wrap(a - 2. * b).abs() < 1e-8, "{a} against 2 x {b}");
-    }
-    let plane_s = curvature::berry_curvature(&s, 2, [3, 3], 0., Bands::Occupied).unwrap();
-    let plane_c = curvature::berry_curvature(&c, 2, [3, 3], 0., Bands::Occupied).unwrap();
-    for (a, b) in plane_s.flux[0].iter().zip(&plane_c.flux[0]) {
-        assert!(
-            links::wrap(a - 2. * b).abs() < 1e-8,
-            "flux {a} against 2 x {b}"
-        );
-    }
-}

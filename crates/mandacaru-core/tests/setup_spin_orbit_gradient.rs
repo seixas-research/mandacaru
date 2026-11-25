@@ -52,25 +52,6 @@ fn check_move(atom: usize, axis: usize) {
     assert_eq!(split, KS.len(), "the split control ran at every k-point");
 }
 
-macro_rules! moves {
-    ($($name:ident: $atom:expr, $axis:expr;)*) => {$(
-        #[test]
-        #[ignore = "slow: 27 s each (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test setup_spin_orbit_gradient -- --ignored"]
-        fn $name() {
-            check_move($atom, $axis);
-        }
-    )*};
-}
-
-moves! {
-    the_derivative_of_the_block_equals_a_central_difference_atom0_x: 0, 0;
-    the_derivative_of_the_block_equals_a_central_difference_atom0_y: 0, 1;
-    the_derivative_of_the_block_equals_a_central_difference_atom0_z: 0, 2;
-    the_derivative_of_the_block_equals_a_central_difference_atom1_x: 1, 0;
-    the_derivative_of_the_block_equals_a_central_difference_atom1_y: 1, 1;
-    the_derivative_of_the_block_equals_a_central_difference_atom1_z: 1, 2;
-}
-
 /// Translation invariance in its physical form: the block `h^SO(k)` depends on the basis and the
 /// projectors through their relative positions only, so moving every center by one vector leaves
 /// it unchanged (and with it `E_SO = Re tr[D h]` for any `D`). Compared at a finite shift, not

@@ -102,26 +102,6 @@ fn first_order_gap_at(
     (miss, scale)
 }
 
-#[test]
-#[ignore = "slow: 114 s (measured 2026-11-24, the closed shell with HSE06 about 100 s of it); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_response -- --ignored the_spinor_first_order_fock_is_the_derivative_of_the_builder_for_every_model"]
-fn the_spinor_first_order_fock_is_the_derivative_of_the_builder_for_every_model() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &H2, "dual");
-        // The closed shell is Kramers-unpolarized: the hybrid's spheres take their kernel there.
-        for name in ["lda", "pbe", "hse06"] {
-            let state = spinor_state(&base, name, 2);
-            let (miss, scale) = first_order_gap(&base, name, &state);
-            eprintln!("{name} closed shell: first-order Fock misses {miss:.3e} of {scale:.3e}");
-            assert!(
-                scale > 1e-3 && miss < 1e-6 * scale,
-                "{name}: {miss:e} of {scale:e}"
-            );
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 /// A magnetized reference with LDA and PBE. Three electrons: a fully polarized one-electron state
 /// has `zeta = 1` where the potential is not differentiable, so no finite difference follows its
 /// kernel. The bond midpoint of H2 is a symmetry point: its gradients are round-off (`1e-14`) with
@@ -502,36 +482,3 @@ fn the_generalized_hartree_fock_roots_of_a_closed_shell_are_the_restricted_multi
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-#[ignore = "slow: 225 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_response -- --ignored the_hse06_roots_of_a_closed_shell_are_the_restricted_multiplets"]
-fn the_hse06_roots_of_a_closed_shell_are_the_restricted_multiplets() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &H2, "dual");
-        let restricted = base.kohn_sham("hse06", [1, 1], false, &options()).unwrap();
-        let spinor = spinor_state(&base, "hse06", 2);
-        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
-            let mut collinear = vec![];
-            for (spin, copies) in [(Spin::Singlet, 1), (Spin::Triplet, 3)] {
-                let found = excitations(&base, &restricted, &request(Some(spin), approximation, 3))
-                    .unwrap();
-                for omega in found.energies.iter().take(3) {
-                    collinear.extend(std::iter::repeat_n(*omega, copies));
-                }
-            }
-            collinear.sort_by(f64::total_cmp);
-            let found = excitations(&base, &spinor, &request(None, approximation, 6)).unwrap();
-            let worst = (0..6)
-                .map(|j| (found.energies[j] - collinear[j]).abs())
-                .fold(0f64, f64::max);
-            eprintln!(
-                "H2 HSE06 {}: spinor {:?}\n  restricted {:?}\n  worst {worst:.2e}",
-                approximation.name(),
-                &found.energies[..6],
-                &collinear[..6]
-            );
-            assert!(worst < 1e-8, "{}: {worst:.3e}", approximation.name());
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}

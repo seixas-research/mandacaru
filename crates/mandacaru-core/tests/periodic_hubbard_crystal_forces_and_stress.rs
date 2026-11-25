@@ -1,6 +1,5 @@
 //! Integration test verifying DFT+U crystal forces and stresses wiring.
 mod periodic_gradient_crystals_support;
-mod periodic_stress_crystals_support;
 mod setup_shells_support;
 
 use mandacaru_core::{
@@ -25,7 +24,6 @@ use mandacaru_core::{
 };
 use nalgebra::{Matrix3, Vector3};
 use periodic_gradient_crystals_support::{inputs, provider, Data};
-use periodic_stress_crystals_support::load;
 use setup_shells_support::dataset;
 use std::sync::Arc;
 
@@ -141,7 +139,7 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
 
 #[test]
 fn hubbard_provider_and_stress_wiring() {
-    let mut data = load("lih");
+    let mut data = Data::load("lih");
     data.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
         shells: vec![dummy_shell(0.2)],

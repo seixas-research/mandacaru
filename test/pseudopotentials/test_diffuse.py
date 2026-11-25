@@ -15,9 +15,7 @@ one-center Gram-Schmidt, the shell counts per element, the default recipe and
 the molecule path (ghosts, the box warning, the per-element form).
 """
 
-import json
 import warnings
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -35,24 +33,6 @@ from .recipe_view import free_valence_rms
 from mandacaru.pseudopotentials.orbitals import pseudo_basis
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
-
-REFERENCE = Path(__file__).resolve().parents[1] / "migration" / "reference" / "paw"
-META = json.loads((REFERENCE / "diffuse.json").read_text())
-FROZEN = np.load(REFERENCE / "diffuse.npz")
-
-
-def close(value, expected, tol=1e-9):
-    """Largest difference relative to the largest entry of ``expected``."""
-    value, expected = np.asarray(value, float), np.asarray(expected, float)
-    assert value.shape == expected.shape
-    scale = max(float(np.abs(expected[np.isfinite(expected)]).max(initial=0)),
-                1e-300)
-    assert float(np.nanmax(np.abs(value - expected), initial=0)) <= tol * scale
-
-
-def strided(array):
-    return array[::-(-len(array) // META["max_points"])]
-
 
 def _library_present() -> bool:
     try:
@@ -124,78 +104,6 @@ class TestOption:
         refuse_crystal(None)
         with pytest.raises(ValueError, match="molecules"):
             refuse_crystal(True)
-
-
-class TestFrozenPythonOutputs:
-    """The Rust radial functions against the Python ones they replace
-    (``test/migration/reference/paw/diffuse.npz``, inputs in the JSON).  The
-    closed forms agree to 1e-9 (measured 3e-11); the tables behind the
-    Fourier filter and the projection too.
-
-    Since 2026-11-16 the keys that read the shipped library are self-pins of the production
-    routine on the regenerated library (file format 3): the ``library_refreeze`` entry of the
-    JSON beside the reference lists them with the library digests and the extension; the other
-    keys keep their Python-era values."""
-
-    def test_the_width_and_the_support(self):
-        for l, rms, cutoff, alpha, r_cut, cut, unit in FROZEN["parameters"]:
-            got_alpha, got_cut = diffuse_parameters(int(l), rms, cutoff)
-            assert got_alpha == pytest.approx(alpha, rel=1e-9)
-            assert got_cut == pytest.approx(r_cut, rel=1e-9)
-            # c_l = r_cut sqrt(alpha) and the unit-alpha rms are the factors.
-            assert got_cut * np.sqrt(got_alpha) == pytest.approx(cut, rel=1e-9)
-            assert rms * np.sqrt(got_alpha) == pytest.approx(unit, rel=1e-9)
-
-    @pytest.mark.parametrize("l", [0, 1, 2])
-    @pytest.mark.parametrize("cutoff_norm", [1e-4, 1e-6])
-    def test_the_radial_function(self, l, cutoff_norm):
-        values, alpha, r_cut = diffuse_radial(
-            FROZEN["radial_r"], l, 4.0, cutoff_norm)
-        close(values, FROZEN[f"radial_{l}_{cutoff_norm}"], 1e-10)
-        close([alpha, r_cut], FROZEN[f"radial_{l}_{cutoff_norm}_ar"], 1e-10)
-
-    @needs_library
-    def test_the_free_valence_radii(self):
-        for symbol, expected in META["free_valence_rms"].items():
-            got = free_valence_rms(get_paw(symbol))
-            assert {str(k) for k in got} == set(expected)
-            for l, value in got.items():
-                assert value == pytest.approx(expected[str(l)], rel=1e-9)
-
-    @needs_library
-    @pytest.mark.parametrize("case", [c for c in META["cases"]
-                                      if "error" not in c],
-                             ids=lambda c: c["tag"])
-    def test_the_shells_and_their_tables(self, case):
-        symbol = case["symbol"]
-        record = {}
-        functions, _owners = pseudo_basis(
-            [symbol], np.zeros((1, 3)), {symbol: get_paw(symbol)},
-            options={"size": "DZP", "energy_shift": 0.1, "diffuse": case["spec"]},
-            filter_wavevector=case["k_c"], report=record)
-        assert len(functions) == case["n_functions"]
-        shells = record["diffuse"].get(symbol, [])
-        assert len(shells) == len(case["shells"])
-        for got, (l, index, n, ref_l, ref_rms, rms, alpha, r_cut, residual,
-                  accepted, r_max) in zip(shells, case["shells"]):
-            assert (got.l, got.index, got.n, got.reference_l,
-                    got.accepted) == (l, index, n, ref_l, accepted)
-            for value, expected in ((got.reference_rms, ref_rms),
-                                    (got.rms, rms), (got.alpha, alpha),
-                                    (got.r_cut, r_cut), (got.r_max, r_max)):
-                assert value == pytest.approx(expected, rel=1e-9)
-            assert got.residual == pytest.approx(residual, rel=1e-8, abs=1e-12)
-        tables = {}
-        for f in functions:
-            if f.diffuse:
-                tables.setdefault(id(f.table.values), f.table)
-        assert len(tables) == len(case["tables"])
-        for i, (table, (n, l, length, r_end)) in enumerate(
-                zip(tables.values(), case["tables"])):
-            assert (table.n, table.l, len(table.r)) == (n, l, length)
-            assert float(table.r[-1]) == pytest.approx(r_end, rel=1e-12)
-            close(strided(table.r), FROZEN[f"{case['tag']}_{i}_r"], 1e-13)
-            close(strided(table.values), FROZEN[f"{case['tag']}_{i}_v"], 1e-8)
 
 
 @needs_library

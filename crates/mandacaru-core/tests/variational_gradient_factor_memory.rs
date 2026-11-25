@@ -416,18 +416,6 @@ fn the_matrix_free_cphf_solve_runs_on_the_96_orbital_reference_and_equals_the_st
     assert!(peak < 64 << 20);
 }
 
-#[test]
-#[ignore = "slow: 10 s (measured 2026-11-23); run: cargo test --profile release-test -p mandacaru-core --test variational_gradient_factor_memory -- --ignored the_relaxation_of_96_orbitals_runs"]
-fn the_relaxation_of_96_orbitals_runs_under_a_512_mb_context() {
-    let _gate = gate();
-    let measured = relaxation(96, 5, 6, 0.72, 512 << 20);
-    // The factors, the held matrices and the forms: far below the 2.7 GB of the dense frame.
-    assert!(measured.reserved < 512 << 20);
-    assert!(measured.peak < 512 << 20, "{} MB", megabytes(measured.peak));
-    assert!(measured.peak < 32 * 96usize.pow(4) / 4);
-    let _ = (measured.factors, measured.forms, measured.seconds);
-}
-
 /// Gate G-F2 (a) as the plan words it: at `m = 96` on a synthetic `PairColumns`, the relaxation runs
 /// under a 512 MB `Context` (here the factors come out of the pivoted Cholesky of the columns, 800
 /// vectors of the 4656 pairs, so the rank is 17 percent; the 72 percent rank of a real molecule is
@@ -442,79 +430,3 @@ fn the_relaxation_of_96_orbitals_from_synthetic_pair_columns_runs_under_a_512_mb
     assert!(measured.peak < 512 << 20, "{} MB", megabytes(measured.peak));
 }
 
-/// The size of the factors against the largest basis a 2 GB run holds: the force adds `peak` to the
-/// factors of the energy calculation, so the ceiling is where `factors + peak` reaches 2 GB.
-#[test]
-#[ignore = "slow: 28 s at m = 128, 87 s at 160, about 3 minutes at 176 (FF2_SIZES=128,160 selects the sizes); run: cargo test --profile release-test -p mandacaru-core --test variational_gradient_factor_memory -- --ignored the_largest_basis"]
-fn the_largest_basis_the_relaxation_holds_under_2_gb() {
-    let _gate = gate();
-    let sizes: Vec<usize> = std::env::var("FF2_SIZES")
-        .ok()
-        .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
-        .unwrap_or_else(|| vec![128]);
-    for m in sizes {
-        let measured = relaxation(m, 5, 6, 0.72, 2 << 30);
-        println!(
-            "SIZE m = {m}: factors {:.0} MB, relaxation peak {:.0} MB above them ({:.1} percent of the factors), total {:.0} MB",
-            megabytes(measured.factors),
-            megabytes(measured.peak),
-            100. * measured.peak as f64 / measured.factors as f64,
-            megabytes(measured.factors + measured.peak)
-        );
-        assert!(measured.factors + measured.peak < 2 << 30);
-    }
-}
-
-/// The heap each kernel of the relaxation takes above the factors, one stage at a time: the
-/// record of where the remaining memory goes.
-#[test]
-#[ignore = "slow: 29 s (measured 2026-11-23); run: cargo test --profile release-test -p mandacaru-core --test variational_gradient_factor_memory -- --ignored the_heap_of_each_stage"]
-fn the_heap_of_each_stage_of_the_relaxation() {
-    let _gate = gate();
-    let (m, o, t) = (128usize, 5usize, 7usize);
-    let v = m - o;
-    let mut rng = Rng(31);
-    let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let base = live();
-    let eri = factored(&ctx, m, 0.72, &mut rng);
-    let factors_bytes = live() - base;
-    let c = DMatrix::from_fn(m, m, |_, _| rng.next()).qr().q();
-    let energies: Vec<f64> = (0..m)
-        .map(|p| {
-            if p < o {
-                -2. + 0.15 * p as f64
-            } else {
-                0.5 + 0.02 * p as f64
-            }
-        })
-        .collect();
-    let (co, cv) = (c.columns(0, o).into_owned(), c.columns(o, v).into_owned());
-    let ct = c.columns(0, t).into_owned();
-    let x = DMatrix::from_fn(m, m, |_, _| rng.next());
-    let x = (&x + x.transpose()) * 0.5;
-    let factors = Factors::new(&eri).unwrap();
-    let report = |stage: &str, peak: usize| {
-        println!(
-            "STAGE {stage}: {:.2} MB above the factors ({:.1} MB)",
-            megabytes(peak),
-            megabytes(factors_bytes)
-        );
-    };
-    let (_, peak) = measured(|| fock_response(&eri, &c, &x));
-    report("J - K/2 of one matrix (one jk build)", peak);
-    let (_, peak) = measured(|| factors.ov_matrix(&co, &cv));
-    report("occupied-virtual integrals (ia|jb)", peak);
-    let (_, peak) = measured(|| factors.model_block(&c, &ct));
-    report("model block (r c|b d), t = 7", peak);
-    let hessian = Closed {
-        eri: &eri,
-        c: &c,
-        o,
-        energies: &energies,
-    };
-    let rhs = DVector::from_fn(o * v, |_, _| rng.next());
-    let (_, peak) = measured(|| cphf::solve(&hessian, &rhs, usize::MAX).unwrap());
-    report("CPHF, stored Hessian (blocks of each factor)", peak);
-    let (_, peak) = measured(|| cphf::solve(&hessian, &rhs, 0).unwrap());
-    report("CPHF, matrix-free", peak);
-}

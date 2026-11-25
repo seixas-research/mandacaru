@@ -133,32 +133,6 @@ fn every_term_of_the_closed_shell_gradient_has_its_own_oracle() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
-#[test]
-#[ignore = "slow: 11 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_terms -- --ignored every_term_of_the_open_shell_gradient_has_its_own_oracle"]
-fn every_term_of_the_open_shell_gradient_has_its_own_oracle() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let bent = integrals(
-            &ctx,
-            &[[0., 0., 0.], [1.7, 0., 0.3], [0.4, 1.6, -0.5]],
-            "pbe",
-        );
-        for method in [Method::Ks("pbe"), Method::Hf("uhf")] {
-            let state = solve(&bent, method, [2, 1]);
-            let worst = gate(
-                &ctx,
-                Case {
-                    label: "H3 doublet",
-                    base: &bent,
-                    state: &state,
-                    components: &[(0, 0), (1, 2), (2, 1)],
-                },
-            );
-            assert_gated(&worst);
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
 #[allow(dead_code)]
 fn unused() -> [[f64; 3]; 2] {
     H2

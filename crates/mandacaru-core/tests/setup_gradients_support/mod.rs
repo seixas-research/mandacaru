@@ -1,22 +1,26 @@
-//! Shared by the `setup_gradients*`, `setup_basis_gradient` and `setup_remainder` tests: the
-//! frozen replay files of the periodic WP-X block (`reference/periodic/wpx/<case>.json`, Python
-//! outputs with the inputs that produced them and the floors measured per quantity), and the
-//! cells, bases and datasets rebuilt from those inputs.
+//! Shared by the `setup_gradients*`, `setup_basis_gradient` and `setup_remainder` tests, and by the
+//! `setup_pulay*` and `strain_*` fixtures: the cells (Si, Al2 or Al, SZ, `lda-sr`) the Rust setup
+//! builds in the test, with their datasets, local potentials, basis and lattice-sum inputs.
+//! Needs `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
+
+#[path = "../setup_support/mod.rs"]
+mod support;
 
 use mandacaru_core::{
     paw::record::PawDataset,
     periodic::setup::{
         ions::LocalPotential,
         shapes::{Atom, Channel, Sites},
-        shells::{Radial, Shell, Shells},
+        shells::Shells,
+        PeriodicSetup,
     },
     Context,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use support::{paw_root, Spec};
 
 pub fn context() -> Context {
     Context::new(Some(1), 1 << 30).unwrap()
@@ -32,35 +36,6 @@ pub fn reals(v: &Value) -> Vec<f64> {
 
 pub fn triples(v: &[f64]) -> Vec<[f64; 3]> {
     v.chunks(3).map(|c| [c[0], c[1], c[2]]).collect()
-}
-
-/// `{shape, dtype, re[, im]}` of the freeze scripts.
-pub struct Array {
-    pub shape: Vec<usize>,
-    pub re: Vec<f64>,
-    pub im: Option<Vec<f64>>,
-}
-impl Array {
-    pub fn read(v: &Value) -> Self {
-        Self {
-            shape: v["shape"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|x| x.as_u64().unwrap() as usize)
-                .collect(),
-            re: reals(&v["re"]),
-            im: v.get("im").map(reals),
-        }
-    }
-    pub fn complex(&self) -> Vec<Complex64> {
-        let zero = vec![0.; self.re.len()];
-        self.re
-            .iter()
-            .zip(self.im.as_ref().unwrap_or(&zero))
-            .map(|(r, i)| Complex64::new(*r, *i))
-            .collect()
-    }
 }
 
 /// Largest difference over the largest magnitude of the reference (absolute when the reference
@@ -84,53 +59,93 @@ pub fn relative_real(got: &[f64], want: &[f64]) -> f64 {
     relative(&c(got), &c(want))
 }
 
-/// One frozen case.
+/// One cell: `si` (the Si cell on a 10^3 grid with its second atom off the ideal site), `si_sym`
+/// (the ideal diamond cell), `al` (fcc Al, one atom, 8^3), `al2` (Al, two atoms in a cubic cell,
+/// 10^3) or `lih` (the skew LiH cell, 8 x 9 x 10).
 pub struct Case {
     pub name: &'static str,
-    json: Value,
+    spec: Spec,
 }
 impl Case {
     pub fn load(name: &'static str) -> Self {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test/migration/reference/periodic/wpx")
-            .join(format!("{name}.json"));
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-        Self {
-            name,
-            json: serde_json::from_str(&text).unwrap(),
-        }
+        let a = 7.65;
+        let spec = match name {
+            "si_sym" => support::silicon(),
+            // The second atom is off its ideal site by a generic vector, so nothing is symmetric.
+            "si" => {
+                let mut si = support::silicon();
+                si.fractional[1] = [0.25 + 0.011, 0.25 - 0.006, 0.25 + 0.009];
+                si
+            }
+            "al" => Spec {
+                library: "lda-sr",
+                symbols: vec!["Al"],
+                lattice: Matrix3::from_columns(&[
+                    nalgebra::Vector3::new(0., a / 2., a / 2.),
+                    nalgebra::Vector3::new(a / 2., 0., a / 2.),
+                    nalgebra::Vector3::new(a / 2., a / 2., 0.),
+                ]),
+                grid: [8, 8, 8],
+                fractional: vec![[0.; 3]],
+                moments: vec![0.],
+                functional: "lda",
+                basis: "SZ",
+                spin: false,
+                spinor: false,
+                mesh: [1, 1, 1],
+                reduce: false,
+                hubbard: None,
+            },
+            "al2" => Spec {
+                library: "lda-sr",
+                symbols: vec!["Al", "Al"],
+                lattice: Matrix3::from_diagonal(&nalgebra::Vector3::new(a, a, a)),
+                grid: [10, 10, 10],
+                fractional: vec![[0.; 3], [0.5, 0.5, 0.45]],
+                moments: vec![0.; 2],
+                functional: "lda",
+                basis: "SZ",
+                spin: false,
+                spinor: false,
+                mesh: [1, 1, 1],
+                reduce: false,
+                hubbard: None,
+            },
+            "lih" => Spec {
+                library: "lda-sr",
+                symbols: vec!["Li", "H"],
+                lattice: Matrix3::from_row_slice(&[8., 1., 0.5, 0., 9., 1., 0., 0., 10.]),
+                grid: [8, 9, 10],
+                fractional: vec![[0.1, 0.2, 0.3], [0.55, 0.6, 0.7]],
+                moments: vec![0.; 2],
+                functional: "lda",
+                basis: "SZ",
+                spin: false,
+                spinor: false,
+                mesh: [1, 1, 1],
+                reduce: false,
+                hubbard: None,
+            },
+            other => panic!("no setup case named {other}"),
+        };
+        Self { name, spec }
     }
-    pub fn inputs(&self) -> &Value {
-        &self.json["inputs"]
+    pub fn spec(&self) -> &Spec {
+        &self.spec
     }
-    pub fn quantity(&self, key: &str) -> Array {
-        Array::read(&self.json["quantities"][key])
+    pub fn setup(&self, ctx: &Context) -> PeriodicSetup {
+        self.spec.setup(ctx)
     }
-    /// The gate of a quantity: `100 x` its measured 1-ulp-input floor, never below 1e-12
-    /// (relative to the array maximum).
-    pub fn gate(&self, key: &str) -> f64 {
-        let floor = self.json["floors"][key]["ulp_rel"].as_f64().unwrap_or(0.);
-        (100. * floor).max(1e-12)
-    }
-    pub fn scale(&self, key: &str) -> f64 {
-        self.json["floors"][key]["scale"].as_f64().unwrap()
+    pub fn grid_shape(&self) -> [usize; 3] {
+        self.spec.grid
     }
     pub fn atoms(&self) -> usize {
-        self.inputs()["lattice_sums"]["charges"]["shape"][0]
-            .as_u64()
-            .unwrap() as usize
+        self.spec.symbols.len()
     }
     pub fn dataset(&self, ctx: &Context, atom: usize) -> PawDataset {
-        // The dead-block case carries symbols only; the eight carry the file names.
-        let named = self.inputs()["replay"]["datasets"][atom].as_str();
-        let symbol = self.inputs()["symbols"][atom].as_str().unwrap_or("");
-        let owned = format!("lda-sr/{symbol}.parquet");
-        let name = named.unwrap_or(&owned);
-        let root = std::env::var_os("MANDACARU_PAW_PATH")
-            .filter(|v| !v.is_empty())
-            .expect("MANDACARU_PAW_PATH is unset: the gradient tests read the shipped datasets");
-        PawDataset::read(ctx, &PathBuf::from(root).join(name))
-            .unwrap_or_else(|e| panic!("{name}: {e}"))
+        let symbol = self.spec.symbols[atom];
+        let name = format!("{}/{symbol}.parquet", self.spec.library);
+        PawDataset::read(ctx, &paw_root().join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
     pub fn potentials(&self, ctx: &Context) -> Vec<LocalPotential> {
         (0..self.atoms())
@@ -140,128 +155,43 @@ impl Case {
             })
             .collect()
     }
-    /// The cell of the dead-block case `si_sym` (no `lattice_sums` record): lattice and centers
-    /// from the inputs, the width from the frozen split width, charges and compensation radii
-    /// from the datasets, channels from the density channels.
-    fn cell_of_dead_block(&self) -> Cell {
-        let ctx = context();
-        let inputs = self.inputs();
-        let centers = triples(&Array::read(&inputs["centers_bohr"]).re);
-        let datasets: Vec<PawDataset> = (0..centers.len()).map(|a| self.dataset(&ctx, a)).collect();
-        Cell {
-            atoms: centers
-                .iter()
-                .zip(&datasets)
-                .map(|(c, d)| Atom {
-                    center: *c,
-                    charge: d.valence_charge,
-                    compensation_radius: d.compensation_radius,
-                })
-                .collect(),
-            channels: inputs["density_channels"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| {
-                    (
-                        c[0].as_u64().unwrap() as usize,
-                        c[1].as_u64().unwrap() as usize,
-                        c[2].as_i64().unwrap() as i32,
-                    )
-                })
-                .collect(),
-            lattice: Matrix3::from_row_slice(&Array::read(&inputs["lattice_bohr"]).re),
-            sigma: self.quantity("local_split_width").re[0],
-        }
-    }
     pub fn cell(&self) -> Cell {
-        if self.inputs()["lattice_sums"].is_null() {
-            return self.cell_of_dead_block();
-        }
-        let sums = &self.inputs()["lattice_sums"];
-        let centers = triples(&Array::read(&sums["centers_bohr"]).re);
-        let charges = Array::read(&sums["charges"]).re;
-        let radii = reals(&self.inputs()["replay"]["compensation_radius_bohr"]);
+        let ctx = context();
+        let setup = self.setup(&ctx);
+        let atoms = setup
+            .centers
+            .iter()
+            .zip(&setup.atoms_species)
+            .map(|(&center, &species)| Atom {
+                center,
+                charge: setup.datasets[species].valence_charge,
+                compensation_radius: setup.datasets[species].compensation_radius,
+            })
+            .collect();
         Cell {
-            atoms: centers
-                .iter()
-                .zip(&charges)
-                .zip(&radii)
-                .map(|((c, z), r)| Atom {
-                    center: *c,
-                    charge: *z,
-                    compensation_radius: *r,
-                })
-                .collect(),
-            channels: sums["channels"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| {
-                    (
-                        c[0].as_u64().unwrap() as usize,
-                        c[1].as_u64().unwrap() as usize,
-                        c[2].as_i64().unwrap() as i32,
-                    )
-                })
-                .collect(),
-            lattice: Matrix3::from_row_slice(&Array::read(&sums["lattice_bohr"]).re),
-            sigma: sums["sigma_bohr"].as_f64().unwrap(),
+            atoms,
+            channels: setup.channels.clone(),
+            lattice: setup.lattice,
+            sigma: setup.sigma,
         }
     }
     /// The basis of the case as shells (one per atom and table) and the function list
     /// `(atom, l, m, center)` in crystal order.
-    pub fn basis(&self, ctx: &Context) -> (Shells, Vec<(usize, usize, i32, [f64; 3])>) {
-        let tables: Vec<(usize, Arc<Radial>)> = self.inputs()["basis_radial_tables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| {
-                let r = Array::read(&t["r"]).re;
-                let values = Array::read(&t["values"]).re;
-                (
-                    t["l"].as_u64().unwrap() as usize,
-                    Arc::new(Radial::new(ctx, &r, &values, None).unwrap()),
-                )
-            })
-            .collect();
-        let functions: Vec<_> = self.inputs()["basis_functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| {
-                (
-                    f["atom"].as_u64().unwrap() as usize,
-                    f["table"].as_u64().unwrap() as usize,
-                    f["m"].as_i64().unwrap() as i32,
-                    {
-                        let c = reals(&f["center_bohr"]);
-                        [c[0], c[1], c[2]]
-                    },
-                )
-            })
-            .collect();
-        let mut shells: Vec<Shell> = Vec::new();
-        for (row, &(_, table, m, center)) in functions.iter().enumerate() {
-            match shells.last_mut() {
-                Some(s) if s.center == center && Arc::ptr_eq(&s.radial, &tables[table].1) => {
-                    s.ms.push(m);
-                    s.rows.push(row);
-                }
-                _ => shells.push(Shell {
-                    center,
-                    l: tables[table].0,
-                    ms: vec![m],
-                    rows: vec![row],
-                    radial: tables[table].1.clone(),
-                }),
+    pub fn basis(&self, _ctx: &Context) -> (Shells, Vec<(usize, usize, i32, [f64; 3])>) {
+        let ctx = context();
+        let setup = self.setup(&ctx);
+        let mut list = vec![(0, 0, 0, [0.; 3]); setup.shells.functions()];
+        for shell in setup.shells.shells() {
+            let atom = setup
+                .centers
+                .iter()
+                .position(|c| *c == shell.center)
+                .expect("a shell sits on an atom");
+            for (&row, &m) in shell.rows.iter().zip(&shell.ms) {
+                list[row] = (atom, shell.l, m, shell.center);
             }
         }
-        let list = functions
-            .iter()
-            .map(|&(atom, table, m, center)| (atom, tables[table].0, m, center))
-            .collect();
-        (Shells::new(shells).unwrap(), list)
+        (setup.shells.clone(), list)
     }
 }
 

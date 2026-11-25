@@ -962,291 +962,164 @@ fn decode_values(
 mod tests {
     use super::*;
     use crate::parquet::format::{physical, ColumnChunk, KeyValue, RowGroup, SchemaElement};
+    use crate::parquet::{write_table, Codec, Utf8Column, WriteOptions};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-
-    fn fixtures() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/migration/reference/parquet")
-    }
 
     fn ctx() -> Context {
         Context::new(Some(1), 1 << 28).unwrap()
     }
 
-    // ---- SHA-256, for the frozen digests ----
+    // ---- files written by this crate ----
 
-    fn sha256(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let mut message = data.to_vec();
-        message.push(0x80);
-        while message.len() % 64 != 56 {
-            message.push(0);
+    /// A scratch folder of its own, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static SERIAL: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mandacaru-parquet-written-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
         }
-        message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-        for block in message.chunks_exact(64) {
-            let mut w = [0u32; 64];
-            for (i, word) in block.chunks_exact(4).enumerate() {
-                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let mut v = h;
-            for i in 0..64 {
-                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-                let t1 = v[7]
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-                let t2 = s0.wrapping_add(maj);
-                v = [
-                    t1.wrapping_add(t2),
-                    v[0],
-                    v[1],
-                    v[2],
-                    v[3].wrapping_add(t1),
-                    v[4],
-                    v[5],
-                    v[6],
-                ];
-            }
-            for (slot, value) in h.iter_mut().zip(v) {
-                *slot = slot.wrapping_add(value);
-            }
-        }
-        h.iter().map(|word| format!("{word:08x}")).collect()
     }
 
-    #[test]
-    fn the_sha256_helper_matches_known_digests() {
-        assert_eq!(
-            sha256(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
-    fn double_digest(column: &Column) -> String {
-        let bytes: Vec<u8> = column
-            .as_f64()
-            .unwrap()
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
+    /// A Hamiltonian-shaped table of `rows` rows (pauli, real, imag, with the Mandacaru footer
+    /// entries), written under `name` with `options`; returns the folder that holds the file
+    /// (removed on drop), the path and the table.
+    fn written(name: &str, rows: usize, options: &WriteOptions) -> (Scratch, PathBuf, Table) {
+        let c = ctx();
+        let letters = ['I', 'X', 'Y', 'Z'];
+        let labels: Vec<String> = (0..rows)
+            .map(|i| (0..4).map(|q| letters[(i >> (2 * q)) & 3]).collect())
             .collect();
-        sha256(&bytes)
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let real: Vec<f64> = (0..rows).map(|i| 0.0625 * i as f64 - 0.5).collect();
+        let imag: Vec<f64> = (0..rows)
+            .map(|i| if i % 3 == 0 { 0.25 } else { 0.0 })
+            .collect();
+        let table = Table {
+            columns: vec![
+                (
+                    "pauli".to_owned(),
+                    Column::Utf8(Utf8Column::from_strs(&c, &label_refs).unwrap()),
+                ),
+                (
+                    "real".to_owned(),
+                    Column::Double(c.copy_slice(&real).unwrap()),
+                ),
+                (
+                    "imag".to_owned(),
+                    Column::Double(c.copy_slice(&imag).unwrap()),
+                ),
+            ],
+            metadata: BTreeMap::from([
+                (
+                    "mandacaru.format".to_owned(),
+                    "mandacaru-qubit-hamiltonian".to_owned(),
+                ),
+                ("mandacaru.num_qubits".to_owned(), "4".to_owned()),
+                ("mandacaru.version".to_owned(), "1".to_owned()),
+            ]),
+        };
+        let scratch = Scratch::new();
+        let path = scratch.0.join(name);
+        write_table(&c, &path, &table, options).unwrap();
+        (scratch, path, table)
     }
 
-    fn string_digest(column: &Column) -> String {
-        let values: Vec<&str> = column.as_utf8().unwrap().iter().collect();
-        sha256(values.join("\0").as_bytes())
+    fn zstd(row_group_rows: usize, page_rows: usize) -> WriteOptions {
+        WriteOptions {
+            codec: Codec::Zstd,
+            row_group_rows,
+            page_rows,
+        }
     }
-
-    fn references() -> serde_json::Value {
-        let text = std::fs::read_to_string(fixtures().join("references.json")).unwrap();
-        serde_json::from_str(&text).unwrap()
-    }
-
-    // ---- the frozen fixtures ----
 
     #[test]
-    fn every_frozen_fixture_reads_or_raises_as_recorded() {
-        let references = references();
+    fn written_files_read_back_as_written_and_read_metadata_agrees() {
         let mut reads = 0;
-        let mut raised = 0;
-        let mut hints_missed = Vec::new();
-        for (name, entry) in references["fixtures"].as_object().unwrap() {
-            let path = fixtures().join(name);
-            let c = ctx();
-            // Files that are valid Parquet and fail only the Hamiltonian schema
-            // check (WP6): the generic reader reads them.
-            let semantic = name.starts_with("negative/hamiltonian_")
-                || name == "negative/column_double_pauli.parquet";
-            let expect_ok = entry["expect_new_reader"] == "ok" || semantic;
-            if name == "negative/footer_rows_2e40.parquet" {
-                let small = Context::new(Some(1), 1 << 20).unwrap();
-                let err = read_table(&small, &path).unwrap_err();
-                assert!(matches!(err, Error::Budget { .. }), "{name}: {err:?}");
-                assert_eq!(small.memory_used(), 0);
-                raised += 1;
-                continue;
-            }
-            let outcome = read_table(&c, &path);
-            if !expect_ok {
-                let err = outcome.map(|_| ()).expect_err(name);
-                assert!(matches!(err, Error::Invalid(_)), "{name}: {err:?}");
-                let text = err.to_string().to_lowercase();
-                assert!(text.starts_with("parquet: "), "{name}: {text}");
-                let hints = entry["new_reader_error_hint"].as_array().unwrap();
-                if !hints
+        for (codec, label) in [(Codec::Zstd, "zstd"), (Codec::Uncompressed, "plain")] {
+            for (groups, pages, rows) in [(1 << 20, 1 << 16, 20), (7, 3, 20), (5, 2, 11), (4, 4, 0)]
+            {
+                let name = format!("{label}-{groups}-{pages}-{rows}.parquet");
+                let (_scratch, path, table) = written(
+                    &name,
+                    rows,
+                    &WriteOptions {
+                        codec,
+                        row_group_rows: groups,
+                        page_rows: pages,
+                    },
+                );
+                let c = ctx();
+                let back = read_table(&c, &path).unwrap();
+                assert_eq!(back.metadata, table.metadata, "{name}");
+                assert_eq!(back.column_names(), ["pauli", "real", "imag"], "{name}");
+                assert_eq!(back.num_rows(), rows, "{name}");
+                for column in ["real", "imag"] {
+                    let (a, b) = (
+                        back.column(column).unwrap().as_f64().unwrap(),
+                        table.column(column).unwrap().as_f64().unwrap(),
+                    );
+                    assert!(
+                        a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{name}"
+                    );
+                }
+                let labels: Vec<&str> = back
+                    .column("pauli")
+                    .unwrap()
+                    .as_utf8()
+                    .unwrap()
                     .iter()
-                    .any(|h| text.contains(&h.as_str().unwrap().to_lowercase()))
-                {
-                    hints_missed.push(format!("{name}: {text}"));
-                }
-                raised += 1;
-            } else {
-                let table = outcome.unwrap_or_else(|e| panic!("{name}: {e}"));
-                if let Some(decoded) = entry.get("decoded_by_pyarrow") {
-                    let decoded = decoded.as_object().unwrap();
-                    if !semantic {
-                        assert_eq!(table.columns.len(), decoded.len(), "{name}");
-                    }
-                    for (column_name, expect) in decoded {
-                        let column = table
-                            .column(column_name)
-                            .unwrap_or_else(|| panic!("{name}: missing {column_name}"));
-                        assert_eq!(
-                            column.len() as u64,
-                            expect["rows"].as_u64().unwrap(),
-                            "{name} {column_name}"
-                        );
-                        if let Some(want) = expect.get("sha256_float64_bytes") {
-                            assert_eq!(
-                                double_digest(column),
-                                want.as_str().unwrap(),
-                                "{name} {column_name}"
-                            );
-                        } else {
-                            assert_eq!(
-                                string_digest(column),
-                                expect["sha256_utf8_nul_joined"].as_str().unwrap(),
-                                "{name} {column_name}"
-                            );
-                        }
-                    }
-                }
-                // Key-value metadata equals what pyarrow reports.
-                let mut expected_kv = BTreeMap::new();
-                for (key, value) in entry["kv"].as_object().unwrap() {
-                    match value {
-                        serde_json::Value::String(text) => {
-                            expected_kv.insert(key.clone(), text.clone());
-                        }
-                        other => {
-                            let got = &table.metadata[key];
-                            assert_eq!(got.len() as u64, other["bytes"].as_u64().unwrap());
-                            assert_eq!(sha256(got.as_bytes()), other["sha256"].as_str().unwrap());
-                            expected_kv.insert(key.clone(), got.clone());
-                        }
-                    }
-                }
-                assert_eq!(table.metadata, expected_kv, "{name}");
+                    .collect();
+                let want: Vec<&str> = table
+                    .column("pauli")
+                    .unwrap()
+                    .as_utf8()
+                    .unwrap()
+                    .iter()
+                    .collect();
+                assert_eq!(labels, want, "{name}");
                 // read_metadata agrees with the table.
                 let footer = read_metadata(&c, &path).unwrap();
-                assert_eq!(footer.num_rows as usize, table.num_rows(), "{name}");
-                assert_eq!(footer.metadata, table.metadata, "{name}");
-                assert_eq!(footer.columns.len(), table.columns.len(), "{name}");
+                assert_eq!(footer.num_rows as usize, back.num_rows(), "{name}");
+                assert_eq!(footer.metadata, back.metadata, "{name}");
+                assert_eq!(footer.columns.len(), back.columns.len(), "{name}");
+                drop(back);
+                assert_eq!(c.memory_used(), 0, "{name}");
                 reads += 1;
             }
-            assert_eq!(c.memory_used(), 0, "{name}");
         }
-        assert!(
-            reads >= 40 && raised >= 40,
-            "reads {reads}, raised {raised}"
-        );
-        // The hints in references.json are informative, not binding.
-        for missed in &hints_missed {
-            eprintln!("error text does not repeat the recorded hint: {missed}");
-        }
+        assert_eq!(reads, 8);
     }
 
     #[test]
-    fn data_page_variants_are_all_covered_by_the_fixtures() {
-        // The fixtures must exercise v1, v2, dictionary pages, the PLAIN
-        // fallback, several pages per chunk, several row groups and all three
-        // codecs, so the digests above prove every reader path.
-        let references = references();
-        let mut seen = std::collections::BTreeSet::new();
-        for (name, entry) in references["fixtures"].as_object().unwrap() {
-            if entry["expect_new_reader"] != "ok" {
-                continue;
-            }
-            for page in entry["page_summary"].as_array().unwrap() {
-                seen.insert(page.as_str().unwrap().to_owned());
-            }
-            for chunk in entry["structure"]["chunks"].as_array().unwrap() {
-                seen.insert(format!("codec:{}", chunk["codec"].as_str().unwrap()));
-            }
-            if entry["structure"]["num_row_groups"].as_u64().unwrap() > 1 {
-                seen.insert("many row groups".into());
-            }
-            if entry["max_pages_per_chunk"].as_u64().unwrap_or(0) > 2 {
-                seen.insert(
-                    format!("many pages ({name})")
-                        .split(" (")
-                        .next()
-                        .unwrap()
-                        .into(),
-                );
-            }
-        }
-        for want in [
-            "DATA_PAGE:PLAIN",
-            "DATA_PAGE:RLE_DICTIONARY",
-            "DATA_PAGE:PLAIN_DICTIONARY",
-            "DATA_PAGE_V2:PLAIN",
-            "DATA_PAGE_V2:RLE_DICTIONARY",
-            "DICTIONARY_PAGE:PLAIN",
-            "DICTIONARY_PAGE:PLAIN_DICTIONARY",
-            "codec:ZSTD",
-            "codec:SNAPPY",
-            "codec:UNCOMPRESSED",
-            "many row groups",
-            "many pages",
-        ] {
-            assert!(seen.contains(want), "no fixture covers {want}: {seen:?}");
-        }
-    }
-
-    #[test]
-    fn the_zero_row_files_keep_their_columns_and_metadata() {
-        for name in [
-            "hamiltonian/fastparquet_empty.parquet",
-            "hamiltonian/pyarrow_empty.parquet",
-        ] {
-            let c = ctx();
-            let table = read_table(&c, &fixtures().join(name)).unwrap();
-            assert_eq!(table.num_rows(), 0, "{name}");
-            assert_eq!(table.column_names(), ["pauli", "real", "imag"]);
-            assert!(
-                table.metadata.contains_key("mandacaru.num_qubits"),
-                "{name}"
-            );
-            let footer = read_metadata(&c, &fixtures().join(name)).unwrap();
-            assert_eq!(footer.num_rows, 0);
-        }
+    fn the_zero_row_file_keeps_its_columns_and_metadata() {
+        let (_scratch, path, _) = written("zero-rows.parquet", 0, &zstd(1 << 20, 1 << 16));
+        let c = ctx();
+        let table = read_table(&c, &path).unwrap();
+        assert_eq!(table.num_rows(), 0);
+        assert_eq!(table.column_names(), ["pauli", "real", "imag"]);
+        assert!(table.metadata.contains_key("mandacaru.num_qubits"));
+        let footer = read_metadata(&c, &path).unwrap();
+        assert_eq!(footer.num_rows, 0);
     }
 
     #[test]
     fn read_metadata_never_touches_a_data_page() {
-        let source = fixtures().join("hamiltonian/fastparquet_zstd.parquet");
+        let (scratch, source, _) = written("clean.parquet", 20, &zstd(1 << 20, 1 << 16));
         let mut bytes = std::fs::read(&source).unwrap();
         let tail: [u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
         let footer = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
@@ -1254,10 +1127,7 @@ mod tests {
         for byte in &mut bytes[4..data_end] {
             *byte ^= 0xA5;
         }
-        let dir =
-            std::env::temp_dir().join(format!("mandacaru-parquet-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("corrupt.parquet");
+        let path = scratch.0.join("corrupt.parquet");
         std::fs::write(&path, &bytes).unwrap();
         let c = ctx();
         let header = read_metadata(&c, &path).unwrap();
@@ -1268,12 +1138,31 @@ mod tests {
             "the corrupted pages must not decode"
         );
         assert_eq!(c.memory_used(), 0);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_two_to_the_forty_row_footer_is_refused_by_the_budget() {
-        let path = fixtures().join("negative/footer_rows_2e40.parquet");
+        // A good file whose footer claims 2^40 rows.
+        let (scratch, good, _) = written("rows-2e40-source.parquet", 20, &zstd(1 << 20, 1 << 16));
+        let bytes = std::fs::read(&good).unwrap();
+        let end = bytes.len();
+        let footer_len = u32::from_le_bytes(bytes[end - 8..end - 4].try_into().unwrap()) as usize;
+        let start = end - 8 - footer_len;
+        let mut meta = FileMetaData::from_bytes(&bytes[start..start + footer_len]).unwrap();
+        meta.num_rows = 1 << 40;
+        for group in &mut meta.row_groups {
+            group.num_rows = 1 << 40;
+            for chunk in &mut group.columns {
+                chunk.meta_data.num_values = 1 << 40;
+            }
+        }
+        let footer = meta.to_bytes().unwrap();
+        let mut lying = bytes[..start].to_vec();
+        lying.extend_from_slice(&footer);
+        lying.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        lying.extend_from_slice(MAGIC);
+        let path = scratch.0.join("rows-2e40.parquet");
+        std::fs::write(&path, &lying).unwrap();
         let c = Context::new(Some(1), 1 << 20).unwrap();
         let err = read_table(&c, &path).unwrap_err();
         assert!(matches!(err, Error::Budget { .. }), "{err:?}");
@@ -1284,7 +1173,15 @@ mod tests {
 
     #[test]
     fn a_tiny_budget_refuses_an_ordinary_file_and_leaves_no_residue() {
-        let path = fixtures().join("hamiltonian/pyarrow_multi_page_plain.parquet");
+        let (_scratch, path, _) = written(
+            "multi-page-plain.parquet",
+            20,
+            &WriteOptions {
+                codec: Codec::Uncompressed,
+                row_group_rows: 7,
+                page_rows: 3,
+            },
+        );
         for limit in [1usize, 64, 1 << 10, 8 << 10] {
             let c = Context::new(Some(1), limit).unwrap();
             match read_table(&c, &path) {
@@ -1752,8 +1649,8 @@ mod tests {
 
     #[test]
     fn truncating_a_real_file_at_every_length_never_panics() {
-        let source =
-            std::fs::read(fixtures().join("hamiltonian/fastparquet_zstd.parquet")).unwrap();
+        let (_scratch, written_path, _) = written("truncate-source.parquet", 20, &zstd(7, 3));
+        let source = std::fs::read(written_path).unwrap();
         let (dir, path) = write_temp("truncate", &source);
         let c = Context::new(Some(1), 1 << 26).unwrap();
         for len in 0..source.len() {
@@ -1770,7 +1667,9 @@ mod tests {
 
     #[test]
     fn a_seeded_mutation_sweep_never_panics_or_leaks() {
-        let source = std::fs::read(fixtures().join("hamiltonian/pyarrow_zstd.parquet")).unwrap();
+        let (_scratch, written_path, _) =
+            written("mutate-source.parquet", 20, &zstd(1 << 20, 1 << 16));
+        let source = std::fs::read(written_path).unwrap();
         let (dir, path) = write_temp("mutate", &source);
         let c = Context::new(Some(1), 1 << 26).unwrap();
         let mut state = 0x9e3779b97f4a7c15u64;

@@ -237,8 +237,7 @@ fn the_probe_sees_the_decoder_thread_and_the_column_workers() {
     );
     assert!(peak <= charged + SLACK);
     // Four workers decoding the columns of a real file, each on its own thread.
-    let bytes =
-        fs::read(parquet_support::fixtures().join("hamiltonian/pyarrow_zstd.parquet")).unwrap();
+    let bytes = parquet_support::fixture("hamiltonian/zstd_multi_page.parquet");
     let (result, peak, reserved) = read_measured(&bytes, 4);
     result.unwrap();
     eprintln!(
@@ -436,9 +435,9 @@ fn a_tiny_compressed_text_page_cannot_make_the_reader_allocate_what_it_claims() 
 
 /// Multi-column files whose columns carry zstd pages.
 const SWEEP_TARGETS: [&str; 3] = [
-    "hamiltonian/pyarrow_zstd.parquet",
-    "hamiltonian/fastparquet_zstd.parquet",
-    "generic/pyarrow_special_values_zstd.parquet",
+    "hamiltonian/zstd.parquet",
+    "hamiltonian/zstd_multi_page.parquet",
+    "generic/zstd_multi_page.parquet",
 ];
 
 const SWEEP_CASES: usize = 6_000;

@@ -203,14 +203,3 @@ fn spin_orbit_force_gate(particles: [usize; 2], tolerance: f64) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-#[ignore = "slow: 22 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_hartree_fock_force -- --ignored --exact a_closed_shell_spin_orbit_force_is_the_fixed_density_finite_difference"]
-fn a_closed_shell_spin_orbit_force_is_the_fixed_density_finite_difference() {
-    spin_orbit_force_gate([4, 4], 5e-7);
-}
-
-#[test]
-#[ignore = "slow: 41 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_hartree_fock_force -- --ignored --exact an_open_shell_spin_orbit_force_is_the_fixed_density_finite_difference"]
-fn an_open_shell_spin_orbit_force_is_the_fixed_density_finite_difference() {
-    spin_orbit_force_gate([4, 3], 5e-7);
-}

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,18 +20,6 @@ from mandacaru.basis.multizeta import RadialTable, zeta_tables
 from mandacaru.models.radial import DEFAULT_NAO_SIZE, ZETA_NAMES, resolve_zeta
 from mandacaru.pseudopotentials.native_context import context
 from mandacaru.integrals import Grid
-
-
-FROZEN = Path(__file__).resolve().parents[1] / "migration" / "reference" / "basis_zetas"
-HYDROGEN = json.loads((FROZEN / "zeta_tables.json").read_text())["hydrogen_1s"]
-
-
-@pytest.fixture(scope="module")
-def frozen():
-    """What the scipy implementation (``split_radius``, ``split_valence_tail``,
-    ``zeta_tables``) returned for the hydrogen 1s below, frozen before it was
-    replaced by ``_native.radial_zetas``."""
-    return np.load(FROZEN / "zeta_tables.npz")
 
 
 @pytest.fixture(scope="module")
@@ -80,28 +67,8 @@ class TestSplitValence:
         zeta = zeta_tables(r, radial, 1, 0, 2, **options)[1].values
         return zeta, float(r[np.flatnonzero(zeta)[-1] + 1])
 
-    def test_the_input_is_the_frozen_hydrogen(self, hydrogen_1s, frozen):
+    def test_split_radius_leaves_the_requested_tail_norm(self, hydrogen_1s):
         r, radial = hydrogen_1s
-        np.testing.assert_allclose(r, frozen["h1s_r"], rtol=1e-12, atol=0)
-        np.testing.assert_allclose(radial, frozen["h1s_values"], rtol=1e-12,
-                                   atol=1e-14)
-
-    def test_the_zetas_match_the_frozen_construction(self, hydrogen_1s, frozen):
-        r, radial = hydrogen_1s
-        tables = zeta_tables(r, radial, 1, 0, 4)
-        assert len(tables) == HYDROGEN["count_out"]
-        for k, table in enumerate(tables, start=1):
-            expected = frozen[f"h1s_zeta{k}"]
-            scale = np.abs(expected).max()
-            assert np.abs(table.values - expected).max() <= 1e-12 * scale
-
-    def test_split_radius_leaves_the_requested_tail_norm(self, hydrogen_1s,
-                                                         frozen):
-        r, radial = hydrogen_1s
-        for norm, expected in zip(HYDROGEN["split_norms"],
-                                  HYDROGEN["split_radii"]):
-            _, r_s = self.split_of(r, radial, split_norm=norm)
-            assert r_s == pytest.approx(expected, rel=1e-14)
         for target in (0.05, 0.15, 0.30):
             _, r_s = self.split_of(r, radial, split_norm=target)
             density = radial ** 2 * r ** 2
@@ -119,18 +86,13 @@ class TestSplitValence:
         assert np.all(zeta[r >= r_s] == 0.0)
         assert np.any(np.abs(zeta[r < r_s]) > 1e-6)
 
-    def test_tail_is_continuous_at_the_split_radius(self, hydrogen_1s, frozen):
+    def test_tail_is_continuous_at_the_split_radius(self, hydrogen_1s):
         """Value and slope are matched there, so no discontinuity is injected:
-        the (unnormalized) frozen tail is zero beyond ``r_s`` and the
-        normalized zeta is that tail over its norm."""
+        the zeta is zero from ``r_s`` on and has already died away at the node before it."""
         r, radial = hydrogen_1s
         zeta, r_s = self.split_of(r, radial)
-        tail = frozen["h1s_tail_default"]
         inside = np.nonzero(r < r_s)[0]
-        assert abs(tail[inside[-1]]) < 1e-3
-        norm = np.sqrt(np.trapezoid(tail * tail * r * r, r))
-        np.testing.assert_allclose(zeta * norm, tail, rtol=0,
-                                   atol=1e-12 * np.abs(tail).max())
+        assert abs(zeta[inside[-1]]) < 1e-3 * np.abs(zeta).max()
 
     def test_zeta_hierarchy_is_strictly_shorter_ranged(self, hydrogen_1s):
         """Each added zeta lives inside the previous one."""

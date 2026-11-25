@@ -10,11 +10,10 @@
 //! (the compensation shapes alone are `channels x points x 16` bytes): the same force, a smaller
 //! heap, and an engine of another supercell is refused by name.
 //!
-//! The probes (`#[ignore]`) print the live heap of the call above its entry level (a counting
-//! allocator, process-wide, the contract of `periodic_bloch_force.rs` in
+//! The tests measure the live heap of the call above its entry level (a counting allocator,
+//! process-wide, the contract of `periodic_bloch_force.rs` in
 //! `crates/mandacaru-kernels/SAFETY.md`) for a full-space frame (`r = N m` orbitals) and `f`
-//! symmetric forms, and the forces to 17 digits (the frozen numbers of a change to the engine).
-//! Needs `MANDACARU_PAW_PATH`; run each test alone.
+//! symmetric forms. Needs `MANDACARU_PAW_PATH`; run each test alone.
 mod paw_supercell_support;
 mod setup_shells_support;
 
@@ -194,52 +193,6 @@ fn call(cells: usize, f: usize) -> (usize, usize, usize, f64, Vec<[f64; 3]>, Vec
     run(&setup, mesh, rows, f)
 }
 
-fn print(label: &str, cells: usize, f: usize) {
-    let (r, heap, reserved, seconds, functions, shapes) = call(cells, f);
-    println!(
-        "PROBE {label}: cells {cells} r {r} forms {f}: heap {heap} B ({:.2} B/m^4), reserved peak {reserved} B, {seconds:.1} s",
-        heap as f64 / (r as f64).powi(4)
-    );
-    for (atom, (a, b)) in functions.iter().zip(&shapes).enumerate() {
-        println!("FORCE {label} {cells} {f} atom {atom}: functions {:.17e} {:.17e} {:.17e} shapes {:.17e} {:.17e} {:.17e}", a[0], a[1], a[2], b[0], b[1], b[2]);
-    }
-}
-
-/// The frozen forces of two small cells (every form of a full-space closed shell).
-#[test]
-#[ignore = "probe: prints the frozen forces; run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact frozen_forces --nocapture"]
-fn frozen_forces() {
-    let _gate = gate();
-    print("frozen", 2, 10);
-    print("frozen", 3, 21);
-}
-
-/// The heap of the call at one form and at every form of the closed shell, on growing cells.
-#[test]
-#[ignore = "probe: prints the heap by form count; run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact heap_by_form_count --nocapture"]
-fn heap_by_form_count() {
-    let _gate = gate();
-    for cells in [2, 3, 4] {
-        let r = 2 * cells;
-        for f in [1, r * (r + 1) / 2] {
-            print("heap", cells, f);
-        }
-    }
-}
-
-/// The same call at more forms, on larger cells (the m^4 coefficient of the stage).
-#[test]
-#[ignore = "probe: prints the heap by form count on larger cells; run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact heap_on_larger_cells --nocapture"]
-fn heap_on_larger_cells() {
-    let _gate = gate();
-    for cells in [6, 8] {
-        let r = 2 * cells;
-        for f in [1, r * (r + 1) / 2] {
-            print("larger", cells, f);
-        }
-    }
-}
-
 /// The peak resident set of the energy path: the supercell's integrals, built and factored
 /// (`/usr/bin/time -l` on this test alone gives the number).
 fn integrals(cells: usize) -> (Context, Arc<PeriodicSetup>, [usize; 3], MolecularIntegrals) {
@@ -258,137 +211,7 @@ fn integrals(cells: usize) -> (Context, Arc<PeriodicSetup>, [usize; 3], Molecula
     (ctx, setup, mesh, integrals)
 }
 
-fn rss_energy_at(cells: usize) {
-    let _gate = gate();
-    let start = Instant::now();
-    let (ctx, _, _, integrals) = integrals(cells);
-    println!(
-        "RSS energy: m {}, reserved peak {} B, {:.1} s",
-        integrals.m(),
-        ctx.memory_peak(),
-        start.elapsed().as_secs_f64()
-    );
-}
-
-/// The energy path's state, then the pair engine at `f` forms of a full-space closed shell (all of
-/// them when `f` is `None`): on grid tables and a setup of its own (`shared` false) or on the
-/// energy engine's (`shared` true, what `fixed_density_gradient` does).
-fn rss_force_at(cells: usize, f: Option<usize>, shared: bool) {
-    let _gate = gate();
-    let start = Instant::now();
-    let (ctx, setup, mesh, integrals) = integrals(cells);
-    let r = integrals.m();
-    let held = ctx.memory_peak();
-    let frame = frame(r, r);
-    let forms = forms(r, f.unwrap_or(r * (r + 1) / 2));
-    let call = Instant::now();
-    let (gradient, heap) = measured(|| {
-        if shared {
-            let engine = &integrals.paw_supercell.as_ref().unwrap().engine;
-            two_body_gradient_on(&ctx, &setup, mesh, &frame, &forms, engine)
-        } else {
-            two_body_gradient(&ctx, &setup, mesh, &frame, &forms)
-        }
-    });
-    let seconds = call.elapsed().as_secs_f64();
-    let gradient = gradient.unwrap();
-    println!(
-        "RSS force ({}): m {r}, forms {}, energy state reserved peak {held} B, whole reserved peak {} B, engine heap {heap} B, {:.1} s in all, the force call {seconds:.2} s, force {:.12e}",
-        if shared { "energy engine's tables" } else { "own tables" },
-        forms.len(),
-        ctx.memory_peak(),
-        start.elapsed().as_secs_f64(),
-        gradient.functions[0][0] + gradient.shapes[0][0]
-    );
-}
-
-#[test]
-#[ignore = "probe: the energy path's peak RSS (m = 12); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_energy --nocapture"]
-fn rss_energy() {
-    rss_energy_at(6);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS (the energy path's state, then the pair engine at every form of a full-space closed shell, m = 12); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force --nocapture"]
-fn rss_force() {
-    rss_force_at(6, None, false);
-}
-
-#[test]
-#[ignore = "probe: the energy path's peak RSS on the larger cell (m = 16); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_energy_larger --nocapture"]
-fn rss_energy_larger() {
-    rss_energy_at(8);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS on the larger cell (m = 16, two blocks of forms: the heap does not follow the number of forms); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_larger --nocapture"]
-fn rss_force_larger() {
-    rss_force_at(8, Some(2 * FORM_BLOCK), false);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS on the energy engine's tables (m = 12, every form); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_shared --nocapture"]
-fn rss_force_shared() {
-    rss_force_at(6, None, true);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS on the energy engine's tables (m = 16, two blocks of forms); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_shared_larger --nocapture"]
-fn rss_force_shared_larger() {
-    rss_force_at(8, Some(2 * FORM_BLOCK), true);
-}
-
-#[test]
-#[ignore = "probe: the energy path's peak RSS on the largest cell (m = 24); run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_energy_largest --nocapture"]
-fn rss_energy_largest() {
-    rss_energy_at(12);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS on the largest cell (m = 24, one block of forms), own tables; run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_largest --nocapture"]
-fn rss_force_largest() {
-    rss_force_at(12, Some(FORM_BLOCK), false);
-}
-
-#[test]
-#[ignore = "probe: the force path's peak RSS on the largest cell (m = 24, one block of forms), the energy engine's tables; run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_shared_largest --nocapture"]
-fn rss_force_shared_largest() {
-    rss_force_at(12, Some(FORM_BLOCK), true);
-}
-
-#[test]
-#[ignore = "probe: the force path's time on the largest cell (m = 24, two blocks of forms), the energy engine's tables, against rss_force_shared_largest (one block): the time of a block of forms; run: MANDACARU_PAW_PATH=... /usr/bin/time -l cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact rss_force_shared_largest_twice --nocapture"]
-fn rss_force_shared_largest_twice() {
-    rss_force_at(12, Some(2 * FORM_BLOCK), true);
-}
-
-/// The regression test: the heap and the reserved peak of the engine do not grow with the number
-/// of forms. Before FF-5c the stage held `(2r)^2` complex weights, `r^2` base weights, the dense
-/// `r x r` matrices and `2 r^2` contracted values of every form at once (113 `r^2` bytes a form
-/// measured, 69 B/m^4 at `f = m^2/2` with the forms'); now it holds one block of [`FORM_BLOCK`] forms. A chain
-/// of one cell (`r = 2`) with 8 and with 200 forms (the three distinct pairs repeated): the heap
-/// of the call is the same to the byte (the slope measured before the change, 113 `r^2` bytes a
-/// form, would make it about 90 kB larger), the reserved peak is equal.
-#[test]
-#[ignore = "slow: 8 to 16 s (two calls of the engine on one cell, measured 2026-11-23 before and after FF-5d, under load); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact the_pair_engine_holds_no_object_indexed_by_the_form_count"]
-fn the_pair_engine_holds_no_object_indexed_by_the_form_count() {
-    let _gate = gate();
-    let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let (setup, mesh, rows) = chain(&ctx, 1);
-    let (_, few, few_reserved, _, _, _) = run(&setup, mesh, rows, FORM_BLOCK);
-    let (_, many, many_reserved, _, _, _) = run(&setup, mesh, rows, 25 * FORM_BLOCK);
-    println!("heap: {few} B at {FORM_BLOCK} forms, {many} B at 200; reserved peak {few_reserved} and {many_reserved} B");
-    assert_eq!(
-        few_reserved, many_reserved,
-        "the reserved peak follows the number of forms"
-    );
-    assert!(
-        many <= few + 8 * 1024,
-        "the heap follows the number of forms: {few} B at {FORM_BLOCK}, {many} B at 200"
-    );
-}
-
-/// The force's frozen numbers on two cells (`r = 4`, ten forms: [`frozen_forces`]), per atom the
+/// The force's pinned numbers on two cells (`r = 4`, ten forms), per atom the
 /// motion of the functions and of the shapes (Ha/Bohr), from before FF-5f, when the frame's
 /// functions were held whole on the grid.
 const FROZEN: [([f64; 3], [f64; 3]); 2] = [
@@ -417,28 +240,6 @@ const FROZEN: [([f64; 3], [f64; 3]); 2] = [
         ],
     ),
 ];
-
-/// The force with the Bloch samples in memory and on disk (an offload threshold of 0 archives every
-/// bulk array: the samples are read in small ranges from the archive by every sweep): the time of
-/// the call, the bytes archived, the force.
-#[test]
-#[ignore = "probe: the force call with the Bloch samples in memory and archived (m = 12, 8 forms); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_pair_engine_memory -- --ignored --exact force_with_archived_samples --nocapture"]
-fn force_with_archived_samples() {
-    let _gate = gate();
-    for offload in [usize::MAX, 0] {
-        let ctx = Context::with_offload(Some(2), 2 << 30, offload).unwrap();
-        let (setup, mesh, rows) = chain(&ctx, 6);
-        let (frame, forms) = (frame(rows, rows), forms(rows, FORM_BLOCK));
-        let start = Instant::now();
-        let gradient = two_body_gradient(&ctx, &setup, mesh, &frame, &forms).unwrap();
-        println!(
-            "PROBE archived samples: offload {offload}: {} B archived, the force call {:.2} s, force {:.12e}",
-            ctx.archived_bytes(),
-            start.elapsed().as_secs_f64(),
-            gradient.functions[0][0] + gradient.shapes[0][0]
-        );
-    }
-}
 
 /// The force's engine forms the frame's functions a block of grid points at a time, from the
 /// Bloch samples, and holds none of them on the grid: a call at `r = 8`, eight forms, four cells

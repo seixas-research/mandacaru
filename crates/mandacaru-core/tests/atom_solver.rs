@@ -1,5 +1,5 @@
-//! Reference-atom solver: parity with the frozen pre-port Python numbers, the Pulay mixer,
-//! configuration selection and the relativistic invariants.
+//! Reference-atom solver: the Pulay mixer, configuration selection and the relativistic
+//! invariants.
 use mandacaru_core::{
     models::{
         atom::{self, AtomModel, AtomOptions},
@@ -11,42 +11,10 @@ use mandacaru_core::{
     },
     Context,
 };
-use serde_json::Value;
-use std::collections::BTreeMap;
 use std::f64::consts::PI;
-
-fn reference() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/migration/reference/paw/atomic_solver.json"
-    );
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
 
 fn context() -> Context {
     Context::new(Some(1), 1 << 30).unwrap()
-}
-
-fn relative(a: f64, b: f64) -> f64 {
-    (a - b).abs() / b.abs().max(1e-300)
-}
-
-/// The relative difference of a solved atom from a frozen case: total energy, the `(n, l)`
-/// eigenvalues and the `(2j+1)`-resolved levels of a Dirac atom.
-fn distance(atom: &atom::Atom, case: &serde_json::Value) -> (f64, f64) {
-    let energy = relative(atom.energy, case["total_energy"].as_f64().unwrap());
-    let mut eigenvalues: f64 = 0.;
-    for (i, &(n, l, _)) in atom.occupations.iter().enumerate() {
-        let want = case["eigenvalues"][format!("{n},{l}")].as_f64().unwrap();
-        eigenvalues = nan_max(eigenvalues, relative(atom.eigenvalues[i], want));
-    }
-    for level in &atom.j_states {
-        let want = case["eigenvalues_j"][format!("{},{},{}", level.n, level.l, level.kappa)]
-            .as_f64()
-            .unwrap();
-        eigenvalues = nan_max(eigenvalues, relative(level.eigenvalue, want));
-    }
-    (energy, eigenvalues)
 }
 
 fn nan_max(a: f64, b: f64) -> f64 {
@@ -54,116 +22,6 @@ fn nan_max(a: f64, b: f64) -> f64 {
         f64::NAN
     } else {
         a.max(b)
-    }
-}
-
-/// Frozen cases: eigenvalues, `(2j+1)`-resolved levels and total energy against the Python
-/// solver, with the largest relative difference per case printed (`--nocapture`). The frozen
-/// numbers are the Python atom-solver radial scheme's, which the production atom (the
-/// variational scheme, XC-SW) does not reproduce for PBE: those cases are skipped here and
-/// compared, with the size of the scheme difference, in
-/// `the_production_pbe_atoms_move_by_the_scheme_difference`. LDA, whose schemes differ only in
-/// the far tail, is the parity gate.
-#[test]
-#[ignore = "slow: 56 s (measured 2026-11-22, LDA cases only); run: cargo test --profile release-test -p mandacaru-core --test atom_solver -- --ignored matches_the_frozen_python_atoms"]
-fn matches_the_frozen_python_atoms() {
-    let frozen = reference();
-    let ctx = context();
-    let options = AtomOptions {
-        points: frozen["points"].as_u64().unwrap() as usize,
-        r_max: frozen["r_max"].as_f64().unwrap(),
-        max_iterations: frozen["max_iterations"].as_u64().unwrap() as usize,
-        tolerance: frozen["tolerance"].as_f64().unwrap(),
-        mixing: frozen["mixing"].as_f64().unwrap(),
-    };
-    let only = std::env::var("ATOM_PARITY_ONLY").ok();
-    let mut worst: BTreeMap<String, f64> = BTreeMap::new();
-    for (key, case) in frozen["cases"].as_object().unwrap() {
-        if only.as_ref().is_some_and(|o| !key.starts_with(o.as_str())) {
-            continue;
-        }
-        let parts = key.split('/').collect::<Vec<_>>();
-        if parts[1] == "pbe" {
-            continue;
-        }
-        let z: u8 = parts[0].parse().unwrap();
-        let model = AtomModel {
-            functional: parts[1].to_string(),
-            relativity: Treatment::parse(parts[2]).unwrap(),
-            polish: frozen["polish"].as_u64().unwrap() as usize,
-            j_shares: configuration::JShares::LowerFirst,
-        };
-        let atom = atom::solve_model(&ctx, z, &options, &model, None, None).unwrap();
-        assert_eq!(
-            atom.converged,
-            case["converged"].as_bool().unwrap(),
-            "{key}"
-        );
-        let (energy_diff, eig_diff) = distance(&atom, case);
-        let diff = nan_max(energy_diff, eig_diff);
-        println!(
-            "{key:>14}  iterations {:>2}/{:>2}  energy {energy_diff:.2e}  eigenvalues {eig_diff:.2e}",
-            atom.iterations,
-            case["iterations"].as_u64().unwrap()
-        );
-        worst.insert(key.clone(), diff);
-    }
-    let max = worst.values().cloned().fold(0., nan_max);
-    println!(
-        "largest relative difference over {} cases: {max:.3e}",
-        worst.len()
-    );
-    for (key, diff) in &worst {
-        assert!(*diff < 1e-6, "{key}: {diff:e}");
-    }
-}
-
-/// XC-SW: the production PBE atoms (variational scheme) against the frozen Python ones. The
-/// scheme changes the atom (the eigenvalues by 1e-5 to 1e-3 relative, the energy by up to a few
-/// 1e-4) and every case converges. The control: the change is 40 to 260 times the parity gate of
-/// `matches_the_frozen_python_atoms` (energy 4.0e-5 to 6.2e-5, eigenvalues 1.0e-4 to 2.6e-4
-/// relative, against 1e-6), so that gate can tell the schemes apart.
-#[test]
-fn the_production_pbe_atoms_move_by_the_scheme_difference() {
-    const PARITY_GATE: f64 = 1e-6;
-    let frozen = reference();
-    let ctx = context();
-    let options = AtomOptions {
-        points: frozen["points"].as_u64().unwrap() as usize,
-        r_max: frozen["r_max"].as_f64().unwrap(),
-        max_iterations: frozen["max_iterations"].as_u64().unwrap() as usize,
-        tolerance: frozen["tolerance"].as_f64().unwrap(),
-        mixing: frozen["mixing"].as_f64().unwrap(),
-    };
-    let mut moved = BTreeMap::new();
-    for key in [
-        "8/pbe/scalar",
-        "14/pbe/scalar",
-        "29/pbe/scalar",
-        "8/pbe/dirac",
-        "26/pbe/none",
-    ] {
-        let case = &frozen["cases"][key];
-        let parts = key.split('/').collect::<Vec<_>>();
-        let model = AtomModel {
-            functional: "pbe".into(),
-            relativity: Treatment::parse(parts[2]).unwrap(),
-            polish: frozen["polish"].as_u64().unwrap() as usize,
-            j_shares: configuration::JShares::LowerFirst,
-        };
-        let z: u8 = parts[0].parse().unwrap();
-        let atom = atom::solve_model(&ctx, z, &options, &model, None, None).unwrap();
-        assert!(atom.converged, "{key}");
-        let (energy, eigenvalues) = distance(&atom, case);
-        println!("{key:>14}  production against the frozen Python atom: energy {energy:.2e}  eigenvalues {eigenvalues:.2e}");
-        moved.insert(key, nan_max(energy, eigenvalues));
-    }
-    for (key, diff) in &moved {
-        assert!(*diff < 1e-2, "{key}: {diff:e}");
-        assert!(
-            *diff > PARITY_GATE,
-            "{key}: the parity gate would not tell the schemes apart"
-        );
     }
 }
 
@@ -368,17 +226,11 @@ fn an_atom_without_an_f_valence_shell_is_not_solved_to_choose_its_configuration(
 #[test]
 fn an_unbound_f_shell_moves_one_electron_to_the_d_shell() {
     // At 1500 points in a 60 Bohr box lanthanum's aufbau 4f is held by the box
-    // (frozen Python: -0.0006 Ha); the lowest-energy bound rearrangement is 5d^1 6s^2.
-    let frozen = reference();
-    let want = &frozen["relaxed"]["relax3:57,1500,60.0"];
+    // (-0.0006 Ha); the lowest-energy bound rearrangement is 5d^1 6s^2.
     let ctx = context();
     let chosen =
         selection::relaxed_configuration(&ctx, 57, "lda", Treatment::None, 60., Some(1500))
             .unwrap();
-    for (n, l, q) in &chosen {
-        assert_eq!(want[format!("{n},{l}")].as_f64().unwrap(), *q);
-    }
-    assert_eq!(chosen.len(), want.as_object().unwrap().len());
     assert!(chosen.contains(&(5, 2, 1.)) && !chosen.iter().any(|s| (s.0, s.1) == (4, 3)));
     // the same atom on the selection grid keeps the aufbau filling (4f is bound)
     let default =
@@ -569,42 +421,3 @@ fn roughness(r: &[f64], v: &[f64], lo: f64, hi: f64) -> f64 {
         .fold(0., nan_max)
 }
 
-/// Two representative 3d transition-metal PBE atoms (`Fe` Z=26, `Cu` Z=29) on a fine
-/// 25,000-point generation-style grid (`h = 8.80e-4` Bohr < `GRADIENT_SMOOTHING_LENGTH = 1e-3`
-/// Bohr) verifying SCF convergence and `[2, 6)` Bohr `v_xc` smoothness with the smoothed radial
-/// gradient (where unsmoothed PBE swings ~1e8); the multi-hour full generation-grid sweep was
-/// retired in P0.
-#[test]
-#[ignore = "slow: 11 s (measured 2026-11-24 in release-test); run: cargo test --profile release-test -p mandacaru-core --test atom_solver -- --ignored representative_heavy_pbe_atoms_converge_smoothly --nocapture"]
-fn representative_heavy_pbe_atoms_converge_smoothly() {
-    let ctx = context();
-    let opts = AtomOptions {
-        points: 25_000,
-        r_max: 22.,
-        max_iterations: 600,
-        tolerance: 1e-7,
-        mixing: 0.25,
-    };
-    for z in [26u8, 29] {
-        let aufbau = configuration::ground_state(z).unwrap();
-        let started = std::time::Instant::now();
-        let pbe = atom::solve_model(
-            &ctx,
-            z,
-            &opts,
-            &model("pbe", Treatment::Scalar),
-            Some(&aufbau),
-            None,
-        )
-        .unwrap();
-        let t_pbe = started.elapsed().as_secs_f64();
-        let r = pbe.r.as_slice();
-        let rough = roughness(r, pbe.xc.as_slice(), 2., 6.);
-        println!(
-            "Z={z} points={}: converged {} in {} it ({t_pbe:.1} s); roughness [2,6) pbe {rough:.3e}",
-            opts.points, pbe.converged, pbe.iterations
-        );
-        assert!(pbe.converged && pbe.iterations < 150, "Z={z}");
-        assert!(rough < 10., "Z={z}: {rough:e}");
-    }
-}

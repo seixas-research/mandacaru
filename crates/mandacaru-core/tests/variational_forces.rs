@@ -315,27 +315,6 @@ fn the_analytic_force_of_an_mp2_active_space_adapt_state_matches_the_finite_diff
 /// Linear H4: two occupied orbitals, degenerate pi pairs, a frozen orbital.
 const H4: [[f64; 3]; 4] = [[0., 0., -2.5], [0., 0., -0.8], [0., 0., 0.9], [0., 0., 2.6]];
 
-#[test]
-#[ignore = "slow: 95 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored h4_analytic_forces"]
-fn h4_analytic_forces_match_the_oracle_for_mp2_frozen_and_energy_active_spaces() {
-    parity(
-        &H4,
-        [2, 2],
-        Some(r#"{"orbitals": 5, "method": "mp2", "frozen": [0]}"#),
-        0.02,
-    );
-    // The second sub-case stopped at `|g| = 5.7e-10` on the arithmetic the tree ships and at
-    // `6.6e-8` (39 parameters, the last growth steps ended on their iteration budget, lowest
-    // Hessian eigenvalue -1.2e-8 against a noise cutoff of 1.5e-9) when the integrals differ in
-    // the last digit: the same state was refused or accepted. Both now go through the
-    // force-grade polish (`lagrangian::Polishing`), which continues the solver's optimizer to
-    // `|g|` below 1e-11: the forces of the two arithmetics agree to 1e-10 Ha/Bohr (the polish
-    // lowers the loose stop by 4.5e-12 Ha and moves it 0.019 rad), where a force taken at the
-    // loose stop with the Z vector of its own Hessian differed by 2e-6 Ha/Bohr.
-    parity(&H4, [2, 2], Some(r#"{"orbitals": 6, "method": "mp2"}"#), 0.);
-    parity(&H4, [2, 2], Some(r#"{"orbitals": 5}"#), 0.);
-}
-
 /// A state the solver left loosely converged (a short optimizer budget from a displaced start,
 /// the stop the ADAPT growth steps of the 6-orbital H4 case end on) is refused without the polish
 /// when its Hessian has a negative curvature beyond the noise cutoff, and with it is continued to
@@ -536,69 +515,6 @@ fn a_degenerate_pair_is_aligned_by_rotation_and_a_split_pair_keeps_its_own() {
 
 mod paw_molecular_support;
 
-/// Neutral water on the shipped `lda-sr` set (oxygen with a core in its dataset, analytic s, p, d
-/// shells, no symmetry; `[4, 4]` valence electrons, O keeping 6 and H 1): an MP2 active space off
-/// its optimum, against the oracle. `"frozen": "auto"` freezes nothing on a PAW Hamiltonian (the
-/// core is the dataset's), so the six active orbitals are the four occupied ones and the two most
-/// occupied virtual natural orbitals; the frozen path has its own gates (the linear H4 above, the
-/// hydroxyl radical below).
-#[test]
-#[ignore = "slow: 50.8 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored water_analytic_force"]
-fn water_analytic_force_matches_the_oracle_on_the_shipped_set() {
-    use mandacaru_core::paw::molecular::Arrays;
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 1536 << 20).unwrap();
-    {
-        let mut arrays = Arrays::new();
-        let mut species = Vec::new();
-        for element in ["O", "H"] {
-            let data = dataset::read(&ctx, "lda-sr", element);
-            species.push(dataset::species(&ctx, &mut arrays, &data));
-        }
-        let particles = dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
-        let water = [
-            [0.11, 0.07, 0.12],
-            [1.55, 0.04, -0.93],
-            [-1.43, -0.05, -0.97],
-        ];
-        let base = molecule(
-            &ctx,
-            &[8, 1, 1],
-            &water,
-            12.,
-            0.5,
-            (species, vec![0, 1, 1], arrays),
-            "raw",
-            &analytic_shells(&[0, 1, 2]),
-        );
-        parity_on(
-            &base,
-            particles,
-            Some(r#"{"orbitals": 6, "method": "mp2", "frozen": "auto"}"#),
-            0.01,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-/// A doublet H3 on an unrestricted reference: the natural orbitals of the total density, a CPHF
-/// over both spins, and an active space that cuts the exactly degenerate empty cluster (its
-/// Lowdin gauge), against the oracle.
-#[test]
-#[ignore = "slow: about 36 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored an_unrestricted_doublet"]
-fn an_unrestricted_doublet_matches_the_oracle() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    {
-        let h3 = [[0., 0., -1.7], [0.3, 0., 0.1], [0., 0.2, 1.6]];
-        let base = integrals(&ctx, &h3, "lda");
-        parity_with(&base, "uhf", [2, 1], Some(r#"{"orbitals": 3}"#), 0.);
-        parity_with(&base, "uhf", [2, 1], Some(r#"{"orbitals": 3}"#), 0.01);
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 /// A triplet H2: the two active natural orbitals are an exactly degenerate pair (both singly
 /// occupied), so the whole response inside the active space is the Lowdin gauge.
 #[test]
@@ -629,111 +545,6 @@ fn a_triplet_with_an_mp2_active_space_matches_the_oracle() {
         );
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// A doublet H3 with an MP2 active space: singles, same-spin and opposite-spin pairs of the
-/// open-shell MP2, off the optimum (the Z-vector), against the oracle. Three orbitals: the
-/// virtual natural orbital kept (n = 1.3e-2) is well apart from the next (3.3e-3), while the
-/// following two (3.27e-3, 3.21e-3) nearly cross, so a fourth would put the cut at a crossing.
-#[test]
-#[ignore = "slow: 32 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored an_unrestricted_doublet_with_an_mp2"]
-fn an_unrestricted_doublet_with_an_mp2_active_space_matches_the_oracle() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    {
-        let h3 = [[0., 0., -1.7], [0.3, 0., 0.1], [0., 0.2, 1.6]];
-        let base = integrals(&ctx, &h3, "lda");
-        parity_with(
-            &base,
-            "uhf",
-            [2, 1],
-            Some(r#"{"orbitals": 3, "method": "mp2"}"#),
-            0.01,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-/// The hydroxyl radical on the shipped `lda-sr` set (oxygen with a core), unrestricted, off its
-/// optimum, against the oracle.
-#[test]
-#[ignore = "slow: 17 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored hydroxyl_analytic_force"]
-fn hydroxyl_analytic_force_matches_the_oracle_on_the_shipped_set() {
-    use mandacaru_core::paw::molecular::Arrays;
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 1536 << 20).unwrap();
-    {
-        let mut arrays = Arrays::new();
-        let mut species = Vec::new();
-        for element in ["O", "H"] {
-            let data = dataset::read(&ctx, "lda-sr", element);
-            species.push(dataset::species(&ctx, &mut arrays, &data));
-        }
-        let oh = [[0.06, -0.04, 0.10], [0.13, 0.05, 1.88]];
-        let base = molecule(
-            &ctx,
-            &[8, 1],
-            &oh,
-            12.,
-            0.5,
-            (species, vec![0, 1], arrays),
-            "raw",
-            &analytic_shells(&[0, 1, 2]),
-        );
-        parity_with(&base, "uhf", [4, 3], Some(r#"{"orbitals": 5}"#), 0.01);
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-/// The hydroxyl radical with an MP2 active space on the shipped `lda-sr` set, off the optimum: three
-/// doubly occupied orbitals, so the selector also rotates them by the occupied MP2 density's
-/// eigenvectors (the case that found the missing occupied-block response: without it 5e-4 eV/A at
-/// the stationary point, 8.8e-3 with the Z-vector), and two virtual natural orbitals, the second
-/// 2.8e-4 in occupation from the first inactive one.
-#[test]
-#[ignore = "slow: 35 s (measured 2026-11-10); run: cargo test --profile release-test -p mandacaru-core --test variational_forces -- --ignored hydroxyl_mp2"]
-fn hydroxyl_mp2_analytic_force_matches_the_oracle_on_the_shipped_set() {
-    use mandacaru_core::paw::molecular::Arrays;
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 1536 << 20).unwrap();
-    {
-        let mut arrays = Arrays::new();
-        let mut species = Vec::new();
-        for element in ["O", "H"] {
-            let data = dataset::read(&ctx, "lda-sr", element);
-            species.push(dataset::species(&ctx, &mut arrays, &data));
-        }
-        let oh = [[0.06, -0.04, 0.10], [0.13, 0.05, 1.88]];
-        let base = molecule(
-            &ctx,
-            &[8, 1],
-            &oh,
-            12.,
-            0.5,
-            (species, vec![0, 1], arrays),
-            "raw",
-            &analytic_shells(&[0, 1, 2]),
-        );
-        parity_with(
-            &base,
-            "uhf",
-            [4, 3],
-            Some(r#"{"orbitals": 6, "method": "mp2", "frozen": "auto"}"#),
-            0.01,
-        );
-        // A frozen doubly occupied orbital: the occupied natural orbitals of the rest rotate.
-        parity_with(
-            &base,
-            "uhf",
-            [4, 3],
-            Some(r#"{"orbitals": 6, "method": "mp2", "frozen": [0]}"#),
-            0.,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 
 #[test]

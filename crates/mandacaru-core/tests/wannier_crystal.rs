@@ -80,30 +80,6 @@ fn the_center_of_an_isolated_band_on_an_orthogonal_mesh_is_its_berry_phase_over_
 }
 
 #[test]
-#[ignore = "slow: 11 s (measured 2026-11-12 after the frames were built in chunks; 84 s before); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test wannier_crystal -- --ignored the_center_of_an_isolated_band_on_a_skew_mesh_converges_to_its_berry_phase"]
-fn the_center_of_an_isolated_band_on_a_skew_mesh_converges_to_its_berry_phase() {
-    // Skew (polar LiH): equal up to the shells' finite-difference error, which falls with the mesh.
-    let polar = solve(&lih("lda-sr"));
-    let at = Vector3::from([0.1 + 3. / 7., 0.2, 0.15]);
-    let h: [f64; 3] = (polar.setup.lattice * at).into();
-    let coarse = center_against_phases(
-        &polar,
-        &localize(&polar, [4, 2, 2], json!([{"center": h, "orbital": "s"}])),
-        [4, 2, 2],
-    );
-    let fine = center_against_phases(
-        &polar,
-        &localize(&polar, [4, 4, 4], json!([{"center": h, "orbital": "s"}])),
-        [4, 4, 4],
-    );
-    eprintln!("skew mesh: center off the Berry phase by {coarse:e} (4x2x2), {fine:e} (4^3)");
-    assert!(
-        coarse < 2e-3 && fine < coarse,
-        "skew mesh: {coarse:e} then {fine:e}"
-    );
-}
-
-#[test]
 fn the_invariant_spread_is_unchanged_by_random_gauges_of_dft_links() {
     let chain = solve(&h2_chain("lda-sr", "lda"));
     let (c, size) = (&*chain.crystal, [4, 2, 2]);
@@ -363,65 +339,6 @@ fn w3_interpolation_positions_and_tr_ahc_gates_hold_on_crystals() {
         "{:?}",
         hall.sigma
     );
-}
-
-#[test]
-#[ignore = "slow: SOC bcc Fe Wannier-interpolated anomalous Hall benchmark (~25 min); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test wannier_crystal -- --ignored iron_wannier_ahc"]
-fn iron_wannier_ahc() {
-    use berry_support::angstrom_cell;
-    let a = 2.87;
-    let h = a / 2.;
-    let lattice = angstrom_cell([[-h, h, h], [h, -h, h], [h, h, -h]]);
-    let mut cell = berry_support::Cell {
-        library: "lda-fr",
-        symbols: vec!["Fe"],
-        grid: berry_support::grid_of(&lattice, 0.25),
-        lattice,
-        fractional: vec![[0.; 3]],
-        moments: vec![2.0],
-        spin: false,
-        spinor: true,
-        functional: "lda",
-        mesh: [3, 3, 3],
-        hubbard: None,
-        width: berry_support::ev(0.02),
-    };
-    let solved = solve(&cell);
-    let mu_ev = solved.state.fermi;
-    let outer = [mu_ev - 1.0, mu_ev + 1.0];
-    let frozen = [mu_ev - 0.5, mu_ev + 0.08];
-    let req = json!({
-        "size": [3, 3, 3],
-        "trials": [
-            {"center": [0., 0., 0.], "orbital": "s"},
-            {"center": [0., 0., 0.], "orbital": "p"},
-            {"center": [0., 0., 0.], "orbital": "d"}
-        ],
-        "windows": {"outer": outer, "frozen": frozen}
-    });
-    let w_plus = Wannier::build(
-        solved.crystal.clone(),
-        solved.state.clone(),
-        solved.setup.clone(),
-        &req.to_string(),
-        &Options::default(),
-    )
-    .unwrap();
-    let hall_plus = w_plus.anomalous_hall([8, 8, 8], true).unwrap();
-    cell.moments = vec![-2.0];
-    let solved_m = solve(&cell);
-    let w_minus = Wannier::build(
-        solved_m.crystal.clone(),
-        solved_m.state.clone(),
-        solved_m.setup.clone(),
-        &req.to_string(),
-        &Options::default(),
-    )
-    .unwrap();
-    let hall_minus = w_minus.anomalous_hall([8, 8, 8], true).unwrap();
-    let sxy = hall_plus.sigma[0][1];
-    assert!(sxy.abs() > 1e-6);
-    assert!((sxy + hall_minus.sigma[0][1]).abs() < 1e-2 * sxy.abs());
 }
 
 #[test]

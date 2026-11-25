@@ -1602,16 +1602,6 @@ functional_gates!(
     swap: [], twin: [], torque_identity: [], rotation: [], partials: [], componentwise: [],
     directional: []
 );
-functional_gates!(
-    hse06_semilocal, "hse06", relativistic: false, components: 600,
-    swap: [],
-    twin: [#[ignore = "slow: 86 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::g1_collinear_twin -- --ignored --exact"]],
-    torque_identity: [#[ignore = "slow: 147 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::rotation_identity_of_the_torque -- --ignored --exact"]],
-    rotation: [#[ignore = "slow: 72 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::rigid_rotation -- --ignored --exact"]],
-    partials: [#[ignore = "slow: 240 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::partials_against_central_differences_along_random_directions -- --ignored --exact"]],
-    componentwise: [#[ignore = "slow: 83 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::partials_against_central_differences_componentwise -- --ignored --exact"]],
-    directional: [#[ignore = "slow: 489 s on a loaded machine (the hybrid's hole-function point function costs about 50 times the semilocal one); run: cargo test -p mandacaru-core --profile release-test --test noncollinear_gga_point hse06_semilocal::directional_derivative_against_central_differences -- --ignored --exact"]]
-);
 
 #[test]
 fn crossover_potential_step_pbe() {

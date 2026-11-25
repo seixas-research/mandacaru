@@ -121,48 +121,6 @@ impl Review for FirstEight {
 }
 
 #[test]
-#[ignore = "slow: 33 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_search_controls -- --ignored without_the_ghost_criterion_a_ghosted_construction_is_accepted"]
-fn without_the_ghost_criterion_a_ghosted_construction_is_accepted() {
-    // Where the scattering check does not see the ghost either, the search without the ghost
-    // criterion keeps the first construction; where it does (a ghost near the window), the label
-    // is unchanged and the ghost is reported as caught twice. At least one recipe must show the
-    // difference, and in every case the construction that is kept binds a ghost or is the oracle's.
-    let ctx = context();
-    let mut changed = 0;
-    for (name, recipe) in [
-        ("oxygen -3 Ha", ghosted_oxygen()),
-        ("silicon 0.2", deep_silicon()),
-    ] {
-        let atom = solve_reference(&ctx, &recipe).unwrap();
-        let right = search(&ctx, &recipe, &atom, Mode::Repair, &Faithful).unwrap();
-        let blind = search(&ctx, &recipe, &atom, Mode::Repair, &GhostBlind).unwrap();
-        let ghost = ghost_of(&ctx, &atom, &blind);
-        println!(
-            "{name}: the search selects {} ({}); without the ghost criterion {} ({}), ghost {ghost:+.3} Ha ({:.0} tolerances)",
-            right.label,
-            right.index,
-            blind.label,
-            blind.index,
-            -ghost / GHOST_TOLERANCE
-        );
-        assert_eq!(
-            ghost_of(&ctx, &atom, &right),
-            0.0,
-            "the oracle is ghost-free"
-        );
-        if blind.label != right.label {
-            changed += 1;
-            assert!(
-                -ghost / GHOST_TOLERANCE > 100.0,
-                "{name}: the construction the blind search keeps binds a ghost {} tolerances deep",
-                -ghost / GHOST_TOLERANCE
-            );
-        }
-    }
-    assert!(changed >= 1, "the ghost criterion changed no selection");
-}
-
-#[test]
 fn skipping_the_first_remedy_selects_another_attempt_and_a_different_construction() {
     let ctx = context();
     let recipe = ghosted_oxygen();
@@ -219,27 +177,3 @@ fn keeping_the_first_attempt_always_returns_the_ghost_the_repair_removes() {
     assert!(-ghost / GHOST_TOLERANCE > 100.0);
 }
 
-#[test]
-#[ignore = "slow: 21 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_search_controls -- --ignored the_reversed_ranking_keeps_the_deepest_ghost_among_real_attempts"]
-fn the_reversed_ranking_keeps_the_deepest_ghost_among_real_attempts() {
-    let ctx = context();
-    let recipe = deep_silicon();
-    let atom = solve_reference(&ctx, &recipe).unwrap();
-    let right = search(&ctx, &recipe, &atom, Mode::Flag, &FirstEight).unwrap();
-    let reversed = search(&ctx, &recipe, &atom, Mode::Flag, &ReversedRanking).unwrap();
-    assert!(right.flagged && reversed.flagged);
-    let (a, b) = (
-        ghost_of(&ctx, &atom, &right),
-        ghost_of(&ctx, &atom, &reversed),
-    );
-    println!(
-        "ranking keeps {} ({a:+.3} Ha), reversed keeps {} ({b:+.3} Ha)",
-        right.label, reversed.label
-    );
-    assert_eq!(right.label, "own cutoffs, shift 20");
-    assert_eq!(reversed.label, "local radius x 0.45, no shift");
-    assert!((b - a).abs() / GHOST_TOLERANCE > 100.0);
-    // The record carries the kept attempt's ghost, not the other's.
-    let recorded = |s: &Searched| s.generated.dataset.defects.ghosts[&0];
-    assert!((recorded(&right) - a).abs() < 1e-9 && (recorded(&reversed) - b).abs() < 1e-9);
-}

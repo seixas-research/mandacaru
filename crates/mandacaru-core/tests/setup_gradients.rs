@@ -1,8 +1,7 @@
-//! The explicit derivatives of the lattice sums (`periodic::setup::gradients`): the frozen
-//! Python gradients of the ion pair sum and of the short-range ion compensation (Si and Al
-//! cells with atom 1 displaced; gate `100 x` the measured floor of each array), their central
-//! differences of the Rust sums, the translation sum rules, and the dense `U`, `U_ion`, `E_ion`
-//! and mesh contractions (E1-E3), which have no Python twin, against central differences of the
+//! The explicit derivatives of the lattice sums (`periodic::setup::gradients`): the gradients of
+//! the ion pair sum and of the short-range ion compensation (Si and Al cells with atom 1
+//! displaced) against central differences of the Rust sums, the translation sum rules, and the
+//! dense `U`, `U_ion`, `E_ion` and mesh contractions (E1-E3) against central differences of the
 //! Rust sums they differentiate. Needs `MANDACARU_PAW_PATH`.
 mod setup_gradients_support;
 mod setup_support;
@@ -24,19 +23,26 @@ use setup_gradients_support::*;
 
 const STEP: f64 = 1e-4;
 
+/// The cell of `case` with atom 1 displaced, so that nothing is symmetric (a single atom stays).
+fn displaced(case: &Case) -> Cell {
+    let cell = case.cell();
+    if cell.atoms.len() > 1 {
+        cell.moved(1, 0, 0.05).moved(1, 1, 0.02).moved(1, 2, -0.03)
+    } else {
+        cell
+    }
+}
+
 #[test]
-fn the_ion_pair_gradient_equals_the_frozen_python_and_the_difference_of_the_sum() {
+fn the_ion_pair_gradient_is_the_difference_of_the_sum() {
     for name in ["si", "al2", "al"] {
         let case = Case::load(name);
-        let cell = case.cell();
+        let cell = displaced(&case);
         let got = ion_constants_gradient(&cell.sites()).unwrap();
         let flat: Vec<f64> = got.iter().flatten().copied().collect();
-        let want = case.quantity("ion_constants_gradient").re;
-        let miss = relative_real(&flat, &want);
-        let gate = case.gate("ion_constants_gradient");
-        // The sum it differentiates, as the Rust twin computes it (and the frozen value).
+        // The sum it differentiates.
         let sum = ion_constants(&cell.sites()).unwrap();
-        assert!((sum - case.quantity("ion_constants").re[0]).abs() < 1e-12 * sum.abs());
+        assert!(sum.is_finite());
         let mut fd = 0.0f64;
         for atom in 0..got.len() {
             for axis in 0..3 {
@@ -49,15 +55,28 @@ fn the_ion_pair_gradient_equals_the_frozen_python_and_the_difference_of_the_sum(
         let sum_rule: f64 = (0..3)
             .map(|k| got.iter().map(|g| g[k]).sum::<f64>().abs())
             .fold(0., f64::max);
-        println!("{name}: frozen {miss:.2e} (gate {gate:.1e}), central difference {fd:.2e} of max {scale:.2e}, sum rule {sum_rule:.1e}");
-        assert!(miss <= gate && sum_rule < 1e-13);
-        // The existing gate (absolute 1e-8) is vacuous on a small array: also relative.
+        println!("{name}: central difference {fd:.2e} of max {scale:.2e}, sum rule {sum_rule:.1e}");
+        assert!(sum_rule < 1e-13);
+        // The absolute gate (1e-8) is vacuous on a small array: also relative.
         assert!(fd < 1e-8 && fd <= 1e-5 * scale.max(1e-300) + 1e-14);
         if name != "al" {
             assert!(scale > 1e-6, "the displaced cell must carry a force");
-            // Controls: the opposite sign and a 1 % wrong width each miss by orders.
+            // Controls: the opposite sign and a 1 % wrong width each miss the difference.
+            let numeric: Vec<f64> = (0..got.len())
+                .flat_map(|atom| {
+                    (0..3).map({
+                        let cell = &cell;
+                        move |axis| {
+                            let plus = ion_constants(&cell.moved(atom, axis, STEP).sites()).unwrap();
+                            let minus =
+                                ion_constants(&cell.moved(atom, axis, -STEP).sites()).unwrap();
+                            (plus - minus) / (2. * STEP)
+                        }
+                    })
+                })
+                .collect();
             let negated: Vec<f64> = flat.iter().map(|x| -x).collect();
-            assert!(relative_real(&negated, &want) > 100. * gate);
+            assert!(relative_real(&negated, &numeric) > 1.);
             let mut wrong = cell.clone();
             wrong.sigma *= 1.01;
             let other: Vec<f64> = ion_constants_gradient(&wrong.sites())
@@ -66,7 +85,7 @@ fn the_ion_pair_gradient_equals_the_frozen_python_and_the_difference_of_the_sum(
                 .flatten()
                 .copied()
                 .collect();
-            assert!(relative_real(&other, &want) > 100. * gate);
+            assert!(relative_real(&other, &flat) > 1e-9);
         } else {
             assert!(scale == 0., "one atom: translation invariance");
         }
@@ -74,19 +93,15 @@ fn the_ion_pair_gradient_equals_the_frozen_python_and_the_difference_of_the_sum(
 }
 
 #[test]
-fn the_ion_compensation_gradient_equals_the_frozen_python_and_the_difference_of_the_sum() {
+fn the_ion_compensation_gradient_is_the_difference_of_the_sum() {
     for name in ["si", "al2", "al"] {
         let case = Case::load(name);
         let ctx = context();
-        let cell = case.cell();
+        let cell = displaced(&case);
         let potentials = case.potentials(&ctx);
         let got = short_range_ion_compensation_gradient(&ctx, &cell.sites(), &potentials).unwrap();
         // (channel, atom, axis)
         let flat: Vec<Complex64> = got.iter().flatten().flatten().copied().collect();
-        let quantity = case.quantity("short_range_ion_compensation_gradient");
-        let want = quantity.complex();
-        let miss = relative(&flat, &want);
-        let gate = case.gate("short_range_ion_compensation_gradient");
         let scale = flat.iter().fold(0f64, |m, x| m.max(x.norm()));
         // Translation sum rule over the atoms, per channel and axis.
         let sum_rule = got
@@ -98,8 +113,7 @@ fn the_ion_compensation_gradient_equals_the_frozen_python_and_the_difference_of_
         // The sums it differentiates, central difference of the Rust sum.
         let sites = cell.sites();
         let base = short_range_ion_compensation(&ctx, &sites, &potentials).unwrap();
-        let want_sum = case.quantity("short_range_ion_compensation").complex();
-        assert!(relative(&base, &want_sum) <= case.gate("short_range_ion_compensation"));
+        assert_eq!(base.len(), got.len());
         let mut fd = 0.0f64;
         let probes: Vec<(usize, usize)> = if cell.atoms.len() > 1 {
             vec![(0, 0), (1, 2)]
@@ -124,8 +138,8 @@ fn the_ion_compensation_gradient_equals_the_frozen_python_and_the_difference_of_
                 fd = fd.max((got[c][atom][axis] - numeric).norm());
             }
         }
-        println!("{name}: frozen {miss:.2e} (gate {gate:.1e}), central difference {fd:.2e} of max {scale:.2e}, sum rule {sum_rule:.1e}");
-        assert!(miss <= gate && sum_rule < 1e-12 && fd < 1e-7);
+        println!("{name}: central difference {fd:.2e} of max {scale:.2e}, sum rule {sum_rule:.1e}");
+        assert!(sum_rule < 1e-12 && fd < 1e-7);
         if scale > 0. {
             assert!(
                 fd <= 1e-5 * scale + 1e-14,
@@ -133,7 +147,7 @@ fn the_ion_compensation_gradient_equals_the_frozen_python_and_the_difference_of_
             );
             // Controls: the opposite sign, and a gradient without the partner's recoil.
             let negated: Vec<Complex64> = flat.iter().map(|x| -x).collect();
-            assert!(relative(&negated, &want) > 1.);
+            assert!(relative(&negated, &flat) > 1.);
             let owner_only: Vec<Complex64> = got
                 .iter()
                 .enumerate()
@@ -145,7 +159,7 @@ fn the_ion_compensation_gradient_equals_the_frozen_python_and_the_difference_of_
                     })
                 })
                 .collect();
-            assert!(relative(&owner_only, &want) > 0.1);
+            assert!(relative(&owner_only, &flat) > 0.1);
         } else {
             assert!(name == "al" && sum_rule == 0.);
         }
@@ -327,17 +341,14 @@ fn the_ion_pair_strain_derivative_is_the_difference_of_the_sum_under_a_strain() 
 }
 
 #[test]
-fn the_local_potential_slope_equals_the_frozen_python_and_the_difference_of_the_value() {
+fn the_local_potential_slope_is_the_difference_of_the_value() {
     for name in ["si", "al2"] {
         let case = Case::load(name);
         let ctx = context();
         let potential = &case.potentials(&ctx)[0];
-        let radius = Array::read(&case.inputs()["local_potential_radius_bohr"]).re;
+        let radius: Vec<f64> = (1..=40).map(|i| 0.1 + 0.151 * i as f64).collect();
         let slope: Vec<f64> = radius.iter().map(|r| potential.slope(*r)).collect();
         let value: Vec<f64> = radius.iter().map(|r| potential.value(*r)).collect();
-        let miss = relative_real(&slope, &case.quantity("local_potential_derivative").re);
-        let gate = case.gate("local_potential_derivative");
-        let value_miss = relative_real(&value, &case.quantity("local_potential").re);
         let step = 1e-6;
         let fd = radius
             .iter()
@@ -347,13 +358,11 @@ fn the_local_potential_slope_equals_the_frozen_python_and_the_difference_of_the_
                 (s - numeric).abs()
             })
             .fold(0., f64::max);
-        println!("{name}: slope {miss:.2e} (gate {gate:.1e}), value {value_miss:.2e}, central difference {fd:.2e}");
-        // The existing test's gate (2e-6) holds away from the table's first node, where the
-        // potential is flat below and the slope jumps.
-        assert!(miss <= gate && value_miss <= 1e-12 && fd < 2e-6);
+        println!("{name}: central difference {fd:.2e}");
+        // The gate (2e-6) holds away from the table's first node, where the potential is flat
+        // below and the slope jumps.
+        assert!(fd < 2e-6);
         // Control: the value in place of the slope.
-        assert!(
-            relative_real(&value, &case.quantity("local_potential_derivative").re) > 1e3 * gate
-        );
+        assert!(relative_real(&value, &slope) > 1e-3);
     }
 }

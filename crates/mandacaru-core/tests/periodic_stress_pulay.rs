@@ -136,24 +136,6 @@ fn run(case: &'static str, kpoints: &[[f64; 3]], plus_u: bool) {
     bites("projection sign", &negated(&got.projection), &term(4), GATE);
 }
 
-#[test]
-#[ignore = "slow: 28 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_stress_pulay -- --ignored the_matrix_terms_lih"]
-fn the_matrix_terms_lih() {
-    run("lih", &[GAMMA, GENERIC_K], true);
-}
-
-#[test]
-#[ignore = "slow: 83 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_stress_pulay -- --ignored the_matrix_terms_si"]
-fn the_matrix_terms_si() {
-    run("si", &[GENERIC_K], false);
-}
-
-#[test]
-#[ignore = "slow: 139 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_stress_pulay -- --ignored the_matrix_terms_al2"]
-fn the_matrix_terms_al2() {
-    run("al2", &[GENERIC_K], false);
-}
-
 /// The kinetic symbol is the alias MEAN of `Q_a Q_b`. At Gamma a frequency sits on the Nyquist
 /// faces, where the product of the mean vectors (zero there) is another number; the control forms
 /// the term with the wrong symbol and must miss the central difference of `kinetic_form` by more

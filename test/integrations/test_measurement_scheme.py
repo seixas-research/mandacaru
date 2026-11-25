@@ -1,8 +1,7 @@
 """``measurement_scheme="double-factorized"``: the ``O(M)`` basis-rotation energy measurement.
 
 The numerics (factorization, Givens networks, diagonal observables, assembly) are Rust and are
-pinned against ``test/migration/reference/factorization.json`` in
-``crates/mandacaru-core/tests/factorized_measurement.rs``. These tests pin what Python owns: the
+pinned in ``crates/mandacaru-core/tests/factorized_measurement.rs``. These tests pin what Python owns: the
 option and its refusals, the circuit path through ``Mandacaru`` on H2 and LiH (the factorized
 energy is the commuting-group energy and the native state-vector energy up to the leaf
 truncation), the number of bases against the qubit-wise commuting groups, a seeded shot run,
@@ -17,8 +16,8 @@ from mandacaru.backends.measurement import RunBudgetExceeded
 from mandacaru.core.mapping import Fermion
 from mandacaru.integrations import measurement_scheme
 
-#: The geometries and basis of the frozen factorization reference
-#: (``test/migration/reference/factorization.json``).
+#: The geometries and basis of the factorization tests
+#: (``crates/mandacaru-core/tests/factorized_measurement.rs``).
 CASES = {"H2": (0.74, 8.0), "LiH": (1.60, 9.0)}
 OPTIONS = {"basis": "HAO", "grid_spacing": 0.35}
 #: Leaf truncation of the energy: 3e-14 for H2 and 4e-13 for LiH at the trial point. (The frozen

@@ -1,11 +1,11 @@
-//! The factorized (`O(M)` basis-rotation) measurement against the frozen Python oracle
-//! (`test/migration/reference/factorization.json`, written by `freeze_factorization.py`).
+//! The factorized (`O(M)` basis-rotation) measurement on H2 and LiH models built here from their
+//! real-space integrals (HAO basis; LiH with a frozen core and the other two orbitals active).
 //!
-//! H2 has identity rotations (the orbital rotation of its two spatial orbitals is trivial), so it
-//! checks observables and energies only. LiH has six Givens rotations per basis and signs of
-//! -1: it is the case that pins the generator order and phase.
+//! The Givens rotations of every basis pin the generator order and phase, through the energy of
+//! the measured circuits against the commuting-group measurement of the same Hamiltonian.
 use mandacaru_core::{
-    molecular::transform::Model,
+    math::SpatialGrid,
+    molecular::{transform::Model, MolecularIntegrals},
     quantum::{
         execution::{CircuitExecution, Request, Response},
         factorized_measurement::{
@@ -15,80 +15,56 @@ use mandacaru_core::{
         solver::Execution,
         Basis, Operator, QuantumProblem, Space, C64,
     },
-    Context,
+    Context, Geometry, LengthUnit,
 };
-use serde_json::Value;
 use std::collections::BTreeMap;
+
+/// The angles of the first three pool generators of the state the energies are measured on.
+const THETAS: [f64; 3] = [0.2, -0.15, 0.1];
 
 fn context() -> Context {
     Context::new(Some(1), 256 << 20).unwrap()
 }
-fn frozen(name: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/factorization.json");
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut document: Value = serde_json::from_str(&text).unwrap();
-    document["cases"][name].take()
-}
-fn floats(value: &Value) -> Vec<f64> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|v| match v {
-            Value::Array(_) => floats(v),
-            other => vec![other.as_f64().unwrap()],
-        })
-        .collect()
-}
-/// `[[label, re, im], ...]` as a map.
-fn terms(value: &Value) -> BTreeMap<String, (f64, f64)> {
-    value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t[0].as_str().unwrap().to_string(),
-                (t[1].as_f64().unwrap(), t[2].as_f64().unwrap()),
-            )
-        })
-        .collect()
-}
-fn assert_terms(got: &BTreeMap<String, (f64, f64)>, want: &BTreeMap<String, (f64, f64)>, tol: f64) {
-    for label in got.keys().chain(want.keys()) {
-        let a = got.get(label).copied().unwrap_or_default();
-        let b = want.get(label).copied().unwrap_or_default();
-        assert!(
-            (a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol,
-            "{label}: {a:?} against {b:?}"
-        );
-    }
-}
-fn model(ctx: &Context, case: &Value) -> Model {
-    let m = case["n_spatial_orbitals"].as_u64().unwrap() as usize;
-    let particles = case["state"]["occupied"].as_array().unwrap();
-    let alpha = particles
-        .iter()
-        .filter(|q| (q.as_u64().unwrap() as usize) < m)
-        .count();
-    let fill = |values: Vec<f64>| {
-        let mut buffer = ctx.allocate::<C64>(values.len()).unwrap();
-        for (out, v) in buffer.as_mut_slice().iter_mut().zip(values) {
-            *out = C64::new(v, 0.);
-        }
-        buffer
-    };
-    Model::new(
-        ctx,
-        m,
-        [alpha, particles.len() - alpha],
-        fill(floats(&case["one_body"])),
-        fill(floats(&case["two_body"])),
-        case["constant"].as_f64().unwrap(),
-        false,
+/// `"H2"` (0.74 Angstrom, two orbitals) or `"LiH"` (1.595 Angstrom, frozen 1s core, the other
+/// orbitals active, one electron pair active), real integrals on the grid.
+fn model(ctx: &Context, name: &str) -> Model {
+    let centre = 4.2;
+    let half = if name == "H2" { 0.37 } else { 0.7975 };
+    let geometry = Geometry::new(
+        vec![if name == "H2" { 1 } else { 3 }, 1],
+        vec![
+            [centre, centre, centre - half],
+            [centre, centre, centre + half],
+        ],
+        [[8.4, 0., 0.], [0., 8.4, 0.], [0., 0., 8.4]],
+        [false; 3],
+        LengthUnit::Angstrom,
     )
-    .unwrap()
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let electrons = if name == "H2" { 1 } else { 2 };
+    let reference = integrals
+        .mean_field("rhf", [electrons, electrons], &Default::default())
+        .unwrap();
+    let model = reference.model(&integrals).unwrap();
+    drop(reference);
+    if name == "H2" {
+        std::sync::Arc::try_unwrap(model).unwrap_or_else(|_| panic!("the model is shared"))
+    } else {
+        let active: Vec<usize> = (1..model.m.min(5)).collect();
+        model.reduce(ctx, &[0], &active).unwrap()
+    }
 }
 fn operator_terms(operator: &Operator) -> BTreeMap<String, (f64, f64)> {
     operator
@@ -99,50 +75,63 @@ fn operator_terms(operator: &Operator) -> BTreeMap<String, (f64, f64)> {
 }
 
 #[test]
-fn givens_generators_are_the_frozen_pairs_of_commuting_strings() {
-    for name in ["H2", "LiH"] {
-        let case = frozen(name);
-        let n = case["n_modes"].as_u64().unwrap() as usize;
+fn givens_generators_are_the_pair_of_commuting_strings_of_two_neighbor_modes() {
+    for n in [2usize, 4, 8] {
         for p in 0..n - 1 {
-            let want = terms(&case["givens_generators"][p.to_string()]);
-            let got: BTreeMap<_, _> = givens_generator(n, p)
-                .unwrap()
-                .into_iter()
-                .map(|(label, im)| (label, (0., im)))
-                .collect();
-            assert_terms(&got, &want, 1e-12);
+            let label = |first: char, second: char| {
+                (0..n)
+                    .map(|k| match k {
+                        k if k == p => first,
+                        k if k == p + 1 => second,
+                        _ => 'I',
+                    })
+                    .collect::<String>()
+            };
+            // a^dag_p a_{p+1} - a^dag_{p+1} a_p = (i/2) (X_p Y_{p+1} - Y_p X_{p+1}) under
+            // Jordan-Wigner; the two strings anticommute at both sites, so they commute.
+            assert_eq!(
+                givens_generator(n, p).unwrap(),
+                [(label('X', 'Y'), 0.5), (label('Y', 'X'), -0.5)]
+            );
         }
     }
     assert!(givens_generator(4, 3).is_err());
 }
 
 #[test]
-fn rotations_and_signs_are_the_frozen_decomposition_of_each_orbital_rotation() {
-    for name in ["H2", "LiH"] {
-        let case = frozen(name);
-        let n = case["n_modes"].as_u64().unwrap() as usize;
-        let reference = &case["factorization"];
-        let mut keys = vec![(
-            "one_body".to_string(),
-            floats(&reference["one_body_orbitals"]),
-        )];
-        for (k, leaf) in reference["leaves"].as_array().unwrap().iter().enumerate() {
-            keys.push((format!("leaf_{k}"), floats(&leaf["orbitals"])));
-        }
-        for (key, orbitals) in keys {
-            let want = &case["basis_rotations"][&key];
+fn rotations_and_signs_rebuild_each_orthogonal_orbital_rotation() {
+    for n in [2usize, 4, 6] {
+        // A deterministic orthogonal matrix (the Q of a QR factorization), one of each handedness.
+        let q = nalgebra::DMatrix::from_fn(n, n, |i, j| ((3 * i + 5 * j + i * j + 1) as f64).sin())
+            .qr()
+            .q();
+        for flip in [1., -1.] {
+            let mut orthogonal = q.clone();
+            orthogonal.row_mut(0).scale_mut(flip);
+            let orbitals: Vec<f64> = orthogonal.transpose().iter().copied().collect();
             let (rotations, signs) = givens_decomposition(&orbitals, n, 1e-12).unwrap();
-            let frozen_rotations = want["rotations"].as_array().unwrap();
-            assert_eq!(rotations.len(), frozen_rotations.len(), "{name} {key}");
-            for ((p, theta), frozen) in rotations.iter().zip(frozen_rotations) {
-                assert_eq!(*p as u64, frozen[0].as_u64().unwrap());
-                assert!((theta - frozen[1].as_f64().unwrap()).abs() < 1e-10);
+            assert!(rotations.len() <= n * (n - 1) / 2);
+            assert!(signs.iter().all(|s| (s.abs() - 1.).abs() < 1e-10));
+            // U = G_1(-theta_1) ... G_K(-theta_K) D, with G_p(theta) = [[cos, sin], [-sin, cos]]
+            // on rows (p, p + 1).
+            let mut rebuilt = nalgebra::DMatrix::<f64>::identity(n, n);
+            for &(p, theta) in &rotations {
+                let mut g = nalgebra::DMatrix::<f64>::identity(n, n);
+                let (s, c) = (-theta).sin_cos();
+                g[(p, p)] = c;
+                g[(p, p + 1)] = s;
+                g[(p + 1, p)] = -s;
+                g[(p + 1, p + 1)] = c;
+                rebuilt = rebuilt * g;
             }
-            for (s, f) in signs.iter().zip(floats(&want["signs"])) {
-                assert!((s - f).abs() < 1e-10);
-            }
-            // The circuit is the elimination order as it comes: the frozen angles, twice each
-            // (the two strings of a generator carry +-theta / 2).
+            rebuilt *= nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_vec(signs));
+            assert!(
+                (rebuilt - &orthogonal).abs().max() < 1e-10,
+                "n = {n}, flip = {flip}"
+            );
+            // The circuit is the elimination order as it comes: the angles, twice each (the two
+            // strings of a generator carry +-theta / 2).
+            let (rotations, _) = givens_decomposition(&orbitals, n, 1e-12).unwrap();
             let circuit = basis_rotation(&orbitals, n).unwrap();
             assert_eq!(circuit.len(), 2 * rotations.len());
             for (k, (_p, theta)) in rotations.iter().enumerate() {
@@ -193,56 +182,24 @@ fn diagonal_observables_are_the_squared_occupation_sums() {
 }
 
 #[test]
-fn the_plan_of_a_model_is_the_frozen_measurement_problems() {
+fn the_plan_of_a_model_is_one_diagonal_measurement_per_leaf_and_one_for_the_one_body_term() {
     for name in ["H2", "LiH"] {
         let ctx = context();
-        let case = frozen(name);
-        let plan = model(&ctx, &case).factorized_measurement(&ctx).unwrap();
-        let reference = &case["factorization"];
-        assert_eq!(
-            plan.measurement_bases(),
-            reference["measurement_bases"].as_u64().unwrap() as usize
-        );
-        assert!((plan.constant - reference["constant"].as_f64().unwrap()).abs() < 1e-12);
-        assert!(
-            (plan.truncation_error - reference["truncation_error"].as_f64().unwrap()).abs() < 1e-10
-        );
-        let problems = case["measurement_problems"].as_array().unwrap();
-        let keys: Vec<String> = std::iter::once("one_body".to_string())
-            .chain((0..plan.bases.len() - 1).map(|k| format!("leaf_{k}")))
-            .collect();
-        let state_generators = case["state"]["generators"].as_array().unwrap().len();
-        let state_terms: usize = case["state"]["generators"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|g| g.as_array().unwrap().len())
-            .sum();
-        assert!(state_terms >= state_generators);
-        for ((basis, problem), key) in plan.bases.iter().zip(problems).zip(keys) {
-            assert_terms(
-                &operator_terms(&basis.observable),
-                &terms(&problem["observable"]),
-                1e-10,
-            );
-            // The rotation angles of the problem follow the state's, one per generator.
-            let thetas = floats(&problem["thetas"]);
-            let rotation_thetas = &thetas[case["state"]["thetas"].as_array().unwrap().len()..];
-            let frozen_rotation = &case["basis_rotations"][&key];
-            assert_eq!(
-                rotation_thetas.len(),
-                frozen_rotation["rotations"].as_array().unwrap().len()
-            );
-            assert_eq!(basis.rotation.len(), 2 * rotation_thetas.len());
-            for (k, theta) in rotation_thetas.iter().enumerate() {
-                assert!(
-                    (basis.rotation[2 * k].1 - 0.5 * theta).abs() < 1e-10,
-                    "{name} {key}"
-                );
-                assert!(
-                    (basis.rotation[2 * k + 1].1 + 0.5 * theta).abs() < 1e-10,
-                    "{name} {key}"
-                );
+        let plan = model(&ctx, name).factorized_measurement(&ctx).unwrap();
+        assert_eq!(plan.measurement_bases(), plan.bases.len());
+        assert!(plan.bases.len() >= 2, "{name}: a one-body basis and a leaf");
+        assert!(plan.truncation_error < 1e-8, "{name}");
+        for basis in &plan.bases {
+            // Each basis is diagonal after its rotation, and every rotation is a pair of
+            // opposite half angles (the two strings of one Givens generator).
+            assert!(basis
+                .observable
+                .labels()
+                .iter()
+                .all(|(label, _)| label.chars().all(|c| c == 'I' || c == 'Z')));
+            assert_eq!(basis.rotation.len() % 2, 0);
+            for pair in basis.rotation.chunks(2) {
+                assert!((pair[0].1 + pair[1].1).abs() < 1e-12, "{name}");
             }
         }
     }
@@ -251,11 +208,10 @@ fn the_plan_of_a_model_is_the_frozen_measurement_problems() {
 #[test]
 fn a_spinor_model_and_complex_integrals_are_refused() {
     let ctx = context();
-    let case = frozen("H2");
-    let mut complex = model(&ctx, &case);
+    let mut complex = model(&ctx, "H2");
     complex.one.as_mut_slice()[0].im = 0.1;
     assert!(complex.factorized_measurement(&ctx).is_err());
-    let mut asymmetric = model(&ctx, &case);
+    let mut asymmetric = model(&ctx, "H2");
     asymmetric.two.as_mut_slice()[1].re += 0.3;
     assert!(asymmetric.factorized_measurement(&ctx).is_err());
 }
@@ -297,23 +253,13 @@ fn device<'a>(
     }
 }
 
-/// `<observable_b>` of each basis on the frozen state, measured on the state-vector device.
-fn basis_values(
-    ctx: &Context,
-    problem: &QuantumProblem,
-    case: &Value,
-    drop_below: f64,
-) -> Vec<f64> {
-    let thetas = floats(&case["state"]["thetas"]);
+/// `<observable_b>` of each basis on the state of the first three pool generators at `THETAS`,
+/// measured on the state-vector device.
+fn basis_values(ctx: &Context, problem: &QuantumProblem) -> Vec<f64> {
     let mut labels = Vec::new();
     let mut angles = Vec::new();
-    for (generator, theta) in case["state"]["generators"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(&thetas)
-    {
-        for (label, (_re, im)) in terms(generator) {
+    for (k, theta) in THETAS.iter().enumerate() {
+        for (label, (_re, im)) in operator_terms(&problem.pool[k].operator) {
             labels.push(label);
             angles.push(theta * im);
         }
@@ -343,14 +289,7 @@ fn basis_values(
                 panic!()
             };
             let state = states.remove(0);
-            let kept: Vec<_> = b
-                .observable
-                .labels()
-                .into_iter()
-                .filter(|(label, c)| c.re.abs() > drop_below || label.chars().all(|ch| ch == 'I'))
-                .collect();
-            let observable = Operator::new(ctx, b.observable.n, &kept).unwrap();
-            let acted = observable.apply(ctx, &basis, state.as_slice()).unwrap();
+            let acted = b.observable.apply(ctx, &basis, state.as_slice()).unwrap();
             state
                 .as_slice()
                 .iter()
@@ -374,40 +313,31 @@ fn problem_of(ctx: &Context, model: &Model, factorized: bool) -> QuantumProblem 
 }
 
 #[test]
-fn factorized_energy_equals_the_frozen_energies_and_the_commuting_path() {
-    // Leaf truncation of the energy: 3e-14 for H2, 3e-12 for LiH (the frozen 1.65e-9 is the
-    // estimator's, see below).
+fn factorized_energy_equals_the_exact_energy_and_the_commuting_path() {
+    // Leaf truncation of the energy.
     for (name, truncation) in [("H2", 1e-12), ("LiH", 1e-10)] {
         let ctx = context();
-        let case = frozen(name);
-        let model = model(&ctx, &case);
-        let thetas = floats(&case["state"]["thetas"]);
-        let energies = &case["energies"];
+        let model = model(&ctx, name);
+        let thetas = THETAS.to_vec();
         let qwc = problem_of(&ctx, &model, false);
         let plan = problem_of(&ctx, &model, true);
-        // The frozen state is the first three pool generators.
-        for (k, generator) in case["state"]["generators"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-        {
-            assert_terms(
-                &operator_terms(&plan.pool[k].operator),
-                &terms(generator),
-                1e-12,
+        // The state is the first three pool generators, the same in both problems.
+        for k in 0..THETAS.len() {
+            assert_eq!(
+                operator_terms(&plan.pool[k].operator),
+                operator_terms(&qwc.pool[k].operator),
+                "{name}: generator {k}"
             );
         }
         let indices = [0usize, 1, 2];
+        // The device applies the ansatz as one Pauli rotation after another.
+        let exact = qwc.evaluate(&indices, &thetas, true).unwrap().energy;
 
         let qwc_asked = Asked::default();
         let mut call = device(&ctx, &qwc, &qwc_asked);
         let mut execution = CircuitExecution::new(&mut call);
         let commuting = execution.evaluate(&qwc, &indices, &thetas, true).unwrap();
-        assert!(
-            (commuting.energy - energies["qwc"].as_f64().unwrap()).abs() < 1e-10,
-            "{name}"
-        );
+        assert!((commuting.energy - exact).abs() < 1e-10, "{name}");
 
         let plan_asked = Asked::default();
         let mut call = device(&ctx, &plan, &plan_asked);
@@ -422,23 +352,13 @@ fn factorized_energy_equals_the_frozen_energies_and_the_commuting_path() {
             plan_asked.circuits.get(),
             plan.factorized.as_ref().unwrap().measurement_bases()
         );
-        // The frozen basis values came through Qiskit's `ObservablesArray`, which drops a
-        // coefficient below 1e-8 (`ObservablesArray.coerce` of a 3e-9 term returns without it):
-        // LiH's smallest leaf has Z terms of 1e-9 and 2e-9, which is the whole 1.65e-9 between
-        // the frozen factorized and exact energies. The plan keeps them. Evidence: with the terms of 1e-8 or less dropped the plan reproduces
-        // every frozen basis value to 1e-12, and with them kept it agrees with the exact energy
-        // to 3e-12 (below).
-        let per_basis = basis_values(&ctx, &plan, &case, 0.);
-        let without_small_terms = basis_values(&ctx, &plan, &case, 1e-8);
-        let frozen_values = floats(&energies["per_basis"]);
-        for (b, frozen) in frozen_values.iter().enumerate() {
-            assert!(
-                (without_small_terms[b] - frozen).abs() < 1e-12,
-                "{name} basis {b}: {} against {frozen}",
-                without_small_terms[b]
-            );
-            assert!((per_basis[b] - frozen).abs() < 2e-9, "{name} basis {b}");
-        }
+        // The plan keeps every small term of every leaf: the measured basis values add up to the
+        // energy of the one-energy call.
+        let per_basis = basis_values(&ctx, &plan);
+        assert_eq!(
+            per_basis.len(),
+            plan.factorized.as_ref().unwrap().bases.len()
+        );
         assert!(
             (one_energy
                 - per_basis.iter().sum::<f64>()
@@ -447,8 +367,8 @@ fn factorized_energy_equals_the_frozen_energies_and_the_commuting_path() {
                 < 1e-12
         );
         assert!(
-            (one_energy - energies["exact"].as_f64().unwrap()).abs() < truncation,
-            "{name}"
+            (one_energy - exact).abs() < truncation,
+            "{name}: {one_energy} against {exact}"
         );
         assert!((one_energy - commuting.energy).abs() < truncation, "{name}");
 
@@ -464,8 +384,7 @@ fn factorized_energy_equals_the_frozen_energies_and_the_commuting_path() {
 #[test]
 fn a_register_free_problem_gets_expectations_per_basis_and_no_state() {
     let ctx = context();
-    let case = frozen("LiH");
-    let model = model(&ctx, &case);
+    let model = model(&ctx, "LiH");
     let mut plan = model
         .problem_in(
             &ctx,
@@ -534,8 +453,7 @@ fn a_register_free_problem_gets_expectations_per_basis_and_no_state() {
 #[test]
 fn factorizing_a_tapered_or_non_jordan_wigner_problem_is_refused() {
     let ctx = context();
-    let case = frozen("H2");
-    let model = model(&ctx, &case);
+    let model = model(&ctx, "H2");
     let plan = || model.factorized_measurement(&ctx).unwrap();
     let mut parity = model.problem(&ctx, "parity", false, false, true).unwrap();
     assert!(parity.factorize(plan()).is_err());
@@ -557,25 +475,22 @@ fn factorizing_a_tapered_or_non_jordan_wigner_problem_is_refused() {
     assert!(wide.factorize(two_orbitals).is_err());
 }
 
-/// A real PAW leaf (`test/migration/reference/paw_factorization_leaf.json`) on which the bare
-/// QR iteration reconstructs the matrix with a 1.1e-4 residual: the factorization's checked
-/// solver decomposes it to rounding, so the measured leaf is the leaf of the Hamiltonian.
+/// A symmetric matrix of widely spread entries (a Cholesky vector of a model): the
+/// factorization's checked solver decomposes it to rounding, and the double factorization of the
+/// vector rebuilds the tensor `<pq|rs> = L_pr L_qs`, so the measured leaf is the leaf of the
+/// Hamiltonian.
 #[test]
-fn a_paw_leaf_the_bare_qr_iteration_gets_wrong_is_decomposed_to_rounding() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/paw_factorization_leaf.json");
-    let case: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let rows = case["matrix"].as_array().unwrap();
-    let n = rows.len();
-    let matrix = nalgebra::DMatrix::from_fn(n, n, |i, j| rows[i][j].as_f64().unwrap());
+fn a_cholesky_vector_is_decomposed_and_double_factorized_to_rounding() {
+    let n = 8;
+    let matrix = nalgebra::DMatrix::from_fn(n, n, |i, j| {
+        let (a, b) = (i.min(j), i.max(j));
+        10f64.powi(-(a as i32)) * ((7 * a + 3 * b + 1) as f64).sin() / (1 + b - a) as f64
+    });
     let residual = |values: &nalgebra::DVector<f64>, vectors: &nalgebra::DMatrix<f64>| {
         (vectors * nalgebra::DMatrix::from_diagonal(values) * vectors.transpose() - &matrix)
             .abs()
             .max()
     };
-    // The failure this guards against is still in the bare solver.
-    let bare = nalgebra::SymmetricEigen::new(matrix.clone());
-    assert!(residual(&bare.eigenvalues, &bare.eigenvectors) > 1e-6);
     let (values, vectors) =
         mandacaru_core::math::linalg::checked_symmetric(matrix.clone()).unwrap();
     let error = residual(&values, &vectors);

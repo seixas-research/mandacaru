@@ -181,34 +181,3 @@ fn least_headroom(rig: &Rig, fixture: &str, gamma: bool, augmented: bool) -> usi
     high
 }
 
-#[test]
-#[ignore = "slow: 11 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test periodic_screened_augmentation_controls -- --ignored the_compensation_costs_one_channels_by_grid_block_and_obeys_the_budget"]
-fn the_compensation_costs_one_channels_by_grid_block_and_obeys_the_budget() {
-    let (fixture, gamma) = ("si_crystal.json", true);
-    let rig = Rig::new(fixture, gamma, &[4]);
-    let (n, channels) = (rig.crystal.grid.index.points(), rig.crystal.channels);
-    let (plain, augmented) = (
-        least_headroom(&rig, fixture, gamma, false),
-        least_headroom(&rig, fixture, gamma, true),
-    );
-    let block = channels * n * 16;
-    println!("least headroom {plain} B without, {augmented} B with the compensation (one {block} B channels x grid block)");
-    // The compensation adds the channels x grid block and the per-state moments, nothing of the
-    // size of (basis x occupied states x grid).
-    assert!(augmented > plain + block / 2 && augmented <= plain + 2 * block + (1 << 20));
-    // The budget refuses it cleanly and the context recovers.
-    let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let crystal = hybrid(&ctx, fixture, gamma);
-    let used = ctx.memory_used();
-    let _filler = ctx.reserve((1 << 30) - used - (plain + 4096)).unwrap();
-    let sites = rig.geometry.sites();
-    let aug = Augmentation::new(&crystal, sites, &rig.shapes).unwrap();
-    exchange_operators_with(&crystal, &rig.d, SCREENING, GB, None).unwrap();
-    let refused = exchange_operators_with(&crystal, &rig.d, SCREENING, GB, Some(&aug));
-    assert!(
-        matches!(refused, Err(Error::Budget { .. })),
-        "{:?}",
-        refused.map(|_| ())
-    );
-    assert_eq!(ctx.memory_used(), (1 << 30) - (plain + 4096));
-}

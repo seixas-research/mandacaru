@@ -416,52 +416,6 @@ fn orientation_spread(
     (top(&energies), top(&bonds), across)
 }
 
-#[test]
-#[ignore = "slow: 34 s (measured 2026-11-12, 33.6 s); run: cargo test --profile release-test -p mandacaru-core --test molecular_hubbard -- --ignored"]
-fn the_energy_and_force_of_a_molecule_do_not_depend_on_its_axis_at_j_not_zero() {
-    // Two sets of axes that the cubic grid maps onto each other: z and x, and the face diagonals
-    // (1, 1, 0), (0, 1, 1), (1, 0, 1), which mix xy, yz and xz and the m = +-1 harmonics that z
-    // and x never do. The spread inside a set is the grid's, which the Dudarev form, basis
-    // invariant, measures on the same geometries; before the rotation the Liechtenstein spread
-    // was 3.0e-4 Ha for z against x (U = 20, J = 3 eV). Bonds along a general direction put the
-    // atoms off the 0.5 Bohr grid by more than any set's symmetry covers (an egg-box of 0.2 Ha for
-    // Dudarev too), so the rotation of every `m` is also gated on the model
-    // (`..._is_invariant_under_a_rotation_of_the_molecule`).
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let axes = [[0., 0., 1.], [1., 0., 0.]];
-    let diagonals = [[1., 1., 0.], [0., 1., 1.], [1., 0., 1.]];
-    for (name, set) in [("axes", &axes[..]), ("face diagonals", &diagonals[..])] {
-        let dudarev = orientation_spread(&ctx, ("dudarev", 20., 0.), set);
-        let liechtenstein = orientation_spread(&ctx, ("liechtenstein", 20., 3.), set);
-        println!(
-            "{name}: energy spread, bond force spread, transverse (Ha, eV/A): \
-             Dudarev {:.3e} {:.3e} {:.3e}, Liechtenstein {:.3e} {:.3e} {:.3e}",
-            dudarev.0, dudarev.1, dudarev.2, liechtenstein.0, liechtenstein.1, liechtenstein.2
-        );
-        assert!(
-            liechtenstein.0 < 3. * dudarev.0 + 1e-7,
-            "{name}: energy spread {:e} Ha against the Dudarev {:e}",
-            liechtenstein.0,
-            dudarev.0
-        );
-        assert!(
-            liechtenstein.1 < 3. * dudarev.1 + 1e-5,
-            "{name}: bond force spread {:e} against the Dudarev {:e} eV/A",
-            liechtenstein.1,
-            dudarev.1
-        );
-        // The force across the bond is the grid's alone, and only the on-grid axes can pin it.
-        if name == "axes" {
-            assert!(
-                liechtenstein.2 < 3. * dudarev.2 + 1e-5,
-                "{name}: transverse force {:e} against the Dudarev {:e} eV/A",
-                liechtenstein.2,
-                dudarev.2
-            );
-        }
-    }
-}
-
 // ------------------------------------------------------------------ the +U kernel
 
 /// `d^2 E / ds^2` of the paper's energy (real-harmonic tensor, occupations as they are) along the

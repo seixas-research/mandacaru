@@ -10,9 +10,6 @@ diverges outside ``r_cut``; the s-d moments came out ~100x too large and the
 isolated copper atom collapsed to -16,000 Ha as the grid was refined.
 """
 
-import itertools
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -26,18 +23,11 @@ from mandacaru.pseudopotentials.native_context import context
 from .multipole_view import multipole_moments
 
 
-# Array views of the native kernels these tests pin (the Python wrappers are gone): the shape
-# function and its potential, the Gaunt coefficients, the angular rule, the radial Fourier-Bessel
-# transform, the multipole selection rule and the augmentation remainder E^(L)_ij(q).
+# Array views of the native kernels these tests pin: the shape function, the Gaunt
+# coefficients, the radial Fourier-Bessel transform and the augmentation remainder E^(L)_ij(q).
 def shape_function(radius, r_g, L):
     radius = np.asarray(radius, dtype=float)
     return _native.paw_shape_function(
-        context(), np.ascontiguousarray(radius.ravel()), float(r_g), int(L)).reshape(radius.shape)
-
-
-def shape_potential(radius, r_g, L):
-    radius = np.asarray(radius, dtype=float)
-    return _native.paw_shape_potential(
         context(), np.ascontiguousarray(radius.ravel()), float(r_g), int(L)).reshape(radius.shape)
 
 
@@ -47,18 +37,10 @@ def gaunt(L, M, l1, m1, l2, m2, *, real):
     return float(value.real) if real else complex(value)
 
 
-def angular_grid(polar, azimuthal):
-    return _native.paw_angular_grid(int(polar), int(azimuthal))
-
-
 def radial_transform(r, values, L, q):
     return context().periodic_radial_transform(
         np.ascontiguousarray(r, dtype=float), np.ascontiguousarray(values, dtype=float),
         int(L), np.ascontiguousarray(q, dtype=float))
-
-
-def multipole_range(l1, l2):
-    return list(_native.paw_multipole_range(int(l1), int(l2)))
 
 
 def radial_remainder(dataset, l1, l2, L, q, shape_transform):
@@ -206,75 +188,3 @@ class TestRealAngularTables:
                                 value = gaunt(L, M, l1, m1, l2, m2, real=True)
                                 assert isinstance(value, float)
                                 assert abs(value - total) < 1e-12
-
-
-REFERENCE = (Path(__file__).resolve().parents[1] / "migration" / "reference"
-             / "paw" / "multipoles.npz")
-
-
-@pytest.fixture(scope="module")
-def frozen():
-    """Outputs of the Python implementation, frozen before the port to Rust."""
-    return np.load(REFERENCE)
-
-
-def _scaled_error(value, reference):
-    return (np.abs(np.asarray(value) - reference).max()
-            / max(np.abs(reference).max(), 1e-300))
-
-
-class TestFrozenPythonOutputs:
-    """The Rust routines reproduce the numbers the Python ones gave (the
-    shipped lda-sr datasets and fixed radii; ``test/migration/reference/paw``).
-
-    Since 2026-11-16 the keys that read the shipped library are self-pins of the production
-    routine on the regenerated library (file format 3): the ``library_refreeze`` entry of the
-    JSON beside the reference lists them with the library digests and the extension; the other
-    keys keep their Python-era values."""
-
-    X = np.concatenate([[0.0, 1e-9, 1e-3], np.linspace(0.01, 6.0, 300)])
-
-    @pytest.mark.parametrize("r_g", [1.2, 2.5])
-    @pytest.mark.parametrize("L", range(5))
-    def test_the_shape_and_its_potential(self, frozen, r_g, L):
-        assert _scaled_error(shape_function(self.X, r_g, L),
-                             frozen[f"shape_{r_g}_{L}"]) < 1e-14
-        assert _scaled_error(shape_potential(self.X, r_g, L),
-                             frozen[f"shapepot_{r_g}_{L}"]) < 1e-12
-
-    @pytest.mark.parametrize("real", [True, False])
-    def test_every_gaunt_coefficient_up_to_f(self, frozen, real):
-        keys, values = frozen["gaunt_keys"], frozen["gaunt_values"]
-        for (flag, *index), value in zip(keys, values):
-            if bool(flag) is real:
-                assert abs(gaunt(*map(int, index), real=real) - value) < 1e-13
-
-    def test_the_angular_rule(self, frozen):
-        for polar, azimuthal, tag in ((24, 48, "angular"), (10, 14, "angular2")):
-            theta, phi, weight = angular_grid(polar, azimuthal)
-            assert np.abs(theta - frozen[f"{tag}_theta"]).max() < 1e-14
-            assert np.abs(phi - frozen[f"{tag}_phi"]).max() < 1e-14
-            assert np.abs(weight - frozen[f"{tag}_w"]).max() < 1e-14
-
-    @pytest.mark.parametrize("symbol", ["H", "O", "Cu"])
-    def test_the_smooth_waves_and_their_moments(self, frozen, symbol):
-        dataset = get_paw(symbol)
-        q, shape = frozen["remainder_q"], frozen["remainder_shape_transform"]
-        for l in dataset.channels:
-            _ae, smooth = partial_waves(dataset, l)
-            assert _scaled_error(np.array(smooth)[:, ::7],
-                                 frozen[f"{symbol}_pw_sm_{l}"]) < 1e-11
-        for l1, l2 in itertools.product(dataset.channels, repeat=2):
-            for L in multipole_range(l1, l2):
-                tag = f"{symbol}_{{}}_{l1}{l2}{L}"
-                assert _scaled_error(radial_moments(dataset, l1, l2, L),
-                                     frozen[tag.format("mom")]) < 1e-9
-                assert _scaled_error(radial_remainder(dataset, l1, l2, L, q, shape),
-                                     frozen[tag.format("rem")]) < 1e-10
-
-    def test_the_selection_rule_of_the_multipole_range(self, frozen):
-        for a, b, count in frozen["range_keys"]:
-            levels = multipole_range(int(a), int(b))
-            assert len(levels) == count
-            assert all(abs(a - b) <= L <= a + b and (L + a + b) % 2 == 0
-                       for L in levels)

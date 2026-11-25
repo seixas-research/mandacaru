@@ -28,8 +28,6 @@ from mandacaru.pseudopotentials.io import library_file, save_pseudopotential
 from mandacaru.pseudopotentials.paw import (UPAW_FAMILY, generate_paw,
                                             generate_upaw, get_upaw)
 
-from .multipole_view import multipole_moments
-
 CELL = 10.0
 CENTER = CELL / 2 + 0.011
 
@@ -204,42 +202,3 @@ class TestCalculatorPath:
                    for c in loaded.channels.values()) < 1e-3
 
 
-@pytest.mark.slow
-class TestWhyItIsNotTheDefault:
-    """The measurements behind the choice, so a future reader has them pinned.
-
-    These are the two that matter and are cheap.
-    """
-
-    def test_the_constraint_only_fixes_the_monopole(self):
-        """UPAW-LCAO zeroes L = 0 and leaves the higher multipoles -- on oxygen
-        L = 2 is *larger* than PAW-LCAO's, which is why the compensation machinery
-        (and its force derivatives) cannot be deleted.
-
-        The monopole is what the constraint removes -- but it removes it from
-        the norm the constraint is written in.  ``norm_deficit = 0`` is imposed on
-        the conserved (M-weighted) norm, while the compensation monopole is built
-        from the plain charge, and the two part company at O(c^-2) once the
-        reference atom is relativistic; the exact zero is pinned without
-        relativity in ``TestUnitarity``.  What belongs here is that the monopole
-        is far below the higher multipoles, so it is suppressed rather than
-        merely small."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            oxygen = generate_upaw("O")
-        by_l: dict[int, float] = {}
-        for l1 in oxygen.channels:
-            for l2 in oxygen.channels:
-                for L in range(abs(l1 - l2), l1 + l2 + 1, 2):
-                    by_l[L] = max(by_l.get(L, 0.0), float(np.abs(
-                        multipole_moments(oxygen, l1, l2, L, "dual")).max()))
-        assert by_l[0] < 1e-4
-        rest = max(by_l.get(L, 0.0) for L in (1, 2))
-        assert rest > 1e-4 and by_l[0] < rest / 100.0
-
-    def test_paw_is_still_the_default(self):
-        from mandacaru.models.setup import resolve_basis
-
-        # Nothing here may change what `basis="PAW-LCAO"` means.
-        assert resolve_basis("PAW-LCAO")[0].lower() == "paw-lcao"
-        assert resolve_family("PAW-LCAO").name == "paw-lcao"

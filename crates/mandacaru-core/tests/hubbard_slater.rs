@@ -1,8 +1,6 @@
-//! Slater coupling tensor of a d or f shell: the tensor against the frozen exact references
-//! (`test/migration/reference/hubbard/slater.json`, written by `freeze_hubbard_slater.py`) and
-//! against a double-sphere quadrature of the `P_k(cos gamma)` kernel built here, selection rules
-//! and symmetries, the sum rules `S_k`, the J weights, the ratios, refusals and `Context` memory.
-//! The tests marked "reference file" need the JSON; the others are self-contained.
+//! Slater coupling tensor of a d or f shell: the tensor against a double-sphere quadrature of
+//! the `P_k(cos gamma)` kernel built here, selection rules and symmetries, the sum rules `S_k`,
+//! the J weights, the ratios, refusals and `Context` memory.
 use mandacaru_core::math::angular;
 use mandacaru_core::models::hubbard_slater::{
     real_coefficients, reduced, Basis, Coupling, Ratios, D_F4_F2, F_F4_F2, F_F6_F2,
@@ -10,9 +8,7 @@ use mandacaru_core::models::hubbard_slater::{
 use mandacaru_core::{Context, Error};
 use num_complex::Complex64 as C64;
 mod hubbard_slater_support;
-use hubbard_slater_support::{
-    dense, determinant, fraction, hydrogenic, name, number, quadrature, reference, spread,
-};
+use hubbard_slater_support::{determinant, hydrogenic, quadrature, spread};
 
 fn context() -> Context {
     Context::new(Some(1), 8 << 20).unwrap()
@@ -26,110 +22,6 @@ fn message(e: Error) -> String {
         other => panic!("expected Error::Invalid, got {other:?}"),
     }
 }
-
-#[test]
-fn reduced_coefficients_equal_the_frozen_table() {
-    // Reference file. The first check: a sign or argument-order error shows up here, in 25 numbers.
-    let r = reference();
-    for l in [2usize, 3] {
-        let p = 2 * l + 1;
-        for (k, table) in r[name(l)]["c_k_complex"].as_object().unwrap() {
-            let k: usize = k.parse().unwrap();
-            for (a, row) in table.as_array().unwrap().iter().enumerate() {
-                for (b, v) in row.as_array().unwrap().iter().enumerate() {
-                    let want = number(v.as_str().unwrap());
-                    let got = reduced(l, k, a as i32 - l as i32, b as i32 - l as i32).unwrap();
-                    assert!(
-                        (got - want).abs() < 1e-14,
-                        "l={l} k={k} ({a},{b}): {got} vs {want}"
-                    );
-                }
-            }
-            assert_eq!(table.as_array().unwrap().len(), p);
-        }
-    }
-}
-
-#[test]
-fn tensors_equal_the_frozen_references_in_both_bases() {
-    let r = reference();
-    for l in [2usize, 3] {
-        for (basis, key) in [(Basis::Complex, "a_k_complex"), (Basis::Real, "a_k_real")] {
-            let c = build(l, basis);
-            let size = c.p().pow(4);
-            for &k in c.orders() {
-                let want = dense(&r[name(l)][key][k.to_string()], size);
-                let err = spread(c.tensor(k).unwrap(), &want);
-                assert!(err < 1e-13, "l={l} {key} k={k}: max difference {err:e}");
-            }
-        }
-    }
-}
-
-#[test]
-fn sums_and_j_weights_equal_the_exact_fractions() {
-    let r = reference();
-    for l in [2usize, 3] {
-        let c = build(l, Basis::Complex);
-        let (rules, j) = (&r[name(l)]["sum_rules"], &r[name(l)]["J"]);
-        let weights = c.j_weights().unwrap();
-        for (i, &k) in c.orders().iter().enumerate() {
-            let rule = &rules[k.to_string()];
-            let want = |key: &str| fraction(rule[key].as_str().unwrap());
-            assert!((c.direct_sum(k).unwrap() - want("sum_ab_abab")).abs() < 1e-13);
-            assert!((c.exchange_sum(k).unwrap() - want("sum_ab_abba")).abs() < 1e-13);
-            let p2 = (c.p() * c.p()) as f64;
-            assert!((c.exchange_sum(k).unwrap() - p2 * want("3j_lkl_000_squared")).abs() < 1e-13);
-            let coefficient = fraction(j["J_filled_shell_coeff"][k.to_string()].as_str().unwrap());
-            assert!((weights[i] - coefficient).abs() < 1e-14, "l={l} k={k}");
-        }
-    }
-}
-
-#[test]
-fn determinant_energies_equal_the_frozen_coefficients() {
-    let r = reference();
-    for l in [2usize, 3] {
-        let (complex, real) = (build(l, Basis::Complex), build(l, Basis::Real));
-        let mut checked = 0;
-        for det in r[name(l)]["determinants"].as_object().unwrap().values() {
-            let Some(list) = det.get("orbitals_index_spin") else {
-                continue;
-            };
-            let occ: Vec<(usize, bool)> = list
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|o| (o[0].as_u64().unwrap() as usize, o[1].as_u64().unwrap() == 1))
-                .collect();
-            let c = if det["basis"] == "real" {
-                &real
-            } else {
-                &complex
-            };
-            let (e_int, e_dc) = determinant(c, &occ);
-            for (i, &k) in c.orders().iter().enumerate() {
-                let want = |key: &str| number(det[key][k.to_string()].as_str().unwrap());
-                assert!(
-                    (e_int[i] - want("E_int_coeff")).abs() < 1e-13,
-                    "l={l} {det} E_int k={k}"
-                );
-                assert!(
-                    (e_dc[i] - want("E_dc_coeff")).abs() < 1e-13,
-                    "l={l} E_dc k={k}"
-                );
-                assert!(
-                    (e_int[i] - e_dc[i] - want("E_U_coeff")).abs() < 1e-13,
-                    "l={l} E_U k={k}"
-                );
-            }
-            checked += 1;
-        }
-        assert!(checked >= 10, "only {checked} determinants checked");
-    }
-}
-
-// ---- self-contained -------------------------------------------------------------------------
 
 #[test]
 fn tensors_equal_an_independent_double_sphere_quadrature() {

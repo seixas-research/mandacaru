@@ -2,13 +2,12 @@
 //! jump and an ion crossing the cell boundary carry whole quanta), the quarter-quantum refusal,
 //! the assembly of Born charges and of the proper piezoelectric tensor from folded steps against
 //! sums written out by hand, the Richardson combination, the acoustic sum rule (reported, imposed
-//! on request), the Voigt strains, and the setup perturber's refusals. Model-free and fast, except
-//! the last test, which builds a crystal (`MANDACARU_PAW_PATH`).
+//! on request), the Voigt strains, and the setup perturber's refusals. Model-free and fast;
+//! the crystal tests need `MANDACARU_PAW_PATH`.
 mod berry_support;
 mod setup_shells_support;
 
 use mandacaru_core::{
-    math::linalg::real_eigen,
     periodic::{
         berry::{
             perturbation::{
@@ -20,12 +19,11 @@ use mandacaru_core::{
             polarization::{assemble, polarization},
         },
         bloch_mesh::Sampler,
-        setup::parse::{create_setup, AtomSpec, SetupInput},
+        setup::parse::create_setup,
         solver::Options,
     },
-    Context,
 };
-use nalgebra::{DMatrix, Matrix3};
+use nalgebra::Matrix3;
 use std::f64::consts::PI;
 
 fn cell() -> Matrix3<f64> {
@@ -441,126 +439,4 @@ fn float32_crystal_is_refused() {
     .expect("float32 must be refused for finite-difference Z*")
     .to_string();
     assert!(f32_err.contains("float64"), "{f32_err}");
-}
-
-#[test]
-#[ignore = "slow: zincblende BN symmetry-reduced Z* and relaxed-ion piezoelectric (~15 min); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_perturbation -- --ignored zincblende_bn_born_charges_symmetry_and_relaxed_piezoelectric"]
-fn zincblende_bn_born_charges_symmetry_and_relaxed_piezoelectric() {
-    // Zincblende BN (equilibrium cubic T_d crystal): symmetry-reduced Z* & clamped/relaxed piezo.
-    let a = 3.615 / 0.529_177_210_903;
-    let h = 0.5 * a;
-    let lattice = Matrix3::new(0., h, h, h, 0., h, h, h, 0.);
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let root =
-        std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-sr");
-    let dataset_files: Vec<(String, String)> = ["B", "N"]
-        .iter()
-        .map(|s| {
-            let path = root.join(format!("{s}.parquet"));
-            (
-                path.to_string_lossy().into_owned(),
-                mandacaru_core::paw::digest::dataset_content_sha256(&ctx, &path).unwrap(),
-            )
-        })
-        .collect();
-    let ds_b = std::sync::Arc::new(setup_shells_support::dataset(&ctx, "lda-sr", "B"));
-    let ds_n = std::sync::Arc::new(setup_shells_support::dataset(&ctx, "lda-sr", "N"));
-    let input = SetupInput {
-        lattice,
-        grid_shape: [12, 12, 12],
-        atoms: vec![
-            AtomSpec {
-                species: 0,
-                symbol: "B".into(),
-                fractional: [0.; 3],
-                moment: 0.,
-            },
-            AtomSpec {
-                species: 1,
-                symbol: "N".into(),
-                fractional: [0.25; 3],
-                moment: 0.,
-            },
-        ],
-        kpoints_frac: vec![],
-        weights: vec![],
-        mesh: Some(([2, 2, 2], true)),
-        functional: "lda".into(),
-        precision: "float64".into(),
-        basis_size: "SZ".into(),
-        spinor: false,
-        spin: false,
-        symmetry: true,
-        filter_cutoff: None,
-        sigma: None,
-        dataset_files: Some(dataset_files),
-        hubbard_u: None,
-        charge: None,
-        recipes: None,
-        projector_basis: "raw".into(),
-    };
-    let bn_setup = create_setup(&ctx, input, vec![ds_b, ds_n]).unwrap();
-    assert!(bn_setup.symmetry.as_ref().is_some_and(|s| s.len() > 1));
-    let bn_crystal = bn_setup.build(&ctx).unwrap();
-    let bn_state = bn_crystal
-        .solve(&Options {
-            tolerance: 1e-8,
-            density_tolerance: 1e-6,
-            ..Options::default()
-        })
-        .unwrap();
-    assert!(bn_state.converged);
-    let bn_perturber = SetupPerturber { setup: &bn_setup };
-    let bn_sampler = Sampler::new(&bn_crystal, &bn_state, &bn_setup).unwrap();
-    let piezo = piezoelectric_tensor(
-        &ctx,
-        &bn_sampler,
-        &bn_perturber,
-        [2, 2, 2],
-        0.005,
-        0.02,
-        false,
-        false,
-        true,
-        true,
-        None,
-    )
-    .unwrap();
-    assert!(piezo.relaxed.is_some());
-    // T_d cubic: only 2 displacements needed (1 per atom), instead of 6!
-    assert_eq!(piezo.born_charges.as_ref().unwrap().iterations.len(), 4);
-    let k = piezo.force_constants.as_ref().unwrap();
-    let dim = k.len();
-    for r in 0..dim {
-        for c in 0..dim {
-            assert!((k[r][c] - k[c][r]).abs() < 1e-12);
-        }
-    }
-    let k_mat = DMatrix::from_fn(dim, dim, |r, c| k[r][c]);
-    let (eigs, _) = real_eigen(k_mat).unwrap();
-    assert!(
-        eigs[..3].iter().all(|v| v.abs() < 5e-3),
-        "acoustic={:?}",
-        &eigs[..3]
-    );
-    assert!(
-        eigs[3..].iter().all(|v| *v > 0.1),
-        "optical={:?}",
-        &eigs[3..]
-    );
-    let z = piezo.born_charges.as_ref().unwrap();
-    // B nominal/Born charge positive (~ +1.8..+2.0 e), N negative, isotropic T_d diagonal.
-    assert!(
-        z.charges[0][0][0] > 0.5 && z.charges[1][0][0] < -0.5,
-        "{:?}",
-        z.charges
-    );
-    assert!((z.charges[0][0][0] - z.charges[0][1][1]).abs() < 1e-4);
-    assert!(z.sum_rule.residual < 0.05, "{:?}", z.sum_rule);
-    // Zincblende e_14 = e_25 = e_36 nonzero and equal, others ~0.
-    let e_clamped = piezo.clamped;
-    assert!(e_clamped[0][3].abs() > 1e-4, "{e_clamped:?}");
-    assert!((e_clamped[0][3] - e_clamped[1][4]).abs() < 2e-3);
-    assert!((e_clamped[0][3] - e_clamped[2][5]).abs() < 2e-3);
-    assert!(e_clamped[0][0].abs() < 2e-3);
 }

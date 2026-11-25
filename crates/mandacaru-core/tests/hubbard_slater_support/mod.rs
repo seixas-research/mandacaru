@@ -1,69 +1,12 @@
-//! Helpers of `hubbard_slater.rs`: the frozen-reference loader, the double-sphere quadrature,
-//! determinant energies from the tensor and the exact hydrogenic Slater integrals.
+//! Helpers of `hubbard_slater.rs`: the double-sphere quadrature, determinant energies from the
+//! tensor and the exact hydrogenic Slater integrals.
 #![allow(dead_code)]
 use mandacaru_core::math::angular;
 use mandacaru_core::math::radial::gauss_legendre;
 use mandacaru_core::models::hubbard_slater::{Basis, Coupling};
 use num_complex::Complex64 as C64;
-use serde_json::Value;
 use std::f64::consts::PI;
 
-// ---- reference file ------------------------------------------------------------------------
-
-pub fn reference() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/migration/reference/hubbard/slater.json"
-    );
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        panic!("frozen reference {path} is missing ({e}); copy the freeze_hubbard_slater.py output")
-    });
-    serde_json::from_str(&text).unwrap()
-}
-pub fn fraction(s: &str) -> f64 {
-    match s.split_once('/') {
-        Some((n, d)) => n.parse::<f64>().unwrap() / d.parse::<f64>().unwrap(),
-        None => s
-            .parse()
-            .unwrap_or_else(|_| panic!("unparsable reference number {s:?}")),
-    }
-}
-/// The six shapes `freeze_hubbard_slater.py` writes: `N/N`, `-N/N`, `sqrt(N/N)`, `-sqrt(N/N)`,
-/// `N/N*sqrt(N)`, `-N/N*sqrt(N)`; anything else panics.
-pub fn number(s: &str) -> f64 {
-    let (sign, s) = s.strip_prefix('-').map_or((1., s), |r| (-1., r));
-    let (head, root) = match s.split_once("*sqrt(") {
-        Some((h, r)) => (
-            h,
-            r.strip_suffix(')').unwrap().parse::<f64>().unwrap().sqrt(),
-        ),
-        None => (s, 1.),
-    };
-    let value = match head.strip_prefix("sqrt(") {
-        Some(inner) => fraction(inner.strip_suffix(')').unwrap()).sqrt(),
-        None => fraction(head),
-    };
-    sign * value * root
-}
-pub fn name(l: usize) -> &'static str {
-    if l == 2 {
-        "d"
-    } else {
-        "f"
-    }
-}
-pub fn dense(entry: &Value, size: usize) -> Vec<f64> {
-    let mut out = vec![0.; size];
-    for (i, v) in entry["idx"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(entry["val"].as_array().unwrap())
-    {
-        out[i.as_u64().unwrap() as usize] = number(v.as_str().unwrap());
-    }
-    out
-}
 pub fn spread(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
     a.iter()

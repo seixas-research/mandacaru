@@ -6,39 +6,23 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-"""The confined orbitals of ``pseudopotentials/confinement.py``, now solved in
-Rust, against the numbers the Python solver gave.
+"""The confined orbitals of ``pseudopotentials/confinement.py``, solved in Rust.
 
-``test/migration/reference/paw/confinement.npz`` (inputs in ``confinement.json``)
-holds the Python outputs on the shipped ``lda-sr`` datasets of H, Li, C, N, O,
-Na, Si, Ca, Cu and Au: the free levels, the confined levels at fixed walls, the
-eigenstates, the cutoff radii and orbitals at 0.1 and 0.3 eV, the Gaussian
-polarization shells and the confining potential and quasi-Gaussian on fixed
-grids.  Quantities at a fixed wall agree to 1e-9 (measured: 5e-11); the ones
-that sit behind the root search of the radius (an ``xtol`` of 1e-4 Bohr) are
-compared at 1e-8.
-
-Since 2026-11-16 the keys that read the shipped library are self-pins of the production
-routine on the regenerated library (file format 3): the ``library_refreeze`` entry of the
-JSON beside the reference lists the keys, the library digests and the extension; the other
-keys keep their Python-era values.
+The confining potential and the quasi-Gaussian are checked on fixed grids against their
+defining properties; the confined orbitals of the shipped ``lda-sr`` datasets against the
+energy shift they were asked for (the confinement radius is chosen so that the confined level
+sits that many eV above the free one), and the refusals of the native routines by name.
 """
-
-import json
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 from mandacaru.pseudopotentials import get_paw
 from mandacaru.pseudopotentials.confinement import (
-    confined_energy, confined_eigenstate, confined_orbital, confinement_potential,
+    confined_energy, confined_orbital, confinement_potential,
     confinement_radius, free_energy, quasi_gaussian)
+from mandacaru.units import HARTREE_TO_EV
 from .recipe_view import gaussian_shell
-
-REFERENCE = Path(__file__).resolve().parents[1] / "migration" / "reference" / "paw"
-META = json.loads((REFERENCE / "confinement.json").read_text())
-FROZEN = np.load(REFERENCE / "confinement.npz")
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
 
@@ -55,35 +39,17 @@ needs_library = pytest.mark.skipif(not _library_present(),
                                    reason="MANDACARU_PAW_PATH is not configured")
 
 
-def close(value, expected, tol=1e-9):
-    """Largest difference relative to the largest entry of ``expected``."""
-    value, expected = np.asarray(value, float), np.asarray(expected, float)
-    assert value.shape == expected.shape
-    scale = max(float(np.abs(expected).max()), 1e-300)
-    assert float(np.abs(value - expected).max()) <= tol * scale
-
-
-def strided(array):
-    """The entries the reference kept (``ceil(n / max_points)`` apart)."""
-    return array[::-(-len(array) // META["max_points"])]
-
-
 class TestFixedGrids:
-    @pytest.mark.parametrize("tag", ["a", "b"])
-    def test_the_confining_potential(self, tag):
-        r_c, amplitude, inner = META[f"pot_{tag}"]
-        expected = FROZEN[f"pot_{tag}"]
-        value = confinement_potential(FROZEN["pot_r"], r_c, amplitude, inner)
-        wall = np.isinf(expected)
-        assert np.array_equal(np.isinf(value), wall)
-        close(value[~wall], expected[~wall], 1e-13)
-        assert np.all(value[FROZEN["pot_r"] <= inner * r_c] == 0.0)
-
-    @pytest.mark.parametrize("tag", ["a", "b"])
-    def test_the_quasi_gaussian(self, tag):
-        alpha, r_cut = META[f"qg_{tag}"]
-        close(quasi_gaussian(FROZEN["qg_r"], alpha, r_cut),
-              FROZEN[f"qg_{tag}"], 1e-13)
+    @pytest.mark.parametrize("r_c, amplitude, inner", [(6.0, 12.0, 0.6), (4.5, 5.0, 0.8)])
+    def test_the_confining_potential_is_a_flat_floor_a_smooth_rise_and_a_wall(
+            self, r_c, amplitude, inner):
+        r = np.linspace(0.0, 8.0, 801)
+        value = confinement_potential(r, r_c, amplitude, inner)
+        assert np.all(value[r <= inner * r_c] == 0.0)
+        assert np.all(np.isinf(value[r >= r_c]))
+        rise = value[(r > inner * r_c) & (r < r_c)]
+        assert np.all(rise >= 0.0) and np.all(np.isfinite(rise))
+        assert np.all(np.diff(rise) >= 0.0)
 
     def test_the_quasi_gaussian_vanishes_with_its_slope_at_the_cutoff(self):
         r = np.linspace(0.0, 8.0, 80001)
@@ -95,50 +61,24 @@ class TestFixedGrids:
 
 
 @needs_library
-class TestFrozenPythonOutputs:
-    @pytest.mark.parametrize("symbol", META["elements"])
-    def test_the_levels_and_the_eigenstates(self, symbol):
+class TestConfinedOrbitals:
+    @pytest.mark.parametrize("symbol, l", [("H", 0), ("O", 0), ("O", 1), ("Si", 1), ("Cu", 2)])
+    @pytest.mark.parametrize("shift", [0.1, 0.3])
+    def test_the_radius_puts_the_level_the_requested_shift_above_the_free_one(
+            self, symbol, l, shift):
         pp = get_paw(symbol)
-        for l, index, *_rest in META["states"][symbol]:
-            key = f"{symbol}_{l}_{index}"
-            assert free_energy(pp, l, index) == pytest.approx(
-                FROZEN[f"{key}_free"][0], rel=1e-9)
-            for r_c, expected in zip(META[f"{key}_radii"],
-                                     FROZEN[f"{key}_energy"]):
-                assert confined_energy(pp, l, r_c, state=index) == \
-                    pytest.approx(expected, rel=1e-9)
-            r, u, energy = confined_eigenstate(pp, l, 6.0, state=index)
-            first, last, count = FROZEN[f"{key}_eig_r"]
-            assert (r[0], r[-1], len(r)) == pytest.approx((first, last, count),
-                                                          rel=1e-12)
-            assert energy == pytest.approx(FROZEN[f"{key}_eig_e"][0], rel=1e-9)
-            close(u, FROZEN[f"{key}_eig_u"])
+        orbital = confined_orbital(pp, l, shift)
+        assert orbital.free_energy == pytest.approx(free_energy(pp, l), abs=1e-12)
+        assert orbital.achieved_shift == pytest.approx(shift, abs=1e-4)
+        assert (orbital.energy - orbital.free_energy) * HARTREE_TO_EV == pytest.approx(
+            shift, abs=1e-4)
+        assert orbital.energy == pytest.approx(
+            confined_energy(pp, l, orbital.r_c), abs=1e-9)
+        assert orbital.radial[pp.r >= orbital.r_c].max(initial=0) == 0
 
-    @pytest.mark.parametrize("symbol", META["elements"])
-    def test_the_radii_and_the_orbitals(self, symbol):
-        pp = get_paw(symbol)
-        for l, index, *_rest in META["states"][symbol]:
-            for shift in META["shifts_eV"]:
-                tag = f"{symbol}_{l}_{index}_s{shift}"
-                orbital = confined_orbital(pp, l, shift, None, index)
-                scalars = FROZEN[f"{tag}_scalars"]
-                close([orbital.r_c, orbital.energy, orbital.free_energy,
-                       orbital.achieved_shift], scalars, 1e-8)
-                close(strided(orbital.radial), FROZEN[f"{tag}_radial"], 1e-8)
-                assert orbital.radial[pp.r >= orbital.r_c].max(initial=0) == 0
-
-    @pytest.mark.parametrize("symbol", META["elements"])
-    def test_a_custom_confining_potential(self, symbol):
-        l, index, shift, amplitude, inner = META[f"{symbol}_custom"]
-        orbital = confined_orbital(get_paw(symbol), l, shift,
-                                   (amplitude, inner), index)
-        close([orbital.r_c, orbital.energy, orbital.free_energy,
-               orbital.achieved_shift], FROZEN[f"{symbol}_custom_scalars"], 1e-8)
-        close(strided(orbital.radial), FROZEN[f"{symbol}_custom_radial"], 1e-8)
-
-    def test_the_radius_of_the_copper_d_channel(self):
-        radius = confinement_radius(get_paw("Cu"), 2, 0.1, tightest=True)
-        assert radius == pytest.approx(FROZEN["Cu_d_tightest"][0], rel=1e-8)
+    def test_a_looser_shift_gives_a_larger_radius(self):
+        pp = get_paw("O")
+        assert confinement_radius(pp, 0, 0.05) > confinement_radius(pp, 0, 0.3)
 
     def test_a_shift_beyond_the_sphere_takes_the_tightest_wall(self):
         pp = get_paw("O")
@@ -149,18 +89,13 @@ class TestFrozenPythonOutputs:
         assert 0.0 < orbital.achieved_shift < 5.0
 
     def test_a_shift_too_large_is_refused_with_the_largest_usable(self):
-        with pytest.raises(ValueError) as caught:
+        with pytest.raises(ValueError, match="the largest usable value is about"):
             confinement_radius(get_paw("O"), 0, 5.0)
-        assert str(caught.value) == META["errors"]["large"]
 
-    @pytest.mark.parametrize("symbol", META["polarization_elements"])
+    @pytest.mark.parametrize("symbol", ["H", "O", "Si", "Cu"])
     @pytest.mark.parametrize("shift", [0.1, 0.05])
-    def test_the_gaussian_polarization_shell(self, symbol, shift):
+    def test_the_gaussian_polarization_shell_is_normalized(self, symbol, shift):
         shell = gaussian_shell(get_paw(symbol), shift)
-        key = f"gp_{symbol}_{shift}"
-        close([shell.l, shell.base_l, shell.r_cut, shell.r_char,
-               shell.reference_radius], FROZEN[f"{key}_scalars"], 1e-8)
-        close(strided(shell.radial), FROZEN[f"{key}_radial"], 1e-8)
         table = get_paw(symbol).r
         assert np.trapezoid(shell.radial ** 2 * table ** 2,
                             table) == pytest.approx(1.0, abs=1e-12)

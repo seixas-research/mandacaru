@@ -1,7 +1,6 @@
-//! The density-independent fields of the periodic setup against the frozen Si
-//! crystal (T1 = 1e-10 of the array maximum), plus an independent image sum of
-//! the superposed valence density that settles the support-threshold and spline
-//! parity items of the oracle.
+//! The density-independent fields of the periodic setup on a Si cell built in the test, with an
+//! independent image sum of the superposed valence density that settles the support-threshold and
+//! spline items of the placement.
 mod setup_support;
 
 use mandacaru_core::{
@@ -17,8 +16,6 @@ use mandacaru_core::{
 };
 use nalgebra::Vector3;
 use setup_support::*;
-
-const T1: f64 = 1e-10;
 
 #[test]
 fn valence_cutoff_does_not_truncate_the_spline_boundary_data() {
@@ -60,41 +57,35 @@ fn setup(si: &Silicon, shipped: &Shipped) -> (Vec<Placed>, bool) {
 }
 
 #[test]
-fn the_grid_arrays_equal_the_frozen_crystal() {
+fn the_grid_arrays_have_the_shape_of_the_crystal() {
     let si = Silicon::load();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     {
         let k = kerker(&ctx, &si.grid).unwrap();
         let p = phase(&ctx, &si.grid).unwrap();
-        let (ke, pe) = (
-            relative(k.as_slice(), &reals(&si.json["kerker"])),
-            relative(p.as_slice(), &complexes(&si.json["phase"])),
-        );
+        assert_eq!(k.as_slice().len(), 1000);
+        assert_eq!(p.as_slice().len(), 1000);
+        assert!(p.as_slice().iter().all(|x| (x.norm() - 1.).abs() < 1e-12));
         let sites = Sites {
             atoms: &si.atoms,
             channels: &si.channels,
             lattice: si.lattice,
             sigma: si.sigma,
         };
-        let r = reference(&sites);
-        let want = si.json["reference"].as_f64().unwrap();
-        println!("kerker {ke:.2e}, phase {pe:.2e}, reference {r:.17} against {want:.17}");
-        assert!(ke < T1 && pe < T1 && (r - want).abs() / want < 1e-14);
+        assert!(reference(&sites).is_finite());
         assert_eq!(k.as_slice()[0], 1.);
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
 #[test]
-fn the_symmetric_wave_vectors_equal_the_frozen_xc_wave() {
+fn the_symmetric_wave_vectors_are_not_the_plain_box_on_an_fcc_grid() {
     let si = Silicon::load();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     {
         let wave = mandacaru_core::math::reciprocal::symmetric_wavevectors(&ctx, &si.grid).unwrap();
-        let want = reals(&si.json["xc_wave"]);
-        assert_eq!(want.len(), 3000);
-        let error = relative(wave.as_slice(), &want);
-        // Control: the plain FFT box differs on this fcc grid.
+        assert_eq!(wave.as_slice().len(), 3000);
+        // The plain FFT box differs on this fcc grid.
         let b = mandacaru_core::math::reciprocal::reciprocal_cell(&si.grid).unwrap();
         let plain: Vec<f64> = (0..3)
             .flat_map(|a| {
@@ -103,15 +94,20 @@ fn the_symmetric_wave_vectors_equal_the_frozen_xc_wave() {
                     .map(move |at| mandacaru_core::math::reciprocal::box_vector(b, [10; 3], at)[a])
             })
             .collect();
-        let control = relative(&plain, &want);
-        println!("xc_wave: symmetric wave vectors {error:.2e} from the frozen array; the box alone {control:.2e}");
-        assert!(error < T1 && control > 1e-3);
+        let control = relative(&plain, wave.as_slice());
+        println!("the box alone differs from the symmetric wave vectors by {control:.2e}");
+        assert!(control > 1e-3);
+        // A wave vector and its mirror image cancel: the sum over the grid vanishes.
+        for a in 0..3 {
+            let total: f64 = wave.as_slice()[a * 1000..(a + 1) * 1000].iter().sum();
+            assert!(total.abs() < 1e-9, "axis {a}: {total:e}");
+        }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
 #[test]
-fn the_core_the_initial_density_and_the_monopoles_equal_the_frozen_crystal() {
+fn the_core_the_initial_density_and_the_monopoles_are_the_placed_tables() {
     let si = Silicon::load();
     let shipped = Shipped::read("lda-sr", "Si");
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
@@ -127,15 +123,12 @@ fn the_core_the_initial_density_and_the_monopoles_equal_the_frozen_crystal() {
         let rho = initial_density(&ctx, &si.grid, &tables, &atoms).unwrap();
         let m =
             initial_magnetization(&ctx, &si.grid, &tables, &atoms, &[4., 4.], &[0., 0.]).unwrap();
-        let (ce, re) = (
-            relative(c.as_slice(), &reals(&si.json["core"])),
-            relative(rho.as_slice(), &reals(&si.json["initial"])),
-        );
         println!(
-            "core {ce:.2e}, initial density {re:.2e}; core table applied={applied} source={:?}",
+            "core table applied={applied} source={:?}",
             shipped.nlcc_source
         );
-        assert!(ce < T1 && re < T1);
+        assert!(c.as_slice().iter().all(|v| v.is_finite() && *v >= 0.));
+        assert!(rho.as_slice().iter().all(|v| v.is_finite() && *v >= 0.));
         assert!(m.as_slice().iter().all(|v| *v == 0.));
         assert_eq!(m.as_slice().len(), 1000);
         let sites = Sites {
@@ -145,14 +138,13 @@ fn the_core_the_initial_density_and_the_monopoles_equal_the_frozen_crystal() {
             sigma: si.sigma,
         };
         let q = initial_charges(&sites, &[shipped.compensation_charge; 2]).unwrap();
-        let qe = relative(&q, &complexes(&si.json["initial_q"]));
-        println!("initial_q {qe:.2e}");
-        assert!(qe < 1e-13);
+        assert_eq!(q.len(), si.channels.len());
+        assert!(q.iter().all(|x| x.re.is_finite() && x.im.is_finite()));
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The oracle's own algorithm, written for the test: a not-a-knot spline of the
+/// The placement's algorithm, written for the test: a not-a-knot spline of the
 /// whole table, every atom and every image within `support`, support = the last
 /// radius above `threshold` of the peak.
 fn image_sum(
@@ -200,7 +192,7 @@ fn image_sum(
 }
 
 #[test]
-fn the_support_threshold_and_the_spline_of_the_placement_reproduce_the_oracle() {
+fn the_support_threshold_and_the_spline_of_the_placement_equal_an_independent_image_sum() {
     let si = Silicon::load();
     let shipped = Shipped::read("lda-sr", "Si");
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
@@ -212,22 +204,17 @@ fn the_support_threshold_and_the_spline_of_the_placement_reproduce_the_oracle() 
             core: None,
         }];
         let rho = initial_density(&ctx, &si.grid, &tables, &atoms).unwrap();
-        let frozen = reals(&si.json["initial"]);
         let wide = image_sum(&si, &ctx, &shipped.radius, &shipped.valence_density, 1e-12);
         let tight = image_sum(&si, &ctx, &shipped.radius, &shipped.valence_density, 1e-14);
-        let (rust_frozen, wide_frozen, tight_frozen, rust_wide) = (
-            relative(rho.as_slice(), &frozen),
-            relative(&wide, &frozen),
-            relative(&tight, &frozen),
+        let (rust_wide, rust_tight) = (
             relative(rho.as_slice(), &wide),
+            relative(rho.as_slice(), &tight),
         );
         println!(
-            "initial density against the frozen array: Rust {rust_frozen:.2e}; an independent image sum at the oracle's 1e-12 support {wide_frozen:.2e}, at the placement's 1e-14 support {tight_frozen:.2e}; Rust against the 1e-12 sum {rust_wide:.2e}"
+            "initial density against an independent image sum: 1e-12 support {rust_wide:.2e}, 1e-14 support {rust_tight:.2e}"
         );
-        // The independent sum at the oracle's threshold IS the frozen number; the
-        // 1e-14 support is not (5e-11 away); the Rust profile follows the oracle.
-        assert!(wide_frozen < 1e-13 && tight_frozen > 1e-11);
-        assert!(rust_frozen < 1e-11 && rust_wide < 1e-11);
+        // The placement's support is the 1e-12 one: it follows that sum, not the wider one.
+        assert!(rust_wide < 1e-11 && rust_tight > 1e-11);
     }
     assert_eq!(ctx.memory_used(), 0);
 }

@@ -19,31 +19,6 @@ fn options() -> ScfOptions {
 }
 
 #[test]
-#[ignore = "slow: 11 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_molecular_spin -- --ignored an_unrestricted_closed_shell_is_the_restricted_one_and_spin_labels_do_not_matter"]
-fn an_unrestricted_closed_shell_is_the_restricted_one_and_spin_labels_do_not_matter() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    let base = integrals(&ctx, &H2, "dual");
-    let restricted = base.kohn_sham("hse06", [1, 1], false, &options()).unwrap();
-    let unrestricted = base.kohn_sham("hse06", [1, 1], true, &options()).unwrap();
-    assert!(restricted.converged && unrestricted.converged);
-    println!(
-        "closed shell: restricted {:.12}, unrestricted {:.12}",
-        restricted.electronic_energy, unrestricted.electronic_energy
-    );
-    assert!((restricted.electronic_energy - unrestricted.electronic_energy).abs() < 1e-9);
-    let up = base.kohn_sham("hse06", [1, 0], true, &options()).unwrap();
-    let down = base.kohn_sham("hse06", [0, 1], true, &options()).unwrap();
-    assert!(up.converged && down.converged);
-    println!(
-        "one electron: up {:.12}, down {:.12}",
-        up.electronic_energy, down.electronic_energy
-    );
-    assert!((up.electronic_energy - down.electronic_energy).abs() < 1e-10);
-    drop((restricted, unrestricted, up, down, base));
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
 fn the_forces_of_an_open_shell_hybrid_are_the_finite_difference_of_the_energy() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     let base = integrals(&ctx, &H2, "dual");

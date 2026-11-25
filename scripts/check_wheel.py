@@ -42,20 +42,22 @@ with Mandacaru(method='dft',xc='pbe',grid_spacing=.5,parallelization={'threads':
     assert r.success and not r.scf.has_model and not c.integrals.has_eri
     molecular=r.optimal_energy
     assert np.isfinite(c.get_forces()).all()
-with Mandacaru(method='adapt-vqe',load_hamiltonian=sys.argv[2],parallelization={'threads':1}) as c:
+with Mandacaru(method='adapt-vqe',basis='HAO',grid_spacing=.35,trace=False,max_iterations=1,
+               save_hamiltonian='h2.parquet',parallelization={'threads':1}) as c:
+    built=c.run(g).optimal_energy
+assert pathlib.Path('h2.parquet').read_bytes()[:4]==b'PAR1'
+with Mandacaru(method='adapt-vqe',load_hamiltonian='h2.parquet',parallelization={'threads':1}) as c:
     r=c.run()
-    assert r.success and abs(r.optimal_energy+25.871895455446616)<1e-8
+    assert r.success and abs(r.optimal_energy-built)<1e-8
 from mandacaru.core.serialization import load_hamiltonian, save_hamiltonian
-record=load_hamiltonian(sys.argv[2])
+record=load_hamiltonian('h2.parquet')
 save_hamiltonian('cached.parquet',record.hamiltonian,mapping=record.mapping,
                  num_particles=record.num_particles,n_spatial_orbitals=record.n_spatial_orbitals)
 assert pathlib.Path('cached.parquet').read_bytes()[:4]==b'PAR1'
 assert load_hamiltonian('cached.parquet').hamiltonian.terms==record.hamiltonian.simplify().terms
 with Mandacaru(method='adapt-vqe',load_hamiltonian='cached.parquet',parallelization={'threads':1}) as c:
     r=c.run()
-    assert r.success and abs(r.optimal_energy+25.871895455446616)<1e-8
-with Mandacaru(method='dft',xc='lda',load_crystal=sys.argv[3],parallelization={'threads':1}) as c:
-    assert c.run().success
+    assert r.success and abs(r.optimal_energy-built)<1e-8
 assert not pathlib.Path('.mandacaru').exists()
 print(json.dumps({'version':mandacaru.__version__,'extension':_native.__file__,
                   'molecular_energy_ev':molecular,'runtime_compilation':False}))
@@ -126,8 +128,6 @@ def main():
                 "-c",
                 SMOKE,
                 str(ROOT / "src"),
-                str(ROOT / "test/migration/reference/h2_hamiltonian.json"),
-                str(ROOT / "test/migration/phase5/si_crystal.json"),
             ],
             cwd=temporary,
             check=True,

@@ -38,9 +38,6 @@ from mandacaru.core.serialization import (DEFAULT_FILENAME, DEFAULT_FORMAT,
                                           resolve_format, resolve_save_path,
                                           save_hamiltonian)
 
-#: Frozen foreign-writer files (fastparquet, pyarrow) and hand-made negatives.
-PARQUET_REFERENCE = Path(__file__).parents[1] / "migration/reference/parquet"
-
 
 def _run_isolated(script: str) -> subprocess.CompletedProcess:
     """Run ``script`` in a fresh, isolated interpreter."""
@@ -190,39 +187,6 @@ class TestSerializationRoundTrip:
         with pytest.raises(TypeError):
             resolve_save_path(17)
 
-    def test_rejects_foreign_and_future_files(self):
-        alien = PARQUET_REFERENCE / "negative/hamiltonian_kv_wrong_format.parquet"
-        with pytest.raises(ValueError, match="not a Mandacaru"):
-            load_hamiltonian(alien)
-
-        for name in ("hamiltonian_kv_version_2", "hamiltonian_kv_version_0"):
-            future = PARQUET_REFERENCE / f"negative/{name}.parquet"
-            with pytest.raises(ValueError, match="version"):
-                load_hamiltonian(future)
-
-    def test_rejects_inconsistent_pauli_length(self):
-        bad = PARQUET_REFERENCE / "negative/hamiltonian_wrong_pauli_length.parquet"
-        with pytest.raises(ValueError, match="Pauli labels must match the "
-                                             "register and coefficients must "
-                                             "be finite"):
-            load_hamiltonian(bad)
-
-    def test_missing_column_is_rejected(self):
-        bad = PARQUET_REFERENCE / "negative/hamiltonian_missing_imag.parquet"
-        with pytest.raises(ValueError, match=r"is missing the 'imag' column "
-                                             r"\(found \["):
-            load_hamiltonian(bad)
-
-    def test_a_register_wider_than_fifty_qubits_is_rejected(self):
-        bad = PARQUET_REFERENCE / "negative/hamiltonian_qubits_51.parquet"
-        with pytest.raises(ValueError, match="50"):
-            load_hamiltonian(bad)
-
-    def test_a_non_finite_coefficient_is_rejected(self):
-        bad = PARQUET_REFERENCE / "negative/hamiltonian_nonfinite_inf.parquet"
-        with pytest.raises(ValueError, match="finite"):
-            load_hamiltonian(bad)
-
     def test_a_non_finite_coefficient_creates_no_file(self, tmp_path):
         pauli = PauliSum({"IZ": 1.0})
         pauli.terms["IZ"] = complex("inf")      # slipped past the constructor
@@ -247,13 +211,14 @@ class TestSerializationRoundTrip:
             with pytest.raises(ValueError):
                 load_hamiltonian(cut)
 
-    def test_mandacaru_defaults_for_a_file_with_only_the_required_keys(self):
+    def test_mandacaru_defaults_for_a_file_saved_without_the_optional_entries(
+            self, tmp_path):
         record = load_hamiltonian(
-            PARQUET_REFERENCE / "hamiltonian/semantic_kv_defaults_only_required.parquet")
+            save_hamiltonian(tmp_path / "bare.parquet", PauliSum({"IZ": 0.5})))
         assert record.mapping == "jordan_wigner"
         assert record.num_particles is None
         assert record.n_spatial_orbitals is None
-        assert record.metadata == {}
+        assert record.metadata == {"energy_unit": "Ha"}
 
 
 # --------------------------------------------------------------------------- #
@@ -659,44 +624,27 @@ class TestDriverLoadsHamiltonian:
                       load_hamiltonian=str(tmp_path / "nope.parquet")).run()
 
 
-class TestDriverWithAFrozenCache:
-    """The load/save contract on a frozen LiH cache, which needs no geometry."""
-
-    LIH = PARQUET_REFERENCE / "hamiltonian/fastparquet_zstd_lih_cache.parquet"
-
-    def _own_copy(self, tmp_path):
-        """The frozen file re-saved by this build (a fixture written by the
-        replaced stack has other bytes, though the same content)."""
-        record = load_hamiltonian(self.LIH)
-        return save_hamiltonian(tmp_path / "lih.parquet", record.hamiltonian,
-                                mapping=record.mapping,
-                                num_particles=record.num_particles,
-                                n_spatial_orbitals=record.n_spatial_orbitals)
-
-    def test_save_then_load_same_path_is_not_reserialized(self, tmp_path):
-        """Loading and saving the same file leaves its bytes unchanged."""
-        path = self._own_copy(tmp_path)
-        before = Path(path).read_bytes()
-        Mandacaru(method="adapt-vqe", pool="fermionic", load_hamiltonian=path,
-                  save_hamiltonian=path, trace=False, max_iterations=1).run()
-        assert Path(path).read_bytes() == before
+class TestDriverWithASavedCache:
+    """The load/save contract on a saved H2 cache, which needs no geometry."""
 
     @pytest.mark.parametrize("fmt", HAMILTONIAN_FORMATS)
     def test_a_loaded_run_saves_the_same_operator_in_either_format(
-            self, tmp_path, fmt):
+            self, tmp_path, fmt, h2_cache):
+        cache, _ = h2_cache
         out = str(tmp_path / f"out{FILE_EXTENSIONS[fmt]}")
         Mandacaru(method="adapt-vqe", pool="fermionic",
-                  load_hamiltonian=self.LIH, save_hamiltonian=out,
+                  load_hamiltonian=cache, save_hamiltonian=out,
                   hamiltonian_format=fmt, trace=False, max_iterations=1).run()
         assert detect_format(out) == fmt
         assert (Path(out).read_bytes()[:4] == b"PAR1") == (fmt == "parquet")
-        saved, frozen = load_hamiltonian(out), load_hamiltonian(self.LIH)
-        assert saved.hamiltonian.terms == frozen.hamiltonian.terms
-        assert saved.num_particles == frozen.num_particles == (1, 1)
+        saved, original = load_hamiltonian(out), load_hamiltonian(cache)
+        assert saved.hamiltonian.terms == original.hamiltonian.terms
+        assert saved.num_particles == original.num_particles == (1, 1)
 
-    def test_a_frozen_cache_drives_a_run(self):
+    def test_a_saved_cache_drives_a_run(self, h2_cache):
+        cache, _ = h2_cache
         result = Mandacaru(method="adapt-vqe", pool="fermionic",
-                           load_hamiltonian=self.LIH, trace=False,
+                           load_hamiltonian=cache, trace=False,
                            max_iterations=4).run()
         assert np.isfinite(result.optimal_energy)
 

@@ -11,7 +11,6 @@ use crate::{
     periodic_screened_augmentation_support::{fixture, Rig},
     setup_gradients_support::context,
     setup_pulay_support::{bloch_values, Fixture},
-    setup_support::{library_of, sites},
 };
 use mandacaru_core::{
     periodic::{
@@ -112,7 +111,6 @@ impl Si {
         let (psi, c) = self.arrays(centers);
         let mut value: Value = fixture(FIXTURE);
         value["functional"] = json!("hse06");
-        value["sites"] = sites(&value, library_of(FIXTURE));
         value["sites"]["centers"] = json!(centers);
         let mut first = value["kpoints"][0].clone();
         first["weight"] = json!(1.0);

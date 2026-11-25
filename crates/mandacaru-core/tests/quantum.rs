@@ -1,10 +1,44 @@
 use mandacaru_core::{
+    math::SpatialGrid,
+    molecular::MolecularIntegrals,
     quantum::{optimizer, Basis, Encoding, Operator, QuantumProblem, SolveOptions, C64},
-    Context, Error,
+    Context, Error, Geometry, LengthUnit,
 };
 
 fn context() -> Context {
     Context::new(Some(1), 64 * 1024 * 1024).unwrap()
+}
+/// H2 (0.74 Angstrom, HAO, jordan_wigner, with singles) built from its integrals; the
+/// integrals are released, only the problem stays in the context.
+fn h2_problem(ctx: &Context, sector: bool, dense: bool) -> QuantumProblem {
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap();
+    reference
+        .model(&integrals)
+        .unwrap()
+        .problem(ctx, "jordan_wigner", sector, dense, true)
+        .unwrap()
 }
 #[test]
 fn energy_gradients_are_invariant_under_large_identity_shifts_in_every_storage() {
@@ -196,13 +230,11 @@ fn sector_invariance_combines_cancelling_pauli_terms() {
 }
 
 #[test]
-fn cached_h2_vqe_and_adapt_are_python_independent() {
+fn h2_vqe_and_adapt_reach_the_same_energy_in_every_storage() {
     let ctx = context();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
     for sector in [false, true] {
         for dense in [false, true] {
-            let problem = QuantumProblem::load(&ctx, &fixture, sector, dense, true).unwrap();
+            let problem = h2_problem(&ctx, sector, dense);
             let live = ctx.memory_used();
             for adapt in [false, true] {
                 for limited_memory in [false, true] {
@@ -261,12 +293,10 @@ fn nonfinite_objectives_and_invalid_quantum_inputs_are_errors() {
 }
 
 #[test]
-fn spsa_on_the_cached_h2_problem_reproduces_the_frozen_state_vector_run() {
-    // Captured before the strict two-evaluation form existed (default track_best).
+fn spsa_on_the_h2_problem_reproduces_its_recorded_state_vector_run() {
+    // Recorded before the strict two-evaluation form existed (default track_best).
     let ctx = context();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
-    let problem = QuantumProblem::load(&ctx, &fixture, true, false, true).unwrap();
+    let problem = h2_problem(&ctx, true, false);
     for (adapt, evaluations, energy) in [
         (false, 46, -0.9507155950597947),
         (true, 138, -0.950774621387072),
@@ -282,7 +312,12 @@ fn spsa_on_the_cached_h2_problem_reproduces_the_frozen_state_vector_run() {
         };
         let result = problem.solve(&options, None).unwrap();
         assert_eq!(result.history.len(), evaluations, "adapt={adapt}");
-        assert_eq!(result.energy, energy, "adapt={adapt}");
+        // The model is rebuilt from the integrals, so the energy agrees to rounding.
+        assert!(
+            (result.energy - energy).abs() < 1e-12,
+            "adapt={adapt}: {} against {energy}",
+            result.energy
+        );
         assert!(!result.budget_stopped);
     }
     drop(problem);

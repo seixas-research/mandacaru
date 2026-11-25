@@ -8,8 +8,8 @@ one is current.
 
 The phase pages were first committed on 2026-10-27 and 2026-10-28, after the
 repository history was rewritten, so commit dates do not separate the phases. They
-are ordered by phase number. The frozen references, the per-phase validation reports
-and the parity tests are in `test/migration/`.
+are ordered by phase number. The frozen references and the parity tests of the
+migration were retired when it was complete; the suite no longer replays them.
 
 ## Decisions that held throughout
 
@@ -18,8 +18,7 @@ and the parity tests are in `test/migration/`.
   execution selector: during the migration an `engine` option chose between the
   routes, and it was removed once Rust was the only one. An unsupported request raises.
 - **Evidence before replacement.** A ported routine must reproduce the number it
-  replaces, against frozen references (`test/migration/reference`) or an independent
-  check. Coarse reference grids measure parity of the program, not converged physics.
+  replaces, against a frozen reference or an independent check. Coarse reference grids measure parity of the program, not converged physics.
 - **One entry point.** Algorithms are reached through `Mandacaru(method=...)`.
 - **Hartree and Bohr inside, eV and angstrom at the ASE edge.** Unit conversion
   happens once, at the binding boundary.

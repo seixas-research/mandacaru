@@ -192,60 +192,6 @@ fn the_screened_augmentation_is_smaller_than_the_bare_one_and_symmetric() {
 }
 
 #[test]
-#[ignore = "slow: 20 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_molecular_screened -- --ignored a_screened_hybrid_on_a_paw_molecule_converges_and_is_stationary_in_the_forces"]
-fn a_screened_hybrid_on_a_paw_molecule_converges_and_is_stationary_in_the_forces() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    let base = integrals(&ctx, &H2, "dual");
-    let options = ScfOptions {
-        tolerance: 1e-11,
-        max_iterations: 300,
-        ..Default::default()
-    };
-    let pbe = base.kohn_sham("pbe", [1, 1], false, &options).unwrap();
-    let hse = base.kohn_sham("hse06", [1, 1], false, &options).unwrap();
-    assert!(pbe.converged && hse.converged);
-    println!(
-        "H2 synthetic: E(pbe) = {:.8}, E(hse06) = {:.8} Ha",
-        pbe.electronic_energy, hse.electronic_energy
-    );
-    // The stationary gradient is the finite difference of the fixed-density energy,
-    // which now includes the screened terms, against an SCF finite difference.
-    let gradient = base.gradient(&hse).unwrap();
-    let energy = |delta: f64| {
-        let mut positions = base.geometry.positions().to_vec();
-        positions[1][2] += delta;
-        let geometry = Geometry::new(
-            base.geometry.numbers().to_vec(),
-            positions,
-            *base.geometry.cell(),
-            base.geometry.pbc(),
-            LengthUnit::Bohr,
-        )
-        .unwrap();
-        let moved = base.at_geometry(geometry).unwrap();
-        let state = moved.kohn_sham("hse06", [1, 1], false, &options).unwrap();
-        assert!(state.converged);
-        state.electronic_energy + moved.nuclear
-    };
-    let h = 1e-3;
-    let coarse = (energy(h) - energy(-h)) / (2. * h);
-    let fine = (energy(0.5 * h) - energy(-0.5 * h)) / h;
-    let reference = (4. * fine - coarse) / 3.;
-    let analytic = gradient.total.as_slice()[5];
-    let to_ev = 27.211386245988 / 0.529177210903;
-    println!(
-        "H2 HSE06 PAW force: analytic {:.8e}, finite difference {reference:.8e} Ha/Bohr",
-        analytic
-    );
-    assert!(
-        (analytic - reference).abs() * to_ev < 1e-5,
-        "{analytic:e} vs {reference:e}"
-    );
-    drop((gradient, pbe, hse, base));
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
 fn the_sphere_polarization_kernel_is_the_derivative_of_its_fock() {
     // The spheres' spin polarization P (the open-shell part of the frozen short-range semilocal
     // exchange) through its exact second derivative (`SpinTerms::polarization_kernel`), against a

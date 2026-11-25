@@ -1,14 +1,19 @@
 //! Helpers shared by the Parquet test binaries (`parquet_errors.rs`,
-//! `parquet_memory.rs`): scratch directories, the frozen fixtures and the
+//! `parquet_memory.rs`): scratch directories, the corpus of written files and the
 //! seeded file mutator. Each binary uses a different subset.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use mandacaru_core::parquet::format::{codec as codec_id, FileMetaData, PageHeader};
+use mandacaru_core::parquet::{write_table, Codec, Column, Table, Utf8Column, WriteOptions};
+use mandacaru_core::persistence::{Document, HAMILTONIAN};
+use mandacaru_core::Context;
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,12 +40,133 @@ impl Drop for Directory {
     }
 }
 
-pub fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/migration/reference/parquet")
+/// The corpus of well-formed files the sweeps and the hand-edited footers start from: Hamiltonian
+/// and generic tables written by `mandacaru_core::parquet` in memory, in both codecs, with one
+/// row group or several, with zero rows, as `(name, bytes)` sorted by name.
+pub fn corpus() -> &'static [(String, Vec<u8>)] {
+    static CORPUS: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();
+    CORPUS.get_or_init(build_corpus)
+}
+
+fn build_corpus() -> Vec<(String, Vec<u8>)> {
+    let ctx = Context::new(Some(1), 256 << 20).unwrap();
+    let dir = Directory::new();
+    let letters = ['I', 'X', 'Y', 'Z'];
+    let terms = |rows: usize| -> Vec<serde_json::Value> {
+        (0..rows)
+            .map(|i| {
+                let label: String = (0..4).map(|q| letters[(i >> (2 * q)) & 3]).collect();
+                serde_json::json!([
+                    label,
+                    0.0625 * i as f64 - 0.5,
+                    if i % 3 == 0 { 0.25 } else { 0.0 }
+                ])
+            })
+            .collect()
+    };
+    let hamiltonian = |rows: usize| {
+        let payload = serde_json::json!({
+            "format": HAMILTONIAN,
+            "version": 1,
+            "num_qubits": 4,
+            "mapping": "jordan_wigner",
+            "num_particles": [1, 1],
+            "n_spatial_orbitals": 2,
+            "metadata": {"energy_unit": "Ha", "note": "café 🌵"},
+            "terms": terms(rows),
+        });
+        Document::from_value(&ctx, payload, HAMILTONIAN)
+            .unwrap()
+            .to_table(&ctx)
+            .unwrap()
+    };
+    let strings = [
+        "",
+        "I",
+        "áéîõü",
+        "∑∫∂",
+        "🌵",
+        "a\0b",
+        "IXYZ",
+        "ZZZZ",
+        "long ".repeat(40).leak(),
+    ];
+    let values = [
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN_POSITIVE / 4.0,
+        1.5,
+        2.5,
+        -7.25,
+        1e300,
+    ];
+    let generic = Table {
+        columns: vec![
+            (
+                "s".into(),
+                Column::Utf8(Utf8Column::from_strs(&ctx, &strings).unwrap()),
+            ),
+            ("d".into(), Column::Double(ctx.copy_slice(&values).unwrap())),
+        ],
+        metadata: BTreeMap::from([
+            ("k.one".to_owned(), "1".to_owned()),
+            ("k.empty".to_owned(), String::new()),
+        ]),
+    };
+    let mut files = Vec::new();
+    for (codec, label) in [(Codec::Zstd, "zstd"), (Codec::Uncompressed, "uncompressed")] {
+        let single = WriteOptions {
+            codec,
+            ..WriteOptions::default()
+        };
+        let many = WriteOptions {
+            codec,
+            row_group_rows: 7,
+            page_rows: 3,
+        };
+        for (name, table, options) in [
+            (
+                format!("hamiltonian/{label}.parquet"),
+                hamiltonian(20),
+                &single,
+            ),
+            (
+                format!("hamiltonian/{label}_multi_page.parquet"),
+                hamiltonian(20),
+                &many,
+            ),
+            (
+                format!("hamiltonian/{label}_empty.parquet"),
+                hamiltonian(0),
+                &single,
+            ),
+        ] {
+            let path = dir.file("corpus.parquet");
+            write_table(&ctx, &path, &table, options).unwrap();
+            files.push((name, fs::read(&path).unwrap()));
+        }
+        for (name, options) in [
+            (format!("generic/{label}.parquet"), &single),
+            (format!("generic/{label}_multi_page.parquet"), &many),
+        ] {
+            let path = dir.file("corpus.parquet");
+            write_table(&ctx, &path, &generic, options).unwrap();
+            files.push((name, fs::read(&path).unwrap()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
 }
 
 pub fn fixture(name: &str) -> Vec<u8> {
-    fs::read(fixtures().join(name)).unwrap_or_else(|e| panic!("fixture {name}: {e}"))
+    corpus()
+        .iter()
+        .find(|(candidate, _)| candidate == name)
+        .unwrap_or_else(|| panic!("no corpus file {name}"))
+        .1
+        .clone()
 }
 
 /// The part of a file a mutation aims at.

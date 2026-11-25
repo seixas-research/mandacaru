@@ -3,7 +3,6 @@
 import gc
 import inspect
 import json
-from pathlib import Path
 import subprocess
 import sys
 
@@ -11,8 +10,6 @@ import numpy as np
 import pytest
 
 from mandacaru import Geometry, Mandacaru, _native
-
-REFERENCE = Path(__file__).parents[1] / "migration/reference/h2_hamiltonian.json"
 
 
 def molecule():
@@ -127,13 +124,14 @@ def test_geometry_and_snapshots_do_not_alias_inputs():
 @pytest.mark.parametrize(
     "method", ["vqe", "adapt-vqe", "subspace-vqe", "subspace-adapt-vqe"]
 )
-def test_native_quantum_methods_against_frozen_hamiltonian(method):
+def test_native_quantum_methods_on_a_saved_hamiltonian(method, h2_hamiltonian):
     with Mandacaru(
-        method=method, load_hamiltonian=REFERENCE, parallelization={"threads": 1}
+        method=method, load_hamiltonian=h2_hamiltonian.path, parallelization={"threads": 1}
     ) as calc:
         result = calc.run()
         assert result.success
-        assert result.optimal_energy == pytest.approx(-25.871895455446616, abs=1e-8)
+        # every method reaches the energy of the run that wrote the file
+        assert result.optimal_energy == pytest.approx(h2_hamiltonian.energy_ev, abs=1e-8)
         assert np.linalg.norm(
             result.state()[0] if result.state().ndim == 2 else result.state()
         ) == pytest.approx(1.0)
@@ -141,14 +139,16 @@ def test_native_quantum_methods_against_frozen_hamiltonian(method):
             result.qubit_hamiltonian("parity")
 
 
-def test_checkpoint_resume_uses_owned_native_snapshot(tmp_path):
+def test_checkpoint_resume_uses_owned_native_snapshot(tmp_path, h2_hamiltonian):
     path = tmp_path / "state.json"
     with Mandacaru(
-        method="adapt-vqe", load_hamiltonian=REFERENCE, checkpoint=path
+        method="adapt-vqe", load_hamiltonian=h2_hamiltonian.path, checkpoint=path
     ) as calc:
         initial = calc.run().energy_hartree
     assert path.exists()
-    with Mandacaru(method="adapt-vqe", load_hamiltonian=REFERENCE, resume=path) as calc:
+    with Mandacaru(
+        method="adapt-vqe", load_hamiltonian=h2_hamiltonian.path, resume=path
+    ) as calc:
         assert calc.run().energy_hartree == pytest.approx(initial, abs=1e-10)
 
 

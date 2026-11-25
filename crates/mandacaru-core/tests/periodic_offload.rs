@@ -1,23 +1,25 @@
 //! The disk-offload threshold changes where a crystal keeps its bulk arrays, never its numbers:
 //! the same saved crystal solved with every bulk array in memory and with every one on disk
 //! gives the same energy, bands and density, and saves the same file.
+mod setup_support;
+
 use mandacaru_core::{
     math::storage::MatrixSource,
     periodic::{Crystal, Options},
     Context,
 };
 
-fn fixture() -> String {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5/si_crystal.json")
-        .to_str()
-        .unwrap()
-        .to_string()
+/// The Si crystal the Rust setup builds, saved under the target folder of the test run.
+fn fixture(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("offload_fixture_{name}.json"));
+    setup_support::save_silicon(&path);
+    path.to_str().unwrap().to_string()
 }
 
 #[test]
 fn a_crystal_on_disk_solves_to_the_crystal_in_memory() {
-    let path = fixture();
+    let path = fixture("memory");
     let options = Options::default();
     // Every bulk array in memory: a threshold no array reaches (the memory limit is large).
     let ctx_memory = Context::with_offload(Some(1), 1 << 30, usize::MAX).unwrap();
@@ -70,11 +72,12 @@ fn a_crystal_on_disk_solves_to_the_crystal_in_memory() {
     drop((memory, disk));
     assert_eq!(ctx_memory.memory_used(), 0);
     assert_eq!(ctx_disk.memory_used(), 0);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn the_scratch_folder_follows_the_context_and_leaves_with_it() {
-    let path = fixture();
+    let path = fixture("scratch");
     let ctx = Context::with_offload(Some(1), 1 << 30, 0).unwrap();
     let directory;
     {
@@ -87,4 +90,5 @@ fn the_scratch_folder_follows_the_context_and_leaves_with_it() {
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     drop(ctx);
     assert!(!directory.exists());
+    std::fs::remove_file(path).unwrap();
 }

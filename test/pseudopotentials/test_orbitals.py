@@ -9,23 +9,10 @@
 """The valence basis of a pseudopotential: ``pseudo_basis`` and the states it is
 built on (``pseudopotentials/orbitals.py``).
 
-``test/migration/reference/paw/orbitals.npz`` (inputs in ``orbitals.json``) holds
-the radial tables the Python implementation built for SZ, DZ, DZP and TZP on
-H, C, N, O, Si, Cu and Au (confined at 0.1 eV, Gaussian polarization, Fourier
-filter on), the unconfined and orbital-polarization variants, and the bound
-levels and orbitals of the empty channels.  The confined orbitals sit behind
-the cutoff-radius root search, so the tables agree to 1e-8 of their largest
-entry (measured: 3e-11); the levels to 1e-9.
-
-Since 2026-11-16 the keys that read the shipped library are self-pins of the production
-routine on the regenerated library (file format 3): the ``library_refreeze`` entry of the
-JSON beside the reference lists the keys, the library digests and the extension; the other
-keys keep their Python-era values. Here that is ``orbitals.json`` and ``radial_table.json``; the
-synthetic spline cases are untouched.
+The radial tables are checked against closed forms (a spline of a known function, the
+confinement of the table's end) and against the structure of the basis (the shells and
+states the library implies), not against stored numbers.
 """
-
-import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -42,9 +29,6 @@ from mandacaru.pseudopotentials.record import record_of
 
 #: An empty channel's lowest level is a bound state below this (Hartree).
 BOUND_LEVEL = -1e-3
-#: The former binding evaluator on the ``TestShells`` cases (``test/migration/reference``).
-FROZEN_SAMPLES = json.loads((Path(__file__).resolve().parents[1] / "migration" / "reference"
-                             / "radial_orbital_samples.json").read_text())["cases"]
 
 
 # Views of the native routines these tests pin (the Python wrappers are gone): the lowest
@@ -64,12 +48,6 @@ def bound_radial(pp, l):
 def occupied_states(pp):
     return [state for state in basis_states(pp) if not state.empty]
 
-REFERENCE = Path(__file__).resolve().parents[1] / "migration" / "reference" / "paw"
-META = json.loads((REFERENCE / "orbitals.json").read_text())
-FROZEN = np.load(REFERENCE / "orbitals.npz")
-TABLE_META = json.loads((REFERENCE / "radial_table.json").read_text())
-TABLE_FROZEN = np.load(REFERENCE / "radial_table.npz")
-
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
 
 
@@ -85,81 +63,20 @@ needs_library = pytest.mark.skipif(not _library_present(),
                                    reason="MANDACARU_PAW_PATH is not configured")
 
 
-def close(value, expected, tol=1e-8):
-    value, expected = np.asarray(value, float), np.asarray(expected, float)
-    assert value.shape == expected.shape
-    scale = max(float(np.abs(expected).max()), 1e-300)
-    assert float(np.abs(value - expected).max()) <= tol * scale
+class TestRadialTable:
+    """``_RadialTabulated.radial`` and ``radial_slope`` on the table of a known function."""
 
-
-def strided(array):
-    return array[::-(-len(array) // META["max_points"])]
-
-
-def unique_tables(functions):
-    """One ``(l, kind, zeta, n, r, values)`` per distinct radial table, in
-    basis order (the m components of a shell share their table)."""
-    seen = {}
-    for f in functions:
-        table = getattr(f, "table", None)
-        if table is None:
-            r, values, kind, zeta, n = f._r, f._values, "orbital", 1, f.n
-        else:
-            r, values, kind, zeta, n = (table.r, table.values, f.kind, f.zeta,
-                                        f.n)
-        seen.setdefault(id(values), (f.l, kind, zeta, n, r, values))
-    return list(seen.values())
-
-
-def frozen_table(tag):
-    """The ``(r, values)`` table a ``radial_table`` case was frozen on."""
-    kind = tag.split("_")[0]
-    l = int(tag.split("_")[2 if tag.split("_")[1] == "w" else -1])
-    if kind.startswith("syn"):
-        if kind == "syn0":
-            r = np.linspace(0.0, 9.0, 901)
-            return r, r ** l * np.exp(-r)
-        if kind == "synr":
-            r = np.linspace(0.02, 9.0, 450)
-            return r, r ** l * np.exp(-r) * np.cos(r)
-        r = np.geomspace(1e-3, 12, 300)
-        return r, np.sin(r) * np.exp(-r / 3)
-    pp = get_paw(kind)
-    channel = pp.channels[l]
-    if tag.split("_")[1] == "w":
-        return np.asarray(pp.r), np.asarray(channel.pseudo_waves[0])
-    return np.asarray(pp.r), np.asarray(channel.projectors[0])
-
-
-class TestFrozenRadialTable:
-    """``_RadialTabulated.radial``, ``radial_slope`` and the spline coefficients
-    against what the SciPy ``CubicSpline`` version produced (``radial_table.npz``:
-    shipped H, O, Cu tables, origin-started, offset and geometric grids; the
-    nodes reach below the first point, past the last one, NaN and -inf)."""
-
-    CASES = [c for c in TABLE_META["cases"]
-             if c["tag"].startswith("syn") or _library_present()]
-
-    @pytest.mark.parametrize("case", CASES, ids=lambda c: c["tag"])
-    def test_the_values_and_slopes(self, case):
-        tag = case["tag"]
-        r, values = frozen_table(tag)
-        assert [r[0], r[-1], len(r)] == pytest.approx(
-            [case["r0"], case["r_max"], case["n"]], rel=1e-14)
-        function = _RadialTabulated(r, values, case["l"], 0, real=True)
-        nodes = TABLE_FROZEN[f"{tag}_nodes"]
-        close(function.radial(nodes), TABLE_FROZEN[f"{tag}_radial"], 1e-12)
-        close(function.radial_slope(nodes), TABLE_FROZEN[f"{tag}_slope"], 1e-11)
-        scalar = TABLE_FROZEN[f"{tag}_scalar"]
+    @pytest.mark.parametrize("l", [0, 1, 2])
+    @pytest.mark.parametrize("start", [0.0, 0.02])
+    def test_the_spline_reproduces_a_smooth_function_and_its_slope(self, l, start):
+        r = start + 0.01 * np.arange(900)
+        function = _RadialTabulated(r, np.exp(-r), l, 0, real=True)
+        nodes = np.linspace(r[0] + 0.05, r[-1] - 0.05, 400)
+        assert function.radial(nodes) == pytest.approx(np.exp(-nodes), abs=1e-8)
+        assert function.radial_slope(nodes) == pytest.approx(-np.exp(-nodes), abs=1e-6)
         assert function.radial(0.37).shape == ()
-        close([function.radial(0.37), function.radial_slope(0.37)], scalar, 1e-12)
-        if f"{tag}_c" in TABLE_FROZEN.files:
-            close(function._spline.x, TABLE_FROZEN[f"{tag}_x"], 1e-14)
-            # The leading coefficient is the curvature jump over the interval
-            # width: on the geometric grid (first interval 3e-5) it carries
-            # the solver round-off 1e-11 of the curvature, divided by it.
-            tol = 2e-5 if tag.startswith("syng") else 1e-9
-            close(function._spline.c, TABLE_FROZEN[f"{tag}_c"], tol)
+        assert function.radial(0.37) == pytest.approx(np.exp(-0.37), abs=1e-8)
+        assert function.radial_slope(0.37) == pytest.approx(-np.exp(-0.37), abs=1e-6)
 
     def test_a_shape_is_kept_for_arrays(self):
         r = np.linspace(0.1, 5.0, 60)
@@ -175,59 +92,40 @@ class TestFrozenRadialTable:
 
 
 @needs_library
-class TestFrozenPythonOutputs:
-    @pytest.mark.parametrize("case", META["cases"], ids=lambda c: c["tag"])
-    def test_the_radial_tables(self, case):
-        symbol = case["symbol"]
-        functions, owners = pseudo_basis(
-            [symbol], np.zeros((1, 3)), {symbol: get_paw(symbol)},
-            filter_wavevector=case["k_c"], options=dict(case["options"], size=case["size"]))
-        assert len(functions) == case["n_functions"]
-        assert owners == [0] * len(functions)
-        tables = unique_tables(functions)
-        assert len(tables) == len(case["tables"])
-        for i, ((l, kind, zeta, n, r, values), meta) in enumerate(
-                zip(tables, case["tables"])):
-            # The minimal basis was a PseudoAtomicOrbital ("orbital"); every function is a
-            # PseudoShell now, its first zeta of kind "zeta". The numbers below are unchanged.
-            frozen_kind = "zeta" if meta[1] == "orbital" else meta[1]
-            assert [l, kind, zeta, n, len(r)] == [meta[0], frozen_kind, *meta[2:]]
-            close(strided(r), FROZEN[f"{case['tag']}_{i}_r"], 1e-13)
-            close(strided(values), FROZEN[f"{case['tag']}_{i}_v"])
-
-    @pytest.mark.parametrize("key", META["levels"])
-    def test_the_bound_level_and_orbital_of_an_empty_channel(self, key):
-        symbol, l = key.split("_")
+class TestEmptyChannels:
+    @pytest.mark.parametrize("symbol, l", [("Ca", 2)])
+    def test_the_bound_level_and_orbital_of_an_empty_channel(self, symbol, l):
         pp = get_paw(symbol)
-        assert _lowest_level(pp, int(l)) == pytest.approx(
-            FROZEN[f"level_{key}"][0], rel=1e-9)
-        radial = bound_radial(pp, int(l))
-        assert len(radial) == int(FROZEN[f"bound_{key}_n"][0])
-        close(strided(radial), FROZEN[f"bound_{key}"], 1e-9)
+        level = _lowest_level(pp, l)
+        assert level < BOUND_LEVEL
+        assert level == pytest.approx(
+            next(s.level for s in basis_states(pp) if s.l == l and s.empty), rel=1e-9)
+        radial = bound_radial(pp, l)
+        assert len(radial) == len(pp.r) and np.abs(radial).max() > 0.0
         # Zero past the box it was solved in.
         assert radial[-1] == 0.0
 
 
 class TestShells:
     """A zeta, polarization or diffuse shell evaluated by the native table
-    routines, against the samples frozen from the binding's former orbital
-    evaluator (``reference/radial_orbital_samples.json``, a duplicate of
-    ``basis::table::evaluate`` deleted 2026-11-14): values, slopes and the
-    sampled kind."""
+    routines: values, slopes and the sampled kind."""
 
     @pytest.mark.parametrize("l", [0, 1, 2])
     @pytest.mark.parametrize("start", [0.0, 0.02])
     def test_it_samples_like_the_tabulated_orbital(self, l, start):
         r = start + 0.02 * np.arange(500)
-        table = RadialTable(r, r ** l * np.exp(-r) * (1 + 0.3 * np.cos(r)),
-                            l + 1, l, zeta=2, polarization=True)
+        values = r ** l * np.exp(-r) * (1 + 0.3 * np.cos(r))
+        table = RadialTable(r, values, l + 1, l, zeta=2, polarization=True)
         shell = PseudoShell(table, -l, center=[0.0, 0.0, 0.0], real=True)
-        nodes = np.concatenate([np.linspace(0.0, r[-1] - 1e-9, 300),
-                                [r[-1] + 1.0]])
-        # The former orbital evaluator of the binding (confined at the end of the table).
-        for slope, tol in ((False, 1e-12), (True, 1e-11)):
-            old = np.asarray(FROZEN_SAMPLES[f"l={l} start={start} slope={slope}"])
-            close(shell.radial_slope(nodes) if slope else shell.radial(nodes), old, tol)
+        # Inside the table the shell is the interpolated function and its slope the
+        # derivative of that interpolant; at the end of the table it is confined.
+        nodes = np.linspace(r[0] + 0.1, r[-1] - 0.1, 300)
+        expected = nodes ** l * np.exp(-nodes) * (1 + 0.3 * np.cos(nodes))
+        assert shell.radial(nodes) == pytest.approx(expected, abs=1e-5)
+        step = 1e-5
+        numeric = (shell.radial(nodes + step) - shell.radial(nodes - step)) / (2 * step)
+        assert shell.radial_slope(nodes) == pytest.approx(numeric, abs=1e-6)
+        assert shell.radial(np.array([r[-1] + 1.0]))[0] == 0.0
         assert shell.r_c == float(r[-1])
         assert (shell.kind, shell.zeta, shell.state) == ("polarization", 2, (l + 1, l, -l))
         assert shell.table is table
@@ -259,15 +157,6 @@ class TestShells:
 
 @needs_library
 class TestStates:
-    @pytest.mark.parametrize("symbol", ["H", "Li", "C", "N", "O", "Na", "Si",
-                                        "Ca", "Cu", "Au"])
-    def test_the_states_match_the_reference(self, symbol):
-        frozen = json.loads(
-            (REFERENCE / "confinement.json").read_text())["states"][symbol]
-        states = [[s.l, s.index, s.n, s.semicore, s.empty]
-                  for s in basis_states(get_paw(symbol))]
-        assert states == frozen
-
     def test_a_semicore_channel_has_two_states(self):
         states = [(s.l, s.index, s.n, s.semicore)
                   for s in occupied_states(get_paw("Na"))]

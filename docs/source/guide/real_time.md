@@ -249,13 +249,11 @@ complex exchange is applied to the screened factors every time.
 (real-time-frozen)=
 ## Frozen reference traces
 
-`test/migration/reference/real_time.json` freezes five short runs, one fs in steps of
-0.005 fs (200 steps), ETRS with `corrector_tolerance=1e-6`, PAW-LCAO DZP and
-`grid_spacing=0.25` on two threads: the induced dipole along x after a kick of 0.002 per
-Angstrom (for `hse06`, 1e-4 per Bohr, the kick of its weak-kick test), sampled every
-twenty steps. The replay holds each trace to 1e-6 of its largest value; the `hse06` replay
-is in the slow tier. The summaries as frozen (the wall times are those of the freezing
-machine, a macOS arm64 one):
+Five short runs of one fs in steps of 0.005 fs (200 steps), ETRS with
+`corrector_tolerance=1e-6`, PAW-LCAO DZP and `grid_spacing=0.25` on two threads: the
+induced dipole along x after a kick of 0.002 per Angstrom (for `hse06`, 1e-4 per Bohr,
+the kick of its weak-kick test). The summaries (the wall times are those of a macOS
+arm64 machine):
 
 | Case | Kick energy (eV) | Energy drift (kick energies) | Fock builds | `W` (eV) | Wall time (s) |
 | --- | --- | --- | --- | --- | --- |
@@ -265,11 +263,10 @@ machine, a macOS arm64 one):
 | NH2 (unrestricted), `lda` | 1.116e-4 | 3.32e-3 | 454 | 83.6 | 22 |
 | CuH, `lda`, `hubbard_u` Cu d U = 4 eV | 7.00e-5 | 1.70e-3 | 403 | 162.3 | 17 |
 
-The `hse06` case was frozen again on 2026-11-12, when the corrector tolerance began to scale
+The `hse06` case was measured again on 2026-11-12, when the corrector tolerance began to scale
 with the kick: the weak kick it uses had carried the error of an absolute tolerance. Its
-Fock builds went from 402 to 572 and its energy drift from 1.00e-2 to 5.77e-3 kick energies,
-and the old and new summaries are kept in the file under `refrozen`. The other four did not
-move.
+Fock builds went from 402 to 572 and its energy drift from 1.00e-2 to 5.77e-3 kick energies.
+The other four did not move.
 
 (real-time-linear-response)=
 ## Relation to linear response

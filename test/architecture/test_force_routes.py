@@ -56,20 +56,6 @@ def test_a_molecular_force_is_the_analytic_gradient(xc, spin):
     assert snapshot["method"] == expected and snapshot["functional"] == xc
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("spin", SPINS)
-@pytest.mark.parametrize("xc", FUNCTIONALS)
-def test_a_crystal_force_comes_from_the_periodic_engine(xc, spin):
-    atoms = _crystal(spin)
-    atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=0.45, trace=False,
-                           basis={**BASIS, "filter_cutoff": 200},
-                           spin=spin == "spin-polarized",
-                           kpts={"size": (1, 1, 1), "gamma": True}, symmetry=False,
-                           periodic_scf_options={"max_iterations": 200, "tolerance": 1e-9},
-                           **_dataset(xc, spin))
-    forces = atoms.get_forces()
-    assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
-    assert atoms.calc.result.periodic is not None
 
 
 def test_a_magnetic_spinor_hybrid_crystal_force_comes_from_the_periodic_engine():

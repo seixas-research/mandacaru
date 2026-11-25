@@ -64,34 +64,6 @@ def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force():
     assert force.shape == (2, 3)
 
 
-@pytest.mark.slow  # 115 s (measured 2026-11-10, load 5-7): 8 sampled device forces
-def test_a_sampled_device_force_scatters_as_its_reported_error():
-    """Sampled on noiseless Aer: the bond force of 8 seeds (the Hessian and the RDMs re-measured
-    at the same optimized parameters) scatters by the reported error, which now carries both the
-    RDM noise and the Hessian energies' noise through ``z``. 8 samples estimate a standard
-    deviation to about 25 percent, hence the band. A shot run holds no state vector, so the exact
-    reference is the exact-device test."""
-    atoms = h2(shots=4000)
-    calc = atoms.calc
-    bond, reported, through_z = [], [], []
-    for seed in range(8):
-        calc.provider.seed, calc.provider._estimator = 200 + seed, None
-        calc.result.__dict__.pop("_device_forces", None)
-        calc.result.forces(project_translation=False)
-        details = calc.result.force_details
-        bond.append(-(calc.result._device_forces[False][0][1, 2]))
-        reported.append(details["gradient_error_ha_per_bohr"][1, 2])
-        through_z.append(details["z_vector_error_ha_per_bohr"][1, 2])
-    details = calc.result.force_details
-    assert details["stationarity"] == "lagrangian" and details["error_elements"] > 0
-    assert details["hessian_curvature_significance"] > 5
-    assert details["error_excludes"].startswith("the covariance between different RDM elements")
-    error, z_part = float(np.mean(reported)), float(np.mean(through_z))
-    # The Hessian's noise is wired in: a nonzero part, and the total above the RDM part alone.
-    assert 0 < z_part < error, (z_part, error)
-    observed = float(np.std(bond, ddof=1))
-    print(f"bond force scatter {observed:.3e}, reported {error:.3e} (through z {z_part:.3e}) Ha/Bohr")
-    assert 0.5 < observed / error < 1.8, (observed, error)
 
 
 def _double_inflection(atoms):

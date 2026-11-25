@@ -1,6 +1,5 @@
 //! `models::hubbard_spinor`: the noncollinear Dudarev functional on the full 2p x 2p
-//! occupation matrix. The closed forms, the freeze in
-//! `test/migration/reference/hubbard/spinor.json`, rotation invariance, the orientation of
+//! occupation matrix. The closed forms, rotation invariance, the orientation of
 //! V (the energy cannot see it), the collinear embedding, refusals and memory.
 mod hubbard_spinor_support;
 
@@ -12,25 +11,6 @@ use mandacaru_core::models::hubbard_spinor::{self as spinor, Layout, Occupation,
 use mandacaru_core::{Context, Error};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
-
-#[test]
-fn the_freeze_reproduces_energy_and_potential_for_d_and_f() {
-    let doc = freeze();
-    for (name, l) in [("d", 2usize), ("f", 3)] {
-        let d = &doc[name]["dudarev"];
-        let u_eff = doc[name]["U_eff"].as_f64().unwrap();
-        let n = json_matrix(&d["n"]);
-        let e = eval(&hub(u_eff, 0.), layout(l, false), &n);
-        let want = d["E"].as_f64().unwrap();
-        assert!(
-            (e.energy - want).abs() < 1e-12 * want.abs().max(1.),
-            "{name}"
-        );
-        let v = json_matrix(&d["V"]);
-        assert!(max_abs(&(potential(&e) - v)) < 1e-13, "{name}");
-        assert!((e.per_u_eff * u_eff - e.energy).abs() < 1e-14);
-    }
-}
 
 #[test]
 fn the_energy_and_potential_follow_from_the_spectrum() {
@@ -101,21 +81,18 @@ fn the_energy_is_invariant_and_the_potential_covariant_under_u_2p() {
 #[test]
 fn the_potential_is_the_derivative_in_the_stated_orientation() {
     // dE = tr[V dn] with V_ab = dE/dn_ba. The energy is blind to n <-> n^T, V is not.
-    let doc = freeze();
     let mut rng = Lcg(31);
-    for (name, l) in [("d", 2usize), ("f", 3)] {
-        let d = &doc[name]["dudarev"];
-        let u_eff = doc[name]["U_eff"].as_f64().unwrap();
+    for (name, l, u_eff) in [("d", 2usize, 4.0), ("f", 3, 3.0)] {
         let (hb, lay) = (hub(u_eff, 0.), layout(l, false));
-        let n = json_matrix(&d["n"]);
-        let stored_h = json_matrix(&d["direction"]);
+        let (n, _, _) = random_state(lay.size(), &mut rng);
+        let stored_h = hermitian_direction(lay.size(), &mut rng);
         let random_h = hermitian_direction(lay.size(), &mut rng);
         // purely imaginary Hermitian direction: V^T and conj(V) flip its sign
         let a = DMatrix::from_fn(lay.size(), lay.size(), |_, _| C64::new(rng.next(), 0.));
         let imaginary = (&a - a.transpose()) * C64::new(0., 1.);
         for (label, h) in [
-            ("stored", stored_h),
-            ("random", random_h),
+            ("first", stored_h),
+            ("second", random_h),
             ("imaginary", imaginary),
         ] {
             let v = potential(&eval(&hb, lay, &n));
@@ -137,13 +114,6 @@ fn the_potential_is_the_derivative_in_the_stated_orientation() {
             );
             assert!((fd - 1.01 * tr).abs() > 1e-4, "{name} {label}: 1.01 V");
         }
-        let stored_fd = d["fd_richardson"].as_f64().unwrap();
-        let stored_dir = json_matrix(&d["direction"]);
-        let model_fd = finite_difference(&hb, lay, &n, &stored_dir);
-        assert!(
-            (model_fd - stored_fd).abs() < 1e-9,
-            "stored Richardson anchor"
-        );
     }
 }
 
@@ -394,17 +364,14 @@ fn orbital_so3(l: usize, real: bool, axis: [f64; 3], angle: f64) -> DMatrix<C64>
 }
 
 #[test]
-fn liechtenstein_freeze_reproduces_hub_energy_and_potential_for_d_and_f() {
-    let doc = freeze();
+fn liechtenstein_energy_is_the_interaction_minus_the_fully_localized_double_counting() {
     let ctx = context();
-    for (name, l) in [("d", 2usize), ("f", 3)] {
-        let d = &doc[name]["liechtenstein_noncollinear"];
-        let f: Vec<f64> = d["F"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap())
-            .collect();
+    let mut rng = Lcg(97);
+    // Slater integrals (F0, F2, F4[, F6]) in eV-like units with the hydrogenic-like ratios.
+    for (name, l, f) in [
+        ("d", 2usize, vec![4.0, 7.0, 4.375]),
+        ("f", 3, vec![4.0, 7.0, 4.76, 3.43]),
+    ] {
         let u = f[0];
         let coupling = Coupling::new(&ctx, l, Basis::Complex).unwrap();
         let j = coupling.exchange_j(&f).unwrap();
@@ -415,39 +382,28 @@ fn liechtenstein_freeze_reproduces_hub_energy_and_potential_for_d_and_f() {
         )
         .unwrap();
         let lay = layout(l, false);
-        let n = json_matrix(&d["n"]);
+        let (n, _, _) = random_state(lay.size(), &mut rng);
         let hb = hub_liech(u, j);
         let ev =
             spinor::evaluate_liechtenstein_with_ratios(&ctx, &hb, &ratios, &occ(lay, &n)).unwrap();
-
-        let want_e_hub = d["E_Hub"].as_f64().unwrap();
-        assert!(
-            (ev.interaction - want_e_hub).abs() < 1e-11 * want_e_hub.abs().max(1.),
-            "{name}: got E_Hub={} vs want={want_e_hub}",
-            ev.interaction
-        );
+        assert!(ev.interaction.is_finite() && ev.interaction > 0., "{name}");
         assert!(
             (ev.energy - (ev.interaction - ev.double_counting)).abs() < 1e-13,
             "{name}"
         );
-
-        // V_plan_formula in the freeze is V_Hub (without -V_dc); verify V_Hub = V_U + V_dc.
-        let v_u = potential(&ev);
-        let v_hub_freeze = json_matrix(&d["V_plan_formula"]);
+        // The double counting of the spin-vector form, written out here:
+        // U / 2 N (N - 1) - J / 2 [N^2 / 2 - N + |m|^2 / 2], with N the shell charge and m its
+        // Pauli (spin) vector.
         let p = lay.width();
         let total_n = (0..2 * p).map(|a| n[(a, a)].re).sum::<f64>();
         let m = pauli(p, &n);
-        let dc_s = u * (total_n - 0.5) - 0.5 * j * (total_n - 1.0);
-        let mut v_dc = DMatrix::<C64>::zeros(2 * p, 2 * p);
-        for a in 0..p {
-            v_dc[(a, a)] = C64::new(dc_s - 0.5 * j * m[2], 0.);
-            v_dc[(p + a, p + a)] = C64::new(dc_s + 0.5 * j * m[2], 0.);
-            v_dc[(a, p + a)] = C64::new(-0.5 * j * m[0], 0.5 * j * m[1]);
-            v_dc[(p + a, a)] = C64::new(-0.5 * j * m[0], -0.5 * j * m[1]);
-        }
+        let m2 = m.iter().map(|x| x * x).sum::<f64>();
+        let want_dc = 0.5 * u * total_n * (total_n - 1.)
+            - 0.5 * j * (0.5 * total_n * total_n - total_n + 0.5 * m2);
         assert!(
-            max_abs(&(&v_u + &v_dc - v_hub_freeze)) < 1e-12,
-            "{name}: V_U + V_dc mismatch"
+            (ev.double_counting - want_dc).abs() < 1e-12 * want_dc.abs().max(1.),
+            "{name}: double counting {} against {want_dc}",
+            ev.double_counting
         );
     }
 }

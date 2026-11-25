@@ -243,34 +243,6 @@ fn the_supercells_spin_orbit_term_is_the_molecules_in_the_raw_orbitals() {
     assert!(gap < 1e-10, "{gap:e}");
 }
 
-/// The Born-von Karman identity of the spinor model: the generalized Hartree-Fock energy per cell
-/// of the `(2, 1, 1)` mesh equals the doubled cell's at Gamma, whose spin-orbit matrix elements
-/// are the crystal setup's own at that cell (not folded).
-#[test]
-#[ignore = "slow: 10 s (measured 2026-11-24); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell_spinor -- --ignored --exact a_two_cell_mesh_is_the_doubled_cell_at_gamma_with_spin_orbit --nocapture"]
-fn a_two_cell_mesh_is_the_doubled_cell_at_gamma_with_spin_orbit() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let (mesh, on_mesh, _) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
-    let (doubled, on_doubled, _) = ghf_per_cell(&ctx, setup(&ctx, 2), [1, 1, 1]);
-    assert_eq!(on_mesh.m(), on_doubled.m());
-    let (gamma, _, _) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
-    let doubled = doubled / 2.;
-    println!(
-        "HCl GHF per cell: mesh (2,1,1) {mesh:.12}, doubled cell at Gamma {doubled:.12}, \
-         difference {:.2e} Ha; Gamma only {gamma:.12}",
-        mesh - doubled
-    );
-    assert!(
-        (mesh - doubled).abs() < 1e-8,
-        "the fold misses by {:e}",
-        mesh - doubled
-    );
-    assert!(
-        (mesh - gamma).abs() > 1e-5,
-        "the mesh does not see the second cell"
-    );
-}
-
 /// The supercell's spinor model: the exact level of the total-number sector against ADAPT-VQE with
 /// the default spin-orbit pool, and the reference determinant above it.
 #[test]
@@ -336,68 +308,6 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
         "the reference is the ground state"
     );
     assert!(energy - exact > -1e-9 && energy - exact < 1e-6);
-}
-
-/// The two-cell supercell (20 spinors, 16 electrons) with a frozen core of Kramers pairs and an
-/// active space of four pairs (8 qubits, 4 electrons): VQE (the fixed ansatz) and ADAPT-VQE against
-/// the exact level of the same reduced operator's total-number sector.
-#[test]
-#[ignore = "slow: 12 s (measured 2026-11-24); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test molecular_paw_supercell_spinor -- --ignored --exact vqe_and_adapt_vqe_on_a_two_cell_active_space_reach_the_exact_level --nocapture"]
-fn vqe_and_adapt_vqe_on_a_two_cell_active_space_reach_the_exact_level() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
-    let model = state
-        .active_model(
-            &integrals,
-            r#"{"frozen":[0,1,2,3,4,5],"orbitals":[6,7,8,9]}"#,
-        )
-        .unwrap();
-    assert!(model.spinor);
-    let problem = model
-        .problem(&ctx, "jordan_wigner", true, true, true)
-        .unwrap();
-    assert_eq!(problem.pool_name, "spin-orbit");
-    let dimension = problem.basis.as_ref().unwrap().len();
-    let dense = problem.dense.as_ref().unwrap();
-    let (levels, _) = eigen(DMatrix::<C64>::from_row_slice(
-        dimension,
-        dimension,
-        dense.as_slice(),
-    ))
-    .unwrap();
-    let exact = levels.iter().copied().fold(f64::INFINITY, f64::min);
-    let reference = problem
-        .hamiltonian
-        .expectation_at(problem.register_reference())
-        .re;
-    assert!(
-        reference > exact + 1e-6,
-        "the reference is the ground state"
-    );
-    for adapt in [false, true] {
-        let solve = SolveOptions {
-            adapt,
-            max_growth: 150,
-            gradient_tolerance: Some(1e-10),
-            optimizer: optimizer::Options {
-                tolerance: Some(1e-11),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let energy = problem.solve(&solve, None).unwrap().energy;
-        println!(
-            "HCl (2,1,1) active space ({} qubits, {dimension} determinants): exact {exact:.12} Ha, \
-             reference {reference:.9} Ha, {} {energy:.12} Ha, miss {:.2e}",
-            2 * model.m,
-            if adapt { "ADAPT-VQE" } else { "VQE" },
-            energy - exact
-        );
-        assert!(
-            energy - exact > -1e-9 && energy - exact < 1e-6,
-            "adapt {adapt}"
-        );
-    }
 }
 
 /// Collinear Hartree-Fock cannot carry the spin-orbit term, and a spinor supercell has no

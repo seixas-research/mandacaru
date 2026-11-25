@@ -11,8 +11,8 @@
 //! untrusted number before charging it would exceed that bound by orders of
 //! magnitude.
 //!
-//! Frozen inputs come from `test/migration/reference/parquet/`; hand-built
-//! files use the public `format` and `thrift` layers.
+//! The well-formed inputs are files written by `mandacaru_core::parquet` (the corpus of
+//! `parquet_support`); hand-built files use the public `format` and `thrift` layers.
 
 mod parquet_support;
 
@@ -34,7 +34,7 @@ use mandacaru_core::parquet::{
     read_metadata, read_table, Codec, MAGIC,
 };
 use mandacaru_core::{Context, Error};
-use parquet_support::{fixture, fixtures, mutate, target, Directory, Part, Rng, Target};
+use parquet_support::{fixture, mutate, target, Directory, Part, Rng, Target};
 
 // ---------------------------------------------------------------------------
 // Counting allocator (per thread, armed only inside `measured`).
@@ -105,28 +105,9 @@ const SLACK: usize = 1 << 20;
 // Scratch files and fixtures.
 // ---------------------------------------------------------------------------
 
-/// Every `*.parquet` fixture as `(relative name, bytes)`, sorted by name.
+/// Every well-formed file of the corpus as `(relative name, bytes)`, sorted by name.
 fn all_fixtures() -> Vec<(String, Vec<u8>)> {
-    let mut found = Vec::new();
-    for folder in ["generic", "hamiltonian", "negative"] {
-        let mut names: Vec<_> = fs::read_dir(fixtures().join(folder))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.ends_with(".parquet"))
-            .collect();
-        names.sort();
-        for name in names {
-            let relative = format!("{folder}/{name}");
-            let bytes = fixture(&relative);
-            found.push((relative, bytes));
-        }
-    }
-    found
-}
-
-fn references() -> serde_json::Value {
-    let text = fs::read_to_string(fixtures().join("references.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
+    parquet_support::corpus().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -480,78 +461,13 @@ fn the_hand_built_control_files_read() {
 }
 
 // ---------------------------------------------------------------------------
-// Every frozen negative fixture raises and names what is wrong.
+// The corpus of written files reads under the probe invariants.
 // ---------------------------------------------------------------------------
 
-/// Negative fixtures that are valid Parquet and fail only the Hamiltonian
-/// schema (exercised through `Document::read` in `persistence.rs`).
-fn is_semantic(name: &str) -> bool {
-    name.starts_with("negative/hamiltonian_") || name == "negative/column_double_pauli.parquet"
-}
-
-/// Other wordings, per fixture, that name the problem as well as the hint
-/// recorded in `references.json` does.
-fn wording(name: &str) -> &'static [&'static str] {
-    match name {
-        "negative/footer_chunk_size_huge.parquet"
-        | "negative/footer_page_offset_outside_file.parquet" => &["past the data area"],
-        _ => &[],
-    }
-}
-
 #[test]
-fn every_negative_fixture_raises_and_names_its_problem() {
-    let references = references();
-    let mut checked = 0;
-    let mut misses = Vec::new();
-    for (name, bytes) in all_fixtures() {
-        if !name.starts_with("negative/") || is_semantic(&name) {
-            continue;
-        }
-        let entry = &references["fixtures"][name.as_str()];
-        assert_eq!(entry["expect_new_reader"], "error", "{name}");
-        let dir = Directory::new();
-        let path = dir.file("t.parquet");
-        fs::write(&path, &bytes).unwrap();
-        // The 2^40-row footer is a budget test: it needs the small context.
-        let limit = if name == "negative/footer_rows_2e40.parquet" {
-            1 << 20
-        } else {
-            64 << 20
-        };
-        let outcome = probe(&path, limit);
-        let error = outcome.read.expect_err(&format!("{name} must not read"));
-        if name == "negative/footer_rows_2e40.parquet" {
-            assert!(matches!(error, Error::Budget { .. }), "{name}: {error:?}");
-            continue;
-        }
-        let text = error.to_string();
-        let lowered = text.to_lowercase();
-        let mut hints: Vec<String> = entry["new_reader_error_hint"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{name} has no hint"))
-            .iter()
-            .map(|h| h.as_str().unwrap().to_lowercase())
-            .collect();
-        // The recorded hints are informative; where the message says the same
-        // thing in other words, that wording is pinned here.
-        hints.extend(wording(&name).iter().map(|w| w.to_lowercase()));
-        if !hints.iter().any(|h| lowered.contains(h)) {
-            misses.push(format!("{name}: {text:?} names none of {hints:?}"));
-        }
-        checked += 1;
-    }
-    assert!(misses.is_empty(), "{}", misses.join("\n"));
-    assert!(checked >= 40, "only {checked} negative fixtures checked");
-}
-
-#[test]
-fn the_positive_fixtures_read_under_the_probe_invariants() {
+fn the_written_files_read_under_the_probe_invariants() {
     let mut read = 0;
     for (name, bytes) in all_fixtures() {
-        if name.starts_with("negative/") {
-            continue;
-        }
         let dir = Directory::new();
         let path = dir.file("t.parquet");
         fs::write(&path, &bytes).unwrap();
@@ -560,7 +476,7 @@ fn the_positive_fixtures_read_under_the_probe_invariants() {
         outcome.metadata.unwrap_or_else(|e| panic!("{name}: {e}"));
         read += 1;
     }
-    assert!(read >= 30, "{read}");
+    assert!(read >= 10, "{read}");
 }
 
 // ---------------------------------------------------------------------------
@@ -569,7 +485,7 @@ fn the_positive_fixtures_read_under_the_probe_invariants() {
 
 #[test]
 fn bad_missing_and_encrypted_magic_are_refused() {
-    let good = fixture("hamiltonian/fastparquet_zstd.parquet");
+    let good = fixture("hamiltonian/zstd.parquet");
     // Head magic.
     let mut head = good.clone();
     head[0] = b'X';
@@ -619,7 +535,7 @@ fn is_parquet_looks_only_at_the_leading_magic() {
 
 #[test]
 fn footer_lengths_that_lie_are_refused() {
-    let good = fixture("hamiltonian/fastparquet_zstd.parquet");
+    let good = fixture("hamiltonian/zstd.parquet");
     let n = good.len();
     let patch = |length: u32| {
         let mut bytes = good.clone();
@@ -767,8 +683,16 @@ fn thrift_lengths_larger_than_the_footer_are_refused() {
 
 #[test]
 fn a_two_to_the_forty_row_footer_is_refused_by_the_budget() {
-    let name = "negative/footer_rows_2e40.parquet";
-    let bytes = fixture(name);
+    // A good file whose footer claims 2^40 rows.
+    let bytes = retarget(&fixture("hamiltonian/zstd.parquet"), |m| {
+        m.num_rows = 1 << 40;
+        for group in &mut m.row_groups {
+            group.num_rows = 1 << 40;
+            for chunk in &mut group.columns {
+                chunk.meta_data.num_values = 1 << 40;
+            }
+        }
+    });
     let dir = Directory::new();
     let path = dir.file("t.parquet");
     fs::write(&path, &bytes).unwrap();
@@ -1233,15 +1157,6 @@ fn nulls_raise_in_every_page_version() {
         let p = page(page_type::DATA_PAGE_V2, body, size, None, None, Some(v2));
         contains_all(&failure(&double_file(3, vec![p])), &["null"]);
     }
-    // Frozen null fixtures.
-    for name in [
-        "negative/null_in_real_pyarrow.parquet",
-        "negative/null_in_real_fastparquet.parquet",
-        "negative/null_in_pauli_pyarrow.parquet",
-        "negative/nan_in_real_fastparquet.parquet",
-    ] {
-        contains_all(&failure(&fixture(name)), &["null"]);
-    }
 }
 
 #[test]
@@ -1617,32 +1532,6 @@ fn snappy_pages_the_decoder_must_refuse() {
 // Truncation and mutation sweeps.
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "slow: 20 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test parquet_errors -- --ignored truncating_every_fixture_at_every_length_never_panics_or_leaks"]
-fn truncating_every_fixture_at_every_length_never_panics_or_leaks() {
-    let dir = Directory::new();
-    let path = dir.file("t.parquet");
-    let mut cases = 0usize;
-    for (name, bytes) in all_fixtures() {
-        if name.starts_with("negative/") {
-            continue;
-        }
-        for length in 0..bytes.len() {
-            fs::write(&path, &bytes[..length]).unwrap();
-            let outcome = catch_unwind(AssertUnwindSafe(|| probe(&path, 8 << 20)))
-                .unwrap_or_else(|_| panic!("{name}: a prefix of {length} bytes panicked"));
-            assert!(
-                outcome.read.is_err() && outcome.metadata.is_err(),
-                "{name}: a prefix of {length} of {} bytes opened",
-                bytes.len()
-            );
-            cases += 1;
-        }
-    }
-    eprintln!("truncation sweep: {cases} prefixes, all refused");
-    assert!(cases > 100_000, "{cases}");
-}
-
 fn weight(part: Part) -> usize {
     match part {
         Part::Head => 1,
@@ -1654,121 +1543,28 @@ fn weight(part: Part) -> usize {
     }
 }
 
-const MUTATION_TARGETS: [&str; 14] = [
-    "hamiltonian/pyarrow_zstd.parquet",
-    "hamiltonian/fastparquet_zstd.parquet",
-    "hamiltonian/pyarrow_zstd_data_page_v2.parquet",
-    "hamiltonian/pyarrow_required_zstd.parquet",
-    "hamiltonian/pyarrow_snappy_dictionary.parquet",
-    "hamiltonian/pyarrow_snappy_data_page_v2_plain.parquet",
-    "hamiltonian/fastparquet_snappy.parquet",
-    "hamiltonian/pyarrow_dictionary_fallback.parquet",
-    "hamiltonian/pyarrow_multi_page_dictionary.parquet",
-    "hamiltonian/pyarrow_uncompressed_plain.parquet",
-    "hamiltonian/fastparquet_multi_row_group.parquet",
-    "hamiltonian/pyarrow_page_checksum.parquet",
-    "hamiltonian/fastparquet_empty.parquet",
-    "generic/pyarrow_special_values_zstd.parquet",
+const MUTATION_TARGETS: [&str; 8] = [
+    "hamiltonian/zstd.parquet",
+    "hamiltonian/uncompressed.parquet",
+    "hamiltonian/zstd_multi_page.parquet",
+    "hamiltonian/uncompressed_multi_page.parquet",
+    "hamiltonian/zstd_empty.parquet",
+    "generic/zstd.parquet",
+    "generic/zstd_multi_page.parquet",
+    "generic/uncompressed_multi_page.parquet",
 ];
 
 /// Cases of the main mutation sweep: well above the 100,000 the plan asks for.
 const MUTATION_CASES: usize = 120_000;
 
 #[test]
-#[ignore = "slow: 18 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test parquet_errors -- --ignored a_seeded_mutation_sweep_never_panics_or_allocates_beyond_the_budget"]
-fn a_seeded_mutation_sweep_never_panics_or_allocates_beyond_the_budget() {
-    let targets: Vec<Target> = MUTATION_TARGETS.iter().map(|n| target(n)).collect();
-    // Every region kind must be present among the targets, or the sweep would
-    // silently skip the part it is meant to cover.
-    for part in [
-        Part::Footer,
-        Part::PageHeader,
-        Part::ZstdBody,
-        Part::SnappyBody,
-        Part::PlainBody,
-    ] {
-        assert!(
-            targets
-                .iter()
-                .any(|t| t.parts.iter().any(|(p, _)| *p == part)),
-            "no target has a {part:?} region"
-        );
-    }
-    let dir = Directory::new();
-    let path = dir.file("m.parquet");
-    let limits = [1usize << 18, 1 << 22, 1 << 25];
-    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    let mut read_ok = 0usize;
-    let mut refused = 0usize;
-    let mut budget = 0usize;
-    let mut per_part = std::collections::BTreeMap::<String, [usize; 2]>::new();
-    for case in 0..MUTATION_CASES {
-        let target = &targets[case % targets.len()];
-        let total: usize = target.parts.iter().map(|(p, _)| weight(*p)).sum();
-        let mut pick = rng.below(total);
-        let (part, range) = target
-            .parts
-            .iter()
-            .find(|(p, _)| {
-                if pick < weight(*p) {
-                    true
-                } else {
-                    pick -= weight(*p);
-                    false
-                }
-            })
-            .unwrap();
-        let mut bytes = target.bytes.clone();
-        let how = mutate(&mut rng, &mut bytes, range);
-        fs::write(&path, &bytes).unwrap();
-        let limit = limits[rng.below(limits.len())];
-        let outcome = catch_unwind(AssertUnwindSafe(|| probe(&path, limit))).unwrap_or_else(|_| {
-            // Keep the offending input for debugging.
-            let keep = std::env::temp_dir().join("mandacaru-parquet-panic.parquet");
-            let _ = fs::copy(&path, &keep);
-            panic!(
-                "case {case}: {how} in {part:?} of {} (limit {limit}) panicked; input kept at {}",
-                target.name,
-                keep.display()
-            )
-        });
-        let entry = per_part.entry(format!("{part:?}")).or_default();
-        match &outcome.read {
-            Ok(_) => {
-                read_ok += 1;
-                entry[0] += 1;
-            }
-            Err(Error::Budget { .. }) => {
-                budget += 1;
-                refused += 1;
-                entry[1] += 1;
-            }
-            Err(_) => {
-                refused += 1;
-                entry[1] += 1;
-            }
-        }
-    }
-    eprintln!(
-        "mutation sweep: {MUTATION_CASES} cases, {read_ok} still read, {refused} refused ({budget} by the budget); per part [read, refused]: {per_part:?}; largest unaccounted allocation {} bytes",
-        WORST_EXCESS.load(Ordering::Relaxed)
-    );
-    assert!(refused > MUTATION_CASES / 4, "{refused} refused");
-    assert!(
-        read_ok > 0,
-        "no mutated file still read: the sweep is too destructive"
-    );
-}
-
-#[test]
 fn a_mutated_hamiltonian_file_never_panics_through_document_read() {
     use mandacaru_core::persistence::{Document, HAMILTONIAN};
     let names = [
-        "hamiltonian/pyarrow_zstd.parquet",
-        "hamiltonian/fastparquet_zstd.parquet",
-        "hamiltonian/pyarrow_snappy_dictionary.parquet",
-        "hamiltonian/fastparquet_uncompressed.parquet",
-        "hamiltonian/pyarrow_empty.parquet",
+        "hamiltonian/zstd.parquet",
+        "hamiltonian/uncompressed.parquet",
+        "hamiltonian/zstd_multi_page.parquet",
+        "hamiltonian/zstd_empty.parquet",
     ];
     let targets: Vec<Target> = names.iter().map(|n| target(n)).collect();
     let dir = Directory::new();

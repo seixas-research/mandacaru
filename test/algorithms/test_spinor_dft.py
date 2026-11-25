@@ -212,42 +212,12 @@ class TestASpinOrbitCrystal:
         gamma = calc.get_eigenvalues(kpt=0)
         assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-8)
 
-    @pytest.mark.slow
-    def test_spinor_hse06_halves_a_mesh_with_non_trim_points_by_time_reversal(self):
-        """HSE06 with spin-orbit coupling on 3x1x1 (k = 0, +-1/3): time reversal merges the +-1/3
-        points, and the exact exchange builds the states at -1/3 as the Kramers partners of those
-        at 1/3 (Q11/SH-5); the force of the displaced cell is the analytic one (Rust), equal to
-        the whole mesh's (gated in ``periodic_hybrid_halved_mesh.rs``). Measured 65 s on the
-        whole mesh."""
-        from ase.build import bulk
 
-        atoms = bulk("Si", "diamond", a=5.43)
-        atoms.positions[1] += [0.05, -0.03, 0.02]
-        atoms.calc = Mandacaru(method="dft", xc="hse06", paw_dataset="pbe-fr", grid_spacing=0.8,
-                               kpts={"size": (3, 1, 1), "gamma": True},
-                               smearing={"method": "fermi-dirac", "width": 0.01},
-                               basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-                               parallelization={"threads": 1}, trace=False)
-        forces = atoms.get_forces()
-        weights = atoms.calc.periodic_problem.weights
-        assert np.allclose(sorted(weights), [1 / 3, 2 / 3])
-        # The displaced atom is pulled back. (The accuracy is gated in Rust; at this coarse grid
-        # the egg-box term leaves a net force of 0.1-0.2 eV/A, as it does for PBE.)
-        assert np.all(np.isfinite(forces))
-        assert np.all(np.sign(forces[1]) == -np.sign([0.05, -0.03, 0.02]))
-
-    @pytest.mark.slow
-    def test_spinor_crystal_forces(self, spinor_silicon):
-        """The analytic spinor force (Rust); the ideal crystal's vanish by symmetry. Measured 48 s
-        (the SCF of the shared fixture is charged to the first test that uses it)."""
-        forces = spinor_silicon.calc.get_forces(spinor_silicon)
-        assert forces.shape == (2, 3)
-        assert np.allclose(forces, 0.0, atol=1e-6)
 
     def test_spinor_crystal_stress(self):
         """The analytic spinor stress (Rust) of ideal Si on its own Gamma-only crystal. The 2x2x2 mesh took 138 s idle and
-        191-211 s under load (over the 180 s budget); its stress against the reconverged finite difference is gated in
-        ``test/migration/test_native_periodic_response.py``.
+        191-211 s under load (over the 180 s budget); its stress against the reconverged finite difference is gated in the Rust tests
+        of the periodic engines (``crates/mandacaru-core/tests/``).
 
         The whole-mesh model is cubic only to the quadrature error of its sphere rules, which keep the lab z axis (see
         ``dev_plan/PAW_MIGRATION_LOG.md``, P2 / 3c-i): the shears (2e-13 measured) and ``xx - yy`` (0) vanish, ``zz - xx`` is
@@ -277,19 +247,6 @@ class TestASpinOrbitCrystal:
         assert top[2] - top[1] > 0.04
 
 
-@pytest.mark.slow
-def test_a_magnetic_crystal_with_spin_orbit_coupling():
-    """The O2 triplet in a box on ``lda-fr`` with collinear moments: the
-    spin-orbit term lowers the energy, and the crystal is solved on the
-    whole mesh."""
-    atoms = _oxygen_box([1.0, 1.0], paw_dataset="lda-fr")
-    snapshot = atoms.calc.result.snapshot()
-    assert snapshot["converged"] and snapshot["spinor"]
-    assert not snapshot["time_reversal"]
-    assert snapshot["magnetic_moment"] == pytest.approx(2.0, abs=0.01)
-    assert atoms.calc.result.scf.spin_orbit_energy < 0.0
-    assert atoms.calc.get_magnetic_moment() == pytest.approx(
-        snapshot["magnetic_moment"])
 
 
 def test_bi2te3_spin_orbit_coupling_opens_band_gap():

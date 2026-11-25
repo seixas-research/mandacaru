@@ -25,22 +25,19 @@ use mandacaru_core::{
 };
 use periodic_screened_augmentation_support::{Rig, CASES, GB};
 use periodic_screened_onecenter_support::*;
-use setup_support::{library_of, symbol};
+use setup_support::fixture_spec;
 
 /// Every atom of the fixture: its screened species and projector layout.
 fn species(ctx: &Context, name: &str) -> Vec<(ScreenedAtom, Vec<Projector>)> {
     let fixture = periodic_screened_augmentation_support::fixture(name);
-    fixture["provenance"]["geometry"]["numbers"]
+    let library = fixture_spec(name).library;
+    fixture["sites"]["datasets"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|z| {
-            terms(
-                ctx,
-                library_of(name),
-                symbol(z.as_u64().unwrap()),
-                Basis::Raw,
-            )
+        .map(|dataset| {
+            let file = std::path::Path::new(dataset["file"].as_str().unwrap());
+            terms(ctx, library, file.file_stem().unwrap().to_str().unwrap(), Basis::Raw)
         })
         .collect()
 }

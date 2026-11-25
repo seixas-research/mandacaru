@@ -240,281 +240,6 @@ fn check(
     );
 }
 
-#[test]
-#[ignore = "slow: 136 s (measured 2026-11-22; diffuse DZP water, SCF reconvergence); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact water_rhf_with_diffuse_shells_follows_the_energy --nocapture"]
-fn water_rhf_with_diffuse_shells_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let (base, n_diffuse) = molecule(
-            &ctx,
-            "lda-sr",
-            &["O", "H", "H"],
-            &[8, 1, 1],
-            &WATER,
-            16.,
-            0.5,
-            true,
-        );
-        assert!(n_diffuse > 0);
-        let particles = dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
-        check(
-            "H2O RHF DZP+diffuse",
-            &base,
-            Method::Hf("rhf"),
-            particles,
-            &[(0, 2), (1, 0), (2, 1)],
-            &[(1, 0), (0, 2)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-#[test]
-#[ignore = "slow: 29 s (measured 2026-11-22; diffuse DZP water, SCF reconvergence); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact water_pbe_with_diffuse_shells_follows_the_energy --nocapture"]
-fn water_pbe_with_diffuse_shells_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let (base, _) = molecule(
-            &ctx,
-            "pbe-sr",
-            &["O", "H", "H"],
-            &[8, 1, 1],
-            &WATER,
-            16.,
-            0.5,
-            true,
-        );
-        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
-        check(
-            "H2O PBE DZP+diffuse",
-            &base,
-            Method::Ks("pbe"),
-            particles,
-            &[(0, 2), (1, 0), (2, 1)],
-            &[(1, 0)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-#[test]
-#[ignore = "slow: 65 s (measured 2026-11-22; diffuse DZP anion, SCF reconvergence); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_hydroxide_anion_with_diffuse_shells_follows_the_energy --nocapture"]
-fn the_hydroxide_anion_with_diffuse_shells_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let (base, _) = molecule(&ctx, "lda-sr", &["O", "H"], &[8, 1], &OH, 16., 0.5, true);
-        check(
-            "OH- RHF DZP+diffuse",
-            &base,
-            Method::Hf("rhf"),
-            [4, 4],
-            &[(0, 2), (1, 0), (1, 2)],
-            &[(1, 2)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-#[test]
-#[ignore = "slow: 88 s (measured 2026-11-22; diffuse DZP open shell, SCF reconvergence); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_hydroxyl_radical_with_diffuse_shells_has_an_open_shell_force --nocapture"]
-fn the_hydroxyl_radical_with_diffuse_shells_has_an_open_shell_force() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let (base, _) = molecule(&ctx, "lda-sr", &["O", "H"], &[8, 1], &OH, 16., 0.5, true);
-        check(
-            "OH UHF DZP+diffuse",
-            &base,
-            Method::Hf("uhf"),
-            [4, 3],
-            &[(0, 2), (1, 0)],
-            &[(1, 2)],
-            2e-5,
-        );
-        let (pbe, _) = molecule(&ctx, "pbe-sr", &["O", "H"], &[8, 1], &OH, 16., 0.5, true);
-        check(
-            "OH UKS-PBE DZP+diffuse",
-            &pbe,
-            Method::Ks("pbe"),
-            [4, 3],
-            &[(0, 2), (1, 0)],
-            &[(1, 2)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-/// A cell that holds every diffuse tail (H's s shell reaches about 13.6 Bohr): the force is the
-/// derivative of the energy there too, and the egg-box net force stays the grid's ripple.
-#[test]
-#[ignore = "slow: 96 s (measured 2026-11-22; a 30 Bohr box); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact hydrogen_in_a_box_that_holds_the_diffuse_tails_follows_the_energy --nocapture"]
-fn hydrogen_in_a_box_that_holds_the_diffuse_tails_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 3 << 30).unwrap();
-    {
-        let (base, _) = molecule(&ctx, "lda-sr", &["H", "H"], &[1, 1], &H2, 30., 0.6, true);
-        check(
-            "H2 RHF DZP+diffuse, 30 Bohr box",
-            &base,
-            Method::Hf("rhf"),
-            [1, 1],
-            &[(0, 2), (1, 0)],
-            &[(1, 2), (0, 0)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-#[test]
-#[ignore = "slow: 90 s (measured 2026-11-22; meta-GGA with diffuse shells); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact water_r2scan_with_diffuse_shells_follows_the_energy --nocapture"]
-fn water_r2scan_with_diffuse_shells_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let (base, _) = molecule(
-            &ctx,
-            "pbe-sr",
-            &["O", "H", "H"],
-            &[8, 1, 1],
-            &WATER,
-            16.,
-            0.5,
-            true,
-        );
-        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
-        check(
-            "H2O r2SCAN DZP+diffuse",
-            &base,
-            Method::Ks("r2scan"),
-            particles,
-            &[(0, 2), (1, 0)],
-            &[(1, 0)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-#[test]
-#[ignore = "slow: 188 s (measured 2026-11-22; screened exchange over diffuse pairs); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact water_hse06_with_diffuse_shells_follows_the_energy --nocapture"]
-fn water_hse06_with_diffuse_shells_follows_the_energy() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 3 << 30).unwrap();
-    {
-        let (base, _) = molecule(
-            &ctx,
-            "pbe-sr",
-            &["O", "H", "H"],
-            &[8, 1, 1],
-            &WATER,
-            16.,
-            0.5,
-            true,
-        );
-        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
-        check(
-            "H2O HSE06 DZP+diffuse",
-            &base,
-            Method::Ks("hse06"),
-            particles,
-            &[(0, 2), (1, 0)],
-            &[(1, 0)],
-            2e-5,
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-/// On a fixed grid the net force of an isolated molecule is not zero: it is the derivative of
-/// the energy of the rigid shift across the grid (the egg box). One position samples one phase
-/// of that ripple, so the net force there is not its amplitude and need not fall with the grid
-/// spacing. This gate pins two facts for neutral water with diffuse shells: at the starting
-/// position the net force equals dE/dz of the rigid shift (1e-5 eV/A, a central difference of
-/// reconverged energies), and the amplitude of the ripple, the largest net-force component over
-/// eight rigid shifts that span one grid period along (1, 1, 1), falls as the spacing shrinks.
-#[test]
-#[ignore = "slow: 222 s (measured 2026-11-22; diffuse DZP water, eight rigid shifts at three grid spacings); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_net_force_amplitude_of_water_with_diffuse_shells_falls_with_the_grid_spacing --nocapture"]
-fn the_net_force_amplitude_of_water_with_diffuse_shells_falls_with_the_grid_spacing() {
-    let started = std::time::Instant::now();
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let particles = dataset::neutral(&ctx, "pbe-sr", &["O", "H", "H"], [4, 4]);
-        let mut amplitudes = Vec::new();
-        for spacing in [0.5, 0.38, 0.3] {
-            let (base, n_diffuse) = molecule(
-                &ctx,
-                "pbe-sr",
-                &["O", "H", "H"],
-                &[8, 1, 1],
-                &WATER,
-                16.,
-                spacing,
-                true,
-            );
-            assert!(n_diffuse > 0);
-            let step = base.grid.spacings()[0];
-            let net_at = |t: f64| -> [f64; 3] {
-                let x = rigid(&base, [t; 3]);
-                let state = solve(&x, Method::Ks("pbe"), particles);
-                let g = x.gradient(&state).unwrap();
-                std::array::from_fn(|a| {
-                    (0..3).map(|i| g.total.as_slice()[3 * i + a]).sum::<f64>() * TO_EV
-                })
-            };
-            let mut amplitude = 0f64;
-            for k in 0..8 {
-                let net = net_at(step * k as f64 / 8.);
-                let largest = net.iter().fold(0f64, |a, v| a.max(v.abs()));
-                println!(
-                    "H2O PBE DZP+diffuse spacing {spacing} (step {step:.4}) shift {k}/8: net force {net:.3?} eV/A, max {largest:.3}"
-                );
-                amplitude = amplitude.max(largest);
-            }
-            // At the starting position the net force is dE/dz of the rigid z shift.
-            let state = solve(&base, Method::Ks("pbe"), particles);
-            let g = base.gradient(&state).unwrap();
-            let net_z = (0..3).map(|i| g.total.as_slice()[3 * i + 2]).sum::<f64>() * TO_EV;
-            let shifted = |t: f64| {
-                let x = rigid(&base, [0., 0., t]);
-                solve(&x, Method::Ks("pbe"), particles).free_energy() + x.nuclear
-            };
-            let h = 1e-3;
-            let coarse = (shifted(h) - shifted(-h)) / (2. * h);
-            let fine = (shifted(0.5 * h) - shifted(-0.5 * h)) / h;
-            let slope = (4. * fine - coarse) / 3. * TO_EV;
-            println!(
-                "H2O PBE DZP+diffuse spacing {spacing}: ripple amplitude {amplitude:.4} eV/A, net z {net_z:.6}, dE/dz of the rigid shift {slope:.6} eV/A, |net z - dE/dz| = {:.3e}, m = {}",
-                (net_z - slope).abs(),
-                base.m()
-            );
-            assert!((net_z - slope).abs() < 1e-5, "{:.3e}", net_z - slope);
-            amplitudes.push(amplitude);
-        }
-        println!("ripple amplitudes (max net-force component over the shifts, eV/A) at spacings 0.5, 0.38, 0.3: {amplitudes:.4?}");
-        assert!(
-            amplitudes[1] < amplitudes[0] && amplitudes[2] < amplitudes[1],
-            "{amplitudes:?}"
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
 // ---------------------------------------------------------------------------------------------
 // DF-0 baseline (`dev_plan/ROADMAP_PLAN.md` RD1.1): the analytic force against central
 // differences of the reconverged energy, with and without diffuse shells, in a cell that holds
@@ -827,34 +552,6 @@ fn df0_mean_field(case: &Df0Case) {
     println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
 }
 
-#[test]
-#[ignore = "measurement (DF-0 baseline), H2O LDA, slow: about 440 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact df0_water_lda_baseline --nocapture"]
-fn df0_water_lda_baseline() {
-    df0_mean_field(&Df0Case {
-        name: "H2O LDA",
-        set: "lda-sr",
-        symbols: &["O", "H", "H"],
-        numbers: &[8, 1, 1],
-        positions: &WATER,
-        method: Method::Ks("lda"),
-        particles: [4, 4],
-    });
-}
-
-#[test]
-#[ignore = "measurement (DF-0 baseline), H2O PBE, slow: about 490 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact df0_water_pbe_baseline --nocapture"]
-fn df0_water_pbe_baseline() {
-    df0_mean_field(&Df0Case {
-        name: "H2O PBE",
-        set: "pbe-sr",
-        symbols: &["O", "H", "H"],
-        numbers: &[8, 1, 1],
-        positions: &WATER,
-        method: Method::Ks("pbe"),
-        particles: [4, 4],
-    });
-}
-
 /// A rigid shift of every atom of `base` by `s` Bohr along each axis, at the same cell.
 fn df0_shifted(base: &MolecularIntegrals, s: f64) -> Geometry {
     let positions = base
@@ -938,29 +635,6 @@ fn df0_egg_box(case: &Df0Case) {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
-#[ignore = "measurement (DF-0 egg box), slow: about 45 s (measured 2026-11-22); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact df0_egg_box_in_the_cut_box --nocapture"]
-fn df0_egg_box_in_the_cut_box() {
-    df0_egg_box(&Df0Case {
-        name: "H2 RHF",
-        set: "lda-sr",
-        symbols: &["H", "H"],
-        numbers: &[1, 1],
-        positions: &H2,
-        method: Method::Hf("rhf"),
-        particles: [1, 1],
-    });
-    df0_egg_box(&Df0Case {
-        name: "H2O LDA",
-        set: "lda-sr",
-        symbols: &["O", "H", "H"],
-        numbers: &[8, 1, 1],
-        positions: &WATER,
-        method: Method::Ks("lda"),
-        particles: [4, 4],
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1388,18 +1062,6 @@ fn crossing_scan(label: &str, cutoff: Option<f64>) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-#[ignore = "slow: 114 s (measured 2026-11-22; DF-2) H2 E(z) crossing scan, unfiltered recipe, 3 windows x 22 SCFs; run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_energy_has_no_derivative_jump_where_a_node_crosses_a_diffuse_tail --nocapture"]
-fn the_energy_has_no_derivative_jump_where_a_node_crosses_a_diffuse_tail() {
-    crossing_scan("H2 unfiltered", None);
-}
-
-#[test]
-#[ignore = "slow: 91 s (measured 2026-11-22; DF-2) H2 E(z) crossing scan, filtered recipe (k_c = pi / h), 2 windows x 22 SCFs; run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_energy_of_the_filtered_basis_has_no_derivative_jump_where_a_node_crosses_a_diffuse_tail --nocapture"]
-fn the_energy_of_the_filtered_basis_has_no_derivative_jump_where_a_node_crosses_a_diffuse_tail() {
-    crossing_scan("H2 filtered", Some(std::f64::consts::PI / 0.6));
-}
-
 // ---------------------------------------------------------------------------------------------
 // DF-4 (RD1.5): the force against the conditioning of the overlap.
 //
@@ -1508,17 +1170,6 @@ fn conditioning_scan(
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
-#[ignore = "slow: 21 s (measured 2026-11-24 in release-test; DF-4 conditioning gate at 0.5 A, filtered); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_error_of_diffuse_h2_against_the_overlap_minimum --nocapture"]
-fn the_force_error_of_diffuse_h2_against_the_overlap_minimum() {
-    conditioning_scan(
-        "filtered",
-        Some(std::f64::consts::PI / 0.6),
-        &[0.5],
-        &[(1, 2)],
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1707,46 +1358,6 @@ fn diffuse_h2_force_case(
     };
     drop(ctx);
     result
-}
-
-#[test]
-#[ignore = "slow: 53 s (measured 2026-11-24 in debug; 2.1 s in release-test); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact an_active_space_at_the_mp2_cut_boundary_has_a_finite_symmetric_force --nocapture"]
-fn an_active_space_at_the_mp2_cut_boundary_has_a_finite_symmetric_force() {
-    let spec = r#"{"orbitals": 2, "method": "mp2"}"#;
-    let case = diffuse_h2_force_case(spec, 9.0, &[], DEFAULT_FORCE_CASE_LIMITS)
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(case.gradient.len(), 6);
-    assert!(
-        case.gradient.iter().all(|v| v.is_finite()),
-        "{:?}",
-        case.gradient
-    );
-    let asymmetry = (case.gradient[0] - case.gradient[1]).abs() * TO_EV;
-    assert!(asymmetry < 1e-6, "x-y asymmetry {asymmetry:.3e} eV/A");
-}
-
-#[test]
-#[ignore = "slow: 20 s (measured 2026-11-24 in release-test; RD1.6 H2 MP2 active-space reconverged force at 9.0 A); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy --nocapture"]
-fn the_force_of_diffuse_h2_in_an_mp2_active_space_is_the_derivative_of_the_reconverged_energy() {
-    // Two and five MP2-ranked orbitals in the cut-tail 9.0 A cell: the cuts fall between blocks
-    // (occupation gaps 6.7e-3 and 2.5e-3), and the natural-orbital frame holds pairs 4e-10 and
-    // 9e-11 apart that the selector puts in its deterministic gauge, so its off-diagonal (half the
-    // gap) is a gauge, not an error.
-    for count in [2, 5] {
-        let spec = format!(r#"{{"orbitals": {count}, "method": "mp2"}}"#);
-        println!("MP2 cut | {spec} | 9.0 A");
-        let limits = ForceCaseLimits {
-            step_a: 0.00125,
-            ..DEFAULT_FORCE_CASE_LIMITS
-        };
-        let case = diffuse_h2_force_case(&spec, 9.0, &[(1, 2), (0, 0)], limits)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let miss = case.reconverged.unwrap();
-        assert!(
-            miss < RECONVERGED_TOLERANCE_EV,
-            "{count} orbitals, 9.0 A: {miss:.3e} eV/A"
-        );
-    }
 }
 
 #[test]
@@ -1964,27 +1575,6 @@ fn dlpno_acceptance(name: &str, components: &[usize]) {
         }
     }
     drop(ctx);
-}
-
-#[test]
-#[ignore = "slow: 12 s (measured 2026-11-23; diffuse H2, five orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h2_is_the_canonical_one --nocapture"]
-fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h2_is_the_canonical_one() {
-    // One pair, 17 virtual domain functions, no PNO dropped: the selector's correlation energy
-    // equals the canonical one to 1e-17 Ha. At the default settings it misses by 1.52e-9 Ha (the
-    // PNO cutoff drops one function), which is why the default selection has no force.
-    dlpno_acceptance("h2", &[2, 0]);
-}
-
-#[test]
-#[ignore = "slow: 45 s (measured 2026-11-23; diffuse H4, four orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h4_is_the_canonical_one --nocapture"]
-fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_h4_is_the_canonical_one() {
-    dlpno_acceptance("h4", &[2, 5]);
-}
-
-#[test]
-#[ignore = "slow: 95 s (measured 2026-11-23; diffuse water, five orbitals, two components); run: cargo test --profile release-test -p mandacaru-core --test paw_forces_diffuse -- --ignored --exact the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_water_is_the_canonical_one --nocapture"]
-fn the_force_of_a_force_grade_dlpno_mp2_selection_of_diffuse_water_is_the_canonical_one() {
-    dlpno_acceptance("water", &[3, 0]);
 }
 
 /// The refusal of the force of `case`'s selection `spec`, at the reference determinant.

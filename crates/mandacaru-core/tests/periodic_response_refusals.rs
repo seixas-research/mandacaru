@@ -4,7 +4,6 @@
 //! reduced by symmetry operations. Every refusal asserts the exception kind AND its cause text, and
 //! the energy of the same snapshot stands. Needs `MANDACARU_PAW_PATH`.
 mod periodic_gradient_crystals_support;
-mod periodic_gradient_spinor_support;
 mod periodic_response_support;
 
 use mandacaru_core::{
@@ -16,8 +15,7 @@ use mandacaru_core::{
     },
     Context, Error, Result,
 };
-use periodic_gradient_crystals_support::Data;
-use periodic_gradient_spinor_support::Spinor;
+use periodic_gradient_crystals_support::{support, Data};
 use periodic_response_support::{options_of, solve_snapshot, ForceCase};
 use serde_json::Value;
 
@@ -145,8 +143,13 @@ fn a_hybrid_with_a_symmetry_table_and_no_operations_is_refused() {
 /// is not the identity (a hand-edited snapshot); it is refused with the cause.
 #[test]
 fn a_magnetic_spin_orbit_crystal_on_a_reduced_mesh_is_refused() {
-    let mut spinor = Spinor::load("si_ldafr");
-    let crystal = &mut spinor.data.crystal;
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let mut spec = support::silicon();
+    spec.library = "lda-fr";
+    spec.spinor = true;
+    spec.reduce = false;
+    let mut spinor = spec.crystal(&ctx);
+    let crystal = &mut spinor;
     scf::refuse(crystal).expect("the spinor crystal on a whole mesh is differentiated");
     crystal::refuse(crystal).expect("and so is its stress");
     crystal.time_reversal = false;

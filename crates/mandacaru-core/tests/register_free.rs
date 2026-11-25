@@ -2,13 +2,15 @@
 //! state vector, no matrix. A 256 MB context is the proof, since one `2^25` amplitude array is
 //! 512 MB (and the sector of 25 orbitals with 5 + 5 particles holds 2.8 billion amplitudes).
 use mandacaru_core::{
-    persistence::{Document, HAMILTONIAN},
+    math::SpatialGrid,
+    molecular::MolecularIntegrals,
+    persistence::Document,
     quantum::{
         execution::{CircuitExecution, Request, Response},
         optimizer::{Method, Options},
         Encoding, Operator, QuantumProblem, SolveOptions, Space, C64,
     },
-    Context,
+    Context, Geometry, LengthUnit,
 };
 use std::cell::Cell;
 
@@ -182,12 +184,43 @@ fn landscape(requests: &[Request]) -> Response {
     )
 }
 
+/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, HAO, jordan_wigner), built from its
+/// integrals.
+fn h2_document(ctx: &Context) -> Document {
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap();
+    reference
+        .model(&integrals)
+        .unwrap()
+        .document(ctx, "jordan_wigner")
+        .unwrap()
+}
+
 #[test]
 fn a_register_free_solve_asks_the_device_what_the_register_solve_asks() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
-    let document = Document::read(&ctx, &fixture, HAMILTONIAN).unwrap();
+    let document = h2_document(&ctx);
     let with = document
         .problem_in(&ctx, Space::Sector, false, true)
         .unwrap();

@@ -37,62 +37,6 @@ fn closed_form(l: usize, a: f64, b: f64, omega: f64) -> (f64, f64) {
 }
 
 #[test]
-#[ignore = "slow: 17 s (measured 2026-11-08); run: cargo test --profile release-test -p mandacaru-core --test paw_screened_kernel -- --ignored the_erfc_screened_energy_of_two_multipole_gaussians_is_analytic_at_every_level"]
-fn the_erfc_screened_energy_of_two_multipole_gaussians_is_analytic_at_every_level() {
-    let ctx = Context::new(Some(1), 256 << 20).unwrap();
-    let r: Vec<f64> = (0..1600).map(|i| 9. * i as f64 / 1599.).collect();
-    let weights: Vec<f64> = (0..r.len())
-        .map(|i| {
-            let mut unit = vec![0.; r.len()];
-            unit[i] = 1.;
-            simpson(&r, &unit).unwrap() * r[i] * r[i]
-        })
-        .collect();
-    let mut worst = 0f64;
-    for l in 0..=4usize {
-        let kernel = &long_range_radial_kernel(&ctx, &r, &r, &[l], 0.11, None).unwrap()[0];
-        for (a, b, omega) in [(0.7, 1.9, 0.11), (1.3, 1.3, 0.11), (0.9, 2.5, 0.4)] {
-            let kernel_here;
-            let kernel = if omega == 0.11 {
-                kernel
-            } else {
-                kernel_here = long_range_radial_kernel(&ctx, &r, &r, &[l], omega, None).unwrap();
-                &kernel_here[0]
-            };
-            let density = |e: f64| -> Vec<f64> {
-                r.iter()
-                    .map(|r| r.powi(l as i32) * (-e * r * r).exp())
-                    .collect()
-            };
-            let (fa, fb) = (density(a), density(b));
-            let bare = radial_coulomb(&r, &fa, &fb, l).unwrap();
-            let long: f64 = (0..r.len())
-                .map(|i| {
-                    fa[i]
-                        * weights[i]
-                        * (0..r.len())
-                            .map(|j| kernel[i * r.len() + j] * fb[j] * weights[j])
-                            .sum::<f64>()
-                })
-                .sum();
-            let (bare_exact, long_exact) = closed_form(l, a, b, omega);
-            let (e_bare, e_long) = (
-                (bare - bare_exact).abs() / bare_exact,
-                (long - long_exact).abs() / bare_exact,
-            );
-            println!("L {l} (a {a}, b {b}, omega {omega}): bare {e_bare:.2e}, erf {e_long:.2e}");
-            worst = worst.max(e_bare).max(e_long);
-            // The erf part is a smooth kernel and agrees to round-off (3e-11 at
-            // worst here, relative to the bare energy); the bare radial integral carries the quadrature error
-            // of the integrator (2.4e-5 at L 3 on 1600 points, growing with L).
-            assert!(e_bare < 1e-4, "L {l}: bare {bare} vs {bare_exact}");
-            assert!(e_long < 1e-9, "L {l}: erf {long} vs {long_exact}");
-        }
-    }
-    println!("worst relative deviation {worst:.2e}");
-}
-
-#[test]
 fn the_compensation_shape_and_its_potentials_agree_with_the_radial_kernels() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     let (rc, omega) = (1.1, 0.11);

@@ -1,10 +1,10 @@
-//! Shared by the `periodic_screened_augmentation*` tests: the phase-5 fixtures as hybrid
-//! crystals on a whole mesh, the plain geometry inputs of the compensation transforms read the
-//! way `setup_support` reads them, and occupied density matrices built from the fixtures' own
-//! fixed Hamiltonians (a mechanics state, not a self-consistent one).
+//! Shared by the `periodic_screened_augmentation*` tests: the fixture crystals (built by the Rust
+//! setup, `setup_support::fixture_spec`) as hybrid crystals on a whole mesh, the plain geometry
+//! inputs of the compensation transforms, and occupied density matrices built from the fixtures'
+//! own fixed Hamiltonians (a mechanics state, not a self-consistent one).
 #![allow(dead_code)]
 
-use crate::setup_support::{library_of, reals, sites, symbol, Shipped};
+use crate::setup_support::{fixture_spec, reals, snapshot_json, Shipped};
 use mandacaru_core::{
     math::linalg::eigen,
     periodic::{
@@ -15,13 +15,11 @@ use mandacaru_core::{
         },
         Crystal,
     },
-    units::BOHR_TO_ANGSTROM,
     Context,
 };
 use nalgebra::{DMatrix, Matrix3};
 use num_complex::Complex64;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 pub mod reference;
 
@@ -43,11 +41,10 @@ pub fn screening(omega: f64) -> Screening {
     }
 }
 
+/// The snapshot of the fixture crystal `name`, built by the Rust setup (it carries its `sites`).
 pub fn fixture(name: &str) -> Value {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5")
-        .join(name);
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    snapshot_json(&fixture_spec(name).crystal(&ctx))
 }
 
 /// The fixture as a hybrid on a whole mesh: `gamma` keeps the first point alone (Gamma is a
@@ -66,7 +63,6 @@ pub fn hybrid_at(ctx: &Context, name: &str, gamma: bool, shift: [f64; 3]) -> Cry
         origin[2] + shift[2]
     ]);
     value["functional"] = json!("hse06");
-    value["sites"] = sites(&value, library_of(name));
     if gamma {
         let mut first = value["kpoints"][0].clone();
         first["weight"] = json!(1.0);
@@ -85,19 +81,21 @@ pub struct Geometry {
 }
 pub fn geometry(name: &str, crystal: &Crystal) -> Geometry {
     let json = fixture(name);
-    let to_bohr = 1.0 / BOHR_TO_ANGSTROM;
-    let geometry = &json["provenance"]["geometry"];
-    let numbers = geometry["numbers"].as_array().unwrap();
-    let atoms = geometry["positions_angstrom"]
+    let library = fixture_spec(name).library;
+    let sites = &json["sites"];
+    let atoms = sites["centers"]
         .as_array()
         .unwrap()
         .iter()
-        .zip(numbers)
-        .map(|(p, z)| {
+        .zip(sites["datasets"].as_array().unwrap())
+        .map(|(p, dataset)| {
             let p = reals(p);
-            let shipped = Shipped::read(library_of(name), symbol(z.as_u64().unwrap()));
+            // The dataset file is `<library>/<symbol>.parquet`.
+            let file = std::path::Path::new(dataset["file"].as_str().unwrap());
+            let symbol = file.file_stem().unwrap().to_str().unwrap();
+            let shipped = Shipped::read(library, symbol);
             Atom {
-                center: [p[0] * to_bohr, p[1] * to_bohr, p[2] * to_bohr],
+                center: [p[0], p[1], p[2]],
                 charge: shipped.charge,
                 compensation_radius: shipped.compensation_radius,
             }

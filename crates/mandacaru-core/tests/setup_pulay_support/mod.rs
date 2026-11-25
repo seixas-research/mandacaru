@@ -1,5 +1,5 @@
-//! Shared by the `setup_pulay*` tests: a frozen WP-X case (Si, Al2 or Al, SZ, `lda-sr`) with the
-//! grid of its recorded shape, an atom-by-atom way of moving the basis, the projectors and the
+//! Shared by the `setup_pulay*` tests: a case (Si, Al2 or Al, SZ, `lda-sr`) built by the setup in
+//! the test, with its grid, an atom-by-atom way of moving the basis, the projectors and the
 //! short-range spheres, and the central difference that every gate of CF-2 is.
 #![allow(dead_code)]
 
@@ -42,13 +42,7 @@ impl Fixture {
     pub fn with_shape(ctx: &Context, name: &'static str, shape: Option<[usize; 3]>) -> Self {
         let case = Case::load(name);
         let cell = case.cell();
-        let recorded: Vec<usize> = case.inputs()["grid_shape"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
-        let shape = shape.unwrap_or([recorded[0], recorded[1], recorded[2]]);
+        let shape = shape.unwrap_or(case.grid_shape());
         // Step vectors are the columns of the lattice divided by the node counts.
         let mut step = [0.; 9];
         for row in 0..3 {

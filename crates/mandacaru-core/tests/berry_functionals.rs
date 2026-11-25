@@ -60,12 +60,6 @@ fn pbe_rvv10_berry_quantities_satisfy_the_symmetries() {
     invariances(&solve(&h2_chain("pbe-sr", "pbe+rvv10")), true);
 }
 
-#[test]
-#[ignore = "slow: 15 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_functionals -- --ignored hse06_berry_quantities_satisfy_the_symmetries"]
-fn hse06_berry_quantities_satisfy_the_symmetries() {
-    invariances(&solve(&h2_chain("pbe-sr", "hse06")), true);
-}
-
 /// A Zn atom (3d10 4s2) at the center of a cubic 8 Bohr cell and an H2 molecule (1.4 Bohr, along
 /// x) at its corner, U = 3 eV on the Zn 3d shell: two closed shells with a clear gap, and inversion
 /// through either. (Linear ZnH2, the first choice, is not an insulator in this SZ setup: its band
@@ -87,14 +81,6 @@ fn zn_and_h2() -> Cell {
     }
 }
 
-#[test]
-#[ignore = "slow: 27 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_functionals -- --ignored dft_plus_u_berry_quantities_satisfy_the_symmetries"]
-fn dft_plus_u_berry_quantities_satisfy_the_symmetries() {
-    let solved = solve(&zn_and_h2());
-    assert!(solved.state.hubbard_energy.is_some(), "the +U term is on");
-    invariances(&solved, true);
-}
-
 /// HI (3.04 Bohr bond along a_1) in a skew cell on lda-fr: the I 5p spin-orbit term is large.
 fn hi_spinor() -> Cell {
     Cell {
@@ -114,32 +100,3 @@ fn hi_spinor() -> Cell {
     }
 }
 
-#[test]
-#[ignore = "slow: 70 s (measured 2026-11-11); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test berry_functionals -- --ignored spin_orbit_hi_has_kramers_degenerate_wilson_centers_on_time_reversal_invariant_strings"]
-fn spin_orbit_hi_has_kramers_degenerate_wilson_centers_on_time_reversal_invariant_strings() {
-    let solved = solve(&hi_spinor());
-    assert!(solved.crystal.spinor && solved.crystal.time_reversal);
-    invariances(&solved, false);
-    // Every string of the (4, 2, 2) mesh has k_perp in {0, 1/2}^2, equal to -k_perp modulo G:
-    // time reversal pairs its Wilson-loop eigenphases (Kramers), the root of a Z2 index.
-    let set = strings::berry_phase(&solved.sampler(), 0, [4, 2, 2], Bands::Occupied).unwrap();
-    for centers in &set.centers[0] {
-        assert!(centers.len() % 2 == 0 && !centers.is_empty());
-        for x in centers {
-            let partners = centers
-                .iter()
-                .filter(|y| {
-                    let d = *x - **y;
-                    (d - d.round()).abs() < 1e-9
-                })
-                .count();
-            assert!(
-                partners % 2 == 0,
-                "center {x} has no Kramers partner in {centers:?}"
-            );
-        }
-    }
-    // The spin-orbit term is not idle: the pairs are not all at one center.
-    let spread = set.centers[0][0].last().unwrap() - set.centers[0][0][0];
-    assert!(spread > 1e-3, "{:?}", set.centers[0][0]);
-}

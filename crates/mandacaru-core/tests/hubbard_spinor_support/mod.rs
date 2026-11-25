@@ -1,6 +1,6 @@
-//! Helpers shared by the `hubbard_spinor*` tests: the freeze, a deterministic generator,
-//! random states, and thin wrappers over `models::hubbard_spinor`. Every reference is
-//! computed here and not by the model under test.
+//! Helpers shared by the `hubbard_spinor*` tests: a deterministic generator, random states,
+//! and thin wrappers over `models::hubbard_spinor`. Every reference is computed here and not
+//! by the model under test.
 #![allow(dead_code)]
 
 use mandacaru_core::models::hubbard::Hubbard;
@@ -9,33 +9,11 @@ use mandacaru_core::models::spin_orbit;
 use mandacaru_core::Context;
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
-use serde_json::Value;
 
 pub const ONE_MIB: usize = 1 << 20;
 
 pub fn context() -> Context {
     Context::new(Some(1), 64 * ONE_MIB).unwrap()
-}
-
-pub fn freeze() -> Value {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/migration/reference/hubbard/spinor.json"
-    );
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
-
-pub fn fraction(v: &Value) -> f64 {
-    let text = v.as_str().unwrap();
-    let (a, b) = text.split_once('/').unwrap();
-    a.parse::<f64>().unwrap() / b.parse::<f64>().unwrap()
-}
-
-pub fn json_matrix(v: &Value) -> DMatrix<C64> {
-    let (re, im) = (v["re"].as_array().unwrap(), v["im"].as_array().unwrap());
-    DMatrix::from_fn(re.len(), re.len(), |i, j| {
-        C64::new(re[i][j].as_f64().unwrap(), im[i][j].as_f64().unwrap())
-    })
 }
 
 /// Deterministic pseudo-random numbers in [-1, 1).

@@ -6,7 +6,6 @@ mod setup_support;
 
 use mandacaru_core::{periodic::Crystal, Context};
 use periodic_screened_augmentation_support::GB;
-use setup_support::library_of;
 
 /// The fixture as a hybrid on its first point, with `edit` applied to the JSON first.
 fn gamma(
@@ -17,7 +16,6 @@ fn gamma(
     use serde_json::json;
     let mut value = periodic_screened_augmentation_support::fixture(name);
     value["functional"] = json!("hse06");
-    value["sites"] = setup_support::sites(&value, library_of(name));
     let mut first = value["kpoints"][0].clone();
     first["weight"] = json!(1.0);
     value["kpoints"] = json!([first]);

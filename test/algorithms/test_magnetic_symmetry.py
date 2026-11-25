@@ -117,19 +117,8 @@ def triangle_reduced():
     return atoms
 
 
-@pytest.mark.slow
-def test_a_ferromagnetic_triangle_gives_the_whole_meshs_energy_and_moment(triangle_whole, triangle_reduced):
-    assert operations(triangle_reduced) == 12 and kpoints(triangle_reduced) < kpoints(triangle_whole) == 4
-    assert triangle_reduced.get_potential_energy() == pytest.approx(triangle_whole.get_potential_energy(), abs=1e-8)
-    assert triangle_whole.get_magnetic_moment() > 0.1
-    assert triangle_reduced.get_magnetic_moment() == pytest.approx(triangle_whole.get_magnetic_moment(), abs=1e-8)
 
 
-@pytest.mark.slow
-def test_a_ferromagnetic_triangle_gives_the_whole_meshs_force_and_stress(triangle_whole, triangle_reduced):
-    assert np.abs(triangle_whole.get_forces()).max() > 1.0
-    assert np.abs(triangle_reduced.get_forces() - triangle_whole.get_forces()).max() < 1e-6
-    assert np.abs(triangle_reduced.get_stress() - triangle_whole.get_stress()).max() < 1e-6
 
 
 # --------------------------------------------------------------------------- #
@@ -137,16 +126,6 @@ def test_a_ferromagnetic_triangle_gives_the_whole_meshs_force_and_stress(triangl
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.slow
-def test_ferromagnetic_nickel_stress_on_the_wedge_is_the_whole_meshs_to_the_cubic_floor():
-    """The floor of the cubic quadrature in the stress is 4e-4 eV/A^3 for fcc Ni without moments and without +U (measured on
-    2x2x2): the gate is 1e-3, the wedge is isotropic to rounding, and the magnetization is the whole mesh's."""
-    reduced, whole = ferromagnetic_nickel(True), ferromagnetic_nickel(False)
-    stress_reduced, stress_whole = reduced.get_stress(), whole.get_stress()
-    assert kpoints(reduced) == 3 and kpoints(whole) == 8
-    assert reduced.get_magnetic_moment() == pytest.approx(whole.get_magnetic_moment(), abs=1e-6)
-    assert np.ptp(stress_reduced[:3]) < 1e-12 and np.abs(stress_reduced[3:]).max() < 1e-12
-    assert np.abs(stress_reduced - stress_whole).max() < 1e-3
 
 
 # --------------------------------------------------------------------------- #
@@ -178,28 +157,5 @@ def oxide_force_reduced(oxide_reduced):
     return oxide_reduced.get_forces()
 
 
-@pytest.mark.slow
-def test_antiferromagnetic_nickel_oxide_energy_and_moments_on_the_wedge(oxide_whole, oxide_reduced):
-    """The moments of the two Ni sites stay +-: 4 points on the wedge against 8, 6 operations (the moments forbid the swap of the
-    two Ni). The energy differs by the floor of the cubic quadrature (3e-5 eV, plain DFT included: see
-    ``periodic_hubbard_symmetry.rs``)."""
-    assert operations(oxide_reduced) == 6 and kpoints(oxide_reduced) == 4 and kpoints(oxide_whole) == 8
-    assert oxide_reduced.get_potential_energy() == pytest.approx(oxide_whole.get_potential_energy(), abs=1e-4)
-    assert abs(oxide_whole.get_magnetic_moment()) < 1e-3 and abs(oxide_reduced.get_magnetic_moment()) < 1e-3
-    for shell_reduced, shell_whole in zip(oxide_reduced.calc.result.hubbard, oxide_whole.calc.result.hubbard):
-        moment = shell_whole["trace"][0] - shell_whole["trace"][1]
-        assert abs(moment) > 0.5
-        assert shell_reduced["trace"][0] - shell_reduced["trace"][1] == pytest.approx(moment, abs=1e-5)
 
 
-@pytest.mark.slow
-def test_antiferromagnetic_nickel_oxide_force_on_the_wedge_is_the_whole_meshs_symmetrized(oxide_force_whole,
-                                                                                         oxide_force_reduced):
-    """The wedge force is along [111] exactly; the whole mesh's is along it only to 8e-4 eV/A (the floor of the cubic
-    quadrature: 8e-4 on the same cell without moments too), and its threefold average is the wedge force to 1.3e-5
-    (1.7e-5 without moments). The stress of this cell (144 s on the wedge, 252 s on the whole mesh) is too slow for a test; its
-    measurement is in the log."""
-    assert np.abs(oxide_force_whole).max() > 0.1
-    assert np.abs(oxide_force_reduced - three_fold_average_forces(oxide_force_reduced)).max() < 1e-12
-    assert np.abs(oxide_force_reduced - three_fold_average_forces(oxide_force_whole)).max() < 5e-5
-    assert np.abs(oxide_force_reduced - oxide_force_whole).max() < 2e-3

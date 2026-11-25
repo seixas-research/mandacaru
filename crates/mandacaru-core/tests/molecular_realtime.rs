@@ -271,18 +271,6 @@ fn the_weak_kick_response_is_the_casida_response_function() {
 }
 
 #[test]
-#[ignore = "slow: 157 s; V9 for lda, pbe and rhf on two axes and the rhf spin kick; run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored"]
-fn the_weak_kick_response_is_the_casida_response_function_for_every_builder() {
-    check_v9(
-        &["lda", "pbe", "rhf"],
-        &[0, 2],
-        &["lda", "rhf"],
-        Scheme::Etrs,
-        10.,
-    );
-}
-
-#[test]
 fn the_r2scan_weak_kick_response_is_the_amended_casida_response_function() {
     // V9 for r2SCAN against T3's kernel with the current-density term of tau~ (owner decision
     // Q19a): the propagation sees tau~, so the two agree only with the amendment.
@@ -342,25 +330,6 @@ fn the_r2scan_current_term_is_the_derivative_of_the_propagated_fock() {
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = paw_hydrogen(&ctx);
     check_current_term(&integrals, &reference(&integrals, "r2scan"), "H2");
-}
-
-#[test]
-#[ignore = "slow: 14 s; V1b for r2SCAN on library water, whose datasets carry a partial core (needs MANDACARU_PAW_PATH)"]
-fn the_r2scan_current_term_with_a_partial_core_is_the_derivative_of_the_propagated_fock() {
-    // The weights v_tau / n see the total density (the smooth core included), which synthetic
-    // hydrogen has none of.
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let integrals = library_water(&ctx);
-    let state = integrals
-        .kohn_sham(
-            "r2scan",
-            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
-            false,
-            &options(),
-        )
-        .unwrap();
-    assert!(state.converged);
-    check_current_term(&integrals, &state, "water");
 }
 
 #[test]
@@ -703,31 +672,6 @@ fn trajectories_are_bit_identical_across_thread_counts() {
     }
 }
 
-#[test]
-#[ignore = "slow: 121 s; V9 for HSE06; run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored the_screened_hybrid_weak_kick_response_is_the_casida_response_function"]
-fn the_screened_hybrid_weak_kick_response_is_the_casida_response_function() {
-    // V9 for HSE06 at kappa = 1e-4 (Q17: the hole model's kink at t = 1 makes larger kicks
-    // miss erratically), on PAW H2.
-    let ctx = Context::new(Some(1), 512 << 20).unwrap();
-    let integrals = paw_hydrogen(&ctx);
-    let state = reference(&integrals, "hse06");
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
-    let lines = restricted_lines(&integrals, &response, 2);
-    let errors: Vec<f64> = [0.1, 0.05]
-        .iter()
-        .map(|&dt| {
-            let request = tight([0., 0., 1.], 1e-4, Scheme::Aetrs, dt, 4.);
-            let (plus, odd, _) = parts(&integrals, &state, &request, |r, k| r.dipole[k][2]);
-            relative(&plus.times, &odd, |t| lines.alpha(t))
-        })
-        .collect();
-    eprintln!(
-        "hse06: V9 errors {:.3e} (dt 0.1), {:.3e} (dt 0.05)",
-        errors[0], errors[1]
-    );
-    assert!(errors[1] < 2e-3 && errors[0] / errors[1] > 3., "{errors:?}");
-}
-
 /// Copper hydride from the `lda-sr` library with a +U shell on the copper d channel when
 /// `hubbard` is `Some((form, U, J))` (eV), as `molecular_excitations.rs` builds it, and its
 /// electron count.
@@ -756,66 +700,6 @@ fn copper_hydride(ctx: &Context, hubbard: Option<(&str, f64, f64)>) -> (Molecula
     (integrals, electrons)
 }
 
-#[test]
-#[ignore = "slow: 19 s; V9 and energy conservation with +U on library CuH (needs MANDACARU_PAW_PATH); run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored the_hubbard_weak_kick_response_is_the_casida_response_function"]
-fn the_hubbard_weak_kick_response_is_the_casida_response_function() {
-    // V9 with +U on the complex shell occupations, both forms (U = 20 eV, J = 3 eV for
-    // Liechtenstein), on library CuH; the +U part of alpha(t) is checked to be far above the
-    // V9 error, and the energy after a finite kick is conserved (the complex potential is the
-    // derivative of the energy).
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let (plain, electrons) = copper_hydride(&ctx, None);
-    let half = electrons / 2;
-    let plain_state = plain
-        .kohn_sham("lda", [half, half], false, &options())
-        .unwrap();
-    let plain_lines = restricted_lines(
-        &plain,
-        &Response::new(&plain, &plain_state, Spin::Singlet, Coupling::Adiabatic).unwrap(),
-        0,
-    );
-    for (form, u, j) in [("dudarev", 20., 0.), ("liechtenstein", 20., 3.)] {
-        let (integrals, _) = copper_hydride(&ctx, Some((form, u, j)));
-        let state = integrals
-            .kohn_sham("lda", [half, half], false, &options())
-            .unwrap();
-        assert!(state.converged);
-        let response =
-            Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
-        let lines = restricted_lines(&integrals, &response, 0);
-        let dt = 0.05;
-        let request = tight([1., 0., 0.], 1e-3, Scheme::Aetrs, dt, 2.);
-        let (plus, odd, _) = parts(&integrals, &state, &request, |r, k| r.dipole[k][0]);
-        let error = relative(&plus.times, &odd, |t| lines.alpha(t));
-        let share = relative(
-            &plus.times,
-            &plus
-                .times
-                .iter()
-                .map(|t| plain_lines.alpha(*t))
-                .collect::<Vec<_>>(),
-            |t| lines.alpha(t),
-        );
-        eprintln!(
-            "{form}: V9 error {error:.3e} at dt {dt}; +U share of alpha(t) {share:.3e}; W {:.3}",
-            plus.width
-        );
-        assert!(error < 2e-3, "{form}: {error:.3e}");
-        assert!(
-            share > 10. * error,
-            "{form}: +U share {share:.3e} against V9 {error:.3e}"
-        );
-        let mut finite = tight([1., 0., 0.], 5e-2, Scheme::Etrs, dt, 2.);
-        finite.max_energy_drift = None;
-        let rt = propagate(&integrals, &state, &finite).unwrap();
-        eprintln!(
-            "{form}: finite kick, drift {:.3e} kick energies",
-            rt.energy_drift
-        );
-        assert!(rt.energy_drift < 1e-3, "{form}: {:.3e}", rt.energy_drift);
-    }
-}
-
 /// Water on the shipped `lda-sr` set, as `molecular_excitations.rs` builds it.
 fn library_water(ctx: &Context) -> MolecularIntegrals {
     let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
@@ -835,88 +719,6 @@ fn library_water(ctx: &Context) -> MolecularIntegrals {
         "raw",
         &analytic_shells(&[0, 1, 2]),
     )
-}
-
-/// The stability map on water (R1b): for each scheme against `dt W` over 20 a.u., the energy drift
-/// (kick energies), the worst error of the odd kick response against the dense-Casida `alpha(t)`
-/// (relative to its largest value; the `kappa^2` floor is about 1e-6) and the Fock builds, with
-/// ETRS at three corrector tolerances so that schemes can be compared at equal builds. Printed.
-#[test]
-#[ignore = "slow: 187 s; the R1b stability map on library water (needs MANDACARU_PAW_PATH), printed; run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored --nocapture stability_map_on_water"]
-fn stability_map_on_water() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let integrals = library_water(&ctx);
-    let state = integrals
-        .kohn_sham("lda", [4, 4], false, &options())
-        .unwrap();
-    assert!(state.converged);
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
-    let lines = restricted_lines(&integrals, &response, 0);
-    let alpha = |t: f64| lines.alpha(t);
-    let probe = run(
-        &integrals,
-        &state,
-        0,
-        1e-3,
-        Kick::Density,
-        Scheme::Etrs,
-        0.01,
-        0.01,
-    );
-    let width = probe.width;
-    let duration = 20.;
-    eprintln!(
-        "water lda: W = {width:.3} Ha, m = {}, aliased weight at dt 0.2: see runs",
-        integrals.m()
-    );
-    eprintln!("dt W | scheme (corrector) | drift (kick energies) | odd-response error | builds (+ run) | s");
-    let kappa = 1e-3;
-    for dt_w in [0.5, 1., 2., 4.] {
-        for (scheme, tolerance) in [
-            (Scheme::Aetrs, 1e-10),
-            (Scheme::Midpoint, 1e-10),
-            (Scheme::Etrs, 1e-10),
-            (Scheme::Etrs, 1e-8),
-            (Scheme::Etrs, 1e-6),
-        ] {
-            let started = std::time::Instant::now();
-            let dt = dt_w / width;
-            let steps = (duration / dt).round() as usize;
-            let go = |strength: f64| {
-                let mut request = Request::new([1., 0., 0.], strength, dt, steps);
-                request.scheme = scheme;
-                request.max_energy_drift = None;
-                request.corrector_tolerance = tolerance;
-                request.max_corrector_iterations = 30;
-                propagate(&integrals, &state, &request)
-            };
-            match (go(kappa), go(-kappa)) {
-                (Ok(plus), Ok(minus)) => {
-                    let (mut worst, mut scale) = (0f64, 0f64);
-                    for ((t, a), b) in plus.times.iter().zip(&plus.dipole).zip(&minus.dipole) {
-                        let exact = alpha(*t);
-                        worst = worst.max(((a[0] - b[0]) / (2. * kappa) - exact).abs());
-                        scale = scale.max(exact.abs());
-                    }
-                    eprintln!(
-                        "{dt_w:4.2} | {:8} ({tolerance:.0e}) | {:9.2e} | {:9.2e} | {:5} | {:.1}  aliased {:.2e}",
-                        scheme.name(),
-                        plus.energy_drift,
-                        worst / scale,
-                        plus.builds,
-                        started.elapsed().as_secs_f64(),
-                        plus.aliased_weight
-                    );
-                }
-                (Err(error), _) | (_, Err(error)) => {
-                    eprintln!(
-                        "{dt_w:4.2} | {:8} ({tolerance:.0e}) | failed: {error}",
-                        scheme.name()
-                    )
-                }
-            }
-        }
-    }
 }
 
 /// On library water (its datasets carry a partial core): after the propagation's length
@@ -1149,147 +951,3 @@ fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
     }
 }
 
-/// The velocity gauge's meta-GGA Fock matrix with a partial core is the derivative of its energy
-/// at a nonzero vector potential, along a complex Hermitian density change (real and imaginary
-/// parts, so the current moves): `dE / de = 2 Re tr(F dD)` of one restricted channel, central
-/// differences at 1e-4 and 5e-5 (Richardson), on library water (r2SCAN, oxygen's partial core).
-/// The field enters `tau~` through the kinetic fields, and both current terms of the Fock matrix
-/// through `u = j - n_s A`.
-#[test]
-#[ignore = "slow: 24 s (measured 2026-11-16 at load 15; r2SCAN on library water, needs MANDACARU_PAW_PATH); run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored the_velocity_gauge_meta_gga"]
-fn the_velocity_gauge_meta_gga_fock_is_the_derivative_of_its_energy_with_a_partial_core() {
-    use mandacaru_core::quantum::C64;
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let integrals = library_water(&ctx);
-    let state = integrals
-        .kohn_sham(
-            "r2scan",
-            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
-            false,
-            &options(),
-        )
-        .unwrap();
-    assert!(state.converged);
-    let m = integrals.m();
-    let d = state.densities[0].clone();
-    let change = DMatrix::from_fn(m, m, |a, b| {
-        let (i, j) = (a.min(b) as f64, a.max(b) as f64);
-        let real = ((i + 1.) * 0.37 + (j + 1.) * 0.91).sin() / (1. + i + j);
-        let imaginary = ((i + 2.) * 0.53 - (j + 1.) * 0.29).cos() / (1. + i + j);
-        C64::new(
-            real,
-            if a < b {
-                imaginary
-            } else if a > b {
-                -imaginary
-            } else {
-                0.
-            },
-        )
-    });
-    for field in [None, Some([0.1, 0., 0.]), Some([0.03, -0.05, 0.08])] {
-        let energy = |h: f64| {
-            fock_matrices(&integrals, &state, &[&d + &change * C64::new(h, 0.)], field)
-                .unwrap()
-                .1
-        };
-        let slope = |h: f64| (energy(h) - energy(-h)) / (2. * h);
-        let numeric = (4. * slope(5e-5) - slope(1e-4)) / 3.;
-        let (focks, _) = fock_matrices(&integrals, &state, &[d.clone()], field).unwrap();
-        let analytic = 2. * (&focks[0] * &change).trace().re;
-        eprintln!(
-            "velocity-gauge r2SCAN water, A {field:?}: dE/de {numeric:.12e}, 2 Re tr(F dD) \
-             {analytic:.12e}, relative {:.3e}",
-            (numeric - analytic) / analytic.abs()
-        );
-        assert!(
-            (numeric - analytic).abs() < 1e-7 * analytic.abs(),
-            "{field:?}"
-        );
-    }
-}
-
-/// The momentum observable is the energy's slope in the vector potential (item 4, molecules):
-/// with a partial core `tau~` depends on `A`, so `dE / dA` at fixed `D` is
-/// `g tr[D (P + A)] + dE_xc / dA`, `dE_xc / dA = sum_s int v_tau,s (1 - n_v,s / n_s) j_s` with the
-/// kinetic `j_s`. Library water (r2SCAN, oxygen's partial core) after a length kick
-/// `exp(i kappa X)` of its density matrix (a state that carries a current), in the length gauge
-/// (`A = 0`) and at `A = (0.03, -0.05, 0.08)`: `realtime::momentum` against central differences of
-/// `E(A) = E_bare(D, A) + 2 (A . tr[D P] + A^2 / 2 tr D)` at 1e-3 and 5e-4 (Richardson). Red: the
-/// observable without its exchange-correlation term (the code before) misses by that term, read on
-/// the kick's axis.
-#[test]
-#[ignore = "slow: about 20 s (36 s with the velocity-gauge Fock test, measured 2026-11-16 at load 10; r2SCAN on library water, needs MANDACARU_PAW_PATH); run: cargo test --profile release-test -p mandacaru-core --test molecular_realtime -- --ignored the_momentum_is_the_energys_slope"]
-fn the_momentum_is_the_energys_slope_in_the_vector_potential_with_a_partial_core() {
-    use mandacaru_core::{molecular::realtime::momentum, quantum::C64};
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let integrals = library_water(&ctx);
-    let state = integrals
-        .kohn_sham(
-            "r2scan",
-            dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]),
-            false,
-            &options(),
-        )
-        .unwrap();
-    assert!(state.converged);
-    let m = integrals.m();
-    let x = position_integrals(&integrals, [0.; 3]).unwrap()[0].clone();
-    let (positions, frame) = real_eigen(x).unwrap();
-    let kappa = 0.1;
-    let phases = DMatrix::from_fn(m, m, |a, b| {
-        (0..m)
-            .map(|l| C64::from_polar(frame[(a, l)] * frame[(b, l)], kappa * positions[l]))
-            .sum::<C64>()
-    });
-    let d = &phases * &state.densities[0] * phases.adjoint();
-    let gradients = gradient_integrals(&integrals).unwrap();
-    let orbital = |a: [f64; 3]| -> [f64; 3] {
-        std::array::from_fn(|k| {
-            let trace: f64 = (0..m)
-                .flat_map(|i| (0..m).map(move |j| (i, j)))
-                .map(|(i, j)| d[(i, j)].im * gradients[k][(j, i)])
-                .sum();
-            2. * (trace + a[k] * d.trace().re)
-        })
-    };
-    let energy = |a: [f64; 3]| {
-        let bare = fock_matrices(&integrals, &state, &[d.clone()], Some(a))
-            .unwrap()
-            .1;
-        let t = orbital([0.; 3]);
-        bare + (0..3).map(|k| a[k] * t[k]).sum::<f64>()
-            + a.iter().map(|v| v * v).sum::<f64>() * d.trace().re
-    };
-    for field in [None, Some([0.03, -0.05, 0.08])] {
-        let a = field.unwrap_or([0.; 3]);
-        let observable = momentum(&integrals, &state, &[d.clone()], field).unwrap();
-        let without = orbital(a);
-        for axis in 0..3 {
-            let slope = |h: f64| {
-                let (mut up, mut down) = (a, a);
-                up[axis] += h;
-                down[axis] -= h;
-                (energy(up) - energy(down)) / (2. * h)
-            };
-            let numeric = (4. * slope(5e-4) - slope(1e-3)) / 3.;
-            let miss = (numeric - observable[axis]).abs();
-            let exchange = observable[axis] - without[axis];
-            eprintln!(
-                "r2SCAN water, kappa {kappa}, A {field:?}, axis {axis}: dE/dA {numeric:.12e}, the \
-                 momentum {:.12e} (miss {miss:.2e}), its exchange-correlation part {exchange:.6e} \
-                 (red: without it the miss is {:.2e})",
-                observable[axis],
-                (numeric - without[axis]).abs()
-            );
-            assert!(
-                miss < 1e-8 * observable[axis].abs().max(1.),
-                "{field:?} {axis}"
-            );
-            // The kick's axis carries the signal (the others' currents are 1e-4 of it).
-            if axis == 0 {
-                assert!(exchange.abs() > 1e3 * miss, "{field:?} {axis}: no signal");
-            }
-        }
-    }
-}

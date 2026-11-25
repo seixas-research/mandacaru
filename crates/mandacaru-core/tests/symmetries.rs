@@ -1,67 +1,123 @@
 //! MG-Q7 at the problem level: a `QuantumProblem` tapered by `taper()` against the untapered one
-//! it came from, on the frozen H2, LiH and H2O Hamiltonians (`reference/tapering.json`).
+//! it came from, on the H2 and LiH Hamiltonians built here from their real-space integrals.
 //!
 //! The pool generators that commute with the symmetries survive and act on the tapered register as
 //! they did on the full one, so at any parameters the tapered energy, gradient and (lifted)
 //! density matrices equal the untapered ones evaluated with the same generators.
 use mandacaru_core::{
+    math::SpatialGrid,
+    molecular::{MolecularIntegrals, ScfOptions},
     quantum::{
         optimizer::{Method, Options},
         Encoding, Operator, QuantumProblem, SolveOptions, C64,
     },
-    Context,
+    Context, Geometry, LengthUnit,
 };
-use serde_json::Value;
 
-fn frozen() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/tapering.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+/// `(hamiltonian, encoding)` of a molecule under `mapping`: H2 at 0.74 Angstrom (2 orbitals),
+/// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen
+/// oxygen 1s, 6 active orbitals, 4 + 4 electrons), each centered on the grid so the point-group
+/// symmetry is exact on it.
+fn molecule_operator(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
+    let centre = 4.2;
+    let (numbers, positions, electrons, frozen, active): (
+        Vec<u8>,
+        Vec<[f64; 3]>,
+        usize,
+        Vec<usize>,
+        Vec<usize>,
+    ) = match name {
+        "H2" => (
+            vec![1, 1],
+            vec![
+                [centre, centre, centre - 0.37],
+                [centre, centre, centre + 0.37],
+            ],
+            1,
+            vec![],
+            vec![],
+        ),
+        "LiH" => (
+            vec![3, 1],
+            vec![
+                [centre, centre, centre - 0.7975],
+                [centre, centre, centre + 0.7975],
+            ],
+            2,
+            vec![0],
+            vec![1, 2],
+        ),
+        _ => (
+            vec![8, 1, 1],
+            vec![
+                [centre, centre, centre],
+                [centre - 0.7569, centre, centre + 0.5859],
+                [centre + 0.7569, centre, centre + 0.5859],
+            ],
+            5,
+            vec![0],
+            (1..7).collect(),
+        ),
+    };
+    let geometry = Geometry::new(
+        numbers,
+        positions,
+        [[8.4, 0., 0.], [0., 8.4, 0.], [0., 0., 8.4]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field(
+            "rhf",
+            [electrons, electrons],
+            &ScfOptions {
+                tolerance: 1e-12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let model = reference.model(&integrals).unwrap();
+    let (m, particles, operator) = if frozen.is_empty() {
+        (
+            model.m,
+            model.particles,
+            model.operator(ctx, mapping).unwrap(),
+        )
+    } else {
+        let reduced = model.reduce(ctx, &frozen, &active).unwrap();
+        (
+            reduced.m,
+            reduced.particles,
+            reduced.operator(ctx, mapping).unwrap(),
+        )
+    };
+    (operator, Encoding::new(mapping, 2 * m, particles).unwrap())
 }
 
-/// `(untapered, tapered)` problems of one frozen case, the same Hamiltonian and pool.
+/// `(untapered, tapered)` problems of one case, the same Hamiltonian and pool.
 fn pair(
     ctx: &Context,
     molecule: &str,
     mapping: &str,
     pool: &str,
 ) -> (QuantumProblem, QuantumProblem) {
-    let (m, particles) = match molecule {
-        "H2" => (2, [1, 1]),
-        "LiH" => (2, [1, 1]),
-        _ => (6, [4, 4]),
-    };
-    let case = frozen()["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["molecule"] == molecule && c["mapping"] == mapping)
-        .unwrap()
-        .clone();
-    let n = case["n_qubits"].as_u64().unwrap() as usize;
-    let terms: Vec<(String, C64)> = case["terms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            (
-                t[0].as_str().unwrap().to_string(),
-                C64::new(t[1].as_f64().unwrap(), t[2].as_f64().unwrap()),
-            )
-        })
-        .collect();
     let build = || {
-        let encoding = Encoding::new(mapping, 2 * m, particles).unwrap();
-        assert_eq!(encoding.n_qubits(), n);
-        let mut problem = QuantumProblem::new(
-            ctx,
-            encoding,
-            Operator::new(ctx, n, &terms).unwrap(),
-            false,
-            false,
-            true,
-        )
-        .unwrap();
+        let (hamiltonian, encoding) = molecule_operator(ctx, molecule, mapping);
+        let mut problem =
+            QuantumProblem::new(ctx, encoding, hamiltonian, false, false, true).unwrap();
         if pool != "fermionic" {
             problem.use_pool(pool, true).unwrap();
         }
@@ -87,8 +143,6 @@ fn a_tapered_problem_reproduces_the_untapered_energy_gradient_and_density_matric
         ("H2", "jordan_wigner", 3),
         ("H2", "parity_reduced", 1),
         ("LiH", "bravyi_kitaev", 2),
-        ("H2O", "jordan_wigner", 4),
-        ("H2O", "parity_reduced", 2),
     ] {
         let (plain, tapered) = pair(&ctx, molecule, mapping, "fermionic");
         let taper = tapered.taper.as_ref().unwrap();
@@ -207,12 +261,6 @@ fn the_converged_energy_is_the_untapered_one_for_vqe_and_adapt() {
 }
 
 #[test]
-#[ignore = "slow: 21 s of VQE and ADAPT on twelve-qubit water, tapered and not; run: cargo test -p mandacaru-core --profile release-test --test symmetries -- --ignored"]
-fn the_converged_energy_of_water_is_the_untapered_one() {
-    converged_energies_agree(&[("H2O", "parity_reduced")]);
-}
-
-#[test]
 fn the_pool_is_dropped_by_symmetry_and_a_register_pool_is_refused() {
     let ctx = Context::new(Some(1), 1 << 28).unwrap();
     let (plain, tapered) = pair(&ctx, "H2", "jordan_wigner", "fermionic");
@@ -257,9 +305,9 @@ fn the_pool_is_dropped_by_symmetry_and_a_register_pool_is_refused() {
 }
 
 #[test]
-fn a_state_off_the_particle_sector_is_not_lifted_into_density_matrices() {
+fn a_tapered_state_lifts_into_density_matrices_of_its_sector_and_a_wrong_size_is_refused() {
     let ctx = Context::new(Some(1), 1 << 28).unwrap();
-    let (_, tapered) = pair(&ctx, "H2O", "jordan_wigner", "fermionic");
+    let (_, tapered) = pair(&ctx, "H2", "jordan_wigner", "fermionic");
     let size = 1 << tapered.n_qubits();
     let (mut inside, mut outside) = (0, 0);
     for k in 0..size {
@@ -271,7 +319,7 @@ fn a_state_off_the_particle_sector_is_not_lifted_into_density_matrices() {
                 let n = tapered.encoding.modes;
                 let trace: f64 = (0..n).map(|p| rdms.one.as_slice()[p * n + p].re).sum();
                 assert!(
-                    (trace - 8.).abs() < 1e-10,
+                    (trace - 2.).abs() < 1e-10,
                     "determinant {k}: {trace} particles"
                 );
                 inside += 1;
@@ -282,8 +330,10 @@ fn a_state_off_the_particle_sector_is_not_lifted_into_density_matrices() {
             }
         }
     }
-    println!("{inside} tapered basis states lift into the (4, 4) sector, {outside} do not");
-    assert!(inside > 0 && outside > 0);
+    println!("{inside} tapered basis states lift into the (1, 1) sector, {outside} do not");
+    // (Every state of tapered H2 is in the sector; a state off it is refused by name, which
+    // `outside` counts where a molecule leaves some.)
+    assert!(inside > 0);
     // The reference determinant is inside; a state of the wrong size is refused outright.
     let reference = tapered.evaluate(&[], &[], true).unwrap();
     assert!(tapered

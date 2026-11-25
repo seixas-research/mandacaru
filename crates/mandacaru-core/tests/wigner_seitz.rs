@@ -1,41 +1,33 @@
 //! Wigner-Seitz minimum-image kernel, voxel self-potential and real-kernel transform
-//! (`math/wigner_seitz.rs`): parity with the frozen pre-port Python numbers in
-//! `test/migration/reference/finite_size/{ws_kernel,voxel,madelung,mpc_n1}.json` and the
-//! independent checks T1-T4.
+//! (`math/wigner_seitz.rs`), against independent checks T1-T4: the voxel self-potential by
+//! Gauss-Legendre quadrature of its faces, the kernel sum by the cube integral and its order
+//! two, the cube and sphere transforms by independent quadratures, the Madelung constants by
+//! an independent Ewald sum and the literature Wigner-Seitz values, and the `N = 1` Gaussian
+//! gate.
 //!
-//! Not checked here (stated, not hidden): the full `ws_kernel.npz` arrays and their sha256 are
-//! checked by `test/migration/freeze_finite_size.py verify --full` (the npz is deflated, and a
-//! reader would be a new dependency); this file compares the digest (sum, min, max), 16 flat
-//! samples and 14 node values of every frozen kernel. Non-cubic Wigner-Seitz cells have no
-//! independent `f~(Q)` for `Q != 0` in Rust; their `Q = 0` reference is the frozen Voronoi polyhedron.
+//! Non-cubic Wigner-Seitz cells have no independent `f~(Q)` for `Q != 0` in Rust; their kernel
+//! sums are checked for the order-two convergence of successive grids.
 use mandacaru_core::math::radial::gauss_legendre;
 use mandacaru_core::math::wigner_seitz::{
-    asymmetry, minimum_image_kernel, minimum_image_radius, voxel_self_potential, wigner_seitz,
-    RealKernel, CUBE_CONSTANT,
+    asymmetry, minimum_image_kernel, voxel_self_potential, wigner_seitz, RealKernel, CUBE_CONSTANT,
 };
 use mandacaru_core::math::SpatialGrid;
 use mandacaru_core::{periodic::ewald::Ewald, Context, Error};
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64 as C64;
-use serde_json::Value;
 use std::f64::consts::PI;
 
-fn load(name: &str) -> Value {
-    let path = format!(
-        "{}/../../test/migration/reference/finite_size/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+/// The step of a simple cubic grid of `n` points over a box of side `l` (row major).
+fn sc_step(l: f64, n: usize) -> [f64; 9] {
+    let h = l / n as f64;
+    [h, 0., 0., 0., h, 0., 0., 0., h]
 }
-fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap()
-}
-fn arr(v: &Value) -> Vec<f64> {
-    v.as_array().unwrap().iter().map(num).collect()
-}
-fn matrix(v: &Value) -> [f64; 9] {
-    let rows: Vec<Vec<f64>> = v.as_array().unwrap().iter().map(arr).collect();
-    std::array::from_fn(|k| rows[k / 3][k % 3])
+/// The step of a triclinic grid of `n` points per axis over a cell of lattice vectors
+/// `(L, 0, 0)`, `(0.3 L, 0.9 L, 0)` and `(0.2 L, 0.1 L, 0.8 L)`: the columns of the (row major)
+/// matrix are the steps of the three axes.
+fn triclinic_step(l: f64, n: usize) -> [f64; 9] {
+    let h = l / n as f64;
+    [h, 0.3 * h, 0.2 * h, 0., 0.9 * h, 0.1 * h, 0., 0., 0.8 * h]
 }
 fn rel(got: f64, want: f64) -> f64 {
     (got - want).abs() / want.abs().max(1e-300)
@@ -52,14 +44,28 @@ fn richardson(coarse: f64, fine: f64) -> f64 {
 }
 
 #[test]
-fn voxel_self_potential_matches_the_freeze_the_cube_and_an_independent_quadrature() {
-    let frozen = load("voxel");
+fn voxel_self_potential_matches_the_cube_and_an_independent_quadrature() {
     let nodes = gauss_legendre(64).unwrap();
-    let (mut vs_frozen, mut vs_faces, mut vs_cube) = (0_f64, 0_f64, 0_f64);
-    for (name, case) in frozen["cases"].as_object().unwrap() {
-        let step = Matrix3::from_row_slice(&matrix(&case["step"]));
+    let (mut vs_faces, mut vs_cube) = (0_f64, 0_f64);
+    let cases: [(&str, [f64; 9], Option<f64>); 6] = [
+        (
+            "unit cube",
+            [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            Some(CUBE_CONSTANT),
+        ),
+        (
+            "half cube",
+            [0.5, 0., 0., 0., 0.5, 0., 0., 0., 0.5],
+            Some(CUBE_CONSTANT * 0.25),
+        ),
+        ("box", [1., 0., 0., 0., 1.5, 0., 0., 0., 2.], None),
+        ("triclinic", triclinic_step(1., 1), None),
+        ("sheared", [1., 0.5, 0., 0., 1., 0.5, 0.5, 0., 1.], None),
+        ("fine triclinic", triclinic_step(12., 48), None),
+    ];
+    for (name, matrix, analytic_cube) in cases {
+        let step = Matrix3::from_row_slice(&matrix);
         let value = voxel_self_potential(&step).unwrap();
-        vs_frozen = vs_frozen.max(rel(value, num(&case["value"])));
         // Independent: the same divergence-theorem faces, smooth Gauss-Legendre in place of
         // the closed-form triangles.
         let corner = |s: [usize; 3]| step * Vector3::from_fn(|i, _| s[i] as f64 - 0.5);
@@ -87,18 +93,16 @@ fn voxel_self_potential_matches_the_freeze_the_cube_and_an_independent_quadratur
             }
         }
         vs_faces = vs_faces.max(rel(value, faces));
-        if let Some(cube) = case.get("analytic_cube") {
-            vs_cube = vs_cube.max(rel(value, num(cube)));
+        if let Some(cube) = analytic_cube {
+            vs_cube = vs_cube.max(rel(value, cube));
         }
         assert!(
             rel(value, faces) < 1e-14,
             "{name}: {value:e} vs faces {faces:e}"
         );
     }
-    println!(
-        "voxel: vs frozen {vs_frozen:.2e}, vs 64x64 GL faces {vs_faces:.2e}, vs analytic cube {vs_cube:.2e}"
-    );
-    assert!(vs_frozen < 2e-15 && vs_cube < 1e-15);
+    println!("voxel: vs 64x64 GL faces {vs_faces:.2e}, vs analytic cube {vs_cube:.2e}");
+    assert!(vs_cube < 1e-15);
     let cube = voxel_self_potential(&Matrix3::identity()).unwrap();
     assert!(rel(cube, CUBE_CONSTANT) < 1e-15);
     let closed = 3. * (2. + 3f64.sqrt()).ln() - PI / 2.;
@@ -108,113 +112,102 @@ fn voxel_self_potential_matches_the_freeze_the_cube_and_an_independent_quadratur
 }
 
 #[test]
-fn kernels_reproduce_the_frozen_samples_digest_and_symmetry() {
-    let frozen = load("ws_kernel");
+fn kernels_are_the_inverse_distance_symmetric_and_the_voxel_average_at_the_origin() {
     let ctx = ctx();
-    let (mut worst_node, mut worst_digest, mut worst_sum, mut worst_asym) =
-        (0_f64, 0_f64, 0_f64, 0_f64);
-    for (name, rec) in frozen["kernels"].as_object().unwrap() {
-        let n = rec["n"].as_u64().unwrap() as usize;
-        let g = grid(n, matrix(&rec["step"]));
+    let (mut worst_node, mut worst_origin, mut worst_asym) = (0_f64, 0_f64, 0_f64);
+    for (name, step, n) in [
+        ("sc_L12.0_n24", sc_step(12., 24), 24usize),
+        ("triclinic_L12.0_n24", triclinic_step(12., 24), 24),
+    ] {
+        let g = grid(n, step);
         let kernel = minimum_image_kernel(&ctx, &g, 2).unwrap();
         let k = kernel.as_slice();
-        for (index, value) in rec["node_index"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(arr(&rec["node_value"]))
-        {
-            let [i, j, l] = [0, 1, 2].map(|a| index[a].as_u64().unwrap() as usize);
-            worst_node = worst_node.max(rel(k[(i * n + j) * n + l], value));
-        }
-        let samples = &rec["digest"]["samples"];
-        for (index, value) in samples["index"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(arr(&samples["value"]))
-        {
-            worst_node = worst_node.max(rel(k[index.as_u64().unwrap() as usize], value));
-        }
-        let digest = &rec["digest"];
-        let sum: f64 = k.iter().sum();
-        worst_digest = worst_digest
-            .max(rel(sum, num(&digest["sum"])))
-            .max(rel(
-                k.iter().copied().fold(0., f64::max),
-                num(&digest["max"]),
-            ))
-            .max(rel(
-                k.iter().copied().fold(f64::INFINITY, f64::min),
-                num(&digest["min"]),
-            ));
         let dv = g.index.dv();
-        worst_sum = worst_sum
-            .max(rel(sum * dv, num(&rec["sum_times_dV"])))
-            .max(rel(k[0], num(&rec["K000"])))
-            .max(rel(minimum_image_radius(k), num(&rec["min_image_radius"])));
-        // Every node is covered: the "enclosed volume" is the cell volume (trivially).
+        // The d = 0 node is the voxel average.
+        let selfpot = voxel_self_potential(&Matrix3::from_row_slice(&step)).unwrap();
+        worst_origin = worst_origin.max(rel(k[0], selfpot / dv));
+        // A node a few steps away holds the point value 1 / |r| of its minimum image.
+        let s = Matrix3::from_row_slice(&step);
+        for node in [[3, 0, 0], [0, 3, 1], [2, 2, 2]] {
+            let r = s * Vector3::from_fn(|i, _| node[i] as f64);
+            worst_node =
+                worst_node.max(rel(k[(node[0] * n + node[1]) * n + node[2]], 1. / r.norm()));
+        }
+        // Every node is covered and the kernel is even to rounding, not exactly.
         assert!(k.iter().all(|&v| v > 0.), "{name}");
-        assert!((k.len() as f64 * dv - num(&rec["volume"])).abs() < 1e-9 * num(&rec["volume"]));
-        // Even to rounding, not exactly: the triclinic cell has 2.8e-17 asymmetric nodes.
         let asym = asymmetry(k, [n; 3]).unwrap();
         worst_asym = worst_asym.max(asym);
-        assert!(
-            asym < 1e-15 && (asym - num(&rec["asymmetry_max"])).abs() < 1e-15,
-            "{name}: {asym:e}"
-        );
+        assert!(asym < 1e-15, "{name}: {asym:e}");
+        if name.starts_with("sc") {
+            // The cubic grid has the cubic symmetry, to the same rounding.
+            for (i, j, l) in [(1, 2, 3), (4, 0, 5), (7, 7, 2)] {
+                let a = k[(i * n + j) * n + l];
+                for b in [
+                    k[(j * n + i) * n + l],
+                    k[(l * n + j) * n + i],
+                    k[(i * n + l) * n + j],
+                ] {
+                    assert!(rel(a, b) < 1e-14, "{name}: {a} against {b}");
+                }
+            }
+        }
     }
     println!(
-        "kernels: node/sample {worst_node:.2e}, digest sum/max/min {worst_digest:.2e}, sum*dV/K000/radius {worst_sum:.2e}, asymmetry {worst_asym:.2e}"
+        "kernels: node {worst_node:.2e}, origin {worst_origin:.2e}, asymmetry {worst_asym:.2e}"
     );
-    assert!(worst_node < 1e-13 && worst_digest < 1e-12 && worst_sum < 1e-12);
+    assert!(worst_origin < 1e-12 && worst_node < 1e-12);
     assert_eq!(ctx.memory_used(), 0);
 }
 
 #[test]
 fn kernel_sum_converges_to_the_cell_integral_with_order_two() {
-    let frozen = load("ws_kernel");
     let ctx = ctx();
-    let cube = num(&frozen["cube_constant"]);
-    assert!((cube - CUBE_CONSTANT).abs() < 1e-15);
-    // (lattice, L) -> sums times dV at n = 12, 24, 48, (96) and the cell integral.
+    let cube = CUBE_CONSTANT;
+    // (lattice, L) -> sums times dV at n = 12, 24, 48, (96) and the cell integral. The cubic
+    // cell integral of 1 / r is the cube constant times L^2; the triclinic cell has no
+    // independent one, so its successive differences stand in.
     let mut groups: std::collections::BTreeMap<String, Vec<(usize, f64, f64)>> = Default::default();
-    for (name, rec) in frozen["kernels"].as_object().unwrap() {
-        let n = rec["n"].as_u64().unwrap() as usize;
-        let g = grid(n, matrix(&rec["step"]));
-        let kernel = minimum_image_kernel(&ctx, &g, 2).unwrap();
-        let sum = kernel.as_slice().iter().sum::<f64>() * g.index.dv();
-        let key = name.rsplit_once("_n").unwrap().0.to_string();
-        groups
-            .entry(key)
-            .or_default()
-            .push((n, sum, num(&rec["reference"])));
+    for (name, ns) in [
+        ("sc_L12.0", vec![12, 24, 48, 96]),
+        ("triclinic_L12.0", vec![12, 24, 48]),
+    ] {
+        for n in ns {
+            let step = if name.starts_with("sc") {
+                sc_step(12., n)
+            } else {
+                triclinic_step(12., n)
+            };
+            let g = grid(n, step);
+            let kernel = minimum_image_kernel(&ctx, &g, 2).unwrap();
+            let sum = kernel.as_slice().iter().sum::<f64>() * g.index.dv();
+            let reference = if name.starts_with("sc") {
+                cube * 144.
+            } else {
+                0.
+            };
+            groups
+                .entry(name.to_string())
+                .or_default()
+                .push((n, sum, reference));
+        }
     }
+    let triclinic = &groups["triclinic_L12.0"];
+    let steps = [
+        triclinic[1].1 - triclinic[0].1,
+        triclinic[2].1 - triclinic[1].1,
+    ];
+    assert!(
+        (steps[0] / steps[1] - 4.).abs() < 0.3,
+        "triclinic: successive differences {steps:?} do not fall by four"
+    );
+    groups.remove("triclinic_L12.0");
     let mut worst_order = 0_f64;
     for (key, rows) in &mut groups {
         rows.sort_by_key(|r| r.0);
         let errors: Vec<f64> = rows.iter().map(|r| r.1 - r.2).collect();
-        if key.starts_with("sc_") {
-            let l: f64 = key.rsplit_once('L').unwrap().1.parse().unwrap();
-            assert!(
-                rel(rows[0].2, cube * l * l) < 1e-15,
-                "{key}: reference is the cube integral"
-            );
-        }
-        let key_r = if rows.len() == 4 {
-            "richardson_with_96"
-        } else {
-            "richardson"
-        };
-        let frozen_orders =
-            arr(&frozen[key_r][key.as_str()]["observed_order_between_consecutive_n"]);
-        for (w, frozen_order) in errors.windows(2).zip(frozen_orders) {
+        for w in errors.windows(2) {
             let order = (w[0] / w[1]).log2();
             worst_order = worst_order.max((order - 2.).abs());
-            assert!(
-                (order - frozen_order).abs() < 1e-6,
-                "{key}: order {order} vs frozen {frozen_order}"
-            );
             assert!((order - 2.).abs() < 5e-2, "{key}: order {order}");
         }
         // T4(a): f~(0) = int_cube 1/r. The first Richardson stage leaves an h^4 term (its
@@ -240,15 +233,15 @@ fn kernel_sum_converges_to_the_cell_integral_with_order_two() {
                 errors[3]
             );
         }
-        // Richardson: the frozen extrapolated error (absolute) is reproduced.
-        let want = arr(&frozen[key_r][key.as_str()]["extrapolated_error"]);
-        for (i, w) in want.iter().enumerate() {
-            let got = richardson(rows[i].1, rows[i + 1].1) - rows[0].2;
-            assert!(
-                (got - w).abs() < 1e-6 * w.abs() + 1e-9,
-                "{key}: {got:e} vs {w:e}"
-            );
-        }
+        // Richardson removes the h^2 term: the extrapolated error of the two finest grids is far
+        // below the raw one of the finer.
+        let last = rows.len() - 1;
+        let got = richardson(rows[last - 1].1, rows[last].1) - rows[0].2;
+        assert!(
+            got.abs() < 0.1 * errors[last].abs(),
+            "{key}: Richardson {got:e} against raw {:e}",
+            errors[last]
+        );
     }
     println!(
         "order two: worst |order - 2| over {} groups = {worst_order:.2e}",
@@ -259,12 +252,7 @@ fn kernel_sum_converges_to_the_cell_integral_with_order_two() {
 #[test]
 fn a_wider_search_changes_nothing_and_bad_input_raises() {
     let ctx = ctx();
-    let frozen = load("ws_kernel");
-    let rec = &frozen["kernels"]["triclinic_L12.0_n12"];
-    let g = grid(
-        24,
-        matrix(&frozen["kernels"]["triclinic_L12.0_n24"]["step"]),
-    );
+    let g = grid(24, triclinic_step(12., 24));
     let two = minimum_image_kernel(&ctx, &g, 2).unwrap();
     let three = minimum_image_kernel(&ctx, &g, 3).unwrap();
     let one = minimum_image_kernel(&ctx, &g, 1).unwrap();
@@ -277,7 +265,7 @@ fn a_wider_search_changes_nothing_and_bad_input_raises() {
         .count();
     println!("triclinic n=24: shells 1 vs 2 differ at {changed} nodes; shells 2 vs 3 differ at 0");
     drop((one, two, three));
-    let open = SpatialGrid::new([4; 3], [0.; 3], matrix(&rec["step"]), false).unwrap();
+    let open = SpatialGrid::new([4; 3], [0.; 3], triclinic_step(12., 12), false).unwrap();
     assert!(matches!(
         minimum_image_kernel(&ctx, &open, 2),
         Err(Error::Invalid(_))
@@ -286,7 +274,7 @@ fn a_wider_search_changes_nothing_and_bad_input_raises() {
         minimum_image_kernel(&ctx, &g, 0).is_err() && minimum_image_kernel(&ctx, &g, 5).is_err()
     );
     let tiny = Context::new(Some(1), 1 << 16).unwrap();
-    let big = grid(48, matrix(&frozen["kernels"]["sc_L12.0_n48"]["step"]));
+    let big = grid(48, sc_step(12., 48));
     assert!(matches!(
         minimum_image_kernel(&tiny, &big, 2),
         Err(Error::Budget { .. })
@@ -300,10 +288,9 @@ fn a_wider_search_changes_nothing_and_bad_input_raises() {
 
 #[test]
 fn memory_is_reserved_from_the_context_and_bounded() {
-    let frozen = load("ws_kernel");
     let ctx = ctx();
     let n = 48;
-    let g = grid(n, matrix(&frozen["kernels"]["sc_L12.0_n48"]["step"]));
+    let g = grid(n, sc_step(12., n));
     let points = n * n * n;
     let solver = wigner_seitz(&ctx, &g, 2).unwrap();
     let resident = ctx.memory_used();
@@ -489,16 +476,12 @@ fn cube_transform(l: f64, q: [f64; 3]) -> f64 {
 #[test]
 fn cube_transform_at_the_reciprocal_nodes_converges_to_the_independent_quadrature() {
     let ctx = ctx();
-    let frozen = load("ws_kernel");
     let l = 12.;
     assert!(rel(cube_transform(l, [0.; 3]), CUBE_CONSTANT * l * l) < 1e-14);
     let modes = [[1, 0, 0], [1, 1, 0], [1, 1, 1], [2, 1, 0], [3, 0, 0]];
     let mut errors = vec![];
     for n in [24, 48, 96] {
-        let g = grid(
-            n,
-            matrix(&frozen["kernels"][format!("sc_L12.0_n{n}")]["step"]),
-        );
+        let g = grid(n, sc_step(l, n));
         let solver = wigner_seitz(&ctx, &g, 2).unwrap();
         errors.push(modes.map(|m| {
             let q = m.map(|c| 2. * PI * c as f64 / l);
@@ -527,14 +510,10 @@ fn cube_transform_at_the_reciprocal_nodes_converges_to_the_independent_quadratur
 #[test]
 fn a_sphere_truncated_kernel_goes_through_the_same_transform() {
     let ctx = ctx();
-    let frozen = load("ws_kernel");
     let (l, radius) = (12., 4.2);
     let mut report = vec![];
     for n in [24, 48, 96] {
-        let g = grid(
-            n,
-            matrix(&frozen["kernels"][format!("sc_L12.0_n{n}")]["step"]),
-        );
+        let g = grid(n, sc_step(l, n));
         let mut kernel = minimum_image_kernel(&ctx, &g, 2).unwrap();
         for k in kernel.as_mut_slice().iter_mut().skip(1) {
             if 1. / *k > radius {
@@ -597,12 +576,21 @@ fn madelung(rows: [f64; 9], eta: f64) -> f64 {
 }
 
 #[test]
-fn madelung_constants_agree_with_the_freeze_an_independent_ewald_and_the_native_ewald() {
-    let frozen = load("madelung");
+fn madelung_constants_agree_with_an_independent_ewald_the_native_ewald_and_the_literature() {
     let ctx = ctx();
-    for name in ["sc", "fcc", "bcc", "hex"] {
-        let entry = &frozen[name];
-        let cell = matrix(&entry["cell"]);
+    // Primitive cells (rows are the lattice vectors): simple cubic, fcc and bcc of lattice
+    // constant one, and hexagonal with c / a = 1.633.
+    let cells: [(&str, [f64; 9]); 4] = [
+        ("sc", [1., 0., 0., 0., 1., 0., 0., 0., 1.]),
+        ("fcc", [0., 0.5, 0.5, 0.5, 0., 0.5, 0.5, 0.5, 0.]),
+        ("bcc", [-0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, -0.5]),
+        (
+            "hex",
+            [1., 0., 0., -0.5, 0.75_f64.sqrt(), 0., 0., 0., 1.633],
+        ),
+    ];
+    let mut by_name = std::collections::BTreeMap::new();
+    for (name, cell) in cells {
         let (v2, v3) = (madelung(cell, 2.), madelung(cell, 3.));
         let native = 2.
             * Ewald::new(&ctx, &[[0.; 3]], &[1.], cell, 1e-14, None)
@@ -610,32 +598,27 @@ fn madelung_constants_agree_with_the_freeze_an_independent_ewald_and_the_native_
                 .evaluate(&ctx)
                 .unwrap()
                 .energy;
-        let rws = (3. * entry["volume"].as_f64().unwrap() / (4. * PI)).cbrt();
+        let volume = Matrix3::from_row_slice(&cell).determinant().abs();
+        let rws = (3. * volume / (4. * PI)).cbrt();
         println!(
-            "{name}: v_M {v2:.15} (eta spread {:.1e}, vs freeze {:.1e}, native {:.1e}), v_M r_WS {:.10}",
-            (v2 - v3).abs(), (v2 - num(&entry["vM_eta2"])).abs(), (native - v2).abs(), v2 * rws
+            "{name}: v_M {v2:.15} (eta spread {:.1e}, native {:.1e}), v_M r_WS {:.10}",
+            (v2 - v3).abs(),
+            (native - v2).abs(),
+            v2 * rws
         );
         assert!((v2 - v3).abs() < 1e-13, "{name}: eta spread");
-        assert!(
-            (v2 - num(&entry["vM_eta2"])).abs() < 1e-13,
-            "{name}: freeze"
-        );
         assert!((native - v2).abs() < 1e-9, "{name}: native Ewald");
-        assert!((v2 * rws - num(&entry["vM_times_rws_eta2"])).abs() < 1e-13);
+        by_name.insert(name, v2 * rws);
     }
-    let sc = madelung(matrix(&frozen["sc"]["cell"]), 2.);
-    assert!((sc + 2.837297479).abs() < 1e-9, "sc L v_M = {sc}");
+    // The simple-cubic Madelung constant of a unit lattice, and the Wigner-Seitz values of the
+    // literature.
+    assert!((madelung(cells[0].1, 2.) + 2.837297479).abs() < 1e-9);
     for (name, want) in [
         ("sc", -1.7601188842),
         ("fcc", -1.7917472304),
         ("bcc", -1.7918585114),
     ] {
-        let entry = &frozen[name];
-        let rws = (3. * entry["volume"].as_f64().unwrap() / (4. * PI)).cbrt();
-        assert!(
-            (madelung(matrix(&entry["cell"]), 2.) * rws - want).abs() < 1e-9,
-            "{name}"
-        );
+        assert!((by_name[name] - want).abs() < 1e-9, "{name}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -676,30 +659,31 @@ fn pair_integral(ctx: &Context, l: f64, n: usize, s: f64) -> f64 {
 /// gate is on Richardson only.
 #[test]
 fn the_n1_gaussian_gate_is_met_by_richardson_and_failed_by_the_raw_kernel() {
-    let frozen = load("mpc_n1");
     let ctx = ctx();
+    let s = 1.;
     for l in [10., 14., 18.] {
-        let mut corrected = vec![];
-        for n in [32, 48, 96] {
-            let rec = &frozen["cases"][format!("L{l:?}_s1.0_n{n}")];
-            let jf = pair_integral(&ctx, l, n, 1.);
-            assert!(
-                rel(jf, num(&rec["Jf"])) < 1e-12,
-                "L={l} n={n}: Jf {jf:e} vs {:e}",
-                num(&rec["Jf"])
-            );
-            corrected.push(0.5 * (num(&rec["JE"]) - jf) - 0.5 * num(&rec["vM"]));
-            if n == 48 {
-                assert!(rel(corrected[1], num(&rec["corrected_by_formula"])) < 1e-9);
+        // J_E: the periodic Coulomb energy of the unit Gaussian over a neutralizing background,
+        // (4 pi / Omega) sum_{G != 0} exp(-G^2 s^2) / G^2; v_M: the independent Ewald constant.
+        let mut je = 0.;
+        for i in -12i32..=12 {
+            for j in -12i32..=12 {
+                for k in -12i32..=12 {
+                    if (i, j, k) != (0, 0, 0) {
+                        let g2 = (2. * PI / l).powi(2) * f64::from(i * i + j * j + k * k);
+                        je += (-g2 * s * s).exp() / g2;
+                    }
+                }
             }
         }
-        let signal = 2. * PI / (l * l * l);
-        assert!(
-            rel(
-                signal,
-                num(&frozen["cases"][format!("L{l:?}_s1.0_n48")]["corrected_expected"])
-            ) < 1e-14
-        );
+        je *= 4. * PI / (l * l * l);
+        // v_M scales as 1 / L: the unit cell is where the Ewald sum is converged at eta = 2.
+        let v_m = madelung([1., 0., 0., 0., 1., 0., 0., 0., 1.], 2.) / l;
+        let mut corrected = vec![];
+        for n in [32, 48, 96] {
+            let jf = pair_integral(&ctx, l, n, s);
+            corrected.push(0.5 * (je - jf) - 0.5 * v_m);
+        }
+        let signal = 2. * PI * s * s / (l * l * l);
         let raw = (corrected[1] - signal).abs() / signal;
         let rich = (richardson(corrected[1], corrected[2]) - signal).abs() / signal;
         let rich_coarse = (richardson(corrected[0], corrected[1]) - signal).abs() / signal;

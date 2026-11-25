@@ -12,26 +12,21 @@ use mandacaru_core::{
     Context,
 };
 mod setup_support;
-use serde_json::{json, Value};
-use setup_support::{library_of, sites};
 
 fn gamma_hybrid(ctx: &Context) -> Crystal {
-    hybrid(ctx, "si_crystal.json")
+    hybrid(ctx, false)
 }
 
-/// The fixture as a hybrid on its first k-point alone (Gamma is a whole mesh).
-fn hybrid(ctx: &Context, fixture: &str) -> Crystal {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5")
-        .join(fixture);
-    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    value["functional"] = json!("hse06");
-    value["sites"] = sites(&value, library_of(fixture));
-    let mut gamma = value["kpoints"][0].clone();
-    gamma["weight"] = json!(1.0);
-    value["kpoints"] = json!([gamma]);
-    value["permutations"] = json!([]);
-    Crystal::from_json(ctx, &value.to_string()).unwrap()
+/// Silicon (the Rust setup, SZ, a 10^3 grid) as an HSE06 hybrid on the Gamma point alone, which is
+/// a whole mesh; `spinor` takes the `pbe-fr` datasets and the spinor SCF.
+fn hybrid(ctx: &Context, spinor: bool) -> Crystal {
+    let mut spec = setup_support::silicon();
+    spec.library = if spinor { "pbe-fr" } else { "pbe-sr" };
+    spec.spinor = spinor;
+    spec.functional = "hse06";
+    spec.mesh = [1, 1, 1];
+    spec.reduce = false;
+    spec.crystal(ctx)
 }
 
 fn context(threads: usize) -> Context {
@@ -189,7 +184,7 @@ fn the_scf_eigenvalues_are_the_bands_of_the_converged_density_and_the_energy_doe
 #[test]
 fn a_spinor_hybrid_mixes_a_two_component_exchange_operator() {
     let ctx = context(1);
-    let crystal = hybrid(&ctx, "si_so.json");
+    let crystal = hybrid(&ctx, true);
     assert!(crystal.spinor);
     // The operator is 2m x 2m: the spin blocks of the basis, one per k-point.
     assert_eq!(exchange_state::dimension(&crystal), 2 * crystal.m);

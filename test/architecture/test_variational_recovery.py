@@ -1,7 +1,6 @@
 """Independent state/gradient and checkpoint checks for restored algorithms."""
 
 import json
-from pathlib import Path
 
 from ase import Atoms
 import numpy as np
@@ -152,16 +151,16 @@ def test_deflation_reports_bare_levels_and_orthogonal_states(reference):
 @pytest.mark.parametrize(
     "method", ["SLSQP", "BFGS", "L-BFGS", "CG", "COBYLA", "Nelder-Mead", "SPSA"]
 )
-def test_named_optimizers_execute_the_same_quantum_problem(method):
-    path = Path(__file__).parents[1] / "migration/reference/h2_hamiltonian.json"
+def test_named_optimizers_execute_the_same_quantum_problem(method, h2_hamiltonian):
     with Mandacaru(
         method="vqe",
-        load_hamiltonian=path,
+        load_hamiltonian=h2_hamiltonian.path,
         optimizer={"method": method, "maxiter": 1000, "tol": 1e-10},
         parallelization={"threads": 1},
     ) as calc:
         result = calc.run()
+        # every optimizer reaches the energy of the run that wrote the file
         assert result.energy_hartree == pytest.approx(
-            -0.9507746213870719, abs=1e-6 if method == "SPSA" else 1e-8
+            h2_hamiltonian.energy_hartree, abs=1e-6 if method == "SPSA" else 1e-8
         )
         assert result.num_evaluations > 0

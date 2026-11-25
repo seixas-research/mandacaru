@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -24,9 +23,6 @@ from mandacaru.pseudopotentials.io import (DEFAULT_FORMAT, FILE_EXTENSIONS,
                                      library_elements, library_file,
                                      load_pseudopotential, resolve_format,
                                      save_pseudopotential)
-
-
-PARQUET_REFERENCE = Path(__file__).parents[1] / "migration/reference/parquet"
 
 
 @pytest.fixture(scope="module")
@@ -213,10 +209,13 @@ class TestNativeParquet:
         save_pseudopotential(silicon, tmp_path / "si.parquet")
         assert [entry.name for entry in tmp_path.iterdir()] == ["si.parquet"]
 
-    def test_a_hamiltonian_file_is_not_a_pseudopotential(self):
+    def test_a_hamiltonian_file_is_not_a_pseudopotential(self, tmp_path):
+        from mandacaru.core import PauliSum
+        from mandacaru.core.serialization import save_hamiltonian
+
+        path = save_hamiltonian(tmp_path / "h.parquet", PauliSum({"IZ": 0.5}))
         with pytest.raises(ValueError, match="not a Mandacaru pseudopotential"):
-            load_pseudopotential(PARQUET_REFERENCE / "negative"
-                                 / "hamiltonian_no_kv.parquet")
+            load_pseudopotential(path)
 
     def test_a_truncated_file_raises(self, silicon, tmp_path):
         path = save_pseudopotential(silicon, tmp_path / "si.parquet")

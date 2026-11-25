@@ -1,7 +1,7 @@
-//! Shared by the `strain_*` tests: the Si, Al2 and (non-symmetric, skew) LiH cells of the
-//! `periodic_gradients` freeze as the plain inputs of `periodic::setup` (grid, atoms, channels,
-//! lattice, width, radial tables), read from the manifest and the snapshot WITHOUT loading a
-//! crystal; the strain map every oracle applies; and the central differences.
+//! Shared by the `strain_*` tests: the Si, Al2 and (non-symmetric, skew) LiH cells as the plain
+//! inputs of `periodic::setup` (grid, atoms, channels, lattice, width, radial tables), taken from
+//! the setup the test builds WITHOUT solving a crystal; the strain map every oracle applies; and
+//! the central differences.
 //!
 //! One strain map for every input: `x -> (1 + eps) x` on the lattice, the atoms, the grid step
 //! and the grid origin (the node counts, the width, the shape tables and the lattice operations
@@ -10,9 +10,11 @@
 
 pub mod pinned;
 
+#[path = "../setup_gradients_support/mod.rs"]
+mod cases;
+
 use mandacaru_core::{
     math::{reciprocal, SpatialGrid},
-    paw::record::PawDataset,
     periodic::setup::{
         fields::core_table,
         shapes::{Atom, Channel, Sites},
@@ -22,7 +24,6 @@ use mandacaru_core::{
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
 use serde_json::Value;
-use std::path::PathBuf;
 
 pub type Eps = [[f64; 3]; 3];
 
@@ -64,11 +65,6 @@ pub struct Cell {
     pub tables: Vec<Table>,
 }
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/periodic_gradients")
-}
-
 fn rebuild(grid: &SpatialGrid, map: &Matrix3<f64>) -> SpatialGrid {
     let step = map * grid.step;
     let mut values = [0.; 9];
@@ -80,65 +76,28 @@ fn rebuild(grid: &SpatialGrid, map: &Matrix3<f64>) -> SpatialGrid {
 }
 
 impl Cell {
+    /// The cell `name` (`si`, `al2` or `lih`, see `setup_gradients_support::Case`) as the setup
+    /// builds it.
     pub fn load(ctx: &Context, name: &'static str) -> Self {
-        let read = |file: String| -> Value {
-            let text = std::fs::read_to_string(root().join(&file))
-                .unwrap_or_else(|e| panic!("{file}: {e}"));
-            serde_json::from_str(&text).unwrap()
-        };
-        let manifest = read(format!("{name}.json"));
-        let snapshot = read(format!("{name}.snapshot.json"));
-        let setup = &manifest["setup"];
-        let shape: Vec<usize> = snapshot["grid"]["shape"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_u64().unwrap() as usize)
-            .collect();
-        let origin = reals(&snapshot["grid"]["origin"]);
-        let step: [f64; 9] = reals(&snapshot["grid"]["step"]).try_into().unwrap();
-        let grid = SpatialGrid::new(
-            [shape[0], shape[1], shape[2]],
-            [origin[0], origin[1], origin[2]],
-            step,
-            true,
-        )
-        .unwrap();
-        let lattice = Matrix3::from_row_slice(&reals(&setup["lattice_bohr"]["re"]));
+        let case = cases::Case::load(name);
+        let setup = case.setup(ctx);
+        let (grid, lattice) = (setup.grid.clone(), setup.lattice);
         let cell = grid.step
             * Matrix3::from_diagonal(&Vector3::new(
-                shape[0] as f64,
-                shape[1] as f64,
-                shape[2] as f64,
+                grid.index.shape()[0] as f64,
+                grid.index.shape()[1] as f64,
+                grid.index.shape()[2] as f64,
             ));
         assert!(
             (lattice - cell).norm() < 1e-9 * lattice.norm(),
             "{name}: the lattice is the grid's cell"
         );
-        let paw = std::env::var_os("MANDACARU_PAW_PATH")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .expect("MANDACARU_PAW_PATH is unset: the strain tests read the shipped datasets");
         let mut atoms = Vec::new();
         let mut tables = Vec::new();
-        for (atom, center) in snapshot["sites"]["centers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-        {
-            let center = reals(center);
-            let file = paw.join(setup["datasets"][atom]["file"].as_str().unwrap());
-            assert_eq!(
-                mandacaru_core::paw::digest::dataset_content_sha256(ctx, &file).unwrap(),
-                snapshot["sites"]["datasets"][atom]["content_sha256"]
-                    .as_str()
-                    .unwrap(),
-                "{file:?} is not the dataset the snapshot was built from"
-            );
-            let ds = PawDataset::read(ctx, &file).unwrap();
+        for (atom, center) in setup.centers.iter().enumerate() {
+            let ds = case.dataset(ctx, atom);
             atoms.push(Atom {
-                center: [center[0], center[1], center[2]],
+                center: *center,
                 charge: ds.valence_charge,
                 compensation_radius: ds.compensation_radius,
             });
@@ -154,25 +113,13 @@ impl Cell {
                 core,
             });
         }
-        let channels = snapshot["channel_labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                (
-                    c[0].as_u64().unwrap() as usize,
-                    c[1].as_u64().unwrap() as usize,
-                    c[2].as_i64().unwrap() as i32,
-                )
-            })
-            .collect();
         Self {
             name,
             grid,
             atoms,
-            channels,
+            channels: setup.channels.clone(),
             lattice,
-            sigma: setup["sigma_bohr"].as_f64().unwrap(),
+            sigma: setup.sigma,
             tables,
         }
     }

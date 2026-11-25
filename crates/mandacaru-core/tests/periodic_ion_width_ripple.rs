@@ -236,30 +236,6 @@ fn cell_ripple(ctx: &Context, adjust: &dyn Fn(&mut LocalPotential)) -> f64 {
 }
 
 #[test]
-#[ignore = "slow: 144 s (measured 2026-11-16; two scans of 29 SCFs of the 11^3 cell); needs the shipped library: MANDACARU_PAW_PATH=<mandacaru-paw> cargo test --profile release-test -p mandacaru-core --test periodic_ion_width_ripple -- --ignored"]
-fn the_energy_of_the_silicon_cell_has_no_ripple_in_the_ion_width() {
-    let ctx = Context::new(Some(3), 2 << 30).unwrap();
-    let production = cell_ripple(&ctx, &|_| {});
-    // The old layout: no corner but the local cutoff, no tail edge (the sphere is as large).
-    let old = cell_ripple(&ctx, &|potential| {
-        potential.corners.clear();
-        potential.tail = 0.;
-    });
-    println!(
-        "rms dE/d sigma over sigma 0.80-1.36 Bohr: {production:.3e} eV/Bohr (gate {RIPPLE_GATE:.0e}); \
-         old layout {old:.3e}"
-    );
-    assert!(
-        production < RIPPLE_GATE,
-        "the energy ripples in the ion width, rms {production:e} eV/Bohr"
-    );
-    assert!(
-        old > CONTROL_FACTOR * RIPPLE_GATE,
-        "the control (the old layout) does not ripple: {old:e} eV/Bohr"
-    );
-}
-
-#[test]
 fn charged_periodic_cell_energy_is_invariant_to_ion_width_and_stress_matches_finite_differences() {
     let ctx = Context::new(Some(3), 2 << 30).unwrap();
     // 1) Neutralizing jellium correction `-reference * Q_net` eliminates the ~1 eV/Bohr

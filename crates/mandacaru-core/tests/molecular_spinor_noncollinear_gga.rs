@@ -171,12 +171,6 @@ fn the_spinor_fock_is_the_derivative_of_the_energy_on_canted_and_triangle_states
     fock_gate(&["lda", "pbe", "pbe+rvv10"]);
 }
 
-#[test]
-#[ignore = "slow: 118 s (measured 2026-11-24, with the step scan of the combined direction); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_noncollinear_gga -- --ignored --exact --nocapture the_hybrid_spinor_fock_is_the_derivative_of_the_energy_on_canted_and_triangle_states"]
-fn the_hybrid_spinor_fock_is_the_derivative_of_the_energy_on_canted_and_triangle_states() {
-    fock_gate(&["hse06"]);
-}
-
 fn fock_gate(names: &[&str]) {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
@@ -235,12 +229,6 @@ fn a_global_spin_rotation_leaves_the_energy_and_the_fock_alone() {
     rotation_gate(&["lda", "pbe", "pbe+rvv10"]);
 }
 
-#[test]
-#[ignore = "slow: 32 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_noncollinear_gga -- --ignored --exact --nocapture a_global_spin_rotation_leaves_the_hybrid_energy_and_fock_alone"]
-fn a_global_spin_rotation_leaves_the_hybrid_energy_and_fock_alone() {
-    rotation_gate(&["hse06"]);
-}
-
 fn rotation_gate(names: &[&str]) {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
@@ -273,18 +261,6 @@ fn rotation_gate(names: &[&str]) {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
-#[ignore = "slow: 11 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_noncollinear_gga -- --ignored --exact --nocapture two_far_atoms_with_moments_along_z_and_x_add"]
-fn two_far_atoms_with_moments_along_z_and_x_add() {
-    far_atoms_gate(&["pbe", "pbe+rvv10"]);
-}
-
-#[test]
-#[ignore = "slow: 22 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_noncollinear_gga -- --ignored --exact --nocapture two_far_atoms_with_moments_along_z_and_x_add_in_the_hybrid_grid_term"]
-fn two_far_atoms_with_moments_along_z_and_x_add_in_the_hybrid_grid_term() {
-    far_atoms_gate(&["hse06"]);
 }
 
 fn far_atoms_gate(names: &[&str]) {

@@ -331,10 +331,6 @@ mod hamiltonian_parquet {
     use serde_json::Value;
     use std::collections::BTreeMap;
 
-    fn fixtures() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/migration/reference/parquet")
-    }
-
     fn payload() -> Value {
         json!({
             "format": HAMILTONIAN,
@@ -357,9 +353,13 @@ mod hamiltonian_parquet {
         Document::parse(ctx, &payload.to_string(), HAMILTONIAN).unwrap()
     }
 
-    fn error_of(name: &str) -> String {
+    /// The error of reading `table`, written to a Parquet file, as a Hamiltonian.
+    fn error_of(name: &str, table: &Table) -> String {
         let ctx = context();
-        let error = Document::read(&ctx, &fixtures().join(name), HAMILTONIAN)
+        let dir = Directory::new();
+        let path = dir.0.join(format!("{name}.parquet"));
+        parquet::write_table(&ctx, &path, table, &WriteOptions::default()).unwrap();
+        let error = Document::read(&ctx, &path, HAMILTONIAN)
             .err()
             .unwrap_or_else(|| panic!("{name} should not load"));
         assert_eq!(ctx.memory_used(), 0, "{name}");
@@ -472,16 +472,6 @@ mod hamiltonian_parquet {
                 assert_eq!(back.payload()["num_qubits"], json!(4));
                 assert_eq!(back.payload()["terms"], json!([]));
                 assert_eq!(back.payload(), doc.payload());
-            }
-            // Both foreign writers' empty files keep the width as well
-            // (fastparquet writes no row group, pyarrow writes an empty one).
-            for name in [
-                "hamiltonian/fastparquet_empty.parquet",
-                "hamiltonian/pyarrow_empty.parquet",
-            ] {
-                let back = Document::read(&ctx, &fixtures().join(name), HAMILTONIAN).unwrap();
-                assert_eq!(back.payload()["terms"], json!([]), "{name}");
-                assert!(back.payload()["num_qubits"].as_u64().unwrap() > 0, "{name}");
             }
         }
         assert_eq!(ctx.memory_used(), 0);
@@ -665,95 +655,152 @@ mod hamiltonian_parquet {
         assert_eq!(big.memory_used(), 0);
     }
 
-    // ---- the frozen fixtures through Document::read ----
+    // ---- bad Hamiltonian files through Document::read ----
 
     #[test]
-    fn the_hamiltonian_rules_run_on_the_negative_fixtures() {
-        let expected = [
+    fn the_hamiltonian_rules_run_on_files_that_break_them() {
+        let ctx = context();
+        let with = |kv: &[(&str, &str)]| table(&ctx, &["IIZZ"], &[1.0], &[0.0], kv);
+        let kv =
+            |version: &'static str, qubits: &'static str| -> Vec<(&'static str, &'static str)> {
+                vec![
+                    ("mandacaru.format", HAMILTONIAN),
+                    ("mandacaru.version", version),
+                    ("mandacaru.num_qubits", qubits),
+                ]
+            };
+        let plus = |extra: (&'static str, &'static str)| {
+            let mut all = kv("1", "4");
+            all.push(extra);
+            all
+        };
+        let long = "I".repeat(51);
+        let mut missing_version = kv("1", "4");
+        missing_version.remove(1);
+        let mut missing_qubits = kv("1", "4");
+        missing_qubits.remove(2);
+        let cases: Vec<(&str, Table, &str)> = vec![
             (
-                "hamiltonian_qubits_51",
+                "qubits_51",
+                table(&ctx, &[long.as_str()], &[1.0], &[0.0], &kv("1", "51")),
                 "Pauli-string files support at most 50 qubits",
             ),
-            ("hamiltonian_bad_letter", "invalid Pauli letter"),
             (
-                "hamiltonian_energy_unit_ev",
+                "bad_letter",
+                table(&ctx, &["IIQZ"], &[1.0], &[0.0], &kv("1", "4")),
+                "invalid Pauli letter",
+            ),
+            (
+                "energy_unit_ev",
+                with(&plus(("mandacaru.metadata", "{\"energy_unit\":\"eV\"}"))),
                 "snapshot energies must be in Ha",
             ),
             (
-                "hamiltonian_kv_version_0",
+                "version_0",
+                with(&kv("0", "4")),
                 "unsupported snapshot schema version",
             ),
             (
-                "hamiltonian_kv_version_2",
+                "version_2",
+                with(&kv("2", "4")),
                 "Hamiltonian schema version 2 is the file of a spinor model",
             ),
             (
-                "hamiltonian_kv_unknown_mapping",
+                "unknown_mapping",
+                with(&plus(("mandacaru.mapping", "no_such_mapping"))),
                 "unsupported snapshot mapping",
             ),
             (
-                "hamiltonian_kv_num_qubits_mismatch",
+                "num_qubits_mismatch",
+                with(&{
+                    let mut all = plus(("mandacaru.n_spatial_orbitals", "3"));
+                    all.push(("mandacaru.num_particles", "[1,1]"));
+                    all
+                }),
                 "snapshot qubits disagree with mapping and orbitals",
             ),
             (
-                "hamiltonian_wrong_pauli_length",
+                "wrong_pauli_length",
+                table(&ctx, &["IIZ"], &[1.0], &[0.0], &kv("1", "4")),
                 "Pauli labels must match the register and coefficients must be finite",
             ),
             (
-                "hamiltonian_kv_missing_version",
+                "missing_version",
+                with(&missing_version),
                 "lacks the mandacaru.version entry",
             ),
             (
-                "hamiltonian_kv_missing_num_qubits",
+                "missing_num_qubits",
+                with(&missing_qubits),
                 "lacks the mandacaru.num_qubits entry",
             ),
             (
-                "hamiltonian_kv_metadata_not_json",
+                "metadata_not_json",
+                with(&plus(("mandacaru.metadata", "not json"))),
                 "unreadable mandacaru.metadata entry",
             ),
-            ("hamiltonian_kv_bad_num_particles", "valid particle counts"),
-            ("hamiltonian_nonfinite_inf", "non-finite coefficient"),
-            ("null_in_pauli_pyarrow", "null"),
-            ("null_in_real_pyarrow", "null"),
-            ("null_in_real_fastparquet", "null"),
-            ("nan_in_real_fastparquet", "null"),
+            (
+                "bad_num_particles",
+                with(&{
+                    let mut all = plus(("mandacaru.n_spatial_orbitals", "2"));
+                    all.push(("mandacaru.num_particles", "[9,9]"));
+                    all
+                }),
+                "valid particle counts",
+            ),
+            (
+                "nonfinite_inf",
+                table(&ctx, &["IIZZ"], &[f64::INFINITY], &[0.0], &kv("1", "4")),
+                "non-finite coefficient",
+            ),
         ];
-        for (name, fragment) in expected {
-            let message = error_of(&format!("negative/{name}.parquet"));
+        for (name, table, fragment) in &cases {
+            let message = error_of(name, table);
             assert!(message.contains(fragment), "{name}: {message}");
         }
-        let message = error_of("negative/hamiltonian_missing_imag.parquet");
+        // A missing column names what was found.
+        let mut no_imag = with(&kv("1", "4"));
+        no_imag.columns.pop();
+        let message = error_of("missing_imag", &no_imag);
         assert!(
             message.ends_with("is missing the 'imag' column (found ['pauli', 'real'])"),
             "{message}"
         );
         assert!(message.starts_with('\''), "{message}");
-        for name in [
-            "hamiltonian_no_kv",
-            "hamiltonian_kv_wrong_format",
-            "hamiltonian_kv_missing_format",
+        // A file that does not say it is a Hamiltonian.
+        let wrong_format = with(&[
+            ("mandacaru.format", "something-else"),
+            ("mandacaru.version", "1"),
+            ("mandacaru.num_qubits", "4"),
+        ]);
+        let missing_format = with(&[("mandacaru.version", "1"), ("mandacaru.num_qubits", "4")]);
+        for (name, table) in [
+            ("no_kv", with(&[])),
+            ("wrong_format", wrong_format),
+            ("missing_format", missing_format),
         ] {
-            let message = error_of(&format!("negative/{name}.parquet"));
+            let message = error_of(name, &table);
             assert!(
                 message.contains("is not a Mandacaru qubit-Hamiltonian Parquet file"),
                 "{name}: {message}"
             );
         }
-        // A column of the wrong type, and every other negative fixture, raise.
-        let message = error_of("negative/column_double_pauli.parquet");
+        // A column of the wrong type raises.
+        let mut double_pauli = with(&kv("1", "4"));
+        double_pauli.columns[0].1 = Column::Double(ctx.copy_slice(&[1.0]).unwrap());
+        let message = error_of("column_double_pauli", &double_pauli);
         assert!(message.contains("pauli"), "{message}");
     }
 
     #[test]
     fn a_checkpoint_never_comes_from_a_parquet_file() {
         let ctx = context();
-        let error = Document::read(
-            &ctx,
-            &fixtures().join("hamiltonian/fastparquet_zstd.parquet"),
-            CHECKPOINT,
-        )
-        .err()
-        .unwrap();
+        let dir = Directory::new();
+        let path = dir.0.join("h.parquet");
+        document(&ctx, &payload())
+            .save_parquet(&ctx, &path, Codec::Zstd)
+            .unwrap();
+        let error = Document::read(&ctx, &path, CHECKPOINT).err().unwrap();
         assert!(error
             .to_string()
             .contains("qubit Hamiltonian is stored as Parquet"));
@@ -763,184 +810,31 @@ mod hamiltonian_parquet {
     #[test]
     fn missing_optional_entries_take_their_defaults() {
         let ctx = context();
-        let doc = Document::read(
+        let dir = Directory::new();
+        let path = dir.0.join("required_only.parquet");
+        parquet::write_table(
             &ctx,
-            &fixtures().join("hamiltonian/semantic_kv_defaults_only_required.parquet"),
-            HAMILTONIAN,
+            &path,
+            &table(
+                &ctx,
+                &["IIZZ"],
+                &[1.0],
+                &[0.0],
+                &[
+                    ("mandacaru.format", HAMILTONIAN),
+                    ("mandacaru.version", "1"),
+                    ("mandacaru.num_qubits", "4"),
+                ],
+            ),
+            &WriteOptions::default(),
         )
         .unwrap();
+        let doc = Document::read(&ctx, &path, HAMILTONIAN).unwrap();
         let p = doc.payload();
         assert_eq!(p["mapping"], json!("jordan_wigner"));
         assert!(p["num_particles"].is_null() && p["n_spatial_orbitals"].is_null());
         assert_eq!(p["metadata"], json!({}));
         assert_eq!(p["version"], json!(1));
-    }
-
-    /// Python's `float.hex()` of a finite double.
-    fn python_hex(x: f64) -> String {
-        let bits = x.to_bits();
-        let sign = if bits >> 63 == 1 { "-" } else { "" };
-        let exponent = ((bits >> 52) & 0x7ff) as i64;
-        let mantissa = bits & ((1u64 << 52) - 1);
-        if exponent == 0 && mantissa == 0 {
-            format!("{sign}0x0.0p+0")
-        } else if exponent == 0 {
-            format!("{sign}0x0.{mantissa:013x}p-1022")
-        } else {
-            format!("{sign}0x1.{mantissa:013x}p{:+}", exponent - 1023)
-        }
-    }
-
-    fn sha256_hex(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let mut message = data.to_vec();
-        message.push(0x80);
-        while message.len() % 64 != 56 {
-            message.push(0);
-        }
-        message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-        for block in message.chunks_exact(64) {
-            let mut w = [0u32; 64];
-            for (i, word) in block.chunks_exact(4).enumerate() {
-                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let mut v = h;
-            for i in 0..64 {
-                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
-                let t1 = v[7]
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-                v = [
-                    t1.wrapping_add(s0.wrapping_add(maj)),
-                    v[0],
-                    v[1],
-                    v[2],
-                    v[3].wrapping_add(t1),
-                    v[4],
-                    v[5],
-                    v[6],
-                ];
-            }
-            for (slot, value) in h.iter_mut().zip(v) {
-                *slot = slot.wrapping_add(value);
-            }
-        }
-        h.iter().map(|word| format!("{word:08x}")).collect()
-    }
-
-    /// Terms in the shape the previous reader produced: duplicate labels summed
-    /// in file order, sorted by label, as `(label, real.hex(), imag.hex())`.
-    fn merged_terms(payload: &Value) -> Vec<(String, String, String)> {
-        let mut sums: BTreeMap<String, (f64, f64)> = BTreeMap::new();
-        for term in payload["terms"].as_array().unwrap() {
-            let entry = sums
-                .entry(term[0].as_str().unwrap().to_owned())
-                .or_default();
-            entry.0 += term[1].as_f64().unwrap();
-            entry.1 += term[2].as_f64().unwrap();
-        }
-        sums.into_iter()
-            .map(|(label, (re, im))| (label, python_hex(re), python_hex(im)))
-            .collect()
-    }
-
-    #[test]
-    fn every_frozen_hamiltonian_fixture_matches_the_previous_reader_bit_for_bit() {
-        let frozen: Value =
-            serde_json::from_slice(&fs::read(fixtures().join("old_api_results.json")).unwrap())
-                .unwrap();
-        let mut names: Vec<_> = frozen["fixtures"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        let (mut compared, mut tolerant) = (0, 0);
-        for name in names.iter().filter(|n| n.starts_with("hamiltonian/")) {
-            let results = &frozen["fixtures"][name]["load_hamiltonian"];
-            let ctx = context();
-            let loaded = Document::read(&ctx, &fixtures().join(name), HAMILTONIAN);
-            let expected = ["pyarrow", "fastparquet"]
-                .iter()
-                .map(|engine| &results[*engine])
-                .find(|r| r["ok"] == json!(true));
-            let Some(expected) = expected else {
-                // Neither previous engine could load it (an unannotated binary
-                // column, missing optional entries): this reader is more
-                // tolerant, never different where both load.
-                assert!(loaded.is_ok(), "{name}: {:?}", loaded.err());
-                tolerant += 1;
-                continue;
-            };
-            let expected = &expected["result"];
-            let doc = loaded.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let p = doc.payload();
-            for key in [
-                "num_qubits",
-                "mapping",
-                "num_particles",
-                "n_spatial_orbitals",
-                "metadata",
-            ] {
-                assert_eq!(p[key], expected[key], "{name} {key}");
-            }
-            let terms = merged_terms(p);
-            assert_eq!(
-                terms.len() as u64,
-                expected["n_terms"].as_u64().unwrap(),
-                "{name}"
-            );
-            let lines: Vec<String> = terms
-                .iter()
-                .map(|(label, re, im)| format!("{label} {re} {im}"))
-                .collect();
-            assert_eq!(
-                sha256_hex(lines.join("\n").as_bytes()),
-                expected["terms_sha256"].as_str().unwrap(),
-                "{name}"
-            );
-            if let Some(list) = expected["terms"].as_array() {
-                for (want, got) in list.iter().zip(&terms) {
-                    assert_eq!(want, &json!([got.0, got.1, got.2]), "{name}");
-                }
-            }
-            drop(doc);
-            assert_eq!(ctx.memory_used(), 0, "{name}");
-            compared += 1;
-        }
-        assert!(
-            compared >= 20,
-            "only {compared} fixtures compared ({tolerant} tolerated)"
-        );
     }
 
     // ---- size, scale and budgets ----

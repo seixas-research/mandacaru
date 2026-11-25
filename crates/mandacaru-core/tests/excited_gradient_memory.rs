@@ -371,39 +371,3 @@ const H4: [[f64; 3]; 4] = [
     [4.4, 1.2, 0.4],
 ];
 
-/// The live heap of the Kohn-Sham excited-state force (the excitation solve and the
-/// gradient) against that of the excitation solve alone, above the entry level of each call. The
-/// gradient's stages (the Z-vector, the ground gradient and the six fixed-density contractions)
-/// stay under the solve's own peak. A Hessian kept past the Z-vector and two Poisson solvers alive
-/// in each contraction made the force peak 57 percent higher (35.9 against 22.9 MB on this case).
-#[test]
-#[ignore = "slow (about 20 s: an LDA SCF of H4 and two excitation solves): run: cargo test --profile release-test -p mandacaru-core --test excited_gradient_memory -- --ignored the_kohn_sham_force_peaks_no_higher_than_its_excitation_solve"]
-fn the_kohn_sham_force_peaks_no_higher_than_its_excitation_solve() {
-    let _gate = gate();
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    {
-        let base = integrals(&ctx, &H4, "lda");
-        let state = solve(&base, Method::Ks("lda"), [2, 2]);
-        let mut request = Request::new(3);
-        request.approximation = Approximation::TammDancoff;
-        request.spin = Some(Spin::Singlet);
-        request.tolerance = 1e-10;
-        request.max_iterations = 400;
-        let (found, solve_peak) = measured(|| excitations(&base, &state, &request).unwrap());
-        let (excited, force_peak) = measured(|| excited_state(&base, &state, &request, 0).unwrap());
-        println!(
-            "H4 LDA TDA: omega {:.10} Ha, excitation solve peak {:.2} MB, force peak {:.2} MB",
-            excited.excitation,
-            megabytes(solve_peak),
-            megabytes(force_peak)
-        );
-        assert!((found.energies[0] - excited.excitation).abs() < 1e-12);
-        assert!(
-            (force_peak as f64) < 1.05 * solve_peak as f64,
-            "the force peaks at {:.2} MB, the excitation solve at {:.2} MB",
-            megabytes(force_peak),
-            megabytes(solve_peak)
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}

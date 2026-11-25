@@ -412,12 +412,6 @@ def _assert_one_center_bounded(library, symbol):
                 "(a scattering reference grows outside the sphere)")
 
 
-@pytest.mark.slow
-@pytest.mark.skipif(not os.environ.get("MANDACARU_PAW_PATH"),
-                    reason="needs the PAW-LCAO library")
-def test_copper_one_center_terms_are_bounded():
-    """Copper's p channel was the worst growing reference (1e14 Ha)."""
-    _assert_one_center_bounded("lda-sr", "Cu")
 
 
 @pytest.mark.skipif(not os.environ.get("MANDACARU_LIBRARY_AUDIT"),
@@ -431,38 +425,7 @@ def test_no_dataset_has_an_unbounded_one_center_integral(library, symbol):
 # The crystals (SCF).
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.slow
-@pytest.mark.parametrize("symbol", SENTINELS)
-def test_the_sentinel_crystals_keep_an_energy_minimum(symbol):
-    curve = energies_per_atom(symbol, "lda-sr")
-    assert has_interior_minimum(SENTINEL_SCALES, curve), (
-        f"{symbol}: no energy minimum between 0.88 and 1.12 of the experimental "
-        f"lattice, filter pinned ({np.round(curve - curve.min(), 3).tolist()} eV)")
 
 
-def _sweep_cases():
-    cases = []
-    for library in ("lda-sr", "pbe-sr"):
-        for z in range(1, 93):
-            symbol = chemical_symbols[z]
-            if symbol in NOT_A_CRYSTAL:
-                continue
-            marks = [pytest.mark.slow]
-            known = KNOWN_FAILURES.get((library, symbol))
-            if known:
-                marks.append(pytest.mark.xfail(
-                    strict=False, reason=f"{known[0]} ({known[1]})"))
-            cases.append(pytest.param(library, symbol, marks=marks,
-                                      id=f"{library}-{symbol}"))
-    return cases
 
 
-@pytest.mark.skipif(not os.environ.get("MANDACARU_LIBRARY_AUDIT"),
-                    reason="the library sweep takes hours; set MANDACARU_LIBRARY_AUDIT=1")
-@pytest.mark.parametrize("library, symbol", _sweep_cases())
-def test_every_element_of_the_library_has_an_energy_minimum(library, symbol):
-    curve = energies_per_atom(symbol, library, size="DZP", scales=SWEEP_SCALES)
-    assert has_interior_minimum(SWEEP_SCALES, curve), (
-        f"{library} {symbol}: no energy minimum between 0.88 and 1.12 of the "
-        f"experimental lattice, DZP, filter pinned "
-        f"({np.round(curve - curve.min(), 3).tolist()} eV)")

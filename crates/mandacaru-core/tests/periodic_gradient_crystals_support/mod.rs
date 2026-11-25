@@ -1,21 +1,8 @@
-//! Shared by the `periodic_gradient_crystals*` tests: a REAL converged SCF crystal and the Rust
-//! setup built for the same structure.
-//!
-//! * the crystal is the snapshot `reference/periodic_gradients/<case>.snapshot.json`, exported
-//!   by the retired Python setup or re-frozen on the Rust setup by `tests/periodic_freeze_snapshot.rs`
-//!   (its `provenance` says which; a manifest with a `snapshot` entry names the case whose snapshot
-//!   it shares), solved by the Rust SCF at the oracle tolerances recorded in
-//!   the manifest, with its exact-exchange divergence treatment for a hybrid. The dataset files
-//!   of the snapshot's `sites` block are joined to `MANDACARU_PAW_PATH` (the snapshot keeps
-//!   library-relative names);
-//! * the derivative data come from the Rust setup built from the snapshot's `sites` block (atom
-//!   centers, channel labels, dataset files checked by SHA-256), the datasets, and the sidecar
-//!   of the manifest (the radial tables and the function list of the basis, checked equal to the
-//!   snapshot's own `setup` block where it has one). `q` and `D_ion` are assembled here from the
-//!   dataset blocks in the raw projector basis (`B^-1 X B^-T`), as the setup does.
-//!
-//! `setup_consistency` of `periodic_gradient_crystals_setup.rs` proves the two descriptions are
-//! the same crystal (matrices, grids, lattice sums, core), so the force is a force of THAT energy.
+//! Shared by the periodic derivative tests (stress terms, strain spheres, the library entry): a
+//! crystal the Rust setup builds in the test (the skew LiH cell on `lda-sr`, and on `pbe-sr` with
+//! HSE06), the SCF crystal's own solve, and the derivative inputs the engine takes: the atoms,
+//! shells, projectors, local potentials, shapes and the `q` and `D_ion` operators in the raw
+//! projector basis (`B^-1 X B^-T`, as the setup assembles them).
 #![allow(dead_code)]
 
 use mandacaru_core::{
@@ -23,7 +10,6 @@ use mandacaru_core::{
     paw::{local_split::grid_spacing, record::PawDataset},
     periodic::{
         gradient::{scf, Bands, Layout, State},
-        screened_exchange::ExxDivTreatment,
         setup::{
             basis_gradient::{short_range_cross, ShortRange},
             electrostatics::max_wavenumber,
@@ -39,80 +25,22 @@ use mandacaru_core::{
     Context,
 };
 use nalgebra::Matrix3;
-use serde_json::Value;
 use std::path::PathBuf;
 
+#[path = "../setup_support/mod.rs"]
+pub mod support;
+
 /// The Gaussian ion width over the grid's coarsest spacing, the default of
-/// `periodic::setup::parse` (checked against the manifest's sigma).
+/// `periodic::setup::parse` (checked against the setup's sigma).
 pub const SIGMA_FACTOR: f64 = 1.4;
 
-pub mod altered;
 pub mod build;
-pub mod gates;
-pub mod mesh;
-
-pub fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/periodic_gradients")
-}
 
 pub fn paw_root() -> PathBuf {
-    std::env::var_os("MANDACARU_PAW_PATH")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .expect("MANDACARU_PAW_PATH is unset: the gradient tests read the shipped datasets")
+    support::paw_root()
 }
 
-/// The snapshot of a case with the dataset files of its `sites` block joined to
-/// `MANDACARU_PAW_PATH`. A manifest without a `snapshot` entry owns the snapshot of its own name.
-pub fn snapshot_of(case: &str, manifest: &Value) -> Value {
-    let owner = manifest["snapshot"].as_str().unwrap_or(case);
-    let path = root().join(format!("{owner}.snapshot.json"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-    let mut snapshot: Value = serde_json::from_str(&text).unwrap();
-    for (atom, d) in snapshot["sites"]["datasets"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .enumerate()
-    {
-        let relative = manifest["setup"]["datasets"][atom]["file"]
-            .as_str()
-            .unwrap();
-        d["file"] = Value::String(paw_root().join(relative).to_str().unwrap().into());
-    }
-    snapshot
-}
-
-/// The `setup` block of the snapshot format (`periodic::description`) from the sidecar of a
-/// manifest: the radial tables, the function and projector lists and the ion width the freeze
-/// writes next to the frozen snapshot (the retired Python setup did so before the snapshot
-/// carried them itself).
-pub fn setup_block(manifest: &Value) -> Value {
-    let setup = &manifest["setup"];
-    let functions = setup["basis_functions"].as_array().unwrap();
-    let column = |key: &str| -> Vec<Value> { functions.iter().map(|f| f[key].clone()).collect() };
-    serde_json::json!({
-        "version": 1,
-        "sigma_bohr": setup["sigma_bohr"],
-        "tables": setup["basis_radial_tables"].as_array().unwrap().iter().map(|t| serde_json::json!({
-            "l": t["l"], "r": reals(&t["r"]["re"]), "values": reals(&t["values"]["re"]), "confinement": null,
-        })).collect::<Vec<_>>(),
-        "functions": {"atom": column("atom"), "m": column("m"), "table": column("table")},
-        "projectors": setup["projector_orbitals"],
-        "operations": null,
-    })
-}
-
-/// The snapshot of `case` with the dataset files joined to `MANDACARU_PAW_PATH` and the
-/// `setup` block the manifest's sidecar describes: what a snapshot written by the setup carries.
-pub fn snapshot_with_block(case: &str, manifest: &Value) -> Value {
-    let mut snapshot = snapshot_of(case, manifest);
-    snapshot["setup"] = setup_block(manifest);
-    snapshot
-}
-
-pub fn reals(v: &Value) -> Vec<f64> {
+pub fn reals(v: &serde_json::Value) -> Vec<f64> {
     v.as_array()
         .unwrap()
         .iter()
@@ -120,10 +48,38 @@ pub fn reals(v: &Value) -> Vec<f64> {
         .collect()
 }
 
-/// Everything about one frozen case that does not borrow from itself.
+/// The skew LiH cell of the derivative tests (one Gamma point): `lih` on LDA (`lda-sr`) and
+/// `lih_hse06` on HSE06 (`pbe-sr`).
+pub fn spec_of(case: &str) -> support::Spec {
+    let mut spec = support::Spec {
+        library: "lda-sr",
+        symbols: vec!["Li", "H"],
+        lattice: Matrix3::from_row_slice(&[8., 1., 0.5, 0., 9., 1., 0., 0., 10.]),
+        grid: [8, 9, 10],
+        fractional: vec![[0.1, 0.2, 0.3], [0.55, 0.6, 0.7]],
+        moments: vec![0., 0.],
+        functional: "lda",
+        basis: "SZ",
+        spin: false,
+        spinor: false,
+        mesh: [1, 1, 1],
+        reduce: false,
+        hubbard: None,
+    };
+    match case {
+        "lih" => {}
+        "lih_hse06" => {
+            spec.library = "pbe-sr";
+            spec.functional = "hse06";
+        }
+        other => panic!("no derivative case named {other}"),
+    }
+    spec
+}
+
+/// Everything about one case that does not borrow from itself.
 pub struct Data {
     pub case: &'static str,
-    pub manifest: Value,
     pub crystal: Crystal,
     pub options: Options,
     pub kpoints: Vec<[f64; 3]>,
@@ -144,69 +100,23 @@ pub struct Data {
 
 impl Data {
     pub fn load(case: &'static str) -> Self {
-        let manifest: Value = serde_json::from_str(
-            &std::fs::read_to_string(root().join(format!("{case}.json")))
-                .unwrap_or_else(|e| panic!("{case}.json: {e}")),
-        )
-        .unwrap();
-        let snapshot = snapshot_of(case, &manifest);
-        Self::build(case, manifest, snapshot)
-    }
-
-    /// The same, from a manifest and a snapshot already in hand (a snapshot a test rewrote).
-    pub fn build(case: &'static str, manifest: Value, snapshot: Value) -> Self {
         let ctx = Context::new(Some(1), 1 << 30).unwrap();
-        let crystal = Crystal::from_json(&ctx, &snapshot.to_string()).unwrap();
-        let scf = &manifest["scf"];
-        // The divergence treatment of the oracle: named by every hybrid manifest (a missing key
-        // would silently run the default), absent from a semilocal one.
-        let exxdiv = match scf["exxdiv_treatment"].as_str() {
-            Some(name) => ExxDivTreatment::parse(name).unwrap(),
-            None => {
-                assert_ne!(
-                    manifest["functional"].as_str().unwrap(),
-                    "hse06",
-                    "a hybrid manifest names the exxdiv treatment of its oracle"
-                );
-                ExxDivTreatment::None
-            }
-        };
+        let spec = spec_of(case);
+        let setup = spec.setup(&ctx);
+        let crystal = setup.build(&ctx).unwrap();
         let options = Options {
-            max_iterations: scf["max_iterations"].as_u64().unwrap() as usize,
-            tolerance: scf["tolerance"].as_f64().unwrap(),
-            density_tolerance: scf["density_tolerance"].as_f64().unwrap(),
-            smearing: mandacaru_core::periodic::spectrum::Smearing::FermiDirac,
-            width: scf["width_ha"].as_f64().unwrap(),
-            mixing: scf["mixing"].as_f64().unwrap(),
-            history: scf["history"].as_u64().unwrap() as usize,
-            exxdiv_treatment: exxdiv,
+            max_iterations: 200,
+            tolerance: 1e-11,
+            density_tolerance: 1e-9,
             ..Options::default()
         };
         let kpoints = crystal.points.iter().map(|p| p.k).collect();
-        let setup = &manifest["setup"];
-        let lattice = Matrix3::from_row_slice(&reals(&setup["lattice_bohr"]["re"]));
-        let centers: Vec<[f64; 3]> = snapshot["sites"]["centers"]
-            .as_array()
-            .unwrap()
+        let centers = setup.centers.clone();
+        let datasets: Vec<PawDataset> = spec
+            .symbols
             .iter()
-            .map(|c| {
-                let c = reals(c);
-                [c[0], c[1], c[2]]
-            })
-            .collect();
-        let datasets: Vec<PawDataset> = snapshot["sites"]["datasets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(atom, d)| {
-                let file = paw_root().join(setup["datasets"][atom]["file"].as_str().unwrap());
-                assert_eq!(
-                    mandacaru_core::paw::digest::dataset_content_sha256(&crystal.context, &file)
-                        .unwrap(),
-                    d["content_sha256"].as_str().unwrap(),
-                    "{file:?} is not the dataset file the snapshot was built from"
-                );
+            .map(|symbol| {
+                let file = paw_root().join(format!("{}/{symbol}.parquet", spec.library));
                 PawDataset::read(&crystal.context, &file).unwrap()
             })
             .collect();
@@ -219,29 +129,25 @@ impl Data {
                 compensation_radius: d.compensation_radius,
             })
             .collect();
-        let channels: Vec<Channel> = snapshot["channel_labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                (
-                    c[0].as_u64().unwrap() as usize,
-                    c[1].as_u64().unwrap() as usize,
-                    c[2].as_i64().unwrap() as i32,
-                )
-            })
-            .collect();
+        let channels: Vec<Channel> = setup.channels.clone();
         let mut step = [0.; 9];
         for (i, value) in step.iter_mut().enumerate() {
             *value = crystal.grid.step[(i / 3, i % 3)];
         }
         let sigma = SIGMA_FACTOR * grid_spacing(&step);
-        assert_eq!(
-            sigma,
-            setup["sigma_bohr"].as_f64().unwrap(),
-            "the ion width"
-        );
-        let (shells, owner) = build::basis(&crystal.context, setup);
+        assert_eq!(sigma, setup.sigma, "the ion width");
+        let lattice = setup.lattice;
+        let mut owner = vec![0; setup.shells.functions()];
+        for shell in setup.shells.shells() {
+            let atom = centers
+                .iter()
+                .position(|c| *c == shell.center)
+                .expect("a shell sits on an atom");
+            for &row in &shell.rows {
+                owner[row] = atom;
+            }
+        }
+        let shells = setup.shells.clone();
         let mut projectors = Vec::new();
         for (atom, center) in centers.iter().enumerate() {
             for mut p in build::projector_list(&crystal.context, &datasets[atom], *center) {
@@ -269,7 +175,6 @@ impl Data {
         let ion_operator = build::assemble(&projectors, &datasets, |c| c.coupling.data());
         Self {
             case,
-            manifest,
             crystal,
             options,
             kpoints,
@@ -305,7 +210,7 @@ impl Data {
 
     pub fn solve(&self) -> PeriodicResult {
         let result = self.crystal.solve(&self.options).unwrap();
-        assert!(result.converged, "the oracle SCF must converge");
+        assert!(result.converged, "the SCF must converge");
         result
     }
 

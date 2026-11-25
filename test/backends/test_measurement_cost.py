@@ -24,7 +24,7 @@ Each class here pins one of the fixes, and the arithmetic behind it:
 
 The double factorization that needs ``O(M)`` bases where qubit-wise commuting
 grouping needs ``O(M^3)`` is tested natively in
-``test/migration/test_native_factorization.py``.
+``crates/mandacaru-core/tests/factorized_measurement.rs``.
 """
 
 import numpy as np

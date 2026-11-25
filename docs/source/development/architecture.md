@@ -127,8 +127,7 @@ checked by tests.
 
 1. **Rust.** Implement it in the owning core module with tests in
    `crates/mandacaru-core/tests/` (one file per topic), including a derivative or
-   reference check. It must reproduce an independent number, or the one it replaces,
-   from the frozen references in `test/migration/reference`.
+   reference check. It must reproduce an independent number, or the one it replaces.
 2. **Binding.** Expose it in the matching `mandacaru-python` module and update
    `_native.pyi` in the same change. Rebuild the extension (`pip install -e '.[dev]'`);
    a change under `crates/` is invisible to Python until you do.
@@ -152,7 +151,7 @@ checked by tests.
 | Check | What it covers |
 | --- | --- |
 | `cargo test` | Numerical limits, scientific references and derivatives in the core and kernels. |
-| `python -m pytest` | The Python suite, including `test/architecture` (boundary behavior, lazy Hamiltonians, calculator isolation, array ownership) and `test/migration` (frozen references and native parity). |
+| `python -m pytest` | The Python suite, including `test/architecture` (boundary behavior, lazy Hamiltonians, calculator isolation, array ownership). |
 | `python scripts/check_architecture.py` | Crate dependencies, retired selectors, packaging inputs. |
 | `python scripts/check_wheel.py` | An installed wheel works outside the checkout with compilers blocked. |
 | `python scripts/check_examples.py` | Runs disposable copies of the examples and records failures, convergence and peak native allocation. Heavy examples have no default time limit; outbound connections are blocked so hardware examples cannot submit jobs. |

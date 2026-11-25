@@ -1,6 +1,6 @@
-//! Shared by the `setup_shells*` tests: the frozen readers, the Si and Al SZ bases rebuilt from
-//! the shipped datasets (the filtered pseudo wave of each valence channel, as the Python basis
-//! did), and the plain image sum the kernels are checked against.
+//! Shared by the `setup_shells*` tests: the Si cell, its SZ basis built from the shipped datasets
+//! (the filtered pseudo wave of each valence channel), the points and k-points the sums are
+//! sampled at, and the plain image sum the kernels are checked against.
 #![allow(dead_code)]
 
 use mandacaru_core::{
@@ -23,44 +23,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/migration")
-}
-/// `body` of a `reference/periodic/<name>` file.
-pub fn reference(name: &str) -> Value {
-    let text = std::fs::read_to_string(root().join("reference/periodic").join(name)).unwrap();
-    serde_json::from_str::<Value>(&text).unwrap()["body"].clone()
-}
-/// A `phase5/<name>` boundary snapshot.
-pub fn snapshot(name: &str) -> Value {
-    let text = std::fs::read_to_string(root().join("phase5").join(name)).unwrap();
-    serde_json::from_str(&text).unwrap()
-}
+#[path = "../setup_support/mod.rs"]
+mod support;
+
 pub fn reals(v: &Value) -> Vec<f64> {
     v.as_array()
         .unwrap()
         .iter()
         .map(|x| x.as_f64().unwrap())
-        .collect()
-}
-/// `{shape, data}` of the freeze scripts.
-pub fn real_array(v: &Value) -> Vec<f64> {
-    reals(&v["data"])
-}
-/// `{shape, re, im}` of the freeze scripts.
-pub fn complex_array(v: &Value) -> Vec<Complex64> {
-    reals(&v["re"])
-        .into_iter()
-        .zip(reals(&v["im"]))
-        .map(|(re, im)| Complex64::new(re, im))
-        .collect()
-}
-/// A list of `[re, im]` pairs (the snapshot format).
-pub fn pairs(v: &Value) -> Vec<Complex64> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|p| Complex64::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
         .collect()
 }
 pub fn triples(v: &[f64]) -> Vec<[f64; 3]> {
@@ -90,41 +60,74 @@ pub fn dataset(ctx: &Context, library: &str, symbol: &str) -> PawDataset {
     PawDataset::read(ctx, &path).unwrap_or_else(|e| panic!("{symbol}: {e}"))
 }
 
-/// One cell of `reference/periodic/basis_table.json`.
+/// A cell of the shell tests: the lattice, the atom centers, the filter wave vector of the grid
+/// and the ball that holds the cell.
 pub struct Cell {
     pub lattice: Matrix3<f64>,
     pub centers: Vec<[f64; 3]>,
     pub filter_wavevector: f64,
-    pub orbitals: Vec<(usize, usize, i32, f64)>,
     pub region: Region,
 }
 impl Cell {
+    /// The Si diamond cell (a = 10.26 Bohr, two atoms) on a 10^3 grid, whose filter wave vector
+    /// is the grid's `pi / spacing`: `"si_sz"`.
     pub fn read(name: &str) -> Self {
-        let table = reference("basis_table.json");
-        let cell = &table[name];
-        // The frozen cells are symmetric, so rows and columns of the lattice agree.
-        let lattice = Matrix3::from_row_slice(&real_array(&cell["lattice_bohr"]));
-        let centers = triples(&real_array(&cell["centers_bohr"]));
-        let orbitals = cell["orbitals"]
-            .as_array()
-            .unwrap()
+        assert!(
+            name.starts_with("si_sz"),
+            "no cell of the shell tests is named {name}"
+        );
+        let spec = support::silicon();
+        let lattice = spec.lattice;
+        let centers: Vec<[f64; 3]> = spec
+            .fractional
             .iter()
-            .map(|o| {
-                (
-                    o["atom"].as_u64().unwrap() as usize,
-                    o["l"].as_u64().unwrap() as usize,
-                    o["m"].as_i64().unwrap() as i32,
-                    o["support"].as_f64().unwrap(),
-                )
-            })
+            .map(|f| (lattice * Vector3::from(*f)).into())
             .collect();
+        let spacing = (0..3)
+            .map(|j| lattice.column(j).norm() / spec.grid[j] as f64)
+            .fold(0., f64::max);
         Self {
             region: bounding_ball(&lattice, Vector3::zeros()),
             lattice,
             centers,
-            filter_wavevector: cell["filter_wavevector"].as_f64().unwrap(),
-            orbitals,
+            filter_wavevector: std::f64::consts::PI / spacing,
         }
+    }
+}
+
+/// The atom each function of `basis` sits on, in the order of the rows.
+pub fn owners(basis: &Basis, centers: &[[f64; 3]]) -> Vec<usize> {
+    basis
+        .tables
+        .iter()
+        .flat_map(|t| {
+            let atom = centers.iter().position(|c| *c == t.center).unwrap();
+            std::iter::repeat(atom).take(t.ms.len())
+        })
+        .collect()
+}
+
+/// The points and Bloch vectors the shell tests sample: 48 points scattered over (and beyond) the
+/// cell, and the k-points `k`, `-k` and one more, all irrational (Bohr, Bohr^-1).
+pub struct Probe {
+    pub points: Vec<[f64; 3]>,
+    pub kpoints: Vec<[f64; 3]>,
+}
+pub fn probe() -> Probe {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let points = (0..48)
+        .map(|_| [14. * next() - 4., 14. * next() - 4., 14. * next() - 4.])
+        .collect();
+    let k = [0.173205, -0.141421, 0.0866025];
+    Probe {
+        points,
+        kpoints: vec![k, k.map(|x| -x), [-0.3, 0.21, 0.37]],
     }
 }
 
@@ -322,21 +325,6 @@ pub fn image_sum(
     out
 }
 
-pub struct Frozen {
-    pub points: Vec<[f64; 3]>,
-    pub kpoints: Vec<[f64; 3]>,
-    pub values: Vec<Complex64>,
-    pub image_sum: Vec<Complex64>,
-}
-pub fn frozen_orbitals() -> Frozen {
-    let body = reference("orbitals_si_sz.json");
-    Frozen {
-        points: triples(&real_array(&body["points"])),
-        kpoints: triples(&real_array(&body["k_cartesian"])),
-        values: complex_array(&body["values"]),
-        image_sum: complex_array(&body["image_sum"]),
-    }
-}
 pub fn silicon(ctx: &Context) -> (Cell, Basis) {
     let cell = Cell::read("si_sz");
     let ds = dataset(ctx, "lda-sr", "Si");

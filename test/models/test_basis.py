@@ -11,7 +11,7 @@
 :mod:`mandacaru.models.basis` parses a name into the *structure* of the set; the Rust engine builds
 the shells from it, so the checks are on the grammar, on the native function counts the recipes
 imply and on a calculation that initializes with a representative set of every family. The shells'
-numbers are pinned by ``test/migration/test_native_basis_samples.py``.
+numbers are pinned in ``crates/mandacaru-core/tests/``.
 """
 
 import json

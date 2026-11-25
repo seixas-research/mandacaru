@@ -8,13 +8,15 @@
 //! sampled energy over repeated runs.
 use mandacaru_core::{
     execution::qwc,
-    persistence::{Document, HAMILTONIAN},
+    math::SpatialGrid,
+    molecular::MolecularIntegrals,
+    persistence::Document,
     quantum::{
         execution::{CircuitExecution, Request, Response},
         solver::Execution,
         Basis, Operator, Space, C64,
     },
-    Context,
+    Context, Geometry, LengthUnit,
 };
 use std::cell::Cell;
 
@@ -45,12 +47,43 @@ fn prepared(ctx: &Context, basis: &Basis, n: usize, reference: u64, request: &Re
     state
 }
 
+/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, HAO, jordan_wigner), built from its
+/// integrals.
+fn h2_document(ctx: &Context) -> Document {
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap();
+    reference
+        .model(&integrals)
+        .unwrap()
+        .document(ctx, "jordan_wigner")
+        .unwrap()
+}
+
 #[test]
 fn the_sampled_energy_reports_its_shot_noise() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
-    let document = Document::read(&ctx, &fixture, HAMILTONIAN).unwrap();
+    let document = h2_document(&ctx);
     let problem = document
         .problem_in(
             &ctx,

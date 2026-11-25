@@ -1,21 +1,49 @@
 //! A circuit executor that answers `Stop` ends the solve at its best point.
 use mandacaru_core::{
+    math::SpatialGrid,
+    molecular::MolecularIntegrals,
     quantum::{
         execution::{CircuitExecution, Request, Response},
         optimizer::{Method, Options},
         QuantumProblem, SolveOptions,
     },
-    Context, Error,
+    Context, Error, Geometry, LengthUnit,
 };
 use std::cell::{Cell, RefCell};
 
 fn context() -> Context {
     Context::new(Some(1), 64 << 20).unwrap()
 }
+/// H2 (0.74 Angstrom, HAO, jordan_wigner, number sector, with singles), built from its integrals.
 fn h2(ctx: &Context) -> QuantumProblem {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/h2_hamiltonian.json");
-    QuantumProblem::load(ctx, &fixture, true, false, true).unwrap()
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let reference = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap();
+    reference
+        .model(&integrals)
+        .unwrap()
+        .problem(ctx, "jordan_wigner", true, false, true)
+        .unwrap()
 }
 
 /// A synthetic landscape: each Pauli string has a smooth expectation in the

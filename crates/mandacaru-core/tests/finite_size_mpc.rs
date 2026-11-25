@@ -1,92 +1,38 @@
 //! Tests for Model Periodic Coulomb (MPC) finite-size correction (`periodic/finite_size/mpc.rs`).
 //!
 //! Validates:
-//! - T3: The $N = 1$ Gaussian correction and the $v_M/2$ double-counting cancellation against `mpc_n1.json`.
-//! - T3-note: Richardson extrapolation meets the 1% gate of $2\pi s^2 / \Omega$ while the raw sampled kernel fails.
+//! - T3: The correction is the hole-energy difference plus the $v_M/2$ double-counting shift.
 //! - T5: Hole trace relation $\sum_q (\Gamma_{pqrq} - D_{pr} D_{qq}) = -D_{pr}$.
 //! - Input validation on non-finite, degenerate, or negative inputs.
+//!
+//! The Richardson gate of the $N = 1$ Gaussian (the raw sampled kernel fails the 1% gate of
+//! $2\pi s^2 / \Omega$, the extrapolation meets it) is
+//! `wigner_seitz::the_n1_gaussian_gate_is_met_by_richardson_and_failed_by_the_raw_kernel`.
 
 use mandacaru_core::periodic::finite_size::{mpc_from_hole_energies, verify_hole_trace};
-use serde_json::Value;
-
-fn load(name: &str) -> Value {
-    let path = format!(
-        "{}/../../test/migration/reference/finite_size/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
-
-fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap()
-}
 
 #[test]
-fn mpc_from_hole_energies_matches_formula_and_freeze() {
-    let frozen = load("mpc_n1");
-    let cases = frozen["cases"].as_object().unwrap();
-
-    for (name, case) in cases {
-        let l = num(&case["L"]);
-        let volume = l * l * l;
-        let v_m = num(&case["vM"]);
-        let hole_model = num(&case["old_hole_truncated"]);
-        let hole_periodic = num(&case["old_hole_periodic"]);
-        let n_electrons = 1.0;
-        let n_cells = 1;
-
+fn mpc_from_hole_energies_is_the_hole_difference_plus_the_madelung_shift() {
+    // (hole_model, hole_periodic, vM, N_e, volume), in Hartree and Bohr^3.
+    for (hole_model, hole_periodic, v_m, n_electrons, volume) in [
+        (-0.3125, -0.1875, -0.28, 1.0, 1000.0),
+        (0.04, -0.015, -0.0875, 1.0, 2744.0),
+        (-1.25, -0.5, -0.1, 8.0, 5832.0),
+    ] {
         let res =
-            mpc_from_hole_energies(hole_model, hole_periodic, v_m, n_electrons, n_cells, volume)
-                .unwrap();
-
-        let old_correction = num(&case["old_correction"]);
-        let corrected_by_formula = num(&case["corrected_by_formula"]);
-
+            mpc_from_hole_energies(hole_model, hole_periodic, v_m, n_electrons, 1, volume).unwrap();
+        // The old correction keeps the double counting; the corrected one removes N_e v_M / 2.
+        assert_eq!(res.raw_correction, hole_model - hole_periodic);
+        assert_eq!(res.madelung_shift, -0.5 * n_electrons * v_m);
         assert!(
-            (res.raw_correction - old_correction).abs() < 1e-12,
-            "{name}: raw correction mismatch"
-        );
-        assert!(
-            (res.correction - corrected_by_formula).abs() < 1e-12,
-            "{name}: corrected by formula mismatch"
+            (res.correction - (hole_model - hole_periodic - 0.5 * n_electrons * v_m)).abs() < 1e-14
         );
         assert_eq!(res.correction_per_cell(), res.correction);
         assert_eq!(res.corrected_energy_per_cell(-1.0), -1.0 + res.correction);
     }
-}
-
-#[test]
-fn richardson_extrapolation_meets_one_percent_gate_and_raw_fails() {
-    let frozen = load("mpc_n1");
-    let cases = frozen["cases"].as_object().unwrap();
-
-    for &l in &[10.0, 14.0, 18.0] {
-        let key_48 = format!("L{l:.1}_s1.0_n48");
-        let key_96 = format!("L{l:.1}_s1.0_n96");
-
-        let case_48 = &cases[&key_48];
-        let case_96 = &cases[&key_96];
-
-        let coarse = num(&case_48["corrected_by_formula"]);
-        let fine = num(&case_96["corrected_by_formula"]);
-        let expected = num(&case_48["corrected_expected"]); // 2 * pi * s^2 / Omega
-
-        // Richardson in h for h^2 law: (4 * fine - coarse) / 3
-        let richardson = (4.0 * fine - coarse) / 3.0;
-        let rel_err_richardson = (richardson - expected).abs() / expected;
-
-        assert!(
-            rel_err_richardson < 0.01,
-            "L={l}: Richardson error {rel_err_richardson:.2e} must be < 1%"
-        );
-
-        // T3-note: raw n=48 fails the 1% gate
-        let rel_err_raw_48 = (coarse - expected).abs() / expected;
-        assert!(
-            rel_err_raw_48 > 0.01,
-            "L={l}: raw n=48 error {rel_err_raw_48:.2e} must exceed 1% as noted in plan"
-        );
-    }
+    // Per primitive cell, the supercell total is divided by the number of cells.
+    let supercell = mpc_from_hole_energies(-0.3, -0.1, -0.28, 4.0, 4, 1000.0).unwrap();
+    assert!((supercell.correction_per_cell() - supercell.correction / 4.).abs() < 1e-15);
 }
 
 #[test]

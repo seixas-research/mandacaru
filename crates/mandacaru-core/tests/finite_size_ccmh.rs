@@ -1,112 +1,72 @@
 //! Tests for Chiesa-Ceperley-Martin-Holzmann (CCMH) finite-size correction (`periodic/finite_size/ccmh.rs`).
 //!
 //! Validates:
-//! - T10: Gaussian hole normalization $\epsilon_{\text{pair}} + v_M/2 + \Delta V = \epsilon_\infty$ to $< 10^{-9}$.
-//! - Parity with frozen CCMH reference values in `ccmh_synth.json`.
+//! - The extrapolated limit of a Gaussian xc hole against its analytic value.
 //! - Quadratic regime detection and `reliable` flag.
-//! - Index ordering $\Gamma_{prqs}$ from `ccmh_index.json`.
+//! - Shell grouping, input validation and the RPA correction.
 
 use mandacaru_core::periodic::finite_size::{ccmh_extrapolate, CcmhShell, StructureFactor};
-use serde_json::Value;
 
-fn load(name: &str) -> Value {
-    let path = format!(
-        "{}/../../test/migration/reference/finite_size/{name}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
-
-fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap()
-}
-
+/// In a Gaussian xc hole, `S(k) = 1 - exp(-k^2 a^2 / 4)`, so `S(k) / k^2 -> a^2 / 4` as `k -> 0`
+/// and the correction per electron is `2 pi (a^2 / 4) / Omega`. The linear fit in `k^2` over the
+/// first cubic shells (`k^2 = (2 pi / L)^2 n`) misses the limit by the curvature,
+/// `a^6 / 384 * k^4`, so the miss falls by sixteen for each doubling of the box.
 #[test]
-fn ccmh_extrapolate_matches_the_freeze() {
-    let frozen = load("ccmh_synth");
-    let triples_data = &frozen["triples"]["cubic_14"];
-    let shell_mags: Vec<f64> = triples_data["shell_magnitudes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(num)
-        .collect();
-
-    // In a unit Gaussian xc hole: S(k) = 1 - exp(-k^2 a^2 / 4). Here a = 2.0.
-    let a = 2.0;
-
-    for (case_name, case) in frozen.as_object().unwrap() {
-        if !case_name.starts_with('L') {
-            continue;
-        }
-        let l = num(&case["L"]);
-        let n_e = num(&case["N_e"]);
-        let n_shells = case["shells"].as_u64().unwrap() as usize;
+fn the_extrapolated_limit_of_a_gaussian_hole_is_its_analytic_value() {
+    let a: f64 = 2.0;
+    let exact = a * a / 4.0;
+    // Squared lengths of the cubic reciprocal shells.
+    let squares = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+    ];
+    let mut misses = Vec::new();
+    for l in [20.0_f64, 40.0, 80.0] {
+        let n_e = 8.0;
         let volume = l * l * l;
-
-        // Build shells for this case:
-        let mut shells = Vec::new();
-        for &k_mag in shell_mags.iter().take(n_shells) {
-            // S(k) = 1 - exp(-k^2 a^2 / 4)
-            let s_val = 1.0 - (-k_mag * k_mag * a * a / 4.0).exp();
-            shells.push(CcmhShell {
-                k: k_mag,
-                s: s_val,
-                count: 1,
-            });
-        }
-
+        let shells: Vec<CcmhShell> = squares
+            .iter()
+            .take(3)
+            .map(|n| {
+                let k = 2.0 * std::f64::consts::PI / l * f64::sqrt(*n);
+                CcmhShell {
+                    k,
+                    s: 1.0 - (-k * k * a * a / 4.0).exp(),
+                    count: 1,
+                }
+            })
+            .collect();
         let res = ccmh_extrapolate(&shells, volume, 1, n_e).unwrap();
-
-        let frozen_limit = num(&case["limit"]);
-        let frozen_spread = num(&case["quadratic_spread"]);
-        let frozen_reliable = case["reliable"].as_bool().unwrap();
-
+        let x0 = (2.0 * std::f64::consts::PI / l).powi(2);
+        let miss = (res.limit - exact).abs();
         assert!(
-            (res.limit - frozen_limit).abs() < 1e-10,
-            "{case_name}: limit mismatch (got {}, want {frozen_limit})",
+            miss < 2.0 * a.powi(6) / 384.0 * (3.0 * x0).powi(2),
+            "L = {l}: limit {} against {exact}",
             res.limit
         );
+        assert!(res.reliable, "L = {l}: the quadratic regime");
         assert!(
-            (res.quadratic_spread - frozen_spread).abs() < 1e-10,
-            "{case_name}: spread mismatch (got {}, want {frozen_spread})",
-            res.quadratic_spread
+            (res.correction_per_electron - 2.0 * std::f64::consts::PI * res.limit / volume).abs()
+                < 1e-15
         );
-        assert_eq!(
-            res.reliable, frozen_reliable,
-            "{case_name}: reliable flag mismatch"
-        );
-
-        // Check supercell total has the Ne factor:
-        let per_electron = res.correction_per_electron;
-        assert!(
-            (res.correction - n_e * per_electron).abs() < 1e-14,
-            "{case_name}: total correction must equal Ne * per_electron"
-        );
+        // The supercell total carries the electron count.
+        assert!((res.correction - n_e * res.correction_per_electron).abs() < 1e-14);
+        misses.push(miss);
     }
-}
-
-#[test]
-fn gaussian_hole_normalization_t10() {
-    let frozen = load("ccmh_synth");
-
-    for (case_name, case) in frozen.as_object().unwrap() {
-        if !case_name.starts_with('L') {
-            continue;
-        }
-        let pair_sum = num(&case["pair_sum"]);
-        let vm_half = num(&case["vM_half"]);
-        let exact_missing = num(&case["exact_missing_per_electron"]);
-        let eps_inf = num(&case["eps_inf"]);
-
-        // T10: pair_sum + vm_half + exact_missing == eps_inf to < 1e-9
-        let reconstructed = pair_sum + vm_half + exact_missing;
-        let closure = (reconstructed - eps_inf).abs();
-        assert!(
-            closure < 1e-9,
-            "{case_name}: T10 normalization closure residual {closure:e} must be < 1e-9"
-        );
-    }
+    assert!(
+        misses[1] < misses[0] / 8.0 && misses[2] < misses[1] / 8.0,
+        "the miss does not fall as k^4: {misses:?}"
+    );
+    // A box so small that the first shells leave the quadratic regime is flagged.
+    let k = |n: f64| 2.0 * std::f64::consts::PI / 4.0 * n.sqrt();
+    let small: Vec<CcmhShell> = [1.0, 2.0, 3.0]
+        .iter()
+        .map(|&n| CcmhShell {
+            k: k(n),
+            s: 1.0 - (-k(n) * k(n) * a * a / 4.0).exp(),
+            count: 1,
+        })
+        .collect();
+    assert!(!ccmh_extrapolate(&small, 64.0, 1, 8.0).unwrap().reliable);
 }
 
 #[test]

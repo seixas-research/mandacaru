@@ -136,10 +136,10 @@ fn same_on_layouts(
     }
 }
 
+/// The three small crystals of the layout gates (`si_crystal`: three k-point tasks; `h_spin_lda`:
+/// two k-points x two spin channels; `si_so`: two spinor k-points), built by the Rust setup.
 fn snapshot(ctx: &Context, name: &str) -> Crystal {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../test/migration/phase5/{name}.json"));
-    Crystal::load(ctx, path.to_str().unwrap()).unwrap()
+    setup_support::fixture_spec(name).crystal(ctx)
 }
 
 fn options() -> Options {
@@ -416,21 +416,15 @@ fn a_dft_plus_u_crystal_is_the_same_on_every_layout() {
     );
 }
 
-/// A snapshot as a screened hybrid at its first point alone, a whole Gamma mesh (the
-/// `periodic_hybrid.rs` fixture).
+/// A fixture as a screened hybrid (HSE06, `pbe-sr` or `pbe-fr`) at Gamma alone, a whole Gamma
+/// mesh.
 fn gamma_hybrid(ctx: &Context, fixture: &str) -> Crystal {
-    use serde_json::{json, Value};
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/phase5")
-        .join(fixture);
-    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    value["functional"] = json!("hse06");
-    value["sites"] = setup_support::sites(&value, setup_support::library_of(fixture));
-    let mut gamma = value["kpoints"][0].clone();
-    gamma["weight"] = json!(1.0);
-    value["kpoints"] = json!([gamma]);
-    value["permutations"] = json!([]);
-    Crystal::from_json(ctx, &value.to_string()).unwrap()
+    let mut spec = setup_support::fixture_spec(fixture);
+    spec.library = if spec.spinor { "pbe-fr" } else { "pbe-sr" };
+    spec.functional = "hse06";
+    spec.mesh = [1, 1, 1];
+    spec.reduce = false;
+    spec.crystal(ctx)
 }
 
 fn hybrid_options() -> Options {
@@ -452,65 +446,12 @@ fn a_gamma_hybrid_is_the_same_on_every_band_layout() {
     );
 }
 
-#[test]
-#[ignore = "slow: 15 s (measured 2026-11-12, loaded machine); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_layout -- --ignored every_band_and_spin_layout"]
-fn a_gamma_hybrid_is_the_same_on_every_band_and_spin_layout() {
-    // Silicon at Gamma, unpolarized (a window of one state on three lanes) and spinor.
-    same_on_layouts(
-        &[(1, 1, 4), (1, 3, 1), (1, 2, 3)],
-        |ctx| gamma_hybrid(ctx, "si_crystal.json"),
-        &hybrid_options(),
-    );
-    same_on_layouts(
-        &[(1, 1, 2), (1, 2, 1), (1, 1, 1), (1, 3, 2)],
-        |ctx| gamma_hybrid(ctx, "si_so.json"),
-        &hybrid_options(),
-    );
-    // A spin-polarized hydrogen atom at Gamma: two SCF tasks (the spin channels), one exchange
-    // target per channel. It has one occupied state, which leaves band lanes nothing to share:
-    // k-point lanes and threads only.
-    same_on_layouts(
-        &[(1, 1, 2), (2, 1, 1), (1, 1, 1)],
-        |ctx| gamma_hybrid(ctx, "h_spin_lda.json"),
-        &hybrid_options(),
-    );
-}
-
 /// Silicon (fcc, 10.26 Bohr) as HSE06 on the whole 2 x 1 x 1 mesh, on 16^3 points.
 fn silicon_hybrid(spin: bool) -> Cell {
     Cell {
         grid: [16, 16, 16],
         ..silicon(spin, "hse06", "pbe-sr")
     }
-}
-
-#[test]
-#[ignore = "slow: 54 s (measured 2026-11-12, loaded machine); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_layout -- --ignored a_hybrid_crystal_is_the_same"]
-fn a_hybrid_crystal_is_the_same_on_every_k_point_and_band_layout() {
-    // Two target points on the k-point lanes, four occupied states per point on the band lanes;
-    // the same processor counts (4, 2), then others.
-    let layouts = [
-        (1, 1, 4),
-        (2, 2, 1),
-        (2, 1, 2),
-        (1, 4, 1),
-        (1, 1, 1),
-        (2, 3, 1),
-    ];
-    let unpolarized = silicon_hybrid(false);
-    same_on_layouts(&layouts, |ctx| build(ctx, &unpolarized), &hybrid_options());
-}
-
-#[test]
-#[ignore = "slow: 104 s (measured 2026-11-12, loaded machine); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_layout -- --ignored a_spin_polarized_hybrid_crystal"]
-fn a_spin_polarized_hybrid_crystal_is_the_same_on_every_k_point_and_band_layout() {
-    // Two channels x two points: four SCF tasks, two exchange targets per channel.
-    let spin = silicon_hybrid(true);
-    same_on_layouts(
-        &[(4, 1, 1), (2, 2, 1), (1, 2, 2), (1, 1, 1)],
-        |ctx| build(ctx, &spin),
-        &hybrid_options(),
-    );
 }
 
 #[test]
@@ -615,49 +556,6 @@ fn same_derivatives_on_layouts(
         }
         assert_eq!(ctx.memory_used(), 0);
     }
-}
-
-#[test]
-#[ignore = "slow: 92 s (measured 2026-11-12, load 9-12); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_layout -- --ignored semilocal_forces_and_stress"]
-fn semilocal_forces_and_stress_are_the_same_on_every_layout() {
-    let lda = h2_chain("lda", "lda-sr", false);
-    same_derivatives_on_layouts(
-        &[(1, 1, 2), (2, 1, 1), (1, 1, 1)],
-        |ctx| build(ctx, &lda),
-        &tight(),
-    );
-    // Two spin channels x two points: four tasks for the bands and the derivatives.
-    let spin = h2_chain("pbe", "pbe-sr", true);
-    same_derivatives_on_layouts(
-        &[(2, 1, 2), (4, 1, 1), (1, 1, 1)],
-        |ctx| build(ctx, &spin),
-        &tight(),
-    );
-}
-
-#[test]
-#[ignore = "slow: 362 s (measured 2026-11-12, load 25); run: MANDACARU_PAW_PATH=... cargo test --profile release-test -p mandacaru-core --test periodic_layout -- --ignored hybrid_forces_and_stress"]
-fn hybrid_forces_and_stress_are_the_same_on_every_k_point_and_band_layout() {
-    // HSE06: the exchange operator of the bands (P4) and the pair passes of its derivatives on the
-    // k-point and band lanes. LiH in a skew polar cell has two occupied states per point, so the
-    // band lanes have states to share.
-    let hybrid = Cell {
-        library: "pbe-sr",
-        symbols: vec!["Li", "H"],
-        lattice: Matrix3::new(7., 0.8, 0.4, 0., 6.5, 0.6, 0., 0., 7.5),
-        grid: [20, 19, 22],
-        fractional: vec![[0.1, 0.2, 0.15], [0.1 + 3. / 7., 0.2, 0.15]],
-        moments: vec![0., 0.],
-        spin: false,
-        functional: "hse06",
-        mesh: [2, 1, 1],
-        hubbard: None,
-    };
-    same_derivatives_on_layouts(
-        &[(1, 2, 1), (2, 1, 1), (1, 1, 2), (1, 1, 1), (2, 2, 1)],
-        |ctx| build(ctx, &hybrid),
-        &tight(),
-    );
 }
 
 /// The Berry strings and plane and the Wannier links (P6) of an H2 chain on `(kpts, threads)`

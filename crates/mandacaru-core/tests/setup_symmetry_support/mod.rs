@@ -1,5 +1,4 @@
-//! Shared by the `setup_symmetry*` tests: the cells (Si, Al, Mg hcp), the frozen
-//! reader and the group-closure check.
+//! Shared by the `setup_symmetry*` tests: the cells (Si, Al, Mg hcp) and the group-closure check.
 #![allow(dead_code)]
 
 use mandacaru_core::{
@@ -7,35 +6,10 @@ use mandacaru_core::{
     units::BOHR_TO_ANGSTROM,
 };
 use nalgebra::Matrix3;
-use num_complex::Complex64;
-use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
 
 pub const SYMPREC: f64 = 1e-5 / BOHR_TO_ANGSTROM;
 pub const T2: f64 = 1e-12;
 
-pub fn reference(name: &str) -> Value {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/migration/reference/periodic")
-        .join(name);
-    let all: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    all["body"].clone()
-}
-pub fn reals(v: &Value) -> Vec<f64> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_f64().unwrap())
-        .collect()
-}
-pub fn ints(v: &Value) -> Vec<i64> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_i64().unwrap())
-        .collect()
-}
 
 /// A cell with its atoms; `rows` are ASE-style lattice rows in Angstrom.
 pub struct Cell {
@@ -108,30 +82,6 @@ pub fn magnesium(n: usize) -> Cell {
 pub fn key(w: &Matrix3<i32>, t: [f64; 3]) -> ([i32; 9], [i64; 3]) {
     let t = t.map(|x| ((x * 1e6).round() as i64).rem_euclid(1_000_000));
     (std::array::from_fn(|i| w[(i / 3, i % 3)]), t)
-}
-/// Index of each kept operation in the frozen list (matched by `(W, t)`).
-pub fn frozen_index(sym: &Symmetry, frozen: &Value) -> Vec<usize> {
-    let w = ints(&frozen["integer_rotations"]["data"]);
-    let t = reals(&frozen["translations"]["data"]);
-    let table: HashMap<_, _> = (0..w.len() / 9)
-        .map(|j| {
-            let m = Matrix3::from_fn(|r, c| w[9 * j + 3 * r + c] as i32);
-            (key(&m, [t[3 * j], t[3 * j + 1], t[3 * j + 2]]), j)
-        })
-        .collect();
-    (0..sym.len())
-        .map(|k| {
-            *table
-                .get(&key(sym.rotation(k), sym.translation(k)))
-                .expect("an operation the reference lacks")
-        })
-        .collect()
-}
-pub fn matrix(v: &Value, row: usize, size: usize) -> Vec<Complex64> {
-    let (re, im) = (reals(&v["re"]), reals(&v["im"]));
-    (0..size * size)
-        .map(|i| Complex64::new(re[row * size * size + i], im[row * size * size + i]))
-        .collect()
 }
 
 /// Cartesian operation of kept operation `k`.

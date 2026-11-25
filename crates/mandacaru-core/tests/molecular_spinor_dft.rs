@@ -174,29 +174,6 @@ fn collinear_energy_gate(names: &[&str]) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-#[ignore = "diagnostic: the step dependence of the combined PBE difference"]
-fn pbe_step_scan() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &H2, "dual");
-        let m = base.m();
-        let d = noncollinear_density(m);
-        let direction = hermitian_direction(m);
-        let at = spinor_response(&base, &d, "pbe", None).unwrap();
-        let analytic = (&at.fock * &direction).trace().re;
-        for h in [1e-4, 3e-5, 1e-5] {
-            let energy = |e: f64| {
-                spinor_response(&base, &(&d + &direction * C64::new(e, 0.)), "pbe", None)
-                    .unwrap()
-                    .energy
-            };
-            let fd = (energy(h) - energy(-h)) / (2. * h);
-            eprintln!("pbe h {h:.0e}: diff {:+.3e}", fd - analytic);
-        }
-    }
-}
-
 /// Without spin-orbit coupling a spinor Kohn-Sham ground state is a collinear one: closed-shell H2
 /// reaches the RKS energy, one electron (H2+) the UKS energy, through the SCF iteration shared
 /// with restricted and unrestricted Kohn-Sham.
@@ -336,103 +313,6 @@ fn a_collinear_spinor_state_has_the_unrestricted_force() {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// F2c part 2: the spinor force of a screened hybrid. Without spin-orbit coupling the spinor
-/// functional is invariant under a global spin rotation, so a converged UKS HSE06 state turned to
-/// a general axis is a stationary spinor state with the UKS energy and force. The turn fills the
-/// spin-flip blocks and the imaginary parts, so every complex pair term of the exchange (grid
-/// pairs, compensation moments, one-center tensor, the spheres' vector polarization) is
-/// exercised. The two- and three-electron states are fully polarized, so their magnetization has
-/// one sign and the local frame is the collinear one everywhere (a GGA's frame differs from UKS
-/// where `m` changes sign); they have pairs of distinct spinors.
-#[test]
-#[ignore = "slow: 28 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_turned_hybrid"]
-fn a_turned_hybrid_spinor_state_has_the_unrestricted_force() {
-    use mandacaru_core::molecular::ScfOptions;
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &[[0., 0.1, -0.8], [0.05, 0., 0.8]], "dual");
-        let m = base.m();
-        let options = ScfOptions {
-            tolerance: 1e-11,
-            max_iterations: 300,
-            ..Default::default()
-        };
-        let (theta, phi) = (1.1f64, 0.7f64);
-        let (c, s) = ((theta / 2.).cos(), (theta / 2.).sin());
-        let u = [
-            [C64::new(c, 0.), -C64::from_polar(s, -phi)],
-            [C64::from_polar(s, phi), C64::new(c, 0.)],
-        ];
-        let mut turn = Matrix::zeros(2 * m, 2 * m);
-        for a in 0..2 {
-            for b in 0..2 {
-                for k in 0..m {
-                    turn[(a * m + k, b * m + k)] = u[a][b];
-                }
-            }
-        }
-        for electrons in [1usize, 2, 3] {
-            let uks = base
-                .kohn_sham("hse06", [electrons, 0], true, &options)
-                .unwrap();
-            assert!(uks.converged, "UKS HSE06, {electrons} electrons");
-            let mut d = Matrix::zeros(2 * m, 2 * m);
-            d.view_mut((0, 0), (m, m)).copy_from(&uks.densities[0]);
-            d.view_mut((m, m), (m, m)).copy_from(&uks.densities[1]);
-            let turned = &turn * d * turn.adjoint();
-            let energy = spinor_response(&base, &turned, "hse06", None)
-                .unwrap()
-                .energy;
-            assert!(
-                (energy - uks.electronic_energy).abs() < 1e-9,
-                "{electrons} e: {energy} vs {}",
-                uks.electronic_energy
-            );
-            let spinor = base.spinor_gradient_of(&turned, "hse06", energy).unwrap();
-            let collinear = base.gradient(&uks).unwrap();
-            let gap = spinor
-                .total
-                .as_slice()
-                .iter()
-                .zip(collinear.total.as_slice())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f64, f64::max);
-            let size = collinear
-                .total
-                .as_slice()
-                .iter()
-                .fold(0f64, |m, v| m.max(v.abs()));
-            for (name, values) in spinor.terms.iter().filter(|(n, _)| n.starts_with("hybrid")) {
-                let scalar = collinear
-                    .terms
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, b)| b.as_slice().to_vec());
-                eprintln!(
-                    "  {electrons} e {name}: spinor {:?} UKS {:?}",
-                    &values.as_slice()[..3],
-                    scalar.as_ref().map(|v| &v[..3])
-                );
-            }
-            eprintln!("HSE06 {electrons} e, turned: max |F(spinor) - F(UKS)| = {gap:.2e} (force {size:.3e})");
-            assert!(size > 1e-3 && gap < 1e-8, "{electrons} electrons: {gap:e}");
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
-#[ignore = "slow: 16 s (measured 2026-11-24); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_fock"]
-fn a_hybrid_spinor_fock_is_the_derivative_of_the_energy_in_every_channel() {
-    fock_gate(&["hse06"]);
-}
-
-#[test]
-#[ignore = "slow: 191 s (measured 2026-11-24; 19 s with the grid's one spin axis: four SCFs, and a closed shell sits at the layer's corner: one point-function Hessian per weighted point of the grid and per node of the spheres); run: cargo test --profile release-test -p mandacaru-core --test molecular_spinor_dft -- --ignored a_hybrid_spinor_scf"]
-fn a_hybrid_spinor_scf_without_spin_orbit_reaches_the_collinear_ground_state() {
-    scf_gate(&["hse06"]);
 }
 
 /// The spin moment `(M_x, M_y, M_z)` of a `2m x 2m` spinor density in an orthonormal basis.

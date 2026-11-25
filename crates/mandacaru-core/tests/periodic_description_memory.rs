@@ -69,8 +69,7 @@ fn measured<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
 
 #[test]
 fn the_setup_block_is_reserved_before_it_is_allocated_and_the_reservation_covers_it() {
-    let pair = Pair::load("si110");
-    let root = pair.reduced;
+    let root = Pair::reduced("si110");
     let loader = Context::new(Some(1), 1 << 30).unwrap();
     let crystal = Crystal::from_json(&loader, &root.to_string()).unwrap();
     assert!(
