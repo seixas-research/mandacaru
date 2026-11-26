@@ -1,10 +1,8 @@
 //! The downfolded many-body problem of a Wannier fragment as owned arrays. No numerics here:
-//! `mandacaru_core::periodic::wannier::downfold` builds the problem, this only hands it over.
+//! `mandacaru_periodic::wannier::downfold` builds the problem, this only hands it over.
 use super::{array, error, Array};
-use mandacaru_core::{
-    periodic::wannier::downfold::{problem::Matrix, Downfolded},
-    quantum::C64,
-};
+use mandacaru_math::C64;
+use mandacaru_periodic::{wannier::downfold::problem::Matrix, wannier::downfold::Downfolded};
 use pyo3::prelude::*;
 
 #[pyclass(name = "Downfolded", module = "mandacaru._native", frozen)]
@@ -41,6 +39,16 @@ impl PyDownfolded {
     #[getter]
     fn n_spatial_orbitals(&self) -> usize {
         self.inner.problem.n
+    }
+    /// The spatial orbitals: the spin pairs of a spinor fragment (`Problem::spatial_orbitals`).
+    #[getter]
+    fn spatial_orbitals(&self) -> PyResult<usize> {
+        self.inner.problem.spatial_orbitals().map_err(error)
+    }
+    /// The electrons of both spins (`Problem::electrons`).
+    #[getter]
+    fn electrons(&self) -> usize {
+        self.inner.problem.electrons()
     }
     #[getter]
     fn num_particles(&self) -> (usize, usize) {

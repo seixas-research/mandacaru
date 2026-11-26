@@ -3,9 +3,9 @@
 
 mod paw_record_support;
 
-use mandacaru_core::parquet::{self, Codec, Column, Table, Utf8Column, WriteOptions};
-use mandacaru_core::paw::record::{PawDataset, METADATA_KEY};
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{self as parquet, Codec, Column, Table, Utf8Column, WriteOptions};
+use mandacaru_paw::{record::PawDataset, record::METADATA_KEY};
 use paw_record_support::*;
 use serde_json::{json, Value};
 
@@ -334,8 +334,8 @@ fn random_payload_edits_never_panic_and_never_leak_budget() {
     let mut paths = Vec::new();
     node_paths(&original, &mut Vec::new(), &mut paths);
     paths.retain(|p| {
-        !p.is_empty()
-            && !(p.len() > 3 && p[0] == "spin_orbit" && p[2] == "projectors" && p.len() > 4)
+        !(p.is_empty()
+            || p.len() > 3 && p[0] == "spin_orbit" && p[2] == "projectors" && p.len() > 4)
     });
     let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
     let path = dir.file("f.parquet");

@@ -23,15 +23,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use mandacaru_core::parquet::{
-    codec::zstd as zstd_codec,
-    format::{
-        codec as codec_id, encoding, page_type, physical, ColumnChunk, ColumnMetaData,
-        DataPageHeader, FileMetaData, PageHeader, RowGroup, SchemaElement,
-    },
-    read_table, MAGIC,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{
+    codec::zstd as zstd_codec, format::codec as codec_id, format::encoding, format::page_type,
+    format::physical, format::ColumnChunk, format::ColumnMetaData, format::DataPageHeader,
+    format::FileMetaData, format::PageHeader, format::RowGroup, format::SchemaElement, read_table,
+    MAGIC,
 };
-use mandacaru_core::{Context, Error};
 use parquet_support::{mutate, target, Directory, Part, Rng};
 
 // ---------------------------------------------------------------------------

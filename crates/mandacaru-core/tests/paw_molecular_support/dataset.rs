@@ -2,10 +2,9 @@
 //! input: the same fields the Python adapter (`integrations/paw_molecular.py`)
 //! collects, read here through `paw::record`.
 use super::table;
-use mandacaru_core::{
-    paw::{molecular::Arrays, record::PawDataset},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_molecular::paw::Arrays;
+use mandacaru_paw::record::PawDataset;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -44,7 +43,7 @@ pub fn neutral(ctx: &Context, set: &str, symbols: &[&str], expected: [usize; 2])
 
 /// The species JSON of `dataset`; its tables are inserted into `arrays`.
 pub fn species(ctx: &Context, arrays: &mut Arrays, dataset: &PawDataset) -> Value {
-    let flat = |rows: &[mandacaru_core::Buffer<f64>]| -> Vec<f64> {
+    let flat = |rows: &[mandacaru_math::Buffer<f64>]| -> Vec<f64> {
         rows.iter()
             .flat_map(|row| row.as_slice().iter().copied())
             .collect()

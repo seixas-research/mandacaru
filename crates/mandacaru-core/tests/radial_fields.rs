@@ -1,8 +1,5 @@
-use mandacaru_core::{
-    math::{spline::Cubic, SpatialGrid},
-    paw::fields,
-    Context,
-};
+use mandacaru_math::{spline::Cubic, Context, SpatialGrid};
+use mandacaru_paw::fields;
 use nalgebra::{Matrix3, Vector3};
 
 #[test]

@@ -13,14 +13,16 @@ python -m http.server 8000 --directory docs/_build/html
 Open `http://localhost:8000`. A build warning is treated as a failure both locally
 and on Read the Docs (`fail_on_warning: true` in `.readthedocs.yaml`), so a single
 unresolved cross-reference fails the whole build and the site keeps serving the
-previous version. The hosted build installs the package, which compiles the Rust
-extension, so `.readthedocs.yaml` asks for a Rust toolchain (`build.tools.rust`).
-Scientific figures are stored in `_static`; the build does
+previous version. The hosted build does not compile the Rust extension (the full
+release build outgrew Read the Docs' 15-minute limit): it installs
+`docs/requirements.txt`, reads the package from the source tree and mocks the compiled
+`mandacaru._native` (`conf.py`), which the API reference needs only to import the
+documented modules. Scientific figures are stored in `_static`; the build does
 not execute simulations. See [the LiH scan](tutorial/pes_scan.md) to regenerate
 its PNG, CSV and calculation metadata.
 
-`make -C docs html SPHINXOPTS="-W"` runs the same build. The API reference imports the
-package, so the extension must be built first (`pip install -e '.[dev]'`).
+`make -C docs html SPHINXOPTS="-W"` runs the same build. Locally the installed extension
+is used when present; without it the build mocks it as Read the Docs does.
 
 ## How the manual is organized
 

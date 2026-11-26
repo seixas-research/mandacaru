@@ -3,8 +3,8 @@
 mod hubbard_response_support;
 
 use hubbard_response_support::*;
-use mandacaru_core::models::hubbard_response::{sum_over_states, StateBlock};
-use mandacaru_core::Error;
+use mandacaru_math::Error;
+use mandacaru_models::{hubbard_response::sum_over_states, hubbard_response::StateBlock};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 

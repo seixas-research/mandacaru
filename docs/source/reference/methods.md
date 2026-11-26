@@ -24,6 +24,25 @@ do not carry.
 | `subspace-vasqa` | Subspace-VASQA: Markov-chain architecture search over shared weighted subspace states and Rayleigh–Ritz eigenstate diagonalization | yes | no | yes | Returns ground and excited states (`num_states`, `weights`); supports molecules and periodic crystals (`crystal_orbitals="real-space"`). Local state-vector simulation only. |
 | `subspace-valsqa` | Subspace-VALSQA: Subspace-VASQA with learned proposal models | yes | no | yes | Combines Subspace-VASQA with a trained `proposal_model` and Rayleigh–Ritz diagonalization. |
 
+## The functionals
+
+% BEGIN generated: functional registry
+
+The functionals `xc=` accepts, read from the engine's registry. "Noncollinear" is the
+spinor point function, "relativistic exchange" the correction of a spin-orbit dataset,
+"TS s_R" the Tkatchenko-Scheffler damping range of `vdw="ts"` ("no": refused).
+
+| `xc` | Point function | Gradient | Meta-GGA | Noncollinear | Relativistic exchange | Screened exchange | rVV10 b | TS s_R |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `lda` | lda | no | no | yes | yes | no | no | 1 |
+| `pbe` | pbe | yes | no | yes | yes | no | no | 0.94 |
+| `r2scan` | r2scan | yes | yes | no | no | no | no | 1 |
+| `hse06` | hse06 | yes | no | yes | no | yes | no | no |
+| `pbe+rvv10` | pbe | yes | no | yes | yes | no | 6.3 | no |
+| `r2scan+rvv10` | r2scan | yes | yes | no | no | no | 11.95 | no |
+
+% END generated: functional registry
+
 ## What the flags do not say
 
 **Forces.** A `yes` in the forces column is necessary, not sufficient.

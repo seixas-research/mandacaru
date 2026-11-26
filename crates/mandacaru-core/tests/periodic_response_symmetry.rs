@@ -11,12 +11,9 @@
 mod periodic_gradient_crystals_support;
 mod periodic_response_support;
 
-use mandacaru_core::periodic::{
-    point_group::PointGroup,
-    response::{forces, forces_with_group, stress, stress_with_group},
-};
-use mandacaru_core::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
-use periodic_response_support::{scf_options, solve_at, solve_snapshot, worst, Pair};
+use mandacaru_math::{units::BOHR_TO_ANGSTROM, units::HARTREE_TO_EV};
+use mandacaru_periodic::{response::forces, response::stress};
+use periodic_response_support::{scf_options, solve_snapshot, worst, Pair};
 
 /// The crystal force gate of the plan, 1e-5 eV/Angstrom, in Hartree/Bohr.
 const PLAN_GATE: f64 = 1e-5 / 51.4220674763;
@@ -42,109 +39,6 @@ fn worst_stress(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3], volume: f64) -> f64 {
             .flat_map(|i| (0..3).map(move |j| (i, j)))
             .map(|(i, j)| (a[i][j] - b[i][j]).abs() / stress_gate(i, j, volume)),
     )
-}
-
-type Solved = (
-    mandacaru_core::periodic::Crystal,
-    mandacaru_core::periodic::PeriodicResult,
-);
-
-/// The whole-mesh and the reduced crystal of `case`, solved to the stress tests' reference
-/// tolerances (a force or a stress is first order in the SCF residual).
-fn solved(case: &str) -> (Solved, Solved) {
-    let pair = Pair::load(case);
-    let tight = Some((1e-13, 1e-11));
-    let full = solve_at(&pair.full, &pair.manifest, 3, tight);
-    let reduced = solve_at(&pair.reduced, &pair.manifest, 3, tight);
-    let (nf, nr) = (full.0.points.len(), reduced.0.points.len());
-    let group = reduced.0.description.as_ref().unwrap().point_group.as_ref();
-    let operations = group.unwrap().len();
-    eprintln!("{case}: {nf} k-points whole, {nr} reduced by {operations} operations");
-    assert!(nr < nf && operations >= 2, "{case}: nothing was reduced");
-    assert!(full.0.description.as_ref().unwrap().point_group.is_none());
-    (full, reduced)
-}
-
-/// The force of the reduced mesh against the whole mesh's and, with `controls`, the two ways to
-/// get it wrong: no average, and every atom sent to the next one.
-fn check_forces(case: &str, controls: bool) {
-    let ((cf, rf), (cr, rr)) = solved(case);
-    let whole = forces(&cf, &rf).unwrap();
-    let reduced = forces(&cr, &rr).unwrap();
-    let miss = worst_force(&whole, &reduced);
-    let scale = worst(whole.iter().flatten().map(|x| x.abs()));
-    eprintln!(
-        "{case}: forces whole {whole:?}\n{case}: forces reduced {reduced:?}\n{case}: miss {miss:.2e} Ha/Bohr (gate {PLAN_GATE:.2e}), largest force {scale:.2e}"
-    );
-    assert!(
-        miss < PLAN_GATE,
-        "{case}: reduced-mesh force misses by {miss:e}"
-    );
-    assert!(scale > 1e-3, "{case}: the force must be a real signal");
-    if controls {
-        // The unaveraged reduced-mesh k-sum is a different, symmetry-broken number: the average is not vacuous.
-        let raw = forces_with_group(&cr, &rr, None).unwrap();
-        let broken = worst_force(&whole, &raw);
-        eprintln!(
-            "{case}: control, no average: miss {broken:.2e} = {:.0} gates",
-            broken / PLAN_GATE
-        );
-        assert!(
-            broken > 100. * PLAN_GATE,
-            "{case}: no average must break the force"
-        );
-        // A wrong atom map: every operation sends each atom to the next one.
-        let group = cr
-            .description
-            .as_ref()
-            .unwrap()
-            .point_group
-            .as_ref()
-            .unwrap();
-        let shifted: Vec<Vec<usize>> = group
-            .atom_maps()
-            .iter()
-            .map(|m| m.iter().map(|&a| (a + 1) % m.len()).collect())
-            .collect();
-        let wrong = PointGroup::from_parts(group.rotations().to_vec(), shifted);
-        let bad = forces_with_group(&cr, &rr, Some(wrong)).unwrap();
-        let broken = worst_force(&whole, &bad);
-        eprintln!(
-            "{case}: control, wrong atom map: miss {broken:.2e} = {:.0} gates",
-            broken / PLAN_GATE
-        );
-        assert!(
-            broken > 100. * PLAN_GATE,
-            "{case}: a wrong atom map must break the force"
-        );
-    }
-}
-
-/// The stress of the reduced mesh against the whole mesh's, entry by entry at the plan's gates.
-fn check_stress(case: &str) {
-    let ((cf, rf), (cr, rr)) = solved(case);
-    let (sf, sr) = (stress(&cf, &rf).unwrap(), stress(&cr, &rr).unwrap());
-    let volume = sf.volume;
-    assert!((volume - sr.volume).abs() < 1e-9 * volume);
-    // Where the two differ, term by term (the breakdown of both is averaged over the group).
-    for ((name, reduced), (_, whole)) in sr.breakdown.terms().iter().zip(sf.breakdown.terms()) {
-        let miss = worst(
-            (0..3)
-                .flat_map(|a| (0..3).map(move |b| (a, b)))
-                .map(|(a, b)| (reduced[a][b] - whole[a][b]).abs()),
-        );
-        let peak = worst(whole.iter().flatten().map(|x| x.abs()));
-        eprintln!("{case}: term {name}: miss {miss:.2e} Ha of {peak:.2e}");
-    }
-    let bite = worst_stress(&sr.gradient, &sf.gradient, volume);
-    eprintln!(
-        "{case}: stress gradient whole {:?}\n{case}: stress gradient reduced {:?}\n{case}: worst miss {bite:.2} gates",
-        sf.gradient, sr.gradient
-    );
-    assert!(
-        bite < 1.,
-        "{case}: reduced-mesh stress misses by {bite} gates"
-    );
 }
 
 /// The cause a force raises with, for a reduced-mesh snapshot whose `setup` block `edit` changed.

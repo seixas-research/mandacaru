@@ -3,12 +3,8 @@ use super::{
     advanced, array, atom, complex, complex_array, copy, error, models, molecular, periodic,
     persistence, quantum, Array, PyGeometry, PyGrid, PySpatialGrid, Workspace,
 };
-use mandacaru_core::periodic::{
-    ewald::Ewald,
-    spectrum::{self, Smearing},
-    Crystal,
-};
-use mandacaru_core::{kernels, product, Context, Error};
+use mandacaru_math::{kernels, product, Context, Error};
+use mandacaru_periodic::{ewald::Ewald, spectrum, spectrum::Smearing, Crystal};
 use numpy::{
     Complex64, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
     PyUntypedArrayMethods,
@@ -95,7 +91,7 @@ impl PyContext {
         let q = PeriodicOperator::extract(&overlap, p)?;
         let d = PeriodicOperator::extract(&ionic, p)?;
         let (q, d, c) = (q.view()?, d.view()?, projections.as_slice()?);
-        let (s, h) = mandacaru_core::periodic::setup::matrices::assemble_paw_matrices(
+        let (s, h) = mandacaru_periodic::setup::matrices::assemble_paw_matrices(
             &self.inner,
             m,
             p,
@@ -126,7 +122,7 @@ impl PyContext {
         super::layout(&orbitals)?;
         let (m, n) = (orbitals.shape()[0], orbitals.shape()[1]);
         let matrix =
-            mandacaru_core::periodic::setup::matrices::grid_overlap(orbitals.as_slice()?, m, n, dv)
+            mandacaru_periodic::setup::matrices::grid_overlap(orbitals.as_slice()?, m, n, dv)
                 .map_err(error)?;
         let rows = (0..m)
             .flat_map(|i| (0..m).map(move |j| (i, j)))
@@ -156,7 +152,7 @@ impl PyContext {
         sigma: f64,
         cutoff: f64,
     ) -> PyResult<(Array<'py, Complex64>, Array<'py, Complex64>, f64)> {
-        use mandacaru_core::periodic::setup::{electrostatics, shapes};
+        use mandacaru_periodic::{setup::electrostatics, setup::shapes};
         if centers.len() != charges.len() || centers.len() != radii.len() {
             return Err(PyValueError::new_err(
                 "centers, charges and radii must have equal lengths",
@@ -209,7 +205,7 @@ impl PyContext {
                     Some(tbls) => {
                         let shapes = shapes::Shapes::from_tables(&self.inner, &sites, tbls)?;
                         if shapes.top() < cutoff {
-                            return Err(mandacaru_core::Error::Invalid(
+                            return Err(mandacaru_math::Error::Invalid(
                                 "compensation table does not reach the cutoff".into(),
                             ));
                         }
@@ -227,26 +223,6 @@ impl PyContext {
         ))
     }
 
-    /// Spherical Bessel transform of tabulated radial function using trapezoidal rule.
-    #[pyo3(signature=(r, values, l, q))]
-    fn periodic_radial_transform<'py>(
-        &self,
-        py: Python<'py>,
-        r: PyReadonlyArray1<'py, f64>,
-        values: PyReadonlyArray1<'py, f64>,
-        l: i32,
-        q: PyReadonlyArrayDyn<'py, f64>,
-    ) -> PyResult<Array<'py, f64>> {
-        let fw =
-            mandacaru_core::math::radial::trapezoid_r2_weights(r.as_slice()?, values.as_slice()?)
-                .map_err(error)?;
-        let q_view = q.as_array();
-        let flat_q: Vec<f64> = q_view.iter().copied().collect();
-        let (r_buf, _r) = copy(&self.inner, &r)?;
-        let res = kernels::fourier_bessel(&self.inner, l, &r_buf, &fw, &flat_q).map_err(error)?;
-        array(py, q_view.shape(), res.as_slice().to_vec())
-    }
-
     #[pyo3(signature=(l,*,real=false))]
     fn spin_orbit_angular<'py>(
         &self,
@@ -255,7 +231,7 @@ impl PyContext {
         real: bool,
     ) -> PyResult<Array<'py, Complex64>> {
         let out = py
-            .detach(|| mandacaru_core::models::spin_orbit::angular(&self.inner, l, real))
+            .detach(|| mandacaru_models::spin_orbit::angular(&self.inner, l, real))
             .map_err(error)?;
         let size = 2 * (2 * l + 1);
         array(py, &[size, size], out.as_slice().to_vec())
@@ -269,7 +245,7 @@ impl PyContext {
         channels: Vec<(usize, bool, Vec<usize>, PyReadonlyArray2<'py, Complex64>)>,
         hermitian: bool,
     ) -> PyResult<Array<'py, Complex64>> {
-        use mandacaru_core::models::spin_orbit::{self, Channel, Projectors};
+        use mandacaru_models::{spin_orbit, spin_orbit::Channel, spin_orbit::Projectors};
         let rows = left.shape()[0];
         let columns = right.shape()[0];
         let count = left.shape()[1];
@@ -329,7 +305,7 @@ impl PyContext {
         }
         let (values, _memory) = copy(&self.inner, &values)?;
         let projected = py
-            .detach(|| mandacaru_core::math::rigid::remove_translation(&self.inner, &values))
+            .detach(|| mandacaru_math::rigid::remove_translation(&self.inner, &values))
             .map_err(error)?;
         array(py, &[atoms, 3], projected.as_slice().to_vec())
     }
@@ -347,11 +323,14 @@ impl PyContext {
         temperature: f64,
         kinds: Vec<String>,
     ) -> PyResult<String> {
-        use mandacaru_core::quantum::search::learning::training::{self, Kind, Options};
+        use mandacaru_quantum::{
+            search::learning::training, search::learning::training::Kind,
+            search::learning::training::Options,
+        };
         let kinds = kinds
             .iter()
             .map(|k| Kind::parse(k))
-            .collect::<mandacaru_core::Result<Vec<_>>>()
+            .collect::<mandacaru_math::Result<Vec<_>>>()
             .map_err(error)?;
         py.detach(|| {
             let options = Options {
@@ -377,11 +356,11 @@ impl PyContext {
         l2: f64,
         moves: Vec<String>,
     ) -> PyResult<String> {
-        use mandacaru_core::quantum::search::learning::{data::EditKind, training};
+        use mandacaru_quantum::{search::learning::data::EditKind, search::learning::training};
         let moves = moves
             .iter()
             .map(|m| EditKind::parse(m))
-            .collect::<mandacaru_core::Result<Vec<_>>>()
+            .collect::<mandacaru_math::Result<Vec<_>>>()
             .map_err(error)?;
         py.detach(|| training::fit_edit_json(&self.inner, data, group_by, l2, &moves))
             .map_err(error)
@@ -392,7 +371,7 @@ impl PyContext {
         qubits: usize,
         num_particles: Option<[usize; 2]>,
     ) -> PyResult<usize> {
-        mandacaru_core::quantum::expressibility::dimension(qubits, num_particles).map_err(error)
+        mandacaru_quantum::expressibility::dimension(qubits, num_particles).map_err(error)
     }
     fn expressibility_kl(
         &self,
@@ -402,10 +381,8 @@ impl PyContext {
         dimension: usize,
     ) -> PyResult<f64> {
         let (values, _memory) = super::copy(&self.inner, &fidelities)?;
-        py.detach(|| {
-            mandacaru_core::quantum::expressibility::kl(&self.inner, &values, bins, dimension)
-        })
-        .map_err(error)
+        py.detach(|| mandacaru_quantum::expressibility::kl(&self.inner, &values, bins, dimension))
+            .map_err(error)
     }
     #[pyo3(signature=(geometry,*,basis_spec="{\"name\":\"HAO\"}"))]
     fn basis_size(
@@ -415,7 +392,7 @@ impl PyContext {
         basis_spec: &str,
     ) -> PyResult<usize> {
         py.detach(|| {
-            mandacaru_core::basis::Basis::build(&self.inner, &geometry.inner, basis_spec)
+            mandacaru_basis::Basis::build(&self.inner, &geometry.inner, basis_spec)
                 .map(|basis| basis.orbitals.len())
         })
         .map_err(error)
@@ -436,9 +413,9 @@ impl PyContext {
         let (axis, _axis) = copy(&self.inner, &axis)?;
         let out = py
             .detach(|| {
-                mandacaru_core::models::spectrum::gaussian_dos(
+                mandacaru_models::spectrum::gaussian_dos(
                     &self.inner,
-                    mandacaru_core::models::spectrum::DosInput {
+                    mandacaru_models::spectrum::DosInput {
                         shape,
                         levels: &levels,
                         weights: &weights,
@@ -464,9 +441,9 @@ impl PyContext {
     ) -> PyResult<bool> {
         py.detach(|| {
             let modes = n_spatial_orbitals.checked_mul(2).ok_or(Error::Overflow)?;
-            let encoding = mandacaru_core::quantum::Encoding::new(mapping, modes, num_particles)?;
+            let encoding = mandacaru_algebra::Encoding::new(mapping, modes, num_particles)?;
             let operator = operator.inner.copy_into(&self.inner)?;
-            mandacaru_core::quantum::QuantumProblem::spin_mixed(&self.inner, &encoding, &operator)
+            mandacaru_quantum::QuantumProblem::spin_mixed(&self.inner, &encoding, &operator)
         })
         .map_err(error)
     }
@@ -495,10 +472,9 @@ impl PyContext {
         let inner = py
             .detach(|| {
                 let modes = n_spatial_orbitals.checked_mul(2).ok_or(Error::Overflow)?;
-                let encoding =
-                    mandacaru_core::quantum::Encoding::new(mapping, modes, num_particles)?;
+                let encoding = mandacaru_algebra::Encoding::new(mapping, modes, num_particles)?;
                 let operator = operator.inner.copy_into(&self.inner)?;
-                let mut problem = mandacaru_core::quantum::QuantumProblem::from_operator_in(
+                let mut problem = mandacaru_quantum::QuantumProblem::from_operator_in(
                     &self.inner,
                     encoding,
                     operator,
@@ -525,7 +501,7 @@ impl PyContext {
         }
         Ok(quantum::PyQuantumProblem { inner })
     }
-    #[pyo3(signature=(variables,*,omega=mandacaru_core::models::HSE06_OMEGA,exact_fraction=mandacaru_core::models::HSE06_EXACT_FRACTION))]
+    #[pyo3(signature=(variables,*,omega=mandacaru_models::HSE06_OMEGA,exact_fraction=mandacaru_models::HSE06_EXACT_FRACTION))]
     fn hybrid_points<'py>(
         &self,
         py: Python<'py>,
@@ -540,12 +516,7 @@ impl PyContext {
         let (values, _memory) = copy(&self.inner, &variables)?;
         let out = py
             .detach(|| {
-                mandacaru_core::models::xc::hybrid_batch(
-                    &self.inner,
-                    &values,
-                    omega,
-                    exact_fraction,
-                )
+                mandacaru_models::xc::hybrid_batch(&self.inner, &values, omega, exact_fraction)
             })
             .map_err(error)?;
         array(py, &[rows, 8], out.as_slice().to_vec())
@@ -566,7 +537,7 @@ impl PyContext {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (rho, _rho_memory) = copy(&self.inner, &density)?;
         let (sigma, _sigma_memory) = copy(&self.inner, &sigma)?;
-        let options = mandacaru_core::models::nonlocal::Options {
+        let options = mandacaru_models::nonlocal::Options {
             b,
             c,
             q_min,
@@ -576,7 +547,7 @@ impl PyContext {
         };
         let terms = py
             .detach(|| {
-                mandacaru_core::models::nonlocal::calculate(
+                mandacaru_models::nonlocal::calculate(
                     &self.inner,
                     &grid.inner,
                     &rho,
@@ -608,16 +579,16 @@ impl PyContext {
         if variables.shape()[1] != 7 {
             return Err(PyValueError::new_err("point XC requires shape (n,7)"));
         }
+        let kind = mandacaru_models::Semilocal::parse(functional).ok_or_else(|| {
+            error(mandacaru_math::Error::Invalid(
+                "unknown canonical point XC functional".into(),
+            ))
+        })?;
         let rows = variables.shape()[0];
         let (variables, _memory) = copy(&self.inner, &variables)?;
         let out = py
             .detach(|| {
-                mandacaru_core::models::xc::point_batch(
-                    &self.inner,
-                    functional,
-                    &variables,
-                    relativistic,
-                )
+                mandacaru_models::xc::point_batch(&self.inner, kind, &variables, relativistic)
             })
             .map_err(error)?;
         array(py, &[rows, 8], out.as_slice().to_vec())
@@ -649,7 +620,7 @@ impl PyContext {
             .map_err(error)?;
         let charges = charges.unwrap_or_else(|| numbers.iter().map(|&z| z as f64).collect());
         py.detach(|| {
-            mandacaru_core::volumetric::Field {
+            mandacaru_math::volumetric::Field {
                 shape,
                 data: &data,
                 origin,
@@ -685,7 +656,7 @@ impl PyContext {
             .map_err(|_| PyValueError::new_err("band grid must be four-dimensional"))?;
         let (data, _memory) = copy(&self.inner, &energies)?;
         py.detach(|| {
-            mandacaru_core::volumetric::bxsf(
+            mandacaru_math::volumetric::bxsf(
                 &self.inner,
                 std::path::Path::new(path),
                 shape,
@@ -702,7 +673,7 @@ impl PyContext {
     fn read_bands<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
         let grid = py
             .detach(|| {
-                mandacaru_core::volumetric::read_bxsf(&self.inner, std::path::Path::new(path))
+                mandacaru_math::volumetric::read_bxsf(&self.inner, std::path::Path::new(path))
             })
             .map_err(error)?;
         let out = PyDict::new(py);
@@ -801,7 +772,9 @@ impl PyContext {
         weights: Option<Vec<f64>>,
     ) -> PyResult<Vec<(String, Vec<usize>)>> {
         let out = py
-            .detach(|| mandacaru_core::execution::qwc(&self.inner, &labels, weights.as_deref()))
+            .detach(|| {
+                mandacaru_quantum::measurement::qwc(&self.inner, &labels, weights.as_deref())
+            })
             .map_err(error)?;
         Ok(out.groups)
     }
@@ -811,23 +784,25 @@ impl PyContext {
         labels: Vec<String>,
         counts: Vec<(String, f64)>,
     ) -> PyResult<Vec<f64>> {
-        py.detach(|| mandacaru_core::execution::expectations(&self.inner, &labels, &counts))
+        py.detach(|| mandacaru_quantum::measurement::expectations(&self.inner, &labels, &counts))
             .map_err(error)
     }
     /// `(values, standard errors)` of `labels` read off bit-string counts
-    /// (`execution::count_statistics`).
+    /// (`measurement::count_statistics`).
     fn count_statistics(
         &self,
         py: Python<'_>,
         labels: Vec<String>,
         counts: Vec<(String, f64)>,
     ) -> PyResult<(Vec<f64>, Vec<f64>)> {
-        py.detach(|| mandacaru_core::execution::count_statistics(&self.inner, &labels, &counts))
-            .map_err(error)
+        py.detach(|| {
+            mandacaru_quantum::measurement::count_statistics(&self.inner, &labels, &counts)
+        })
+        .map_err(error)
     }
     /// `(groups, identity)`: the qubit-wise-commuting measurement groups of a Hamiltonian's
     /// strings above `atol`, `[(basis, [(label, re, im)])]`, and its identity coefficient
-    /// (`execution::qwc_hamiltonian`).
+    /// (`measurement::qwc_hamiltonian`).
     #[pyo3(signature=(terms, drop_identity=true, atol=1e-12))]
     #[allow(clippy::type_complexity)]
     fn qwc_hamiltonian(
@@ -839,13 +814,18 @@ impl PyContext {
     ) -> PyResult<(Vec<(String, Vec<(String, f64, f64)>)>, f64)> {
         let out = py
             .detach(|| {
-                mandacaru_core::execution::qwc_hamiltonian(&self.inner, &terms, drop_identity, atol)
+                mandacaru_quantum::measurement::qwc_hamiltonian(
+                    &self.inner,
+                    &terms,
+                    drop_identity,
+                    atol,
+                )
             })
             .map_err(error)?;
         Ok((out.groups, out.identity))
     }
     /// The label positions of each submission of whole commuting bases, `max_bases` to a
-    /// submission (`execution::basis_chunks`).
+    /// submission (`measurement::basis_chunks`).
     #[pyo3(signature=(labels, max_bases=None, weights=None))]
     fn basis_chunks(
         &self,
@@ -855,7 +835,7 @@ impl PyContext {
         weights: Option<Vec<f64>>,
     ) -> PyResult<Vec<Vec<usize>>> {
         py.detach(|| {
-            mandacaru_core::execution::basis_chunks(
+            mandacaru_quantum::measurement::basis_chunks(
                 &self.inner,
                 &labels,
                 weights.as_deref(),
@@ -865,21 +845,23 @@ impl PyContext {
         .map_err(error)
     }
     /// `(strings, bases)` of a batch of measurement requests, one circuit each
-    /// (`execution::batch_size`).
+    /// (`measurement::batch_size`).
     fn batch_size(&self, py: Python<'_>, requests: Vec<Vec<String>>) -> PyResult<(u64, u64)> {
-        py.detach(|| mandacaru_core::execution::batch_size(&self.inner, &requests))
+        py.detach(|| mandacaru_quantum::measurement::batch_size(&self.inner, &requests))
             .map_err(error)
     }
-    /// `<psi|P|psi>` of each string on a whole-register state (`execution::state_expectations`).
+    /// `<psi|P|psi>` of each string on a whole-register state (`measurement::state_expectations`).
     fn state_expectations(
         &self,
         py: Python<'_>,
         labels: Vec<String>,
-        state: numpy::PyReadonlyArray1<'_, mandacaru_core::quantum::C64>,
+        state: numpy::PyReadonlyArray1<'_, mandacaru_math::C64>,
     ) -> PyResult<Vec<f64>> {
         let state = state.as_slice()?.to_vec();
-        py.detach(|| mandacaru_core::execution::state_expectations(&self.inner, &labels, &state))
-            .map_err(error)
+        py.detach(|| {
+            mandacaru_quantum::measurement::state_expectations(&self.inner, &labels, &state)
+        })
+        .map_err(error)
     }
     fn compile_circuit(
         &self,
@@ -891,7 +873,7 @@ impl PyContext {
     ) -> PyResult<Vec<GateRecord>> {
         let out = py
             .detach(|| {
-                mandacaru_core::execution::compile(
+                mandacaru_quantum::measurement::compile(
                     &self.inner,
                     num_qubits,
                     &occupied,
@@ -906,7 +888,7 @@ impl PyContext {
             .map(|g| (g.name.to_owned(), g.first, g.second, g.angle))
             .collect())
     }
-    /// `(jobs, shots)` of one measurement of `bases` QWC bases (`execution::measurement_cost`).
+    /// `(jobs, shots)` of one measurement of `bases` QWC bases (`measurement::measurement_cost`).
     #[pyo3(signature=(bases, *, max_bases_per_job=None, job_per_basis=false, shots=0, noise_factors=1,
                       randomizations=1, shots_per_randomization=0))]
     #[allow(clippy::too_many_arguments)]
@@ -920,7 +902,7 @@ impl PyContext {
         randomizations: u64,
         shots_per_randomization: u64,
     ) -> PyResult<(u64, u64)> {
-        mandacaru_core::execution::measurement_cost(
+        mandacaru_quantum::measurement::measurement_cost(
             bases,
             max_bases_per_job,
             job_per_basis,
@@ -934,7 +916,7 @@ impl PyContext {
     #[pyo3(signature=(*,jobs=None,total_shots=None))]
     fn run_ledger(&self, jobs: Option<u64>, total_shots: Option<u64>) -> persistence::PyLedger {
         persistence::PyLedger {
-            inner: std::sync::Mutex::new(mandacaru_core::execution::RunLedger::new(
+            inner: std::sync::Mutex::new(mandacaru_quantum::measurement::RunLedger::new(
                 &self.inner,
                 jobs,
                 total_shots,
@@ -963,14 +945,14 @@ impl PyContext {
         }
         let (values, _memory) = copy(&self.inner, &links)?;
         py.detach(|| {
-            let _work = self.inner.reserve(mandacaru_core::product(&[
+            let _work = self.inner.reserve(mandacaru_math::product(&[
                 count, occupied, occupied, 16, 2,
             ])?)?;
             let matrices: Vec<_> = values
                 .chunks(occupied * occupied)
                 .map(|block| nalgebra::DMatrix::from_row_slice(occupied, occupied, block))
                 .collect();
-            mandacaru_core::periodic::berry::links::string_phase(&matrices, tolerance)
+            mandacaru_periodic::berry::links::string_phase(&matrices, tolerance)
         })
         .map_err(error)
     }
@@ -1098,7 +1080,7 @@ impl PyContext {
                     width_ha,
                     degeneracy,
                 );
-                Ok::<_, mandacaru_core::Error>((mu, occupations, entropy))
+                Ok::<_, mandacaru_math::Error>((mu, occupations, entropy))
             })
             .map_err(error)?;
         let out = PyDict::new(py);
@@ -1141,7 +1123,7 @@ impl PyContext {
                     positions
                         .len()
                         .checked_add(points.as_ref().map_or(0, |v| v.0.len()))
-                        .ok_or(mandacaru_core::Error::Overflow)?,
+                        .ok_or(mandacaru_math::Error::Overflow)?,
                     8,
                 ])?)?;
                 let positions: Vec<[f64; 3]> = positions
@@ -1165,7 +1147,7 @@ impl PyContext {
                         system.potential(&self.inner, &points, softening_bohr)
                     })
                     .transpose()?;
-                Ok::<_, mandacaru_core::Error>((result, potential))
+                Ok::<_, mandacaru_math::Error>((result, potential))
             })
             .map_err(error)?;
         let out = PyDict::new(py);
@@ -1204,14 +1186,14 @@ impl PyContext {
         relativity: &str,
         polish: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let model = mandacaru_core::models::atom::AtomModel {
+        let model = mandacaru_models::atom::AtomModel {
             functional: functional.to_string(),
-            relativity: mandacaru_core::models::relativity::Treatment::parse(relativity)
+            relativity: mandacaru_models::relativity::Treatment::parse(relativity)
                 .map_err(error)?,
             polish,
-            j_shares: mandacaru_core::models::configuration::JShares::LowerFirst,
+            j_shares: mandacaru_models::configuration::JShares::LowerFirst,
         };
-        let options = mandacaru_core::models::atom::AtomOptions {
+        let options = mandacaru_models::atom::AtomOptions {
             points,
             r_max,
             max_iterations,
@@ -1293,14 +1275,7 @@ impl PyContext {
     ) -> PyResult<Bound<'py, PyDict>> {
         let table = py
             .detach(|| {
-                mandacaru_core::basis::radial::confined(
-                    &self.inner,
-                    n,
-                    l,
-                    charge,
-                    radius_bohr,
-                    intervals,
-                )
+                mandacaru_basis::radial::confined(&self.inner, n, l, charge, radius_bohr, intervals)
             })
             .map_err(error)?;
         let out = PyDict::new(py);
@@ -1361,7 +1336,7 @@ impl PyContext {
             .transpose()?;
         let value = py
             .detach(|| {
-                mandacaru_core::models::xc::evaluate_fields_relativistic(
+                mandacaru_models::xc::evaluate_fields_relativistic(
                     &self.inner,
                     &grid.inner,
                     &rho,
@@ -1412,9 +1387,9 @@ impl PyContext {
         let (points, _memory) = copy(&self.inner, &coordinates)?;
         let (m, out) = py
             .detach(|| {
-                mandacaru_core::finite(&points, "basis coordinates")?;
+                mandacaru_math::finite(&points, "basis coordinates")?;
                 let basis =
-                    mandacaru_core::basis::Basis::build(&self.inner, &geometry.inner, basis_spec)?;
+                    mandacaru_basis::Basis::build(&self.inner, &geometry.inner, basis_spec)?;
                 let out = basis.evaluate_points(&self.inner, &points)?;
                 Ok::<_, Error>((basis.orbitals.len(), out))
             })
@@ -1434,12 +1409,11 @@ impl PyContext {
         cholesky_tolerance: Option<f64>,
         precision: &str,
     ) -> PyResult<molecular::PyIntegrals> {
-        let precision =
-            mandacaru_core::math::storage::Precision::parse(precision).map_err(error)?;
+        let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
         let geometry = geometry.inner.clone();
         let grid = match grid {
             Some(grid) => grid.inner.clone(),
-            None => mandacaru_core::math::SpatialGrid::from_geometry(
+            None => mandacaru_math::SpatialGrid::from_geometry(
                 &geometry,
                 [spacing_bohr; 3],
                 false,
@@ -1449,7 +1423,7 @@ impl PyContext {
         };
         let inner = py
             .detach(|| {
-                mandacaru_core::molecular::MolecularIntegrals::new(
+                mandacaru_molecular::MolecularIntegrals::new(
                     &self.inner,
                     geometry,
                     grid,
@@ -1465,7 +1439,7 @@ impl PyContext {
         })
     }
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_core::molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false))]
+    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false))]
     fn paw_molecular_integrals(
         &self,
         py: Python<'_>,
@@ -1478,9 +1452,8 @@ impl PyContext {
         precision: &str,
         consume: bool,
     ) -> PyResult<molecular::PyIntegrals> {
-        let precision =
-            mandacaru_core::math::storage::Precision::parse(precision).map_err(error)?;
-        let mut tables = mandacaru_core::paw::molecular::Arrays::new();
+        let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
+        let mut tables = mandacaru_molecular::paw::Arrays::new();
         for py_key in arrays.keys().iter() {
             let key: String = py_key.extract()?;
             let value = arrays.get_item(&py_key)?.ok_or_else(|| {
@@ -1499,7 +1472,7 @@ impl PyContext {
         let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
         let inner = py
             .detach(|| {
-                mandacaru_core::paw::molecular::build(
+                mandacaru_molecular::paw::build(
                     &self.inner,
                     geometry.inner.clone(),
                     grid.inner.clone(),
@@ -1575,7 +1548,7 @@ impl PyContext {
         let (canonical, _c) = copy(&self.inner, &canonical)?;
         let out = py
             .detach(|| {
-                mandacaru_core::molecular::correlation::from_block(
+                mandacaru_molecular::correlation::from_block(
                     &self.inner,
                     &oovv,
                     &energies,
@@ -1639,13 +1612,12 @@ impl PyContext {
         }
         let mut inner = py
             .detach(|| {
-                mandacaru_core::quantum::QuantumProblem::load(
+                mandacaru_core::persistence::Document::read(
                     &self.inner,
                     std::path::Path::new(&path),
-                    sector,
-                    dense,
-                    include_singles,
-                )
+                    mandacaru_core::persistence::HAMILTONIAN,
+                )?
+                .problem(&self.inner, sector, dense, include_singles)
                 .map(|problem| problem.with_precision(precision))
             })
             .map_err(error)?;
@@ -1672,7 +1644,7 @@ impl PyContext {
             inner: Context::with_offload_and_scratch(
                 threads,
                 memory_limit_bytes,
-                disk_offload_bytes.unwrap_or(mandacaru_core::context::DEFAULT_OFFLOAD_BYTES),
+                disk_offload_bytes.unwrap_or(mandacaru_math::context::DEFAULT_OFFLOAD_BYTES),
                 scratch_dir,
             )
             .and_then(|context| context.with_layout(kpts, bands))
@@ -1919,9 +1891,9 @@ impl PyContext {
         let (overlap, _q) = copy(&self.inner, &overlap)?;
         let result = py
             .detach(|| {
-                mandacaru_core::paw::spectrum::eigenpair(
+                mandacaru_paw::spectrum::eigenpair(
                     &self.inner,
-                    mandacaru_core::paw::spectrum::Channel {
+                    mandacaru_paw::spectrum::Channel {
                         radii: &radii,
                         potential: &potential,
                         projectors: &projectors,
@@ -2016,7 +1988,7 @@ impl PyContext {
         let ratios_slice = ratios.as_ref().map(|(vec, _res)| vec.as_slice());
         let out = py
             .detach(|| {
-                mandacaru_core::models::ts::tkatchenko_scheffler(
+                mandacaru_models::ts::tkatchenko_scheffler(
                     &geometry.inner,
                     functional,
                     ratios_slice,
@@ -2040,6 +2012,10 @@ impl PyContext {
         }
         dict.set_item("forces_ha_bohr", array(py, &[n, 3], forces_ha_flat)?)?;
         dict.set_item("forces_ev_angstrom", array(py, &[n, 3], forces_ev_flat)?)?;
+        if let Some(stress) = out.stress_ha_bohr3 {
+            let flat: Vec<f64> = stress.iter().flatten().copied().collect();
+            dict.set_item("stress_ha_bohr3", array(py, &[3, 3], flat)?)?;
+        }
         Ok(dict)
     }
 
@@ -2054,7 +2030,7 @@ impl PyContext {
             return Err(PyValueError::new_err("lattice_columns must be 3x3"));
         }
         let a: [f64; 9] = cell_slice.try_into().expect("a (3, 3) lattice");
-        let b = mandacaru_core::math::grid::reciprocal_matrix(&a).map_err(error)?;
+        let b = mandacaru_math::grid::reciprocal_matrix(&a).map_err(error)?;
         array(py, &[3, 3], b.to_vec())
     }
 }
@@ -2065,13 +2041,13 @@ pub(crate) fn setup_from_request(
     ctx: &Context,
     v: &serde_json::Value,
     dataset_paths: &[String],
-) -> PyResult<mandacaru_core::periodic::setup::PeriodicSetup> {
-    let mut input = mandacaru_core::periodic::setup::parse_input_json(v).map_err(error)?;
+) -> PyResult<mandacaru_periodic::setup::PeriodicSetup> {
+    let mut input = mandacaru_periodic::setup::parse_input_json(v).map_err(error)?;
     if input.dataset_files.is_none() && !dataset_paths.is_empty() {
         let mut files = Vec::with_capacity(dataset_paths.len());
         for p in dataset_paths {
             let digest =
-                mandacaru_core::paw::digest::dataset_content_sha256(ctx, std::path::Path::new(p))
+                mandacaru_paw::digest::dataset_content_sha256(ctx, std::path::Path::new(p))
                     .map_err(error)?;
             files.push((p.clone(), digest));
         }
@@ -2094,12 +2070,11 @@ pub(crate) fn setup_from_request(
     let mut datasets = Vec::with_capacity(dataset_paths.len());
     for p in dataset_paths {
         datasets.push(std::sync::Arc::new(
-            mandacaru_core::paw::record::PawDataset::read(ctx, std::path::Path::new(p))
-                .map_err(error)?,
+            mandacaru_paw::record::PawDataset::read(ctx, std::path::Path::new(p)).map_err(error)?,
         ));
     }
-    let directions = mandacaru_core::periodic::setup::parse_directions_json(v).map_err(error)?;
-    mandacaru_core::periodic::setup::create_setup_directed(ctx, input, directions, datasets)
+    let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
+    mandacaru_periodic::setup::create_setup_directed(ctx, input, directions, datasets)
         .map_err(error)
 }
 
@@ -2107,17 +2082,17 @@ pub(crate) fn setup_from_request(
 /// `OMP_NUM_THREADS`, then the hardware parallelism).
 #[pyfunction]
 pub fn num_threads() -> usize {
-    mandacaru_core::default_threads()
+    mandacaru_math::default_threads()
 }
 
 /// The hardware threads this process may use: the width of a dense product over a grid.
 #[pyfunction]
 pub fn grid_blas_threads() -> usize {
-    mandacaru_core::hardware_threads()
+    mandacaru_math::hardware_threads()
 }
 
 /// The workers each of `workers` concurrent jobs may use (the hardware threads shared out).
 #[pyfunction]
 pub fn worker_threads(workers: usize) -> usize {
-    mandacaru_core::worker_threads(workers)
+    mandacaru_math::worker_threads(workers)
 }

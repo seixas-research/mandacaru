@@ -1,10 +1,11 @@
 //! Hubbard functional model: the Dudarev fully-localized-limit energy and operator,
 //! the exactly solvable 2x2 and dimer models against their analytic values,
 //! rotation invariance, Hellmann-Feynman building blocks and refusals.
-use mandacaru_core::models::hubbard::{
-    self, double_counting, eigenvalue_range, evaluate, interaction, Evaluation, Hubbard, Spin,
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{
+    hubbard, hubbard::double_counting, hubbard::eigenvalue_range, hubbard::evaluate,
+    hubbard::interaction, hubbard::Evaluation, hubbard::Hubbard, hubbard::Spin,
 };
-use mandacaru_core::{Context, Error};
 use nalgebra::{DMatrix, SymmetricEigen};
 use num_complex::Complex64 as C64;
 

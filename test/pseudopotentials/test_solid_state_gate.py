@@ -20,19 +20,13 @@ scale 1.12 point, held for every scale.  The gate asks only whether an
 interior minimum *exists*; it is deliberately weaker than a lattice-constant
 test.
 
-Four tiers:
+Three tiers:
 
 * rule tests (fast): the flag thresholds, the minimum test and the fits,
   against analytic curves, no SCF;
 * library tests (fast, need ``MANDACARU_PAW_PATH``): every installed dataset
   declaring a semicore shell has its channel and partial waves, and the
   generator table agrees with the file;
-* one-center integrals: the reference of a scattering channel grows outside
-  the sphere (WP-0: Cu ``V`` 1e14 Ha before the cut in ``onecenter.py``), so
-  no installed dataset may have a one-center term above 1e3 Ha.  The terms
-  cost a reference-atom solve (about 20-30 s per element, measured), so the
-  slow tier checks Cu (the worst case) and ``MANDACARU_LIBRARY_AUDIT=1``
-  checks both libraries;
 * sentinels (``-m slow``, about two and a half minutes with the Cu check): Al,
   V and Ta crystals at SZP and five points.  The sweep of the whole library
   (``MANDACARU_LIBRARY_AUDIT=1``, hours, quiet machine) runs DZP at seven
@@ -112,11 +106,6 @@ KNOWN_FAILURES = {
        for s in ("Ce", "Sm", "Gd", "Dy", "Ho", "Tm")},
     **{("pbe-sr", s): (HEAVY_S, MEASURED) for s in ("Ra", "Ac", "Pa", "U")},
 }
-
-#: One-center integrals of an installed dataset must be of the size of a
-#: Hartree-scale quantity; the growing-reference bug gave 1e4 to 1e23.
-ONE_CENTER_BOUND_HARTREE = 1.0e3
-
 
 def crystal_of(symbol: str) -> Atoms:
     """The primitive cell the gate scans (experiment, or the proxy's volume)."""
@@ -399,26 +388,6 @@ def test_a_declared_semicore_has_its_channel_and_partial_waves(library, symbol):
         # the semicore wave and the valence wave of the channel
         assert len(_occupations(pp, l)) >= 2, (
             f"{library} {symbol}: the l={l} channel holds one partial wave only")
-
-
-def _assert_one_center_bounded(library, symbol):
-    from .onecenter_view import exact_one_center_terms
-    terms = exact_one_center_terms(_dataset(library, symbol))
-    for l, (V, K, D0) in terms.items():
-        for name, block in (("V", V), ("K", K), ("D0", D0)):
-            peak = float(np.abs(block).max())
-            assert np.isfinite(peak) and peak < ONE_CENTER_BOUND_HARTREE, (
-                f"{library} {symbol} l={l}: max|{name}| = {peak:.3g} Ha "
-                "(a scattering reference grows outside the sphere)")
-
-
-
-
-@pytest.mark.skipif(not os.environ.get("MANDACARU_LIBRARY_AUDIT"),
-                    reason="about 20-30 s per element; set MANDACARU_LIBRARY_AUDIT=1")
-@pytest.mark.parametrize("library, symbol", _library_cases())
-def test_no_dataset_has_an_unbounded_one_center_integral(library, symbol):
-    _assert_one_center_bounded(library, symbol)
 
 
 # --------------------------------------------------------------------------- #

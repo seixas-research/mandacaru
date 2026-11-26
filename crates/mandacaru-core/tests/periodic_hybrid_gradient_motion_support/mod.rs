@@ -12,18 +12,11 @@ use crate::{
     setup_gradients_support::context,
     setup_pulay_support::{bloch_values, Fixture},
 };
-use mandacaru_core::{
-    periodic::{
-        hybrid_gradient::Motion,
-        setup::{
-            pulay::{projection, KSamples, Matrix, Mesh},
-            shells::Shells,
-            spheres::Projector,
-        },
-        Crystal,
-    },
-    quantum::C64,
-    Buffer, Context, Result,
+use mandacaru_math::{Buffer, Context, Result, C64};
+use mandacaru_periodic::{
+    hybrid_gradient::Motion, setup::pulay::projection, setup::pulay::KSamples,
+    setup::pulay::Matrix, setup::pulay::Mesh, setup::shells::Shells, setup::spheres::Projector,
+    Crystal,
 };
 use serde_json::{json, Value};
 

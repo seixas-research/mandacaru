@@ -6,9 +6,9 @@
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::periodic::{
-    screened_augmentation::Augmentation,
-    screened_exchange::{energy_parts, exchange_operators_with},
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::energy_parts,
+    screened_exchange::exchange_operators_with,
 };
 use num_complex::Complex64;
 use periodic_screened_augmentation_support::*;

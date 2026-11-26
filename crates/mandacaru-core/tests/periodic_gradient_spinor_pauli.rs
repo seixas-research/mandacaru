@@ -7,13 +7,11 @@
 //! engine, so `Re tr[D pauli_sum(G)]` must equal `sum_a Re tr[component_a(D) G^a]` for ANY
 //! Hermitian `D` and ANY `G^a`: here random ones with every spin block populated, so a wrong
 //! channel, a transposed block or a dropped transverse block is a large miss.
-use mandacaru_core::models::noncollinear::component;
-use mandacaru_core::{
-    periodic::gradient::{
-        spinor::{doubled, doubled_layout, pauli_sum},
-        Layout, Matrix, Request,
-    },
-    quantum::C64,
+use mandacaru_math::C64;
+use mandacaru_models::noncollinear::component;
+use mandacaru_periodic::{
+    gradient::spinor::doubled, gradient::spinor::doubled_layout, gradient::spinor::pauli_sum,
+    gradient::Layout, gradient::Matrix, gradient::Request,
 };
 
 const M: usize = 5;

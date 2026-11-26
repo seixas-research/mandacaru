@@ -3,18 +3,15 @@
 //! sampled at, and the plain image sum the kernels are checked against.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    basis::{confinement::Potential, filter, table},
-    paw::{
-        confinement::{orbital, ChannelData, Prepared},
-        record::PawDataset,
-    },
-    periodic::setup::{
-        images::Region,
-        shells::{DenseRows, Radial, Sampling, Shell, Shells},
-        spheres::Projector,
-    },
-    Context,
+use mandacaru_basis::{confinement::Potential, filter, table};
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    confinement::orbital, confinement::ChannelData, confinement::Prepared, record::PawDataset,
+};
+use mandacaru_periodic::{
+    setup::images::Region, setup::shells::DenseRows, setup::shells::Radial,
+    setup::shells::Sampling, setup::shells::Shell, setup::shells::Shells,
+    setup::spheres::Projector,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
@@ -102,7 +99,7 @@ pub fn owners(basis: &Basis, centers: &[[f64; 3]]) -> Vec<usize> {
         .iter()
         .flat_map(|t| {
             let atom = centers.iter().position(|c| *c == t.center).unwrap();
-            std::iter::repeat(atom).take(t.ms.len())
+            std::iter::repeat_n(atom, t.ms.len())
         })
         .collect()
 }
@@ -308,11 +305,8 @@ pub fn image_sum(
                                     continue;
                                 }
                                 let d = (Vector3::from(*p) - origin) / radius[ip];
-                                let y = mandacaru_core::math::angular::complex(
-                                    t.l,
-                                    m,
-                                    [d[0], d[1], d[2]],
-                                );
+                                let y =
+                                    mandacaru_math::angular::complex(t.l, m, [d[0], d[1], d[2]]);
                                 out[(kk * functions + row) * points.len() + ip] +=
                                     phase * y * radial[ip];
                             }
@@ -416,7 +410,7 @@ pub fn spin_orbit_list(
     centers: &[[f64; 3]],
 ) -> (
     Vec<Projector>,
-    BTreeMap<(usize, usize), mandacaru_core::models::spin_orbit::Coupling>,
+    BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>,
 ) {
     let (mut out, mut couplings) = (Vec::new(), BTreeMap::new());
     for (atom, center) in centers.iter().enumerate() {
@@ -442,7 +436,7 @@ pub fn spin_orbit_list(
             }
             couplings.insert(
                 (atom, l as usize),
-                mandacaru_core::models::spin_orbit::Coupling {
+                mandacaru_models::spin_orbit::Coupling {
                     radial: entry.coupling.shape()[0],
                     values: entry.coupling.data().to_vec(),
                 },
@@ -501,8 +495,8 @@ pub fn frame_turn(density: &[f64]) -> f64 {
 pub fn triangle_input(
     files: Vec<(String, String)>,
     strain: Matrix3<f64>,
-) -> mandacaru_core::periodic::setup::parse::SetupInput {
-    use mandacaru_core::periodic::setup::parse::AtomSpec;
+) -> mandacaru_periodic::setup::parse::SetupInput {
+    use mandacaru_periodic::setup::parse::AtomSpec;
     let lattice = Matrix3::from_row_slice(&[10., 1., 0.5, 0., 10., 1., 0., 0., 8.]);
     let reference = lattice;
     let spacing = (0..3)
@@ -523,7 +517,7 @@ pub fn triangle_input(
             }
         })
         .collect();
-    mandacaru_core::periodic::setup::parse::SetupInput {
+    mandacaru_periodic::setup::parse::SetupInput {
         mesh: None,
         recipes: None,
         projector_basis: "raw".into(),
@@ -552,10 +546,10 @@ pub fn triangle_input(
 /// direction.
 pub fn textured_triangle(
     ctx: &Context,
-    input: &mandacaru_core::periodic::setup::parse::SetupInput,
+    input: &mandacaru_periodic::setup::parse::SetupInput,
     datasets: &[Arc<PawDataset>],
-) -> mandacaru_core::periodic::Crystal {
-    use mandacaru_core::periodic::setup::parse::create_setup;
+) -> mandacaru_periodic::Crystal {
+    use mandacaru_periodic::setup::parse::create_setup;
     let build = |input| {
         create_setup(ctx, input, datasets.to_vec())
             .unwrap()
@@ -586,7 +580,7 @@ pub fn textured_triangle(
 /// Starts the SCF of `crystal` (a spinor crystal) from `density`, the converged `[n, m_x, m_y, m_z]`
 /// of a neighboring geometry: a noncollinear texture has several nearby solutions, and a
 /// finite difference of its energy needs every displaced SCF on the reference's.
-pub fn restart(crystal: &mut mandacaru_core::periodic::Crystal, density: &[f64]) {
+pub fn restart(crystal: &mut mandacaru_periodic::Crystal, density: &[f64]) {
     let n = crystal.grid.index.points();
     assert_eq!(density.len(), 4 * n, "a spinor density has four blocks");
     crystal
@@ -631,9 +625,8 @@ impl Drop for TriangleSpecies {
 }
 
 pub fn triangle_species(ctx: &Context, core: bool) -> TriangleSpecies {
-    use mandacaru_core::{
-        parquet::Codec, paw::digest::dataset_content_sha256, paw::record::WriteSpec,
-    };
+    use mandacaru_parquet::Codec;
+    use mandacaru_paw::{digest::dataset_content_sha256, record::WriteSpec};
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let shipped =
@@ -684,66 +677,4 @@ pub fn triangle_species(ctx: &Context, core: bool) -> TriangleSpecies {
         datasets: vec![Arc::new(PawDataset::read(ctx, &path).unwrap())],
         scratch: Some(path),
     }
-}
-
-/// A grid proxy of what the Pauli-charge-channel expression of the core term (the one before
-/// MG-F8 5a) adds to the force of a rigid translation of the whole crystal, per axis (Ha/Bohr):
-/// the converged state's `v_exact - v_pauli` and `v_tau,exact - v_tau,pauli` against the SPECTRAL
-/// gradient of the core and of its kinetic density, not the slope of the cubic the engine places
-/// (it is 3.0e-5 along x where the engine's per-atom differences sum to about 7e-6). It is zero for
-/// a state whose frame does not turn or whose core is nowhere magnetic: the floor that makes the
-/// cored gates count. The exact old-minus-new numbers are in `dev_plan/DECISIONS.md`.
-pub fn pauli_core_force_gap(
-    crystal: &mandacaru_core::periodic::Crystal,
-    result: &mandacaru_core::periodic::PeriodicResult,
-) -> [f64; 3] {
-    use mandacaru_core::{math::fft::Fft3, periodic::spinor, quantum::C64};
-    let ctx = &crystal.context;
-    let n = crystal.grid.index.points();
-    let tau = result
-        .kinetic_density
-        .as_ref()
-        .expect("a meta-GGA state keeps its kinetic density");
-    let mut fft = Fft3::new(ctx, crystal.grid.index.shape()).unwrap();
-    let terms = spinor::exchange_correlation(
-        crystal,
-        &mut fft,
-        result.density.as_slice(),
-        Some(tau.as_slice()),
-    )
-    .unwrap();
-    let sources = terms
-        .core
-        .as_ref()
-        .expect("a spinor meta-GGA returns its core sources");
-    let pauli_kinetic = terms
-        .kinetic_potential
-        .as_ref()
-        .expect("a meta-GGA returns v_tau");
-    let core_tau = crystal
-        .core_tau
-        .as_ref()
-        .expect("a meta-GGA crystal has its core kinetic density");
-    let mut gap = [0.; 3];
-    for (axis, to) in gap.iter_mut().enumerate() {
-        let mut slope = |field: &[f64]| -> Vec<f64> {
-            let mut work: Vec<C64> = field.iter().map(|v| C64::new(*v, 0.)).collect();
-            fft.transform(&mut work, false).unwrap();
-            for (k, w) in work.iter_mut().enumerate() {
-                *w *= C64::new(0., crystal.xc_wave.as_slice()[axis * n + k]);
-            }
-            fft.transform(&mut work, true).unwrap();
-            work.iter().map(|v| v.re).collect()
-        };
-        let (d_core, d_tau) = (slope(crystal.core.as_slice()), slope(core_tau.as_slice()));
-        let dv = crystal.grid.index.dv();
-        *to = dv
-            * (0..n)
-                .map(|k| {
-                    (sources.potential.as_slice()[k] - terms.potential.as_slice()[k]) * d_core[k]
-                        + (sources.kinetic.as_slice()[k] - pauli_kinetic.as_slice()[k]) * d_tau[k]
-                })
-                .sum::<f64>();
-    }
-    gap
 }

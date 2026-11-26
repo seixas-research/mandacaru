@@ -17,23 +17,18 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_spheres_support;
 
-use mandacaru_core::periodic::{
-    hubbard_gradient::displacement,
-    setup::{
-        pulay::{projection, Matrix},
-        shells::Shells,
-        spheres::Projector,
-        strain_spheres::projection_strain,
-    },
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    hubbard_gradient::displacement, setup::pulay::projection, setup::pulay::Matrix,
+    setup::shells::Shells, setup::spheres::Projector, setup::strain_spheres::projection_strain,
 };
-use mandacaru_core::Context;
 use nalgebra::Matrix3;
 use periodic_gradient_crystals_support::Data;
 use setup_gradients_support::context;
-use setup_pulay_support::{density, Fixture, KPOINT};
+use setup_pulay_support::{density, KPOINT};
 use strain_spheres_support::{
     hubbard::{build, without_image, Toy},
-    local::{skew_lattice, Control},
+    local::Control,
     variant, Form,
 };
 
@@ -56,21 +51,6 @@ fn density_at(m: usize) -> impl Fn(usize) -> Matrix {
             d.conjugate()
         }
     }
-}
-
-fn si_like(ctx: &Context, name: &'static str, count: usize) -> Toy {
-    let fx = Fixture::new(ctx, name);
-    let m = count_zero(&fx.shells);
-    build(
-        ctx,
-        fx.lattice,
-        &fx.shells,
-        &fx.owner,
-        &fx.projectors,
-        fx.atoms(),
-        kpoints(count),
-        density_at(m),
-    )
 }
 
 fn lih(ctx: &Context) -> Toy {
@@ -218,4 +198,3 @@ fn check(name: &str, toy: &Toy, transposed: Control) {
 fn the_plus_u_strain_of_the_skew_lih_cell_equals_the_layer() {
     check("lih", &lih(&context()), Control::Asserted);
 }
-

@@ -5,11 +5,8 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::davidson::lowest_root,
-    molecular::{scf::STABILITY_TOLERANCE, MeanField, MolecularIntegrals, ScfOptions},
-    Context,
-};
+use mandacaru_math::{davidson::lowest_root, Context};
+use mandacaru_molecular::{scf::STABILITY_TOLERANCE, MeanField, MolecularIntegrals, ScfOptions};
 use nalgebra::Matrix3;
 use paw_supercell_support::{cells_with_basis, molecular_integrals, molecule_in_a_box, Primitive};
 
@@ -62,7 +59,7 @@ fn curvature_over_root(integrals: &MolecularIntegrals, state: &MeanField) -> f64
     let step = 2e-3;
     let energy = |angle: f64| {
         let d = hessian.rotated_densities(&root.vector, angle).unwrap();
-        integrals.hartree_fock_energy(&state.method, &d).unwrap()
+        integrals.hartree_fock_energy(state.method, &d).unwrap()
     };
     (energy(step) - 2. * energy(0.) + energy(-step)) / (step * step) / root.value
 }
@@ -178,7 +175,7 @@ fn triplet_oxygen_ghf_projects_its_spin_rotations() {
 /// SZ hydrogen atom (one function) has no rotation at all.
 #[test]
 fn a_channel_without_occupied_orbitals_has_no_rotation() {
-    use mandacaru_core::math::davidson::Symmetric;
+    use mandacaru_math::davidson::Symmetric;
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let ion = diatomic(&ctx, "H", "H", 2.0);
     let uhf = ion.mean_field("uhf", [1, 0], &options()).unwrap();
@@ -231,7 +228,7 @@ fn a_continued_state_is_never_a_converged_saddle() {
 /// descent) to a noncollinear state below the UHF one, converged with no negative root.
 #[test]
 fn a_frustrated_triangle_is_followed_off_its_collinear_ghf_saddle() {
-    use mandacaru_core::math::davidson::Symmetric;
+    use mandacaru_math::davidson::Symmetric;
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let side = 3.0;
     let radius = side / 3f64.sqrt();
@@ -266,7 +263,8 @@ fn a_frustrated_triangle_is_followed_off_its_collinear_ghf_saddle() {
 /// of the result equals the dense one.
 #[test]
 fn a_stretched_hydrogen_lattice_is_followed_above_the_dense_limit() {
-    use mandacaru_core::{math::davidson::Symmetric, molecular::scf::DENSE_HESSIAN_LIMIT};
+    use mandacaru_math::davidson::Symmetric;
+    use mandacaru_molecular::scf::DENSE_HESSIAN_LIMIT;
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let spacing = 2.6;
     let mut atoms: Vec<(&'static str, [f64; 3])> = Vec::new();
@@ -360,4 +358,3 @@ fn open_shell_atoms_converge_to_stable_uhf_states() {
         ("C", "DZP", 2.0),
     ]);
 }
-

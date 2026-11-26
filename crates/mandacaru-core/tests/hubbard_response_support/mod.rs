@@ -9,8 +9,11 @@ pub mod models;
 pub use exact::*;
 pub use models::*;
 
-use mandacaru_core::models::hubbard_response::{measure, Fit, Options, Probe, Response};
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{
+    hubbard_response::measure, hubbard_response::Fit, hubbard_response::Options,
+    hubbard_response::Probe, hubbard_response::Response,
+};
 use nalgebra::DMatrix;
 
 pub fn context() -> Context {

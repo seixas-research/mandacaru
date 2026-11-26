@@ -1,4 +1,4 @@
-use mandacaru_core::math::gemm::{complex_gram, multiply, MatrixMut, MatrixRef};
+use mandacaru_math::{gemm::complex_gram, gemm::multiply, gemm::MatrixMut, gemm::MatrixRef};
 use num_complex::Complex64;
 
 #[test]

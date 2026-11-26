@@ -1,28 +1,14 @@
 //! Reference-atom solver: the Pulay mixer, configuration selection and the relativistic
 //! invariants.
-use mandacaru_core::{
-    models::{
-        atom::{self, AtomModel, AtomOptions},
-        configuration,
-        mixing::{density_change, PulayMixer},
-        numerov,
-        relativity::{self, Treatment},
-        selection,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::{
+    atom, atom::AtomModel, atom::AtomOptions, configuration, mixing::density_change,
+    mixing::PulayMixer, numerov, relativity, relativity::Treatment, selection,
 };
 use std::f64::consts::PI;
 
 fn context() -> Context {
     Context::new(Some(1), 1 << 30).unwrap()
-}
-
-fn nan_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else {
-        a.max(b)
-    }
 }
 
 fn options(points: usize, r_max: f64) -> AtomOptions {
@@ -411,13 +397,3 @@ fn unsupported_requests_raise_instead_of_choosing_another_calculation() {
     )
     .is_err());
 }
-
-/// `max |v_{i+1} - 2 v_i + v_{i-1}| / h^2` over `lo <= r < hi`: the roughness of a potential.
-fn roughness(r: &[f64], v: &[f64], lo: f64, hi: f64) -> f64 {
-    let h = r[1] - r[0];
-    (1..r.len() - 1)
-        .filter(|&i| r[i] >= lo && r[i] < hi)
-        .map(|i| (v[i + 1] - 2. * v[i] + v[i - 1]).abs() / (h * h))
-        .fold(0., nan_max)
-}
-

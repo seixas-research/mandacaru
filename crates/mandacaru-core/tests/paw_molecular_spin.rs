@@ -6,7 +6,8 @@
 //! is the derivative of its energy. All on the synthetic hydrogen-like species.
 mod paw_molecular_support;
 
-use mandacaru_core::{molecular::ScfOptions, Context, Geometry, LengthUnit};
+use mandacaru_math::{Context, Geometry, LengthUnit};
+use mandacaru_molecular::ScfOptions;
 use paw_molecular_support::{integrals, H2};
 
 fn options() -> ScfOptions {

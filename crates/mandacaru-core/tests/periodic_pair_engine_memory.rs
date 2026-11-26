@@ -22,15 +22,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use mandacaru_core::periodic::wannier::downfold::basis::FORM_BLOCK;
-use mandacaru_core::{
-    molecular::{
-        periodic::paw::{two_body_energies, two_body_gradient, two_body_gradient_on, PawSupercell},
-        MolecularIntegrals,
-    },
-    periodic::setup::PeriodicSetup,
-    Context,
+use mandacaru_math::Context;
+use mandacaru_molecular::{
+    periodic::paw::two_body_energies, periodic::paw::two_body_gradient,
+    periodic::paw::two_body_gradient_on, periodic::paw::PawSupercell, MolecularIntegrals,
 };
+use mandacaru_periodic::setup::PeriodicSetup;
+use mandacaru_periodic::wannier::downfold::basis::FORM_BLOCK;
 use nalgebra::DMatrix;
 use paw_supercell_support::{cells_of, hydrogen_chain_cell};
 use std::sync::Arc;

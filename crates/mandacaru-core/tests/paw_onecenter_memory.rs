@@ -2,8 +2,8 @@
 //! measures the heap the call really takes and compares it with the `Context` peak.
 //! One test only: the counters are per thread, but a second test would make the
 //! baseline depend on the harness.
-use mandacaru_core::paw::onecenter_hybrid::{exact_atom, exact_atom_peak_bytes};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_paw::{onecenter_hybrid::exact_atom, onecenter_hybrid::exact_atom_peak_bytes};
 use nalgebra::DMatrix;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

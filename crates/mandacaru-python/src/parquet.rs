@@ -1,11 +1,11 @@
 //! Bindings of the Parquet reader and writer. Inputs are copied in after a
 //! layout check (the copy is charged to the context budget first), outputs are
 //! owned arrays and lists, and the file I/O runs with the GIL released. The
-//! format lives in `mandacaru_core::parquet`.
+//! format lives in `mandacaru_parquet`.
 use super::{array, error, layout, PyContext};
-use mandacaru_core::{
-    parquet::{self, Codec, Column, ColumnKind, Table, Utf8Column, WriteOptions},
-    Context, Error,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{
+    self as parquet, Codec, Column, ColumnKind, Table, Utf8Column, WriteOptions,
 };
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::{

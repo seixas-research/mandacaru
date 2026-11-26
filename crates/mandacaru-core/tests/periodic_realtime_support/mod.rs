@@ -1,14 +1,11 @@
 //! The real-time spectrum of a kick pair, shared by the DFT+U and the spinor crystal real-time
 //! gates (`periodic_realtime_hubbard.rs`, `periodic_realtime_spinor.rs`).
 #![allow(dead_code)]
-use mandacaru_core::{
-    math::linalg::eigen,
-    models::time_spectrum::{dielectric_function, Window},
-    periodic::{
-        bloch_mesh::Sampler,
-        optics::realtime::{propagate, CrystalRealTime, Prepared, Request},
-    },
-    quantum::C64,
+use mandacaru_math::{linalg::eigen, C64};
+use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window};
+use mandacaru_periodic::{
+    bloch_mesh::Sampler, optics::realtime::propagate, optics::realtime::CrystalRealTime,
+    optics::realtime::Prepared, optics::realtime::Request,
 };
 use nalgebra::DMatrix;
 

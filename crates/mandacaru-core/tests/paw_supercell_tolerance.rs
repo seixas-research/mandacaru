@@ -8,13 +8,12 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
-use paw_supercell_support::{cells_with_basis, hydrogen_chain_cell, silicon_cell, Primitive};
+use mandacaru_quantum::ModelProblem;
+use paw_supercell_support::{cells_with_basis, silicon_cell, Primitive};
 
-use mandacaru_core::{
-    molecular::{periodic::paw::SUPERCELL_CHOLESKY_TOLERANCE, MolecularIntegrals, ScfOptions},
-    quantum::SolveOptions,
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::SolveOptions;
 use std::sync::Arc;
 
 const REFERENCE: f64 = 1e-12;
@@ -28,7 +27,7 @@ struct Run {
 }
 
 fn run(
-    setup: &Arc<mandacaru_core::periodic::setup::PeriodicSetup>,
+    setup: &Arc<mandacaru_periodic::setup::PeriodicSetup>,
     mesh: [usize; 3],
     tolerance: Option<f64>,
     active: bool,
@@ -77,17 +76,9 @@ fn run(
     }
 }
 
-fn silicon(basis: &str, _mesh: [usize; 3]) -> Arc<mandacaru_core::periodic::setup::PeriodicSetup> {
+fn silicon(basis: &str, _mesh: [usize; 3]) -> Arc<mandacaru_periodic::setup::PeriodicSetup> {
     let ctx = Context::new(Some(2), 3 << 30).unwrap();
     let cell: Primitive = silicon_cell();
-    Arc::new(cells_with_basis(
-        &ctx, "lda-sr", false, &cell, 1, [0.; 3], basis,
-    ))
-}
-
-fn hydrogen_chain(basis: &str) -> Arc<mandacaru_core::periodic::setup::PeriodicSetup> {
-    let ctx = Context::new(Some(2), 3 << 30).unwrap();
-    let cell: Primitive = hydrogen_chain_cell();
     Arc::new(cells_with_basis(
         &ctx, "lda-sr", false, &cell, 1, [0.; 3], basis,
     ))
@@ -128,4 +119,3 @@ fn the_energy_per_cell_follows_the_tolerance_on_silicon_sz() {
         );
     }
 }
-

@@ -1,6 +1,6 @@
-use mandacaru_core::periodic::space_group::catalog::centering_vectors;
-use mandacaru_core::periodic::space_group::standard::standardize_operations;
-use mandacaru_core::periodic::space_group::{find, identify, Cell};
+use mandacaru_periodic::space_group::catalog::centering_vectors;
+use mandacaru_periodic::space_group::standard::standardize_operations;
+use mandacaru_periodic::{space_group::find, space_group::identify, space_group::Cell};
 use nalgebra::Matrix3;
 use std::collections::HashSet;
 

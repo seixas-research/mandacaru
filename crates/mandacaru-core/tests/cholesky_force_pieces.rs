@@ -3,10 +3,12 @@
 //! pieces `(Z, C)` against the adjoint of `math::pivoted_cholesky` (the triangle convention, the
 //! pair multiplicity), the derivative of `S^-1/2` against a difference of two overlaps, and the
 //! Frechet map of an eigenvalue truncation against a difference of the truncated matrix.
-use mandacaru_core::math::linalg::real_eigen;
-use mandacaru_core::math::pivoted_cholesky::PivotedCholesky;
-use mandacaru_core::molecular::cholesky_force::{frechet, inverse_root_adjoint, pivot_adjoint};
-use mandacaru_core::molecular::double_factorized::LeafSplit;
+use mandacaru_math::linalg::real_eigen;
+use mandacaru_math::pivoted_cholesky::PivotedCholesky;
+use mandacaru_molecular::double_factorized::LeafSplit;
+use mandacaru_molecular::{
+    cholesky_force::frechet, cholesky_force::inverse_root_adjoint, cholesky_force::pivot_adjoint,
+};
 use nalgebra::DMatrix;
 
 /// Deterministic uniform numbers in `[-1, 1)` (splitmix64).
@@ -149,7 +151,7 @@ fn the_frechet_map_equals_a_difference_of_the_truncated_matrix() {
         let mut out = DMatrix::<f64>::zeros(n, n);
         for &t in order.iter().take(keep) {
             let v = vectors.column(t);
-            out += values[t] * &v * v.transpose();
+            out += values[t] * v * v.transpose();
         }
         out
     };

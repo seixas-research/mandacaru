@@ -2,11 +2,12 @@
 //! geometry: the distances of the square lattice, the high-symmetry points of every named
 //! lattice lying on the zone boundary (and at their known Cartesian positions), the mesh points
 //! on a path, and the orbits of the point group, weights summing to one.
-use mandacaru_core::periodic::kpath::{
-    convention, interpolate, irreducible_zone, select, BandPath, Metric,
+use mandacaru_math::Context;
+use mandacaru_periodic::spectrum;
+use mandacaru_periodic::{
+    kpath::convention, kpath::interpolate, kpath::irreducible_zone, kpath::select, kpath::BandPath,
+    kpath::Metric,
 };
-use mandacaru_core::periodic::spectrum;
-use mandacaru_core::Context;
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 
@@ -292,11 +293,11 @@ fn reduce(
     numbers: &[u32],
     size: [usize; 3],
     gamma: bool,
-) -> mandacaru_core::periodic::kpath::Zone {
+) -> mandacaru_periodic::kpath::Zone {
     irreducible_zone(&context(), cell, fractional, numbers, size, gamma, 1e-5).unwrap()
 }
 
-fn check_zone(zone: &mandacaru_core::periodic::kpath::Zone) {
+fn check_zone(zone: &mandacaru_periodic::kpath::Zone) {
     let mesh = &zone.mesh;
     assert!((mesh.weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
     assert_eq!(mesh.mapping.len(), mesh.full.len());

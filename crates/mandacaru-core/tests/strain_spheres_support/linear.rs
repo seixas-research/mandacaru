@@ -6,20 +6,15 @@
 
 use super::local::Local;
 use crate::setup_gradients_support::Cell;
-use mandacaru_core::{
-    math::angular,
-    paw::{
-        local_split::{lattice_angular_rule, radial_rule, short_range_potential_derivative},
-        multipole::shape_function,
-    },
-    periodic::setup::{
-        ions::{
-            short_range_ion_compensation, LocalPotential, SPHERE_AZIMUTHAL, SPHERE_POLAR,
-            SPHERE_RADIAL,
-        },
-        shapes::{visit_lattice, Sites},
-    },
-    Context,
+use mandacaru_math::{angular, Context};
+use mandacaru_paw::{
+    local_split::lattice_angular_rule, local_split::radial_rule,
+    local_split::short_range_potential_derivative, multipole::shape_function,
+};
+use mandacaru_periodic::{
+    setup::ions::short_range_ion_compensation, setup::ions::LocalPotential,
+    setup::ions::SPHERE_AZIMUTHAL, setup::ions::SPHERE_POLAR, setup::ions::SPHERE_RADIAL,
+    setup::shapes::visit_lattice, setup::shapes::Sites,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;

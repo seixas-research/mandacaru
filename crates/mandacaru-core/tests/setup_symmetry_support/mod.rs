@@ -1,15 +1,12 @@
 //! Shared by the `setup_symmetry*` tests: the cells (Si, Al, Mg hcp) and the group-closure check.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    periodic::setup::symmetry::{Geometry, Symmetry},
-    units::BOHR_TO_ANGSTROM,
-};
+use mandacaru_math::units::BOHR_TO_ANGSTROM;
+use mandacaru_periodic::{setup::symmetry::Geometry, setup::symmetry::Symmetry};
 use nalgebra::Matrix3;
 
 pub const SYMPREC: f64 = 1e-5 / BOHR_TO_ANGSTROM;
 pub const T2: f64 = 1e-12;
-
 
 /// A cell with its atoms; `rows` are ASE-style lattice rows in Angstrom.
 pub struct Cell {

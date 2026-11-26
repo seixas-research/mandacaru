@@ -8,12 +8,13 @@
 //! - Hellmann-Feynman derivatives dE/dU and dE/dJ vs finite differences.
 //! - Inert/active behavior and refusals.
 //! - Bit-identical reproducibility on repeated calls.
-use mandacaru_core::models::hubbard::{evaluate, Form, Hubbard, Spin};
-use mandacaru_core::models::hubbard_liechtenstein::{
-    evaluate_with_basis, evaluate_with_coupling, evaluate_with_ratios, Liechtenstein,
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{hubbard::evaluate, hubbard::Form, hubbard::Hubbard, hubbard::Spin};
+use mandacaru_models::{
+    hubbard_liechtenstein::evaluate_with_basis, hubbard_liechtenstein::evaluate_with_coupling,
+    hubbard_liechtenstein::evaluate_with_ratios, hubbard_liechtenstein::Liechtenstein,
 };
-use mandacaru_core::models::hubbard_slater::{Basis, Coupling, Ratios};
-use mandacaru_core::{Context, Error};
+use mandacaru_models::{hubbard_slater::Basis, hubbard_slater::Coupling, hubbard_slater::Ratios};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 
@@ -410,7 +411,7 @@ fn potential_is_hermitian_and_derivative_of_energy() {
             let delta_flat = flat(&delta);
 
             let e_at = |step: f64| -> f64 {
-                let mut perturbed = vec![n_up.clone(), n_dn.clone()];
+                let mut perturbed = [n_up.clone(), n_dn.clone()];
                 for k in 0..p * p {
                     perturbed[s][k] += delta_flat[k] * step;
                 }
@@ -709,7 +710,7 @@ fn refusals() {
     // l not 2 or 3 raises
     let h = Hubbard::with_form(4.0, 1.0, Form::Liechtenstein).unwrap();
     assert!(matches!(
-        evaluate(&ctx, &h, 1, Spin::Restricted, &[&vec![C64::default(); 9]]),
+        evaluate(&ctx, &h, 1, Spin::Restricted, &[&[C64::default(); 9]]),
         Err(Error::Invalid(m)) if m.contains("d or f shell")
     ));
 

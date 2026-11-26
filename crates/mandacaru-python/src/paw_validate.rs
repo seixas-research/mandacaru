@@ -1,10 +1,10 @@
-//! Bindings of the PAW dataset validation entry (`mandacaru_core::paw::validate`): every per-file
+//! Bindings of the PAW dataset validation entry (`mandacaru_paw::validate`): every per-file
 //! gate on one record, returned as data. No threshold and no comparison lives here; the rows come
 //! back as the core made them.
 use super::{error, paw_record, PyContext};
-use mandacaru_core::paw::{
-    record::PawDataset,
-    validate::{validate, GateReport, Options, GATES},
+use mandacaru_paw::{
+    record::PawDataset, validate::validate, validate::GateReport, validate::Options,
+    validate::GATES,
 };
 use pyo3::{
     prelude::*,
@@ -51,7 +51,7 @@ pub(crate) fn report_dict<'py>(
 
 fn run<'py>(
     py: Python<'py>,
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     dataset: &PawDataset,
     twin: Option<&PawDataset>,
     bond: Option<f64>,
@@ -64,6 +64,7 @@ fn run<'py>(
                 &Options {
                     twin,
                     bond,
+                    atom_solver: Some(mandacaru_periodic::atom_scf::levels),
                     ..Options::default()
                 },
             )

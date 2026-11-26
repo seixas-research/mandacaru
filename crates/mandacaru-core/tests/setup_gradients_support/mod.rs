@@ -7,15 +7,11 @@
 #[path = "../setup_support/mod.rs"]
 mod support;
 
-use mandacaru_core::{
-    paw::record::PawDataset,
-    periodic::setup::{
-        ions::LocalPotential,
-        shapes::{Atom, Channel, Sites},
-        shells::Shells,
-        PeriodicSetup,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_periodic::{
+    setup::ions::LocalPotential, setup::shapes::Atom, setup::shapes::Channel, setup::shapes::Sites,
+    setup::shells::Shells, setup::PeriodicSetup,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;

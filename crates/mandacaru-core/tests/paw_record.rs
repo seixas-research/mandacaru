@@ -9,8 +9,8 @@ mod paw_record_support;
 
 use std::collections::BTreeMap;
 
-use mandacaru_core::parquet;
-use mandacaru_core::paw::record::{digits, PawDataset, METADATA_KEY};
+use mandacaru_parquet as parquet;
+use mandacaru_paw::{record::digits, record::PawDataset, record::METADATA_KEY};
 use paw_record_support::*;
 
 // ---------------------------------------------------------------------------
@@ -55,8 +55,8 @@ fn the_digits_rule_follows_the_c_library_at_its_edges() {
 /// count and every column follow the stride.
 #[test]
 fn a_file_written_at_another_stride_is_read_with_its_own_step() {
-    use mandacaru_core::parquet::Codec;
-    use mandacaru_core::paw::record::WriteSpec;
+    use mandacaru_parquet::Codec;
+    use mandacaru_paw::record::WriteSpec;
     let ctx = context();
     let ds = PawDataset::read(&ctx, &library().join("pbe-fr/Pb.parquet")).unwrap();
     let dir = TempDir::new("stride");

@@ -3,8 +3,8 @@
 //! channels; a failed s completeness above any scattering defect; otherwise the worst defect
 //! over its own tolerance), the earlier attempt winning a tie, and the numbers of the Ce flag
 //! of the A0 freeze. Wrong rankings must pick another attempt, and by a large margin.
-use mandacaru_core::paw::diagnose::{view::Key, Diagnosis};
-use mandacaru_core::paw::generate::ranking::{Badness, Keeper};
+use mandacaru_paw::{diagnose::view::Key, diagnose::Diagnosis};
+use mandacaru_paw::{generate::ranking::Badness, generate::ranking::Keeper};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -178,7 +178,7 @@ fn wrong_rankings_choose_another_attempt_by_a_wide_margin() {
     };
     let without_ghosts = oracle(&|a, b| better(&blind(a), &blind(b)));
     assert_eq!(without_ghosts, 0);
-    let tolerance = mandacaru_core::paw::diagnose::ghosts::GHOST_TOLERANCE;
+    let tolerance = mandacaru_paw::diagnose::ghosts::GHOST_TOLERANCE;
     let depth = 0.133;
     assert!(
         depth / tolerance > 100.0,

@@ -4,7 +4,8 @@
 //! `ni2_afm` (two Ni atoms 4.7 Bohr apart with opposite moments). Needs `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
 
-use mandacaru_core::{periodic::Crystal, Context};
+use mandacaru_math::Context;
+use mandacaru_periodic::Crystal;
 use nalgebra::Matrix3;
 
 #[path = "../setup_support/mod.rs"]
@@ -68,7 +69,7 @@ pub fn try_load(
     ctx: &Context,
     case: &str,
     edit: impl FnOnce(&mut serde_json::Value),
-) -> mandacaru_core::Result<Crystal> {
+) -> mandacaru_math::Result<Crystal> {
     let mut metadata = support::snapshot_json(&load(ctx, case));
     edit(&mut metadata);
     Crystal::from_json(ctx, &metadata.to_string())

@@ -13,17 +13,10 @@
 //! with `G0` the reciprocal vector that reduces `k + q`. Also the compressibility sum rule
 //! `chi_00(q = 0) = -dn/dmu` and the constrained limits (all weight in the target subspace gives
 //! `chi = 0`; no weight gives the full RPA).
-use mandacaru_core::{
-    math::{storage::ComplexSamples, SpatialGrid},
-    periodic::{
-        screening::{
-            bloch::Bloch,
-            medium::{within, Medium},
-        },
-        spectrum::Smearing,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{storage::ComplexSamples, Context, SpatialGrid, C64};
+use mandacaru_periodic::{
+    screening::bloch::Bloch, screening::medium::within, screening::medium::Medium,
+    spectrum::Smearing,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;

@@ -3,14 +3,11 @@
 //! on a device, the Z vector of the shift-rule gradient and Hessian with its covariance from the
 //! energies' shot noise (`measured_z`), checked against the scatter of repeated sampled runs, and
 //! the refusal of a curvature that shot noise swamps.
-use mandacaru_core::{
-    math::{symmetric_solve, SpatialGrid},
-    molecular::MolecularIntegrals,
-    quantum::{
-        lagrangian::{Ansatz, Options, Residual},
-        QuantumProblem, SolveOptions,
-    },
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{symmetric_solve, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    lagrangian::Ansatz, lagrangian::Options, lagrangian::Residual, QuantumProblem, SolveOptions,
 };
 use nalgebra::DMatrix;
 
@@ -150,11 +147,11 @@ fn the_exact_z_vector_matches_the_differenced_hessian_and_its_tangent_gives_z_do
         }
         assert!(z.solve.noise < 1e-12 && z.solve.exact && z.solve.gradient_evaluations == 0);
         // psi ± s psi' reproduce z . g exactly through the energy (a quadratic form).
-        let energy = |s: &mandacaru_core::quantum::State| {
+        let energy = |s: &mandacaru_algebra::State| {
             let psi = s.complex128().unwrap();
             let basis = problem.register("test").unwrap();
             let action = problem.hamiltonian.apply(&context, basis, psi).unwrap();
-            mandacaru_core::quantum::evolution::inner(psi, action.as_slice()).re
+            mandacaru_quantum::evolution::inner(psi, action.as_slice()).re
         };
         let through_states = (energy(&z.plus) - energy(&z.minus)) / (2. * z.scale);
         assert!(
@@ -198,7 +195,7 @@ fn h2_register_free(context: &Context) -> QuantumProblem {
         .problem_in(
             context,
             "jordan_wigner",
-            mandacaru_core::quantum::Space::Pauli {
+            mandacaru_quantum::Space::Pauli {
                 number_conserving: true,
             },
             false,
@@ -217,9 +214,10 @@ fn prepared(
     context: &Context,
     n: usize,
     reference: u64,
-    request: &mandacaru_core::quantum::execution::Request,
+    request: &mandacaru_quantum::execution::Request,
 ) -> (Vec<f64>, Vec<u64>, Vec<u64>, Vec<f64>) {
-    use mandacaru_core::quantum::{Basis, Operator, C64};
+    use mandacaru_algebra::{Basis, Operator};
+    use mandacaru_math::C64;
     let basis = Basis::register(context, n).unwrap();
     let mut state = vec![C64::default(); basis.len()];
     state[basis.index(reference).unwrap()] = C64::new(1., 0.);
@@ -279,7 +277,7 @@ fn parity(ket: u64, mask: u64) -> f64 {
 fn answer(
     context: &Context,
     problem: &QuantumProblem,
-    requests: &[mandacaru_core::quantum::execution::Request],
+    requests: &[mandacaru_quantum::execution::Request],
     shots: Option<u64>,
     seed: &mut u64,
 ) -> Vec<Vec<f64>> {
@@ -336,12 +334,12 @@ fn device_z(
     declared: u64,
     sampled: bool,
     seed: &mut u64,
-) -> mandacaru_core::Result<(
-    mandacaru_core::quantum::execution::DeviceHessian,
-    mandacaru_core::quantum::lagrangian::MeasuredZ,
+) -> mandacaru_math::Result<(
+    mandacaru_quantum::execution::DeviceHessian,
+    mandacaru_quantum::lagrangian::MeasuredZ,
 )> {
-    use mandacaru_core::quantum::execution::{CircuitExecution, Request, Response};
-    let mut call = |requests: &[Request]| -> mandacaru_core::Result<Response> {
+    use mandacaru_quantum::{execution::CircuitExecution, execution::Request, execution::Response};
+    let mut call = |requests: &[Request]| -> mandacaru_math::Result<Response> {
         Ok(Response::Expectations(answer(
             context,
             problem,
@@ -356,7 +354,7 @@ fn device_z(
         floor: 0.,
         ..Default::default()
     };
-    let solved = mandacaru_core::quantum::lagrangian::measured_z(
+    let solved = mandacaru_quantum::lagrangian::measured_z(
         &measured.gradient,
         &measured.hessian,
         &measured.energies,
@@ -443,8 +441,10 @@ fn a_curvature_within_five_of_its_shot_errors_is_refused_by_name() {
             })
             .expect("a pool generator with a gradient at the reference");
         let curvature = |theta: f64, seed: &mut u64| {
-            use mandacaru_core::quantum::execution::{CircuitExecution, Request, Response};
-            let mut call = |requests: &[Request]| -> mandacaru_core::Result<Response> {
+            use mandacaru_quantum::{
+                execution::CircuitExecution, execution::Request, execution::Response,
+            };
+            let mut call = |requests: &[Request]| -> mandacaru_math::Result<Response> {
                 Ok(Response::Expectations(answer(
                     &context, &problem, requests, None, seed,
                 )))
@@ -508,7 +508,7 @@ fn a_curvature_within_five_of_its_shot_errors_is_refused_by_name() {
         let solution = solved.solution.unwrap();
         let ratio = solution.eigenvalues[0] / solved.curvature_errors[0];
         assert!(
-            ratio > mandacaru_core::quantum::lagrangian::CURVATURE_SIGNIFICANCE,
+            ratio > mandacaru_quantum::lagrangian::CURVATURE_SIGNIFICANCE,
             "{ratio}"
         );
     }
@@ -523,8 +523,8 @@ fn a_curvature_within_five_of_its_shot_errors_is_refused_by_name() {
 /// the energy has a gradient and a positive curvature there.
 #[test]
 fn a_basis_past_the_product_limit_measures_the_hessian_without_an_error() {
-    use mandacaru_core::persistence::{Document, HAMILTONIAN};
-    use mandacaru_core::quantum::execution::{CircuitExecution, Request, Response};
+    use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
+    use mandacaru_quantum::{execution::CircuitExecution, execution::Request, execution::Response};
     let context = Context::new(Some(1), 1 << 30).unwrap();
     {
         let n = 40;
@@ -546,7 +546,7 @@ fn a_basis_past_the_product_limit_measures_the_hessian_without_an_error() {
             .unwrap()
             .problem_in(
                 &context,
-                mandacaru_core::quantum::Space::Pauli {
+                mandacaru_quantum::Space::Pauli {
                     number_conserving: true,
                 },
                 false,
@@ -554,7 +554,7 @@ fn a_basis_past_the_product_limit_measures_the_hessian_without_an_error() {
             )
             .unwrap();
         assert!(problem.is_register_free());
-        let mut call = |requests: &[Request]| -> mandacaru_core::Result<Response> {
+        let mut call = |requests: &[Request]| -> mandacaru_math::Result<Response> {
             Ok(Response::Expectations(
                 requests
                     .iter()
@@ -586,7 +586,7 @@ fn a_basis_past_the_product_limit_measures_the_hessian_without_an_error() {
             floor: 0.,
             ..Default::default()
         };
-        let solved = mandacaru_core::quantum::lagrangian::measured_z(
+        let solved = mandacaru_quantum::lagrangian::measured_z(
             &measured.gradient,
             &measured.hessian,
             &measured.energies,

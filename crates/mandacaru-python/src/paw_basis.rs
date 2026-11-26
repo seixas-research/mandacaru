@@ -3,7 +3,7 @@
 //! The crystal setup calls the same recipe in Rust; a molecule hands its dataset record and its
 //! recipe over here and receives the radial shells and what the recipe resolved (for the run log).
 use super::{array, error, paw_record, PyContext};
-use mandacaru_core::paw::basis_recipe::{self, Recipe};
+use mandacaru_paw::{basis_recipe, basis_recipe::Recipe};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -60,7 +60,7 @@ fn paw_basis<'py>(
         // The realized shift (eV): the requested one, to the root search's tolerance.
         entry.set_item(
             "achieved_shift",
-            (c.orbital.energy - c.orbital.free_energy) * mandacaru_core::units::HARTREE_TO_EV,
+            (c.orbital.energy - c.orbital.free_energy) * mandacaru_math::units::HARTREE_TO_EV,
         )?;
         confined.append(entry)?;
     }

@@ -20,16 +20,15 @@ mod paw_molecular_support;
 mod paw_supercell_support;
 mod setup_shells_support;
 
-use mandacaru_core::math::angular::real;
-use mandacaru_core::molecular::ScfOptions;
-use mandacaru_core::paw::{
-    core_exchange::{core_valence_exchange, CoreShell, FrozenCore, StoredShell},
-    molecular::hartree_fock_onsite_channels,
-    onecenter_radial::three_j_squared,
-    pair_tables::coulomb,
+use mandacaru_math::angular::real;
+use mandacaru_math::Context;
+use mandacaru_molecular::ScfOptions;
+use mandacaru_paw::atom_terms::hartree_fock_onsite_channels;
+use mandacaru_paw::{
+    core_exchange::core_valence_exchange, core_exchange::CoreShell, core_exchange::FrozenCore,
+    core_exchange::StoredShell, onecenter_radial::three_j_squared, pair_tables::coulomb,
     record::PawDataset,
 };
-use mandacaru_core::Context;
 use nalgebra::DMatrix;
 use paw_molecular_support::dataset;
 use std::f64::consts::PI;
@@ -492,7 +491,7 @@ fn a_record_without_core_states_or_with_an_open_subshell_is_refused_by_name() {
 }
 
 /// RHF (Hartree) of `integrals`: the total energy with the nuclear repulsion, and the iterations.
-fn rhf_energy(integrals: &mandacaru_core::molecular::MolecularIntegrals) -> (f64, usize) {
+fn rhf_energy(integrals: &mandacaru_molecular::MolecularIntegrals) -> (f64, usize) {
     let n = integrals.neutral_electrons();
     let options = ScfOptions {
         tolerance: 1e-10,
@@ -519,7 +518,7 @@ fn in_a_box(
     atoms: &[(&'static str, [f64; 3])],
     side_angstrom: f64,
     spacing_angstrom: f64,
-) -> mandacaru_core::periodic::setup::PeriodicSetup {
+) -> mandacaru_periodic::setup::PeriodicSetup {
     let bohr = 1. / 0.529177210903;
     let nodes = (side_angstrom / spacing_angstrom).round() as usize;
     paw_supercell_support::molecule_in_a_box(
@@ -556,7 +555,7 @@ fn the_molecular_hartree_fock_of_silane_and_dicopper_converges() {
 
 #[test]
 fn the_silicon_supercell_builds_its_one_center_operator_and_runs_hartree_fock() {
-    use mandacaru_core::molecular::{periodic::paw::HamiltonianKind, MolecularIntegrals};
+    use mandacaru_molecular::{periodic::paw::HamiltonianKind, MolecularIntegrals};
     use std::sync::Arc;
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     for mesh in [[1, 1, 1], [2, 1, 1]] {
@@ -631,7 +630,7 @@ fn the_library_cores_are_all_accepted_or_refused_by_name() {
 
 #[test]
 fn screened_core_valence_exchange_matches_analytic_limit_and_monotonically_screens() {
-    use mandacaru_core::paw::core_exchange::screened_core_valence_exchange;
+    use mandacaru_paw::core_exchange::screened_core_valence_exchange;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
 
     // Normalized radial product of two s-Gaussians:
@@ -724,8 +723,8 @@ fn dense_screened_exchange(
     core: &[CoreShell<'_>],
     omega: f64,
 ) -> DMatrix<f64> {
-    use mandacaru_core::math::spline::simpson_weights;
-    use mandacaru_core::paw::onecenter_radial::long_range_radial_kernel;
+    use mandacaru_math::spline::simpson_weights;
+    use mandacaru_paw::onecenter_radial::long_range_radial_kernel;
     let extent = r.len();
     let mut levels: Vec<usize> = core
         .iter()
@@ -796,7 +795,7 @@ fn dense_screened_exchange(
 /// bit for bit the dense kernel's, and the kernel's peak is a block, not `8 x levels x extent^2`.
 #[test]
 fn the_screened_core_valence_exchange_of_an_extended_core_is_the_dense_kernels_in_blocks() {
-    use mandacaru_core::paw::{
+    use mandacaru_paw::{
         core_exchange::screened_core_valence_exchange, onecenter_radial::long_range_radial_kernel,
     };
     let extent = 2000;
@@ -828,7 +827,7 @@ fn the_screened_core_valence_exchange_of_an_extended_core_is_the_dense_kernels_i
     let small = Context::new(Some(1), 100 << 20).unwrap();
     assert!(matches!(
         long_range_radial_kernel(&small, &r, &r, &[0, 1, 2, 3], omega, None),
-        Err(mandacaru_core::Error::Budget { .. })
+        Err(mandacaru_math::Error::Budget { .. })
     ));
     let blocked =
         screened_core_valence_exchange(&small, &r, 1, &waves, &core, extent, omega).unwrap();
@@ -838,7 +837,7 @@ fn the_screened_core_valence_exchange_of_an_extended_core_is_the_dense_kernels_i
 
 #[test]
 fn screened_atom_wires_screened_core_valence_exchange_for_multi_shell_cores() {
-    use mandacaru_core::paw::{
+    use mandacaru_paw::{
         onecenter::Basis, pair_tables::layout, screened_atom::screened,
         species_tables::SpeciesTables,
     };
@@ -935,7 +934,7 @@ fn multi_shell_molecule_hse06_force_matches_finite_difference() {
     // SiH2 at coarse grid (0.45 Bohr): multi-shell 1s2s2p core in HSE06 SCF + analytic force.
     let z0 = 1.9;
     let build = |z_h: f64| {
-        let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+        let mut arrays = mandacaru_molecular::paw::Arrays::new();
         let species = vec![
             paw_molecular_support::dataset::species(&ctx, &mut arrays, &si),
             paw_molecular_support::dataset::species(&ctx, &mut arrays, &h),
@@ -956,7 +955,7 @@ fn multi_shell_molecule_hse06_force_matches_finite_difference() {
         base.corrections.as_ref().unwrap().hybrid_core_supported,
         "Si multi-shell core must be supported for screened hybrids"
     );
-    let opts = mandacaru_core::molecular::ScfOptions {
+    let opts = mandacaru_molecular::ScfOptions {
         tolerance: 1e-10,
         max_iterations: 200,
         ..Default::default()
@@ -964,7 +963,7 @@ fn multi_shell_molecule_hse06_force_matches_finite_difference() {
     let state = base.kohn_sham("hse06", [3, 3], false, &opts).unwrap();
     assert!(state.converged, "SiH2 HSE06 did not converge");
     let grad = base.gradient(&state).unwrap();
-    let analytic = grad.total.as_slice()[3 * 1 + 2]; // z-component of atom 1
+    let analytic = grad.total.as_slice()[3 + 2]; // z-component of atom 1
     let step = 1e-3;
     let total_energy = |z: f64| {
         let m = build(z);

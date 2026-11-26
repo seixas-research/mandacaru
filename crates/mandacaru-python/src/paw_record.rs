@@ -1,14 +1,12 @@
 //! Bindings of the PAW dataset record: read and write a dataset file, and hand a record across
 //! the boundary in the layout of the file itself (the payload text and the radial tables by
 //! column name). All shaping, validation and the storage rule live in
-//! `mandacaru_core::paw::record`; this file copies arrays in after a layout check and returns
+//! `mandacaru_paw::record`; this file copies arrays in after a layout check and returns
 //! owned arrays.
 use super::{array, copy, error, layout, Array, PyContext};
-use mandacaru_core::{
-    parquet::Codec,
-    paw::record::{LocalPotential, PawDataset, WriteSpec},
-    product, Buffer, Context,
-};
+use mandacaru_math::{product, Buffer, Context};
+use mandacaru_parquet::Codec;
+use mandacaru_paw::{record::LocalPotential, record::PawDataset, record::WriteSpec};
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -82,7 +80,7 @@ fn paw_content_sha256(
     path: &str,
 ) -> PyResult<String> {
     let ctx = &context.inner;
-    py.detach(|| mandacaru_core::paw::digest::dataset_content_sha256(ctx, Path::new(path)))
+    py.detach(|| mandacaru_paw::digest::dataset_content_sha256(ctx, Path::new(path)))
         .map_err(error)
 }
 
@@ -110,7 +108,7 @@ fn paw_record_write(
             },
         ),
         "json" => dataset.write_json(ctx, Path::new(path), stride),
-        other => Err(mandacaru_core::Error::Invalid(format!(
+        other => Err(mandacaru_math::Error::Invalid(format!(
             "unknown pseudopotential format {other:?}; use parquet or json"
         ))),
     })
@@ -144,7 +142,7 @@ fn paw_local_value<'py>(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "RELOAD_LEVEL_TOLERANCE",
-        mandacaru_core::paw::record::RELOAD_LEVEL_TOLERANCE,
+        mandacaru_paw::record::RELOAD_LEVEL_TOLERANCE,
     )?;
     m.add_function(wrap_pyfunction!(paw_record_read, m)?)?;
     m.add_function(wrap_pyfunction!(paw_content_sha256, m)?)?;

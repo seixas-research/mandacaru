@@ -6,6 +6,11 @@
 /// Fast radial Coulomb integral for partial-wave pair densities:
 /// int_0^rc rho_1(r) * [ int_0^r rho_2(r') (r'/r)^(L+1) r'^2 dr' + int_r^rc rho_2(r') (r/r')^L r'^2 dr' ] * r^2 dr
 /// Exactly matches Python scipy cumulative_trapezoid + simpson.
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_radial_coulomb(
     l: i32,
     nr: i32,

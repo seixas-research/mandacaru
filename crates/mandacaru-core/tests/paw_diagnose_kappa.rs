@@ -11,13 +11,13 @@
 mod paw_diagnose_support;
 mod paw_spin_orbit_support;
 
-use mandacaru_core::paw::diagnose::{
-    ghosts::{branch_ghost_errors, ghost_errors, GHOST_TOLERANCE},
-    kappa::{branches, level_errors, recovery_mismatch},
-    reference::{reference_atom, AeLogs, AllElectron},
-    scattering::scattering_errors,
-    spectrum::branch_level_error,
-    view::Key,
+use mandacaru_paw::{
+    diagnose::ghosts::branch_ghost_errors, diagnose::ghosts::ghost_errors,
+    diagnose::ghosts::GHOST_TOLERANCE, diagnose::kappa::branches, diagnose::kappa::level_errors,
+    diagnose::kappa::recovery_mismatch, diagnose::reference::reference_atom,
+    diagnose::reference::AeLogs, diagnose::reference::AllElectron,
+    diagnose::scattering::scattering_errors, diagnose::spectrum::branch_level_error,
+    diagnose::view::Key,
 };
 use paw_diagnose_support::*;
 
@@ -119,9 +119,9 @@ fn the_level_deviation_of_a_shipped_file_is_within_its_sensitivity_to_the_table_
 }
 
 fn worst_branch_phase(
-    ctx: &mandacaru_core::Context,
-    ds: &mandacaru_core::paw::record::PawDataset,
-    mutate: impl Fn(&mut mandacaru_core::paw::diagnose::view::Smooth),
+    ctx: &mandacaru_math::Context,
+    ds: &mandacaru_paw::record::PawDataset,
+    mutate: impl Fn(&mut mandacaru_paw::diagnose::view::Smooth),
 ) -> f64 {
     let atom = reference_atom(ctx, ds).unwrap();
     let mut set = branches(ctx, ds).unwrap();
@@ -172,7 +172,7 @@ fn the_branches_of_the_light_fully_relativistic_elements_hold_no_ghost() {
 }
 
 /// A Gaussian well of `depth` Hartree and 1/e radius 0.45 Bohr added to the local potential.
-fn add_well(smooth: &mut mandacaru_core::paw::diagnose::view::Smooth, depth: f64) {
+fn add_well(smooth: &mut mandacaru_paw::diagnose::view::Smooth, depth: f64) {
     let r = smooth.r.as_slice().to_vec();
     for (v, r) in smooth.v_local_screened.as_mut_slice().iter_mut().zip(r) {
         *v -= depth * (-(r / 0.45).powi(2)).exp();
@@ -195,7 +195,7 @@ fn a_deep_well_binds_a_ghost_in_every_branch_the_criterion_finds_and_the_scalar_
     add_well(&mut set, 34.7);
     let found = branch_ghost_errors(&ctx, &set).unwrap();
     eprintln!("Na p branches with the well: {found:?}");
-    let grid = mandacaru_core::paw::diagnose::spectrum::nodes(8., 0.02);
+    let grid = mandacaru_paw::diagnose::spectrum::nodes(8., 0.02);
     for kappa in [-2, 1] {
         let key = Key {
             l: 1,
@@ -264,8 +264,8 @@ fn the_shipped_lead_has_no_branch_ghost_and_its_empty_f_branches_are_not_ghosts(
 /// the generator (a ghosted dataset records the ghosts alone) holds for the branch ghosts too.
 #[test]
 fn a_branch_ghost_and_a_missing_state_have_keys_in_the_record() {
-    use mandacaru_core::paw::diagnose::Diagnosis;
-    use mandacaru_core::paw::record::{Defects, PawDataset, WriteSpec};
+    use mandacaru_paw::diagnose::Diagnosis;
+    use mandacaru_paw::{record::Defects, record::PawDataset, record::WriteSpec};
     let ctx = context();
     let mut ds = read(&ctx, &dataset_path("lda-fr", "Na"));
     let diagnosis = Diagnosis {
@@ -303,7 +303,7 @@ fn a_branch_ghost_and_a_missing_state_have_keys_in_the_record() {
         &path,
         &WriteSpec {
             stride: 4,
-            codec: mandacaru_core::parquet::Codec::Zstd,
+            codec: mandacaru_parquet::Codec::Zstd,
         },
     )
     .unwrap();
@@ -338,13 +338,15 @@ fn the_branch_levels_of_a_generated_dataset_are_the_recorded_ones_at_full_resolu
 
 #[test]
 fn diagnosis_branch_phases_populate_for_dirac_datasets() {
-    use mandacaru_core::paw::diagnose::scattering::{PHASE_TOLERANCE, RESONANCE_TOLERANCE};
-    use mandacaru_core::paw::diagnose::Diagnosis;
+    use mandacaru_paw::diagnose::Diagnosis;
+    use mandacaru_paw::{
+        diagnose::scattering::PHASE_TOLERANCE, diagnose::scattering::RESONANCE_TOLERANCE,
+    };
     let ctx = context();
     for (set, element) in [("lda-fr", "Na"), ("lda-fr", "Fe")] {
         let ds = read(&ctx, &dataset_path(set, element));
         let atom = reference_atom(&ctx, &ds).unwrap();
-        let smooth = mandacaru_core::paw::diagnose::view::Smooth::scalar(&ctx, &ds).unwrap();
+        let smooth = mandacaru_paw::diagnose::view::Smooth::scalar(&ctx, &ds).unwrap();
         let ae = AllElectron::new(
             &atom,
             ds.atomic_number as u8,

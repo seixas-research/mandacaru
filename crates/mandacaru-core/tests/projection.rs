@@ -1,10 +1,8 @@
-use mandacaru_core::{
-    math::projection::{
-        density_tile, hermitian_density, hermitian_density_tiles_accumulate,
-        hermitian_density_tiles_accumulate_range, ComplexProjector, RealProjector,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{
+    projection::density_tile, projection::hermitian_density,
+    projection::hermitian_density_tiles_accumulate,
+    projection::hermitian_density_tiles_accumulate_range, projection::ComplexProjector,
+    projection::RealProjector, Context, C64,
 };
 use nalgebra::DMatrix;
 
@@ -65,7 +63,7 @@ fn float32_tiles_widen_per_tile_and_match_the_projection_of_the_widened_values()
 
 #[test]
 fn streamed_signed_quadrature_matches_direct_outer_products_across_partial_tiles() {
-    use mandacaru_core::math::projection::PointAccumulator;
+    use mandacaru_math::projection::PointAccumulator;
     let ctx = Context::new(Some(1), 1 << 20).unwrap();
     {
         let (m, p, n) = (7, 5, 4099);

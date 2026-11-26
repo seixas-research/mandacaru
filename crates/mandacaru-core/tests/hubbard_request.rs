@@ -1,9 +1,12 @@
 //! The `hubbard_u` option as Rust reads it: the typed request, its units, its form field and
 //! every refusal (each names `hubbard_u`, and the element when there is one).
-use mandacaru_core::models::hubbard::{shell_l, shell_letter, Form};
-use mandacaru_core::models::hubbard_request::{check_crystal_case, check_scope, Request, Use};
-use mandacaru_core::units::HARTREE_TO_EV;
-use mandacaru_core::Error;
+use mandacaru_math::units::HARTREE_TO_EV;
+use mandacaru_math::Error;
+use mandacaru_models::{hubbard::shell_l, hubbard::shell_letter, hubbard::Form};
+use mandacaru_models::{
+    hubbard_request::check_crystal_case, hubbard_request::check_scope, hubbard_request::Request,
+    hubbard_request::Use,
+};
 
 fn message(text: &str) -> String {
     match Request::parse(text) {
@@ -58,7 +61,7 @@ fn the_form_field_is_optional_and_names_a_form_the_engine_implements() {
 
 #[test]
 fn slater_ratios_parse_for_liechtenstein_and_refuse_invalid_combinations() {
-    use mandacaru_core::models::hubbard_slater::Ratios;
+    use mandacaru_models::hubbard_slater::Ratios;
     let d_custom = Request::parse(
         r#"{"Ni": {"l": "d", "U": 5.0, "J": 0.9, "form": "liechtenstein", "f4_f2": 0.7}}"#,
     )

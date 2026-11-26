@@ -16,8 +16,8 @@ use hubbard_gradient_support::{
     scf::{solve, State},
     Matrix, Toy,
 };
-use mandacaru_core::periodic::hubbard_gradient::{Geometry, Gradient};
-use mandacaru_core::{quantum::C64, Error};
+use mandacaru_math::{Error, C64};
+use mandacaru_periodic::{hubbard_gradient::Geometry, hubbard_gradient::Gradient};
 use std::sync::OnceLock;
 
 const GATE: f64 = 1e-10;

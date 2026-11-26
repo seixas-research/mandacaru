@@ -1,6 +1,7 @@
 //! Binding of the all-electron logarithmic derivative check used by dataset diagnostics.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::{models::relativity::Treatment, paw::checks};
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::checks;
 use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 

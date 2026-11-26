@@ -1,10 +1,6 @@
-use mandacaru_core::{
-    periodic::{
-        screening::{self, Options, Polarizability, State},
-        spectrum::Smearing,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_periodic::{
+    screening, screening::Options, screening::Polarizability, screening::State, spectrum::Smearing,
 };
 use nalgebra::{DMatrix, DVector};
 use std::f64::consts::PI;
@@ -62,7 +58,7 @@ fn complex_two_level_response_and_dyson_match_the_rank_one_analytic_solution() {
         assert!((&interaction.correction - correction).norm() < 1e-12);
         assert!((interaction.inverse_dielectric[(0, 0)] - C64::new(1., 0.)).norm() < 1e-14);
         assert!(interaction.correction[(0, 0)].norm() < 1e-14);
-        let (e, _) = mandacaru_core::math::linalg::eigen(interaction.correction.clone()).unwrap();
+        let (e, _) = mandacaru_math::linalg::eigen(interaction.correction.clone()).unwrap();
         assert!(e[e.len() - 1] < 1e-12 && e[0] < -0.1);
         let mut partial = Polarizability::new(&ctx, 3, options(true)).unwrap();
         partial.add(low, high, &density).unwrap();

@@ -6,10 +6,12 @@
 //! from `lda-fr`). A gate that needs them FAILS when
 //! the variable is unset: the sphere fractions are acceptance gates and must not pass
 //! by not running.
-use mandacaru_core::parquet::read_table;
-use mandacaru_core::paw::onecenter::{Basis, Channel};
-use mandacaru_core::paw::shell::{occupation, reference_electrons, sphere_fraction, weights};
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::read_table;
+use mandacaru_paw::{onecenter::Basis, onecenter::Channel};
+use mandacaru_paw::{
+    shell::occupation, shell::reference_electrons, shell::sphere_fraction, shell::weights,
+};
 use nalgebra::DMatrix;
 use num_complex::Complex64;
 use serde_json::Value;
@@ -93,7 +95,7 @@ impl Shipped {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|row| floats(row))
+            .flat_map(floats)
             .collect::<Vec<_>>();
         assert_eq!(vanderbilt.len(), waves * waves, "{symbol}");
         Self {
@@ -172,17 +174,13 @@ fn dataset_weights_borrow_separate_waves_and_match_flattened_weights() {
     let root = std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH is unset");
     for (symbol, l) in [("Fe", 2), ("Ce", 3)] {
         let path = PathBuf::from(&root).join(format!("lda-sr/{symbol}.parquet"));
-        let dataset = mandacaru_core::paw::record::PawDataset::read(&ctx, &path).unwrap();
+        let dataset = mandacaru_paw::record::PawDataset::read(&ctx, &path).unwrap();
         let channel = &dataset.channels[&l];
         let flat = Shipped::read(symbol, l as usize);
         for basis in [Basis::Raw, Basis::Dual] {
-            let borrowed = mandacaru_core::paw::shell::dataset_weights(
-                &ctx,
-                channel,
-                dataset.r.as_slice(),
-                basis,
-            )
-            .unwrap();
+            let borrowed =
+                mandacaru_paw::shell::dataset_weights(&ctx, channel, dataset.r.as_slice(), basis)
+                    .unwrap();
             let expected = flat.weights(basis);
             assert_eq!(borrowed.len(), expected.len());
             for (got, want) in borrowed.iter().zip(expected) {

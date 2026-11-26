@@ -28,7 +28,23 @@ INTEGRATIONS = {
     "fastparquet",
     "matplotlib",
 }
-# Parquet is read and written by mandacaru-core; no Python package may return.
+# The workspace crates, lowest layer first: a crate may depend only on crates before it.
+LAYERS = [
+    "mandacaru-kernels",
+    "mandacaru-math",
+    "mandacaru-algebra",
+    "mandacaru-parquet",
+    "mandacaru-models",
+    "mandacaru-basis",
+    "mandacaru-paw",
+    "mandacaru-periodic",
+    "mandacaru-molecular",
+    "mandacaru-quantum",
+    "mandacaru-core",
+    "mandacaru-engine",
+    "mandacaru-python",
+]
+# Parquet is read and written by mandacaru-parquet; no Python package may return.
 RETIRED_PARQUET_PACKAGES = {"fastparquet", "pandas", "pyarrow"}
 
 
@@ -151,7 +167,6 @@ def check(dates=False):
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text())
     required = {
         "numpy",
-        "scipy",
         "ase",
         "matplotlib",
         "qiskit",
@@ -166,6 +181,9 @@ def check(dates=False):
     }
     if missing := required - declared:
         failures.append(f"required Python dependencies are missing: {sorted(missing)}")
+    # No Mandacaru module imports SciPy (its numerics are Rust); ASE installs it for itself.
+    if "scipy" in declared:
+        failures.append("scipy is not a Mandacaru dependency: remove it from pyproject.toml")
     extras = {
         re.split(r"[<>=!~;\[]", item)[0].strip().lower()
         for items in metadata["project"].get("optional-dependencies", {}).values()
@@ -233,48 +251,31 @@ def check(dates=False):
     if any(PACKAGE.rglob("*.rs")):
         failures.append("Rust sources must live in crates/, outside the Python package")
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
-    expected = {
-        "crates/mandacaru-core",
-        "crates/mandacaru-kernels",
-        "crates/mandacaru-python",
-    }
-    if set(workspace["members"]) != expected:
+    if set(workspace["members"]) != {f"crates/{name}" for name in LAYERS}:
         failures.append(
-            "Cargo workspace must separate scientific core, kernels and Python bindings"
+            f"the Cargo workspace members must be exactly the layered crates {LAYERS}"
         )
     manifests = {
         name: tomllib.loads((ROOT / "crates" / name / "Cargo.toml").read_text())
-        for name in ("mandacaru-core", "mandacaru-kernels", "mandacaru-python")
+        for name in LAYERS
     }
-    for name in ("mandacaru-core", "mandacaru-kernels"):
-        dependencies = cargo_dependencies(manifests[name])
-        if {"pyo3", "pyo3-build-config", "numpy", "mandacaru-python"} & dependencies:
-            failures.append(
-                f"{name}: scientific crates cannot depend on Python bindings"
-            )
-    if "mandacaru-core" in cargo_dependencies(manifests["mandacaru-kernels"]):
-        failures.append("low-level kernels cannot depend on the scientific core")
+    # Each crate depends only on crates below it in LAYERS, so Cargo itself keeps the
+    # dependency graph acyclic and every layer below the physics free of it.
+    for index, name in enumerate(LAYERS):
+        internal = {d for d in cargo_dependencies(manifests[name]) if d.startswith("mandacaru-")}
+        upward = internal - set(LAYERS[:index])
+        if upward:
+            failures.append(f"{name} depends on {sorted(upward)}, which are not below it")
+        if name != "mandacaru-python" and {
+            "pyo3", "pyo3-build-config", "numpy"
+        } & cargo_dependencies(manifests[name]):
+            failures.append(f"{name}: scientific crates cannot depend on Python bindings")
     if "mandacaru-core" not in cargo_dependencies(manifests["mandacaru-python"]):
         failures.append("Python bindings must use the scientific core")
     if (PACKAGE / "algorithms").exists():
         failures.append("the former Python algorithms package must not be restored")
-    core = ROOT / "crates/mandacaru-core/src"
-    solvers = {"molecular", "periodic", "quantum", "paw"}
-    boundaries = {
-        "math": solvers | {"basis", "models"},
-        "models": solvers | {"basis"},
-        "basis": solvers,
-        "parquet": solvers | {"basis", "models"},
-    }
-    for layer, forbidden in boundaries.items():
-        for path in (core / layer).rglob("*.rs"):
-            invalid = rust_dependencies(path.read_text()) & forbidden
-            if invalid:
-                failures.append(
-                    f"{path.relative_to(ROOT)}: {layer} depends on {sorted(invalid)}"
-                )
     # ruzstd is the one third-party Parquet dependency: pinned and declared once,
-    # in the workspace, and used by mandacaru-core only.
+    # in the workspace, and used by mandacaru-parquet only.
     ruzstd = workspace.get("dependencies", {}).get("ruzstd")
     if not isinstance(ruzstd, dict) or not str(ruzstd.get("version", "")).startswith("="):
         failures.append("the workspace must pin ruzstd to an exact version")
@@ -287,11 +288,11 @@ def check(dates=False):
             for category in ("dependencies", "build-dependencies", "dev-dependencies")
             for key, value in section.get(category, {}).items()
         }.get("ruzstd")
-        if name == "mandacaru-core":
+        if name == "mandacaru-parquet":
             if entry != {"workspace": True}:
-                failures.append("mandacaru-core must take ruzstd from the workspace")
+                failures.append("mandacaru-parquet must take ruzstd from the workspace")
         elif entry is not None:
-            failures.append(f"{name}: only mandacaru-core may depend on ruzstd")
+            failures.append(f"{name}: only mandacaru-parquet may depend on ruzstd")
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
     if sum(item["name"] == "ruzstd" for item in lock["package"]) != 1:
         failures.append("Cargo.lock must hold exactly one ruzstd package")

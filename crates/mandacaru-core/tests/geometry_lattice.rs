@@ -1,7 +1,8 @@
 //! Lattice geometry on plain arrays (`geometry`): fractional coordinates, supercells and neighbor
 //! vectors, against closed forms on a triclinic cell (a symmetric cell hides a row/column swap).
-use mandacaru_core::geometry::{
-    complete_cell, fractional_coordinates, neighbor_vectors, repeat_cell,
+use mandacaru_math::{
+    geometry::complete_cell, geometry::fractional_coordinates, geometry::neighbor_vectors,
+    geometry::repeat_cell,
 };
 
 const TRICLINIC: [[f64; 3]; 3] = [[3.0, 0.2, -0.1], [0.5, 2.7, 0.3], [0.4, -0.6, 4.1]];

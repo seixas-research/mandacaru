@@ -3,7 +3,8 @@
 //! (closed shell) and the neutral NiH (unrestricted). The library is `$MANDACARU_PAW_PATH`; a
 //! missing one FAILS the test. Needs `paw_molecular_support` declared at the root of the test.
 #![allow(dead_code)]
-use mandacaru_core::{molecular::MolecularIntegrals, Context};
+use mandacaru_math::Context;
+use mandacaru_molecular::MolecularIntegrals;
 
 /// The `hubbard_u` request text of one `d` shell of `symbol`.
 pub fn shell_request(symbol: &str, form: &str, u: f64, j: f64) -> String {
@@ -21,7 +22,7 @@ pub fn real_molecule(
     request: &str,
 ) -> (MolecularIntegrals, [usize; 2]) {
     use crate::paw_molecular_support::{analytic_shells, dataset, molecule_with};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let mut elements: Vec<u8> = Vec::new();
     for &z in numbers {
         if !elements.contains(&z) {

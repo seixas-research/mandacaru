@@ -1,18 +1,15 @@
-//! The radial slopes of the PAW setup's functions (`paw::molecular::gradient`)
+//! The radial slopes of the PAW setup's functions (`molecular::paw::gradient`)
 //! against central differences of the functions themselves.
 //!
 //! Each slope is the derivative of the exact function the setup evaluates, so
 //! the gate is the central difference's own truncation: a fourth-order
 //! five-point stencil at `h = 1e-3 radius` is good to `1e-9` of the scale.
-use mandacaru_core::{
-    math::spline::Cubic,
-    paw::{
-        molecular::gradient::{core_slope, long_range_slope, multipole_gradient, potential_slope},
-        multipole::shape_potential_at as potential,
-        pair_tables::harmonic,
-    },
-    Context,
+use mandacaru_math::{spline::Cubic, Context};
+use mandacaru_molecular::{
+    paw::gradient::core_slope, paw::gradient::long_range_slope, paw::gradient::multipole_gradient,
+    paw::gradient::potential_slope,
 };
+use mandacaru_paw::{multipole::shape_potential_at as potential, pair_tables::harmonic};
 
 fn central(h: f64, f: impl Fn(f64) -> f64, x: f64) -> f64 {
     (8. * (f(x + h) - f(x - h)) - (f(x + 2. * h) - f(x - 2. * h))) / (12. * h)

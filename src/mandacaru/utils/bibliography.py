@@ -1193,7 +1193,7 @@ _ALGORITHMS = [
   year    = {1950},
   doi     = {10.6028/jres.045.026}
 }""", "the Lanczos tridiagonalization whose Ritz values and weights are the "
-         "poles of the spectral function (quantum::spectral)",
+         "poles of the spectral function (molecular::spectral)",
          verified=True, topics=("spectral", "krylov")),
     _ref("BradleyTerry1952", """
 @article{BradleyTerry1952,
@@ -1255,7 +1255,7 @@ _ALGORITHMS = [
   year    = {1911},
   doi     = {10.1098/rsta.1911.0009}
 }""", "the Richardson extrapolation of the finite-difference force response "
-         "(molecular::response), of the Hubbard response and of the confined "
+         "(quantum::response), of the Hubbard response and of the confined "
          "orbitals", verified=True, topics=("forces", "extrapolation")),
     _ref("SaundersHillier1973", """
 @article{SaundersHillier1973,

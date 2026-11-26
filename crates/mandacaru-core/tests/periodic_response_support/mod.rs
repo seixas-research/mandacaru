@@ -5,11 +5,9 @@
 #![allow(dead_code)]
 
 use crate::periodic_gradient_crystals_support::{spec_of, support};
-use mandacaru_core::{
-    periodic::{
-        screened_exchange::ExxDivTreatment, spectrum::Smearing, Crystal, Options, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    screened_exchange::ExxDivTreatment, spectrum::Smearing, Crystal, Options, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use serde_json::{json, Value};

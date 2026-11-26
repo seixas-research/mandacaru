@@ -1,0 +1,547 @@
+//! The spin dependence of the spheres' semilocal short-range exchange.
+//!
+//! The frozen one-center term of a screened hybrid, `X0 + V . (D - D0)`
+//! (see [`super::screened_atom`]), is first order in the TOTAL density about the
+//! unpolarized reference atom: it hands both spins the same potential. The
+//! exchange functional is not that simple. Its exact spin-scaling relation,
+//! `E_x[n_up, n_dn] = (E_x[2 n_up] + E_x[2 n_dn]) / 2`, makes the polarized
+//! functional differ from the unpolarized one at the total density by a
+//! quantity that is even in the magnetization and second order in it:
+//!
+//! `P(D_up, D_dn) = (F[2 n_up] + F[2 n_dn]) / 2 - F[n_up + n_dn]`,
+//!
+//! where `F` is the short-range hole-model exchange of the all-electron partial
+//! waves minus that of the smooth ones plus the smooth core of the nonlinear core
+//! correction (the density the grid evaluates the functional on; the core is not
+//! polarized, so each spin carries half of it), and `n_s` is the spherical average of
+//! the sphere's spin density. Like the frozen potential, the term is integrated over the
+//! sphere (the nodes up to its edge): beyond it the smooth waves are the all-electron ones and
+//! only the tail of the smooth core, below 0.5 percent of its offset, would differ. `P`
+//! vanishes for `D_up = D_dn`, and so does its derivative, so a closed shell keeps the frozen term unchanged; an open shell
+//! gains the polarization of the spheres. It is evaluated exactly (not
+//! expanded) on the current density matrices, with its own potential, so the
+//! Fock matrices stay the derivative of the energy.
+use super::{
+    invalid,
+    onecenter_radial::{gradient_first_edge, trapezoid},
+    onecenter_terms::nodes_inside,
+    pair_tables::{check, Projector, SpeciesView},
+};
+use mandacaru_math::{Context, Result};
+use mandacaru_models::{
+    xc::exchange_hole_batch, xc::exchange_hole_curve, xc::exchange_hole_hessian_batch,
+};
+use nalgebra::DMatrix;
+use std::f64::consts::PI;
+
+pub mod vector;
+
+/// The product of two partial waves of one channel, all-electron and smooth,
+/// with the radial derivative of each.
+struct PairTable {
+    ae: Vec<f64>,
+    ps: Vec<f64>,
+    d_ae: Vec<f64>,
+    d_ps: Vec<f64>,
+}
+
+/// One entry `(a, b)` of the projector layout contributing to a pair table.
+#[derive(Clone, Copy)]
+struct Entry {
+    a: usize,
+    b: usize,
+    table: usize,
+}
+
+/// The radial tables of one species' sphere, at one screening.
+pub struct Polarization {
+    omega: f64,
+    /// The radial nodes up to the end of the integration (one more than `inside`,
+    /// for the slope at the last node).
+    r: Vec<f64>,
+    /// The nodes the energies and potentials are integrated over.
+    inside: usize,
+    tables: Vec<PairTable>,
+    entries: Vec<Entry>,
+    size: usize,
+    /// The all-electron core density on `r`, added to the all-electron density (half to each spin).
+    core_density: Vec<f64>,
+    has_core: bool,
+    /// The smooth core on `r`, added to the smooth density (half to each spin).
+    smooth_core: Vec<f64>,
+}
+
+/// What the polarization of one sphere adds to a screened hybrid's semilocal
+/// short-range term (before the `-fraction` of the hybrid).
+pub struct PolarizationTerms {
+    /// `P(D_up, D_dn)`: zero for equal spin densities.
+    pub energy: f64,
+    /// `F[n_up + n_dn]`, the unpolarized short-range exchange of the sphere's
+    /// current total density (all-electron minus smooth), for comparison with the
+    /// frozen linearization.
+    pub unpolarized: f64,
+    /// `dP/dD_up` and `dP/dD_dn` in the projector layout.
+    pub up: DMatrix<f64>,
+    pub down: DMatrix<f64>,
+}
+
+/// A radial field and its short-range hole-model exchange: energy and the
+/// two potential pieces (`d/dn` and `2 d/dsigma . n'`).
+struct Exchange {
+    energy: f64,
+    local: Vec<f64>,
+    gradient: Vec<f64>,
+}
+
+/// The hole-exchange second derivatives of one radial field and its slope.
+#[derive(Clone)]
+struct FieldKernel {
+    slope: Vec<f64>,
+    /// Per node `(e, e_n, e_s, e_nn, e_ns, e_ss)`.
+    hessian: Vec<f64>,
+}
+struct KernelPart {
+    /// The nodes floored at zero in each spin's ground density.
+    floored: [Vec<bool>; 2],
+    /// The fields `2 n_up`, `2 n_dn` and `n_up + n_dn`.
+    fields: [FieldKernel; 3],
+}
+/// What the second derivative of `P` takes from the ground state ([`Polarization::kernel`]),
+/// all-electron and smooth.
+pub struct Kernel {
+    parts: Vec<KernelPart>,
+}
+
+impl Polarization {
+    /// The tables of `species` for the projector `layout`.
+    pub fn new(species: &SpeciesView<'_>, layout: &[Projector], omega: f64) -> Result<Self> {
+        check(species)?;
+        let radius = species
+            .channels
+            .iter()
+            .map(|c| c.radius)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // The nodes of the sphere, and one more: the slope of the density at the
+        // node on the sphere's edge sees the last smooth-wave node inside it, so
+        // the all-electron and smooth densities agree only from the next node on,
+        // where the integrand of their difference vanishes.
+        let inside = (nodes_inside(species.knots, radius) + 1).min(species.knots.len() - 1);
+        let upto = (inside + 1).min(species.knots.len());
+        if inside < 3 || upto < 3 {
+            return Err(invalid("a PAW sphere needs at least three radial nodes"));
+        }
+        let r = species.knots[..upto].to_vec();
+        let mut tables = Vec::new();
+        let mut slot = Vec::new();
+        for (channel, view) in species.channels.iter().enumerate() {
+            let waves = view.ae.len();
+            for i in 0..waves {
+                for j in 0..waves {
+                    let ae: Vec<f64> = (0..upto).map(|k| view.ae[i][k] * view.ae[j][k]).collect();
+                    let ps: Vec<f64> = (0..upto).map(|k| view.ps[i][k] * view.ps[j][k]).collect();
+                    tables.push(PairTable {
+                        d_ae: gradient_first_edge(&r, &ae)?,
+                        d_ps: gradient_first_edge(&r, &ps)?,
+                        ae,
+                        ps,
+                    });
+                    slot.push((channel, i, j));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for (a, pa) in layout.iter().enumerate() {
+            for (b, pb) in layout.iter().enumerate() {
+                if pa.channel == pb.channel && pa.m == pb.m {
+                    let table = slot
+                        .iter()
+                        .position(|s| *s == (pa.channel, pa.radial, pb.radial))
+                        .ok_or_else(|| invalid("a projector has no partial-wave pair table"))?;
+                    entries.push(Entry { a, b, table });
+                }
+            }
+        }
+        Ok(Self {
+            omega,
+            r,
+            inside,
+            tables,
+            entries,
+            size: layout.len(),
+            core_density: species
+                .core_density
+                .map_or_else(|| vec![0.; upto], |c| c[..upto].to_vec()),
+            has_core: species.core_density.is_some(),
+            smooth_core: species.smooth_core[..upto].to_vec(),
+        })
+    }
+
+    /// The spherical-average spin density `sum_ij (sum_m D_ij) w_i w_j / 4 pi` of
+    /// the sphere, all-electron or smooth (plus half the smooth core), from `d` in the
+    /// projector layout.
+    fn density(&self, d: &DMatrix<f64>, smooth: bool) -> Vec<f64> {
+        let mut out = self.unclamped(d, smooth, true);
+        for value in &mut out {
+            *value = value.max(0.);
+        }
+        out
+    }
+
+    /// [`Self::density`] before the floor at zero; `core` adds half the smooth core to a
+    /// smooth density (a density change has none).
+    fn unclamped(&self, d: &DMatrix<f64>, smooth: bool, core: bool) -> Vec<f64> {
+        let mut sums = vec![0.; self.tables.len()];
+        for e in &self.entries {
+            sums[e.table] += d[(e.a, e.b)];
+        }
+        let mut out = vec![0.; self.r.len()];
+        for (sum, table) in sums.iter().zip(&self.tables) {
+            let pair = if smooth { &table.ps } else { &table.ae };
+            for (slot, value) in out.iter_mut().zip(pair) {
+                *slot += sum * value / (4. * PI);
+            }
+        }
+        if core {
+            let added = if smooth {
+                &self.smooth_core
+            } else {
+                &self.core_density
+            };
+            for (slot, core) in out.iter_mut().zip(added) {
+                *slot += 0.5 * core;
+            }
+        }
+        out
+    }
+
+    /// The second derivatives of the hole exchange of one radial field `density` (what
+    /// [`Self::exchange`] differentiates once), for [`Kernel`].
+    fn field_kernel(&self, ctx: &Context, density: &[f64]) -> Result<FieldKernel> {
+        let slope = gradient_first_edge(&self.r, density)?;
+        let values: Vec<f64> = density
+            .iter()
+            .zip(&slope)
+            .flat_map(|(n, s)| [*n, s * s])
+            .collect();
+        let hole = exchange_hole_hessian_batch(ctx, &values, self.omega)?;
+        Ok(FieldKernel {
+            slope,
+            hessian: hole.as_slice().to_vec(),
+        })
+    }
+
+    /// The kernel of `P` at the spin densities `up`, `down` (projector layout): everything of its
+    /// second derivative that depends on the ground state, computed once.
+    pub fn kernel(&self, ctx: &Context, up: &DMatrix<f64>, down: &DMatrix<f64>) -> Result<Kernel> {
+        let size = (self.size, self.size);
+        if up.shape() != size || down.shape() != size {
+            return Err(invalid(
+                "a spin density does not match the projector layout",
+            ));
+        }
+        let mut parts = Vec::with_capacity(2);
+        for smooth in [false, true] {
+            let ground = [
+                self.unclamped(up, smooth, true),
+                self.unclamped(down, smooth, true),
+            ];
+            let clamp = |n: &[f64]| n.iter().map(|v| v.max(0.)).collect::<Vec<_>>();
+            let (n_up, n_down) = (clamp(&ground[0]), clamp(&ground[1]));
+            let doubled = |n: &[f64]| n.iter().map(|v| 2. * v).collect::<Vec<_>>();
+            let total: Vec<f64> = n_up.iter().zip(&n_down).map(|(a, b)| a + b).collect();
+            let (up_field, down_field) = (doubled(&n_up), doubled(&n_down));
+            let up_kernel = self.field_kernel(ctx, &up_field)?;
+            // A closed shell has one density in all three fields: one kernel serves them.
+            let down_kernel = if down_field == up_field {
+                up_kernel.clone()
+            } else {
+                self.field_kernel(ctx, &down_field)?
+            };
+            let total_kernel = if total == up_field {
+                up_kernel.clone()
+            } else {
+                self.field_kernel(ctx, &total)?
+            };
+            parts.push(KernelPart {
+                floored: [
+                    ground[0].iter().map(|n| *n < 0.).collect(),
+                    ground[1].iter().map(|n| *n < 0.).collect(),
+                ],
+                fields: [up_kernel, down_kernel, total_kernel],
+            });
+        }
+        Ok(Kernel { parts })
+    }
+
+    /// The first-order change of `(local, gradient)` of [`Self::exchange`] along `change`, from a
+    /// field's kernel: `d local = e_nn dn + e_ns ds`, `d gradient = 2 (e_sn dn + e_ss ds) n' + 2 e_s
+    /// dn'`, `ds = 2 n' dn'`.
+    fn exchange_change(&self, field: &FieldKernel, change: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+        let d_slope = gradient_first_edge(&self.r, change)?;
+        let (h, slope) = (&field.hessian, &field.slope);
+        let n = self.inside;
+        let mut local = Vec::with_capacity(n);
+        let mut gradient = Vec::with_capacity(n);
+        for k in 0..n {
+            let (e_s, e_nn, e_ns, e_ss) = (h[6 * k + 2], h[6 * k + 3], h[6 * k + 4], h[6 * k + 5]);
+            let d_sigma = 2. * slope[k] * d_slope[k];
+            local.push(e_nn * change[k] + e_ns * d_sigma);
+            gradient
+                .push(2. * (e_ns * change[k] + e_ss * d_sigma) * slope[k] + 2. * e_s * d_slope[k]);
+        }
+        Ok((local, gradient))
+    }
+
+    /// The first-order change of the derivatives of `P` ([`Self::evaluate`]'s `up` and `down`) at
+    /// the ground state of `kernel` along the changes `d_up`, `d_down`: the sphere part of the
+    /// kernel of a spin-polarizing response. Exact for the discretized `P`, the floor at zero of
+    /// the densities included (a floored node does not respond).
+    pub fn linear_response(
+        &self,
+        kernel: &Kernel,
+        d_up: &DMatrix<f64>,
+        d_down: &DMatrix<f64>,
+    ) -> Result<[DMatrix<f64>; 2]> {
+        let size = (self.size, self.size);
+        if d_up.shape() != size || d_down.shape() != size || kernel.parts.len() != 2 {
+            return Err(invalid(
+                "a density change or kernel does not match the projector layout",
+            ));
+        }
+        let mut potentials = [vec![0.; self.tables.len()], vec![0.; self.tables.len()]];
+        for ((smooth, sign), part) in [(false, 1.), (true, -1.)].into_iter().zip(&kernel.parts) {
+            let mut changes = [
+                self.unclamped(d_up, smooth, false),
+                self.unclamped(d_down, smooth, false),
+            ];
+            for (change, floored) in changes.iter_mut().zip(&part.floored) {
+                for (c, f) in change.iter_mut().zip(floored) {
+                    if *f {
+                        *c = 0.;
+                    }
+                }
+            }
+            let doubled = |n: &[f64]| n.iter().map(|v| 2. * v).collect::<Vec<_>>();
+            let d_total: Vec<f64> = changes[0]
+                .iter()
+                .zip(&changes[1])
+                .map(|(a, b)| a + b)
+                .collect();
+            let fields = [
+                self.exchange_change(&part.fields[0], &doubled(&changes[0]))?,
+                self.exchange_change(&part.fields[1], &doubled(&changes[1]))?,
+                self.exchange_change(&part.fields[2], &d_total)?,
+            ];
+            for spin in 0..2 {
+                let (scaled, whole) = (&fields[spin], &fields[2]);
+                for (value, table) in potentials[spin].iter_mut().zip(&self.tables) {
+                    let (pair, slope) = if smooth {
+                        (&table.ps, &table.d_ps)
+                    } else {
+                        (&table.ae, &table.d_ae)
+                    };
+                    let integrand: Vec<f64> = (0..self.inside)
+                        .map(|k| {
+                            ((scaled.0[k] - whole.0[k]) * pair[k]
+                                + (scaled.1[k] - whole.1[k]) * slope[k])
+                                * self.r[k]
+                                * self.r[k]
+                        })
+                        .collect();
+                    *value += sign * trapezoid(&self.r[..self.inside], &integrand);
+                }
+            }
+        }
+        let matrix = |values: &[f64]| {
+            let mut out = DMatrix::zeros(self.size, self.size);
+            for e in &self.entries {
+                out[(e.a, e.b)] = values[e.table];
+            }
+            out
+        };
+        Ok([matrix(&potentials[0]), matrix(&potentials[1])])
+    }
+
+    /// The `t^2` coefficients of `(local, gradient)` of [`Self::exchange`] along the field
+    /// `density + t change`.
+    fn exchange_second(&self, density: &[f64], change: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+        let slope = gradient_first_edge(&self.r, density)?;
+        let d_slope = gradient_first_edge(&self.r, change)?;
+        let n = self.inside;
+        let (mut local, mut gradient) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for k in 0..n {
+            let (s, ds) = (slope[k], d_slope[k]);
+            let (e_n, e_s) = exchange_hole_curve(
+                [density[k], change[k], 0.],
+                [s * s, 2. * s * ds, ds * ds],
+                self.omega,
+            )?;
+            local.push(e_n[2]);
+            gradient.push(2. * (e_s[2] * s + e_s[1] * ds));
+        }
+        Ok((local, gradient))
+    }
+
+    /// The second change of the derivatives of `P` ([`Self::evaluate`]'s `up` and `down`) along
+    /// the spin density changes `d_up`, `d_down` from the ground state `up`, `down` (projector
+    /// layout): the `t^2` coefficient of the derivatives at `(up + t d_up, down + t d_down)`,
+    /// half the third derivative of `P` contracted twice with the change. A node floored at zero
+    /// in the ground density does not respond, as in [`Self::linear_response`].
+    pub fn second_change(
+        &self,
+        up: &DMatrix<f64>,
+        down: &DMatrix<f64>,
+        d_up: &DMatrix<f64>,
+        d_down: &DMatrix<f64>,
+    ) -> Result<[DMatrix<f64>; 2]> {
+        let size = (self.size, self.size);
+        if [up, down, d_up, d_down].iter().any(|d| d.shape() != size) {
+            return Err(invalid(
+                "a spin density or its change does not match the projector layout",
+            ));
+        }
+        let mut potentials = [vec![0.; self.tables.len()], vec![0.; self.tables.len()]];
+        for (smooth, sign) in [(false, 1.), (true, -1.)] {
+            let ground = [
+                self.unclamped(up, smooth, true),
+                self.unclamped(down, smooth, true),
+            ];
+            let mut changes = [
+                self.unclamped(d_up, smooth, false),
+                self.unclamped(d_down, smooth, false),
+            ];
+            for (change, ground) in changes.iter_mut().zip(&ground) {
+                for (c, g) in change.iter_mut().zip(ground) {
+                    if *g < 0. {
+                        *c = 0.;
+                    }
+                }
+            }
+            let clamp = |n: &[f64]| n.iter().map(|v| v.max(0.)).collect::<Vec<_>>();
+            let (n_up, n_down) = (clamp(&ground[0]), clamp(&ground[1]));
+            let doubled = |n: &[f64]| n.iter().map(|v| 2. * v).collect::<Vec<_>>();
+            let sum =
+                |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a + b).collect::<Vec<_>>();
+            let fields = [
+                self.exchange_second(&doubled(&n_up), &doubled(&changes[0]))?,
+                self.exchange_second(&doubled(&n_down), &doubled(&changes[1]))?,
+                self.exchange_second(&sum(&n_up, &n_down), &sum(&changes[0], &changes[1]))?,
+            ];
+            for spin in 0..2 {
+                let (scaled, whole) = (&fields[spin], &fields[2]);
+                for (value, table) in potentials[spin].iter_mut().zip(&self.tables) {
+                    let (pair, slope) = if smooth {
+                        (&table.ps, &table.d_ps)
+                    } else {
+                        (&table.ae, &table.d_ae)
+                    };
+                    let integrand: Vec<f64> = (0..self.inside)
+                        .map(|k| {
+                            ((scaled.0[k] - whole.0[k]) * pair[k]
+                                + (scaled.1[k] - whole.1[k]) * slope[k])
+                                * self.r[k]
+                                * self.r[k]
+                        })
+                        .collect();
+                    *value += sign * trapezoid(&self.r[..self.inside], &integrand);
+                }
+            }
+        }
+        let matrix = |values: &[f64]| {
+            let mut out = DMatrix::zeros(self.size, self.size);
+            for e in &self.entries {
+                out[(e.a, e.b)] = values[e.table];
+            }
+            out
+        };
+        Ok([matrix(&potentials[0]), matrix(&potentials[1])])
+    }
+
+    fn exchange(&self, ctx: &Context, density: &[f64]) -> Result<Exchange> {
+        let slope = gradient_first_edge(&self.r, density)?;
+        let values: Vec<f64> = density
+            .iter()
+            .zip(&slope)
+            .flat_map(|(n, s)| [*n, s * s])
+            .collect();
+        let hole = exchange_hole_batch(ctx, &values, self.omega)?;
+        let hole = hole.as_slice();
+        let n = self.inside;
+        let integrand: Vec<f64> = (0..n)
+            .map(|k| hole[3 * k] * 4. * PI * self.r[k] * self.r[k])
+            .collect();
+        Ok(Exchange {
+            energy: trapezoid(&self.r[..n], &integrand),
+            local: (0..n).map(|k| hole[3 * k + 1]).collect(),
+            gradient: (0..n).map(|k| 2. * hole[3 * k + 2] * slope[k]).collect(),
+        })
+    }
+
+    /// `P`, `F[n_up + n_dn]` and the derivatives of `P` for the spin density
+    /// matrices `up` and `down` in the projector layout (the electrons of each
+    /// spin, summed over `m` and over the sphere's channels).
+    pub fn evaluate(
+        &self,
+        ctx: &Context,
+        up: &DMatrix<f64>,
+        down: &DMatrix<f64>,
+    ) -> Result<PolarizationTerms> {
+        if up.shape() != (self.size, self.size) || down.shape() != (self.size, self.size) {
+            return Err(invalid(
+                "a spin density does not match the projector layout",
+            ));
+        }
+        let mut energy = 0.;
+        let mut unpolarized = 0.;
+        let mut potentials = [vec![0.; self.tables.len()], vec![0.; self.tables.len()]];
+        for (smooth, sign) in [(false, 1.), (true, -1.)] {
+            let (n_up, n_down) = (self.density(up, smooth), self.density(down, smooth));
+            let doubled = |n: &[f64]| n.iter().map(|v| 2. * v).collect::<Vec<_>>();
+            let total: Vec<f64> = n_up.iter().zip(&n_down).map(|(a, b)| a + b).collect();
+            let fields = [
+                self.exchange(ctx, &doubled(&n_up))?,
+                self.exchange(ctx, &doubled(&n_down))?,
+                self.exchange(ctx, &total)?,
+            ];
+            energy += sign * (0.5 * (fields[0].energy + fields[1].energy) - fields[2].energy);
+            unpolarized += sign * fields[2].energy;
+            for spin in 0..2 {
+                let (scaled, whole) = (&fields[spin], &fields[2]);
+                for (value, table) in potentials[spin].iter_mut().zip(&self.tables) {
+                    let (pair, slope) = if smooth {
+                        (&table.ps, &table.d_ps)
+                    } else {
+                        (&table.ae, &table.d_ae)
+                    };
+                    let integrand: Vec<f64> = (0..self.inside)
+                        .map(|k| {
+                            ((scaled.local[k] - whole.local[k]) * pair[k]
+                                + (scaled.gradient[k] - whole.gradient[k]) * slope[k])
+                                * self.r[k]
+                                * self.r[k]
+                        })
+                        .collect();
+                    *value += sign * trapezoid(&self.r[..self.inside], &integrand);
+                }
+            }
+        }
+        let matrix = |values: &[f64]| {
+            let mut out = DMatrix::zeros(self.size, self.size);
+            for e in &self.entries {
+                out[(e.a, e.b)] = values[e.table];
+            }
+            out
+        };
+        let core_energy = if self.has_core {
+            self.exchange(ctx, &self.core_density)?.energy
+        } else {
+            0.
+        };
+        Ok(PolarizationTerms {
+            energy,
+            unpolarized: unpolarized - core_energy,
+            up: matrix(&potentials[0]),
+            down: matrix(&potentials[1]),
+        })
+    }
+}

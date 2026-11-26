@@ -13,13 +13,9 @@ pub mod pinned;
 #[path = "../setup_gradients_support/mod.rs"]
 mod cases;
 
-use mandacaru_core::{
-    math::{reciprocal, SpatialGrid},
-    periodic::setup::{
-        fields::core_table,
-        shapes::{Atom, Channel, Sites},
-    },
-    Context,
+use mandacaru_math::{reciprocal, Context, SpatialGrid};
+use mandacaru_periodic::{
+    setup::fields::core_table, setup::shapes::Atom, setup::shapes::Channel, setup::shapes::Sites,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
@@ -205,7 +201,7 @@ pub fn maximum<T: Copy + Into<Complex64>>(values: &[T]) -> f64 {
 /// difference of a table value straddles a node when the two strained wave numbers lie in
 /// different cells (or one sits on a node).
 pub fn straddles(plus: f64, minus: f64) -> bool {
-    let step = mandacaru_core::periodic::setup::shapes::SHAPE_TABLE_STEP;
+    let step = mandacaru_periodic::setup::shapes::SHAPE_TABLE_STEP;
     let (a, b) = (plus / step, minus / step);
     a.floor() != b.floor() || (a - a.round()).abs() < 1e-6 || (b - b.round()).abs() < 1e-6
 }

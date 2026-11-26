@@ -6,8 +6,8 @@
 //!
 //! Table I (a1..a3, g1..g4) is TO-VERIFY against the paper; the correlation branch has no
 //! independent reference (unpinned).
-use mandacaru_core::models::xc::lda_terms;
-use mandacaru_core::periodic::finite_size::kzk::{self, Fit, Vacuum};
+use mandacaru_models::xc::lda_terms;
+use mandacaru_periodic::{finite_size::kzk, finite_size::kzk::Fit, finite_size::kzk::Vacuum};
 use std::f64::consts::PI;
 
 /// Largest `|got - want| / max(|want|, floor)` seen, asserted against `rel`.

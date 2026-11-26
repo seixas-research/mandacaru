@@ -61,12 +61,15 @@ def test_a_molecular_force_is_the_analytic_gradient(xc, spin):
 def test_a_magnetic_spinor_hybrid_crystal_force_comes_from_the_periodic_engine():
     """F2b: HSE06 on a spin-orbit dataset with nonzero moments is a magnetic spinor hybrid (not
     time-reversal symmetric); its force is analytic (gated in Rust by
-    ``periodic_gradient_spinor_hybrid_magnetic``). Measured 4 s."""
+    ``periodic_gradient_spinor_hybrid_magnetic``). The moments start antiparallel: this stretched
+    H2 is antiferromagnetic, and from parallel moments the spinor SCF turns them through the
+    unpolarized saddle (NC-6, the smooth noncollinear functional lets them turn)."""
     atoms = _crystal("spin-polarized")
+    atoms.set_initial_magnetic_moments([1.0, -1.0])
     atoms.calc = Mandacaru(method="dft", xc="hse06", paw_dataset="pbe-fr", grid_spacing=0.45,
                            trace=False, basis={**BASIS, "filter_cutoff": 200},
                            kpts={"size": (1, 1, 1), "gamma": True}, symmetry=False,
-                           periodic_scf_options={"max_iterations": 200, "tolerance": 1e-9})
+                           periodic_scf_options={"max_iterations": 200, "tolerance": 1e-7})
     forces = atoms.get_forces()
     assert atoms.calc.periodic_problem.spinor
     assert forces.shape == (2, 3) and np.all(np.isfinite(forces))

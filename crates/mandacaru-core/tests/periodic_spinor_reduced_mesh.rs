@@ -22,15 +22,9 @@
 //! mandacaru-core --test periodic_spinor_reduced_mesh -- --ignored --nocapture --test-threads=1`.
 mod periodic_reduced_mesh_support;
 
-use mandacaru_core::periodic::{
-    point_group::PointGroup,
-    response::{forces, forces_with_group, stress},
-    Crystal,
-};
+use mandacaru_periodic::{response::forces, response::stress, Crystal};
 use nalgebra::{Matrix3, Vector3};
-use periodic_reduced_mesh_support::{
-    build, context, silicon, solve, tight, Cell, Points, HARTREE_EV,
-};
+use periodic_reduced_mesh_support::{build, context, solve, tight, Cell, Points, HARTREE_EV};
 
 /// The largest `|a - b|` over matching entries.
 fn worst(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {

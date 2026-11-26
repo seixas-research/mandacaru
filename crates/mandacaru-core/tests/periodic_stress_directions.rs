@@ -2,7 +2,7 @@
 //! number of independent invariant symmetric tensors of each crystal family, the orthonormality and
 //! invariance of the basis, and that projecting a full tensor on it is the symmetrized group
 //! average (the reason the contraction may stop at `n` tangents).
-use mandacaru_core::periodic::{point_group::PointGroup, stress_terms::Directions};
+use mandacaru_periodic::{point_group::PointGroup, stress_terms::Directions};
 use nalgebra::{Matrix3, Vector3};
 
 fn rotation(axis: [f64; 3], turns: f64) -> Matrix3<f64> {

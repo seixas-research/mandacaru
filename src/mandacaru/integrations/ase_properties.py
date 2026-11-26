@@ -301,6 +301,12 @@ class ASEProperties:
         ``max_energy_drift`` kick energies (``None`` checks nothing). The view's
         ``strength_function`` and ``polarizability`` are the spectra.
 
+        ``kernel`` masks the terms of the Fock matrix, for a molecule as for a crystal:
+        ``"adiabatic"`` (the default) rebuilds all of them from the propagated density,
+        ``"hartree"`` freezes the exchange-correlation potential at the ground state (TD-Hartree:
+        a density-only functional; a meta-GGA, a hybrid, a spinor and Hartree-Fock raise
+        ``NotImplementedError``) and ``"independent"`` the whole Fock matrix.
+
         A molecular spinor reference (a spin-orbit dataset or noncollinear moments) propagates
         its complex spinors with ``xc="lda"``, ``"pbe"`` or ``"hse06"`` (the screened exchange
         of the four spin blocks, at a Kramers-unpolarized or a magnetized reference) and

@@ -1,12 +1,12 @@
 //! What a caller names of a generation (`paw::generate::request`): the tables answer for
 //! everything unnamed, a named choice is pinned for the search whatever its value, the family
 //! picks the recipe, and an unknown functional or treatment raises.
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::generate::{
-    recipe::{Cutoffs, Nlcc, Recipe},
-    request::{resolve, Overrides},
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::record::Family;
+use mandacaru_paw::{
+    generate::recipe::Cutoffs, generate::recipe::Nlcc, generate::recipe::Recipe,
+    generate::request::resolve, generate::request::Overrides,
 };
-use mandacaru_core::paw::record::Family;
 use std::collections::BTreeMap;
 
 #[test]
@@ -106,7 +106,7 @@ fn an_unknown_functional_or_treatment_raises() {
 /// Ta 13/27 valence electrons, are stale files, not a property of today's recipes.)
 #[test]
 fn the_scalar_and_fully_relativistic_recipes_share_one_partition() {
-    use mandacaru_core::models::elements::SYMBOLS;
+    use mandacaru_models::elements::SYMBOLS;
     for symbol in SYMBOLS.iter().take(103) {
         for functional in ["lda", "pbe"] {
             let sr = Recipe::for_dataset(symbol, functional, Treatment::Scalar).unwrap();

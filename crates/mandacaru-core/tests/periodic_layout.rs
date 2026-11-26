@@ -7,26 +7,16 @@
 //! on disk; the screened hybrid (HSE06) with its target points on the k-point lanes and its
 //! occupied states on the band lanes, unpolarized, spin-polarized and spinor; and the refusal of
 //! more lanes than tasks. The built and the hybrid crystals need `MANDACARU_PAW_PATH`.
-#[allow(dead_code)]
 mod berry_support;
 mod hubbard_support;
 mod setup_shells_support;
 mod setup_support;
 
-use mandacaru_core::{
-    math::storage::{ComplexSamples, Precision},
-    models::hubbard_request::Request,
-    periodic::{
-        analysis,
-        setup::{
-            parse::{create_setup, AtomSpec, SetupInput},
-            PeriodicSetup,
-        },
-        solver::Options,
-        wannier::sampling,
-        Crystal, PeriodicResult,
-    },
-    Context, Error,
+use mandacaru_math::{storage::ComplexSamples, storage::Precision, Context, Error};
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_periodic::{
+    analysis, setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::PeriodicSetup, solver::Options, wannier::sampling, Crystal, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -240,7 +230,7 @@ fn build(ctx: &Context, cell: &Cell) -> Crystal {
 fn setup(ctx: &Context, cell: &Cell) -> PeriodicSetup {
     let points: usize = cell.grid.iter().product();
     assert!(
-        points.div_ceil(mandacaru_core::math::projection::density_tile(points)) >= 2,
+        points.div_ceil(mandacaru_math::projection::density_tile(points)) >= 2,
         "the cell must split its density over several tiles"
     );
     let mut species: Vec<&str> = vec![];
@@ -262,8 +252,8 @@ fn setup(ctx: &Context, cell: &Cell) -> PeriodicSetup {
             let path = root.join(format!("{symbol}.parquet"));
             (
                 path.to_string_lossy().into_owned(),
-                mandacaru_core::paw::digest::dataset_content_sha256(
-                    &mandacaru_core::Context::new(Some(1), 1 << 30).unwrap(),
+                mandacaru_paw::digest::dataset_content_sha256(
+                    &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
                     &path,
                 )
                 .unwrap(),
@@ -446,14 +436,6 @@ fn a_gamma_hybrid_is_the_same_on_every_band_layout() {
     );
 }
 
-/// Silicon (fcc, 10.26 Bohr) as HSE06 on the whole 2 x 1 x 1 mesh, on 16^3 points.
-fn silicon_hybrid(spin: bool) -> Cell {
-    Cell {
-        grid: [16, 16, 16],
-        ..silicon(spin, "hse06", "pbe-sr")
-    }
-}
-
 #[test]
 fn band_lanes_that_do_not_fit_in_the_budget_are_refused_with_the_largest_that_does() {
     // The budget of a run with one band lane: 512 band lanes need at least 512 times the weighted
@@ -489,82 +471,13 @@ fn band_lanes_that_do_not_fit_in_the_budget_are_refused_with_the_largest_that_do
     );
 }
 
-/// H2 (1.4 Bohr bond along x) in a 6 x 8 x 8 Bohr cell on the whole 2 x 1 x 1 mesh: two small
-/// k-point tasks whose forces and stress are cheap.
-fn h2_chain(functional: &'static str, library: &'static str, spin: bool) -> Cell {
-    Cell {
-        library,
-        symbols: vec!["H", "H"],
-        lattice: Matrix3::from_diagonal(&Vector3::new(6., 8., 8.)),
-        grid: [15, 20, 20],
-        fractional: vec![[2.3 / 6., 0.5, 0.5], [3.7 / 6., 0.5, 0.5]],
-        moments: if spin { vec![0.5, 0.5] } else { vec![0., 0.] },
-        spin,
-        functional,
-        mesh: [2, 1, 1],
-        hubbard: None,
-    }
-}
-
-/// The forces and the stress of `crystal(ctx)` on every `(kpts, bands, threads)` layout: the
-/// per-k-point derivatives (and a hybrid's pair passes) run on the lanes and are added in the
-/// order of the serial sweep, so every bit equals the first layout's.
-fn same_derivatives_on_layouts(
-    layouts: &[(usize, usize, usize)],
-    crystal: impl Fn(&Context) -> Crystal,
-    options: &Options,
-) {
-    use mandacaru_core::periodic::response;
-    let mut reference: Option<(Vec<u64>, Vec<u64>)> = None;
-    for &(kpts, bands, threads) in layouts {
-        let ctx = layout_context(kpts, bands, threads);
-        let name = format!("kpts={kpts} bands={bands} threads={threads}");
-        let got = {
-            let c = crystal(&ctx);
-            let state = c.solve(options).unwrap();
-            assert!(state.converged, "{name}: not converged");
-            let forces = response::forces(&c, &state).unwrap();
-            let stress = response::stress(&c, &state).unwrap();
-            (
-                forces
-                    .iter()
-                    .flatten()
-                    .map(|f| f.to_bits())
-                    .collect::<Vec<_>>(),
-                stress
-                    .gradient
-                    .iter()
-                    .flatten()
-                    .map(|g| g.to_bits())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        match &reference {
-            None => reference = Some(got),
-            Some(first) => {
-                assert!(
-                    first.0 == got.0,
-                    "{name}: the forces differ from {:?}",
-                    layouts[0]
-                );
-                assert!(
-                    first.1 == got.1,
-                    "{name}: the stress differs from {:?}",
-                    layouts[0]
-                );
-            }
-        }
-        assert_eq!(ctx.memory_used(), 0);
-    }
-}
-
 /// The Berry strings and plane and the Wannier links (P6) of an H2 chain on `(kpts, threads)`
 /// layouts: every phase, center, flux and spread equals the first layout's.
 #[test]
 fn berry_links_and_wannier_links_are_the_same_on_every_k_point_layout() {
-    use mandacaru_core::periodic::{
-        berry::{curvature, strings, Bands, Metal},
-        wannier::{setup::Wannier, Options as WannierOptions},
+    use mandacaru_periodic::{
+        berry::curvature, berry::strings, berry::Bands, berry::Metal, wannier::setup::Wannier,
+        wannier::Options as WannierOptions,
     };
     let mut cell = berry_support::h2_chain("lda-sr", "lda");
     cell.mesh = [2, 1, 1];

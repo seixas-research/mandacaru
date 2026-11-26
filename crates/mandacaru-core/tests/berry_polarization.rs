@@ -1,9 +1,10 @@
 //! The polarization bookkeeping of `periodic::berry::polarization` without a crystal: the quantum
 //! `gcd(f, Z_1, ...)`, the electronic and ionic coordinates, the fold onto the branch nearest zero
 //! and the Cartesian vector, on hand-made phases whose answer is known.
-use mandacaru_core::{
-    periodic::berry::polarization::{assemble, quantum, spread_warnings, SPREAD_WARNING},
-    units::{Quantity, BOHR_TO_METER, ELEMENTARY_CHARGE_COULOMB},
+use mandacaru_math::{units::Quantity, units::BOHR_TO_METER, units::ELEMENTARY_CHARGE_COULOMB};
+use mandacaru_periodic::{
+    berry::polarization::assemble, berry::polarization::quantum,
+    berry::polarization::spread_warnings, berry::polarization::SPREAD_WARNING,
 };
 use nalgebra::Matrix3;
 use std::f64::consts::PI;

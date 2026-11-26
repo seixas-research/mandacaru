@@ -8,14 +8,13 @@
 //! counted, from the gated comparison. Needs `MANDACARU_PAW_PATH`.
 mod strain_support;
 
-use mandacaru_core::{
-    math::{reciprocal, spline::Cubic},
-    paw::fields::place,
-    periodic::setup::{
-        electrostatics::{coulomb, hats, ion_charge, kernel, max_wavenumber},
-        shapes::Shapes,
-        strain_grid::{core_strain, hats_strain, ions_strain, kernel_strain, VOIGT},
-    },
+use mandacaru_math::{reciprocal, spline::Cubic};
+use mandacaru_paw::fields::place;
+use mandacaru_periodic::{
+    setup::electrostatics::coulomb, setup::electrostatics::hats, setup::electrostatics::ion_charge,
+    setup::electrostatics::kernel, setup::electrostatics::max_wavenumber, setup::shapes::Shapes,
+    setup::strain_grid::core_strain, setup::strain_grid::hats_strain,
+    setup::strain_grid::ions_strain, setup::strain_grid::kernel_strain, setup::strain_grid::VOIGT,
 };
 use num_complex::Complex64;
 use strain_support::*;
@@ -138,7 +137,7 @@ fn the_ion_strain_is_the_difference_of_the_ions_on_the_strained_grid() {
 
 /// `h(G) = sum_c q_c hat_c(G)` of the cell on its own grid.
 fn compensation_charge(
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     cell: &Cell,
     shapes: &Shapes,
     q: &[Complex64],

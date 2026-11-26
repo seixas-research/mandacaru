@@ -1,14 +1,11 @@
 //! The pool gradients of a measured ADAPT step: one executor call whatever the batch size, the
 //! same values as forming every commutator at once, and a memory bound that does not grow with
 //! the pool.
-use mandacaru_core::{
-    quantum::{
-        execution::{CircuitExecution, Request, Response},
-        pool_measurement::PoolWalk,
-        solver::Execution,
-        Encoding, Operator, QuantumProblem, Space, C64,
-    },
-    Context,
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{
+    execution::CircuitExecution, execution::Request, execution::Response,
+    pool_measurement::PoolWalk, solver::Execution, QuantumProblem, Space,
 };
 use std::{cell::Cell, collections::BTreeSet};
 

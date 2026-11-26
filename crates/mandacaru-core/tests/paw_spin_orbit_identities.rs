@@ -5,18 +5,11 @@
 //! recipe of each element.
 mod paw_spin_orbit_support;
 
-use mandacaru_core::models::configuration::valence_subshells;
-use mandacaru_core::models::relativity::{degeneracy, SPEED_OF_LIGHT};
-use mandacaru_core::paw::generate::spin_orbit::{branches, kappas, lowest_level, recover, weights};
-use mandacaru_core::paw::record::Array;
+use mandacaru_paw::record::Array;
+use mandacaru_paw::{generate::spin_orbit::branches, generate::spin_orbit::recover};
 use nalgebra::DMatrix;
 use paw_spin_orbit_support::items::Owned;
-use paw_spin_orbit_support::{context, loaded, open, Case, LIGHT};
-
-/// Tolerance of the first-order estimate, from the measured sodium, iron 3p and iron 3d values.
-const FIRST_ORDER: f64 = 0.05;
-/// Tolerance of the j average against the scalar channel, as a fraction of the j splitting.
-const REDUCTION: f64 = 0.02;
+use paw_spin_orbit_support::loaded;
 
 fn matrix(a: &Array) -> DMatrix<f64> {
     DMatrix::from_row_slice(a.shape()[0], a.shape()[1], a.data())
@@ -69,46 +62,3 @@ fn each_j_is_recovered_exactly_from_the_stored_average_and_coupling() {
     println!("Na: branches recovered from (average, coupling) to {worst:.2e}");
     assert!(worst < 1e-14, "{worst:e}");
 }
-
-/// Whether the atom re-solved the `(n, l, kappa)` level with the Numerov shoot: only the occupied
-/// states of its valence are (`models::atom`); the others keep the tridiagonal level, which sits
-/// about 1e-3 Ha from the shot one (Na 2p, Fe 3p, the empty Si 3p3/2).
-fn numerov_level(case: &Case, n: usize, l: usize, kappa: i32) -> Option<f64> {
-    let configuration = case
-        .atom
-        .occupations
-        .iter()
-        .filter(|s| s.2 > 0.)
-        .copied()
-        .collect::<Vec<_>>();
-    let j = case
-        .atom
-        .j_states
-        .iter()
-        .find(|j| (j.n, j.l, j.kappa) == (n, l, kappa))?;
-    (j.occupation > 0. && valence_subshells(&configuration).contains(&(n, l)))
-        .then_some(j.eigenvalue)
-}
-
-/// The lowest level of a record channel's generalized problem.
-fn level(
-    ctx: &mandacaru_core::Context,
-    dataset: &mandacaru_core::paw::record::PawDataset,
-    l: usize,
-    projectors: &[mandacaru_core::Buffer<f64>],
-    coupling: &Array,
-    overlap: &Array,
-) -> f64 {
-    let tables = projectors.iter().map(|p| p.as_slice()).collect::<Vec<_>>();
-    lowest_level(
-        ctx,
-        dataset.r.as_slice(),
-        dataset.v_local_screened.as_slice(),
-        l,
-        &tables,
-        coupling.data(),
-        overlap.data(),
-    )
-    .unwrap()
-}
-

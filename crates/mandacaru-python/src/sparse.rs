@@ -2,7 +2,7 @@
 //! stored arrays, the conjugate and transpose, the dense form and `@` with a dense operand. The
 //! numerics are `math::csr`; this copies arrays in and out.
 use crate::arrays::array;
-use mandacaru_core::math::csr::ComplexCsr;
+use mandacaru_math::csr::ComplexCsr;
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 

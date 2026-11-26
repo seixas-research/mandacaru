@@ -13,114 +13,9 @@ mod setup_pulay_support;
 mod setup_shells_support;
 mod setup_support;
 
-use mandacaru_core::periodic::{
-    hybrid_gradient::{explicit, projection_forces, Gradient},
-    screened_exchange::Screening,
-    setup::pulay::projection_gradient,
-};
 use periodic_hybrid_gradient_motion_support::*;
 use periodic_hybrid_gradient_support::*;
 use periodic_screened_augmentation_support::GB;
-use std::sync::OnceLock;
-
-/// The gate of the chain: about 100 x the measured step floor (1.4e-11 at 2e-3 Bohr; the worst
-/// deviation, 1.8e-11, sits at that floor); forces are 5e-4 .. 1.7e-3. A control must miss it by
-/// more than 100 x the gate.
-const GATE: f64 = 1.5e-9;
-const STEP: f64 = 2e-3;
-
-/// Everything the tests compare, computed once per test binary.
-struct Reference {
-    /// Central differences `dE/dR` per atom and axis.
-    slope: Vec<[f64; 3]>,
-    /// The worst over the six entries of `|R(STEP) - R(STEP/2)|`: the measured step floor of
-    /// every comparison.
-    floor: f64,
-    gradient: Gradient,
-    projection: Vec<[f64; 3]>,
-    /// The projection chain of the compensation response alone, and with the owners swapped.
-    compensation: Vec<[f64; 3]>,
-    swapped: Vec<[f64; 3]>,
-    rows: Vec<[f64; 3]>,
-    columns: Vec<[f64; 3]>,
-}
-
-fn reference() -> &'static Reference {
-    static REFERENCE: OnceLock<Reference> = OnceLock::new();
-    REFERENCE.get_or_init(|| {
-        let si = Si::new();
-        let base = si.centers(true, 0, 0, 0.);
-        let crystal = si.crystal(&base);
-        let shells = si.shells(&base);
-        let mesh = si.fx.mesh(&si.ctx);
-        let projectors = si.projectors(&base);
-        let motion = ShellMotion {
-            ctx: &si.ctx,
-            fx: &si.fx,
-            shells: &shells,
-            mesh: &mesh,
-        };
-        let aug = crystal
-            .hybrid
-            .as_ref()
-            .unwrap()
-            .augmentation(&crystal)
-            .unwrap();
-        let screening = Screening::of(&crystal).unwrap();
-        let gradient = explicit(&crystal, &si.rig.d, screening, GB, &aug, Some(&motion)).unwrap();
-        let gc =
-            projection_gradient(&si.ctx, &shells, &si.fx.lattice, [0.; 3], &projectors).unwrap();
-        let owners: Vec<usize> = projectors.iter().map(|p| p.atom).collect();
-        let chain = |z: &[_], rows: &[usize], columns: &[usize]| {
-            projection_forces(z, std::slice::from_ref(&gc), rows, columns, 2).unwrap()
-        };
-        let all = chain(&gradient.response(), &si.fx.owner, &owners);
-        let swap = |v: &[usize]| v.iter().map(|a| 1 - a).collect::<Vec<_>>();
-        let swapped = chain(&gradient.response(), &swap(&si.fx.owner), &swap(&owners));
-        let compensation = chain(&gradient.compensation, &si.fx.owner, &owners);
-        let mut slope = Vec::new();
-        let mut floor = 0f64;
-        for atom in 0..2 {
-            let mut row = [0.; 3];
-            for (axis, entry) in row.iter_mut().enumerate() {
-                let mut energy = |d: f64| {
-                    let moved = si.centers(true, atom, axis, d);
-                    si.crystal(&moved)
-                        .hybrid_exchange(&si.rig.d, GB)
-                        .unwrap()
-                        .energy
-                };
-                let (coarse, gap) = central(STEP, &mut energy);
-                *entry = coarse;
-                floor = floor.max(gap);
-            }
-            slope.push(row);
-        }
-        Reference {
-            slope,
-            floor,
-            projection: all.total(),
-            compensation: compensation.total(),
-            swapped: swapped.total(),
-            rows: all.rows,
-            columns: all.columns,
-            gradient,
-        }
-    })
-}
-
-/// The worst `|slope - variant|` over atoms and axes.
-fn miss(r: &Reference, variant: &dyn Fn(usize, usize) -> f64) -> f64 {
-    (0..2)
-        .flat_map(|a| (0..3).map(move |x| (a, x)))
-        .map(|(a, x)| (r.slope[a][x] - variant(a, x)).abs())
-        .fold(0., f64::max)
-}
-
-fn terms(r: &Reference) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>) {
-    let f = r.gradient.functions.as_ref().unwrap();
-    (f.bra.clone(), f.ket.clone(), r.gradient.phase.clone())
-}
 
 #[test]
 fn the_rust_setup_reproduces_the_snapshots_samples_and_projections() {
@@ -148,4 +43,3 @@ fn the_rust_setup_reproduces_the_snapshots_samples_and_projections() {
     assert!(gap < 1e-10 && c_gap < 1e-10, "{gap:e} {c_gap:e}");
     assert!((e0 - e1).abs() < 1e-9, "{:e}", (e0 - e1).abs());
 }
-

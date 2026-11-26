@@ -1,6 +1,7 @@
-//! Bindings of the length-gauge dipole coupling (`mandacaru_core::quantum::fermion_terms`).
+//! Bindings of the length-gauge dipole coupling (`mandacaru_quantum::fermion_terms`).
 use crate::arrays::error;
-use mandacaru_core::quantum::{fermion_terms, C64};
+use mandacaru_math::C64;
+use mandacaru_quantum::fermion_terms;
 use numpy::{IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
@@ -23,7 +24,7 @@ pub fn dipole_one_body<'py>(
 ) -> PyResult<(Bound<'py, PyArray2<C64>>, f64)> {
     let shape = position_integrals.shape();
     if shape[0] != 3 || shape[1] == 0 || shape[1] != shape[2] {
-        return Err(error(mandacaru_core::Error::Invalid(
+        return Err(error(mandacaru_math::Error::Invalid(
             "position_integrals must have shape (3, m, m), m > 0".into(),
         )));
     }

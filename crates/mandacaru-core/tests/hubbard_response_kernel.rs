@@ -3,8 +3,10 @@
 mod hubbard_response_support;
 
 use hubbard_response_support::*;
-use mandacaru_core::models::hubbard_response::{Fit, Kernel, Response};
-use mandacaru_core::Error;
+use mandacaru_math::Error;
+use mandacaru_models::{
+    hubbard_response::Fit, hubbard_response::Kernel, hubbard_response::Response,
+};
 use nalgebra::DMatrix;
 
 // ---- spin channels -----------------------------------------------------------------

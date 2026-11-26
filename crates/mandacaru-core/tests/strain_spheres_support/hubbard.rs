@@ -7,20 +7,12 @@
 #![allow(dead_code)]
 
 use super::{columns, groups};
-use mandacaru_core::{
-    kernels::{bloch_project, ShellImages},
-    periodic::{
-        hubbard_gradient::{operator, Channel, Geometry, Input, Shell},
-        setup::{
-            basis_gradient::subset,
-            images::{Images, Region},
-            pulay::Matrix,
-            shells::Shells,
-            spheres::{chunk_size, Projector, Sphere},
-        },
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{kernels::bloch_project, kernels::ShellImages, Context, C64};
+use mandacaru_periodic::{
+    hubbard_gradient::operator, hubbard_gradient::Channel, hubbard_gradient::Geometry,
+    hubbard_gradient::Input, hubbard_gradient::Shell, setup::basis_gradient::subset,
+    setup::images::Images, setup::images::Region, setup::pulay::Matrix, setup::shells::Shells,
+    setup::spheres::chunk_size, setup::spheres::Projector, setup::spheres::Sphere,
 };
 use nalgebra::{DMatrix, Matrix3};
 use num_complex::Complex64;
@@ -231,7 +223,7 @@ impl Toy {
             gradients: &self.gradients,
             channels: &channels,
         };
-        mandacaru_core::periodic::hubbard_gradient::gradient_with(&input, displacement)
+        mandacaru_periodic::hubbard_gradient::gradient_with(&input, displacement)
             .unwrap()
             .strain
     }

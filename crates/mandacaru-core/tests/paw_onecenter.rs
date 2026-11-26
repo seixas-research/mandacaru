@@ -1,23 +1,29 @@
-use mandacaru_core::math::spline::simpson;
-use mandacaru_core::models::spherical;
-use mandacaru_core::paw::checks::interpolate_linear;
-use mandacaru_core::paw::multipole::shape_function;
-use mandacaru_core::paw::onecenter::{
-    one_center_tensor, Basis, Channel, Couplings, Projector, Sphere,
+use mandacaru_math::spline::simpson;
+use mandacaru_math::Context;
+use mandacaru_models::spherical;
+use mandacaru_paw::checks::interpolate_linear;
+use mandacaru_paw::multipole::shape_function;
+use mandacaru_paw::{
+    onecenter::one_center_tensor, onecenter::Basis, onecenter::Channel, onecenter::Couplings,
+    onecenter::Projector, onecenter::Sphere,
 };
-use mandacaru_core::paw::onecenter_hybrid::{
-    exact_atom, exact_atom_peak_bytes, exact_channel_derivatives, exact_channels, expand_blocks,
-    ChannelData, ChannelStack, Factors, Hybrid, HybridAtom,
+use mandacaru_paw::{
+    onecenter_hybrid::exact_atom, onecenter_hybrid::exact_atom_peak_bytes,
+    onecenter_hybrid::exact_channel_derivatives, onecenter_hybrid::exact_channels,
+    onecenter_hybrid::expand_blocks, onecenter_hybrid::ChannelData, onecenter_hybrid::ChannelStack,
+    onecenter_hybrid::Factors, onecenter_hybrid::Hybrid, onecenter_hybrid::HybridAtom,
 };
-use mandacaru_core::paw::onecenter_radial::{
-    legendre, long_range_radial_kernel, long_range_shape_potential, radial_coulomb,
-    three_j_squared, MAX_RADIAL_L, MAX_THREE_J,
+use mandacaru_paw::{
+    onecenter_radial::legendre, onecenter_radial::long_range_radial_kernel,
+    onecenter_radial::long_range_shape_potential, onecenter_radial::radial_coulomb,
+    onecenter_radial::three_j_squared, onecenter_radial::MAX_RADIAL_L,
+    onecenter_radial::MAX_THREE_J,
 };
-use mandacaru_core::paw::onecenter_terms::{
-    core_extent, core_orbital_tables, exact_one_center_terms, frozen_exchange_terms, CoreOrbital,
-    Occupied, ReferenceAtom,
+use mandacaru_paw::{
+    onecenter_terms::core_extent, onecenter_terms::core_orbital_tables,
+    onecenter_terms::exact_one_center_terms, onecenter_terms::frozen_exchange_terms,
+    onecenter_terms::CoreOrbital, onecenter_terms::Occupied, onecenter_terms::ReferenceAtom,
 };
-use mandacaru_core::Context;
 use nalgebra::DMatrix;
 use num_complex::Complex64;
 use std::f64::consts::PI;
@@ -65,7 +71,7 @@ fn the_slater_integral_refuses_fewer_than_two_points() {
     for n in [0usize, 1] {
         let (r, rho) = (vec![0.5; n], vec![1.; n]);
         match radial_coulomb(&r, &rho, &rho, 0) {
-            Err(mandacaru_core::Error::Invalid(message)) => {
+            Err(mandacaru_math::Error::Invalid(message)) => {
                 assert!(message.contains("at least two grid points"), "{message}");
             }
             other => panic!("n = {n}: expected Error::Invalid, got {other:?}"),
@@ -98,7 +104,7 @@ fn the_slater_integral_refuses_a_multipole_beyond_its_range() {
         usize::MAX,
     ] {
         match at(l) {
-            Err(mandacaru_core::Error::Invalid(message)) => {
+            Err(mandacaru_math::Error::Invalid(message)) => {
                 assert!(message.contains("up to 64"), "{message}");
             }
             other => panic!("L = {l}: expected Error::Invalid, got {other:?}"),
@@ -166,7 +172,7 @@ fn the_squared_three_j_symbols_hold_over_the_stated_range() {
         assert!(
             matches!(
                 three_j_squared(abc.0, abc.1, abc.2),
-                Err(mandacaru_core::Error::Invalid(_))
+                Err(mandacaru_math::Error::Invalid(_))
             ),
             "{abc:?}"
         );
@@ -910,12 +916,12 @@ fn the_hybrid_evaluation_reserves_what_it_allocates() {
         let small = Context::new(Some(1), limit).unwrap();
         assert!(matches!(
             h.evaluate(&small, &[&up]),
-            Err(mandacaru_core::Error::Budget { .. })
+            Err(mandacaru_math::Error::Budget { .. })
         ));
         assert_eq!(small.memory_used(), 0);
         assert!(matches!(
             h.evaluate_spinor(&small, [[&up, &zero], [&zero, &down]]),
-            Err(mandacaru_core::Error::Budget { .. })
+            Err(mandacaru_math::Error::Budget { .. })
         ));
         assert_eq!(small.memory_used(), 0);
     }
@@ -950,7 +956,7 @@ fn the_exact_atom_reserves_the_pair_matrix_and_its_solver() {
     for limit in [peak - 1, 8 * m + 1, 8 * m - 1, 8] {
         let small = Context::new(Some(1), limit).unwrap();
         assert!(
-            matches!(build(&small), Err(mandacaru_core::Error::Budget { .. })),
+            matches!(build(&small), Err(mandacaru_math::Error::Budget { .. })),
             "limit {limit}"
         );
         assert_eq!(small.memory_used(), 0);
@@ -964,12 +970,12 @@ fn the_exact_atom_reserves_the_pair_matrix_and_its_solver() {
     // budget cannot hold it; a tensor of the wrong size is an input error.
     assert!(matches!(
         exact_atom_peak_bytes(usize::MAX),
-        Err(mandacaru_core::Error::Overflow)
+        Err(mandacaru_math::Error::Overflow)
     ));
     for huge in [1usize << 20, usize::MAX] {
         assert!(matches!(
             exact_atom(&ctx, huge, &[], zero.clone(), zero.clone(), d0.clone()),
-            Err(mandacaru_core::Error::Overflow)
+            Err(mandacaru_math::Error::Overflow)
         ));
     }
     assert!(matches!(
@@ -981,7 +987,7 @@ fn the_exact_atom_reserves_the_pair_matrix_and_its_solver() {
             zero.clone(),
             d0.clone()
         ),
-        Err(mandacaru_core::Error::Invalid(_))
+        Err(mandacaru_math::Error::Invalid(_))
     ));
     let wide = 24;
     let big = vec![0.; wide * wide * wide * wide];
@@ -989,13 +995,13 @@ fn the_exact_atom_reserves_the_pair_matrix_and_its_solver() {
     let blocks = DMatrix::zeros(wide, wide);
     assert!(matches!(
         exact_atom(&tiny, wide, &big, blocks.clone(), blocks.clone(), blocks),
-        Err(mandacaru_core::Error::Budget { .. })
+        Err(mandacaru_math::Error::Budget { .. })
     ));
     assert_eq!(tiny.memory_used(), 0);
     // The one-body blocks must be n x n: a mismatch is an error, not a panic.
     assert!(matches!(
         exact_atom(&ctx, n, &tensor, DMatrix::zeros(2, 2), zero.clone(), d0),
-        Err(mandacaru_core::Error::Invalid(_))
+        Err(mandacaru_math::Error::Invalid(_))
     ));
 }
 
@@ -1048,14 +1054,14 @@ fn the_exact_channels_reserve_the_stack_and_the_scratch() {
             let small = Context::new(Some(1), limit).unwrap();
             assert!(matches!(
                 exact_channels(&small, &c, rows, width, &atoms, real),
-                Err(mandacaru_core::Error::Budget { .. })
+                Err(mandacaru_math::Error::Budget { .. })
             ));
             assert_eq!(small.memory_used(), 0);
         }
         let small = Context::new(Some(1), stack + derivatives_scratch - 1).unwrap();
         assert!(matches!(
             exact_channel_derivatives(&small, &c, &dc, rows, width, &atoms, real),
-            Err(mandacaru_core::Error::Budget { .. })
+            Err(mandacaru_math::Error::Budget { .. })
         ));
         assert_eq!(small.memory_used(), 0);
     }
@@ -1063,8 +1069,9 @@ fn the_exact_channels_reserve_the_stack_and_the_scratch() {
 
 #[test]
 fn the_two_one_center_tensor_paths_agree_across_bare_and_screened_terms() {
-    use mandacaru_core::paw::{
-        pair_tables::{coulomb, layout, pair_tensor, ChannelView, SpeciesView, Tables},
+    use mandacaru_paw::{
+        pair_tables::coulomb, pair_tables::layout, pair_tables::pair_tensor,
+        pair_tables::ChannelView, pair_tables::SpeciesView, pair_tables::Tables,
         screened_atom::screened,
     };
     let ctx = context();

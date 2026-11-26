@@ -3,10 +3,8 @@
 //! one irrelevant operator removed after a step).
 mod solver_support;
 
-use mandacaru_core::{
-    quantum::{solver::prune_candidate, QuantumProblem, SolveOptions},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_quantum::{solver::prune_candidate, QuantumProblem, SolveOptions};
 
 fn adapt(tetris: bool, prune: bool, max_growth: usize) -> SolveOptions {
     SolveOptions {

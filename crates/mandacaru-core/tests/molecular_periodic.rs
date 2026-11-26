@@ -1,13 +1,9 @@
 //! The Born-von Karman supercell Hamiltonian (`molecular::periodic`): commensurate grid,
 //! image-summed orbitals, lattice-summed electrostatics and the unfolding onto the primitive cell.
-use mandacaru_core::{
-    math::storage::Precision,
-    molecular::{
-        periodic::{madelung_constant, mean_field_bands, Supercell},
-        MolecularIntegrals, ScfOptions,
-    },
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, C64};
+use mandacaru_molecular::{
+    periodic::madelung_constant, periodic::mean_field_bands, periodic::Supercell,
+    MolecularIntegrals, ScfOptions,
 };
 use nalgebra::DMatrix;
 
@@ -222,7 +218,7 @@ fn unfolding_a_nearest_neighbor_chain_gives_the_analytic_band_everywhere() {
     let n = 8;
     let (supercell, geometry) = Supercell::new(&primitive, [n, 1, 1]).unwrap();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    let basis = mandacaru_core::basis::Basis::build(&ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis = mandacaru_basis::Basis::build(&ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
     let cells = supercell.orbital_cells(&basis).unwrap();
     let centers: Vec<_> = basis.orbitals.iter().map(|o| o.center).collect();
     let (e0, t) = (-0.3, -0.1);

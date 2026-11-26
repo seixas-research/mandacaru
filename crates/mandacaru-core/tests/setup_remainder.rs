@@ -7,12 +7,10 @@
 mod setup_gradients_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    paw::onecenter::{Basis, Projector},
-    periodic::setup::{
-        remainder::{onsite_remainder, projector_columns, Remainder},
-        shapes::Shapes,
-    },
+use mandacaru_paw::{onecenter::Basis, onecenter::Projector};
+use mandacaru_periodic::{
+    setup::remainder::onsite_remainder, setup::remainder::projector_columns,
+    setup::remainder::Remainder, setup::shapes::Shapes,
 };
 use num_complex::Complex64;
 use setup_gradients_support::*;

@@ -22,20 +22,13 @@
 
 mod periodic_symmetry_support;
 
-use mandacaru_core::{
-    periodic::{
-        hubbard::{Seed, Shell, Spec},
-        hubbard_response::hubbard_response,
-        hubbard_symmetry::Averager,
-        setup::symmetry::rotation_tables,
-    },
-    quantum::C64,
+use mandacaru_math::C64;
+use mandacaru_periodic::{
+    hubbard::Seed, hubbard::Shell, hubbard::Spec, hubbard_symmetry::Averager,
+    setup::symmetry::rotation_tables,
 };
 use nalgebra::DMatrix;
 use periodic_symmetry_support::*;
-use serde_json::json;
-
-const RESPONSE_GATE_EV: f64 = 1e-6;
 
 // --------------------------------------------------------------------------------------------
 // The algebra of the completion, without an SCF.
@@ -48,7 +41,7 @@ fn dummy_shell(atom: usize) -> Shell {
         l: 2,
         u: 0.1,
         j: 0.,
-        ratios: mandacaru_core::models::hubbard_slater::Ratios::default_for(2).unwrap(),
+        ratios: mandacaru_models::hubbard_slater::Ratios::default_for(2).unwrap(),
         projectors: (0..5).map(|m| 5 * atom + m).collect(),
         weights: vec![1.],
         basis: None,
@@ -84,7 +77,7 @@ fn hermitian(seed: u64) -> Vec<C64> {
 
 fn spec(atoms: usize) -> Spec {
     Spec {
-        form: mandacaru_core::models::hubbard::Form::Dudarev,
+        form: mandacaru_models::hubbard::Form::Dudarev,
         shells: (0..atoms).map(dummy_shell).collect(),
     }
 }
@@ -249,4 +242,3 @@ fn a_cell_with_no_symmetry_beyond_time_reversal_keeps_the_whole_even_mesh() {
 // --------------------------------------------------------------------------------------------
 // The linear response.
 // --------------------------------------------------------------------------------------------
-

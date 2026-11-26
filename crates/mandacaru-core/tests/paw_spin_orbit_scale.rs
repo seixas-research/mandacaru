@@ -4,13 +4,12 @@
 //! by their degeneracy and the pair is the highest one that holds electrons. The measurement
 //! itself (the engine's isolated-atom SCF) is gated on the library in `paw_validate`.
 //! Needs `MANDACARU_PAW_PATH` for a Dirac record (`lda-fr/Si`).
-use mandacaru_core::paw::{
-    atom_scf::{clusters, Level},
-    engine_spin_orbit::{assign, Splitting, MULTIPLET},
-    generate::spin_orbit_scale::{calibrate, CLOSED},
-    record::PawDataset,
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    atom_scf::clusters, atom_scf::Level, engine_spin_orbit::assign, engine_spin_orbit::Splitting,
+    engine_spin_orbit::MULTIPLET, generate::spin_orbit_scale::calibrate,
+    generate::spin_orbit_scale::CLOSED, record::PawDataset,
 };
-use mandacaru_core::Context;
 use std::collections::BTreeMap;
 
 fn selenium(ctx: &Context) -> PawDataset {
@@ -36,7 +35,7 @@ fn silicon(ctx: &Context) -> PawDataset {
 fn engine(
     original: &BTreeMap<u32, f64>,
     deficit: f64,
-) -> impl Fn(&PawDataset, Option<f64>) -> mandacaru_core::Result<Vec<Splitting>> + '_ {
+) -> impl Fn(&PawDataset, Option<f64>) -> mandacaru_math::Result<Vec<Splitting>> + '_ {
     move |ds, _floor| {
         Ok(ds
             .spin_orbit
@@ -129,7 +128,7 @@ fn multiplets_group_by_the_box_splitting_and_the_pair_is_the_highest_occupied_on
     // by 3 meV by the box and only a quarter occupied), and an empty second-zeta pair above.
     let mut levels = vec![level(-3. * ev, 1.), level(-3. * ev, 1.)];
     levels.extend([-2.5, -2.498, -2.499, -2.497].map(|e| level(e * ev, 1.)));
-    levels.extend([level(-1. * ev, 1.), level(-1. * ev, 1.)]);
+    levels.extend([level(-ev, 1.), level(-ev, 1.)]);
     levels.extend([-0.5, -0.498, -0.499, -0.497].map(|e| level(e * ev, 0.25)));
     levels.extend([level(0.5 * ev, 0.), level(0.5 * ev, 0.)]);
     levels.extend([1., 1., 1., 1.].map(|e| level(e * ev, 0.)));
@@ -172,7 +171,7 @@ fn sluggish<'a>(
     original: &'a BTreeMap<u32, f64>,
     start: f64,
     power: f64,
-) -> impl Fn(&PawDataset, Option<f64>) -> mandacaru_core::Result<Vec<Splitting>> + 'a {
+) -> impl Fn(&PawDataset, Option<f64>) -> mandacaru_math::Result<Vec<Splitting>> + 'a {
     move |ds, _floor| {
         Ok(ds
             .spin_orbit
@@ -270,7 +269,7 @@ fn an_open_shell_that_was_only_measured_at_another_width_is_given_up_without_a_f
         };
         match (round, width) {
             (0, _) => Ok(vec![shell(1, 0.96, false), shell(2, 1.0, true)]),
-            (1, Some(_)) => Err(mandacaru_core::Error::Invalid(
+            (1, Some(_)) => Err(mandacaru_math::Error::Invalid(
                 "the isolated atom did not converge (Se) at Fermi-Dirac widths".into(),
             )),
             (_, None) => Ok(vec![shell(1, 1.0, false), shell(2, 1.4, true)]),
@@ -290,7 +289,7 @@ fn an_open_shell_that_was_only_measured_at_another_width_is_given_up_without_a_f
 /// compensate the relativistic `6p1/2` radial contraction against a spin-free metric.
 #[test]
 fn the_6p_j_average_of_shipped_bi_and_pb_recovers_the_scalar_channel() {
-    use mandacaru_core::paw::generate::spin_orbit::{lowest_level, weights};
+    use mandacaru_paw::{generate::spin_orbit::lowest_level, generate::spin_orbit::weights};
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let root = std::env::var("MANDACARU_PAW_PATH")
         .expect("MANDACARU_PAW_PATH names the library with a pbe-fr set");

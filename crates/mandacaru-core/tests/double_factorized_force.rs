@@ -33,17 +33,13 @@ mod paw_supercell_support;
 mod setup_shells_support;
 mod variational_forces_support;
 
-use mandacaru_core::{
-    molecular::{
-        cholesky_force::{truncation_response, MIN_TRUNCATION_GAP},
-        double_factorized::{straddling_gap, Representation},
-        response::{self, Gradient, MeasuredDensities},
-        transform, MeanField, MolecularIntegrals, ScfOptions,
-    },
-    paw::molecular::Arrays,
-    quantum::{lagrangian::Ansatz, properties, SolveOptions, C64},
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::{
+    double_factorized::Representation, paw::Arrays, transform, MeanField, MolecularIntegrals,
+    ScfOptions,
 };
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{properties, response, response::MeasuredDensities, SolveOptions};
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 use variational_forces_support::oracle;
 
@@ -58,15 +54,6 @@ const WATER: [[f64; 3]; 3] = [
     [1.55, 0.04, -0.93],
     [-1.43, -0.05, -0.97],
 ];
-
-/// The state a force is taken at: `None` is the Hartree-Fock determinant (no ansatz), otherwise
-/// the ADAPT sequence with every parameter moved by `shift * cos(k + 1)` (0 is the converged
-/// ADAPT state, a nonzero shift a fixed VQE ansatz off its optimum).
-#[derive(Clone, Copy)]
-enum State {
-    Determinant,
-    Ansatz { shift: f64 },
-}
 
 fn models(
     base: &MolecularIntegrals,
@@ -86,44 +73,6 @@ fn models(
     (dense, zero)
 }
 
-fn force(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    model: &transform::Model,
-    sequence: &(Vec<usize>, Vec<f64>),
-    state: State,
-) -> Gradient {
-    let problem = model
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let (indices, parameters): (&[usize], Vec<f64>) = match state {
-        State::Determinant => (&[], vec![]),
-        State::Ansatz { shift } => (
-            &sequence.0,
-            sequence
-                .1
-                .iter()
-                .enumerate()
-                .map(|(k, t)| t + shift * ((k + 1) as f64).cos())
-                .collect(),
-        ),
-    };
-    let prepared = problem.prepare_state(indices, &parameters, true).unwrap();
-    let psi = prepared.complex128().unwrap();
-    let options = match state {
-        State::Determinant => response::Options::default(),
-        State::Ansatz { .. } => response::Options {
-            ansatz: Some(Ansatz {
-                indices,
-                parameters: &parameters,
-                product_form: true,
-            }),
-            ..Default::default()
-        },
-    };
-    response::gradient(base, reference, model, &problem, psi, &options).unwrap()
-}
-
 /// The ADAPT sequence of the dense problem, which both models then evaluate.
 fn sequence(base: &MolecularIntegrals, model: &transform::Model) -> (Vec<usize>, Vec<f64>) {
     let problem = model
@@ -139,56 +88,6 @@ fn sequence(base: &MolecularIntegrals, model: &transform::Model) -> (Vec<usize>,
         )
         .unwrap();
     (solved.indices, solved.parameters)
-}
-
-/// Dense and zero-truncation forces of `spec` at each of `states`, compared; prints each gap.
-fn compare(base: &MolecularIntegrals, reference: &MeanField, spec: &str, states: &[State]) {
-    let (dense, zero) = models(base, reference, spec);
-    let sequence = sequence(base, &dense);
-    for &state in states {
-        let a = force(base, reference, &dense, &sequence, state);
-        let b = force(base, reference, &zero, &sequence, state);
-        assert_eq!(a.scheme, "analytic");
-        assert_eq!(b.scheme, "analytic");
-        let (label, shift) = match state {
-            State::Determinant => ("determinant", 0.),
-            State::Ansatz { shift } => ("ansatz", shift),
-        };
-        let gap = a
-            .gradient
-            .as_slice()
-            .iter()
-            .zip(b.gradient.as_slice())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f64, f64::max);
-        println!(
-            "[G-F4a] {spec} {label} shift {shift}: |dE| {:.2e} Ha, max |F_df0 - F_dense| \
-             {gap:.3e} Ha/Bohr ({} operators), forms {} / {}",
-            (a.energy - b.energy).abs(),
-            sequence.0.len(),
-            a.forms,
-            b.forms
-        );
-        assert!(
-            (a.energy - b.energy).abs() < 1e-10,
-            "energy {} vs {}",
-            a.energy,
-            b.energy
-        );
-        assert!(gap < GATE, "{spec} {label}: {gap:.3e} Ha/Bohr");
-    }
-}
-
-/// The determinant, the converged ADAPT state and, when `shift` is nonzero, a fixed ansatz
-/// displaced by it. A displaced state needs the Lagrangian correction of a nonstationary ansatz,
-/// whose parameter Hessian must be positive definite: each case takes the shift the dense oracle
-/// gate of `variational_forces.rs` takes for its active space.
-fn states(shift: f64) -> Vec<State> {
-    let mut states = vec![State::Determinant, State::Ansatz { shift: 0. }];
-    if shift != 0. {
-        states.push(State::Ansatz { shift });
-    }
-    states
 }
 
 /// The device route (`response::device_gradient`, the measured spatial RDMs of the state) of the
@@ -277,40 +176,14 @@ fn water_at(ctx: &Context, positions: &[[f64; 3]; 3]) -> (MolecularIntegrals, Me
 
 const WATER_SPEC: &str = r#"{"orbitals": 6, "method": "mp2", "frozen": "auto"}"#;
 
-/// The water force of one representation alone, for the peak process RSS of a fresh process
-/// (`/usr/bin/time -l` around the test binary); prints the force it computed.
-fn water_force_probe(representation: Representation) {
-    let ctx = Context::new(Some(3), 1 << 30).unwrap();
-    {
-        let (base, reference) = water(&ctx);
-        let model = reference
-            .active_model_with(&base, WATER_SPEC, representation)
-            .unwrap();
-        let sequence = sequence(&base, &model);
-        let gradient = force(
-            &base,
-            &reference,
-            &model,
-            &sequence,
-            State::Ansatz { shift: 0.01 },
-        );
-        println!(
-            "[probe] {} energy {:.12} force {:?}",
-            model.representation(),
-            gradient.energy,
-            gradient.gradient.as_slice()
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 /// A PAW-LCAO supercell model that drops pairs stores its Cholesky factors per translation orbit
 /// (`Eri::Translated`), whose derivative is not implemented: both force routes refuse it by name.
 /// A truncation of exactly 0 equals the dense model and has the dense force (FF-5, G-F5:
 /// `a_supercell_force_at_truncation_zero_equals_the_dense_force` in `double_factorized_routes.rs`).
 #[test]
 fn a_double_factorized_supercell_force_is_refused_by_name() {
-    use mandacaru_core::{molecular::ScfOptions, Error};
+    use mandacaru_math::Error;
+    use mandacaru_molecular::ScfOptions;
     use paw_supercell_support::{cells_of, hydrogen_chain_cell};
     use std::sync::Arc;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -328,7 +201,8 @@ fn a_double_factorized_supercell_force_is_refused_by_name() {
                 },
             )
             .unwrap();
-        for (truncation, wording) in [(1e-3, "Eri::Translated")] {
+        {
+            let (truncation, wording) = (1e-3, "Eri::Translated");
             let model = reference
                 .active_model_with(
                     &base,
@@ -394,7 +268,7 @@ fn adapt_state(
     base: &MolecularIntegrals,
     model: &transform::Model,
 ) -> (
-    mandacaru_core::quantum::QuantumProblem,
+    mandacaru_quantum::QuantumProblem,
     (Vec<usize>, Vec<f64>),
     properties::SpatialRdms,
 ) {
@@ -564,7 +438,7 @@ fn replay_seam(base: &MolecularIntegrals, reference: &MeanField, spec: &str, tru
             .active_model_replaying(
                 base,
                 spec,
-                &mandacaru_core::molecular::double_factorized::Replay { truncation, kept },
+                &mandacaru_molecular::double_factorized::Replay { truncation, kept },
             )
             .err()
             .expect("a mismatched plan is refused");
@@ -603,158 +477,6 @@ fn water_replay_seam_reproduces_the_energy_of_the_unchanged_geometry() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// FF-4b item 2: what the operator build of a double-factorized model costs, one configuration per
-/// process (`/usr/bin/time -l` around the test binary gives the peak resident set; the reservation
-/// of the `Context` is not the process). `OPERATOR_BUILD_CONFIGURATION` is `scf` (the floor: the
-/// mean field only), `dense`, or `df:<tau>` (truncation in eV; the recorded runs used `df:0.1` and
-/// the truncations 0 to 1 eV); `OPERATOR_BUILD_ORBITALS` the active orbitals (20, the 2026-11-10
-/// table's largest). Edit the constants to measure another configuration. Measured 2026-11-23 on this water (27 orbitals, 20 active): scf
-/// 33 MB (footprint 25 MB), dense 870 MB (footprint 837 MB), double-factorized 77 to 101 MB for every
-/// truncation from 0 to 1 eV, with a peak footprint of 90 to 93 MB in all of them (the RSS noise of
-/// the loaded machine is about 12 MB, the footprint's 2 MB), and 233001 Pauli terms in each.
-/// The representation `operator_build_probe` builds: `scf`, `dense` or `df:<tau in eV>`.
-const OPERATOR_BUILD_CONFIGURATION: &str = "df:0.1";
-
-/// The active orbitals of the water of `operator_build_probe`.
-const OPERATOR_BUILD_ORBITALS: usize = 20;
-
-/// Hartree per Bohr to eV per Angstrom.
-const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
-
-/// FF-4b item 3, option (A): the force of the untruncated
-/// model at the RDMs of the truncated state. Defined here as the dense model on its own problem
-/// (`response::gradient`, no ansatz: stationarity assumed, rigid internal directions) evaluated at
-/// the ADAPT state vector of the truncated problem; the reference is the replay oracle on the same
-/// state (no ansatz, the same assumption), a reconverged finite difference of the energy of the
-/// truncated operator at its fixed kept set. Both sides therefore differ only in the operator whose
-/// derivative is taken. Prints Ha/Bohr and eV/A; the truncation of the row is in eV and Ha.
-fn option_a_row(base: &MolecularIntegrals, reference: &MeanField, spec: &str, truncation: f64) {
-    let truncation_ev = truncation * mandacaru_core::units::HARTREE_TO_EV;
-    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    let df = reference
-        .active_model_with(base, spec, Representation::DoubleFactorized { truncation })
-        .unwrap();
-    let dense = reference.active_model(base, spec).unwrap();
-    let (problem, sequence, rdms) = adapt_state(base, &df);
-    let prepared = problem
-        .prepare_state(&sequence.0, &sequence.1, true)
-        .unwrap();
-    let psi = prepared.complex128().unwrap();
-    let stationarity = problem
-        .lagrangian(
-            &Ansatz {
-                indices: &sequence.0,
-                parameters: &sequence.1,
-                product_form: true,
-            },
-            psi,
-            &Default::default(),
-        )
-        .unwrap()
-        .gradient_norm();
-    let dense_problem = dense
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let analytic = response::gradient(
-        base,
-        reference,
-        &dense,
-        &dense_problem,
-        psi,
-        &response::Options {
-            internal: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let factorized = df.factorized.as_ref().unwrap();
-    let replay = factorized.replay();
-    let oracle = oracle::gradient(
-        base,
-        reference,
-        &df,
-        &problem,
-        psi,
-        &oracle::Options {
-            active_spec: Some(spec),
-            internal: true,
-            replay: Some(&replay),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let gap = analytic
-        .gradient
-        .as_slice()
-        .iter()
-        .zip(oracle.gradient.as_slice())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f64, f64::max);
-    let size = oracle
-        .gradient
-        .as_slice()
-        .iter()
-        .fold(0f64, |a, b| a.max(b.abs()));
-    let estimate = oracle.estimate.unwrap();
-    println!(
-        "[A] truncation {truncation_ev:.1e} eV = {truncation:.3e} Ha: kept {} of {} eigenpairs, \
-         bound {:.2e} Ha, |E_df - E_dense| {:.2e} Ha at the state, ADAPT gradient norm {stationarity:.1e}, \
-         |F_dense - F_replay| max {gap:.3e} Ha/Bohr = {:.3e} eV/A (oracle estimate {:.2e} eV/A; \
-         |F_replay| max {size:.3e} Ha/Bohr; truncation per Bohr {truncation:.2e} Ha/Bohr)",
-        factorized.kept,
-        factorized.eigenpairs,
-        factorized.error_bound,
-        (energy_of(&df, &rdms) - energy_of(&dense, &rdms)).abs(),
-        gap * to_ev,
-        estimate * to_ev,
-    );
-    if truncation == 0. {
-        // The control: the same state through the dense and the untruncated route agrees to the
-        // gate of the force tests. The oracle's own Richardson estimate is not the bound here: it
-        // is 1.6e-4 eV/A for this MP2 active space whatever the truncation.
-        assert!(gap * to_ev < 1e-6, "{:.3e} eV/A", gap * to_ev);
-    }
-}
-
-/// The SCF of `base` displaced by `step` Bohr along `direction` (Cartesian, one entry per
-/// coordinate), on the fixed Coulomb pivots, continued from `reference`.
-fn displaced(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    direction: &[f64],
-    step: f64,
-) -> (MolecularIntegrals, MeanField) {
-    let positions = base
-        .geometry
-        .positions()
-        .iter()
-        .enumerate()
-        .map(|(a, r)| std::array::from_fn(|i| r[i] + step * direction[3 * a + i]))
-        .collect();
-    let geometry = Geometry::new(
-        base.geometry.numbers().to_vec(),
-        positions,
-        *base.geometry.cell(),
-        base.geometry.pbc(),
-        LengthUnit::Bohr,
-    )
-    .unwrap();
-    let rebuilt = base.at_geometry_with_fixed_pivots(geometry).unwrap();
-    let scf = rebuilt
-        .continue_mean_field(
-            reference,
-            &ScfOptions {
-                tolerance: 1e-11,
-                guesses: 1,
-                max_iterations: 500,
-                diis: true,
-            },
-        )
-        .unwrap();
-    assert!(scf.converged);
-    (rebuilt, scf)
-}
-
 /// The signed eigenvalues of every first-factorization leaf of an untruncated model, by
 /// descending `|lambda|`, by candidate leaf (empty for a leaf that has no eigenpair above the
 /// roundoff floor).
@@ -782,304 +504,6 @@ fn spectra(model: &transform::Model) -> Vec<Vec<f64>> {
 /// for a `+`/`-` pair of equal magnitude is the larger signed gap, so this is the smaller).
 fn relative_gap(spectrum: &[f64], keep: usize) -> f64 {
     (spectrum[keep - 1].abs() - spectrum[keep].abs()) / spectrum[keep - 1].abs()
-}
-
-/// The linear H4 of FF-0, bent so that no orbital pair is degenerate
-/// (the exactly degenerate pi pairs of the linear chain are a different test, FF-4a).
-const BENT_H4: [[f64; 3]; 4] = [
-    [0., 0., -2.5],
-    [0.35, 0.1, -0.8],
-    [-0.2, 0.3, 0.9],
-    [0.1, -0.15, 2.6],
-];
-
-/// The smallest relative magnitude gap `(|lambda_t| - |lambda_s|) / |lambda_t|` between a kept
-/// and a dropped eigenvalue over the Cholesky leaves of a truncated model: how close the kept set
-/// is to a crossing.
-fn minimum_gap(base: &MolecularIntegrals, reference: &MeanField, model: &transform::Model) -> f64 {
-    let eri = base.eri().unwrap();
-    let orbitals = response::orbitals(reference, model).unwrap().map(|v| v.re);
-    let splits = model
-        .factorized
-        .as_ref()
-        .unwrap()
-        .split_leaves(&eri, &orbitals)
-        .unwrap();
-    splits
-        .iter()
-        .filter(|s| !s.augmentation)
-        .filter_map(|split| straddling_gap(&split.values, &split.kept))
-        .map(|(_, _, gap)| gap)
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// What one row of G-F4c measured, in eV/A.
-struct Truncated {
-    /// `max |F_df - F_replay|`: the analytic force of the truncated model against the
-    /// reconverged finite difference of its energy at the fixed kept set.
-    error: f64,
-    /// Option (A), the force of the untruncated model at the same state, against the same
-    /// reference.
-    option_a: f64,
-    /// The Richardson estimate of the reference.
-    estimate: f64,
-    /// `max |F_df - F_dense|` at the state.
-    shift: f64,
-    gap: f64,
-}
-
-/// FF-4c, G-F4c, one row: the analytic force of the truncated double-factorized model of `spec`
-/// at `truncation` Hartree (`internal` directions, the state the determinant or the ADAPT
-/// state of the truncated problem) against the replay oracle (fixed pivots and kept counts),
-/// with option (A) measured against the same reference.
-fn truncated_row(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    label: &str,
-    spec: &str,
-    truncation: f64,
-    adapt: bool,
-) -> Result<Truncated, String> {
-    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    let df = reference
-        .active_model_with(base, spec, Representation::DoubleFactorized { truncation })
-        .unwrap();
-    let dense = reference.active_model(base, spec).unwrap();
-    let problem = df
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let (indices, parameters) = if adapt {
-        sequence(base, &df)
-    } else {
-        (vec![], vec![])
-    };
-    let prepared = problem.prepare_state(&indices, &parameters, true).unwrap();
-    let psi = prepared.complex128().unwrap();
-    let options = response::Options {
-        internal: true,
-        ..Default::default()
-    };
-    let analytic = match response::gradient(base, reference, &df, &problem, psi, &options) {
-        Ok(analytic) => analytic,
-        Err(refusal) => {
-            println!(
-                "[G-F4e] {label} {} truncation {truncation:.1e} Ha: REFUSED: {refusal}",
-                if adapt { "adapt" } else { "determinant" }
-            );
-            return Err(format!(
-                "{label} {spec} {truncation:.1e} Ha refused: {refusal}"
-            ));
-        }
-    };
-    let dense_problem = dense
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let untruncated =
-        response::gradient(base, reference, &dense, &dense_problem, psi, &options).unwrap();
-    let factorized = df.factorized.as_ref().unwrap();
-    let replay = factorized.replay();
-    let oracle = oracle::gradient(
-        base,
-        reference,
-        &df,
-        &problem,
-        psi,
-        &oracle::Options {
-            active_spec: Some(spec),
-            internal: true,
-            replay: Some(&replay),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let worst = |a: &[f64], b: &[f64]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f64, f64::max)
-    };
-    let row = Truncated {
-        error: worst(analytic.gradient.as_slice(), oracle.gradient.as_slice()) * to_ev,
-        option_a: worst(untruncated.gradient.as_slice(), oracle.gradient.as_slice()) * to_ev,
-        estimate: oracle.estimate.unwrap() * to_ev,
-        shift: worst(
-            analytic.gradient.as_slice(),
-            untruncated.gradient.as_slice(),
-        ) * to_ev,
-        gap: minimum_gap(base, reference, &df),
-    };
-    let size = oracle
-        .gradient
-        .as_slice()
-        .iter()
-        .fold(0f64, |a, b| a.max(b.abs()));
-    println!(
-        "[G-F4c] {label} {} truncation {:.1e} Ha ({:.1e} eV): kept {} of {}, |F_replay| max {:.3e} Ha/Bohr, \
-         |E_df - E_replay-state| {:.1e}; analytic - replay {:.3e} eV/A (oracle estimate {:.2e}), \
-         option A - replay {:.3e} eV/A, analytic - dense {:.3e} eV/A, ratio A/analytic {:.1e}, \
-         minimum relative gap {:.2e}",
-        if adapt { "adapt" } else { "determinant" },
-        truncation,
-        truncation * mandacaru_core::units::HARTREE_TO_EV,
-        factorized.kept,
-        factorized.eigenpairs,
-        size,
-        (analytic.energy - oracle.energy).abs(),
-        row.error,
-        row.estimate,
-        row.option_a,
-        row.shift,
-        row.option_a / row.error.max(1e-12),
-        row.gap
-    );
-    let crossing = factorized
-        .crossing()
-        .expect("the force of a cut model measures the crossing of its smallest gap");
-    println!(
-        "[G-F4e] {label} {} truncation {truncation:.1e} Ha: crossing of leaf {} gap {:.3e} rate {:.3e} \
-         per Bohr distance {:.3e} Bohr",
-        if adapt { "adapt" } else { "determinant" },
-        crossing.leaf,
-        crossing.gap,
-        crossing.rate,
-        crossing.distance
-    );
-    Ok(row)
-}
-
-/// A fixed ansatz off its optimum: the ADAPT sequence of the truncated problem with every parameter
-/// moved by `shift * cos(k + 1)`, whose Lagrangian correction (the transition densities of
-/// `E - z . g`) enters the force. The analytic force of the truncated model against the replay
-/// oracle with the same ansatz (`oracle::Options::ansatz`), Cartesian directions.
-fn shifted_row(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    label: &str,
-    spec: &str,
-    truncation: f64,
-    shift: f64,
-) -> Result<f64, String> {
-    let df = reference
-        .active_model_with(base, spec, Representation::DoubleFactorized { truncation })
-        .unwrap();
-    let problem = df
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let (indices, optimum) = sequence(base, &df);
-    let parameters: Vec<f64> = optimum
-        .iter()
-        .enumerate()
-        .map(|(k, t)| t + shift * ((k + 1) as f64).cos())
-        .collect();
-    let ansatz = Ansatz {
-        indices: &indices,
-        parameters: &parameters,
-        product_form: true,
-    };
-    let prepared = problem.prepare_state(&indices, &parameters, true).unwrap();
-    let psi = prepared.complex128().unwrap();
-    let analytic = match response::gradient(
-        base,
-        reference,
-        &df,
-        &problem,
-        psi,
-        &response::Options {
-            ansatz: Some(ansatz),
-            ..Default::default()
-        },
-    ) {
-        Ok(analytic) => analytic,
-        Err(refusal) => {
-            println!(
-                "[G-F4e] {label} shifted ansatz (shift {shift}) truncation {truncation:.1e} Ha: REFUSED: {refusal}"
-            );
-            return Err(format!(
-                "{label} shifted {truncation:.1e} Ha refused: {refusal}"
-            ));
-        }
-    };
-    let replay = df.factorized.as_ref().unwrap().replay();
-    let oracle = oracle::gradient(
-        base,
-        reference,
-        &df,
-        &problem,
-        psi,
-        &oracle::Options {
-            active_spec: Some(spec),
-            ansatz: Some(ansatz),
-            replay: Some(&replay),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let error = analytic
-        .gradient
-        .as_slice()
-        .iter()
-        .zip(oracle.gradient.as_slice())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f64, f64::max)
-        * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    println!(
-        "[G-F4c] {label} shifted ansatz (shift {shift}) truncation {truncation:.1e} Ha: analytic - replay \
-         {error:.3e} eV/A (oracle estimate {:.2e} eV/A)",
-        oracle.estimate.unwrap() * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM
-    );
-    if let Some(crossing) = df.factorized.as_ref().unwrap().crossing() {
-        println!(
-            "[G-F4e] {label} shifted ansatz truncation {truncation:.1e} Ha: crossing of leaf {} gap {:.3e} rate {:.3e} \
-             per Bohr distance {:.3e} Bohr",
-            crossing.leaf, crossing.gap, crossing.rate, crossing.distance
-        );
-    }
-    Ok(error)
-}
-
-/// The three truncations of the gate, Hartree.
-const TRUNCATIONS: [f64; 3] = [1e-4, 1e-3, 1e-2];
-
-/// G-F4c: the analytic force of the truncated model against the replay oracle to `GATE_F4C` eV/A
-/// (the plan's `estimate.max(1e-6)` with the estimate dropped: the oracle's Richardson estimate of
-/// these active spaces is 1e-5 to 1.6e-4 eV/A, a bound that would pass a force wrong by it), and
-/// (where option A is large enough to resolve it) at least a thousand times closer to the
-/// reference than option (A).
-const GATE_F4C: f64 = 1e-6;
-
-/// A row's outcome against the gate: a refusal or an error above `GATE_F4C` is a failure, recorded
-/// so that the rows after it still run.
-fn gate(failures: &mut Vec<String>, label: &str, outcome: Result<f64, String>) {
-    match outcome {
-        Ok(error) if error < GATE_F4C => {}
-        Ok(error) => failures.push(format!("{label}: analytic - replay {error:.3e} eV/A")),
-        Err(refusal) => failures.push(refusal),
-    }
-}
-
-fn check_truncated_rows(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    label: &str,
-    spec: &str,
-    states: &[bool],
-    failures: &mut Vec<String>,
-) {
-    for &truncation in &TRUNCATIONS {
-        for &adapt in states {
-            let row = truncated_row(base, reference, label, spec, truncation, adapt);
-            let what = format!("{label} {spec} {truncation:.1e} Ha");
-            if let Ok(row) = &row {
-                if row.error * 1e3 >= row.option_a && row.option_a >= 1e3 * GATE_F4C {
-                    failures.push(format!(
-                        "{what}: {:.3e} eV/A is not 1e3 below option A ({:.3e})",
-                        row.error, row.option_a
-                    ));
-                }
-            }
-            gate(failures, &what, row.map(|row| row.error));
-        }
-    }
 }
 
 /// The Cholesky vectors of an untruncated water model whose spectra carry a cut `(leaf, keep)`:
@@ -1171,233 +595,3 @@ fn water_a_cut_near_a_crossing_gives_its_force_and_reports_the_crossing() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
-
-/// Numbers for a log line.
-fn list(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:.3e}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The signed gap measurement of a cut `(leaf, keep)` of the untruncated 6-orbital water model of
-/// `reference` on `base`: the relative magnitude gap of the leaf's `keep`-th eigenvalue and the first dropped.
-fn cut_gap(base: &MolecularIntegrals, reference: &MeanField, leaf: usize, keep: usize) -> f64 {
-    let zero = reference
-        .active_model_with(
-            base,
-            r#"{"orbitals": 6, "frozen": "auto"}"#,
-            Representation::DoubleFactorized { truncation: 0. },
-        )
-        .unwrap();
-    relative_gap(&spectra(&zero)[leaf], keep)
-}
-
-/// Water displaced by `x` Bohr along `direction` (the Cartesian 9-vector of the FF-4b scan, from
-/// `base`) and the relative gap that the cut (leaf 64, keep 1) has there. Along this direction the
-/// gap of that cut closes at 0.34 to 0.36 per Bohr from 1.5e-3 at the base geometry and crosses
-/// zero at 4.2208e-3 Bohr (the gap is V-shaped through the crossing, so the displacements stay
-/// below it).
-fn moved_cut(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    direction: &[f64],
-    x: f64,
-) -> (MolecularIntegrals, MeanField, f64) {
-    let (rebuilt, scf) = displaced(base, reference, direction, x);
-    let gap = cut_gap(&rebuilt, &scf, 64, 1);
-    (rebuilt, scf, gap)
-}
-
-/// FF-4e, one cut of one Cholesky leaf of water (the Hartree-Fock determinant, internal
-/// directions) at the oracle steps `steps`: the analytic force against the replay oracle, the
-/// untruncated model's force against the same oracle (option A: the cut must move the force), and
-/// the uncut model against its own oracle (`control`). Two errors per step, in eV/A: the raw
-/// analytic-minus-replay one, which carries the oracle's own noise (the uncut model's is printed),
-/// and the shift error, `(F_cut - F_uncut)` analytic against replay, in which the noise the two
-/// share through the displaced SCFs cancels. Returns both per step, or the refusal.
-fn cut_row(
-    label: &str,
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    (leaf, keep): (usize, usize),
-    steps: &[f64],
-    control: &Control,
-) -> Result<Vec<(f64, f64)>, String> {
-    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    let spec = r#"{"orbitals": 6, "frozen": "auto"}"#;
-    let ctx = &base.context;
-    let zero = reference
-        .active_model_with(
-            base,
-            spec,
-            Representation::DoubleFactorized { truncation: 0. },
-        )
-        .unwrap();
-    let spectrum = spectra(&zero)[leaf].clone();
-    let gap = relative_gap(&spectrum, keep);
-    let mut plan = zero.factorized.as_ref().unwrap().replay();
-    plan.kept[leaf] = keep;
-    let cut = reference.active_model_replaying(base, spec, &plan).unwrap();
-    let problem = cut
-        .problem(ctx, "jordan_wigner", true, false, true)
-        .unwrap();
-    let prepared = problem.prepare_state(&[], &[], true).unwrap();
-    let psi = prepared.complex128().unwrap();
-    let options = response::Options {
-        internal: true,
-        ..Default::default()
-    };
-    let header = format!(
-        "[G-F4e] {label}: leaf {leaf} keeps {keep} of {}, kept {:+.3e} dropped {:+.3e} Ha^(1/2), gap {gap:.3e}",
-        spectrum.len(),
-        spectrum[keep - 1],
-        spectrum[keep]
-    );
-    let analytic = match response::gradient(base, reference, &cut, &problem, psi, &options) {
-        Ok(analytic) => analytic,
-        Err(refusal) => {
-            println!("{header}: REFUSED: {refusal}");
-            return Err(refusal.to_string());
-        }
-    };
-    let crossing = cut.factorized.as_ref().unwrap().crossing().unwrap();
-    println!(
-        "{header}; crossing of leaf {} gap {:.3e} rate {:.3e} per Bohr distance {:.3e} Bohr",
-        crossing.leaf, crossing.gap, crossing.rate, crossing.distance
-    );
-    let dense = reference.active_model(base, spec).unwrap();
-    let dense_problem = dense
-        .problem(ctx, "jordan_wigner", true, false, true)
-        .unwrap();
-    let untruncated =
-        response::gradient(base, reference, &dense, &dense_problem, psi, &options).unwrap();
-    let worst = worst_ev;
-    let mut errors = Vec::new();
-    for (k, &step) in steps.iter().enumerate() {
-        let oracle = oracle::gradient(
-            base,
-            reference,
-            &cut,
-            &problem,
-            psi,
-            &oracle::Options {
-                active_spec: Some(spec),
-                internal: true,
-                replay: Some(&plan),
-                step,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let error = worst(analytic.gradient.as_slice(), oracle.gradient.as_slice());
-        let floor = worst(&control.analytic, &control.oracle[k]);
-        let shift_analytic: Vec<f64> = analytic
-            .gradient
-            .as_slice()
-            .iter()
-            .zip(&control.analytic)
-            .map(|(c, u)| c - u)
-            .collect();
-        let shift_oracle: Vec<f64> = oracle
-            .gradient
-            .as_slice()
-            .iter()
-            .zip(&control.oracle[k])
-            .map(|(c, u)| c - u)
-            .collect();
-        let shift = worst(&shift_analytic, &shift_oracle);
-        println!(
-            "[G-F4e] {label}: oracle step {step:.1e} Bohr ({:.2} of the crossing distance): analytic - replay {error:.3e} \
-             eV/A (oracle estimate {:.2e}), uncut control {floor:.3e} eV/A, shift error {shift:.3e} eV/A, \
-             shift of the force {:.3e} eV/A (option A - replay {:.3e})",
-            step / crossing.distance,
-            oracle.estimate.unwrap() * to_ev,
-            worst(&shift_analytic, &vec![0.; shift_analytic.len()]),
-            worst(untruncated.gradient.as_slice(), oracle.gradient.as_slice())
-        );
-        errors.push((error, shift));
-    }
-    Ok(errors)
-}
-
-/// The uncut model at one geometry: its analytic force and its replay oracle's at each step
-/// (Ha/Bohr). The same displaced SCFs serve the cut's oracle, so what the oracle's noise adds to
-/// the two models is common, and the difference of the two forces is resolved far below it.
-struct Control {
-    analytic: Vec<f64>,
-    oracle: Vec<Vec<f64>>,
-}
-
-fn control_row(base: &MolecularIntegrals, reference: &MeanField, steps: &[f64]) -> Control {
-    let spec = r#"{"orbitals": 6, "frozen": "auto"}"#;
-    let zero = reference
-        .active_model_with(
-            base,
-            spec,
-            Representation::DoubleFactorized { truncation: 0. },
-        )
-        .unwrap();
-    let plan = zero.factorized.as_ref().unwrap().replay();
-    let problem = zero
-        .problem(&base.context, "jordan_wigner", true, false, true)
-        .unwrap();
-    let prepared = problem.prepare_state(&[], &[], true).unwrap();
-    let psi = prepared.complex128().unwrap();
-    let analytic = response::gradient(
-        base,
-        reference,
-        &zero,
-        &problem,
-        psi,
-        &response::Options {
-            internal: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let oracle = steps
-        .iter()
-        .map(|&step| {
-            oracle::gradient(
-                base,
-                reference,
-                &zero,
-                &problem,
-                psi,
-                &oracle::Options {
-                    active_spec: Some(spec),
-                    internal: true,
-                    replay: Some(&plan),
-                    step,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .gradient
-            .as_slice()
-            .to_vec()
-        })
-        .collect();
-    Control {
-        analytic: analytic.gradient.as_slice().to_vec(),
-        oracle,
-    }
-}
-
-/// `max |a - b|` in eV/A of two forces in Ha/Bohr.
-fn worst_ev(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f64, f64::max)
-        * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM
-}
-
-/// The displacements (Bohr) along the scan direction at which the cut of leaf 64 has a relative gap
-/// of 9.6e-5 (a row that must pass) and 5.4e-6 (below `MIN_TRUNCATION_GAP`, a row that must be
-/// refused). The measurement with the tolerance lowered to 1e-12 went on to 1.7e-6, 6.7e-7, 2.0e-7
-/// and 1.4e-7.
-const MOVES: [f64; 2] = [3.9549e-3, 4.2047e-3];
-

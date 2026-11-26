@@ -4,11 +4,9 @@
 //! mode carries none.
 mod solver_support;
 
-use mandacaru_core::{
-    persistence::{self, Document, CHECKPOINT},
-    quantum::{optimizer::Method, solver::Checkpointing, SolveOptions},
-    Context,
-};
+use mandacaru_core::{persistence, persistence::Document, persistence::CHECKPOINT};
+use mandacaru_math::Context;
+use mandacaru_quantum::{optimizer::Method, SolveOptions};
 use serde_json::Value;
 
 const CARRIERS: [Method; 2] = [Method::Slsqp, Method::Bfgs];
@@ -140,11 +138,7 @@ fn a_resumed_adapt_run_grows_from_the_stored_estimate_as_if_never_stopped() {
         let name = method.name();
         let straight = problem.solve(&options(method, 6), None).unwrap();
         let partial_options = SolveOptions {
-            checkpoint: Some(Checkpointing {
-                path: path.clone(),
-                every: 1,
-                method: "adapt-vqe".into(),
-            }),
+            checkpoint: Some(persistence::checkpointing(&path, 1, "adapt-vqe").unwrap()),
             ..options(method, 3)
         };
         let partial = problem.solve(&partial_options, None).unwrap();

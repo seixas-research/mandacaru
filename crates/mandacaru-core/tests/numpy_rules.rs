@@ -1,6 +1,6 @@
 //! The NumPy rounding rules (`math::numpy_rules`) and the peak finder (`math::peaks`): each
 //! against a value worked out by hand or taken from the NumPy call it stands for.
-use mandacaru_core::math::{numpy_rules as np, peaks::find_peaks};
+use mandacaru_math::{numpy_rules as np, peaks::find_peaks};
 use num_complex::{Complex32, Complex64};
 
 #[test]
@@ -153,7 +153,7 @@ fn argsort_sorts_every_pattern_of_every_size() {
     ];
     for pattern in &patterns {
         for n in (0..200).chain([1000, 4097]) {
-            let v: Vec<f64> = (0..n).map(|i| pattern(i)).collect();
+            let v: Vec<f64> = (0..n).map(pattern).collect();
             let order = np::argsort(&v);
             let mut seen = order.clone();
             seen.sort();

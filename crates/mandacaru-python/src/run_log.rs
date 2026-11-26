@@ -7,10 +7,9 @@ use super::error;
 use super::molecular::PyIntegrals;
 use super::persistence::PySnapshot;
 use super::quantum::PyQuantumProblem;
-use mandacaru_core::{
-    derived,
-    quantum::{pools, Encoding},
-};
+use mandacaru_algebra::Encoding;
+use mandacaru_math::derived;
+use mandacaru_quantum::pools;
 use pyo3::{prelude::*, types::PyDict};
 
 /// Number of Pauli terms of the problem's qubit Hamiltonian.
@@ -104,7 +103,7 @@ fn pool_kind(name: &str) -> PyResult<&'static str> {
     pools::kind(name).map_err(error)
 }
 
-/// The box diagnostic of a molecule's diffuse functions (`paw::molecular::Setup::diffuse_box`):
+/// The box diagnostic of a molecule's diffuse functions (`molecular::paw::Setup::diffuse_box`):
 /// `cuts[atom]` are that atom's accepted `r_cut` values.
 /// `{"ratios": [(function, atom, ratio)], "rows": [(atom, r_cut, face_distance, smallest_ratio)],
 /// "short": n, "worst": (function, atom, ratio) | None}`, `None` when the basis has no diffuse
@@ -170,7 +169,7 @@ fn spin_summary(alpha: u64, beta: u64) -> (f64, u64, bool) {
 fn spin_orbital_count(n_spatial: usize) -> PyResult<usize> {
     n_spatial
         .checked_mul(2)
-        .ok_or_else(|| error(mandacaru_core::Error::Overflow))
+        .ok_or_else(|| error(mandacaru_math::Error::Overflow))
 }
 
 /// The qubits `modes` spin-orbitals need under `mapping` (`Encoding::register_qubits`).

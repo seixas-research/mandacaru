@@ -1,15 +1,11 @@
-use mandacaru_core::{
-    math::{
-        storage::{Precision, RealSamples},
-        SpatialGrid,
-    },
-    molecular::MolecularIntegrals,
-    Context, Error, Geometry, LengthUnit,
+use mandacaru_math::{
+    storage::Precision, storage::RealSamples, Context, Error, Geometry, LengthUnit, SpatialGrid,
 };
+use mandacaru_molecular::MolecularIntegrals;
 
 #[test]
 fn archived_bloch_samples_preserve_precision_and_release_each_accumulation_view() {
-    use mandacaru_core::{math::storage::ComplexSamples, quantum::C64};
+    use mandacaru_math::{storage::ComplexSamples, C64};
     let ctx = Context::new(Some(1), 64 << 10).unwrap();
     let values: Vec<_> = (0..2049)
         .map(|i| C64::new(i as f64 / 7., i as f64 / 13.))
@@ -42,7 +38,7 @@ fn archived_bloch_samples_preserve_precision_and_release_each_accumulation_view(
 
 #[test]
 fn complex_samples_compact_both_components_and_account_for_accumulation_views() {
-    use mandacaru_core::{math::storage::ComplexSamples, quantum::C64};
+    use mandacaru_math::{storage::ComplexSamples, C64};
     let ctx = Context::new(Some(1), 256).unwrap();
     {
         let values = [C64::new(0.1, -0.7); 8];
@@ -72,7 +68,7 @@ fn complex_samples_compact_both_components_and_account_for_accumulation_views() 
 
 #[test]
 fn real_stacks_round_once_and_block_readers_charge_only_their_block() {
-    use mandacaru_core::math::storage::SampleBlocks;
+    use mandacaru_math::storage::SampleBlocks;
     let context = Context::new(Some(1), 128).unwrap();
     let values = [0.1, -0.7, 3., 1e-20, 5., 6., 7., 8.];
     {

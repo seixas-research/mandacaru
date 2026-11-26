@@ -9,7 +9,8 @@
 //!   polarization).
 mod paw_molecular_support;
 
-use mandacaru_core::{molecular::spinor_dft::spinor_response, quantum::C64, Context};
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::spinor_dft::spinor_response;
 use nalgebra::{DMatrix, DVector};
 use paw_molecular_support::{integrals, H2};
 
@@ -183,7 +184,7 @@ fn the_spinor_scf_without_spin_orbit_reaches_the_collinear_ground_state() {
 }
 
 fn scf_gate(names: &[&str]) {
-    use mandacaru_core::molecular::ScfOptions;
+    use mandacaru_molecular::ScfOptions;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
@@ -221,8 +222,8 @@ fn scf_gate(names: &[&str]) {
                 "{name} H2+"
             );
             assert_eq!(
-                (spinor.method.as_str(), spinor.functional.as_deref()),
-                ("ghf", Some(name))
+                (spinor.method, spinor.functional.as_deref()),
+                (mandacaru_models::spin::SpinRep::Spinor, Some(name))
             );
         }
     }
@@ -233,7 +234,7 @@ fn scf_gate(names: &[&str]) {
 /// state whose orbitals are each carried as a density-only and a W-only entry has the same force.
 #[test]
 fn the_force_is_unchanged_when_density_and_w_roles_are_separate_entries() {
-    use mandacaru_core::molecular::ScfOptions;
+    use mandacaru_molecular::ScfOptions;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
@@ -274,7 +275,7 @@ fn the_force_is_unchanged_when_density_and_w_roles_are_separate_entries() {
 /// v_0 override, the magnetization term) is the UKS gradient.
 #[test]
 fn a_collinear_spinor_state_has_the_unrestricted_force() {
-    use mandacaru_core::molecular::ScfOptions;
+    use mandacaru_molecular::ScfOptions;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &[[0., 0.1, -0.8], [0.05, 0., 0.8]], "dual");
@@ -333,7 +334,7 @@ fn spin_moment(d: &Matrix) -> [f64; 3] {
 /// the spin moment turns with it.
 #[test]
 fn a_noncollinear_start_turns_the_collinear_state_without_changing_its_energy() {
-    use mandacaru_core::molecular::ScfOptions;
+    use mandacaru_molecular::ScfOptions;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
@@ -364,7 +365,7 @@ fn a_noncollinear_start_turns_the_collinear_state_without_changing_its_energy() 
                 (state.electronic_energy - uks.electronic_energy).abs() < 1e-8,
                 "{label}"
             );
-            assert_eq!(state.method, "ghf");
+            assert_eq!(state.method, mandacaru_models::spin::SpinRep::Spinor);
         }
         let [mx, my, mz] = spin_moment(&z.densities[0]);
         assert!((mz - 1.).abs() < 1e-8 && mx.abs() < 1e-8 && my.abs() < 1e-8);

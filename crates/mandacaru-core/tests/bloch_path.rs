@@ -5,18 +5,13 @@
 //! The lattice is a 3 x 3 torus of sites (a Born-von Karman supercell with `kpts = (3, 3, 1)`),
 //! the Bloch operators are the plane waves of its mesh points, and the path, the zone and the
 //! gather are the library's own.
-use mandacaru_core::{
-    math::linalg::eigen,
-    molecular::{periodic::BlochSpectral, transform::Model},
-    periodic::{
-        kpath::{irreducible_zone, select, BandPath, Metric},
-        spectrum,
-    },
-    quantum::{
-        spectral::{lehmann, lorentzian},
-        Basis, Encoding, C64,
-    },
-    Context,
+use mandacaru_algebra::{Basis, Encoding};
+use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_molecular::{
+    periodic::BlochSpectral, spectral::lehmann, spectral::lorentzian, transform::Model,
+};
+use mandacaru_periodic::{
+    kpath::irreducible_zone, kpath::select, kpath::BandPath, kpath::Metric, spectrum,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;

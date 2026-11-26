@@ -1,8 +1,8 @@
-use mandacaru_core::{math::fft::Fft3, quantum::C64, Context};
+use mandacaru_math::{fft::Fft3, Context, C64};
 
 #[test]
 fn parseval_coulomb_quadratic_form_matches_the_real_space_convolution() {
-    use mandacaru_core::math::{fft::Poisson, SpatialGrid};
+    use mandacaru_math::{fft::Poisson, SpatialGrid};
     let context = Context::new(Some(3), 64 << 20).unwrap();
     {
         let grid = SpatialGrid::new(

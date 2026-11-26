@@ -4,11 +4,8 @@
 //! the spectral gradient of the grid's symmetric wave vectors, `E = dv sum f`.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    math::{fft::Fft3, reciprocal, SpatialGrid},
-    models::xc::point_partials,
-    Context,
-};
+use mandacaru_math::{fft::Fft3, reciprocal, Context, SpatialGrid};
+use mandacaru_models::xc::point_partials;
 use num_complex::Complex64;
 
 pub struct Xc {
@@ -90,7 +87,7 @@ pub fn evaluate(
             }
         }
         let (f, df) = point_partials(
-            functional,
+            mandacaru_models::Semilocal::parse(functional).unwrap(),
             [
                 density[k],
                 density[n + k],

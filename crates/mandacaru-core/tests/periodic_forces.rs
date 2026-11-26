@@ -4,9 +4,8 @@
 
 mod setup_shells_support;
 
-use mandacaru_core::periodic::{
-    response,
-    setup::parse::{create_setup, AtomSpec, SetupInput},
+use mandacaru_periodic::{
+    response, setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
     solver::Options,
 };
 use nalgebra::Matrix3;
@@ -19,7 +18,7 @@ fn silicon_forces(library: &str, functional: &str, spin: bool, spinor: bool) -> 
     let path = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
         .join(library)
         .join("Si.parquet");
-    let digest = mandacaru_core::paw::digest::dataset_content_sha256(&ctx, &path).unwrap();
+    let digest = mandacaru_paw::digest::dataset_content_sha256(&ctx, &path).unwrap();
     let h = 5.13;
     let atom = |fractional: [f64; 3]| AtomSpec {
         species: 0,
@@ -103,7 +102,10 @@ fn hse06() {
 
 #[test]
 fn hse06_spin_polarized() {
-    assert_restoring("HSE06 spin", &silicon_forces("pbe-sr", "hse06", true, false));
+    assert_restoring(
+        "HSE06 spin",
+        &silicon_forces("pbe-sr", "hse06", true, false),
+    );
 }
 
 #[test]

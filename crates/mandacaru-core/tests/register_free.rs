@@ -1,16 +1,14 @@
 //! A register-free problem (the shot-based mode) holds Pauli operators only: no `Basis`, no
 //! state vector, no matrix. A 256 MB context is the proof, since one `2^25` amplitude array is
 //! 512 MB (and the sector of 25 orbitals with 5 + 5 particles holds 2.8 billion amplitudes).
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::MolecularIntegrals,
-    persistence::Document,
-    quantum::{
-        execution::{CircuitExecution, Request, Response},
-        optimizer::{Method, Options},
-        Encoding, Operator, QuantumProblem, SolveOptions, Space, C64,
-    },
-    Context, Geometry, LengthUnit,
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_core::persistence::Document;
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::{
+    execution::CircuitExecution, execution::Request, execution::Response, optimizer::Method,
+    optimizer::Options, QuantumProblem, SolveOptions, Space,
 };
 use std::cell::Cell;
 
@@ -51,7 +49,7 @@ fn problem(ctx: &Context, number_conserving: bool) -> QuantumProblem {
     )
     .unwrap()
 }
-fn refusal<T>(outcome: mandacaru_core::Result<T>, what: &str) {
+fn refusal<T>(outcome: mandacaru_math::Result<T>, what: &str) {
     let message = match outcome {
         Ok(_) => panic!("{what} must be refused on a register-free problem"),
         Err(e) => e.to_string(),
@@ -266,7 +264,7 @@ fn a_register_free_solve_asks_the_device_what_the_register_solve_asks() {
     assert_eq!(a.0.history, b.0.history);
     assert_eq!(a.0.energy, b.0.energy);
     assert!((a.0.reference - b.0.reference).abs() < 1e-12);
-    assert!(a.0.state.len() > 0 && b.0.state.is_empty());
+    assert!(!a.0.state.is_empty() && b.0.state.is_empty());
 }
 
 #[test]

@@ -2,10 +2,9 @@
 //! growth steps, a fixed ansatz the best point so far after every `every` cost evaluations.
 mod solver_support;
 
-use mandacaru_core::{
-    quantum::{solver::Checkpointing, SolveOptions},
-    Context,
-};
+use mandacaru_core::persistence::checkpointing;
+use mandacaru_math::Context;
+use mandacaru_quantum::{solver::Checkpointing, SolveOptions};
 use serde_json::Value;
 
 fn read(path: &std::path::Path) -> Value {
@@ -13,11 +12,7 @@ fn read(path: &std::path::Path) -> Value {
 }
 
 fn plan(path: &std::path::Path, every: usize, method: &str) -> Option<Checkpointing> {
-    Some(Checkpointing {
-        path: path.to_path_buf(),
-        every,
-        method: method.into(),
-    })
+    Some(checkpointing(path, every, method).unwrap())
 }
 
 #[test]
@@ -109,11 +104,8 @@ fn a_fixed_ansatz_writes_its_best_point_every_few_evaluations() {
     assert!((value - best).abs() < 1e-12);
     assert_eq!(file["preparation"], "sum");
     // A zero cadence or another method is refused.
-    let wrong = SolveOptions {
-        checkpoint: plan(&path, 0, "vqe"),
-        ..Default::default()
-    };
-    assert!(problem.solve(&wrong, None).is_err());
+    assert!(checkpointing(&path, 0, "vqe").is_err());
+    assert!(checkpointing(&path, 1, "subspace-vqe").is_err());
     drop(result);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -129,8 +121,8 @@ fn subspace_options(adapt: bool, max_growth: usize) -> SolveOptions {
 
 #[test]
 fn a_subspace_adapt_run_resumed_from_its_checkpoint_grows_as_if_never_stopped() {
-    use mandacaru_core::persistence::{self, Document, CHECKPOINT};
-    use mandacaru_core::quantum::optimizer::Method;
+    use mandacaru_core::{persistence, persistence::Document, persistence::CHECKPOINT};
+    use mandacaru_quantum::optimizer::Method;
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
     let problem = solver_support::problem(&ctx, "fermionic");
     let weights = [2., 1.];
@@ -222,7 +214,7 @@ fn a_subspace_adapt_run_resumed_from_its_checkpoint_grows_as_if_never_stopped() 
 
 #[test]
 fn a_subspace_vqe_resumed_at_its_optimum_stays_there() {
-    use mandacaru_core::persistence::{self, Document, CHECKPOINT};
+    use mandacaru_core::{persistence, persistence::Document, persistence::CHECKPOINT};
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
     let problem = solver_support::problem(&ctx, "fermionic");
     let weights = [2., 1.];

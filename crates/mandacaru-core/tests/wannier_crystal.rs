@@ -5,20 +5,18 @@
 //!   finite-difference error of the shells on a skew one;
 //! - the gauge-invariant spread Omega_I does not change under any unitary gauge of the links;
 //! - the minimization falls monotonically and reaches the same minimum from two guesses.
+//!
 //! Needs `MANDACARU_PAW_PATH`.
 mod berry_models_support;
 mod berry_support;
 mod setup_shells_support;
 
 use berry_models_support::Rng;
-use berry_support::{h2_chain, lih, solve, Solved};
-use mandacaru_core::{
-    periodic::{
-        berry::{strings, Bands, Metal},
-        bloch_mesh::MeshIndex,
-        wannier::{self, sampling, setup::Wannier, Options},
-    },
-    quantum::C64,
+use berry_support::{h2_chain, solve, Solved};
+use mandacaru_math::C64;
+use mandacaru_periodic::{
+    berry::strings, berry::Bands, berry::Metal, bloch_mesh::MeshIndex, wannier, wannier::sampling,
+    wannier::setup::Wannier, wannier::Options,
 };
 use nalgebra::{DMatrix, Vector3};
 use serde_json::json;
@@ -208,7 +206,7 @@ fn converged_means_the_gradient_norm_is_below_its_threshold_from_a_rotated_start
 
 #[test]
 fn pipek_mezey_mulliken_and_lowdin_converge_on_h2_chain() {
-    use mandacaru_core::periodic::wannier::populations::PopulationScheme;
+    use mandacaru_periodic::wannier::populations::PopulationScheme;
     let chain = solve(&h2_chain("lda-sr", "lda"));
     for scheme in [PopulationScheme::Mulliken, PopulationScheme::Lowdin] {
         let request = json!({
@@ -242,7 +240,7 @@ fn pipek_mezey_mulliken_and_lowdin_converge_on_h2_chain() {
 
 #[test]
 fn w3_interpolation_positions_and_tr_ahc_gates_hold_on_crystals() {
-    use mandacaru_core::periodic::spectrum::Smearing;
+    use mandacaru_periodic::spectrum::Smearing;
     let chain = solve(&h2_chain("lda-sr", "lda"));
     let trials = json!([
         {"center": [2.3, 4., 4.], "orbital": "s", "label": "H0"},

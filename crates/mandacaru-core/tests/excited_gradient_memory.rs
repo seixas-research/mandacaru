@@ -17,17 +17,11 @@ use std::sync::{Mutex, MutexGuard};
 
 mod paw_forces_support;
 
-use mandacaru_core::molecular::{
-    excitations::{
-        excitations, excited_state,
-        gradient::seams::{hartree_fock_forms, SpinDensities},
-        Approximation, Request, Spin,
-    },
+use mandacaru_molecular::{
+    excitations::gradient::seams::hartree_fock_forms, excitations::gradient::seams::SpinDensities,
     variational_gradient::Form,
 };
-use mandacaru_core::Context;
 use nalgebra::DMatrix;
-use paw_forces_support::synthetic::{integrals, solve, Method};
 
 struct Counting;
 
@@ -362,12 +356,3 @@ fn the_density_of_96_orbitals_holds_forms_not_an_m_to_the_fourth_tensor() {
     assert!(peak < stored + 80 * 8 * m * m);
     assert!(peak < dense / 40);
 }
-
-/// An irregular H4 (Bohr), as `molecular_excited_forces.rs` has it.
-const H4: [[f64; 3]; 4] = [
-    [0., 0., 0.],
-    [1.5, 0., 0.2],
-    [3.1, 0.3, 0.],
-    [4.4, 1.2, 0.4],
-];
-

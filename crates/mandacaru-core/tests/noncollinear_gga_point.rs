@@ -1,8 +1,11 @@
 //! The pointwise gates of the noncollinear gradient reduction layer (NC-1).
-use mandacaru_core::models::noncollinear_gga::{
-    directional, directional_replayed, evaluate, evaluate_with, record, second_change,
-    CollinearPoint, Fields, Partials, Regime, Semilocal, FLOOR, ORIGIN, SERIES_BELOW,
-    WEIGHT_CUTOFF,
+use mandacaru_models::{
+    noncollinear_gga::directional, noncollinear_gga::directional_replayed,
+    noncollinear_gga::evaluate, noncollinear_gga::evaluate_with, noncollinear_gga::record,
+    noncollinear_gga::second_change, noncollinear_gga::CollinearPoint, noncollinear_gga::Fields,
+    noncollinear_gga::Partials, noncollinear_gga::Regime, noncollinear_gga::Semilocal,
+    noncollinear_gga::FLOOR, noncollinear_gga::ORIGIN, noncollinear_gga::SERIES_BELOW,
+    noncollinear_gga::WEIGHT_CUTOFF,
 };
 use std::collections::BTreeMap;
 use std::ops::{Add, Mul, Sub};
@@ -1634,7 +1637,7 @@ fn stencil_control(name: &str, count: usize) {
     let p = point(name, false);
     let results = run(count, |i| {
         let mut rng = Rng(0xFACE_0000 + i as u64);
-        let c = collinear_sample(&mut rng, (i % 2) + 0);
+        let c = collinear_sample(&mut rng, i % 2);
         let f = &c.fields;
         let s = dot(f.m, c.axis);
         let gs: [f64; 3] = std::array::from_fn(|k| dot(f.grad_m[k], c.axis));
@@ -1812,12 +1815,12 @@ fn model<R: Ring>(a: [R; 5]) -> R {
 struct Model;
 
 impl CollinearPoint for Model {
-    fn partials(&self, x: [f64; 5]) -> mandacaru_core::Result<(f64, [f64; 5])> {
+    fn partials(&self, x: [f64; 5]) -> mandacaru_math::Result<(f64, [f64; 5])> {
         let a: [HJet<5>; 5] = std::array::from_fn(|i| HJet::variable(x[i], 0., i));
         let f = model(a);
         Ok((f.v, f.g))
     }
-    fn hessian(&self, x: [f64; 5]) -> mandacaru_core::Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+    fn hessian(&self, x: [f64; 5]) -> mandacaru_math::Result<(f64, [f64; 5], [[f64; 5]; 5])> {
         let mut h = [[0.; 5]; 5];
         let mut first = (0., [0.; 5]);
         for k in 0..5 {
@@ -2085,7 +2088,7 @@ fn small_argument_sweep(potential_gate: f64, directional_gate: f64) {
                 .max(group_miss(&slope_array[..4], &e.tangent[..4]))
                 .max(group_miss(&slope_array[4..], &e.tangent[4..]));
             asymmetry = asymmetry.max(e.asymmetry);
-            auto = mandacaru_core::models::noncollinear_gga::regime_of(&Model, &f).unwrap();
+            auto = mandacaru_models::noncollinear_gga::regime_of(&Model, &f).unwrap();
         }
         (potential, flux, tangent, asymmetry, auto)
     });
@@ -2244,7 +2247,7 @@ fn second_change_gate(name: &str, gate: f64) {
             1e-5,
         ),
     ];
-    let mut rng = Rng(0x5EC0_4D);
+    let mut rng = Rng(0x005E_C04D);
     let mut failures = vec![];
     for (label, mu, om, limit) in cases {
         let (mut worst, mut count, mut regimes) = (0f64, 0, BTreeMap::<String, usize>::new());
@@ -2283,7 +2286,7 @@ fn second_change_gate(name: &str, gate: f64) {
             *regimes
                 .entry(format!(
                     "{:?}",
-                    mandacaru_core::models::noncollinear_gga::regime_of(&p, &f).unwrap()
+                    mandacaru_models::noncollinear_gga::regime_of(&p, &f).unwrap()
                 ))
                 .or_default() += 1;
             worst = worst.max(miss);
@@ -2409,7 +2412,7 @@ fn unrestricted_second(point: &Semilocal, state: &Collinear, change: &Collinear)
 /// states and collinear changes along the same axis: signed `s`, nodes, small `|s|`.
 fn collinear_second_gate(name: &str, limit: f64) {
     let p = point(name, false);
-    let mut rng = Rng(0xC011_1DE);
+    let mut rng = Rng(0x0C01_11DE);
     let mut failures = vec![];
     for class in [0usize, 1, 2, 6] {
         let (mut worst, mut count) = (0f64, 0);
@@ -2474,7 +2477,7 @@ fn collinear_twin_of_the_second_change_lda() {
 /// the replay returns the numbers of [`directional`] to the last bit, in every regime.
 #[test]
 fn the_replayed_directional_derivative_is_the_directional_derivative() {
-    let mut rng = Rng(0x7E91_A7);
+    let mut rng = Rng(0x007E_91A7);
     for name in ["lda", "pbe"] {
         let p = point(name, false);
         let cases: [(Mu, Omega); 6] = [
@@ -2508,7 +2511,7 @@ fn the_replayed_directional_derivative_is_the_directional_derivative() {
 /// model's kink (`t = 1`) inside the rule's interval, with the interval along `mu` (`small_mu`) or
 /// along `omega`.
 fn kinked_state(rng: &mut Rng, small_mu: bool) -> Fields {
-    use mandacaru_core::models::xc::hole_kink_gradient;
+    use mandacaru_models::xc::hole_kink_gradient;
     loop {
         let (mu, om) = if small_mu {
             (Mu::Log(1e-3, 3e-2), Omega::Free)
@@ -2589,7 +2592,7 @@ fn the_hybrid_rule_is_split_at_the_kink_of_the_hole_model() {
 #[test]
 fn the_kernel_and_the_second_change_of_the_hybrid_follow_the_moving_kink() {
     let p = point("hse06", false);
-    let mut rng = Rng(0x0B10_C4);
+    let mut rng = Rng(0x000B_10C4);
     let mut worst = [0.0f64; 4];
     for (slot, small_mu) in [true, false].into_iter().enumerate() {
         for _ in 0..40 {

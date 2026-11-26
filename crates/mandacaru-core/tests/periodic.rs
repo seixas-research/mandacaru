@@ -1,19 +1,13 @@
 mod setup_support;
 
-use mandacaru_core::{
-    periodic::{
-        analysis,
-        ewald::Ewald,
-        spectrum::{self, Smearing},
-        Crystal, Options,
-    },
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{Context, C64};
+use mandacaru_periodic::{analysis, ewald::Ewald, spectrum, spectrum::Smearing, Crystal, Options};
 
 #[test]
 fn archived_periodic_state_preserves_energy_and_projected_dos_weight() {
-    use mandacaru_core::math::storage::{ComplexSamples, MatrixSource, Precision, StoredMatrix};
+    use mandacaru_math::{
+        storage::ComplexSamples, storage::MatrixSource, storage::Precision, storage::StoredMatrix,
+    };
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
     {
         let mut crystal = setup_support::silicon().crystal(&ctx);
@@ -69,7 +63,7 @@ fn archived_periodic_state_preserves_energy_and_projected_dos_weight() {
 
 #[test]
 fn periodic_float32_sample_storage_preserves_float64_band_matrices() {
-    use mandacaru_core::math::storage::Precision;
+    use mandacaru_math::storage::Precision;
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
     {
         let mut value = setup_support::snapshot_json(&setup_support::silicon().crystal(&ctx));
@@ -114,7 +108,7 @@ fn silicon_crystal_solves_without_python_and_releases_owned_storage() {
 }
 #[test]
 fn a_hybrid_crystal_refuses_the_entry_points_that_would_drop_its_exchange() {
-    use mandacaru_core::periodic::{solver, spinor};
+    use mandacaru_periodic::{solver, spinor};
     let ctx = Context::new(Some(1), 128 * 1024 * 1024).unwrap();
     let mut crystal = setup_support::silicon().crystal(&ctx);
     let potential = vec![0.; crystal.grid.index.points()];

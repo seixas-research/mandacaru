@@ -1,4 +1,6 @@
-use mandacaru_core::periodic::space_group::classify::{classify_point_group, CrystalSystem};
+use mandacaru_periodic::{
+    space_group::classify::classify_point_group, space_group::classify::CrystalSystem,
+};
 use nalgebra::Matrix3;
 
 #[test]
@@ -20,7 +22,7 @@ fn test_classify_all_trivial_and_cubic() {
     // m-3m (full cubic, 48 operations)
     let a = 3.5;
     let sc = Matrix3::new(a, 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, a);
-    let rots_48 = mandacaru_core::math::lattice::input_lattice_rotations(&sc, 1e-5).unwrap();
+    let rots_48 = mandacaru_math::lattice::input_lattice_rotations(&sc, 1e-5).unwrap();
     assert_eq!(rots_48.len(), 48);
     let pg_48 = classify_point_group(&rots_48).unwrap();
     assert_eq!(pg_48.symbol, "m-3m");

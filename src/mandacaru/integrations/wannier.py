@@ -22,9 +22,11 @@ def _atoms_for_wannier(calculation):
     sites = payload.get("sites")
     if not sites or "centers" not in sites or "datasets" not in sites:
         raise RuntimeError("loaded crystal snapshot lacks 'sites' geometry for Wannier guesses")
-    shape = np.asarray(grid["shape"], dtype=float)
-    step = np.asarray(grid["step"], dtype=float).reshape(3, 3)
-    cell_ang = np.asarray(to_angstrom((step * shape[None, :]).T), dtype=float)
+    # The cell the snapshot's grid spans, from the engine (`SpatialGrid::cell_vectors`).
+    spanned = _native.SpatialGrid(grid["shape"], [0.0, 0.0, 0.0],
+                                  np.asarray(grid["step"], dtype=float).reshape(3, 3),
+                                  periodic=True).cell_bohr
+    cell_ang = np.asarray(to_angstrom(spanned), dtype=float)
     positions_ang = np.asarray(to_angstrom(np.asarray(sites["centers"], dtype=float)), dtype=float)
     symbols = [entry.get("symbol") or Path(entry["file"]).stem for entry in sites["datasets"]]
     return Atoms(symbols=symbols, positions=positions_ang, cell=cell_ang, pbc=True)
@@ -158,14 +160,7 @@ class DownfoldedProblem:
 
     @property
     def n_spatial_orbitals(self) -> int:
-        n = int(self._native.n_spatial_orbitals)
-        if self.spinor:
-            if n % 2 != 0:
-                raise ValueError(
-                    f"spinor fragment has {n} spin-orbitals, which is not a whole number of spatial pairs"
-                )
-            return n // 2
-        return n
+        return self._native.spatial_orbitals
 
     @property
     def num_particles(self) -> tuple:
@@ -173,7 +168,7 @@ class DownfoldedProblem:
 
     @property
     def n_electrons(self) -> int:
-        return int(sum(self._native.num_particles))
+        return self._native.electrons
 
     @property
     def screening(self):

@@ -18,25 +18,17 @@ mod berry_support;
 mod setup_shells_support;
 
 use berry_support::*;
-use mandacaru_core::{
-    periodic::{
-        bloch_mesh::MeshIndex,
-        optics::{
-            bse::{
-                self, contract, coupled_tensor, operator, solve_davidson, solve_dense, Request,
-                Spin,
-            },
-            dielectric::{dielectric, pairs, Kernel, Request as Optical},
-        },
-        screening::interaction::{cell_average, folded, head_average, vector},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_periodic::{
+    bloch_mesh::MeshIndex, optics::bse, optics::bse::contract, optics::bse::coupled_tensor,
+    optics::bse::operator, optics::bse::solve_davidson, optics::bse::solve_dense,
+    optics::bse::Request, optics::bse::Spin, optics::dielectric::dielectric,
+    optics::dielectric::pairs, optics::dielectric::Kernel, optics::dielectric::Request as Optical,
+    screening::interaction::cell_average, screening::interaction::folded,
+    screening::interaction::head_average, screening::interaction::vector,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;
-
-const HARTREE_EV: f64 = 27.211386245988;
 
 fn worst(a: &[[[C64; 3]; 3]], b: &[[[C64; 3]; 3]]) -> f64 {
     a.iter()
@@ -474,17 +466,17 @@ fn wannier_mott_matrix(n: usize, a: f64, eps: f64) -> DMatrix<C64> {
 struct WannierMott {
     energies: Vec<f64>,
     transform: Vec<C64>,
-    fft: std::sync::Mutex<mandacaru_core::math::fft::Fft3>,
+    fft: std::sync::Mutex<mandacaru_math::fft::Fft3>,
 }
 
-impl mandacaru_core::math::davidson::Symmetric for WannierMott {
+impl mandacaru_math::davidson::Symmetric for WannierMott {
     fn dimension(&self) -> usize {
         self.energies.len()
     }
     fn diagonal(&self) -> Vec<f64> {
         self.energies.clone()
     }
-    fn apply(&self, block: &DMatrix<f64>) -> mandacaru_core::Result<DMatrix<f64>> {
+    fn apply(&self, block: &DMatrix<f64>) -> mandacaru_math::Result<DMatrix<f64>> {
         let mut out = DMatrix::zeros(block.nrows(), block.ncols());
         let mut fft = self.fft.lock().unwrap();
         for j in 0..block.ncols() {
@@ -506,7 +498,7 @@ impl mandacaru_core::math::davidson::Symmetric for WannierMott {
 fn wannier_mott(n: usize, a: f64, eps: f64, roots: usize) -> Vec<(f64, f64)> {
     let ctx = Context::new(Some(1), 1 << 31).unwrap();
     let (energies, direct) = wannier_mott_terms(n, a, eps);
-    let mut fft = mandacaru_core::math::fft::Fft3::new(&ctx, [n; 3]).unwrap();
+    let mut fft = mandacaru_math::fft::Fft3::new(&ctx, [n; 3]).unwrap();
     let mut transform: Vec<C64> = direct.iter().map(|w| C64::new(*w, 0.)).collect();
     fft.transform(&mut transform, false).unwrap();
     let op = WannierMott {
@@ -514,10 +506,10 @@ fn wannier_mott(n: usize, a: f64, eps: f64, roots: usize) -> Vec<(f64, f64)> {
         transform,
         fft: std::sync::Mutex::new(fft),
     };
-    let mut options = mandacaru_core::math::davidson::Options::new(roots);
+    let mut options = mandacaru_math::davidson::Options::new(roots);
     options.tolerance = 1e-8;
     options.max_iterations = 400;
-    let solved = mandacaru_core::math::davidson::lowest(&op, &options).unwrap();
+    let solved = mandacaru_math::davidson::lowest(&op, &options).unwrap();
     assert!(solved.converged);
     (0..roots)
         .map(|l| {
@@ -692,112 +684,11 @@ fn rocksalt(symbols: [&'static str; 2], a: f64, grid: usize, mesh: usize) -> Cel
     }
 }
 
-/// E5's band masses `(m_e, m_h)` (electron masses): the curvature of the conduction and valence
-/// bands of the onset's transition at its mesh point, `1 / m = d^2 e / dk^2` by central
-/// differences of 0.01 / Bohr along x, y and z, averaged over the three axes (an isotropic
-/// estimate; at a degenerate band edge it is the curvature of the band the onset names).
-fn band_masses(solved: &Solved, op: &bse::Operator, mesh: &MeshIndex) -> (f64, f64) {
-    let sampler = solved.sampler();
-    let t = (0..op.energies.len())
-        .min_by(|&a, &b| op.energies[a].total_cmp(&op.energies[b]))
-        .unwrap();
-    let onset = op.transitions[t];
-    let k = Vector3::from(mesh.point(onset.k));
-    let to_fractional = sampler.reciprocal.try_inverse().unwrap();
-    let bands = vec![onset.valence, onset.conduction];
-    let at = |shift: Vector3<f64>| -> [f64; 2] {
-        let f = k + to_fractional * shift;
-        let point = MeshIndex::new([1, 1, 1], [f[0], f[1], f[2]]).unwrap();
-        let frames = sampler
-            .frames(&point, &[bands.clone()], |_, _| Ok(()))
-            .unwrap();
-        let e = frames[0][0].energies.as_slice();
-        [e[0], e[1]]
-    };
-    let step = 0.01;
-    let centre = at(Vector3::zeros());
-    let mut inverse = [0f64; 2];
-    for a in 0..3 {
-        let mut d = Vector3::zeros();
-        d[a] = step;
-        let (plus, minus) = (at(d), at(-d));
-        for s in 0..2 {
-            inverse[s] += (plus[s] + minus[s] - 2. * centre[s]) / (step * step) / 3.;
-        }
-    }
-    (1. / inverse[1], -1. / inverse[0])
-}
-
-/// The lowest singlet and triplet of `solved` on an `n^3` response mesh: binding against the
-/// onset, participation ratio, and the Wannier-Mott estimate `mu / (2 eps_M^2)` from the band
-/// masses of the onset (E5, a diagnostic).
-fn excitons(
-    solved: &Solved,
-    n: usize,
-    window: Option<(usize, usize)>,
-    label: &str,
-) -> (f64, f64, f64) {
-    let sampler = solved.sampler();
-    let mesh = MeshIndex::new([n; 3], [0.; 3]).unwrap();
-    let started = std::time::Instant::now();
-    let mut request = Request::new(Kernel::Bse, Spin::Singlet);
-    request.window = window;
-    let singlet = operator(&sampler, &mesh, &request).unwrap();
-    let lowest = singlet.lowest(4, 1e-7, 400).unwrap();
-    request.spin = Spin::Triplet;
-    let triplet = operator(&sampler, &mesh, &request).unwrap();
-    let lowest_triplet = triplet.lowest(1, 1e-7, 400).unwrap();
-    // E6 on a window with a degenerate root and a complex H: Davidson on the real form at the
-    // binding's default tolerance against the dense roots.
-    let iterative = solve_davidson(&singlet.hamiltonian, 4, 1e-5, 400).unwrap();
-    let parity = (0..4)
-        .map(|l| (iterative.energies[l] - lowest.energies[l]).abs())
-        .fold(0f64, f64::max);
-    eprintln!("{label} {n}^3: Davidson (1e-5) against dense {parity:.2e} Ha");
-    assert!(parity < 1e-8, "{parity:e}");
-    assert!(singlet.hermiticity < 1e-10 && triplet.hermiticity < 1e-10);
-    let a = lowest.vectors.column(0);
-    let participation = 1. / a.iter().map(|x| x.norm_sqr().powi(2)).sum::<f64>();
-    let binding = singlet.onset - lowest.energies[0];
-    let eps = singlet.static_tensor[0][0];
-    let (electron, hole) = band_masses(solved, &singlet, &mesh);
-    let reduced = 1. / (1. / electron + 1. / hole);
-    eprintln!(
-        "{label} {n}^3 E5: m_e {electron:.4}, m_h {hole:.4}, mu {reduced:.4}; Wannier-Mott \
-         mu / (2 eps_M^2) = {:.4} eV against the binding {:.4} eV",
-        reduced / (2. * eps * eps) * HARTREE_EV,
-        (singlet.onset - lowest.energies[0]) * HARTREE_EV
-    );
-    eprintln!(
-        "{label} {n}^3 ({} transitions, window {window:?}): onset {:.4} eV; singlets {:?} eV; \
-         binding {:.4} eV; triplet {:.4} eV (binding {:.4}); participation {:.1} of {}; eps_M \
-         {eps:.4}; head {:.3}; Hermiticity {:.1e}; {:.0} s",
-        singlet.energies.len(),
-        singlet.onset * HARTREE_EV,
-        lowest
-            .energies
-            .iter()
-            .map(|e| (e * HARTREE_EV * 1e4).round() / 1e4)
-            .collect::<Vec<_>>(),
-        binding * HARTREE_EV,
-        lowest_triplet.energies[0] * HARTREE_EV,
-        (triplet.onset - lowest_triplet.energies[0]) * HARTREE_EV,
-        participation,
-        singlet.energies.len(),
-        singlet.head,
-        singlet.hermiticity,
-        started.elapsed().as_secs_f64()
-    );
-    (
-        binding,
-        lowest_triplet.energies[0] - lowest.energies[0],
-        participation / singlet.energies.len() as f64,
-    )
-}
-
 #[test]
 fn the_lithium_hydride_sz_momentum_is_hermitian_where_it_vanishes_by_symmetry() {
-    use mandacaru_core::periodic::optics::momentum::{one_center_momentum, transitions};
+    use mandacaru_periodic::{
+        optics::momentum::one_center_momentum, optics::momentum::transitions,
+    };
     // Rock-salt LiH in SZ has two s-like bands: at the inversion-invariant points of the mesh
     // `P` vanishes (largest element 4e-16) and was refused for 5.6e-2 of that, rounding, though
     // its grid part (A^dagger diag(w) A, real symbols) and its sphere part are Hermitian.

@@ -1,13 +1,8 @@
-use mandacaru_core::{
-    math::autodiff::Tape,
-    quantum::{
-        search::learning::{
-            graph::{BipartiteGraph, Candidates, Matrix},
-            network::{self, Parameters},
-        },
-        C64,
-    },
-    Context,
+use mandacaru_math::{autodiff::Tape, Context, C64};
+use mandacaru_quantum::{
+    search::learning::graph::BipartiteGraph, search::learning::graph::Candidates,
+    search::learning::graph::Matrix, search::learning::network,
+    search::learning::network::Parameters,
 };
 
 fn graph(context: &Context) -> BipartiteGraph {
@@ -81,7 +76,7 @@ fn message_passing_parameter_gradients_and_serialization_match_independent_displ
             &[1.; 9],
             None,
             None,
-            mandacaru_core::quantum::search::learning::data::EditKind::Insert,
+            mandacaru_quantum::search::learning::data::EditKind::Insert,
         )
         .unwrap();
         let seed = Matrix::from_column_slice(2, 1, &[0.2, -0.3]);
@@ -98,7 +93,7 @@ fn message_passing_parameter_gradients_and_serialization_match_independent_displ
                 &[1.; 9],
                 None,
                 None,
-                mandacaru_core::quantum::search::learning::data::EditKind::Insert,
+                mandacaru_quantum::search::learning::data::EditKind::Insert,
             )
             .unwrap();
             tape.value(scores)
@@ -208,7 +203,8 @@ fn bipartite_graph_overlap_and_sequence_overlap_capture_anticommuting_support() 
 
 #[test]
 fn extended_gnn_bloch_curvature_and_delete_heads_match_finite_differences_and_roundtrip() {
-    use mandacaru_core::quantum::{search::learning::data::EditKind, CrystalMomentum};
+    use mandacaru_algebra::CrystalMomentum;
+    use mandacaru_quantum::search::learning::data::EditKind;
 
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {

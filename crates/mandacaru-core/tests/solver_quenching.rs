@@ -3,7 +3,8 @@
 //! with the earlier ones frozen, and a fixed ansatz in one sequential one-parameter sweep.
 mod solver_support;
 
-use mandacaru_core::{quantum::SolveOptions, Context};
+use mandacaru_math::Context;
+use mandacaru_quantum::SolveOptions;
 
 fn options(adapt: bool, quenching: bool) -> SolveOptions {
     SolveOptions {

@@ -9,22 +9,14 @@
 
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::{linalg::eigen, storage::Precision, SpatialGrid},
-    periodic::setup::{
-        blocks,
-        matrices::{kpoint_matrices, MatrixAssembly},
-        parse::{create_setup, AtomSpec, SetupInput},
-        spheres,
-    },
-};
+use mandacaru_periodic::{setup::parse::create_setup, setup::spheres};
 use nalgebra::{DMatrix, Matrix3};
 use setup_shells_support::*;
 use std::sync::Arc;
 
 #[test]
 fn fused_projector_products_match_general_complex_matrix_products() {
-    use mandacaru_core::periodic::setup::matrices::projector_products;
+    use mandacaru_periodic::setup::matrices::projector_products;
     use num_complex::Complex64;
     let ctx = context();
     let (m, p) = (3, 4);
@@ -91,7 +83,7 @@ fn fused_projector_products_match_general_complex_matrix_products() {
 
 #[test]
 fn tiled_projector_products_match_general_complex_matrix_products() {
-    use mandacaru_core::periodic::setup::matrices::projector_products;
+    use mandacaru_periodic::setup::matrices::projector_products;
     use num_complex::Complex64;
     let ctx = context();
     let (m, p) = (32, 96);
@@ -171,7 +163,7 @@ fn polarized_hydrogen_setup_builds_crystal_matrices() {
     });
     let setup = create_setup(
         &ctx,
-        mandacaru_core::periodic::setup::parse_input_json(&input).unwrap(),
+        mandacaru_periodic::setup::parse_input_json(&input).unwrap(),
         vec![ds],
     )
     .unwrap();
@@ -190,7 +182,7 @@ fn polarized_hydrogen_setup_builds_crystal_matrices() {
 /// same description: the snapshot of a Rust-built crystal keeps what its forces are rebuilt from.
 #[test]
 fn the_setup_reduces_its_mesh_and_its_description_round_trips() {
-    use mandacaru_core::periodic::description::Description;
+    use mandacaru_periodic::description::Description;
     let ctx = context();
     let ds = Arc::new(dataset(&ctx, "lda-sr", "Si"));
     let a = 10.26;
@@ -201,7 +193,7 @@ fn the_setup_reduces_its_mesh_and_its_description_round_trips() {
                   {"species": 0, "symbol": "Si", "fractional": [0.25, 0.25, 0.25]}],
         "mesh": {"size": [4, 4, 4], "gamma": true}, "basis_size": "SZ", "symmetry": true,
     });
-    let parsed = mandacaru_core::periodic::setup::parse::parse_input_json(&input).unwrap();
+    let parsed = mandacaru_periodic::setup::parse::parse_input_json(&input).unwrap();
     assert!(parsed.kpoints_frac.is_empty());
     let setup = create_setup(&ctx, parsed, vec![ds.clone()]).unwrap();
     // 64 points of the Gamma-centered 4x4x4 mesh reduce to the 8 of the diamond wedge.
@@ -209,7 +201,7 @@ fn the_setup_reduces_its_mesh_and_its_description_round_trips() {
     assert!((setup.weights.iter().sum::<f64>() - 1.).abs() < 1e-12);
     let mut both = input.clone();
     both["kpoints"] = serde_json::json!([{"fractional": [0., 0., 0.]}]);
-    assert!(mandacaru_core::periodic::setup::parse::parse_input_json(&both).is_err());
+    assert!(mandacaru_periodic::setup::parse::parse_input_json(&both).is_err());
 
     let crystal = setup.build(&ctx).unwrap();
     let description = crystal.description.as_ref().unwrap();
@@ -239,9 +231,9 @@ fn the_setup_reduces_its_mesh_and_its_description_round_trips() {
 
 #[test]
 fn matrices_at_is_bit_identical_across_thread_and_auto_layouts() {
-    let ctx1 = mandacaru_core::Context::new(Some(1), 1 << 30).unwrap();
-    let ctx4 = mandacaru_core::Context::new(Some(4), 1 << 30).unwrap();
-    let ctx_auto = mandacaru_core::Context::new(Some(4), 1 << 30)
+    let ctx1 = mandacaru_math::Context::new(Some(1), 1 << 30).unwrap();
+    let ctx4 = mandacaru_math::Context::new(Some(4), 1 << 30).unwrap();
+    let ctx_auto = mandacaru_math::Context::new(Some(4), 1 << 30)
         .unwrap()
         .with_auto_layout()
         .unwrap();
@@ -260,7 +252,7 @@ fn matrices_at_is_bit_identical_across_thread_and_auto_layouts() {
     });
     let setup = create_setup(
         &ctx1,
-        mandacaru_core::periodic::setup::parse_input_json(&input).unwrap(),
+        mandacaru_periodic::setup::parse_input_json(&input).unwrap(),
         vec![ds],
     )
     .unwrap();

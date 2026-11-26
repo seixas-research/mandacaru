@@ -10,8 +10,8 @@ r"""Fourier filtering of the pseudopotential basis (:mod:`mandacaru.basis.filter
 
 Four things are pinned here, in this order:
 
-1. **the transform** -- the spherical Bessel pair round-trips, the weight above
-   :math:`k_c` of a Gaussian is its closed form, an already band-limited function is left alone, a filtered one really has
+1. **the transform** -- the spherical Bessel pair round-trips, an already
+   band-limited function is left alone, a filtered one really has
    no weight above :math:`k_c`, the norm is preserved and the :math:`r^l`
    behavior at the origin survives (the property whose loss broke the forces
    once already in the polarization shell);
@@ -28,14 +28,13 @@ Everything that runs a solver goes through ``Mandacaru(method=...)``.
 
 from __future__ import annotations
 
-import math
 import warnings
 
 import numpy as np
 import pytest
 from ase import Atoms
 
-from mandacaru import Mandacaru, _native
+from mandacaru import Mandacaru
 from mandacaru.basis.filtering import (DEFAULT_FILTER_METHOD, FILTER_METHODS,
                                        FILTER_NYQUIST_FRACTION,
                                        cutoff_energy_ev, filter_label,
@@ -51,13 +50,6 @@ from mandacaru.units import ANGSTROM_TO_BOHR, EV_TO_HARTREE
 #: A uniform radial grid like the pseudopotential library's (0.02 Bohr out to
 #: 30 Bohr), so the transform is exercised on the grid it really runs on.
 R_GRID = np.linspace(0.005, 30.0, 1500)
-
-
-def residual_weight(r, values, l, k_c, oversample=None):
-    """Fraction of the norm above ``k_c``, from the native weight below it (a test measurement)."""
-    context = _native.Context(threads=1)
-    r, values = np.ascontiguousarray(r, dtype=float), np.ascontiguousarray(values, dtype=float)
-    return 1.0 - _native.radial_band_weight(context, r, values, l, k_c, oversample)
 
 
 def radial_norm(r, values):
@@ -128,38 +120,14 @@ class TestTransform:
                                     rolloff=0.0, renormalize=False)
         assert np.abs(back - values).max() < 2e-4 * np.abs(values).max()
 
-    @pytest.mark.parametrize("l", [0, 1, 2])
-    @pytest.mark.parametrize("k_c", [2.0, 3.0, 4.0])
-    def test_the_band_weight_of_a_gaussian_is_its_closed_form(self, l, k_c):
-        r"""The weight above :math:`k_c` of :math:`r^l e^{-\alpha r^2}`.
-
-        Its transform is :math:`F_l(k) \propto k^l e^{-k^2/4\alpha}`, so with
-        Parseval's :math:`\int R^2 r^2 dr = (2/\pi) \int F^2 k^2 dk` the fraction
-        above :math:`k_c` is the regularized upper incomplete gamma function
-        :math:`Q(l + 3/2, k_c^2 / 2\alpha)`, built here from the recurrence
-        :math:`Q(s + 1, x) = Q(s, x) + x^s e^{-x} / \Gamma(s + 1)` from
-        :math:`Q(1/2, x) = \mathrm{erfc}\sqrt{x}`."""
-        alpha = 1.0
-        x = k_c * k_c / (2.0 * alpha)
-        closed = math.erfc(math.sqrt(x))
-        for s in range(l + 1):
-            closed += x ** (s + 0.5) * math.exp(-x) / math.gamma(s + 1.5)
-        assert closed > 1e-3                       # a number worth matching
-        r = np.linspace(0.0, 30.0, 3001)
-        values = gaussian(r, l, alpha)
-        # The error is the wave-vector quadrature, not the radial mesh: 6.6e-6 at
-        # the default oversampling (8), 4.1e-7 at 32 (worst of this grid of cases).
-        default = residual_weight(r, values, l, k_c)
-        fine = residual_weight(r, values, l, k_c, oversample=32)
-        assert abs(default - closed) < 1e-5
-        assert abs(fine - closed) < 1e-6
-
     def test_a_band_limited_function_is_left_alone(self):
         """A smooth Gaussian already lives below the cutoff (3.3e-7 of its
-        norm above k_c = 8), so filtering it moves it by 2e-5 of its peak."""
+        norm above k_c = 8), so filtering it moves it by 2e-5 of its peak.
+        (The band weight of a Gaussian against its closed form is pinned in
+        Rust, in the ``filter`` tests of ``mandacaru-basis``.)"""
         values = gaussian(R_GRID, 0, 0.3)
-        assert residual_weight(R_GRID, values, 0, 8.0) < 1e-6
         out, info = filter_radial(R_GRID, values, 0, 8.0)
+        assert info["residual_before"] < 1e-6
         assert info["max_change"] < 1e-4
         assert np.abs(out - values).max() < 1e-4 * np.abs(values).max()
 
@@ -170,12 +138,10 @@ class TestTransform:
         both are far below what it started with."""
         table = [t for t in paw_tables("O") if t.l == l and t.zeta == 2][0]
         k_c = 7.5
-        before = residual_weight(table.r, table.values, l, k_c)
-        out, info = filter_radial(table.r, table.values, l, k_c)
+        _out, info = filter_radial(table.r, table.values, l, k_c)
+        before = info["residual_before"]
         assert before > 1e-4                       # there is something to remove
         assert info["residual_after"] < 0.1 * before
-        assert residual_weight(table.r, out, l, k_c) == pytest.approx(
-            info["residual_after"], abs=1e-12)
 
     def test_plain_filtering_is_exactly_band_limited(self):
         """Without a real-space window the result is band-limited to machine
@@ -266,12 +232,12 @@ class TestTransform:
         assert set(FILTER_METHODS) == {"plain", "switch", "mask"}
         table = [t for t in paw_tables("H") if t.l == 0 and t.zeta == 1][0]
         k_c = 7.5
-        before = residual_weight(table.r, table.values, table.l, k_c)
         results = {}
         for method in FILTER_METHODS:
             _out, info = filter_radial(table.r, table.values, table.l, k_c,
                                        method=method, warn=False)
             results[method] = info["residual_after"]
+        before = info["residual_before"]
         assert results["switch"] < before
         assert results["switch"] == pytest.approx(results["plain"], rel=0.05)
         assert results["mask"] > 1e3 * results["switch"]
@@ -286,8 +252,6 @@ class TestNativeFilter:
         for r, v in ((np.empty(0), np.empty(0)), (np.array([0.5]), np.array([1.0]))):
             with pytest.raises(ValueError, match="at least two nodes"):
                 filter_radial(r, v, 0, 5.0)
-            with pytest.raises(ValueError, match="at least two nodes"):
-                residual_weight(r, v, 0, 5.0)
 
     def test_unsupported_input_raises(self):
         values = gaussian(R_GRID, 0, 1.0)

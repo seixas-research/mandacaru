@@ -1,7 +1,7 @@
 //! Shared by `berry_links` and `berry_weighted`: lattice models built directly (no crystal), a
 //! deterministic random generator and the link of two state matrices.
 #![allow(dead_code)]
-use mandacaru_core::quantum::C64;
+use mandacaru_math::C64;
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -31,7 +31,7 @@ impl Rng {
 /// `SymmetricEigen` returns wrong eigenvectors for some exactly degenerate complex spectra: residual 0.29
 /// on the Kane-Mele line `k_y = 0`).
 pub fn lowest(h: Matrix, n: usize) -> Matrix {
-    let (_, vectors) = mandacaru_core::math::linalg::eigen(h).unwrap();
+    let (_, vectors) = mandacaru_math::linalg::eigen(h).unwrap();
     vectors.columns(0, n).into_owned()
 }
 

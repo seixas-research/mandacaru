@@ -6,15 +6,26 @@
 //! `r_i = (i + 1) h` (G11) and a spin-orbit coupling that moves the splitting (G13).
 mod paw_validate_support;
 
-use mandacaru_core::paw::validate::{validate, GateReport, Options, Status, GATES};
-use mandacaru_core::{paw::record::PawDataset, Context};
+use mandacaru_math::Context;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_paw::{
+    validate::validate, validate::GateReport, validate::Options, validate::Status, validate::GATES,
+};
 use paw_validate_support::{
     build_report, context, damaged, ghosted, good, row, status, table, try_damaged, with_well,
 };
 use serde_json::{json, Value};
 
 fn run(ctx: &Context, dataset: &PawDataset) -> GateReport {
-    validate(ctx, dataset, &Options::default()).unwrap()
+    validate(
+        ctx,
+        dataset,
+        &Options {
+            atom_solver: Some(mandacaru_periodic::atom_scf::levels),
+            ..Options::default()
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -73,6 +84,7 @@ fn g1_a_reload_shift_past_the_tolerance_fails() {
             &ds,
             &Options {
                 reload_shift: Some(shift),
+                atom_solver: Some(mandacaru_periodic::atom_scf::levels),
                 ..Options::default()
             },
         )
@@ -248,6 +260,7 @@ fn g8_a_sphere_past_the_bond_is_reported_and_a_twin_with_another_partition_fails
         &ds,
         &Options {
             bond: Some(1.0),
+            atom_solver: Some(mandacaru_periodic::atom_scf::levels),
             ..Options::default()
         },
     )
@@ -267,6 +280,7 @@ fn g8_a_sphere_past_the_bond_is_reported_and_a_twin_with_another_partition_fails
         &ds,
         &Options {
             twin: Some(&same),
+            atom_solver: Some(mandacaru_periodic::atom_scf::levels),
             ..Options::default()
         },
     )
@@ -280,6 +294,7 @@ fn g8_a_sphere_past_the_bond_is_reported_and_a_twin_with_another_partition_fails
         &ds,
         &Options {
             twin: Some(&other),
+            atom_solver: Some(mandacaru_periodic::atom_scf::levels),
             ..Options::default()
         },
     )
@@ -342,12 +357,3 @@ fn g11_a_grid_that_is_not_uniform_fails() {
         Status::Fail
     );
 }
-
-fn scaled(value: &mut Value, factor: f64) {
-    match value {
-        Value::Number(n) => *value = json!(n.as_f64().unwrap() * factor),
-        Value::Array(items) => items.iter_mut().for_each(|v| scaled(v, factor)),
-        _ => {}
-    }
-}
-

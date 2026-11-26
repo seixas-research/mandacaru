@@ -1,0 +1,19 @@
+[package]
+name = "mandacaru-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The calculation engine facade: the request a calculation is asked for, parsed and validated once"
+
+[dependencies]
+mandacaru-math.workspace = true
+mandacaru-algebra.workspace = true
+mandacaru-models.workspace = true
+mandacaru-molecular.workspace = true
+mandacaru-quantum.workspace = true
+mandacaru-core.workspace = true
+
+[lints]
+workspace = true

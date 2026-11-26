@@ -41,7 +41,7 @@ class TestDependencyProbe:
     def test_a_missing_package_reads_as_not_available(self):
         assert banner._dep("mandacaru_no_such_package") == ("n/a", "")
 
-    @pytest.mark.parametrize("name", ["ase", "numpy", "scipy", "matplotlib", "qiskit"])
+    @pytest.mark.parametrize("name", ["ase", "numpy", "matplotlib", "qiskit"])
     def test_the_probe_reports_what_importing_the_package_reports(self, name):
         module = importlib.import_module(name)
         assert banner._dep(name) == (str(module.__version__), os.path.dirname(module.__file__))

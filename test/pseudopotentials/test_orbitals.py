@@ -17,32 +17,14 @@ states the library implies), not against stored numbers.
 import numpy as np
 import pytest
 
-from mandacaru import _native
 from mandacaru.basis.multizeta import RadialTable
 from mandacaru.pseudopotentials import get_paw
-from mandacaru.pseudopotentials.confinement import channel_arrays
-from mandacaru.pseudopotentials.native_context import context
 from mandacaru.pseudopotentials.orbitals import (
     KBProjector, PseudoAtomicOrbital, PseudoShell, _RadialTabulated, basis_states, pseudo_basis,
     valence_electrons)
-from mandacaru.pseudopotentials.record import record_of
 
 #: An empty channel's lowest level is a bound state below this (Hartree).
 BOUND_LEVEL = -1e-3
-
-
-# Views of the native routines these tests pin (the Python wrappers are gone): the lowest
-# level and eigenstate of a channel in the dataset's own operator and the occupied states.
-def _box(pp, l):
-    return float(_native.paw_spectrum_box(context(), *record_of(pp), int(l)))
-
-
-def _lowest_level(pp, l):
-    return float(_native.pao_bound_level(context(), *channel_arrays(pp, int(l)), _box(pp, l)))
-
-
-def bound_radial(pp, l):
-    return _native.pao_bound_radial(context(), *channel_arrays(pp, int(l)), _box(pp, l))[0]
 
 
 def occupied_states(pp):
@@ -89,21 +71,6 @@ class TestRadialTable:
         with pytest.raises(ValueError):
             _RadialTabulated(np.array([0.0, 1.0, 1.0, 2.0, 3.0]), np.ones(5),
                              0, 0, real=True)
-
-
-@needs_library
-class TestEmptyChannels:
-    @pytest.mark.parametrize("symbol, l", [("Ca", 2)])
-    def test_the_bound_level_and_orbital_of_an_empty_channel(self, symbol, l):
-        pp = get_paw(symbol)
-        level = _lowest_level(pp, l)
-        assert level < BOUND_LEVEL
-        assert level == pytest.approx(
-            next(s.level for s in basis_states(pp) if s.l == l and s.empty), rel=1e-9)
-        radial = bound_radial(pp, l)
-        assert len(radial) == len(pp.r) and np.abs(radial).max() > 0.0
-        # Zero past the box it was solved in.
-        assert radial[-1] == 0.0
 
 
 class TestShells:

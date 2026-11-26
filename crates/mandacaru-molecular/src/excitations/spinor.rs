@@ -1,0 +1,1049 @@
+//! The two-component linear response of a spinor PAW-LCAO molecule (`dev_plan/TDDFT_PLAN.md`,
+//! T8): Tamm-Dancoff and Casida excitations of a reference whose orbitals are complex spinors (a
+//! spin-orbit dataset, or noncollinear moments). The kernel is the noncollinear semilocal one
+//! ([`NoncollinearKernel`]: LDA, PBE and the semilocal part of HSE06) with, for a screened hybrid,
+//! the exchange of the four spin blocks on the screened pair factors and the spheres' polarization
+//! kernel (at a Kramers-unpolarized reference), or, for two-component Hartree-Fock (`ghf` without a
+//! functional), the Coulomb and exchange of the SCF's own pair factors. r2SCAN takes the kernel of
+//! its four-branch lift ([`SpinorMetaKernel`], RD3.24 NC-5) on the kinetic channels and
+//! product-rule gradients of the change; the nonlocal rVV10 correlation raises by name.
+//!
+//! The response is over the complex amplitudes `k` (occupied x empty) of the Hermitian change
+//! `dD(k) = sum_ia k_ia |a><i| + conj(k_ia) |i><a|`. With `G(k)_ia = <a| F1[dD(k)] |i>` (the
+//! first-order Fock of that change: Hartree of the charge, the compensation pairs and the
+//! kernel of the four Pauli channels), the operators of Casida's paired problem are real-linear
+//! maps of `k` (the coupling `B` acts on `conj(k)`):
+//!
+//! ```text
+//! (A + B) k = Delta k + G(k),      (A - B) k = Delta k - i G(i k),
+//! ```
+//!
+//! and the Tamm-Dancoff `A` is their half sum. For real orbitals and a density-only kernel the
+//! second is `Delta k` (an imaginary antisymmetric change has no density); with spinors it is not:
+//! the magnetization is odd under time reversal. Each acts on `k` as a real vector `(Re k, Im k)`,
+//! so the solvers are the real ones; every root then comes twice (`(P, Q)` and `(i Q, i P)`,
+//! the same state), and the complex amplitudes are a basis over C of each group of equal roots.
+//!
+//! Atomic units: Hartree.
+use super::{
+    invalid, properties, response::view, Approximation, Channel, Excitations, Operator, Request,
+    Spin, Transition,
+};
+use crate::{
+    multipoles::gradient_integrals, multipoles::position_integrals, spinor_dft, MeanField,
+    MolecularIntegrals,
+};
+use mandacaru_math::{fft::Poisson, linalg::eigen, linalg::real_eigen};
+use mandacaru_math::{product, Buffer, Result, C64};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_models::{
+    noncollinear, noncollinear_xc::SpinorMetaKernel, xc_kernel::NoncollinearKernel,
+};
+use nalgebra::DMatrix;
+
+pub mod gradient;
+
+const BLOCK: usize = 2048;
+
+/// The complex part of the excitations of a spinor reference ([`Excitations::spinor`]).
+///
+/// A state is `s = (X, Y)` with `c s = (c X, conj(c) Y)` (the partner `(i Q, i P)` of a real root
+/// `(P, Q)` is `i s`); the states of each group of equal roots are orthonormal in
+/// `h(s, s') = sum conj(X) X' - sum Y conj(Y')`, so every sum over a group is basis-free. The
+/// phase of each state is a convention.
+pub struct Spinors {
+    /// `mu_n = <0| r |n> = sum <i|r|a> X_ia + conj(<i|r|a> Y_ia)`, e Bohr.
+    pub transition_dipoles: Vec<[C64; 3]>,
+    /// `p_n = <0| grad |n> = sum <i|grad|a> X_ia - conj(<i|grad|a> Y_ia)` (Bohr^-1).
+    pub transition_velocities: Vec<[C64; 3]>,
+    /// `X + Y` and `X - Y` of each state (occupied x empty spinors; Tamm-Dancoff: `X`).
+    pub plus: Vec<DMatrix<C64>>,
+    pub minus: Vec<DMatrix<C64>>,
+    /// The spinors (columns, ascending) over the nonorthogonal atomic basis, spin-up block first.
+    pub atomic_orbitals: DMatrix<C64>,
+}
+
+impl Spinors {
+    fn state(&self, root: usize) -> Result<(&DMatrix<C64>, &DMatrix<C64>)> {
+        match (self.plus.get(root), self.minus.get(root)) {
+            (Some(plus), Some(minus)) => Ok((plus, minus)),
+            _ => Err(invalid("excitation root out of range")),
+        }
+    }
+    /// The transition density matrix of state `root` over the nonorthogonal atomic basis
+    /// (`2m x 2m`, spin-up block first): `P = sum_ia X_ia |a><i| + conj(Y_ia) |i><a|` of the spinors
+    /// `|p> = sum_mu A_mu,p |mu>`, so that `sum_mu,nu P_(mu s),(nu s') chi_mu chi_nu` is the
+    /// spin-resolved transition density `<0| psi+_s' psi_s |n>` and its Pauli components
+    /// ([`noncollinear::component`]) are the charge and the magnetization transition densities.
+    /// One matrix gives both moments: `tr(P O)` is `<0|r|n>` for the position integrals `O` (the `Y`
+    /// term enters with `+conj`) and `<0|grad|n>` for the gradient integrals (`-conj`, the operator
+    /// being antihermitian).
+    pub fn transition_density_matrix(&self, root: usize) -> Result<DMatrix<C64>> {
+        let (plus, minus) = self.state(root)?;
+        let (o, v) = plus.shape();
+        let half = C64::new(0.5, 0.);
+        let (x, y) = ((plus + minus) * half, (plus - minus) * half);
+        let (occupied, empty) = (
+            self.atomic_orbitals.columns(0, o),
+            self.atomic_orbitals.columns(o, v),
+        );
+        Ok(empty * x.transpose() * occupied.adjoint() + occupied * y.conjugate() * empty.adjoint())
+    }
+    /// The natural transition orbitals of state `root`: weights (descending, summing to one) and
+    /// the hole and particle spinors over the nonorthogonal atomic basis (`2m x o` columns),
+    /// from the singular values of `X + Y` (`X + Y = U S W^+`, hole `sum_i conj(U_ik) |i>`,
+    /// particle `sum_a conj(W_ak) |a>`, so that `sum_ia (X + Y)_ia |a><i| = sum_k s_k |p_k><h_k|`).
+    /// Each pair carries one phase, fixed so that the hole's largest atomic coefficient is real
+    /// and positive.
+    pub fn natural_transition_orbitals(
+        &self,
+        root: usize,
+    ) -> Result<(Vec<f64>, DMatrix<C64>, DMatrix<C64>)> {
+        let (t, _) = self.state(root)?;
+        let (o, v) = t.shape();
+        let (values, u) = eigen(t * t.adjoint())?;
+        let total: f64 = values.iter().map(|x| x.max(0.)).sum();
+        if !(total > 0.) {
+            return Err(invalid("an excitation amplitude vanishes"));
+        }
+        let (occupied, empty) = (
+            self.atomic_orbitals.columns(0, o),
+            self.atomic_orbitals.columns(o, v),
+        );
+        let rows = self.atomic_orbitals.nrows();
+        let mut weights = Vec::with_capacity(o);
+        let mut holes = DMatrix::zeros(rows, o);
+        let mut particles = DMatrix::zeros(rows, o);
+        for (column, k) in (0..o).rev().enumerate() {
+            let sigma = values[k].max(0.).sqrt();
+            weights.push(values[k].max(0.) / total);
+            let uk = u.column(k).map(|z| z.conj());
+            let mut hole = occupied * &uk;
+            let mut particle = if sigma > 1e-12 {
+                empty * (t.transpose() * &uk) / C64::new(sigma, 0.)
+            } else {
+                nalgebra::DVector::zeros(rows)
+            };
+            let pivot = (0..rows)
+                .max_by(|&a, &b| hole[a].norm().total_cmp(&hole[b].norm()))
+                .unwrap_or(0);
+            if hole[pivot].norm() > 0. {
+                let phase = hole[pivot].conj() / C64::new(hole[pivot].norm(), 0.);
+                hole *= phase;
+                particle *= phase;
+            }
+            holes.set_column(column, &hole);
+            particles.set_column(column, &particle);
+        }
+        Ok((weights, holes, particles))
+    }
+}
+
+/// The paired operators of a spinor reference, on `(Re k, Im k)`.
+pub struct Spinor<'a> {
+    integrals: &'a MolecularIntegrals,
+    m: usize,
+    o: usize,
+    v: usize,
+    energies: Vec<f64>,
+    orbitals: DMatrix<C64>,
+    delta: Vec<f64>,
+    /// The kernel of the four Pauli channels (`None` for two-component Hartree-Fock and for a
+    /// meta-GGA).
+    kernel: Option<NoncollinearKernel>,
+    /// A meta-GGA's kernel of the twenty quantities and the orbital gradients its changes and
+    /// matrices take (RD3.24 NC-5).
+    meta: Option<(SpinorMetaKernel, mandacaru_math::storage::RealSamples)>,
+    /// The exact exchange of a Hartree-Fock or screened-hybrid reference.
+    exchange: Option<Exchange>,
+    /// The orthonormal atomic functions on the grid, `[function][point]`.
+    samples: Buffer<f64>,
+    /// Whether the molecule carries a spin-orbit term.
+    spin_orbit: bool,
+    /// The spin-rotation zero modes ([`spin_rotations`]), empty with spin-orbit coupling.
+    rotations: Vec<Vec<f64>>,
+    /// Whether `i` maps the zero modes onto themselves (one spin flips, as in a one-electron
+    /// reference): then they are the zero modes of `A - B` and of `A` too.
+    closed: bool,
+}
+
+/// The exact exchange of a spinor reference, on the pair factors of its SCF's exchange.
+enum Exchange {
+    /// Two-component Hartree-Fock: the Coulomb and exchange terms of the SCF's own pair factors
+    /// are the whole first-order Fock (there is no grid).
+    HartreeFock(std::sync::Arc<crate::integrals::Eri>),
+    /// A screened hybrid: `-fraction` of the short-range exchange of the four spin blocks of the
+    /// change on the screened factors, and, on PAW-LCAO, the spheres' polarization kernel of the
+    /// short-range semilocal exchange the hybrid replaces (at a Kramers-unpolarized reference).
+    Screened {
+        eri: std::sync::Arc<crate::integrals::Eri>,
+        fraction: f64,
+        spheres: Option<crate::paw::SphereKernels>,
+    },
+}
+
+/// `-a sum_st |s><t| (x) K[x_st]` (`2m x 2m`) on the pair factors `eri`, and with `coulomb` the
+/// Coulomb term `J[x_uu + x_dd]` of the charge on both spin diagonals: the exchange of the four
+/// spin blocks of a Hermitian change `x`, the spin-flip blocks included.
+fn pair_terms(
+    eri: &crate::integrals::Eri,
+    m: usize,
+    x: &DMatrix<C64>,
+    fraction: f64,
+    coulomb: bool,
+) -> DMatrix<C64> {
+    use crate::scf::jk;
+    let mut out = DMatrix::zeros(2 * m, 2 * m);
+    if coulomb {
+        let charge = noncollinear::component(x, m, 0);
+        let (j, _) = jk(eri, m, &charge);
+        noncollinear::assemble_into(&mut out, &[j], m);
+    }
+    for s in 0..2 {
+        for t in 0..2 {
+            let block = x.view((s * m, t * m), (m, m)).into_owned();
+            let (_, k) = jk(eri, m, &block);
+            let mut view = out.view_mut((s * m, t * m), (m, m));
+            view -= k * C64::new(fraction, 0.);
+        }
+    }
+    out
+}
+
+/// Where [`Spinor`] puts its spin-rotation zero modes (Hartree): far above every excitation, so the
+/// lowest roots and the Z-vector see only the complement.
+const ROTATION_SHIFT: f64 = 1e3;
+
+/// The real column `(Re k, Im k)` (row-major) of the amplitudes `k` (occupied x empty).
+fn real_column(k: &DMatrix<C64>) -> Vec<f64> {
+    let (o, v) = (k.nrows(), k.ncols());
+    let size = o * v;
+    let mut out = vec![0.; 2 * size];
+    for i in 0..o {
+        for a in 0..v {
+            out[i * v + a] = k[(i, a)].re;
+            out[size + i * v + a] = k[(i, a)].im;
+        }
+    }
+    out
+}
+
+/// The global spin rotations `i sigma_a` of the reference (`sigma_a` on the spin blocks of the
+/// orthonormal frame) as orthonormal occupied-empty columns of the real embedding: the change of
+/// the spinors that turns every spin together. A rotation that leaves the reference unchanged (each
+/// rotation of a Kramers-unpolarized one, the one about a collinear axis) has no occupied-empty
+/// part and is dropped. Without spin-orbit coupling these are zero modes of `A + B`, and `i` turns
+/// them into those of `A - B` (the Goldstone modes of the spin axis, at `omega = 0`): they change
+/// the reference, not its state, so [`Spinor`] solves on their complement and lifts them to
+/// [`ROTATION_SHIFT`].
+fn spin_rotations(m: usize, o: usize, orbitals: &DMatrix<C64>) -> Vec<Vec<f64>> {
+    let v = 2 * m - o;
+    let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
+    let (one, i) = (C64::new(1., 0.), C64::i());
+    let mut modes: Vec<Vec<f64>> = vec![];
+    let zero = C64::new(0., 0.);
+    for axis in 0..3 {
+        let mut k = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        for p in 0..m {
+            let (up, down, flip) = match axis {
+                0 => (zero, zero, [i, i]),
+                1 => (zero, zero, [one, -one]),
+                _ => (i, -i, [zero; 2]),
+            };
+            k[(p, p)] = up;
+            k[(m + p, m + p)] = down;
+            k[(p, m + p)] = flip[0];
+            k[(m + p, p)] = flip[1];
+        }
+        let mut column = real_column(&(cv.adjoint() * k * co).transpose());
+        let size = (column.iter().map(|x| x * x).sum::<f64>()).sqrt();
+        project(&modes, &mut column);
+        let norm = column.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-6 * size.max(1.) {
+            column.iter_mut().for_each(|x| *x /= norm);
+            modes.push(column);
+        }
+    }
+    modes
+}
+
+/// Removes the share of `x` along the orthonormal `modes`.
+pub(super) fn project(modes: &[Vec<f64>], x: &mut [f64]) {
+    for n in modes {
+        let c: f64 = n.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        x.iter_mut().zip(n).for_each(|(y, a)| *y -= c * a);
+    }
+}
+
+impl<'a> Spinor<'a> {
+    /// The operator of `reference`, a converged spinor Kohn-Sham state of `integrals`.
+    pub fn new(integrals: &'a MolecularIntegrals, reference: &MeanField) -> Result<Self> {
+        super::response::check_common(integrals, reference)?;
+        let definition = reference
+            .functional
+            .as_deref()
+            .map(mandacaru_models::functional)
+            .transpose()?;
+        let unsupported = |what: &str| Err(mandacaru_math::Error::Unsupported(what.into()));
+        if definition.as_ref().is_some_and(|d| d.requires_tau) {
+            // The four-branch lift's kernel is in place (`SpinorMetaKernel`, below); what the spinor
+            // functional lacks is the paramagnetic spin current of the gauge-invariant kinetic
+            // density, which the unrestricted response carries in `A - B` (RD3.24 NC-5).
+            use mandacaru_models::capability::{check, Feature, Property, System};
+            check(
+                Feature::SpinorMeta,
+                System::Molecule,
+                Property::LinearResponse,
+                "",
+            )?;
+        }
+        let m = integrals.m();
+        let d = reference
+            .densities
+            .first()
+            .filter(|d| reference.densities.len() == 1 && d.shape() == (2 * m, 2 * m))
+            .ok_or_else(|| invalid("a spinor reference has one 2m x 2m density matrix"))?;
+        let o = reference.particles[0] + reference.particles[1];
+        if o == 0 || o >= 2 * m {
+            return Err(invalid(
+                "a spinor reference needs occupied and empty spinors",
+            ));
+        }
+        let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
+        let reference_fock = match reference.functional.as_deref() {
+            Some(name) => {
+                spinor_dft::spinor_response(integrals, d, name, spin_orbit.as_ref())?.fock
+            }
+            None => integrals
+                .hartree_fock_operators(
+                    mandacaru_models::spin::SpinRep::Spinor,
+                    std::slice::from_ref(d),
+                )?
+                .1
+                .remove(0),
+        };
+        let fock = (&reference_fock + reference_fock.adjoint()) * C64::new(0.5, 0.);
+        let (energies, orbitals) = eigen(fock)?;
+        let projector = orbitals.columns(0, o) * orbitals.columns(0, o).adjoint();
+        let stationarity = (projector - d).iter().fold(0f64, |a, z| a.max(z.norm()));
+        if stationarity > 1e-6 {
+            return Err(invalid(format!(
+                "the spinor reference is not a converged projector of its Fock matrix ({stationarity:.1e}): converge the SCF or fill the lowest spinors"
+            )));
+        }
+        let v = 2 * m - o;
+        let delta: Vec<f64> = (0..2)
+            .flat_map(|_| {
+                (0..o)
+                    .flat_map(|i| (0..v).map(move |a| (i, a)))
+                    .map(|(i, a)| energies[o + a] - energies[i])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let samples = super::response::mo_samples(integrals, &DMatrix::identity(m, m))?;
+        let ctx = &integrals.context;
+        let n = integrals.grid.index.points();
+        let channels: Vec<DMatrix<f64>> = (0..4)
+            .map(|a| noncollinear::component(d, m, a).map(|z| z.re))
+            .collect();
+        let mut kernel = None;
+        let mut meta = None;
+        let mut exchange = None;
+        if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
+            let mut fields = ctx.allocate::<f64>(product(&[4, n])?)?;
+            for (a, matrix) in channels.iter().enumerate() {
+                density(
+                    samples.as_slice(),
+                    n,
+                    m,
+                    matrix,
+                    &mut fields.as_mut_slice()[a * n..(a + 1) * n],
+                )?;
+            }
+            let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+            if let Some(paw) = paw {
+                for k in 0..n {
+                    fields.as_mut_slice()[k] += paw.core.as_slice()[k];
+                }
+            }
+            if definition.requires_tau {
+                // The meta-GGA's kernel on the SCF's own fields: the kinetic channels and the
+                // product-rule gradients, the partial core in the charge.
+                let gradients = crate::dft::orbital_gradients(integrals)?;
+                let (tau, slopes) =
+                    spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
+                let built = SpinorMetaKernel::new(
+                    ctx,
+                    &integrals.grid,
+                    fields.as_slice(),
+                    tau.as_slice(),
+                    slopes.as_slice(),
+                )?;
+                meta = Some((built, gradients));
+            } else {
+                let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+                    && definition.semilocal.relativistic_exchange();
+                let built = NoncollinearKernel::new(
+                    ctx,
+                    &integrals.grid,
+                    fields.as_slice(),
+                    definition.semilocal.name(),
+                    relativistic,
+                )?;
+                if let Some(screening) = integrals.screening(name)? {
+                    let spheres = match screening.spin.as_ref() {
+                    Some(terms) if built.unpolarized() => {
+                        let half = channels[0].clone() * 0.5;
+                        Some(terms.polarization_kernel(ctx, &half, &half)?)
+                    }
+                    Some(_) => {
+                        return unsupported(
+                            "the spinor response of a screened hybrid at a magnetized reference needs the second variation of the spheres' vector polarization of its short-range exchange, which the reduction layer does not provide; a Kramers-unpolarized reference runs",
+                        )
+                    }
+                    None => None,
+                };
+                    exchange = Some(Exchange::Screened {
+                        eri: screening.eri.clone(),
+                        fraction: screening.fraction,
+                        spheres,
+                    });
+                }
+                kernel = Some(built);
+            }
+        } else {
+            exchange = Some(Exchange::HartreeFock(integrals.eri()?));
+        }
+        let rotations = if spin_orbit.is_some() {
+            vec![]
+        } else {
+            spin_rotations(m, o, &orbitals)
+        };
+        // `i` maps the zero modes of `A + B` onto those of `A - B`. They are the same space where
+        // the turns about two perpendicular axes are each other's `i` (one spin flips), not where
+        // both spins flip or the magnetization is noncollinear.
+        let turned = |x: &[f64]| -> Vec<f64> {
+            let half = x.len() / 2;
+            x[half..]
+                .iter()
+                .map(|y| -y)
+                .chain(x[..half].iter().copied())
+                .collect()
+        };
+        let closed = rotations.iter().all(|n| {
+            let mut rest = turned(n);
+            project(&rotations, &mut rest);
+            rest.iter().map(|x| x * x).sum::<f64>().sqrt() < 1e-6
+        });
+        Ok(Self {
+            integrals,
+            m,
+            o,
+            v,
+            energies,
+            orbitals,
+            delta,
+            kernel,
+            meta,
+            exchange,
+            samples,
+            spin_orbit: spin_orbit.is_some(),
+            rotations,
+            closed,
+        })
+    }
+    /// `k` (occupied x empty) of a real column `(Re k, Im k)`, row-major.
+    fn amplitudes(&self, column: &[f64]) -> DMatrix<C64> {
+        let size = self.o * self.v;
+        DMatrix::from_fn(self.o, self.v, |i, a| {
+            C64::new(column[i * self.v + a], column[size + i * self.v + a])
+        })
+    }
+    fn column(&self, k: &DMatrix<C64>) -> Vec<f64> {
+        real_column(k)
+    }
+    /// The occupied spinor count.
+    pub fn occupied(&self) -> usize {
+        self.o
+    }
+    /// The spinors of the reference's Fock matrix in the orthonormal frame (columns, ascending).
+    pub fn orbitals(&self) -> &DMatrix<C64> {
+        &self.orbitals
+    }
+    /// `dD(k) = sum_ia k_ia |a><i| + conj(k_ia) |i><a|` (`2m x 2m`, orthonormal frame).
+    pub fn change(&self, k: &DMatrix<C64>) -> DMatrix<C64> {
+        let (co, cv) = (
+            self.orbitals.columns(0, self.o),
+            self.orbitals.columns(self.o, self.v),
+        );
+        let half = cv * k.transpose() * co.adjoint();
+        &half + half.adjoint()
+    }
+    /// `G(k)_ia = <a| F1[dD(k)] |i>`: the first-order Fock of the Hermitian change of `k`
+    /// (occupied x empty).
+    pub fn first_order(&self, k: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+        let (o, v) = (self.o, self.v);
+        let (co, cv) = (self.orbitals.columns(0, o), self.orbitals.columns(o, v));
+        let (fock, _) = self.first_order_fock(&self.change(k))?;
+        Ok((cv.adjoint() * fock * co).transpose())
+    }
+    /// The four Pauli-channel densities (`4 x points`) of a Hermitian `2m x 2m` matrix.
+    pub(super) fn channel_densities(&self, x: &DMatrix<C64>) -> Result<Buffer<f64>> {
+        let (integrals, m) = (self.integrals, self.m);
+        let n = integrals.grid.index.points();
+        let mut out = integrals.context.allocate::<f64>(product(&[4, n])?)?;
+        for a in 0..4 {
+            let channel = noncollinear::component(x, m, a).map(|z| z.re);
+            density(
+                self.samples.as_slice(),
+                n,
+                m,
+                &channel,
+                &mut out.as_mut_slice()[a * n..(a + 1) * n],
+            )?;
+        }
+        Ok(out)
+    }
+    /// `sum_a sigma_a x V[w_a]` (`2m x 2m`) of four Pauli-channel local potentials `w`.
+    pub(super) fn local_fock(&self, w: &[f64]) -> Result<DMatrix<C64>> {
+        let (integrals, m) = (self.integrals, self.m);
+        let n = integrals.grid.index.points();
+        let dv = integrals.grid.index.dv();
+        let matrices: Vec<DMatrix<C64>> = (0..4)
+            .map(|a| {
+                elements(self.samples.as_slice(), n, m, &w[a * n..(a + 1) * n], dv)
+                    .map(|x| x.map(|y| C64::new(y, 0.)))
+            })
+            .collect::<Result<_>>()?;
+        let mut fock = DMatrix::zeros(2 * m, 2 * m);
+        noncollinear::assemble_into(&mut fock, &matrices, m);
+        Ok(fock)
+    }
+    /// The first-order Fock `F1[x]` (`2m x 2m`) of a Hermitian change `x` (Hartree of the
+    /// charge, the compensation pairs and the kernel of the four Pauli channels), and the
+    /// kernel's exchange-correlation change `dv` (`4 x points`).
+    pub(super) fn first_order_fock(&self, x: &DMatrix<C64>) -> Result<(DMatrix<C64>, Buffer<f64>)> {
+        let (integrals, m) = (self.integrals, self.m);
+        let ctx = &integrals.context;
+        let n = integrals.grid.index.points();
+        if self.kernel.is_none() && self.meta.is_none() {
+            // Two-component Hartree-Fock: the Coulomb and exchange of the pair factors.
+            return match &self.exchange {
+                Some(Exchange::HartreeFock(eri)) => {
+                    Ok((pair_terms(eri, m, x, 1., true), ctx.allocate::<f64>(0)?))
+                }
+                _ => Err(invalid(
+                    "a spinor reference has neither a kernel nor exchange",
+                )),
+            };
+        }
+        let delta = self.channel_densities(x)?;
+        let mut poisson = Poisson::isolated(ctx, &integrals.grid)?;
+        let mut source = ctx.allocate::<C64>(n)?;
+        let mut hartree = ctx.allocate::<C64>(n)?;
+        for k in 0..n {
+            source.as_mut_slice()[k] = C64::new(delta.as_slice()[k], 0.);
+        }
+        poisson.solve_into(source.as_slice(), hartree.as_mut_slice())?;
+        let (mut fock, xc) = if let Some((kernel, gradients)) = self.meta.as_ref() {
+            // The meta-GGA: the change's kinetic channels and product-rule gradients (no core),
+            // the kernel's changes of the potentials, kinetic potentials and fluxes, contracted
+            // per channel as the SCF contracts its own; the Hartree term in the charge channel.
+            let channels: Vec<DMatrix<f64>> = (0..4)
+                .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
+                .collect();
+            let (dtau, dslopes) =
+                spinor_dft::meta_channels(integrals, &channels, gradients, false)?;
+            let (dv, dk, dflux) =
+                kernel.apply(ctx, delta.as_slice(), dtau.as_slice(), dslopes.as_slice())?;
+            let mut local = ctx.copy_slice(dv.as_slice())?;
+            for k in 0..n {
+                local.as_mut_slice()[k] += hartree.as_slice()[k].re;
+            }
+            let (v, k, f) = (local.as_slice(), dk.as_slice(), dflux.as_slice());
+            let matrices: Vec<DMatrix<C64>> = (0..4)
+                .map(|a| {
+                    spinor_dft::meta_matrix(
+                        integrals,
+                        gradients,
+                        &v[a * n..(a + 1) * n],
+                        &k[a * n..(a + 1) * n],
+                        &f[3 * a * n..3 * (a + 1) * n],
+                    )
+                    .map(|x| x.map(|y| C64::new(y, 0.)))
+                })
+                .collect::<Result<_>>()?;
+            let mut fock = DMatrix::zeros(2 * m, 2 * m);
+            noncollinear::assemble_into(&mut fock, &matrices, m);
+            (fock, dv)
+        } else {
+            let kernel = self.kernel.as_ref().expect("a semilocal kernel");
+            let mut xc = ctx.allocate::<f64>(product(&[4, n])?)?;
+            let mut scratch = kernel.scratch(ctx)?;
+            kernel.apply(
+                ctx,
+                &integrals.grid,
+                delta.as_slice(),
+                xc.as_mut_slice(),
+                &mut scratch,
+            )?;
+            let mut potentials = ctx.copy_slice(xc.as_slice())?;
+            for k in 0..n {
+                potentials.as_mut_slice()[k] += hartree.as_slice()[k].re;
+            }
+            (self.local_fock(potentials.as_slice())?, xc)
+        };
+        // The compensation pairs see the charge: `w_k tr[B_k D_0]`.
+        if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
+            let charge = noncollinear::component(x, m, 0).map(|z| z.re);
+            let mut pairs = DMatrix::<C64>::zeros(m, m);
+            for (w, b) in paw.pairs.iter() {
+                let weight = w * b.dot(&charge);
+                b.add_scaled(&mut pairs, C64::new(weight, 0.));
+            }
+            noncollinear::assemble_into(&mut fock, &[pairs], m);
+        }
+        if let Some(Exchange::Screened {
+            eri,
+            fraction,
+            spheres,
+        }) = &self.exchange
+        {
+            fock += pair_terms(eri, m, x, *fraction, false);
+            if let Some(spheres) = spheres {
+                fock -= self.sphere_change(spheres, x)? * C64::new(*fraction, 0.);
+            }
+        }
+        if let Some(hub) = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.hubbard.as_ref())
+        {
+            fock += hub.spinor_linear(ctx, x)?;
+        }
+        Ok((fock, xc))
+    }
+    /// The first-order change of the spheres' polarization operators of a screened hybrid
+    /// (`sum_a sigma_a x dO^a`, before the hybrid's `-fraction`) along the Hermitian change `x`, at
+    /// a Kramers-unpolarized reference: the energy depends on the magnetization through `|m|^2`
+    /// there, so the charge and the three magnetization channels decouple and the three Pauli
+    /// directions share one kernel (the collinear one along each axis).
+    fn sphere_change(
+        &self,
+        kernels: &crate::paw::SphereKernels,
+        x: &DMatrix<C64>,
+    ) -> Result<DMatrix<C64>> {
+        let m = self.m;
+        let c: Vec<DMatrix<f64>> = (0..4)
+            .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
+            .collect();
+        let half = |matrix: &DMatrix<f64>| matrix * 0.5;
+        let [up, down] =
+            kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
+        let mut channels = vec![
+            half(&(&up + &down)),
+            DMatrix::zeros(m, m),
+            DMatrix::zeros(m, m),
+        ];
+        channels.push(half(&(&up - &down)));
+        for a in 1..3 {
+            let [up, down] = kernels.apply(&half(&c[a]), &-half(&c[a]))?;
+            channels[a] = half(&(&up - &down));
+        }
+        let mut out = DMatrix::zeros(2 * m, 2 * m);
+        let complex: Vec<DMatrix<C64>> = channels
+            .iter()
+            .map(|v| v.map(|y| C64::new(y, 0.)))
+            .collect();
+        noncollinear::assemble_into(&mut out, &complex, m);
+        Ok(out)
+    }
+    /// `Delta k + G(k)` (`plus`) or `Delta k - i G(i k)` on the columns of `block`.
+    /// `A + B`, `A - B` or `A` (`plus`, `minus`, both) on the columns of `block`, on the
+    /// complement of the spin-rotation zero modes `N`, which it lifts to [`ROTATION_SHIFT`]. `N`
+    /// is the null space of `A + B` (the Z-vector's operator), and `i N` that of `A - B`; `A - B`
+    /// and `A` are deflated only where `i N = N` (`closed`), their null space then.
+    fn paired(&self, block: &DMatrix<f64>, plus: bool, minus: bool) -> Result<DMatrix<f64>> {
+        if self.rotations.is_empty() || (minus && !self.closed) {
+            return self.bare(block, plus, minus);
+        }
+        let mut inside = block.clone();
+        for mut c in inside.column_iter_mut() {
+            project(&self.rotations, c.as_mut_slice());
+        }
+        let mut out = self.bare(&inside, plus, minus)?;
+        for (mut c, x) in out.column_iter_mut().zip(block.column_iter()) {
+            project(&self.rotations, c.as_mut_slice());
+            for n in &self.rotations {
+                let share: f64 = n.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                c.iter_mut()
+                    .zip(n)
+                    .for_each(|(y, a)| *y += ROTATION_SHIFT * share * a);
+            }
+        }
+        Ok(out)
+    }
+    /// The operator of [`Self::paired`] without the deflation.
+    fn bare(&self, block: &DMatrix<f64>, plus: bool, minus: bool) -> Result<DMatrix<f64>> {
+        let mut out = DMatrix::zeros(block.nrows(), block.ncols());
+        for c in 0..block.ncols() {
+            let column: Vec<f64> = block.column(c).iter().copied().collect();
+            let k = self.amplitudes(&column);
+            let mut total = k.zip_map(&self.amplitudes(&self.delta), |x, d| x * d.re);
+            let weight = if plus && minus { 0.5 } else { 1. };
+            if plus {
+                total += self.first_order(&k)? * C64::new(weight, 0.);
+            }
+            if minus {
+                let i = C64::i();
+                total -= self.first_order(&(&k * i))? * (i * weight);
+            }
+            out.set_column(c, &nalgebra::DVector::from_vec(self.column(&total)));
+        }
+        Ok(out)
+    }
+}
+
+impl Operator for Spinor<'_> {
+    fn dimension(&self) -> usize {
+        2 * self.o * self.v
+    }
+    fn delta(&self) -> &[f64] {
+        &self.delta
+    }
+    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        self.paired(block, true, false)
+    }
+    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        self.paired(block, false, true)
+    }
+    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        self.paired(block, true, true)
+    }
+    fn spin(&self) -> Spin {
+        Spin::Spinor
+    }
+}
+
+/// `n(r) = sum_pq x_pq phi_p(r) phi_q(r)` of a real symmetric matrix of the orthonormal functions.
+fn density(samples: &[f64], n: usize, m: usize, x: &DMatrix<f64>, out: &mut [f64]) -> Result<()> {
+    if x.shape() != (m, m) || out.len() != n {
+        return Err(invalid("a spinor channel does not match the grid"));
+    }
+    for start in (0..n).step_by(BLOCK) {
+        let count = BLOCK.min(n - start);
+        let phi = view(samples, start, count, m, n);
+        let px = phi * x;
+        for i in 0..count {
+            out[start + i] = (0..m).map(|q| px[(i, q)] * phi[(i, q)]).sum::<f64>();
+        }
+    }
+    Ok(())
+}
+
+/// `sum_r phi_p(r) w(r) phi_q(r) dv` of a local potential.
+fn elements(samples: &[f64], n: usize, m: usize, w: &[f64], dv: f64) -> Result<DMatrix<f64>> {
+    let mut out = DMatrix::zeros(m, m);
+    for start in (0..n).step_by(BLOCK) {
+        let count = BLOCK.min(n - start);
+        let phi = view(samples, start, count, m, n);
+        out += phi.transpose() * DMatrix::from_fn(count, m, |i, q| phi[(i, q)] * w[start + i]);
+    }
+    Ok(out * dv)
+}
+
+/// The largest real embedding [`dense_casida`] assembles (the matrices are `8 n^2` bytes each).
+pub const DENSE_CASIDA: usize = 3000;
+
+/// Casida on a magnetized spinor reference without spin-orbit coupling whose spin-rotation zero
+/// modes `N` (of `A + B`) differ from `i N` (of `A - B`): both spins flip, or the magnetization is
+/// noncollinear. Each `omega > 0` has `X - Y` in the complement of `N` (`(A + B)(X + Y) =
+/// omega (X - Y)` and `A + B = Q K Q^T` with `Q` a basis of that complement), so with
+/// `X - Y = Q t` the problem is `K L t = omega^2 t`, `L = Q^T (A - B) Q`, solved densely in its
+/// symmetric form `K^(1/2) L K^(1/2)`; `X + Y = (A - B)(X - Y) / omega`, scaled so that
+/// `(X + Y) . (X - Y) = 1`. The roots of `i N`, left at zero there (the partners of the turns), are
+/// dropped. The matrices are those of the undeflated operator, whose residual is reported. The
+/// excited-state gradient reads these roots as it reads Davidson's (its Z-vector deflates `N`
+/// from `A + B` alone).
+fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, usize)> {
+    use super::Operator;
+    let n = op.dimension();
+    if n > DENSE_CASIDA {
+        return Err(mandacaru_math::Error::Unsupported(format!(
+            "Casida on this magnetized spinor reference (both spins flip) is solved densely, up to \
+             {DENSE_CASIDA} real amplitudes; this basis has {n}: use approximation='tda'"
+        )));
+    }
+    let _memory = op.integrals.context.reserve(product(&[n, n, 8, 8])?)?;
+    let identity = DMatrix::<f64>::identity(n, n);
+    let symmetric = |m: DMatrix<f64>| (&m + m.transpose()) * 0.5;
+    let sum = symmetric(op.bare(&identity, true, false)?);
+    let difference = symmetric(op.bare(&identity, false, true)?);
+    let mut complement = identity.clone();
+    for mode in &op.rotations {
+        let v = nalgebra::DVector::from_column_slice(mode);
+        complement -= &v * v.transpose();
+    }
+    let (weights, vectors) = real_eigen(complement)?;
+    let kept: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.5).collect();
+    let q = DMatrix::from_fn(n, kept.len(), |r, c| vectors[(r, kept[c])]);
+    let (curvatures, frame) = real_eigen(q.transpose() * &sum * &q)?;
+    if let Some(low) = curvatures.iter().copied().find(|c| *c <= 0.) {
+        return Err(invalid(format!(
+            "the spinor Casida problem has no real root: A + B is not positive off the spin \
+             turns (eigenvalue {low:.3e}); the reference is unstable in this symmetry; {}",
+            super::remedy(Spin::Spinor)
+        )));
+    }
+    let root = &frame
+        * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            kept.len(),
+            curvatures.iter().map(|c| c.sqrt()),
+        ))
+        * frame.transpose();
+    let (squares, modes) = real_eigen(&root * (q.transpose() * &difference * &q) * &root)?;
+    let largest = squares.iter().copied().fold(0f64, f64::max);
+    if let Some(low) = squares
+        .iter()
+        .copied()
+        .find(|w| *w < -ZERO_SQUARE * largest)
+    {
+        return Err(invalid(format!(
+            "the spinor Casida problem has no real root (omega^2 = {low:.3e} Ha^2); the reference \
+             is unstable in this symmetry; {}",
+            super::remedy(Spin::Spinor)
+        )));
+    }
+    let physical: Vec<usize> = (0..squares.len())
+        .filter(|&i| squares[i] > ZERO_SQUARE * largest)
+        .collect();
+    // The roots left at zero are the partners of the turns: at most one per turn.
+    if squares.len() - physical.len() > op.rotations.len() {
+        return Err(mandacaru_math::Error::Kernel(format!(
+            "the dense spinor Casida solve left {} roots at zero against {} spin turns",
+            squares.len() - physical.len(),
+            op.rotations.len()
+        )));
+    }
+    let mut values = vec![];
+    let (mut plus, mut minus) = (vec![], vec![]);
+    let mut residuals = vec![];
+    for &i in &physical {
+        let omega = squares[i].sqrt();
+        let mut t = &q * (&root * modes.column(i));
+        let mut u = &difference * &t / omega;
+        let scale = u.dot(&t).sqrt();
+        t /= scale;
+        u /= scale;
+        let residual = (&difference * (&sum * &u) - &u * squares[i]).norm() / squares[i];
+        values.push(omega);
+        plus.push(u);
+        minus.push(t);
+        residuals.push(residual);
+    }
+    let roots = request.num_states.min(values.len());
+    let mut count = roots;
+    while count < values.len() && values[count] - values[count - 1] < super::DEGENERATE_ROOTS {
+        count += 1;
+    }
+    let take = (count + 1).min(values.len());
+    Ok((
+        super::Solved {
+            values: values[..take].to_vec(),
+            plus: DMatrix::from_columns(&plus[..take]),
+            minus: DMatrix::from_columns(&minus[..take]),
+            residuals: residuals[..take].to_vec(),
+            iterations: 0,
+            applications: 2 * n,
+        },
+        count,
+    ))
+}
+
+/// The roots [`dense_casida`] keeps: `omega^2` above this fraction of the largest (the turns'
+/// partners sit at round-off).
+const ZERO_SQUARE: f64 = 1e-10;
+
+/// The lowest `request.num_states` excitations of the spinor reference `reference` (Tamm-Dancoff or
+/// Casida; the adiabatic kernel of LDA, PBE, HSE06 or Hartree-Fock), completed to whole groups of
+/// equal roots.
+pub(super) fn spinor_excitations(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    request: &Request,
+) -> Result<Excitations> {
+    if request.coupling != Kernel::Adiabatic {
+        return Err(invalid(
+            "the spinor response follows the adiabatic kernel (kernel='adiabatic')",
+        ));
+    }
+    if request.spin.is_some() {
+        return Err(invalid(
+            "a spinor reference mixes the spins: leave spin unset",
+        ));
+    }
+    let operator = Spinor::new(integrals, reference)?;
+    // Where both spins flip (or the magnetization is noncollinear), `A + B` and `A - B` have
+    // different zero modes; Davidson on the complement of `N` in both did not converge at a
+    // displaced geometry (H3, `dev_plan/DECISIONS.md`, 2026-11-16), so Casida is solved densely
+    // on the complement of `N` alone ([`dense_casida`]).
+    let dense = request.approximation == Approximation::Casida && !operator.closed;
+    // The lifted spin-rotation zero modes are no states: each pair is one complex amplitude.
+    let transitions = operator.o * operator.v
+        - if operator.closed || dense {
+            operator.rotations.len() / 2
+        } else {
+            0
+        };
+    if request.num_states > transitions {
+        return Err(invalid(format!(
+            "num_states={} exceeds the {transitions} occupied-to-empty spinor transitions of this \
+             basis",
+            request.num_states
+        )));
+    }
+    // Each state is a pair of real roots, `k` and `i k`.
+    let mut doubled = request.clone();
+    doubled.num_states = 2 * request.num_states;
+    let (solved, count) = if dense {
+        dense_casida(&operator, &doubled)?
+    } else {
+        super::roots(&operator, &doubled)?
+    };
+    let (m, o, v) = (operator.m, operator.o, operator.v);
+    let (co, cv) = (
+        operator.orbitals.columns(0, o),
+        operator.orbitals.columns(o, v),
+    );
+    let spinor = |matrices: [DMatrix<f64>; 3]| -> [DMatrix<C64>; 3] {
+        matrices.map(|r| {
+            let mut out = DMatrix::zeros(2 * m, 2 * m);
+            noncollinear::assemble_into(&mut out, &[r.map(|x| C64::new(x, 0.))], m);
+            co.adjoint() * out * cv
+        })
+    };
+    let dipoles = spinor(position_integrals(integrals, [0.; 3])?);
+    let gradients = spinor(gradient_integrals(integrals)?);
+    // `sum_ia w_ia X_ia +- conj(sum_ia w_ia Y_ia)`.
+    let moment =
+        |w: &[DMatrix<C64>; 3], x: &DMatrix<C64>, y: &DMatrix<C64>, sign: f64| -> [C64; 3] {
+            std::array::from_fn(|axis| {
+                let (wx, wy) = (
+                    w[axis].zip_fold(x, C64::new(0., 0.), |acc, a, b| acc + a * b),
+                    w[axis].zip_fold(y, C64::new(0., 0.), |acc, a, b| acc + a * b),
+                );
+                wx + wy.conj() * sign
+            })
+        };
+    let mut lowdin = DMatrix::zeros(2 * m, 2 * m);
+    noncollinear::assemble_into(&mut lowdin, &[integrals.lowdin.map(|x| C64::new(x, 0.))], m);
+    let mut spinors = Spinors {
+        transition_dipoles: vec![],
+        transition_velocities: vec![],
+        plus: vec![],
+        minus: vec![],
+        atomic_orbitals: lowdin * &operator.orbitals,
+    };
+    let mut out = Excitations {
+        approximation: request.approximation,
+        spin: Spin::Spinor,
+        coupling: request.coupling,
+        functional: reference.functional.clone(),
+        energies: vec![],
+        oscillator_strengths: vec![],
+        transition_dipoles: vec![],
+        transition_velocities: vec![],
+        velocity_oscillator_strengths: vec![],
+        plus: vec![],
+        minus: vec![],
+        transitions: vec![],
+        nto_weights: vec![],
+        one_center_hartree: None,
+        one_center_xc: None,
+        channels: vec![Channel {
+            occupied: o,
+            virtual_orbitals: v,
+            orbital_energies: operator.energies.clone(),
+            atomic_orbitals: DMatrix::zeros(0, 0),
+        }],
+        spin_squared: None,
+        reference_spin_squared: None,
+        requested: request.num_states,
+        added: 0,
+        residuals: vec![],
+        iterations: solved.iterations,
+        applications: solved.applications,
+        spinor: None,
+    };
+    // The states of the group of equal roots being read, `h`-orthonormal.
+    let mut group: Vec<(DMatrix<C64>, DMatrix<C64>)> = vec![];
+    let half = C64::new(0.5, 0.);
+    for j in 0..count {
+        let omega = solved.values[j];
+        let column =
+            |matrix: &DMatrix<f64>| -> Vec<f64> { matrix.column(j).iter().copied().collect() };
+        let (p, q) = (
+            operator.amplitudes(&column(&solved.plus)),
+            operator.amplitudes(&column(&solved.minus)),
+        );
+        // A group of equal roots, chained as `roots` completes them: a root of another value is
+        // already `h`-orthogonal to the group, so a wide group only costs projections.
+        if j == 0 || omega - solved.values[j - 1] >= super::DEGENERATE_ROOTS {
+            group.clear();
+        }
+        let (mut x, mut y) = ((&p + &q) * half, (&p - &q) * half);
+        for (gx, gy) in &group {
+            let c = gx.dotc(&x) - gy.dotc(&y).conj();
+            x -= gx * c;
+            y -= gy * c.conj();
+        }
+        let norm = x.norm_squared() - y.norm_squared();
+        // `h(s, s) = P . Q = 1` for a root; a partner (or a combination of the group's states)
+        // leaves nothing.
+        if norm < 1e-6 {
+            continue;
+        }
+        let scale = C64::new(norm.sqrt().recip(), 0.);
+        let (x, y) = (x * scale, y * scale);
+        let mu = moment(&dipoles, &x, &y, 1.);
+        let velocity = moment(&gradients, &x, &y, -1.);
+        let (plus, minus) = (&x + &y, &x - &y);
+        out.energies.push(omega);
+        out.oscillator_strengths
+            .push(2. / 3. * omega * mu.iter().map(|z| z.norm_sqr()).sum::<f64>());
+        out.velocity_oscillator_strengths
+            .push(2. / 3. * velocity.iter().map(|z| z.norm_sqr()).sum::<f64>() / omega);
+        let mut transitions: Vec<Transition> = (0..o)
+            .flat_map(|i| (0..v).map(move |a| (i, a)))
+            .map(|(i, a)| Transition {
+                channel: 0,
+                occupied: i,
+                virtual_orbital: o + a,
+                weight: (plus[(i, a)].conj() * minus[(i, a)]).re,
+            })
+            .collect();
+        properties::keep_dominant(&mut transitions);
+        out.transitions.push(transitions);
+        let (values, _) = eigen(&plus * plus.adjoint())?;
+        let total: f64 = values.iter().map(|w| w.max(0.)).sum();
+        out.nto_weights
+            .push(values.iter().rev().map(|w| w.max(0.) / total).collect());
+        out.residuals.push(solved.residuals[j]);
+        spinors.transition_dipoles.push(mu);
+        spinors.transition_velocities.push(velocity);
+        group.push((x, y));
+        spinors.plus.push(plus);
+        spinors.minus.push(minus);
+    }
+    if 2 * out.energies.len() != count {
+        return Err(mandacaru_math::Error::Kernel(format!(
+            "{count} real roots of the spinor response gave {} states, not {}: a root and its \
+             partner were not both found; tighten the tolerance",
+            out.energies.len(),
+            count / 2
+        )));
+    }
+    out.added = out.energies.len().saturating_sub(request.num_states);
+    out.spinor = Some(spinors);
+    Ok(out)
+}

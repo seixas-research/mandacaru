@@ -2,13 +2,9 @@
 //! stack on disk never takes more heap than the one over the stack in memory: a counting
 //! allocator measures the heap against the `Context` reservations. One test only: the counters
 //! are per thread, and a second test would make the baseline depend on the harness.
-use mandacaru_core::{
-    math::{
-        projection::{hermitian_density_tiles, ComplexProjector},
-        storage::{ComplexSamples, ComplexTiles, Precision, TILE},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{
+    projection::hermitian_density_tiles, projection::ComplexProjector, storage::ComplexSamples,
+    storage::ComplexTiles, storage::Precision, storage::TILE, Context, C64,
 };
 use nalgebra::DMatrix;
 use std::alloc::{GlobalAlloc, Layout, System};

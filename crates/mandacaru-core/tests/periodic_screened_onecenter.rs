@@ -9,18 +9,11 @@
 mod periodic_screened_onecenter_spinor_support;
 mod periodic_screened_onecenter_support;
 
-use mandacaru_core::{
-    math::angular,
-    paw::{
-        onecenter::Basis,
-        onecenter_hybrid::{Hybrid, HybridAtom},
-    },
-    periodic::{
-        screened_augmentation::OneCenter,
-        screened_onecenter::{harmonic_rotation, Species, Sphere, SphereModel},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{angular, Context, C64};
+use mandacaru_paw::{onecenter::Basis, onecenter_hybrid::Hybrid, onecenter_hybrid::HybridAtom};
+use mandacaru_periodic::{
+    screened_augmentation::OneCenter, screened_onecenter::harmonic_rotation,
+    screened_onecenter::Species, screened_onecenter::Sphere, screened_onecenter::SphereModel,
 };
 use periodic_screened_onecenter_spinor_support::remainder;
 use periodic_screened_onecenter_support::*;
@@ -137,7 +130,7 @@ fn the_restricted_and_spinor_terms_equal_the_older_evaluator_on_the_rotated_tens
     let (model, hybrid, n) = model_of(&ctx, "lda-sr", "Si");
     // Restricted: one matrix holding both spins.
     let total = density(n, 0.4, 2.0);
-    let mine = model.collinear(&ctx, &[total.clone()]).unwrap();
+    let mine = model.collinear(&ctx, std::slice::from_ref(&total)).unwrap();
     let theirs = hybrid.evaluate(&ctx, &[&slice(&total)]).unwrap();
     // The older evaluator returns the operator of the Hamiltonian (-fraction included).
     let from_theirs = Matrix::from_fn(n, n, |i, j| theirs.operators[0].as_slice()[i * n + j]);

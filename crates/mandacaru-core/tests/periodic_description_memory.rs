@@ -9,10 +9,8 @@
 mod periodic_gradient_crystals_support;
 mod periodic_response_support;
 
-use mandacaru_core::{
-    periodic::{description::Description, point_group::PointGroup, Crystal},
-    Context, Error,
-};
+use mandacaru_math::{Context, Error};
+use mandacaru_periodic::{description::Description, point_group::PointGroup, Crystal};
 use nalgebra::Matrix3;
 use periodic_response_support::Pair;
 use std::alloc::{GlobalAlloc, Layout, System};

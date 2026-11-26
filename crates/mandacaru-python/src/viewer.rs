@@ -2,7 +2,7 @@
 //! isosurface triangles, the enclosing level, the sampled cloud, the weights, shading, bonds,
 //! extent and camera path. Validated copies in, owned arrays out; no numerics here.
 use super::{array, error, layout};
-use mandacaru_core::math::{isosurface, viewer};
+use mandacaru_math::{isosurface, viewer};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 

@@ -1,7 +1,5 @@
-use mandacaru_core::{
-    quantum::{sparse::SparseMatrix, Basis, Operator, C64},
-    Context,
-};
+use mandacaru_algebra::{sparse::SparseMatrix, Basis, Operator};
+use mandacaru_math::{Context, C64};
 
 #[test]
 fn sparse_storage_counts_connected_rows_instead_of_pauli_terms() {
@@ -91,7 +89,7 @@ fn sparse_apply_of_a_complex64_state_accumulates_in_float64() {
 /// is the dense product.
 #[test]
 fn the_csr_view_transposes_conjugates_and_multiplies_like_the_dense_matrix() {
-    use mandacaru_core::math::csr::ComplexCsr;
+    use mandacaru_math::csr::ComplexCsr;
     let a = ComplexCsr {
         rows: 3,
         cols: 3,

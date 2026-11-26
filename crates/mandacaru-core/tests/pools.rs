@@ -1,7 +1,6 @@
-use mandacaru_core::{
-    quantum::{pools, Encoding, Operator, QuantumProblem, SolveOptions, C64},
-    Context,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{pools, QuantumProblem, SolveOptions};
 
 #[test]
 fn every_pool_is_antihermitian_and_conserving_pools_stay_in_the_physical_sector() {
@@ -10,7 +9,7 @@ fn every_pool_is_antihermitian_and_conserving_pools_stay_in_the_physical_sector(
         let encoding = Encoding::new(mapping, 6, [1, 1]).unwrap();
         for name in ["fermionic", "qeb", "ceo", "ceo-ovp"] {
             let pool = pools::build(&ctx, &encoding, name, true).unwrap();
-            let basis = mandacaru_core::quantum::Basis::new(&ctx, &encoding, true).unwrap();
+            let basis = mandacaru_algebra::Basis::new(&ctx, &encoding, true).unwrap();
             assert!(pool.screenable.iter().any(|v| *v));
             for generator in pool.operators {
                 basis.check_invariant(&generator.operator).unwrap();
@@ -34,7 +33,7 @@ fn qubit_generators_require_an_untapered_full_register() {
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
     let encoding = Encoding::new("jordan_wigner", 6, [1, 1]).unwrap();
     let pool = pools::build(&ctx, &encoding, "qubit", true).unwrap();
-    let basis = mandacaru_core::quantum::Basis::new(&ctx, &encoding, true).unwrap();
+    let basis = mandacaru_algebra::Basis::new(&ctx, &encoding, true).unwrap();
     assert!(pool
         .operators
         .iter()
@@ -60,7 +59,7 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
                 )
                 .unwrap();
         }
-        let sector = mandacaru_core::quantum::Basis::new(&ctx, &encoding, true).unwrap();
+        let sector = mandacaru_algebra::Basis::new(&ctx, &encoding, true).unwrap();
         assert!(pool
             .operators
             .iter()

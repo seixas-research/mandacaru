@@ -1,8 +1,8 @@
 //! Binding of the split-valence multiple-zeta construction of the PAW-LCAO
 //! basis. Arrays are copied in and returned owned; the numerics are in
-//! `mandacaru_core::basis::radial::zeta_values`.
+//! `mandacaru_basis::radial::zeta_values`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::basis::radial;
+use mandacaru_basis::radial;
 use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 

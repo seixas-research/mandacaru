@@ -1,16 +1,13 @@
 //! Bindings of the PAW dataset diagnostics. A record comes in the layout of a dataset file
-//! ([`super::paw_record`]); every check runs in `mandacaru_core::paw::diagnose`. A check that
+//! ([`super::paw_record`]); every check runs in `mandacaru_paw::diagnose`. A check that
 //! cannot be evaluated (a level or phase that is not finite) is returned as data
 //! (`unevaluated`), never as a pass.
-use super::{array, atom, copy, error, paw_record, Array, PyContext};
-use mandacaru_core::paw::diagnose::{
-    self,
-    reconstruct::reconstruct_ae,
-    reference::AeLogs,
-    scattering::log_derivative,
-    spectrum::{eigenvalues, extent, prepared},
-    view::{Key, Smooth},
-    Diagnosis,
+use super::{array, copy, error, paw_record, Array, PyContext};
+use mandacaru_paw::{
+    diagnose, diagnose::reconstruct::reconstruct_ae, diagnose::reference::AeLogs,
+    diagnose::scattering::log_derivative, diagnose::spectrum::eigenvalues,
+    diagnose::spectrum::extent, diagnose::spectrum::prepared, diagnose::view::Key,
+    diagnose::view::Smooth, diagnose::Diagnosis,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
@@ -110,8 +107,8 @@ fn paw_diagnose<'py>(
 /// references), `{l: [eps_0, eps_1, ...]}`.
 fn ghost_levels<'py>(
     py: Python<'py>,
-    ctx: &mandacaru_core::Context,
-    dataset: &mandacaru_core::paw::record::PawDataset,
+    ctx: &mandacaru_math::Context,
+    dataset: &mandacaru_paw::record::PawDataset,
 ) -> PyResult<Bound<'py, PyDict>> {
     Ok(ghost_levels_and_errors(py, ctx, dataset)?.0)
 }
@@ -120,11 +117,11 @@ fn ghost_levels<'py>(
 /// the lowest one lies from the channel's first reference energy.
 fn ghost_levels_and_errors<'py>(
     py: Python<'py>,
-    ctx: &mandacaru_core::Context,
-    dataset: &mandacaru_core::paw::record::PawDataset,
+    ctx: &mandacaru_math::Context,
+    dataset: &mandacaru_paw::record::PawDataset,
 ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
     let all = py
-        .detach(|| -> mandacaru_core::Result<Vec<(usize, Vec<f64>, f64)>> {
+        .detach(|| -> mandacaru_math::Result<Vec<(usize, Vec<f64>, f64)>> {
             let smooth = Smooth::scalar(ctx, dataset)?;
             smooth
                 .angular_momenta()
@@ -178,7 +175,7 @@ fn paw_ghost_levels<'py>(
 }
 
 fn smooth_of(
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     payload: &str,
     tables: &Bound<'_, PyDict>,
 ) -> PyResult<Smooth> {
@@ -231,36 +228,6 @@ fn paw_intruding_s_miss(
     Ok(diagnose::intruding::intruding_s_miss(&smooth))
 }
 
-/// The all-electron atom a dataset was built on, solved again from its record (element,
-/// functional, treatment, the recipe's grid and tolerances), in the dict of `Context.atom`.
-#[pyfunction]
-fn paw_reference_atom<'py>(
-    context: PyRef<'_, PyContext>,
-    py: Python<'py>,
-    payload: &str,
-    tables: &Bound<'py, PyDict>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let ctx = &context.inner;
-    let dataset = paw_record::import(ctx, payload, tables)?;
-    let solved = py
-        .detach(|| diagnose::reference::reference_atom(ctx, &dataset))
-        .map_err(error)?;
-    atom::describe(py, dataset.atomic_number as u8, &solved)
-}
-
-/// The radius of the box the spectrum of channel `l` is solved in: where the outermost occupied
-/// smooth wave has decayed to its floor.
-#[pyfunction]
-fn paw_spectrum_box(
-    context: PyRef<'_, PyContext>,
-    payload: &str,
-    tables: &Bound<'_, PyDict>,
-    l: usize,
-) -> PyResult<f64> {
-    let smooth = smooth_of(&context.inner, payload, tables)?;
-    extent(&smooth, channel_of(&smooth, l)?).map_err(error)
-}
-
 /// The smooth logarithmic derivative of channel `l` at each of `energies`; a channel without
 /// projectors sees the local potential alone and needs `r_cut`.
 #[pyfunction]
@@ -282,7 +249,7 @@ fn paw_log_derivatives<'py>(
             energies
                 .iter()
                 .map(|&energy| log_derivative(ctx, &smooth, l, channel, energy, r_cut))
-                .collect::<mandacaru_core::Result<Vec<f64>>>()
+                .collect::<mandacaru_math::Result<Vec<f64>>>()
         })
         .map_err(error)?;
     array(py, &[values.len()], values)
@@ -325,7 +292,7 @@ fn paw_quality<'py>(
     bond: Option<f64>,
     twin: Option<(String, Bound<'py, PyDict>)>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_core::paw::diagnose::quality;
+    use mandacaru_paw::diagnose::quality;
     let ctx = &context.inner;
     let dataset = paw_record::import(ctx, payload, tables)?;
     let other = match &twin {
@@ -333,11 +300,11 @@ fn paw_quality<'py>(
         None => None,
     };
     let (residuals, grids, working) = py
-        .detach(|| -> mandacaru_core::Result<_> {
+        .detach(|| -> mandacaru_math::Result<_> {
             let grids = quality::GATE_SPACINGS
                 .iter()
                 .map(|&h| Ok((h, quality::grid_residual(ctx, &dataset, h)?)))
-                .collect::<mandacaru_core::Result<Vec<_>>>()?;
+                .collect::<mandacaru_math::Result<Vec<_>>>()?;
             Ok((
                 quality::residual_kinetic(&dataset),
                 grids,
@@ -379,8 +346,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(paw_ghost_levels, m)?)?;
     m.add_function(wrap_pyfunction!(paw_projector_radii, m)?)?;
     m.add_function(wrap_pyfunction!(paw_intruding_s_miss, m)?)?;
-    m.add_function(wrap_pyfunction!(paw_spectrum_box, m)?)?;
-    m.add_function(wrap_pyfunction!(paw_reference_atom, m)?)?;
     m.add_function(wrap_pyfunction!(paw_log_derivatives, m)?)?;
     m.add_function(wrap_pyfunction!(paw_reconstruct, m)?)?;
     Ok(())

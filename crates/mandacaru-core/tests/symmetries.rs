@@ -4,15 +4,10 @@
 //! The pool generators that commute with the symmetries survive and act on the tapered register as
 //! they did on the full one, so at any parameters the tapered energy, gradient and (lifted)
 //! density matrices equal the untapered ones evaluated with the same generators.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{MolecularIntegrals, ScfOptions},
-    quantum::{
-        optimizer::{Method, Options},
-        Encoding, Operator, QuantumProblem, SolveOptions, C64,
-    },
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::{optimizer::Method, optimizer::Options, QuantumProblem, SolveOptions};
 
 /// `(hamiltonian, encoding)` of a molecule under `mapping`: H2 at 0.74 Angstrom (2 orbitals),
 /// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen
@@ -339,7 +334,7 @@ fn a_tapered_state_lifts_into_density_matrices_of_its_sector_and_a_wrong_size_is
     assert!(tapered
         .rdms(reference.state.complex128().unwrap(), false)
         .is_ok());
-    assert!(tapered.rdms(&vec![C64::default(); 3], false).is_err());
+    assert!(tapered.rdms(&[C64::default(); 3], false).is_err());
 }
 
 #[test]

@@ -95,8 +95,8 @@ class RealTime:
     momentum_residual : float or None
         Crystal: the largest anti-Hermitian part of the momentum matrix before it was
         Hermitized, relative to its largest element.
-    kernel : str or None
-        Crystal: ``"adiabatic"`` (the functional's own Hamiltonian), ``"hartree"`` (the
+    kernel : str
+        ``"adiabatic"`` (the functional's own Hamiltonian), ``"hartree"`` (the
         exchange-correlation potential frozen at the ground state: TD-Hartree, the RPA with local
         fields) or ``"independent"`` (the whole Hamiltonian frozen at the ground state).
     mesh : tuple of int or None

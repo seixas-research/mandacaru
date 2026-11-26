@@ -13,7 +13,8 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_support;
 
-use mandacaru_core::{periodic::stress_terms::stress, Error};
+use mandacaru_math::Error;
+use mandacaru_periodic::stress_terms::stress;
 use periodic_stress_support::{
     gates::{bites, gate, map, Tensor},
     oracle, Eps, World,
@@ -120,7 +121,7 @@ fn the_stress_is_the_derivative_of_the_frozen_energy() {
 #[test]
 fn what_is_not_differentiated_yet_raises_with_its_cause() {
     let w = World::new("lih", &[0], "pbe");
-    let refused = |edit: &dyn Fn(&mut mandacaru_core::periodic::gradient::Layout)| {
+    let refused = |edit: &dyn Fn(&mut mandacaru_periodic::gradient::Layout)| {
         w.with_layout(None, |l| edit(l), |setup, frozen| stress(setup, frozen))
     };
     for (what, edit) in [
@@ -130,7 +131,7 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
         ),
         (
             "float32",
-            Box::new(|l: &mut mandacaru_core::periodic::gradient::Layout| {
+            Box::new(|l: &mut mandacaru_periodic::gradient::Layout| {
                 l.request.single_precision = true
             }),
         ),
@@ -147,7 +148,7 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     }
     // A meta-GGA's stress is analytic (`periodic_stress_meta.rs`); its request with fields that
     // carry no v_tau is invalid, never a stress without the kinetic-density terms.
-    match refused(&|l: &mut mandacaru_core::periodic::gradient::Layout| set(l, "r2scan")) {
+    match refused(&|l: &mut mandacaru_periodic::gradient::Layout| set(l, "r2scan")) {
         Err(Error::Invalid(message)) => assert!(message.contains("v_tau"), "{message}"),
         other => panic!(
             "a meta-GGA without v_tau: expected Invalid, got {:?}",
@@ -156,7 +157,7 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     }
     // rVV10's stress is analytic (`periodic_stress_rvv10.rs`); its request with fields that carry
     // no kernel strain derivative is invalid, never a stress without the term.
-    match refused(&|l: &mut mandacaru_core::periodic::gradient::Layout| set(l, "pbe+rvv10")) {
+    match refused(&|l: &mut mandacaru_periodic::gradient::Layout| set(l, "pbe+rvv10")) {
         Err(Error::Invalid(message)) => assert!(message.contains("rVV10"), "{message}"),
         other => panic!(
             "rVV10 without its kernel strain: expected Invalid, got {:?}",
@@ -165,7 +166,7 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     }
     // Spin-polarized stress is analytic (`test_native_periodic_response.py` pins it); two spin
     // channels on an unpolarized crystal are an invalid request, never a silent stress.
-    match refused(&|l: &mut mandacaru_core::periodic::gradient::Layout| l.spins = 2) {
+    match refused(&|l: &mut mandacaru_periodic::gradient::Layout| l.spins = 2) {
         Err(Error::Invalid(message)) => assert!(message.contains("spin"), "{message}"),
         other => panic!(
             "a mismatched spin layout: expected Invalid, got {:?}",
@@ -174,6 +175,6 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     }
 }
 
-fn set(layout: &mut mandacaru_core::periodic::gradient::Layout, functional: &str) {
+fn set(layout: &mut mandacaru_periodic::gradient::Layout, functional: &str) {
     layout.request.functional = functional.to_string();
 }

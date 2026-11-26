@@ -2,10 +2,9 @@
 //! enumerable. Six qubits, one alpha and one beta electron in three orbitals; its fermionic pool
 //! with singles has eight operators, so `max_length = 2` gives exactly 73 sequences.
 #![allow(dead_code)]
-use mandacaru_core::{
-    quantum::{Encoding, Operator, QuantumProblem, C64},
-    Context,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::QuantumProblem;
 use std::collections::BTreeMap;
 
 pub const MODES: usize = 6;

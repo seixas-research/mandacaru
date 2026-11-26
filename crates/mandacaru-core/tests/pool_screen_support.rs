@@ -11,14 +11,11 @@
 //! a scatter into a gather (which sums in another order, so the restricted route must refuse
 //! there), and through the problem's own screen on one thread and on eight.
 
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{
-        amplitude::{inner_wide, inner_wide_rows},
-        Amplitude, Basis, Encoding, Operator, QuantumProblem, State, C64,
-    },
-    Context,
+use mandacaru_algebra::{
+    amplitude::inner_wide, amplitude::inner_wide_rows, Amplitude, Basis, Encoding, Operator, State,
 };
+use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_quantum::QuantumProblem;
 use num_complex::Complex32;
 
 fn xorshift(seed: &mut u64) -> u64 {

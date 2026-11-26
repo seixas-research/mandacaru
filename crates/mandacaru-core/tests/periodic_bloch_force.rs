@@ -12,25 +12,18 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
+use mandacaru_quantum::ModelProblem;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use mandacaru_core::{
-    molecular::{
-        double_factorized::Representation,
-        integrals::Eri,
-        response::{self, Options},
-        variational_gradient::{
-            closed_shell::{relax, ClosedShell},
-            cphf,
-            kernels::coulomb_exchange,
-        },
-        MolecularIntegrals, ScfOptions,
-    },
-    quantum::SolveOptions,
-    Context,
+use mandacaru_math::Context;
+use mandacaru_molecular::{
+    double_factorized::Representation, integrals::Eri, variational_gradient::closed_shell::relax,
+    variational_gradient::closed_shell::ClosedShell, variational_gradient::cphf,
+    variational_gradient::kernels::coulomb_exchange, MolecularIntegrals, ScfOptions,
 };
+use mandacaru_quantum::{response, response::Options, SolveOptions};
 use nalgebra::{DMatrix, DVector};
 use paw_supercell_support::{cells_of, hydrogen_chain_cell};
 use std::sync::Arc;

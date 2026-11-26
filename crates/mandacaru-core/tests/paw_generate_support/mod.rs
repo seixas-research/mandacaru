@@ -2,10 +2,10 @@
 //! and channels carry.
 #![allow(dead_code)]
 
-use mandacaru_core::paw::record::{PawDataset, SpinOrbit};
+use mandacaru_paw::{record::PawDataset, record::SpinOrbit};
 use std::collections::BTreeMap;
 
-fn flat(m: &mandacaru_core::paw::record::Array) -> Vec<f64> {
+fn flat(m: &mandacaru_paw::record::Array) -> Vec<f64> {
     m.data().to_vec()
 }
 

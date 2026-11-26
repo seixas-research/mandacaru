@@ -1,8 +1,6 @@
 //! cargo run -p mandacaru-core --example solve_crystal -- CRYSTAL.json [width_Ha]
-use mandacaru_core::{
-    periodic::{Crystal, Options},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_periodic::{Crystal, Options};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)

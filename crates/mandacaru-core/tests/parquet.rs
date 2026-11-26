@@ -1,5 +1,5 @@
 //! Parquet round trips, determinism, atomic writes and budgets, through the public API of
-//! `mandacaru_core::parquet`.
+//! `mandacaru_parquet`.
 //!
 //! Hostile input lives in `parquet_errors.rs`; foreign writers and the layout
 //! other readers rely on live in `parquet_interop.rs`.
@@ -9,11 +9,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mandacaru_core::parquet::{
-    self, format::FileMetaData, read_metadata, read_table, write_table, Codec, Column, ColumnKind,
-    Table, Utf8Column, WriteOptions, CREATED_BY,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{
+    self as parquet, format::FileMetaData, read_metadata, read_table, write_table, Codec, Column,
+    ColumnKind, Table, Utf8Column, WriteOptions, CREATED_BY,
 };
-use mandacaru_core::{Context, Error};
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -1205,7 +1205,7 @@ fn more_columns_than_the_cap_are_refused_by_writer_and_reader() {
     assert!(error.to_string().contains("at most 65536"), "{error}");
     assert!(!path.exists());
     // A footer that lists them is refused before anything is built.
-    use mandacaru_core::parquet::format::SchemaElement;
+    use mandacaru_parquet::format::SchemaElement;
     let mut schema = vec![SchemaElement::root(count).unwrap()];
     schema.extend((0..count).map(|c| SchemaElement::leaf(&format!("c{c}"), 5, false)));
     let meta = FileMetaData {

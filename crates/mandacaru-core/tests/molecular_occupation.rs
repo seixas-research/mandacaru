@@ -1,9 +1,11 @@
 //! Occupations of a molecular Kohn-Sham channel (`molecular::occupation`): Fermi-Dirac with one
 //! Fermi level per spin, exactly aufbau on a gapped molecule.
-use mandacaru_core::molecular::occupation::{
-    aufbau, density, entropy, fermi_dirac, is_integer, non_aufbau, weighted_density, DEFAULT_WIDTH,
+use mandacaru_math::C64;
+use mandacaru_molecular::{
+    occupation::aufbau, occupation::density, occupation::entropy, occupation::fermi_dirac,
+    occupation::is_integer, occupation::non_aufbau, occupation::weighted_density,
+    occupation::DEFAULT_WIDTH,
 };
-use mandacaru_core::quantum::C64;
 use nalgebra::DMatrix;
 
 #[test]

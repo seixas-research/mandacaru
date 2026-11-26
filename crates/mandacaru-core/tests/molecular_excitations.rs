@@ -14,18 +14,12 @@
 //! - V16(i): the Hartree kernel of the grid equals the Coulomb pair factors.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::{linalg::real_eigen, SpatialGrid},
-    molecular::{
-        excitations::{
-            excitations, reference_fock, Approximation, Coupling, Request, Response, Spin,
-            Unrestricted,
-        },
-        multipoles::position_integrals,
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{linalg::real_eigen, Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_molecular::{
+    excitations::excitations, excitations::reference_fock, excitations::Approximation,
+    excitations::Request, excitations::Response, excitations::Spin, excitations::Unrestricted,
+    multipoles::position_integrals, MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::{DMatrix, DVector};
 use paw_molecular_support::{analytic_shells, dataset, molecule, species, H2};
@@ -62,7 +56,7 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
 }
 /// H2 on the synthetic PAW species with the radial shells `shells` (`[0]` is two-level).
 fn paw_hydrogen(ctx: &Context, shells: &[usize]) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let species = species(ctx, &mut arrays);
     molecule(
         ctx,
@@ -122,7 +116,7 @@ fn check_symmetric_channel(
     spin: Spin,
     label: &str,
 ) {
-    let response = Response::new(integrals, state, spin, Coupling::Adiabatic).unwrap();
+    let response = Response::new(integrals, state, spin, Kernel::Adiabatic).unwrap();
     let (o, v) = (response.occupied(), response.virtual_orbitals());
     let c = response.orbitals();
     let y = trial(o * v, 0.731);
@@ -190,7 +184,7 @@ fn the_exchange_kernel_is_the_derivative_in_the_antisymmetric_channel() {
         for method in ["rhf", "lda"] {
             let state = reference(&integrals, method);
             let response =
-                Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+                Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
             let (o, v) = (response.occupied(), response.virtual_orbitals());
             let c = response.orbitals();
             let y = trial(o * v, 1.37);
@@ -235,10 +229,14 @@ fn the_exchange_kernel_is_the_derivative_in_the_antisymmetric_channel() {
 fn the_kernel_is_symmetric() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     let integrals = paw_hydrogen(&ctx, &[0, 1]);
-    for method in ["lda", "pbe", "rhf"] {
+    // `pbe+rvv10` carries the nonlocal kernel (`models::nonlocal`) in its singlet: a potential
+    // change that is not the derivative of a potential would break the symmetry. (Its effect on
+    // H2's bright root, 6e-3 eV, is below what a spectrum resolves; this is its response gate.)
+    // `r2scan+rvv10` carries it beside the meta-GGA kernel, through the same grid pipeline.
+    for method in ["lda", "pbe", "rhf", "pbe+rvv10", "r2scan+rvv10"] {
         let state = reference(&integrals, method);
         for spin in [Spin::Singlet, Spin::Triplet] {
-            let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+            let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
             let n = response.dimension();
             let block = DMatrix::from_columns(&[trial(n, 0.41), trial(n, 2.9)]);
             let k = response.symmetric_kernel(&block).unwrap();
@@ -261,7 +259,7 @@ fn davidson_roots_equal_the_dense_matrices() {
     for method in ["lda", "pbe", "rhf"] {
         let state = reference(&integrals, method);
         for spin in [Spin::Singlet, Spin::Triplet] {
-            let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+            let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
             let (sum, difference) = dense(&response);
             let (tda, _) = real_eigen((&sum + &difference) * 0.5).unwrap();
             let root = symmetric_root(&difference);
@@ -310,8 +308,7 @@ fn the_sum_rule_and_the_static_polarizability_hold_in_the_basis() {
     let integrals = paw_hydrogen(&ctx, &[0, 1]);
     for method in ["lda", "pbe", "rhf"] {
         let state = reference(&integrals, method);
-        let response =
-            Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+        let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
         let n = response.dimension();
         let (sum, difference) = dense(&response);
         let d = dipole_blocks(&integrals, &response);
@@ -329,7 +326,7 @@ fn the_sum_rule_and_the_static_polarizability_hold_in_the_basis() {
         .unwrap();
         let inverse = sum.clone().try_inverse().unwrap();
         for axis in 0..3 {
-            let weighted = |e: &mandacaru_core::molecular::excitations::Excitations| -> f64 {
+            let weighted = |e: &mandacaru_molecular::excitations::Excitations| -> f64 {
                 e.energies
                     .iter()
                     .zip(&e.transition_dipoles)
@@ -383,7 +380,7 @@ fn the_static_polarizability_is_the_finite_field_curvature() {
     for method in ["lda", "pbe", "rhf"] {
         let mut integrals = paw_hydrogen(&ctx, &[0, 1]);
         let state = reference(&integrals, method);
-        let n = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic)
+        let n = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic)
             .unwrap()
             .dimension();
         let casida = excitations(
@@ -430,18 +427,18 @@ fn the_independent_and_hartree_limits() {
     let state = reference(&integrals, "lda");
     // No kernel: the bare orbital-energy differences, A = A + B = A - B = diag.
     let independent =
-        Response::new(&integrals, &state, Spin::Singlet, Coupling::Independent).unwrap();
+        Response::new(&integrals, &state, Spin::Singlet, Kernel::Independent).unwrap();
     let mut gaps = independent.delta().to_vec();
     gaps.sort_by(f64::total_cmp);
     let mut r = request(3, Approximation::Casida, Spin::Singlet);
-    r.coupling = Coupling::Independent;
+    r.coupling = Kernel::Independent;
     let found = excitations(&integrals, &state, &r).unwrap();
     for (k, e) in found.energies.iter().enumerate() {
         assert!((e - gaps[k]).abs() < 1e-12);
     }
     // The Hartree kernel: no triplet coupling at all, and the singlet's equals four times the
     // Coulomb pair factors of the same grid (V16(i)).
-    let hartree = Response::new(&integrals, &state, Spin::Triplet, Coupling::Hartree).unwrap();
+    let hartree = Response::new(&integrals, &state, Spin::Triplet, Kernel::Hartree).unwrap();
     let n = hartree.dimension();
     let block = DMatrix::from_columns(&[trial(n, 0.9)]);
     assert_eq!(hartree.symmetric_kernel(&block).unwrap().amax(), 0.);
@@ -449,7 +446,7 @@ fn the_independent_and_hartree_limits() {
     // densities, so the two Coulomb routes agree to the factorization's tolerance.
     let ae = hydrogen(&ctx);
     let state = reference(&ae, "lda");
-    let singlet = Response::new(&ae, &state, Spin::Singlet, Coupling::Hartree).unwrap();
+    let singlet = Response::new(&ae, &state, Spin::Singlet, Kernel::Hartree).unwrap();
     let n = singlet.dimension();
     let block = DMatrix::from_columns(&[trial(n, 0.9)]);
     let grid = singlet.matrix(
@@ -505,7 +502,7 @@ fn a_two_level_system_has_the_closed_form_roots() {
     for method in ["lda", "pbe", "rhf"] {
         let state = reference(&integrals, method);
         for spin in [Spin::Singlet, Spin::Triplet] {
-            let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+            let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
             assert_eq!(response.dimension(), 1);
             let delta = response.delta()[0];
             let unit = DMatrix::from_element(1, 1, 1.);
@@ -686,13 +683,6 @@ fn unsupported_references_raise_by_name() {
     singlet.spin = Some(Spin::Singlet);
     let error = excitations(&integrals, &open, &singlet).err().unwrap();
     assert!(error.to_string().contains("spin-conserving"), "{error}");
-    for (name, word) in [("pbe+rvv10", "rVV10")] {
-        let state = reference(&integrals, name);
-        let error = excitations(&integrals, &state, &Request::new(1))
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains(word), "{name}: {error}");
-    }
     let state = reference(&integrals, "lda");
     let error = excitations(&integrals, &state, &Request::new(10_000))
         .err()
@@ -713,7 +703,7 @@ fn water_roots_on_the_library_datasets_match_dense_solves() {
         [-1.43, -0.05, -0.97],
     ];
     for (set, name) in [("lda-sr", "lda"), ("pbe-sr", "pbe")] {
-        let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+        let mut arrays = mandacaru_molecular::paw::Arrays::new();
         let oxygen = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, set, "O"));
         let hydrogen = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, set, "H"));
         let integrals = molecule(
@@ -731,7 +721,7 @@ fn water_roots_on_the_library_datasets_match_dense_solves() {
             .unwrap();
         assert!(state.converged);
         for spin in [Spin::Singlet, Spin::Triplet] {
-            let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+            let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
             let (sum, difference) = dense(&response);
             let (tda, _) = real_eigen((&sum + &difference) * 0.5).unwrap();
             let root = symmetric_root(&difference);
@@ -762,7 +752,7 @@ fn water_roots_on_the_library_datasets_match_dense_solves() {
 /// Water centered in a 12 Bohr cell on the shipped library set `set` (oxygen has a partial core
 /// and, like hydrogen, the relativistic exchange factor), with analytic s, p and d shells.
 fn library_water(ctx: &Context, set: &str) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let (o, h) = (dataset::read(ctx, set, "O"), dataset::read(ctx, set, "H"));
     assert!(
         o.relativistic_exchange && h.relativistic_exchange,
@@ -804,7 +794,7 @@ fn an_unstable_restricted_reference_raises_in_both_approximations() {
     // (the symmetry-broken unrestricted state), so the triplet roots are not excitations.
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let stretched = |d: f64| {
-        let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+        let mut arrays = mandacaru_molecular::paw::Arrays::new();
         let h = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, "lda-sr", "H"));
         molecule(
             &ctx,
@@ -858,7 +848,7 @@ fn the_one_center_dipole_has_the_far_field_coulomb_scale_and_sign() {
     // the hydrogen s function is <s|x|p_x> / R^2. The one-center L = 1 block carries a few
     // percent of the moment, so a wrong scale or sign of it would show here.
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let oxygen = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, "lda-sr", "O"));
     let hydrogen = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, "lda-sr", "H"));
     let r = 15.;
@@ -889,7 +879,8 @@ fn the_one_center_dipole_has_the_far_field_coulomb_scale_and_sign() {
 fn the_two_level_roots_follow_independently_computed_integrals() {
     // V6 with integrals built outside the response code: (ia|ia) from the Cholesky factors and the
     // XC kernel integrals from central differences of the engine's first derivatives.
-    use mandacaru_core::{math::storage::SampleBlocks, models::xc};
+    use mandacaru_math::storage::SampleBlocks;
+    use mandacaru_models::xc;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = hydrogen(&ctx);
     let state = reference(&integrals, "lda");
@@ -898,7 +889,7 @@ fn the_two_level_roots_follow_independently_computed_integrals() {
         integrals.grid.index.points(),
         integrals.grid.index.dv(),
     );
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     assert_eq!(
         (response.occupied(), response.virtual_orbitals(), m),
         (1, 1, 2)
@@ -930,7 +921,14 @@ fn the_two_level_roots_follow_independently_computed_integrals() {
         }
         let pair = (phi[0][k] * phi[1][k]).powi(2);
         let step = 1e-4 * rho;
-        let potential = |a: f64, b: f64| xc::partials("lda", [a, b, 0., 0., 0.]).unwrap().1[0];
+        let potential = |a: f64, b: f64| {
+            xc::partials(
+                mandacaru_models::Semilocal::parse("lda").unwrap(),
+                [a, b, 0., 0., 0.],
+            )
+            .unwrap()
+            .1[0]
+        };
         let same = (potential(rho + step, rho) - potential(rho - step, rho)) / (2. * step);
         let other = (potential(rho, rho + step) - potential(rho, rho - step)) / (2. * step);
         singlet_xc += pair * (same + other) * dv;
@@ -989,7 +987,7 @@ fn the_all_electron_screened_hybrid_kernel_is_the_derivative_in_both_channels() 
     for spin in [Spin::Singlet, Spin::Triplet] {
         check_symmetric_channel(&integrals, &state, spin, &format!("HAO H2 hse06 {spin:?}"));
     }
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let unit = DMatrix::from_element(1, 1, 1.);
     let k = response.antisymmetric_kernel(&unit).unwrap()[(0, 0)];
     let c = response.orbitals();
@@ -1020,7 +1018,7 @@ fn the_velocity_form_follows_the_length_form_on_a_resolved_basis() {
         let state = integrals
             .kohn_sham("lda", particles, false, &options())
             .unwrap();
-        let n = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic)
+        let n = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic)
             .unwrap()
             .dimension();
         let casida = excitations(
@@ -1055,7 +1053,7 @@ fn the_velocity_form_follows_the_length_form_on_a_resolved_basis() {
 /// NH2 (a doublet with a nondegenerate singly occupied orbital) on the shipped library set `set`,
 /// with analytic s, p and d shells: 4 alpha and 3 beta valence electrons.
 fn library_amidogen(ctx: &Context, set: &str) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let nitrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, set, "N"));
     let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, set, "H"));
     molecule(
@@ -1080,7 +1078,7 @@ fn unrestricted_reference(
         integrals.kohn_sham(method, particles, true, &options())
     }
     .unwrap();
-    assert!(state.converged && state.method == "uhf");
+    assert!(state.converged && state.method == mandacaru_models::spin::SpinRep::Unrestricted);
     state
 }
 fn unrestricted_request(num_states: usize, approximation: Approximation) -> Request {
@@ -1105,7 +1103,7 @@ fn check_unrestricted_channel_with(
     label: &str,
     step: f64,
 ) {
-    let response = Unrestricted::new(integrals, state, Coupling::Adiabatic).unwrap();
+    let response = Unrestricted::new(integrals, state, Kernel::Adiabatic).unwrap();
     let n = response.dimension();
     let y = trial(n, 0.731);
     let blocks = response.matrices(y.as_slice());
@@ -1167,7 +1165,7 @@ fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
         check_unrestricted_channel(&integrals, &state, &format!("NH2 {method}"));
     }
     let state = unrestricted_reference(&integrals, "uhf", [4, 3]);
-    let response = Unrestricted::new(&integrals, &state, Coupling::Adiabatic).unwrap();
+    let response = Unrestricted::new(&integrals, &state, Kernel::Adiabatic).unwrap();
     let n = response.dimension();
     let y = trial(n, 1.37);
     let blocks = response.matrices(y.as_slice());
@@ -1216,10 +1214,17 @@ fn the_sphere_polarization_enters_the_kernel_of_a_polarized_reference() {
 #[test]
 fn an_all_electron_closed_shell_through_the_unrestricted_path_is_a_singlet_and_a_triplet() {
     // The fast V8 gate: H2 in HAO has one transition per spin, so the unrestricted path gives
-    // exactly the singlet and the triplet, with <S^2> 0 and 2.
+    // exactly the singlet and the triplet, with <S^2> 0 and 2. `pbe+rvv10` carries the nonlocal
+    // kernel on the total-density change: `dn_up + dn_dn` here, `2 dn` and zero restricted.
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let integrals = hydrogen(&ctx);
-    for (method, restricted) in [("lda", "lda"), ("uhf", "rhf")] {
+    // `r2scan+rvv10` the same beside the meta-GGA kernel.
+    for (method, restricted) in [
+        ("lda", "lda"),
+        ("uhf", "rhf"),
+        ("pbe+rvv10", "pbe+rvv10"),
+        ("r2scan+rvv10", "r2scan+rvv10"),
+    ] {
         let open = unrestricted_reference(&integrals, method, [1, 1]);
         let closed = reference(&integrals, restricted);
         for approximation in [Approximation::TammDancoff, Approximation::Casida] {
@@ -1282,7 +1287,7 @@ fn a_rounding_sized_negative_total_gradient_contraction_is_zero_and_a_real_one_r
     // `suu + 2 sud + sdd` cancels to rounding where the spin gradients are opposite. The point is
     // the H2 midpoint of the triplet trial density that raised "must be nonnegative"
     // (sigma = -1.65e-24 against suu + sdd = 2.6e-8, half an ulp of the sum).
-    use mandacaru_core::models::xc;
+    use mandacaru_models::xc;
     let (suu, sud, sdd) = (
         1.3044386476184982e-8,
         -1.3044386475288054e-8,
@@ -1300,8 +1305,18 @@ fn a_rounding_sized_negative_total_gradient_contraction_is_zero_and_a_real_one_r
             0.05,
         ]
     };
-    let (energy, partials) = xc::point_partials("r2scan", point(sud), false).unwrap();
-    let (zero, _) = xc::point_partials("r2scan", point(-0.5 * (suu + sdd)), false).unwrap();
+    let (energy, partials) = xc::point_partials(
+        mandacaru_models::Semilocal::parse("r2scan").unwrap(),
+        point(sud),
+        false,
+    )
+    .unwrap();
+    let (zero, _) = xc::point_partials(
+        mandacaru_models::Semilocal::parse("r2scan").unwrap(),
+        point(-0.5 * (suu + sdd)),
+        false,
+    )
+    .unwrap();
     assert!(energy.is_finite() && partials.iter().all(|v| v.is_finite()));
     assert!(
         (energy - zero).abs() < 1e-12 * zero.abs(),
@@ -1311,10 +1326,13 @@ fn a_rounding_sized_negative_total_gradient_contraction_is_zero_and_a_real_one_r
     let (_, _, hessian) = xc::point_hessian_meta(point(sud)).unwrap();
     assert!(hessian.iter().flatten().all(|v| v.is_finite()));
     // A contraction that is negative by more than rounding is not a gradient field.
-    let error = xc::point_partials("r2scan", point(-0.6 * (suu + sdd)), false)
-        .err()
-        .expect("a genuinely negative contraction must raise")
-        .to_string();
+    let error = xc::point_partials(
+        mandacaru_models::Semilocal::parse("r2scan").unwrap(),
+        point(-0.6 * (suu + sdd)),
+        false,
+    )
+    .expect_err("a genuinely negative contraction must raise")
+    .to_string();
     assert!(error.contains("must be nonnegative"), "{error}");
 }
 
@@ -1327,7 +1345,7 @@ fn meta_gga_roots_satisfy_the_dense_and_sum_rule_identities() {
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = paw_hydrogen(&ctx, &[0, 1]);
     let state = reference(&integrals, "r2scan");
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let n = response.dimension();
     let (sum, difference) = dense(&response);
     let delta = DMatrix::from_diagonal(&DVector::from_column_slice(response.delta()));
@@ -1373,7 +1391,7 @@ fn meta_gga_roots_satisfy_the_dense_and_sum_rule_identities() {
 /// kernel (about U n_d) sat below the 1e-8 guards and, in the finite-difference test, under the
 /// Hartree and xc kernels by ten orders of magnitude (2026-11-12).
 fn copper_hydride(ctx: &Context, hubbard: Option<(&str, f64, f64)>) -> (MolecularIntegrals, usize) {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let copper = dataset::read(ctx, "lda-sr", "Cu");
     let electrons = copper.valence_charge.round() as usize + 1;
     let copper = dataset::species(ctx, &mut arrays, &copper);
@@ -1408,7 +1426,7 @@ fn hubbard_share(
     state: &MeanField,
     spin: Spin,
 ) -> f64 {
-    let response = Response::new(with, state, spin, Coupling::Adiabatic).unwrap();
+    let response = Response::new(with, state, spin, Kernel::Adiabatic).unwrap();
     let (o, v) = (response.occupied(), response.virtual_orbitals());
     let c = response.orbitals();
     let y = response.matrix(trial(o * v, 0.731).as_slice());
@@ -1436,7 +1454,7 @@ fn unrestricted_hubbard_share(
     plain: &MolecularIntegrals,
     state: &MeanField,
 ) -> f64 {
-    let response = Unrestricted::new(with, state, Coupling::Adiabatic).unwrap();
+    let response = Unrestricted::new(with, state, Kernel::Adiabatic).unwrap();
     let blocks = response.matrices(trial(response.dimension(), 0.731).as_slice());
     let changes: Vec<DMatrix<C64>> = (0..2)
         .map(|s| {
@@ -1526,7 +1544,7 @@ fn the_hubbard_kernel_has_the_dudarev_antisymmetric_channel() {
         .unwrap()
         .clone();
     for spin in [Spin::Singlet, Spin::Triplet] {
-        let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+        let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
         let (o, v) = (response.occupied(), response.virtual_orbitals());
         let c = response.orbitals();
         let y = trial(o * v, 0.53);
@@ -1566,7 +1584,7 @@ fn hubbard_roots_satisfy_the_dense_and_sum_rule_identities() {
         .kohn_sham("lda", [electrons / 2, electrons / 2], false, &options())
         .unwrap();
     assert!(state.converged);
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let n = response.dimension();
     let (sum, difference) = dense(&response);
     let delta = DMatrix::from_diagonal(&DVector::from_column_slice(response.delta()));
@@ -1708,188 +1726,6 @@ fn the_transition_density_field_carries_the_transition_dipole_and_the_strength()
         .transition_field(&hydrogen, 0, None, &hydrogen.grid)
         .unwrap();
     assert!(field.augmentation_charge == 0. && field.augmentation_dipole == [0.; 3]);
-}
-
-/// The one-center exchange-correlation sphere along `(up, down)` by brute force on the radial
-/// knots times a Gauss-Legendre angular rule, with the moved spin densities and their gradients
-/// from the waves' slopes and the harmonics' Cartesian gradients (no multipole reduction):
-/// `(pointwise, difference)`, the second variation `dv^T H dv + sum e_st d2 sigma_st` of the
-/// point kernel at every node, and the second difference of the energy `E[n^1] - E[n~^1]` in the
-/// step (Richardson of `h` and `h / 2`).
-fn brute_force_second_change(
-    sphere: &mandacaru_core::paw::molecular::XcSphere,
-    functional: &str,
-    up: &DMatrix<f64>,
-    down: &DMatrix<f64>,
-) -> (f64, f64) {
-    use mandacaru_core::math::{angular, radial};
-    let rule = mandacaru_core::paw::pair_tables::angular_rule(16, 32).unwrap();
-    let p = sphere.harmonics.len();
-    // At each node: the reference spin densities and gradients, and the changes per unit step.
-    let node = |side: usize,
-                k: usize,
-                u: &[f64; 3]|
-     -> ([f64; 2], [[f64; 3]; 2], [f64; 2], [[f64; 3]; 2]) {
-        let (waves, slopes) = (&sphere.waves[side], &sphere.wave_slopes[side]);
-        let r = sphere.r[k];
-        let x = u.map(|c| c * r);
-        let y: Vec<f64> = sphere
-            .harmonics
-            .iter()
-            .map(|&(l, m)| angular::cartesian(l, m, *u))
-            .collect();
-        let dy: Vec<[f64; 3]> = sphere
-            .harmonics
-            .iter()
-            .map(|&(l, m)| angular::cartesian_gradient(l, m, x))
-            .collect();
-        let rho = sphere.density[side][k];
-        let n0 = [0.5 * rho; 2];
-        let g0 = [u.map(|c| 0.5 * sphere.slope[side][k] * c); 2];
-        let mut dn = [0.; 2];
-        let mut dg = [[0.; 3]; 2];
-        for (s, d) in [up, down].into_iter().enumerate() {
-            for a in 0..p {
-                for b in 0..p {
-                    let c = d[(a, b)];
-                    if c == 0. {
-                        continue;
-                    }
-                    let pair = waves[a][k] * waves[b][k];
-                    let radial = slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k];
-                    dn[s] += c * pair * y[a] * y[b];
-                    for i in 0..3 {
-                        dg[s][i] += c
-                            * (radial * y[a] * y[b] * u[i]
-                                + pair * (y[a] * dy[b][i] + y[b] * dy[a][i]));
-                    }
-                }
-            }
-        }
-        (n0, g0, dn, dg)
-    };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let mut pointwise = 0.;
-    for (side, sign) in [(0, 1.), (1, -1.)] {
-        let shell: Vec<f64> = (0..sphere.r.len())
-            .map(|k| {
-                if sphere.density[side][k] < 1e-10 {
-                    return 0.;
-                }
-                let r = sphere.r[k];
-                r * r
-                    * rule
-                        .iter()
-                        .map(|(u, w)| {
-                            let (n0, g0, dn, dg) = node(side, k, u);
-                            let (_, first, second) = mandacaru_core::models::xc::point_hessian(
-                                functional,
-                                [
-                                    n0[0],
-                                    n0[1],
-                                    dot(g0[0], g0[0]),
-                                    dot(g0[0], g0[1]),
-                                    dot(g0[1], g0[1]),
-                                ],
-                                sphere.relativistic,
-                            )
-                            .unwrap();
-                            let dv = [
-                                dn[0],
-                                dn[1],
-                                2. * dot(g0[0], dg[0]),
-                                dot(g0[0], dg[1]) + dot(dg[0], g0[1]),
-                                2. * dot(g0[1], dg[1]),
-                            ];
-                            let quadratic: f64 = (0..5)
-                                .map(|i| (0..5).map(|j| dv[i] * second[i][j] * dv[j]).sum::<f64>())
-                                .sum();
-                            let curvature = 2.
-                                * (first[2] * dot(dg[0], dg[0])
-                                    + first[3] * dot(dg[0], dg[1])
-                                    + first[4] * dot(dg[1], dg[1]));
-                            w * (quadratic + curvature)
-                        })
-                        .sum::<f64>()
-            })
-            .collect();
-        pointwise += sign * radial::integrate(&sphere.r, &shell).unwrap();
-    }
-    let energy = |step: f64| -> f64 {
-        let mut total = 0.;
-        for (side, sign) in [(0, 1.), (1, -1.)] {
-            let (waves, slopes) = (&sphere.waves[side], &sphere.wave_slopes[side]);
-            let shell: Vec<f64> = (0..sphere.r.len())
-                .map(|k| {
-                    let (r, rho) = (sphere.r[k], sphere.density[side][k]);
-                    if rho < 1e-10 {
-                        return 0.;
-                    }
-                    let shell: f64 = rule
-                        .iter()
-                        .map(|(u, w)| {
-                            let x = u.map(|c| c * r);
-                            let y: Vec<f64> = sphere
-                                .harmonics
-                                .iter()
-                                .map(|&(l, m)| angular::cartesian(l, m, *u))
-                                .collect();
-                            let dy: Vec<[f64; 3]> = sphere
-                                .harmonics
-                                .iter()
-                                .map(|&(l, m)| angular::cartesian_gradient(l, m, x))
-                                .collect();
-                            let mut n = [0.5 * rho; 2];
-                            let mut g = [u.map(|c| 0.5 * sphere.slope[side][k] * c); 2];
-                            for (s, d) in [up, down].into_iter().enumerate() {
-                                for a in 0..p {
-                                    for b in 0..p {
-                                        let c = step * d[(a, b)];
-                                        if c == 0. {
-                                            continue;
-                                        }
-                                        let pair = waves[a][k] * waves[b][k];
-                                        let radial =
-                                            slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k];
-                                        n[s] += c * pair * y[a] * y[b];
-                                        for i in 0..3 {
-                                            g[s][i] += c
-                                                * (radial * y[a] * y[b] * u[i]
-                                                    + pair * (y[a] * dy[b][i] + y[b] * dy[a][i]));
-                                        }
-                                    }
-                                }
-                            }
-                            let dot =
-                                |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                            let (e, _) = mandacaru_core::models::xc::point_partials(
-                                functional,
-                                [
-                                    n[0],
-                                    n[1],
-                                    dot(g[0], g[0]),
-                                    dot(g[0], g[1]),
-                                    dot(g[1], g[1]),
-                                    0.,
-                                    0.,
-                                ],
-                                sphere.relativistic,
-                            )
-                            .unwrap();
-                            w * e
-                        })
-                        .sum();
-                    r * r * shell
-                })
-                .collect();
-            total += sign * radial::integrate(&sphere.r, &shell).unwrap();
-        }
-        total
-    };
-    let center = energy(0.);
-    let second = |h: f64| (energy(h) - 2. * center + energy(-h)) / (h * h);
-    let h = 8e-3;
-    (pointwise, (4. * second(h / 2.) - second(h)) / 3.)
 }
 
 /// V13, the one-electron limit (T4): with one electron CIS is full configuration interaction and

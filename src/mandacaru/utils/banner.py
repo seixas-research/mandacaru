@@ -122,7 +122,7 @@ def lines() -> list[str]:
         "",
         "Dependencies:",
     ]
-    deps = ["ase", "numpy", "scipy", "matplotlib", "qiskit"]
+    deps = ["ase", "numpy", "matplotlib", "qiskit"]
     for i, name in enumerate(deps):
         version, directory = _dep(name)
         branch = "└──" if i == len(deps) - 1 else "├──"

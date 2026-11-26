@@ -1,4 +1,4 @@
-use mandacaru_core::{math::autodiff::Tape, Context};
+use mandacaru_math::{autodiff::Tape, Context};
 use nalgebra::DMatrix;
 
 fn model(

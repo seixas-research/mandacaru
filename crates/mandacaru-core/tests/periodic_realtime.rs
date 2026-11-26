@@ -23,22 +23,14 @@ mod setup_shells_support;
 mod wannier_downfold_support;
 
 use berry_support::*;
-use mandacaru_core::{
-    math::{linalg::eigen, propagator::Channel},
-    models::time_spectrum::{dielectric_function, Window},
-    periodic::{
-        bloch_mesh::MeshIndex,
-        optics::{
-            momentum::transitions,
-            realtime::{
-                prepare, propagate, propagate_axes, Field, Formulation, Kernel, Prepared, Request,
-            },
-        },
-        setup::parse::{create_setup, AtomSpec, SetupInput},
-        solver::Options,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{linalg::eigen, propagator::Channel, Context, C64};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window};
+use mandacaru_periodic::{
+    bloch_mesh::MeshIndex, optics::momentum::transitions, optics::realtime::prepare,
+    optics::realtime::propagate, optics::realtime::propagate_axes, optics::realtime::Field,
+    optics::realtime::Formulation, optics::realtime::Prepared, optics::realtime::Request,
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput, solver::Options,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::sync::Arc;
@@ -121,11 +113,11 @@ fn a_frozen_hamiltonian_gives_the_exact_spectral_current() {
 
 /// `j(A_0) - j(-A_0)` over 2: the odd, linear-limit part of the corrected current along `e`.
 fn odd_current(
-    sampler: &mandacaru_core::periodic::bloch_mesh::Sampler<'_>,
+    sampler: &mandacaru_periodic::bloch_mesh::Sampler<'_>,
     request: &Request,
 ) -> (
     Vec<f64>,
-    mandacaru_core::periodic::optics::realtime::CrystalRealTime,
+    mandacaru_periodic::optics::realtime::CrystalRealTime,
 ) {
     let plus = propagate(sampler, request).unwrap();
     let mut minus = request.clone();
@@ -341,9 +333,7 @@ fn the_meta_gga_current_does_not_depend_on_the_layout() {
 }
 
 /// Silicon (fcc, 10.26 Bohr) solved on a Gamma-centered 2^3 mesh reduced by its symmetry.
-fn symmetric_silicon(
-    ctx: &Context,
-) -> (Arc<mandacaru_core::periodic::setup::PeriodicSetup>, Solved) {
+fn symmetric_silicon(ctx: &Context) -> (Arc<mandacaru_periodic::setup::PeriodicSetup>, Solved) {
     let a = 10.26 / 2.;
     let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-sr", "Si"))];
     let input = SetupInput {
@@ -1119,4 +1109,3 @@ fn the_band_sum_tensor_is_symmetric_on_a_skew_cell() {
     assert!(x[1].abs() > 1e-4 * x[0], "{x:?}");
     assert!((x[1] - y[0]).abs() < 1e-12 * x[0], "{x:?} {y:?}");
 }
-

@@ -3,19 +3,15 @@
 //!
 //! The Givens rotations of every basis pin the generator order and phase, through the energy of
 //! the measured circuits against the commuting-group measurement of the same Hamiltonian.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{transform::Model, MolecularIntegrals},
-    quantum::{
-        execution::{CircuitExecution, Request, Response},
-        factorized_measurement::{
-            basis_rotation, diagonal_observable, givens_decomposition, givens_generator,
-            FactorizedMeasurement,
-        },
-        solver::Execution,
-        Basis, Operator, QuantumProblem, Space, C64,
-    },
-    Context, Geometry, LengthUnit,
+use mandacaru_algebra::{Basis, Operator};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::{transform::Model, MolecularIntegrals};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    execution::CircuitExecution, execution::Request, execution::Response,
+    factorized_measurement::basis_rotation, factorized_measurement::diagonal_observable,
+    factorized_measurement::givens_decomposition, factorized_measurement::givens_generator,
+    factorized_measurement::FactorizedMeasurement, solver::Execution, QuantumProblem, Space,
 };
 use std::collections::BTreeMap;
 
@@ -122,7 +118,7 @@ fn rotations_and_signs_rebuild_each_orthogonal_orbital_rotation() {
                 g[(p, p + 1)] = s;
                 g[(p + 1, p)] = -s;
                 g[(p + 1, p + 1)] = c;
-                rebuilt = rebuilt * g;
+                rebuilt *= g;
             }
             rebuilt *= nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_vec(signs));
             assert!(
@@ -229,7 +225,7 @@ fn device<'a>(
     ctx: &'a Context,
     problem: &'a QuantumProblem,
     asked: &'a Asked,
-) -> impl FnMut(&[Request]) -> mandacaru_core::Result<Response> + 'a {
+) -> impl FnMut(&[Request]) -> mandacaru_math::Result<Response> + 'a {
     let n = problem.hamiltonian.n;
     move |requests: &[Request]| {
         asked.calls.set(asked.calls.get() + 1);
@@ -491,15 +487,14 @@ fn a_cholesky_vector_is_decomposed_and_double_factorized_to_rounding() {
             .abs()
             .max()
     };
-    let (values, vectors) =
-        mandacaru_core::math::linalg::checked_symmetric(matrix.clone()).unwrap();
+    let (values, vectors) = mandacaru_math::linalg::checked_symmetric(matrix.clone()).unwrap();
     let error = residual(&values, &vectors);
     assert!(error < 1e-15, "{error:.3e}");
     // And the factorization itself: this leaf as the one Cholesky vector of a model, whose
     // double factorization must rebuild the tensor <pq|rs> = L_pr L_qs.
     let factors: Vec<f64> = (0..n * n).map(|k| matrix[(k / n, k % n)]).collect();
     let h = vec![0.; n * n];
-    let data = mandacaru_core::quantum::factorization::spatial_double_factorization(
+    let data = mandacaru_quantum::factorization::spatial_double_factorization(
         &h,
         n,
         None,

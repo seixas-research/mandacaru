@@ -4,7 +4,7 @@
 //! whose vectors are orthonormal but whose residual is far from rounding, most
 //! often on degenerate or clustered spectra. Both solvers check their result
 //! and fall back to Jacobi rotations; these cases fail without that check.
-use mandacaru_core::math::linalg::{eigen, real_eigen};
+use mandacaru_math::{linalg::eigen, linalg::real_eigen};
 use nalgebra::{linalg::SymmetricEigen, DMatrix};
 use num_complex::Complex64 as C64;
 

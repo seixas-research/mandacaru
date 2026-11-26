@@ -1,9 +1,7 @@
 //! Invalid native periodic requests must be refused before dataset indexing or setup.
-use mandacaru_core::{
-    paw::record::PawDataset,
-    periodic::setup::{create_setup, parse_input_json},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_periodic::{setup::create_setup, setup::parse_input_json};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
@@ -43,7 +41,7 @@ fn native_hubbard_setup_keeps_its_table_in_saved_crystal() {
         std::process::id()
     ));
     crystal.save(file.to_str().unwrap()).unwrap();
-    let loaded = mandacaru_core::periodic::Crystal::load(&ctx, file.to_str().unwrap()).unwrap();
+    let loaded = mandacaru_periodic::Crystal::load(&ctx, file.to_str().unwrap()).unwrap();
     std::fs::remove_file(file).unwrap();
     assert_eq!(loaded.hubbard.unwrap().to_json(), expected);
 }
@@ -319,26 +317,26 @@ fn semicore_shells_match_the_existing_basis_and_share_species_data() {
         .iter()
         .map(|&i| setup.datasets[i].clone())
         .collect();
-    let stored = mandacaru_core::periodic::setup::blocks::store_multipole_blocks(
+    let stored = mandacaru_periodic::setup::blocks::store_multipole_blocks(
         &ctx,
         &operators.blocks,
         setup.projectors.len(),
     )
     .unwrap();
-    let rebuilt_ops = mandacaru_core::periodic::setup::blocks::raw_operators(
+    let rebuilt_ops = mandacaru_periodic::setup::blocks::raw_operators(
         &setup.projectors,
         &atom_datasets,
         &setup.channels,
     )
     .unwrap();
-    let rebuilt = mandacaru_core::periodic::setup::blocks::store_multipole_blocks(
+    let rebuilt = mandacaru_periodic::setup::blocks::store_multipole_blocks(
         &ctx,
         &rebuilt_ops.blocks,
         setup.projectors.len(),
     )
     .unwrap();
     assert_eq!(stored.as_slice(), rebuilt.as_slice());
-    assert!(mandacaru_core::periodic::setup::blocks::operators(
+    assert!(mandacaru_periodic::setup::blocks::operators(
         &setup.projectors,
         &setup.datasets,
         &setup.channels,
@@ -409,13 +407,13 @@ fn operators_use_each_atoms_species_even_when_dataset_order_differs() {
         .iter()
         .map(|&s| setup.datasets[s].clone())
         .collect();
-    let operators = mandacaru_core::periodic::setup::blocks::operators(
+    let operators = mandacaru_periodic::setup::blocks::operators(
         &setup.projectors,
         &atom_datasets,
         &setup.channels,
     )
     .unwrap();
-    let raw = mandacaru_core::periodic::setup::blocks::raw_operators(
+    let raw = mandacaru_periodic::setup::blocks::raw_operators(
         &setup.projectors,
         &atom_datasets,
         &setup.channels,
@@ -434,7 +432,7 @@ fn operators_use_each_atoms_species_even_when_dataset_order_differs() {
         assert!(expected_d.abs() > 1e-10 && expected_q.abs() > 1e-10);
         assert!((operators.ion_operator[(index, index)].re - expected_d).abs() < 1e-12);
         assert!((operators.augmentation[(index, index)].re - expected_q).abs() < 1e-12);
-        let (d, q) = mandacaru_core::paw::basis_blocks::projector_basis_transform(
+        let (d, q) = mandacaru_paw::basis_blocks::projector_basis_transform(
             channel.vanderbilt.data(),
             channel.coupling.data(),
             channel.overlap_correction.data(),
@@ -700,7 +698,7 @@ fn mixed_channel_moments_match_the_existing_silicon_builder() {
     let images = [[0., 0., 0.]];
     let phases = [num_complex::Complex64::new(1., 0.)];
     let spline = projector.radial.spline(0).unwrap();
-    let call = mandacaru_core::kernels::ShellImages {
+    let call = mandacaru_math::kernels::ShellImages {
         xyz: [&x, &zero, &zero],
         center: projector.center,
         images: &images,
@@ -711,17 +709,17 @@ fn mixed_channel_moments_match_the_existing_silicon_builder() {
         derivative: -1,
     };
     let mut sample = [num_complex::Complex64::new(0., 0.)];
-    mandacaru_core::kernels::bloch_shell(&ctx, &call, &[0], 1, &mut sample).unwrap();
+    mandacaru_math::kernels::bloch_shell(&ctx, &call, &[0], 1, &mut sample).unwrap();
     let expected =
         ds.channels[&0].raw_projectors[0].as_slice()[100] / (4. * std::f64::consts::PI).sqrt();
     assert!((sample[0].re - expected).abs() < 1e-10);
-    let operators = mandacaru_core::periodic::setup::blocks::operators(
+    let operators = mandacaru_periodic::setup::blocks::operators(
         &setup.projectors,
         &setup.datasets,
         &setup.channels,
     )
     .unwrap();
-    let raw = mandacaru_core::periodic::setup::blocks::raw_operators(
+    let raw = mandacaru_periodic::setup::blocks::raw_operators(
         &setup.projectors,
         &setup.datasets,
         &setup.channels,
@@ -730,7 +728,7 @@ fn mixed_channel_moments_match_the_existing_silicon_builder() {
     for l in [0u32, 1] {
         let channel = &setup.datasets[0].channels[&l];
         let n = channel.projectors.len();
-        let (d, q) = mandacaru_core::paw::basis_blocks::projector_basis_transform(
+        let (d, q) = mandacaru_paw::basis_blocks::projector_basis_transform(
             channel.vanderbilt.data(),
             channel.coupling.data(),
             channel.overlap_correction.data(),

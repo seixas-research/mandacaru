@@ -1,12 +1,10 @@
 //! Berry-phase bindings of a converged crystal: owned arrays out, Python detached for the work.
-//! No numerics here; `mandacaru_core::periodic::berry` computes every value (atomic units).
+//! No numerics here; `mandacaru_periodic::berry` computes every value (atomic units).
 use super::{array, error, periodic::PyPeriodicResult};
-use mandacaru_core::{
-    periodic::{
-        berry::{curvature, flow, hall, parity, perturbation, polarization, strings, Bands},
-        bloch_mesh::Sampler,
-    },
-    units::{from_user, Quantity},
+use mandacaru_math::{units::from_user, units::Quantity};
+use mandacaru_periodic::{
+    berry::curvature, berry::flow, berry::hall, berry::parity, berry::perturbation,
+    berry::polarization, berry::strings, berry::Bands, bloch_mesh::Sampler,
 };
 use pyo3::{prelude::*, types::PyDict};
 
@@ -29,7 +27,7 @@ pub(crate) fn berry_phase<'py>(
             strings::berry_phase(&sampler, direction, size, bands(range))
         })
         .map_err(error)?;
-    let [t0, t1] = mandacaru_core::periodic::berry::transverse_axes(direction).map_err(error)?;
+    let [t0, t1] = mandacaru_periodic::berry::transverse_axes(direction).map_err(error)?;
     let (n0, n1) = (size[t0], size[t1]);
     let channels = set.phases.len();
     let out = PyDict::new(py);
@@ -86,7 +84,7 @@ pub(crate) fn berry_curvature<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
     let (crystal, state) = (&*result.crystal, &*result.inner);
-    let [a, b] = mandacaru_core::periodic::berry::plane_axes(normal).map_err(error)?;
+    let [a, b] = mandacaru_periodic::berry::plane_axes(normal).map_err(error)?;
     let plane = py
         .detach(|| {
             let sampler = Sampler::new(crystal, state, &setup)?;
@@ -198,13 +196,13 @@ pub(crate) fn anomalous_hall<'py>(
 
 pub(crate) fn hall_dict<'py>(
     py: Python<'py>,
-    h: &mandacaru_core::periodic::berry::hall::Hall,
+    h: &mandacaru_periodic::berry::hall::Hall,
     method: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("method", method)?;
     out.set_item("size", h.size.to_vec())?;
-    out.set_item("chern", h.chern.iter().cloned().collect::<Vec<_>>())?;
+    out.set_item("chern", h.chern.to_vec())?;
     out.set_item("total", h.total.to_vec())?;
     out.set_item("vector", array(py, &[3], h.vector.to_vec())?)?;
     out.set_item(
@@ -215,7 +213,7 @@ pub(crate) fn hall_dict<'py>(
     out.set_item("minimum_singular_value", h.minimum)?;
     out.set_item("metallic", h.metallic)?;
     out.set_item("numbers", h.numbers.to_vec())?;
-    out.set_item("layers", h.layers.iter().cloned().collect::<Vec<_>>())?;
+    out.set_item("layers", h.layers.to_vec())?;
     out.set_item(
         "sigma_coarse",
         h.sigma_coarse

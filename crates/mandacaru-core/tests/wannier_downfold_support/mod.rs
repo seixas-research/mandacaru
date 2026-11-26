@@ -2,19 +2,11 @@
 //! on a full mesh by the production path. Needs `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
 use crate::setup_shells_support::dataset;
-use mandacaru_core::{
-    periodic::{
-        setup::parse::{create_setup, AtomSpec, SetupInput},
-        solver::Options as Scf,
-        wannier::{
-            downfold::{CoulombBox, Request},
-            model,
-            setup::Wannier,
-            Options,
-        },
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_periodic::{
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    solver::Options as Scf, wannier::downfold::CoulombBox, wannier::downfold::Request,
+    wannier::model, wannier::setup::Wannier, wannier::Options,
 };
 use nalgebra::{DMatrix, Matrix3};
 use serde_json::json;
@@ -46,13 +38,12 @@ pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-fr");
-    let sha_ctx = mandacaru_core::Context::new(Some(1), 1 << 30).unwrap();
+    let sha_ctx = mandacaru_math::Context::new(Some(1), 1 << 30).unwrap();
     let files: Vec<(String, String)> = ["H", "Cl"]
         .into_iter()
         .map(|sym| {
             let path = root.join(format!("{sym}.parquet"));
-            let digest =
-                mandacaru_core::paw::digest::dataset_content_sha256(&sha_ctx, &path).unwrap();
+            let digest = mandacaru_paw::digest::dataset_content_sha256(&sha_ctx, &path).unwrap();
             (path.to_string_lossy().into_owned(), digest)
         })
         .collect();
@@ -144,8 +135,8 @@ fn chain_build(
     let path = root.join("H.parquet");
     let files = vec![(
         path.to_string_lossy().into_owned(),
-        mandacaru_core::paw::digest::dataset_content_sha256(
-            &mandacaru_core::Context::new(Some(1), 1 << 30).unwrap(),
+        mandacaru_paw::digest::dataset_content_sha256(
+            &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
             &path,
         )
         .unwrap(),
@@ -280,8 +271,8 @@ pub fn supercell(
     wannier: &Wannier,
     size: usize,
 ) -> (
-    mandacaru_core::periodic::Crystal,
-    mandacaru_core::periodic::PeriodicResult,
+    mandacaru_periodic::Crystal,
+    mandacaru_periodic::PeriodicResult,
 ) {
     let ctx = wannier.crystal.context.clone();
     let root =
@@ -289,8 +280,8 @@ pub fn supercell(
     let path = root.join("H.parquet");
     let files = vec![(
         path.to_string_lossy().into_owned(),
-        mandacaru_core::paw::digest::dataset_content_sha256(
-            &mandacaru_core::Context::new(Some(1), 1 << 30).unwrap(),
+        mandacaru_paw::digest::dataset_content_sha256(
+            &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
             &path,
         )
         .unwrap(),

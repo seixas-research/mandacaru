@@ -28,37 +28,17 @@
 mod paw_forces_support;
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::SpatialGrid,
-    models::xc_kernel::{
-        second_change, second_change_meta, Kernel, MetaChange, MetaKernel, NoncollinearKernel,
-    },
-    molecular::{
-        excitations::{
-            excitations, excited_state, followed_excited_state, gradient::seams, pick,
-            reference_fock, Approximation, Request, Spin,
-        },
-        hubbard::{MolecularHubbard, MolecularHubbardShell},
-        multipoles::position_integrals,
-        MeanField, MolecularIntegrals,
-    },
-    paw::molecular::gradient::hubbard_imaginary_force,
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_models::{
+    xc_kernel::second_change, xc_kernel::second_change_meta, xc_kernel::Kernel,
+    xc_kernel::MetaChange, xc_kernel::MetaKernel, xc_kernel::NoncollinearKernel,
+};
+use mandacaru_molecular::{
+    excitations::gradient::seams, excitations::reference_fock, MeanField, MolecularIntegrals,
 };
 use nalgebra::DMatrix;
-use paw_forces_support::synthetic::{displaced, integrals, options, solve, Method, H2};
+use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 
-fn request(spin: Spin, approximation: Approximation) -> Request {
-    let mut r = Request::new(3);
-    r.approximation = approximation;
-    r.spin = Some(spin);
-    r.tolerance = 1e-10;
-    r.max_iterations = 400;
-    r
-}
-/// A bent H3+ (Bohr): no symmetry, every component of the gradient nonzero.
-const H3: [[f64; 3]; 3] = [[0., 0., 0.], [1.7, 0., 0.3], [0.4, 1.6, -0.5]];
 /// An irregular H4 (Bohr), two occupied orbitals: the occupied-occupied blocks are not 1 x 1.
 const H4: [[f64; 3]; 4] = [
     [0., 0., 0.],
@@ -108,10 +88,25 @@ fn third_order_check(cases: &[(&str, f64, bool)]) {
                 delta[k] = 0.01 * shape(k, [2.6, 3.3, 3.], 0.8);
                 delta[n + k] = sign * 0.007 * shape(k, [3.4, 3., 2.8], 0.9);
             }
-            let c2 = second_change(&ctx, &grid, &rho, name, relativistic, &delta).unwrap();
+            let c2 = second_change(
+                &ctx,
+                &grid,
+                &rho,
+                mandacaru_models::Semilocal::parse(name).unwrap(),
+                relativistic,
+                &delta,
+            )
+            .unwrap();
             let apply = |h: f64| {
                 let shifted: Vec<f64> = (0..2 * n).map(|k| rho[k] + h * delta[k]).collect();
-                let kernel = Kernel::new(&ctx, &grid, &shifted, name, relativistic).unwrap();
+                let kernel = Kernel::new(
+                    &ctx,
+                    &grid,
+                    &shifted,
+                    mandacaru_models::Semilocal::parse(name).unwrap(),
+                    relativistic,
+                )
+                .unwrap();
                 let mut out = vec![0.; 2 * n];
                 let mut scratch = kernel.scratch(&ctx).unwrap();
                 kernel.apply(&grid, &delta, &mut out, &mut scratch).unwrap();
@@ -135,35 +130,6 @@ fn third_order_check(cases: &[(&str, f64, bool)]) {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// `C^T F C` of the reference's Fock builder at the frame densities `d +- h C V_s C^T`.
-fn fock_derivative(
-    integrals: &MolecularIntegrals,
-    state: &MeanField,
-    frame: &DMatrix<f64>,
-    v: [&DMatrix<f64>; 2],
-) -> [DMatrix<f64>; 2] {
-    let d = &state.densities[0];
-    let change = |s: usize| (frame * v[s] * frame.transpose()).map(|x| C64::new(x, 0.));
-    let fock = |h: f64| {
-        let f = reference_fock(
-            integrals,
-            state,
-            &[
-                d + change(0) * C64::new(h, 0.),
-                d + change(1) * C64::new(h, 0.),
-            ],
-        )
-        .unwrap();
-        [0, 1].map(|s| frame.transpose() * f[s].map(|z| z.re) * frame)
-    };
-    let central = |h: f64| {
-        let (a, b) = (fock(h), fock(-h));
-        [0, 1].map(|s| (&a[s] - &b[s]) / (2. * h))
-    };
-    let (coarse, fine) = (central(2e-4), central(1e-4));
-    [0, 1].map(|s| (&fine[s] * 4. - &coarse[s]) / 3.)
 }
 
 #[test]
@@ -198,101 +164,6 @@ fn the_contraction_is_quadratic_in_the_density() {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// `E_0 + omega_root` of independently converged states at a displaced atom.
-fn excited_energy(
-    base: &MolecularIntegrals,
-    functional: &'static str,
-    spin: Spin,
-    approximation: Approximation,
-    root: usize,
-    atom: usize,
-    axis: usize,
-    delta: f64,
-) -> f64 {
-    let moved = displaced(base, atom, axis, delta);
-    let state = solve(&moved, Method::Ks(functional), occupied(base));
-    let found = excitations(&moved, &state, &request(spin, approximation)).unwrap();
-    state.free_energy() + moved.nuclear + found.energies[root]
-}
-
-/// A closed shell of one electron per hydrogen atom, minus the H3+ charge.
-fn occupied(base: &MolecularIntegrals) -> [usize; 2] {
-    let pairs = base.geometry.numbers().len() / 2;
-    [pairs, pairs]
-}
-fn check(
-    label: &str,
-    base: &MolecularIntegrals,
-    functional: &'static str,
-    spin: Spin,
-    approximation: Approximation,
-    components: &[(usize, usize)],
-) {
-    let state = solve(base, Method::Ks(functional), occupied(base));
-    let excited = excited_state(base, &state, &request(spin, approximation), 0).unwrap();
-    let mut worst = 0f64;
-    for &(atom, axis) in components {
-        let e = |d: f64| excited_energy(base, functional, spin, approximation, 0, atom, axis, d);
-        let h = 1e-3;
-        let coarse = (e(h) - e(-h)) / (2. * h);
-        let fine = (e(0.5 * h) - e(-0.5 * h)) / h;
-        let reference = (4. * fine - coarse) / 3.;
-        let analytic = excited.gradient.total.as_slice()[3 * atom + axis];
-        println!(
-            "{label} ({atom}, {axis}): analytic {analytic:.10} FD {reference:.10} diff {:.2e}",
-            analytic - reference
-        );
-        worst = worst.max((analytic - reference).abs());
-    }
-    for (name, values) in &excited.parts {
-        println!(
-            "  {name}: {:?}",
-            components
-                .iter()
-                .map(|&(a, x)| values[3 * a + x])
-                .collect::<Vec<_>>()
-        );
-    }
-    println!(
-        "{label}: omega {:.8} Ha, separation {:.2e}, Z residual {:.1e} in {} iterations, max |dE| {worst:.3e} Ha/Bohr",
-        excited.excitation, excited.separation, excited.z_residual, excited.z_iterations
-    );
-    // 1e-5 eV/A, the ground-state force gates' tolerance.
-    assert!(worst < 2e-7, "{label}: {worst:.3e} Ha/Bohr");
-}
-
-/// Two perpendicular H2 (Bohr): A along z at y = -2.5 with bond `a`, B along x at y = +2.5 with
-/// bond 1.45. Their local sigma -> sigma* singlets are odd under z -> -z (A) and under x -> -x
-/// (B), so they do not mix, and A's crosses B's where `a` passes 1.45.
-fn crossing_pair(a: f64) -> [[f64; 3]; 4] {
-    [
-        [0., -2.5, -0.5 * a],
-        [0., -2.5, 0.5 * a],
-        [-0.725, 2.5, 0.],
-        [0.725, 2.5, 0.],
-    ]
-}
-
-/// `E_0 + omega_root` of independently converged unrestricted states at a displaced atom.
-fn unrestricted_energy(
-    base: &MolecularIntegrals,
-    functional: &'static str,
-    particles: [usize; 2],
-    approximation: Approximation,
-    root: usize,
-    (atom, axis, delta): (usize, usize, f64),
-) -> f64 {
-    let moved = displaced(base, atom, axis, delta);
-    let state = moved
-        .kohn_sham(functional, particles, true, &options())
-        .unwrap();
-    assert!(state.converged);
-    let mut open = request(Spin::Singlet, approximation);
-    open.spin = None;
-    let found = excitations(&moved, &state, &open).unwrap();
-    state.free_energy() + moved.nuclear + found.energies[root]
 }
 
 // Hartree-Fock (CIS and TDHF): exact exchange is the part of the kernel that sees the imaginary
@@ -399,335 +270,6 @@ fn the_hartree_fock_first_order_fock_of_a_real_and_an_imaginary_change_is_the_bu
         );
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// `E_0 + omega_root` of an independently converged Hartree-Fock state at a displaced atom.
-fn hartree_fock_energy(
-    base: &MolecularIntegrals,
-    kind: &'static str,
-    particles: [usize; 2],
-    request: &Request,
-    root: usize,
-    (atom, axis, delta): (usize, usize, f64),
-) -> f64 {
-    let moved = displaced(base, atom, axis, delta);
-    let state = solve(&moved, Method::Hf(kind), particles);
-    let found = excitations(&moved, &state, request).unwrap();
-    state.free_energy() + moved.nuclear + found.energies[root]
-}
-
-/// The analytic gradient of a Hartree-Fock excited state against Richardson differences of
-/// reconverged energies (2e-7 Ha/Bohr).
-fn check_hartree_fock(
-    label: &str,
-    base: &MolecularIntegrals,
-    kind: &'static str,
-    particles: [usize; 2],
-    request: &Request,
-    components: &[(usize, usize)],
-) {
-    let state = solve(base, Method::Hf(kind), particles);
-    let excited = excited_state(base, &state, request, 0).unwrap();
-    let mut worst = 0f64;
-    for &(atom, axis) in components {
-        let e = |d: f64| hartree_fock_energy(base, kind, particles, request, 0, (atom, axis, d));
-        let h = 1e-3;
-        let coarse = (e(h) - e(-h)) / (2. * h);
-        let fine = (e(0.5 * h) - e(-0.5 * h)) / h;
-        let reference = (4. * fine - coarse) / 3.;
-        let analytic = excited.gradient.total.as_slice()[3 * atom + axis];
-        println!(
-            "{label} ({atom}, {axis}): analytic {analytic:.10} FD {reference:.10} diff {:.2e}",
-            analytic - reference
-        );
-        worst = worst.max((analytic - reference).abs());
-    }
-    println!(
-        "{label}: omega {:.8} Ha, separation {:.2e}, Z residual {:.1e} in {} iterations, max |dE| {worst:.3e} Ha/Bohr",
-        excited.excitation, excited.separation, excited.z_residual, excited.z_iterations
-    );
-    assert!(worst < 2e-7, "{label}: {worst:.3e} Ha/Bohr");
-}
-
-/// The two +U forms on copper's 3d shell (eV).
-const DUDAREV: (&str, f64, f64) = ("dudarev", 20., 0.);
-const LIECHTENSTEIN: (&str, f64, f64) = ("liechtenstein", 20., 3.);
-
-/// A bent, unequal H-Cu-H anion from the `lda-sr` library (`$MANDACARU_PAW_PATH`; a missing
-/// library FAILS) with a +U shell on copper's 3d (a real occupation near 10), and its occupied
-/// count per spin. The synthetic hydrogen `d` shell holds about 1e-6 electrons: there the +U
-/// part of an excited-state force is 1e-13 Ha/Bohr (measured 2026-11-15), unresolvable. A
-/// diatomic's nondegenerate roots carry no antisymmetric shell occupation (sigma to sigma: one
-/// `m`), so the molecule is bent (Cs: three `d` components in one irrep).
-fn copper_dihydride(
-    ctx: &Context,
-    (form, u, j): (&str, f64, f64),
-) -> (MolecularIntegrals, [usize; 2]) {
-    use paw_molecular_support::{analytic_shells, dataset, molecule_with};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let copper = dataset::read(ctx, "lda-sr", "Cu");
-    let electrons = copper.valence_charge.round() as usize + 3;
-    let copper = dataset::species(ctx, &mut arrays, &copper);
-    let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
-    let request = format!(r#"{{"Cu": {{"l": "d", "U": {u}, "J": {j}, "form": "{form}"}}}}"#);
-    let integrals = molecule_with(
-        ctx,
-        &[29, 1, 1],
-        &[[8.5, 8.5, 7.6], [8.5, 8.5, 10.4], [10.9, 8.6, 6.3]],
-        17.,
-        0.5,
-        (vec![copper, hydrogen], vec![0, 1, 1], arrays),
-        "raw",
-        &analytic_shells(&[0, 1, 2]),
-        &[("hubbard", serde_json::Value::String(request))],
-    );
-    (integrals, [electrons / 2, electrons / 2])
-}
-
-fn hubbard_of(integrals: &MolecularIntegrals) -> &MolecularHubbard {
-    integrals
-        .corrections
-        .as_ref()
-        .and_then(|c| c.hubbard.as_ref())
-        .expect("a +U molecule")
-}
-
-/// The builder's +U Fock additions (`MolecularHubbard::evaluate_complex`) at the frame spin
-/// densities `d + C x_s C^T`, in the canonical orbitals `C` (`frame`).
-fn hubbard_builder(
-    integrals: &MolecularIntegrals,
-    state: &MeanField,
-    frame: &DMatrix<f64>,
-    x: [&DMatrix<C64>; 2],
-) -> [DMatrix<C64>; 2] {
-    let c = frame.map(|v| C64::new(v, 0.));
-    let densities: Vec<DMatrix<C64>> = (0..2)
-        .map(|s| &state.densities[0] + &c * x[s] * c.transpose())
-        .collect();
-    let (_, focks) = hubbard_of(integrals)
-        .evaluate_complex(&integrals.context, &densities)
-        .unwrap();
-    [0, 1].map(|s| c.transpose() * &focks[s] * &c)
-}
-
-/// `d^2 E_U / dt^2` along `D + t i A` of the raw-AO spin matrices `a`: the shells evaluated on the
-/// raw projections `q_ao` (exact by three points: the energy is quadratic).
-fn hubbard_second_change(integrals: &MolecularIntegrals, a: [&DMatrix<f64>; 2]) -> f64 {
-    let hubbard = hubbard_of(integrals);
-    let raw = MolecularHubbard {
-        form: hubbard.form,
-        shells: hubbard
-            .shells
-            .iter()
-            .map(|s| MolecularHubbardShell {
-                q: s.q_ao.clone(),
-                ..s.clone()
-            })
-            .collect(),
-    };
-    let energy = |t: f64| {
-        let d: Vec<DMatrix<C64>> = a.iter().map(|a| a.map(|v| C64::new(0., t * v))).collect();
-        raw.evaluate_complex(&integrals.context, &d).unwrap().0
-    };
-    energy(1.) + energy(-1.) - 2. * energy(0.)
-}
-
-/// `E_0 + omega_root` of independently converged +U states at a displaced atom.
-fn hubbard_check(
-    label: &str,
-    functional: &'static str,
-    (base, particles): (&MolecularIntegrals, [usize; 2]),
-    spin: Option<Spin>,
-    approximation: Approximation,
-    components: &[(usize, usize)],
-) {
-    // Unset spin: an unrestricted reference's spin-conserving roots.
-    let request = || {
-        let mut r = request(spin.unwrap_or(Spin::Singlet), approximation);
-        r.spin = spin;
-        r
-    };
-    let state = solve(base, Method::Ks(functional), particles);
-    let excited = excited_state(base, &state, &request(), 0).unwrap();
-    let imaginary = &excited
-        .parts
-        .iter()
-        .find(|(name, _)| *name == "hubbard_imaginary")
-        .expect("a +U excited state has its imaginary-direction term")
-        .1;
-    let (mut worst, mut without, mut size) = (0f64, 0f64, 0f64);
-    for &(atom, axis) in components {
-        let e = |d: f64| {
-            let moved = displaced(base, atom, axis, d);
-            let state = solve(&moved, Method::Ks(functional), particles);
-            let found = excitations(&moved, &state, &request()).unwrap();
-            state.free_energy() + moved.nuclear + found.energies[0]
-        };
-        let h = 1e-3;
-        let coarse = (e(h) - e(-h)) / (2. * h);
-        let fine = (e(0.5 * h) - e(-0.5 * h)) / h;
-        let reference = (4. * fine - coarse) / 3.;
-        let k = 3 * atom + axis;
-        let analytic = excited.gradient.total.as_slice()[k];
-        println!(
-            "{label} ({atom}, {axis}): analytic {analytic:.10} FD {reference:.10} diff {:.2e}, i T' term {:.2e}",
-            analytic - reference,
-            imaginary[k]
-        );
-        worst = worst.max((analytic - reference).abs());
-        without = without.max((analytic - imaginary[k] - reference).abs());
-        size = size.max(imaginary[k].abs());
-    }
-    println!(
-        "{label}: omega {:.8} Ha, separation {:.2e}, max |dE| {worst:.3e} Ha/Bohr, without the i T' term {without:.3e}",
-        excited.excitation, excited.separation
-    );
-    assert!(worst < 2e-7, "{label}: {worst:.3e} Ha/Bohr");
-    // The term is measured, not passed by being zero: dropping it misses by far more than the gate.
-    assert!(
-        without > 10. * worst.max(1e-9),
-        "{label}: the i T' term {size:.2e} is not resolved"
-    );
-}
-
-fn lih_minimal(ctx: &Context, positions: &[[f64; 3]; 2]) -> MolecularIntegrals {
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "Li"));
-    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "H"));
-    molecule(
-        ctx,
-        &[3, 1],
-        positions,
-        9.5,
-        0.6,
-        (vec![li, h], vec![0, 1], arrays),
-        "raw",
-        &analytic_shells(&[0, 1]),
-    )
-}
-
-/// LiH on the shipped `pbe-sr` library (`$MANDACARU_PAW_PATH`; a missing library FAILS): the
-/// screened hybrid's compensation charges, one-center tensor and spheres of a real dataset
-/// (lithium's single closed 1s core, the hybrid core rule: one valence electron per atom).
-fn hse06_lithium_hydride(ctx: &Context) -> MolecularIntegrals {
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "Li"));
-    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "pbe-sr", "H"));
-    molecule(
-        ctx,
-        &[3, 1],
-        &[[0.04, -0.06, -0.08], [0.09, 0.03, 3.07]],
-        12.,
-        0.5,
-        (vec![li, h], vec![0, 1], arrays),
-        "raw",
-        &analytic_shells(&[0, 1]),
-    )
-}
-
-fn hse06_lithium_hydride_minimal(ctx: &Context) -> MolecularIntegrals {
-    lih_minimal(ctx, &[[0.04, -0.06, -0.08], [0.09, 0.03, 3.07]])
-}
-
-/// A converged HSE06 state at 1e-11 in at most `iterations`: the nested steps of 2e-5 need
-/// energies below 1e-11 Ha, and a displaced LiH2- did not converge in 400 iterations at 1e-12
-/// (measured 2026-11-15). Neutral LiH (one valence electron on lithium) converges in 9 to 11
-/// iterations at 1e-10 to 1e-12, all 24 displaced runs of the gate (gap 0.268 Ha; remeasured
-/// 2026-11-15 on the current tree: an earlier report of no convergence came from a stale build).
-fn hybrid_solve(
-    integrals: &MolecularIntegrals,
-    particles: [usize; 2],
-    iterations: usize,
-) -> MeanField {
-    let options = mandacaru_core::molecular::ScfOptions {
-        tolerance: 1e-11,
-        max_iterations: iterations,
-        ..Default::default()
-    };
-    let state = integrals
-        .kohn_sham("hse06", particles, particles[0] != particles[1], &options)
-        .unwrap();
-    assert!(state.converged, "the HSE06 SCF did not converge");
-    state
-}
-
-/// The HSE06 excited-state gradient against central differences of reconverged excited energies.
-/// The hole model's bend at `t = 1` (TDDFT_PLAN Q17) kinks the kernel, so `omega` has a slope
-/// jump wherever a grid point crosses it: the analytic gradient is the slope between crossings,
-/// and a difference whose interval holds a crossing is off by the jump (central differences of
-/// LiH2- at 5e-4, 1e-3 and 2e-3 scatter by 8e-6 Ha/Bohr; one at 2e-5 missed by 9e-4). The
-/// reference is the central difference at the first of the steps `h, h/2, h/4` that agrees
-/// with the next one to 1e-7 Ha/Bohr (no crossing in either interval); the gate stays 2e-7.
-/// The hybrid's own parts are printed and must be resolved.
-fn hybrid_check(
-    label: &str,
-    (base, particles, iterations): (&MolecularIntegrals, [usize; 2], usize),
-    spin: Option<Spin>,
-    approximation: Approximation,
-    components: &[(usize, usize)],
-    h: f64,
-) {
-    let request = || {
-        let mut r = request(spin.unwrap_or(Spin::Singlet), approximation);
-        r.spin = spin;
-        r
-    };
-    let state = hybrid_solve(base, particles, iterations);
-    let excited = excited_state(base, &state, &request(), 0).unwrap();
-    let part = |name: &str| {
-        excited
-            .parts
-            .iter()
-            .find(|(n, _)| *n == name)
-            .unwrap_or_else(|| panic!("an HSE06 excited state has its {name} part"))
-            .1
-            .clone()
-    };
-    let (exchange, spheres) = (part("hybrid_exchange"), part("hybrid_spheres"));
-    let (mut worst, mut without) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let e = |d: f64| {
-            let moved = displaced(base, atom, axis, d);
-            let state = hybrid_solve(&moved, particles, iterations);
-            let found = excitations(&moved, &state, &request()).unwrap();
-            state.free_energy() + moved.nuclear + found.energies[0]
-        };
-        let c0 = (e(h) - e(-h)) / (2. * h);
-        let c1 = (e(0.5 * h) - e(-0.5 * h)) / h;
-        let reference = if (c0 - c1).abs() < 1e-7 {
-            println!("{label} ({atom}, {axis}): central differences [{c0:?}, {c1:?}]");
-            c0
-        } else {
-            let c2 = (e(0.25 * h) - e(-0.25 * h)) / (0.5 * h);
-            println!("{label} ({atom}, {axis}): central differences [{c0:?}, {c1:?}, {c2:?}]");
-            if (c1 - c2).abs() < 1e-7 {
-                c1
-            } else {
-                panic!("{label}: every step interval holds a kink: [{c0:?}, {c1:?}, {c2:?}]");
-            }
-        };
-        let k = 3 * atom + axis;
-        let analytic = excited.gradient.total.as_slice()[k];
-        println!(
-            "{label} ({atom}, {axis}): analytic {analytic:.10} FD {reference:.10} diff {:.2e}, exchange {:.2e}, spheres {:.2e}",
-            analytic - reference,
-            exchange[k],
-            spheres[k]
-        );
-        worst = worst.max((analytic - reference).abs());
-        without = without.max((analytic - exchange[k] - reference).abs());
-    }
-    println!(
-        "{label}: omega {:.8} Ha, separation {:.2e}, Z residual {:.1e}, max |dE| {worst:.3e} Ha/Bohr, without the exchange part {without:.3e}",
-        excited.excitation, excited.separation, excited.z_residual
-    );
-    assert!(worst < 2e-7, "{label}: {worst:.3e} Ha/Bohr");
-    assert!(
-        without > 10. * worst.max(1e-9),
-        "{label}: the exchange part is not resolved"
-    );
 }
 
 /// r2SCAN's third-order change: the `t^2` coefficients of its three potential parts along a
@@ -852,98 +394,6 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// LiH on the library (`pbe-sr`: lithium's partial core and its kinetic density) for r2SCAN.
-fn r2scan_lithium_hydride(ctx: &Context) -> MolecularIntegrals {
-    lih_minimal(ctx, &[[0.1, -0.05, -1.5], [-0.05, 0.08, 1.52]])
-}
-
-/// A converged r2SCAN state at 1e-11 in at most 300 iterations, restricted or unrestricted.
-fn meta_solve(
-    integrals: &MolecularIntegrals,
-    particles: [usize; 2],
-    unrestricted: bool,
-) -> MeanField {
-    let options = mandacaru_core::molecular::ScfOptions {
-        tolerance: 1e-11,
-        max_iterations: 300,
-        ..Default::default()
-    };
-    let state = integrals
-        .kohn_sham("r2scan", particles, unrestricted, &options)
-        .unwrap();
-    assert!(state.converged, "the r2SCAN SCF did not converge");
-    state
-}
-
-/// The r2SCAN excited-state gradient against Richardson differences of reconverged excited
-/// energies. On the library's LiH at a 0.5 Bohr grid the energy has a large third derivative
-/// along a displacement (cause not isolated): central differences at 1e-3, 5e-4 and 2.5e-4 Bohr
-/// fall off as `h^2` with the same coefficient (1.4e3 Ha/Bohr^3, measured 2026-11-15), so the
-/// reference is the Richardson value of the steps `h, h/2`, taken where it agrees with that of
-/// `h/2, h/4` to 1e-7 Ha/Bohr. The current-density term's explicit part is printed and must be
-/// resolved.
-fn meta_check(
-    label: &str,
-    (base, particles): (&MolecularIntegrals, [usize; 2]),
-    spin: Option<Spin>,
-    approximation: Approximation,
-    components: &[(usize, usize)],
-    h: f64,
-) {
-    let request = || {
-        let mut r = request(spin.unwrap_or(Spin::Singlet), approximation);
-        r.spin = spin;
-        r
-    };
-    let state = meta_solve(base, particles, spin.is_none());
-    let excited = excited_state(base, &state, &request(), 0).unwrap();
-    let current = excited
-        .parts
-        .iter()
-        .find(|(n, _)| *n == "current")
-        .expect("an r2SCAN excited state has its current part")
-        .1
-        .clone();
-    let (mut worst, mut without) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let e = |d: f64| {
-            let moved = displaced(base, atom, axis, d);
-            let state = meta_solve(&moved, particles, spin.is_none());
-            let found = excitations(&moved, &state, &request()).unwrap();
-            state.free_energy() + moved.nuclear + found.energies[0]
-        };
-        let central: Vec<f64> = [h, 0.5 * h, 0.25 * h]
-            .iter()
-            .map(|&step| (e(step) - e(-step)) / (2. * step))
-            .collect();
-        let richardson = [0, 1].map(|j| (4. * central[j + 1] - central[j]) / 3.);
-        let k = 3 * atom + axis;
-        let analytic = excited.gradient.total.as_slice()[k];
-        println!("{label} ({atom}, {axis}): analytic {analytic:.10}, central {central:?}, Richardson {richardson:?}");
-        assert!(
-            (richardson[0] - richardson[1]).abs() < 1e-7,
-            "{label}: the Richardson differences disagree: {richardson:?}"
-        );
-        let reference = richardson[1];
-        println!(
-            "{label} ({atom}, {axis}): analytic {analytic:.10} FD {reference:.10} diff {:.2e}, current {:.2e}",
-            analytic - reference,
-            current[k]
-        );
-        worst = worst.max((analytic - reference).abs());
-        without = without.max((analytic - current[k] - reference).abs());
-    }
-    println!(
-        "{label}: omega {:.8} Ha, separation {:.2e}, Z residual {:.1e}, max |dE| {worst:.3e} Ha/Bohr, without the current part {without:.3e}",
-        excited.excitation, excited.separation, excited.z_residual
-    );
-    assert!(worst < 2e-7, "{label}: {worst:.3e} Ha/Bohr");
-    assert!(
-        without > 10. * worst.max(1e-9),
-        "{label}: the current part is not resolved"
-    );
-}
-
 /// The noncollinear kernel of LDA and PBE (T8) against a Richardson central difference of the
 /// spinor Pauli-channel potentials themselves (`noncollinear_xc::evaluate`, the reduction layer
 /// of RD3.24): on a magnetization that turns in space, on a collinear one, and on an unpolarized
@@ -963,7 +413,7 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
 /// (the corner), LDA, PBE and the semilocal part of HSE06.
 #[test]
 fn the_noncollinear_potentials_are_the_same_bits_on_one_worker_and_on_three() {
-    use mandacaru_core::models::noncollinear_xc;
+    use mandacaru_models::noncollinear_xc;
     let (serial, workers) = (
         Context::new(Some(1), 256 << 20).unwrap(),
         Context::new(Some(3), 256 << 20).unwrap(),
@@ -1052,7 +502,7 @@ fn symmetric_states(grid: &SpatialGrid) -> Vec<(f64, Vec<f64>)> {
 }
 
 fn noncollinear_kernel_gate(hybrid: bool) {
-    use mandacaru_core::models::noncollinear_xc;
+    use mandacaru_models::noncollinear_xc;
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
         let geometry = Geometry::new(
@@ -1206,7 +656,14 @@ fn noncollinear_kernel_gate(hybrid: bool) {
                     .collect()
             };
             let reference = densities(0.);
-            let kernel = Kernel::new(&ctx, &grid, &reference, "hse06", false).unwrap();
+            let kernel = Kernel::new(
+                &ctx,
+                &grid,
+                &reference,
+                mandacaru_models::Semilocal::parse("hse06").unwrap(),
+                false,
+            )
+            .unwrap();
             let mut scratch = kernel.scratch(&ctx).unwrap();
             let spins: Vec<f64> = (0..n)
                 .map(|k| 0.5 * (general[k] + general[n + k]))
@@ -1217,7 +674,7 @@ fn noncollinear_kernel_gate(hybrid: bool) {
                 .apply(&grid, &spins, &mut analytic, &mut scratch)
                 .unwrap();
             let potential = |t: f64| -> Vec<f64> {
-                mandacaru_core::models::xc::evaluate_fields_relativistic(
+                mandacaru_models::xc::evaluate_fields_relativistic(
                     &ctx,
                     &grid,
                     &densities(t),
@@ -1453,307 +910,8 @@ fn noncollinear_second_change_gate(names: &[&str]) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-fn minimal_synthetic(
-    ctx: &Context,
-    positions: &[[f64; 3]],
-    functional: &str,
-) -> MolecularIntegrals {
-    use mandacaru_core::paw::molecular::Arrays;
-    use paw_forces_support::synthetic::species;
-    use paw_molecular_support::molecule;
-    let mut arrays = Arrays::new();
-    let h = species(ctx, &mut arrays, functional);
-    let radii: Vec<f64> = (0..=350).map(|k| 0.02 * k as f64).collect();
-    let shells: Vec<(usize, Vec<f64>, Vec<f64>)> = [1.1f64, 0.45]
-        .into_iter()
-        .map(|exponent| {
-            let values = radii
-                .iter()
-                .map(|&r| {
-                    let cut = if r >= 7. {
-                        0.
-                    } else {
-                        (1. - (r / 7.).powi(2)).powi(3)
-                    };
-                    (-exponent * r).exp() * cut
-                })
-                .collect();
-            (0usize, radii.clone(), values)
-        })
-        .collect();
-    molecule(
-        ctx,
-        &vec![1; positions.len()],
-        positions,
-        9.5,
-        0.6,
-        (vec![h], vec![0; positions.len()], arrays),
-        "dual",
-        &shells,
-    )
-}
-
-/// With PBE the force of a magnetized reference stays refused by name
-/// (`the_excited_state_force_of_a_magnetized_pbe_reference_is_refused_by_name` of
-/// `molecular_spinor_response`). Measured 2026-11-24 with the refusal lifted, on the reduction
-/// layer (whose third derivative is exact): the bent H3 followed reconverged energies to 4.1e-10
-/// Ha/Bohr (spin-flip, TDA and Casida; the spin-conserving states equal the unrestricted ones to
-/// 3.9e-13), but the spin-flip gradient of H2+ missed them by 4e-2 to 1.2e-1.
-fn magnetized_gradient_gate(gate_functional: &str) {
-    let ctx = Context::new(Some(3), 512 << 20).unwrap();
-    let mut failures: Vec<String> = vec![];
-    {
-        // (label, geometry, particles, functional, spin-flip components per approximation).
-        let h2_tda: &[(usize, usize)] = &[(1, 2)];
-        let h3_casida: &[(usize, usize)] = &[(1, 2)];
-        for (molecule, geometry, particles, functional, tda_components, casida_components) in [
-            (
-                "H2+",
-                &H2[..],
-                [1usize, 0usize],
-                gate_functional,
-                h2_tda,
-                &[][..],
-            ),
-            ("H3", &H3[..], [2, 1], gate_functional, &[][..], h3_casida),
-        ] {
-            let ion = minimal_synthetic(&ctx, geometry, functional);
-            let electrons = particles[0] + particles[1];
-            let polarized = ion
-                .kohn_sham(functional, particles, true, &options())
-                .unwrap();
-            let spinor = ion
-                .spinor_kohn_sham(functional, electrons, &options())
-                .unwrap();
-            assert!(spinor.converged);
-            for approximation in [Approximation::TammDancoff, Approximation::Casida] {
-                let components = match approximation {
-                    Approximation::TammDancoff => tda_components,
-                    Approximation::Casida => casida_components,
-                };
-                let mut open = request(Spin::Singlet, approximation);
-                open.spin = None;
-                let collinear = excited_state(&ion, &polarized, &open, 0).unwrap();
-                let unrestricted = excitations(&ion, &polarized, &open).unwrap();
-                let mut r = open.clone();
-                r.num_states = 6;
-                let found = excitations(&ion, &spinor, &r).unwrap();
-                let label = format!("{molecule} {functional} {}", approximation.name());
-                println!(
-                    "{label}: spinor states {:?}, unrestricted {:?}",
-                    found
-                        .energies
-                        .iter()
-                        .map(|w| format!("{w:.8}"))
-                        .collect::<Vec<_>>(),
-                    unrestricted
-                        .energies
-                        .iter()
-                        .map(|w| format!("{w:.8}"))
-                        .collect::<Vec<_>>()
-                );
-                // (omega rebuilt, asymmetry, ground seam, zero modes, |(A + B) n|, share of r).
-                let identities = |name: &str,
-                                  d: (f64, f64, f64, usize, f64, f64),
-                                  omega: f64,
-                                  failures: &mut Vec<String>| {
-                    println!(
-                        "  {name}: omega {omega:.10} rebuilt {:.10}, asymmetry {:.1e}, ground seam {:.1e}, {} zero modes (|(A + B) n| {:.1e}, share of r {:.1e})",
-                        d.0, d.1, d.2, d.3, d.4, d.5
-                    );
-                    if (d.0 - omega).abs() > 1e-9
-                        || d.1 > 1e-7
-                        || d.2 > 1e-9
-                        || d.3 != 2
-                        || d.4 > 1e-7
-                        || d.5 > 1e-6
-                    {
-                        failures.push(format!("{label} {name}: identities {d:?}"));
-                    }
-                };
-                // The spin-conserving state against the unrestricted gradient.
-                match found
-                    .energies
-                    .iter()
-                    .position(|w| (w - collinear.excitation).abs() < 1e-7)
-                {
-                    None => failures.push(format!(
-                        "{label}: no spinor state at the unrestricted root {}",
-                        collinear.excitation
-                    )),
-                    Some(state) => {
-                        let (total, _, d) =
-                            seams::spinor_state(&ion, &spinor, &found, state).unwrap();
-                        identities(
-                            &format!("spin-conserving state {state}"),
-                            (
-                                d.omega,
-                                d.asymmetry,
-                                d.ground,
-                                d.modes,
-                                d.mode_action,
-                                d.mode_share,
-                            ),
-                            found.energies[state],
-                            &mut failures,
-                        );
-                        let expected = collinear.gradient.total.as_slice();
-                        let miss = total
-                            .iter()
-                            .zip(expected)
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0f64, f64::max);
-                        println!(
-                            "  spin-conserving: max |spinor - unrestricted| {miss:.2e} Ha/Bohr"
-                        );
-                        if miss > 1e-8 {
-                            failures.push(format!("{label}: spin-conserving gradient {miss:.2e}"));
-                        }
-                    }
-                }
-                // The lowest spin-flip state clear of its neighbors and of the zero modes.
-                let separation = |energies: &[f64], j: usize| {
-                    (0..energies.len())
-                        .filter(|&k| k != j)
-                        .map(|k| (energies[k] - energies[j]).abs())
-                        .fold(f64::INFINITY, f64::min)
-                };
-                let Some(root) = (0..found.energies.len() - 1).find(|&j| {
-                    let w = found.energies[j];
-                    w > 1e-3
-                        && separation(&found.energies, j) > 1e-3
-                        && unrestricted.energies.iter().all(|u| (u - w).abs() > 1e-6)
-                }) else {
-                    failures.push(format!("{label}: no separated spin-flip state"));
-                    continue;
-                };
-                let excited = excited_state(&ion, &spinor, &r, root).unwrap();
-                let (_, _, d) = seams::spinor_state(&ion, &spinor, &found, root).unwrap();
-                identities(
-                    &format!("spin-flip state {root}"),
-                    (
-                        d.omega,
-                        d.asymmetry,
-                        d.ground,
-                        d.modes,
-                        d.mode_action,
-                        d.mode_share,
-                    ),
-                    excited.excitation,
-                    &mut failures,
-                );
-                let energy = |atom: usize, axis: usize, step: f64| {
-                    let moved = displaced(&ion, atom, axis, step);
-                    let state = moved
-                        .spinor_kohn_sham(functional, electrons, &options())
-                        .unwrap();
-                    assert!(state.converged);
-                    let found = excitations(&moved, &state, &r).unwrap();
-                    state.free_energy() + moved.nuclear + found.energies[root]
-                };
-                for &(atom, axis) in components {
-                    let central =
-                        |h: f64| (energy(atom, axis, h) - energy(atom, axis, -h)) / (2. * h);
-                    let (coarse, fine) = (central(1e-3), central(5e-4));
-                    let reference = (4. * fine - coarse) / 3.;
-                    let analytic = excited.gradient.total.as_slice()[3 * atom + axis];
-                    println!("  spin-flip ({atom}, {axis}): analytic {analytic:+.10} FD {reference:+.10} diff {:.2e}", analytic - reference);
-                    if (analytic - reference).abs() > 2e-7 {
-                        failures.push(format!(
-                            "{label} spin-flip ({atom}, {axis}): {:.2e}",
-                            analytic - reference
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-    assert!(failures.is_empty(), "{failures:#?}");
-}
-
 // The memory of the excited-state force: each test below is one half of the 1.3x rule, run
 // alone in a fresh process under `/usr/bin/time -l` on the test binary (not on `cargo`): the
 // `energy` half is the SCF and the excitation solve, the `force` half is `excited_state` (the same
 // solve and the analytic gradient of the root). Compare the two `maximum resident set size` lines
 // of a pair; run: `<binary> --ignored --exact <name>`.
-
-/// One memory case: the molecule, the reference method, the electrons of each spin and the request.
-type MemoryCase = (MolecularIntegrals, Method, [usize; 2], Request);
-
-/// The irregular H4 of the gates (Hartree-Fock: TDHF singlet; Kohn-Sham: LDA TDA singlet).
-fn memory_h4(ctx: &Context, hartree_fock: bool) -> MemoryCase {
-    let (method, approximation) = if hartree_fock {
-        (Method::Hf("rhf"), Approximation::Casida)
-    } else {
-        (Method::Ks("lda"), Approximation::TammDancoff)
-    };
-    (
-        integrals(ctx, &H4, "lda"),
-        method,
-        [2, 2],
-        request(Spin::Singlet, approximation),
-    )
-}
-
-/// The library's LiH of the gates (Hartree-Fock: TDHF triplet; Kohn-Sham: LDA TDA singlet).
-fn memory_lih(ctx: &Context, hartree_fock: bool) -> MemoryCase {
-    use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let li = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "Li"));
-    let h = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
-    let (method, request) = if hartree_fock {
-        (
-            Method::Hf("rhf"),
-            request(Spin::Triplet, Approximation::Casida),
-        )
-    } else {
-        (
-            Method::Ks("lda"),
-            request(Spin::Singlet, Approximation::TammDancoff),
-        )
-    };
-    (
-        molecule(
-            ctx,
-            &[3, 1],
-            &[[0.1, -0.05, -1.5], [-0.05, 0.08, 1.52]],
-            12.,
-            0.5,
-            (vec![li, h], vec![0, 1], arrays),
-            "raw",
-            &analytic_shells(&[0, 1]),
-        ),
-        method,
-        [1, 1],
-        request,
-    )
-}
-
-fn excited_memory(system: fn(&Context, bool) -> MemoryCase, hartree_fock: bool, force: bool) {
-    let ctx = Context::new(Some(3), 1 << 30).unwrap();
-    {
-        let (base, method, particles, request) = system(&ctx, hartree_fock);
-        let state = solve(&base, method, particles);
-        // The root's energy and, for the force half, its gradient to every digit: the numbers a
-        // change of memory must leave as they were.
-        let (omega, gradient) = if force {
-            let excited = excited_state(&base, &state, &request, 0).unwrap();
-            (
-                excited.excitation,
-                excited.gradient.total.as_slice().to_vec(),
-            )
-        } else {
-            (
-                excitations(&base, &state, &request).unwrap().energies[0],
-                vec![],
-            )
-        };
-        println!(
-            "omega {omega:?} Ha, m {}, reserved peak {:.1} MB, gradient {gradient:?}",
-            base.m(),
-            ctx.memory_peak() as f64 / 1048576.
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}

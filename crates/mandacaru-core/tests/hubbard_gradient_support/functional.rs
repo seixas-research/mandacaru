@@ -2,11 +2,8 @@
 //! energy and the potential `V = dE/dn = V_Hub - V_dc` per spin. They are not the production
 //! forms: the force layer takes `V` as a matrix, so any smooth functional exercises it.
 use super::Matrix;
-use mandacaru_core::{
-    models::hubbard::{evaluate, Hubbard, Spin},
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{Context, C64};
+use mandacaru_models::{hubbard::evaluate, hubbard::Hubbard, hubbard::Spin};
 
 #[derive(Clone, Copy)]
 pub enum Functional {

@@ -12,16 +12,11 @@ pub mod hubbard;
 pub mod linear;
 pub mod local;
 
-use mandacaru_core::{
-    kernels::{bloch_project, bloch_shell, ShellImages},
-    periodic::setup::{
-        images::{Images, Region},
-        pulay::Matrix,
-        shells::{DenseRows, Sampling, Shells},
-        spheres::{chunk_size, Projector, Sphere},
-        strain_samples::weighted_derivatives,
-    },
-    Context,
+use mandacaru_math::{kernels::bloch_project, kernels::bloch_shell, kernels::ShellImages, Context};
+use mandacaru_periodic::{
+    setup::images::Images, setup::images::Region, setup::pulay::Matrix, setup::shells::DenseRows,
+    setup::shells::Sampling, setup::shells::Shells, setup::spheres::chunk_size,
+    setup::spheres::Projector, setup::spheres::Sphere, setup::strain_samples::weighted_derivatives,
 };
 use nalgebra::{DMatrixView, Matrix3};
 use num_complex::Complex64;
@@ -34,7 +29,7 @@ pub fn sphere_gradients(
     shells: &Shells,
     sampling: &Sampling<'_>,
     points: [&[f64]; 3],
-) -> mandacaru_core::Result<[mandacaru_core::Buffer<Complex64>; 3]> {
+) -> mandacaru_math::Result<[mandacaru_math::Buffer<Complex64>; 3]> {
     assert_eq!(sampling.kpoints.len(), 1, "one k-point at a time");
     let (m, n) = (shells.functions(), points[0].len());
     let mut out = Vec::with_capacity(3);
@@ -49,7 +44,7 @@ pub fn sphere_gradients(
         )?;
         out.push(rows);
     }
-    Ok(out.try_into().ok().expect("three axes"))
+    Ok(out.try_into().expect("three axes"))
 }
 
 /// How `d chi / d eps_ab` on a sphere is formed from `A` (the weighted sum) and `G` (the summed
@@ -129,7 +124,7 @@ pub fn tangent_of(
     sampling: &Sampling<'_>,
     points: [&[f64]; 3],
     center: [f64; 3],
-    g: &[mandacaru_core::Buffer<Complex64>; 3],
+    g: &[mandacaru_math::Buffer<Complex64>; 3],
     form: Form,
     (a, b): (usize, usize),
 ) -> Vec<Complex64> {

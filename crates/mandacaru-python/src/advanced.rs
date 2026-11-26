@@ -1,11 +1,8 @@
 //! Thin boundaries for native dynamics and correlation.
 use super::quantum::{input_state, parse_precision, state_array, typed};
 use super::{array, copy, error};
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{dynamics, C64},
-    Context,
-};
+use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_quantum::dynamics;
 use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 
@@ -80,7 +77,7 @@ impl PyPropagator {
                 typed!(input, values => {
                     self.inner
                         .evolve(&self.context, values, time, steps, inverse, normalized)
-                        .map(mandacaru_core::quantum::Amplitude::wrap)
+                        .map(mandacaru_algebra::Amplitude::wrap)
                 })
             })
             .map_err(error)?;
@@ -98,7 +95,7 @@ impl PyPropagator {
                 typed!(input, values => {
                     self.inner
                         .apply(&self.context, values)
-                        .map(mandacaru_core::quantum::Amplitude::wrap)
+                        .map(mandacaru_algebra::Amplitude::wrap)
                 })
             })
             .map_err(error)?;
@@ -117,7 +114,7 @@ impl PyPropagator {
     ) -> PyResult<Bound<'py, numpy::PyArray1<num_complex::Complex64>>> {
         self.same_precision(&[&kick])?;
         let input = input_state(&self.context, self.precision, state)?;
-        let kick_operator: &mandacaru_core::quantum::dynamics::Propagator = &kick.inner;
+        let kick_operator: &mandacaru_quantum::dynamics::Propagator = &kick.inner;
         let values = py
             .detach(|| {
                 typed!(input, values => {
@@ -144,8 +141,8 @@ impl PyPropagator {
         let input = input_state(&self.context, self.precision, state)?;
         let length = input.len();
         let (b, m): (
-            &mandacaru_core::quantum::dynamics::Propagator,
-            &mandacaru_core::quantum::dynamics::Propagator,
+            &mandacaru_quantum::dynamics::Propagator,
+            &mandacaru_quantum::dynamics::Propagator,
         ) = (&butterfly.inner, &measurement.inner);
         let mut scalars = (num_complex::Complex64::new(0., 0.), 0., None);
         let out = py
@@ -155,7 +152,7 @@ impl PyPropagator {
                         .nested_otoc(&self.context, b, m, values, time, steps, order, tolerance)
                         .map(|(state, correlator, measured, eigenvalue)| {
                             scalars = (correlator, measured, eigenvalue);
-                            mandacaru_core::quantum::Amplitude::wrap(state)
+                            mandacaru_algebra::Amplitude::wrap(state)
                         })
                 })
             })
@@ -184,8 +181,8 @@ impl PyPropagator {
         self.same_precision(&[&butterfly, &measurement])?;
         let input = input_state(&self.context, self.precision, state)?;
         let (b, m): (
-            &mandacaru_core::quantum::dynamics::Propagator,
-            &mandacaru_core::quantum::dynamics::Propagator,
+            &mandacaru_quantum::dynamics::Propagator,
+            &mandacaru_quantum::dynamics::Propagator,
         ) = (&butterfly.inner, &measurement.inner);
         let values = py
             .detach(|| {
@@ -237,7 +234,7 @@ pub fn qpe<'py>(
 }
 pub fn mp2_result<'py>(
     py: Python<'py>,
-    out: mandacaru_core::molecular::correlation::Mp2Result,
+    out: mandacaru_molecular::correlation::Mp2Result,
 ) -> PyResult<Bound<'py, PyDict>> {
     let result = PyDict::new(py);
     let o = out.occupied_occupations.as_slice().len();
@@ -279,37 +276,10 @@ pub fn mp2<'py>(
     let out = py
         .detach(|| {
             // Integrals given without a lattice: a molecule's MP2, no occupied-level shift.
-            mandacaru_core::molecular::correlation::natural_orbitals(
-                ctx, m, &one, &two, occupied, 0.,
-            )
+            mandacaru_molecular::correlation::natural_orbitals(ctx, m, &one, &two, occupied, 0.)
         })
         .map_err(error)?;
     mp2_result(py, out)
-}
-
-#[pyfunction]
-#[pyo3(signature = (unitary, tol=1e-12))]
-pub fn givens_decomposition<'py>(
-    py: Python<'py>,
-    unitary: numpy::PyReadonlyArray2<'py, f64>,
-    tol: f64,
-) -> PyResult<(Vec<(usize, f64)>, crate::arrays::Array<'py, f64>)> {
-    crate::arrays::layout(&unitary)?;
-    let shape = unitary.shape();
-    if shape[0] != shape[1] {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "expected a square matrix, got {:?}",
-            shape
-        )));
-    }
-    let m = shape[0];
-    let matrix: Vec<f64> = unitary.as_array().iter().copied().collect();
-    let (rotations, signs) = py
-        .detach(|| {
-            mandacaru_core::quantum::factorized_measurement::givens_decomposition(&matrix, m, tol)
-        })
-        .map_err(error)?;
-    Ok((rotations, crate::arrays::array(py, &[m], signs)?))
 }
 
 /// `(energies, amplitudes)` of a sampled correlation (`dynamics::fourier_spectrum`).
@@ -335,11 +305,9 @@ pub fn fourier_spectrum<'py>(
         }
     };
     let signal = signal.as_slice()?.to_vec();
-    let ctx = mandacaru_core::Context::new(Some(1), 1 << 28).map_err(error)?;
+    let ctx = mandacaru_math::Context::new(Some(1), 1 << 28).map_err(error)?;
     let (energies, amplitudes) = py
-        .detach(|| {
-            mandacaru_core::quantum::dynamics::fourier_spectrum(&ctx, &signal, dt, elastic, hann)
-        })
+        .detach(|| mandacaru_quantum::dynamics::fourier_spectrum(&ctx, &signal, dt, elastic, hann))
         .map_err(error)?;
     Ok((
         numpy::PyArray1::from_vec(py, energies),

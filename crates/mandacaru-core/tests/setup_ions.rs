@@ -4,19 +4,12 @@
 //! restored, and that energy equals the Ewald sum of the engine.
 mod setup_support;
 
-use mandacaru_core::{
-    periodic::{
-        ewald::Ewald,
-        setup::{
-            electrostatics::couplings,
-            ions::{
-                ion_constants, linear, onsite_ion_compensation, short_range_ion_compensation,
-                LocalPotential,
-            },
-            shapes::{Shapes, Sites, COMPENSATION_CUTOFF},
-        },
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    ewald::Ewald, setup::electrostatics::couplings, setup::ions::ion_constants,
+    setup::ions::linear, setup::ions::onsite_ion_compensation,
+    setup::ions::short_range_ion_compensation, setup::ions::LocalPotential, setup::shapes::Shapes,
+    setup::shapes::Sites, setup::shapes::COMPENSATION_CUTOFF,
 };
 use num_complex::Complex64;
 use setup_support::*;

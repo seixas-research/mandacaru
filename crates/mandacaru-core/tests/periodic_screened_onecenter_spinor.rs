@@ -9,14 +9,11 @@
 mod periodic_screened_onecenter_spinor_support;
 mod periodic_screened_onecenter_support;
 
-use mandacaru_core::{
-    paw::onecenter::Basis,
-    periodic::{
-        screened_augmentation::OneCenter,
-        screened_onecenter::{Species, Sphere, SphereModel},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_paw::onecenter::Basis;
+use mandacaru_periodic::{
+    screened_augmentation::OneCenter, screened_onecenter::Species, screened_onecenter::Sphere,
+    screened_onecenter::SphereModel,
 };
 use periodic_screened_onecenter_spinor_support::*;
 use periodic_screened_onecenter_support::*;
@@ -27,7 +24,7 @@ fn model(
     symbol: &str,
 ) -> (
     SphereModel,
-    mandacaru_core::paw::screened_atom::ScreenedAtom,
+    mandacaru_paw::screened_atom::ScreenedAtom,
     usize,
 ) {
     let (atom, projectors) = terms(ctx, set, symbol, Basis::Raw);

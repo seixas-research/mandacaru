@@ -1,9 +1,8 @@
 //! The Pauli-operator algebra behind `PauliSum` and `Fermion`: commutators, the Hermitian part,
 //! compressed-row matrices, plain encodings and the fermionic term builders (MG-Q5).
-use mandacaru_core::{
-    quantum::{fermion_terms, Basis, Encoding, Operator, C64},
-    Context,
-};
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::fermion_terms;
 
 fn context() -> Context {
     Context::new(Some(1), 256 << 20).unwrap()
@@ -229,7 +228,8 @@ fn spin_orbital_terms_follow_the_lexicographic_order() {
     let all = fermion_terms::from_spin_orbital(&ctx, 2, &one, None, 0.).unwrap();
     assert_eq!(all.len(), 3);
     let mut two = vec![C64::default(); 16];
-    two[(((0 * 2 + 1) * 2 + 0) * 2) + 1] = C64::new(0.5, 0.25);
+    // (p, q, r, s) = (0, 1, 0, 1) at ((p * 2 + q) * 2 + r) * 2 + s.
+    two[5] = C64::new(0.5, 0.25);
     let terms = fermion_terms::from_spin_orbital(&ctx, 2, &one, Some(&two), 1e-12).unwrap();
     let last = terms.last().unwrap();
     // g[p,q,r,s] enters as 1/2 a+_p a+_q a_s a_r.

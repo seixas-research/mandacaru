@@ -3,10 +3,13 @@
 //! by the model under test.
 #![allow(dead_code)]
 
-use mandacaru_core::models::hubbard::Hubbard;
-use mandacaru_core::models::hubbard_spinor::{self as spinor, Evaluation, Layout, Occupation};
-use mandacaru_core::models::spin_orbit;
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_models::hubbard::Hubbard;
+use mandacaru_models::spin_orbit;
+use mandacaru_models::{
+    hubbard_spinor as spinor, hubbard_spinor::Evaluation, hubbard_spinor::Layout,
+    hubbard_spinor::Occupation,
+};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 

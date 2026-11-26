@@ -66,12 +66,40 @@ def test_refusals_name_what_is_missing():
         atoms.calc.get_real_time(duration=1.0, time_step=0.5, propagator="aetrs")
     with pytest.raises(ValueError, match="direction"):
         atoms.calc.get_real_time(duration=0.1, direction="w")
-    with pytest.raises(NotImplementedError, match="rVV10"):
-        hydrogen(xc="pbe+rvv10").calc.get_real_time(duration=0.1)
     with pytest.raises(ValueError, match="kpts"):
         atoms.calc.get_real_time(duration=0.1, kpts=(2, 2, 2))
-    with pytest.raises(NotImplementedError, match="independent"):
-        atoms.calc.get_real_time(duration=0.1, kernel="independent")
+    with pytest.raises(ValueError, match="kernel"):
+        atoms.calc.get_real_time(duration=0.1, kernel="bse")
+
+
+@pytest.mark.parametrize("kernel", ["independent", "hartree"])
+def test_a_masked_kernel_peaks_at_its_own_linear_response_root(kernel):
+    """``kernel`` masks the Fock builder's terms as for a crystal: ``"independent"`` freezes the
+    whole Fock matrix, ``"hartree"`` the exchange-correlation term. Each spectrum's tallest line
+    sits at the bright Casida root of the same kernel, and the frozen run keeps its energy."""
+    atoms = hydrogen()
+    rt = atoms.calc.get_real_time(duration=6.0, time_step=0.01, direction="z", kernel=kernel)
+    assert rt.kernel == kernel and rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    casida = atoms.calc.get_excitations(9, approximation="casida", kernel=kernel)
+    bright = int(np.argmax(casida.energies * casida.transition_dipoles[:, 2] ** 2))
+    energies = np.linspace(5.0, 40.0, 3501)
+    peak = energies[int(np.argmax(rt.strength_function(energies, damping=0.5)))]
+    assert abs(peak - casida.energies[bright]) < 0.15
+
+
+def test_rvv10_propagates_with_the_ground_states_fock_builder():
+    """``pbe+rvv10`` propagates on the ground state's Fock builder, which carries the nonlocal
+    correlation: the run keeps its norm and its energy. (Its linear-response kernel is gated by
+    exact identities in Rust; the rVV10 kernel moves H2's bright root by 6e-3 eV, which a spectrum
+    does not resolve.)"""
+    rt = hydrogen(xc="pbe+rvv10").calc.get_real_time(duration=0.3, time_step=0.01, direction="z")
+    assert rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    assert np.all(np.isfinite(rt.dipole))
+
+
+def test_the_hartree_kernel_refuses_what_it_cannot_freeze():
+    with pytest.raises(NotImplementedError, match="meta-GGA"):
+        hydrogen(xc="r2scan").calc.get_real_time(duration=0.1, kernel="hartree")
 
 
 BOHR = 0.529177210903

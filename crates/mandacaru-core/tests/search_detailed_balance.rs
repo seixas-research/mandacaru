@@ -25,15 +25,9 @@
 //! excitation manifold the visit frequency of one sequence was 60 percent above `pi`). The default
 //! chain is an optimizer, not a sampler; the tutorial says so.
 mod search_support;
-use mandacaru_core::{
-    quantum::{
-        optimizer,
-        search::{
-            kernel::{self, Kernel},
-            vasqa::SearchOptions,
-        },
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_quantum::{
+    optimizer, search::kernel, search::kernel::Kernel, search::vasqa::SearchOptions,
 };
 use search_support::architectures;
 use std::collections::BTreeMap;
@@ -142,7 +136,7 @@ fn check_with(
     uniform: bool,
     move_weights: [f64; 3],
     seed: u64,
-    learned: Option<&mandacaru_core::quantum::search::learning::training::Model>,
+    learned: Option<&mandacaru_quantum::search::learning::training::Model>,
 ) {
     let context = Context::new(Some(1), 512 << 20).unwrap();
     let problem = search_support::problem(&context);
@@ -269,9 +263,9 @@ fn the_uniform_proposal_chain_balances_on_all_73_sequences() {
 
 #[test]
 fn the_multimove_edit_proposal_chain_balances_on_all_73_sequences() {
-    use mandacaru_core::quantum::search::learning::{
-        ranker::PairwiseRanker,
-        training::{EditModel, Model, EDIT_FEATURES},
+    use mandacaru_quantum::{
+        search::learning::ranker::PairwiseRanker, search::learning::training::EditModel,
+        search::learning::training::Model, search::learning::training::EDIT_FEATURES,
     };
 
     let make_head = |grad_w: f64, ov_w: f64, curv_w: f64, pos_w: f64| PairwiseRanker {

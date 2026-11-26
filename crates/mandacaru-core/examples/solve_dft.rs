@@ -1,7 +1,6 @@
 //! Standalone geometry -> PBE -> stationary nuclear gradient, without Python.
-use mandacaru_core::{
-    math::SpatialGrid, molecular::MolecularIntegrals, Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::MolecularIntegrals;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = Context::new(Some(1), 64 * 1024 * 1024)?;
     let geometry = Geometry::new(

@@ -345,7 +345,7 @@ def is_diffuse(function) -> bool:
 
 def warn_if_cut(box) -> None:
     """Warn when the cell cuts diffuse functions: ``box`` is the engine's box diagnostic
-    (``_native.paw_diffuse_box``, ``paw::molecular::Setup::diffuse_box``), whose ``worst`` function
+    (``_native.paw_diffuse_box``, ``molecular::paw::Setup::diffuse_box``), whose ``worst`` function
     keeps less than ``1 - BOX_TOL`` of its norm on the grid, or ``None`` (a basis without diffuse
     functions, which never warns)."""
     if box is not None and box["short"]:

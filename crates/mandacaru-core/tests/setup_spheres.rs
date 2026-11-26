@@ -4,14 +4,12 @@
 //! projectors). Needs `MANDACARU_PAW_PATH`.
 mod setup_shells_support;
 
-use mandacaru_core::{
-    basis::table,
-    paw::local_split::long_range_potential,
-    periodic::setup::{
-        ions::LocalPotential,
-        spheres::{add_projections, chunk_size, projections, weighted_gram, Sphere},
-    },
-    Error,
+use mandacaru_basis::table;
+use mandacaru_math::Error;
+use mandacaru_paw::local_split::long_range_potential;
+use mandacaru_periodic::{
+    setup::ions::LocalPotential, setup::spheres::add_projections, setup::spheres::chunk_size,
+    setup::spheres::projections, setup::spheres::weighted_gram, setup::spheres::Sphere,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
@@ -94,8 +92,7 @@ fn a_chunk_is_the_plain_sum_over_the_points() {
     let n = weights.len();
     // Columns p(x) w(x): the table's radial value and the harmonic, written here.
     let mut columns = vec![Complex64::new(0., 0.); count * n];
-    let column_of = |p: &mandacaru_core::periodic::setup::spheres::Projector,
-                     row: &mut [Complex64]| {
+    let column_of = |p: &mandacaru_periodic::setup::spheres::Projector, row: &mut [Complex64]| {
         let radius: Vec<f64> = (0..n)
             .map(|j| {
                 (Vector3::new(points[0][j], points[1][j], points[2][j]) - Vector3::from(p.center))
@@ -103,13 +100,12 @@ fn a_chunk_is_the_plain_sum_over_the_points() {
             })
             .collect();
         let tab = &projectors_table(&ctx, &ds, p);
-        let radial =
-            table::evaluate(&ctx, &ds.r.as_slice().to_vec(), tab, p.l, &radius, false).unwrap();
+        let radial = table::evaluate(&ctx, ds.r.as_slice(), tab, p.l, &radius, false).unwrap();
         for j in 0..n {
             let d = (Vector3::new(points[0][j], points[1][j], points[2][j])
                 - Vector3::from(p.center))
                 / radius[j];
-            row[j] = mandacaru_core::math::angular::complex(p.l, p.m, [d[0], d[1], d[2]])
+            row[j] = mandacaru_math::angular::complex(p.l, p.m, [d[0], d[1], d[2]])
                 * radial[j]
                 * weights[j];
         }
@@ -175,9 +171,9 @@ fn a_chunk_is_the_plain_sum_over_the_points() {
 
 /// The radial table a projector was built from (its channel's raw table).
 fn projectors_table(
-    _ctx: &mandacaru_core::Context,
-    ds: &mandacaru_core::paw::record::PawDataset,
-    p: &mandacaru_core::periodic::setup::spheres::Projector,
+    _ctx: &mandacaru_math::Context,
+    ds: &mandacaru_paw::record::PawDataset,
+    p: &mandacaru_periodic::setup::spheres::Projector,
 ) -> Vec<f64> {
     ds.channels[&(p.l as u32)].raw_projectors[p.index]
         .as_slice()
@@ -214,7 +210,7 @@ fn bad_projections_raise_and_a_small_budget_is_released() {
         Err(Error::Invalid(_))
     ));
     raw[3].r_cut = raw[2].r_cut;
-    let small = mandacaru_core::Context::new(Some(1), 1 << 20).unwrap();
+    let small = mandacaru_math::Context::new(Some(1), 1 << 20).unwrap();
     let result = projections(&small, &basis.shells, &cell.lattice, &k, &raw);
     assert!(matches!(result, Err(Error::Budget { .. })), "{result:?}");
     assert_eq!(small.memory_used(), 0);

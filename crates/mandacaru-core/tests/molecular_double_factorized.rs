@@ -1,15 +1,13 @@
 //! The double-factorized two-body representation (`molecular::double_factorized`): its qubit
 //! operator against the dense route's (the `n^4` tensor and its fermion monomials), the exact
 //! sector energies at stated truncations, and the readers that refuse it by name.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{
-        double_factorized::Representation, transform::Model, MeanField, MolecularIntegrals,
-        ScfOptions,
-    },
-    quantum::{Basis, Encoding, Operator},
-    Context, Geometry, LengthUnit,
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{
+    double_factorized::Representation, transform::Model, MeanField, MolecularIntegrals, ScfOptions,
 };
+use mandacaru_quantum::ModelProblem;
 use nalgebra::{DMatrix, SymmetricEigen};
 use std::collections::BTreeMap;
 
@@ -165,10 +163,10 @@ fn readers_of_the_dense_tensor_refuse_it_by_name() {
         .unwrap();
     let (_, factorized) = models(&integrals, &state, r#"{}"#, 1e-6);
     assert!(factorized.two.as_slice().is_empty());
-    let message = |e: mandacaru_core::Error| {
+    let message = |e: mandacaru_math::Error| {
         let text = e.to_string();
         assert!(text.contains("double-factorized"), "{text}");
-        assert!(matches!(e, mandacaru_core::Error::Unsupported(_)), "{text}");
+        assert!(matches!(e, mandacaru_math::Error::Unsupported(_)), "{text}");
     };
     message(factorized.fermion_terms().unwrap_err());
     message(factorized.reduce(&ctx, &[], &[0]).err().unwrap());
@@ -201,10 +199,9 @@ fn the_representation_is_named_and_its_truncation_stated() {
 /// tensor `transform::four` forms, element by element.
 #[test]
 fn signed_augmentation_leaves_rebuild_the_tensor() {
-    use mandacaru_core::molecular::{
-        double_factorized::DoubleFactorized, integrals::Eri, pair_leaves::PairCorrection, transform,
-    };
-    use mandacaru_core::quantum::C64;
+    use mandacaru_math::C64;
+    use mandacaru_molecular::{double_factorized::DoubleFactorized, integrals::Eri, transform};
+    use mandacaru_paw::pair_leaves::PairCorrection;
     use std::sync::Arc;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = chain(&ctx, 4);
@@ -269,8 +266,8 @@ fn signed_augmentation_leaves_rebuild_the_tensor() {
 /// one records nothing, and a malformed record is refused.
 #[test]
 fn a_saved_model_records_its_two_body_representation() {
-    use mandacaru_core::persistence::{Document, HAMILTONIAN};
-    use mandacaru_core::units::HARTREE_TO_EV;
+    use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
+    use mandacaru_math::units::HARTREE_TO_EV;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = chain(&ctx, 2);
     let state = integrals

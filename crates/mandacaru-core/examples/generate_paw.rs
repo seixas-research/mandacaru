@@ -1,14 +1,11 @@
 //! Generate a PAW-LCAO (or UPAW-LCAO) dataset without Python and print its headline numbers.
 //!
 //! `cargo run --release -p mandacaru-core --example generate_paw -- O lda [paw|upaw] [none|scalar] [output.parquet]`
-use mandacaru_core::{
-    models::relativity::Treatment,
-    parquet::Codec,
-    paw::{
-        generate::{generate, recipe::Recipe},
-        record::{PawDataset, WriteSpec},
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::relativity::Treatment;
+use mandacaru_parquet::Codec;
+use mandacaru_paw::{
+    generate::generate, generate::recipe::Recipe, record::PawDataset, record::WriteSpec,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

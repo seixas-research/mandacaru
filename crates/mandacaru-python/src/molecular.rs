@@ -4,11 +4,12 @@ use super::excitations::{
 };
 use super::quantum::{PyOperator, PyQuantumProblem};
 use super::{array, copy, error, Array, PySpatialGrid};
-use mandacaru_core::{
-    molecular::{transform::Model, MeanField, MolecularIntegrals, ScfOptions},
-    quantum::{Basis, Encoding, C64},
-    Context,
-};
+use mandacaru_algebra::{Basis, Encoding};
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_math::{Context, C64};
+use mandacaru_models::spin::SpinRep;
+use mandacaru_molecular::{transform::Model, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::ModelProblem;
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::sync::Arc;
@@ -29,7 +30,7 @@ pub struct PyIntegrals {
 
 impl Drop for PyIntegrals {
     fn drop(&mut self) {
-        let _ = mandacaru_core::release_freed_memory();
+        let _ = mandacaru_math::release_freed_memory();
     }
 }
 impl PyIntegrals {
@@ -39,7 +40,7 @@ impl PyIntegrals {
         &self,
         reference: MeanField,
         target: Option<&PyExcitedStateTarget>,
-    ) -> mandacaru_core::Result<(MeanField, Option<Arc<Excited>>)> {
+    ) -> mandacaru_math::Result<(MeanField, Option<Arc<Excited>>)> {
         let excited = match target.filter(|_| reference.converged) {
             Some(target) => Some(Arc::new(target.solve(&self.inner, &reference)?)),
             None => None,
@@ -133,7 +134,7 @@ impl PyIntegrals {
                 .collect::<Vec<_>>(),
         )?;
         if include_samples {
-            use mandacaru_core::math::storage::RealSamples;
+            use mandacaru_math::storage::RealSamples;
             for (name, samples) in [
                 ("samples", &self.inner.samples),
                 ("orthonormal_samples", &self.inner.orthonormal_samples),
@@ -199,7 +200,7 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
-            .detach(|| -> mandacaru_core::Result<_> {
+            .detach(|| -> mandacaru_math::Result<_> {
                 let inner = self.inner.mean_field(method, num_particles, &options)?;
                 self.excited(inner, target)
             })
@@ -212,7 +213,7 @@ impl PyIntegrals {
     }
     /// Kohn-Sham DFT; `excited_state` (from `excited_state_options`) adds the energy and
     /// gradient of one excited state of the converged reference.
-    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing="fermi-dirac", width=mandacaru_core::molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn kohn_sham(
         &self,
@@ -236,7 +237,7 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
-            .detach(|| -> mandacaru_core::Result<_> {
+            .detach(|| -> mandacaru_math::Result<_> {
                 let inner = self.inner.kohn_sham_smeared(
                     functional,
                     num_particles,
@@ -258,7 +259,7 @@ impl PyIntegrals {
     /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.
     /// `smearing="fermi-dirac"` fills the spinors with Fermi-Dirac occupations of `width` Hartree
     /// (the reference of `hubbard_response`); another smearing raises.
-    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing=None, width=mandacaru_core::molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham(
         &self,
@@ -281,7 +282,7 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
-            .detach(|| -> mandacaru_core::Result<_> {
+            .detach(|| -> mandacaru_math::Result<_> {
                 let inner = match smearing {
                     None => self.inner.spinor_kohn_sham(functional, electrons, &options)?,
                     Some("fermi-dirac") => {
@@ -289,7 +290,7 @@ impl PyIntegrals {
                             .spinor_kohn_sham_smeared(functional, electrons, width, &options)?
                     }
                     Some(other) => {
-                        return Err(mandacaru_core::Error::Unsupported(format!(
+                        return Err(mandacaru_math::Error::Unsupported(format!(
                             "a spinor molecule fills its spinors with Fermi-Dirac occupations only, not {other:?}"
                         )))
                     }
@@ -328,7 +329,7 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
-            .detach(|| -> mandacaru_core::Result<_> {
+            .detach(|| -> mandacaru_math::Result<_> {
                 let inner = self.inner.spinor_kohn_sham_noncollinear(
                     functional,
                     charge,
@@ -348,7 +349,7 @@ impl PyIntegrals {
 }
 #[pyclass(name = "MolecularHandover", module = "mandacaru._native", frozen)]
 pub struct PyHandover {
-    inner: mandacaru_core::quantum::transfer::Handover,
+    inner: mandacaru_quantum::transfer::Handover,
 }
 
 #[pyclass(name = "MeanField", module = "mandacaru._native", frozen)]
@@ -359,15 +360,15 @@ pub struct PyMeanField {
     /// snapshot's and `gradient()`'s; the excitations of `get_excitations` stay the reference's.
     pub(crate) excited: Option<Arc<Excited>>,
 }
-/// The force-grade polish of a quantum force (`molecular::response::Gradient::polish`): `None`
+/// The force-grade polish of a quantum force (`quantum::response::Gradient::polish`): `None`
 /// without an ansatz (the state is taken as stationary), else `{"status": ...}` with the numbers
 /// of the polish when it ran. The force, its `energy_ha` and the stationarity block belong to the
 /// polished state.
 fn polish_dict<'py>(
     py: Python<'py>,
-    response: &mandacaru_core::molecular::response::Gradient,
+    response: &mandacaru_quantum::response::Gradient,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    use mandacaru_core::quantum::lagrangian::Skip;
+    use mandacaru_quantum::lagrangian::Skip;
     let out = PyDict::new(py);
     match (&response.polish, response.polish_skipped) {
         (Some(polish), _) => {
@@ -406,9 +407,9 @@ fn polish_dict<'py>(
 
 fn quantum_gradient_dict<'py>(
     py: Python<'py>,
-    response: mandacaru_core::molecular::response::Gradient,
+    response: mandacaru_quantum::response::Gradient,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_core::molecular::response::Stationarity;
+    use mandacaru_quantum::response::Stationarity;
     let out = PyDict::new(py);
     // One row per atom of the result: a PAW-LCAO supercell's force is per primitive atom.
     let shape = [response.gradient.as_slice().len() / 3, 3];
@@ -462,7 +463,7 @@ fn quantum_gradient_dict<'py>(
 
 #[allow(clippy::type_complexity)]
 fn prepare_variational_inputs<'py>(
-    integrals: &mandacaru_core::molecular::MolecularIntegrals,
+    integrals: &mandacaru_molecular::MolecularIntegrals,
     problem: &PyQuantumProblem,
     state: &PyReadonlyArray1<'py, C64>,
     indices: &Option<Vec<usize>>,
@@ -470,13 +471,13 @@ fn prepare_variational_inputs<'py>(
     gradient_floor: Option<f64>,
 ) -> PyResult<(
     Vec<C64>,
-    mandacaru_core::Reservation,
-    Option<(Vec<usize>, Vec<f64>, mandacaru_core::Reservation)>,
-    mandacaru_core::quantum::lagrangian::Options,
+    mandacaru_math::Reservation,
+    Option<(Vec<usize>, Vec<f64>, mandacaru_math::Reservation)>,
+    mandacaru_quantum::lagrangian::Options,
 )> {
     // The refusal of a truncated double-factorized model is the core's, per force route
     // (`response::validate_response_setup`): the state-vector force has its derivative.
-    if problem.inner.precision != mandacaru_core::math::storage::Precision::Float64 {
+    if problem.inner.precision != mandacaru_math::storage::Precision::Float64 {
         return Err(PyValueError::new_err(
             "quantum forces need a complex128 state: the parameter Hessian of the Lagrangian \
              correction is solved in float64; use precision='float64'",
@@ -495,7 +496,7 @@ fn prepare_variational_inputs<'py>(
             ))
         }
     };
-    let mut lagrangian = mandacaru_core::quantum::lagrangian::Options::default();
+    let mut lagrangian = mandacaru_quantum::lagrangian::Options::default();
     if let Some(floor) = gradient_floor {
         lagrangian.floor = floor;
     }
@@ -514,7 +515,7 @@ impl PyMeanField {
         parameters: Vec<f64>,
         hessian: Option<PyReadonlyArray2<'_, f64>>,
     ) -> PyResult<PyHandover> {
-        use mandacaru_core::quantum::transfer::{self, Frame};
+        use mandacaru_quantum::{transfer, transfer::Frame};
         let hessian: Option<Vec<f64>> = hessian.map(|h| h.as_array().iter().copied().collect());
         let inner = py
             .detach(|| {
@@ -545,7 +546,7 @@ impl PyMeanField {
         problem: &PyQuantumProblem,
         threshold: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_core::quantum::transfer::{self, Frame};
+        use mandacaru_quantum::{transfer, transfer::Frame};
         let seed = py
             .detach(|| {
                 transfer::carry(
@@ -599,22 +600,23 @@ impl PyMeanField {
             &parameters,
             gradient_floor,
         )?;
-        let ansatz = ansatz_inputs.as_ref().map(|(idx, theta, _)| {
-            mandacaru_core::quantum::lagrangian::Ansatz {
-                indices: idx,
-                parameters: theta.as_slice(),
-                product_form,
-            }
-        });
+        let ansatz =
+            ansatz_inputs
+                .as_ref()
+                .map(|(idx, theta, _)| mandacaru_quantum::lagrangian::Ansatz {
+                    indices: idx,
+                    parameters: theta.as_slice(),
+                    product_form,
+                });
         let response = py
             .detach(|| {
-                mandacaru_core::molecular::response::gradient(
+                mandacaru_quantum::response::gradient(
                     &self.integrals,
                     &self.inner,
                     model.inner(),
                     &problem.inner,
                     values.as_slice(),
-                    &mandacaru_core::molecular::response::Options {
+                    &mandacaru_quantum::response::Options {
                         ansatz,
                         lagrangian,
                         internal,
@@ -648,22 +650,23 @@ impl PyMeanField {
             &parameters,
             gradient_floor,
         )?;
-        let ansatz = ansatz_inputs.as_ref().map(|(idx, theta, _)| {
-            mandacaru_core::quantum::lagrangian::Ansatz {
-                indices: idx,
-                parameters: theta.as_slice(),
-                product_form,
-            }
-        });
+        let ansatz =
+            ansatz_inputs
+                .as_ref()
+                .map(|(idx, theta, _)| mandacaru_quantum::lagrangian::Ansatz {
+                    indices: idx,
+                    parameters: theta.as_slice(),
+                    product_form,
+                });
         let response = py
             .detach(|| {
-                mandacaru_core::molecular::response::subspace_gradient(
+                mandacaru_quantum::response::subspace_gradient(
                     &self.integrals,
                     &self.inner,
                     model.inner(),
                     &problem.inner,
                     values.as_slice(),
-                    &mandacaru_core::molecular::response::SubspaceOptions {
+                    &mandacaru_quantum::response::SubspaceOptions {
                         weights: &weights,
                         ansatz,
                         lagrangian,
@@ -678,7 +681,7 @@ impl PyMeanField {
     /// with their standard errors) and of the shifted circuits `(parameter, coefficient, one,
     /// two, one_error, two_error)` that carry the Z-vector correction of `z` (with its covariance
     /// `z_covariance`, `n x n`, on a sampled device); the statistical error is propagated
-    /// exactly (`molecular::response::device_gradient`).
+    /// exactly (`quantum::response::device_gradient`).
     #[pyo3(signature=(model,one,two,one_error=None,two_error=None,*,z=None,z_covariance=None,shifted=Vec::new(),internal=false))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn device_gradient<'py>(
@@ -701,8 +704,8 @@ impl PyMeanField {
         )>,
         internal: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_core::molecular::response::{
-            device_gradient, DeviceCorrection, MeasuredDensities,
+        use mandacaru_quantum::{
+            response::device_gradient, response::DeviceCorrection, response::MeasuredDensities,
         };
         let ctx = &self.integrals.context;
         let take = |a: &PyReadonlyArray1<'py, f64>| copy(ctx, a);
@@ -730,7 +733,7 @@ impl PyMeanField {
                 "shifted circuits and a Z-vector covariance need the Z vector z",
             ));
         }
-        let z = z.as_ref().map(|z| take(z)).transpose()?;
+        let z = z.as_ref().map(take).transpose()?;
         let parameters = z.as_ref().map_or(0, |z| z.0.len());
         let z_covariance = match &z_covariance {
             None => None,
@@ -743,7 +746,7 @@ impl PyMeanField {
                 Some(copy(ctx, cov)?)
             }
         };
-        type Owned = (Vec<f64>, mandacaru_core::Reservation);
+        type Owned = (Vec<f64>, mandacaru_math::Reservation);
         fn view<'a>(
             one: &'a Owned,
             two: &'a Owned,
@@ -816,7 +819,7 @@ impl PyMeanField {
         let grid = grid.map_or(&self.integrals.grid, |grid| &grid.inner);
         let (analysis, field) = py
             .detach(|| {
-                use mandacaru_core::molecular::observables::{self, ActiveDensity};
+                use mandacaru_molecular::{observables, observables::ActiveDensity};
                 let input = gamma.as_ref().map(|(values, _)| ActiveDensity {
                     gamma: values,
                     active: &active,
@@ -836,7 +839,7 @@ impl PyMeanField {
                         )
                     })
                     .transpose()?;
-                Ok::<_, mandacaru_core::Error>((analysis, field))
+                Ok::<_, mandacaru_math::Error>((analysis, field))
             })
             .map_err(error)?;
         let m = self.integrals.m();
@@ -913,7 +916,7 @@ impl PyMeanField {
         let grid_ref = grid.map(|g| &g.inner);
         let out = py
             .detach(|| {
-                use mandacaru_core::molecular::observables::{self, ActiveDensity};
+                use mandacaru_molecular::{observables, observables::ActiveDensity};
                 let input = gamma.as_ref().map(|(values, _)| ActiveDensity {
                     gamma: values,
                     active: &active,
@@ -942,7 +945,7 @@ impl PyMeanField {
     }
     #[getter]
     fn n_occupied(&self) -> PyResult<usize> {
-        if self.inner.method == "ghf" {
+        if self.inner.method == SpinRep::Spinor {
             return Ok(self.inner.particles.iter().sum());
         }
         if self.inner.particles[0] != self.inner.particles[1] {
@@ -1001,7 +1004,8 @@ impl PyMeanField {
     /// (e Bohr with `atomic_units`): `molecular::multipoles::dipole_moment` of its densities.
     #[pyo3(signature=(*, atomic_units=false))]
     fn dipole_moment<'py>(&self, py: Python<'py>, atomic_units: bool) -> PyResult<Array<'py, f64>> {
-        use mandacaru_core::{molecular::multipoles, units};
+        use mandacaru_math::units;
+        use mandacaru_molecular::multipoles;
         let moment = py
             .detach(|| multipoles::dipole_moment(&self.integrals, &self.inner.densities, [0.; 3]))
             .map_err(error)?;
@@ -1031,7 +1035,7 @@ impl PyMeanField {
         let alphas = alphas.unwrap_or_else(|| vec![0.001837466, 0.003674932]);
         let res = py
             .detach(|| {
-                mandacaru_core::molecular::hubbard_response::hubbard_response(
+                mandacaru_molecular::hubbard_response::hubbard_response(
                     &self.integrals,
                     &self.inner,
                     functional,
@@ -1057,7 +1061,7 @@ impl PyMeanField {
         array(py, &[out.as_slice().len()], out.as_slice().to_vec())
     }
     fn rdm<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, C64>> {
-        if self.inner.method == "ghf" {
+        if self.inner.method == SpinRep::Spinor {
             return Err(PyValueError::new_err(
                 "GHF spinor population densities are not yet wired",
             ));
@@ -1076,7 +1080,7 @@ impl PyMeanField {
         representation: &str,
         truncation: Option<f64>,
     ) -> PyResult<PyModel> {
-        let representation = mandacaru_core::molecular::double_factorized::Representation::parse(
+        let representation = mandacaru_molecular::double_factorized::Representation::parse(
             representation,
             truncation,
         )
@@ -1145,7 +1149,7 @@ impl PyMeanField {
         representation: &str,
         truncation: Option<f64>,
     ) -> PyResult<(PyModel, [usize; 3], Vec<[i64; 3]>)> {
-        let representation = mandacaru_core::molecular::double_factorized::Representation::parse(
+        let representation = mandacaru_molecular::double_factorized::Representation::parse(
             representation,
             truncation,
         )
@@ -1174,7 +1178,7 @@ impl PyMeanField {
         let value = &self.inner;
         let n = value.model_orbitals.ncols();
         let out = PyDict::new(py);
-        out.set_item("method", &value.method)?;
+        out.set_item("method", value.method.name())?;
         out.set_item("functional", &value.functional)?;
         out.set_item("hartree_energy", value.hartree_energy)?;
         out.set_item("xc_energy", value.xc_energy)?;
@@ -1221,7 +1225,7 @@ impl PyMeanField {
                 item.set_item("l", r.l)?;
                 item.set_item(
                     "shell",
-                    mandacaru_core::models::hubbard::shell_letter(r.l).map(String::from),
+                    mandacaru_models::hubbard::shell_letter(r.l).map(String::from),
                 )?;
                 item.set_item("u_ha", r.u_ha)?;
                 item.set_item("j_ha", r.j_ha)?;
@@ -1256,8 +1260,8 @@ impl PyMeanField {
 type ActiveDensityInputs = (
     Vec<usize>,
     Vec<usize>,
-    Option<Arc<mandacaru_core::molecular::transform::OrbitalRotation>>,
-    Option<(Vec<C64>, mandacaru_core::Reservation)>,
+    Option<Arc<mandacaru_molecular::transform::OrbitalRotation>>,
+    Option<(Vec<C64>, mandacaru_math::Reservation)>,
 );
 
 impl PyMeanField {
@@ -1289,14 +1293,14 @@ impl PyMeanField {
         };
         let gamma = if let Some(gamma) = gamma {
             let is_spinor = model.is_some_and(|m| m.inner().spinor)
-                || (model.is_none() && self.inner.method == "ghf");
+                || (model.is_none() && self.inner.method == SpinRep::Spinor);
             let n = if is_spinor {
                 active.len()
             } else {
                 active
                     .len()
                     .checked_mul(2)
-                    .ok_or_else(|| error(mandacaru_core::Error::Overflow))?
+                    .ok_or_else(|| error(mandacaru_math::Error::Overflow))?
             };
             if gamma.shape() != [n, n] {
                 return Err(PyValueError::new_err(
@@ -1315,7 +1319,7 @@ impl PyMeanField {
 #[pyfunction]
 #[pyo3(signature=(name, truncation=None))]
 pub fn two_body_representation(name: &str, truncation: Option<f64>) -> PyResult<&'static str> {
-    use mandacaru_core::molecular::double_factorized::Representation;
+    use mandacaru_molecular::double_factorized::Representation;
     Ok(
         match Representation::parse(name, truncation).map_err(error)? {
             Representation::Dense => "dense",
@@ -1439,7 +1443,7 @@ impl PyModel {
         let two = model.dense_two("mp2_natural_orbitals").map_err(error)?;
         let out = py
             .detach(|| {
-                mandacaru_core::molecular::correlation::natural_orbitals(
+                mandacaru_molecular::correlation::natural_orbitals(
                     &self.context,
                     model.m,
                     model.one.as_slice(),
@@ -1481,7 +1485,7 @@ impl PyModel {
         mapping: &str,
         compression: &str,
     ) -> PyResult<()> {
-        let codec = mandacaru_core::parquet::Codec::parse(compression).map_err(error)?;
+        let codec = mandacaru_parquet::Codec::parse(compression).map_err(error)?;
         py.detach(|| {
             self.inner()
                 .save_parquet(&self.context, std::path::Path::new(&path), mapping, codec)
@@ -1517,7 +1521,7 @@ impl PyModel {
         let n = 2 * self.inner().m;
         let _terms = self
             .context
-            .reserve(mandacaru_core::product(&[n, n, n, n, 128]).map_err(error)?)
+            .reserve(mandacaru_math::product(&[n, n, n, n, 128]).map_err(error)?)
             .map_err(error)?;
         Ok(py
             .detach(|| self.inner().fermion_terms())
@@ -1601,12 +1605,12 @@ impl PyModel {
         }
         if let Some((mesh, orbital_k)) = bloch_momentum {
             py.detach(|| {
-                let momentum = mandacaru_core::quantum::CrystalMomentum::new(mesh, orbital_k)?;
+                let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
                 inner = inner.with_crystal_symmetry(
                     Some(&momentum),
                     self.inner().crystal_point_symmetry.as_ref(),
                 )?;
-                Ok::<_, mandacaru_core::Error>(())
+                Ok::<_, mandacaru_math::Error>(())
             })
             .map_err(error)?;
         }
@@ -1626,7 +1630,7 @@ impl PyModel {
                 let basis = Basis::register(&self.context, encoding.n_qubits())?;
                 let mut state = self.context.allocate::<C64>(basis.len())?;
                 state.as_mut_slice()[encoding.reference() as usize] = C64::new(1., 0.);
-                Ok::<_, mandacaru_core::Error>(state)
+                Ok::<_, mandacaru_math::Error>(state)
             })
             .map_err(error)?;
         array(py, &[out.as_slice().len()], out.as_slice().to_vec())
@@ -1645,15 +1649,15 @@ pub fn poisson<'py>(
     let out = py
         .detach(|| {
             let mut solver = if let Some(axis) = slab_axis {
-                mandacaru_core::math::fft::Poisson::slab(ctx, &grid.inner, axis)?
+                mandacaru_math::fft::Poisson::slab(ctx, &grid.inner, axis)?
             } else if periodic {
-                mandacaru_core::math::fft::Poisson::periodic(ctx, &grid.inner)?
+                mandacaru_math::fft::Poisson::periodic(ctx, &grid.inner)?
             } else {
-                mandacaru_core::math::fft::Poisson::isolated(ctx, &grid.inner)?
+                mandacaru_math::fft::Poisson::isolated(ctx, &grid.inner)?
             };
             let mut out = ctx.allocate(rho.len())?;
             solver.solve_into(&rho, out.as_mut_slice())?;
-            Ok::<_, mandacaru_core::Error>(out)
+            Ok::<_, mandacaru_math::Error>(out)
         })
         .map_err(error)?;
     array(py, &[out.as_slice().len()], out.as_slice().to_vec())

@@ -5,19 +5,13 @@
 #![allow(dead_code)]
 
 use crate::periodic_screened_augmentation_support::{Geometry, Matrix, Rig};
-use mandacaru_core::periodic::{
-    screened_augmentation::Augmentation,
-    screened_exchange::{exchange_operators_with, ExxDivTreatment, Screening},
-    setup::shapes::Atom,
+use mandacaru_math::{storage::ComplexSamples, Buffer, Result, C64};
+use mandacaru_periodic::{
+    hybrid_gradient::explicit, hybrid_gradient::Gradient, hybrid_gradient::Motion, Crystal,
 };
-use mandacaru_core::{
-    math::storage::ComplexSamples,
-    periodic::{
-        hybrid_gradient::{explicit, Gradient, Motion},
-        Crystal,
-    },
-    quantum::C64,
-    Buffer, Result,
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::exchange_operators_with,
+    screened_exchange::ExxDivTreatment, screened_exchange::Screening, setup::shapes::Atom,
 };
 use num_complex::Complex64;
 

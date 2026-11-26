@@ -10,9 +10,9 @@ mod hubbard_gradient_support;
 mod periodic_gradient_spin_orbit_support;
 
 use hubbard_gradient_support::{Matrix, Toy};
-use mandacaru_core::{
-    periodic::gradient::{contract, spin_orbit::SpinOrbit, Breakdown},
-    Error,
+use mandacaru_math::Error;
+use mandacaru_periodic::{
+    gradient::contract, gradient::spin_orbit::SpinOrbit, gradient::Breakdown,
 };
 use periodic_gradient_spin_orbit_support::{spinor::*, *};
 

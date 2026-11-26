@@ -1,13 +1,10 @@
-//! Bindings of the values the workflow result views derive (`mandacaru_core::derived`,
+//! Bindings of the values the workflow result views derive (`mandacaru_math::derived`,
 //! `quantum::dynamics`, `quantum::term_lists` and the NumPy rounding rules of `math::numpy_rules`):
 //! the magnitudes of a spectrum, its peaks, the readout of a QPE register, the normalization of a
 //! state and the real terms of a propagator. Validated copies in, owned arrays out.
 use crate::arrays::{array, error, layout};
-use mandacaru_core::{
-    derived,
-    math::numpy_rules,
-    quantum::{dynamics, term_lists, C64},
-};
+use mandacaru_math::{derived, numpy_rules, C64};
+use mandacaru_quantum::{dynamics, term_lists};
 use numpy::{Complex32, IntoPyArray, PyReadonlyArray1};
 use pyo3::{exceptions::PyTypeError, prelude::*, types::PyDict};
 

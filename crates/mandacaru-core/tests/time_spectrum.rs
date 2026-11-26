@@ -1,11 +1,10 @@
 //! The time-to-frequency transforms of `models::time_spectrum` against closed forms: a damped
 //! sinusoid, a sum of lines (the kicked dipole of a discrete spectrum) and the free electron gas
 //! (TDDFT_PLAN.md section 13.5.3: the `1 / (omega + i gamma)` prefactor of `epsilon`).
-use mandacaru_core::{
-    models::time_spectrum::{
-        damped_transform, dielectric_function, polarizability, strength_function, Window,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::{
+    time_spectrum::damped_transform, time_spectrum::dielectric_function,
+    time_spectrum::polarizability, time_spectrum::strength_function, time_spectrum::Window,
 };
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
@@ -178,10 +177,8 @@ fn transforms_refuse_what_they_cannot_form() {
 
 #[test]
 fn the_user_unit_spectrum_is_the_atomic_one_in_converted_units() {
-    use mandacaru_core::{
-        models::time_spectrum::{spectrum_in_user_units, Kind},
-        units::{Quantity, HARTREE_TO_EV},
-    };
+    use mandacaru_math::{units::Quantity, units::HARTREE_TO_EV};
+    use mandacaru_models::{time_spectrum::spectrum_in_user_units, time_spectrum::Kind};
     let ctx = context();
     let (kappa, dt) = (1e-3, 0.1);
     let dipole = samples(dt, 500., |t| kappa * 0.8 / 0.5 * (0.5 * t).sin());

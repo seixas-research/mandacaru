@@ -5,24 +5,16 @@
 //! projector basis (`B^-1 X B^-T`, as the setup assembles them).
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    math::storage::MatrixSource,
-    paw::{local_split::grid_spacing, record::PawDataset},
-    periodic::{
-        gradient::{scf, Bands, Layout, State},
-        setup::{
-            basis_gradient::{short_range_cross, ShortRange},
-            electrostatics::max_wavenumber,
-            ions::LocalPotential,
-            provider::{Core, Inputs, Operators, SetupDerivatives},
-            pulay::Matrix,
-            shapes::{Atom, Channel, Shapes, Sites, COMPENSATION_CUTOFF},
-            shells::Shells,
-            spheres::Projector,
-        },
-        Crystal, Options, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::{storage::MatrixSource, Context};
+use mandacaru_paw::{local_split::grid_spacing, record::PawDataset};
+use mandacaru_periodic::{
+    gradient::scf, gradient::Bands, gradient::Layout, gradient::State,
+    setup::basis_gradient::short_range_cross, setup::basis_gradient::ShortRange,
+    setup::electrostatics::max_wavenumber, setup::ions::LocalPotential, setup::provider::Core,
+    setup::provider::Inputs, setup::provider::Operators, setup::provider::SetupDerivatives,
+    setup::pulay::Matrix, setup::shapes::Atom, setup::shapes::Channel, setup::shapes::Shapes,
+    setup::shapes::Sites, setup::shapes::COMPENSATION_CUTOFF, setup::shells::Shells,
+    setup::spheres::Projector, Crystal, Options, PeriodicResult,
 };
 use nalgebra::Matrix3;
 use std::path::PathBuf;
@@ -269,7 +261,7 @@ impl Data {
             .iter()
             .map(|ds| {
                 let smooth = ds.smooth_core_density.as_slice();
-                mandacaru_core::periodic::setup::fields::core_table(
+                mandacaru_periodic::setup::fields::core_table(
                     ds.nlcc.applied,
                     ds.nlcc.source.as_deref().unwrap_or(""),
                     smooth,

@@ -9,15 +9,9 @@
 //! * The run's own energy drift (`RealTime::energy_drift`, held by `max_energy_drift`) is bounded.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::propagator::Scheme,
-    molecular::{
-        excitations::{excitations, Approximation, Request as Excitation},
-        realtime::{propagate, RealTime, Request},
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    Context,
-};
+use mandacaru_math::{propagator::Scheme, Context};
+use mandacaru_models::realtime::Request;
+use mandacaru_molecular::{realtime::propagate, realtime::RealTime, ScfOptions};
 use paw_molecular_support::{integrals, H2};
 
 fn options() -> ScfOptions {
@@ -75,85 +69,7 @@ fn twin(name: &str, strength: f64, dt: f64, duration: f64) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The unrestricted twin of a magnetized spinor reference: three electrons on H2 (two up, one
-/// down). A spin-independent kick keeps the state collinear, so the dipole and the energy are the
-/// unrestricted run's, whatever direction the spinor SCF settled its moment on.
-fn magnetized_twin(name: &str, strength: f64, dt: f64, duration: f64) {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &H2, "dual");
-        let unrestricted = base.kohn_sham(name, [2, 1], true, &options()).unwrap();
-        let spinor = base.spinor_kohn_sham(name, 3, &options()).unwrap();
-        assert!(unrestricted.converged && spinor.converged);
-        let request = kick(strength, dt, duration);
-        let a = propagate(&base, &unrestricted, &request).unwrap();
-        let b = propagate(&base, &spinor, &request).unwrap();
-        let scale = along(&a).iter().fold(0f64, |m, v| m.max(v.abs()));
-        let dipole = worst_gap(&along(&a), &along(&b)) / scale;
-        let energy = worst_gap(&a.energy, &b.energy) / a.kick_energy;
-        eprintln!(
-            "{name} magnetized: dipole gap {dipole:.2e} of {scale:.2e}, energy gap {energy:.2e} kick energies, drift {:.2e} (unrestricted {:.2e})",
-            b.energy_drift, a.energy_drift
-        );
-        assert!(scale > 1e-6, "{name}: the kick moved nothing");
-        assert!(
-            dipole < 1e-7 && energy < 1e-6,
-            "{name}: {dipole:e} {energy:e}"
-        );
-        assert!(b.energy_drift < 0.05, "{name}: drift {:e}", b.energy_drift);
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 #[test]
 fn a_closed_shell_spinor_lda_propagation_is_the_restricted_one() {
     twin("lda", 1e-3, 0.1, 3.);
-}
-
-fn minimal_h2(ctx: &Context) -> MolecularIntegrals {
-    use mandacaru_core::paw::molecular::Arrays;
-    use paw_molecular_support::{analytic_shells, molecule, species};
-    let mut arrays = Arrays::new();
-    let h = species(ctx, &mut arrays);
-    molecule(
-        ctx,
-        &[1, 1],
-        &H2,
-        8.0,
-        0.7,
-        (vec![h], vec![0, 0], arrays),
-        "dual",
-        &analytic_shells(&[0]),
-    )
-}
-
-/// The lines `(omega_n, 2 |mu_n,z|^2)` of every spinor Casida root.
-struct Lines(Vec<(f64, f64)>);
-impl Lines {
-    fn alpha(&self, t: f64) -> f64 {
-        self.0.iter().map(|(w, a)| a * (w * t).sin()).sum()
-    }
-}
-
-fn spectrum(base: &MolecularIntegrals, state: &MeanField) -> Lines {
-    let mut request = Excitation::new(1);
-    request.approximation = Approximation::Casida;
-    request.tolerance = 1e-10;
-    request.max_iterations = 400;
-    // Every occupied-to-empty transition: the finite basis's whole spectrum.
-    let m = base.m();
-    let o = state.particles[0] + state.particles[1];
-    request.num_states = o * (2 * m - o);
-    let found = excitations(base, state, &request).unwrap();
-    let spinors = found.spinor.as_ref().unwrap();
-    Lines(
-        (0..found.energies.len())
-            .map(|n| {
-                (
-                    found.energies[n],
-                    2. * spinors.transition_dipoles[n][2].norm_sqr(),
-                )
-            })
-            .collect(),
-    )
 }

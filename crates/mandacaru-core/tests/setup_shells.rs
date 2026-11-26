@@ -110,4 +110,3 @@ fn minus_k_is_the_conjugate_with_m_flipped() {
     let _ = cell;
     assert!(worst < 1e-14 && naive > 1e-3);
 }
-

@@ -1,16 +1,11 @@
 //! Shared by the symmetry-reduced-mesh tests (`periodic_hubbard_symmetry.rs`,
 //! `periodic_magnetic_symmetry.rs`): the crystals, their whole-mesh references and the gates.
 #![allow(dead_code)]
-use mandacaru_core::{
-    paw::record::PawDataset,
-    periodic::{
-        setup::{
-            create_setup, parse_input_json,
-            symmetry::{Geometry, Symmetry},
-        },
-        Crystal, Options, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_periodic::{
+    setup::create_setup, setup::parse_input_json, setup::symmetry::Geometry,
+    setup::symmetry::Symmetry, Crystal, Options, PeriodicResult,
 };
 use nalgebra::Matrix3;
 use serde_json::{json, Value};
@@ -297,7 +292,7 @@ pub fn compare_with(
 }
 
 /// The group the space-group search finds for `cell` (Ni and O atoms).
-pub fn group_of(cell: &Cell) -> mandacaru_core::periodic::point_group::PointGroup {
+pub fn group_of(cell: &Cell) -> mandacaru_periodic::point_group::PointGroup {
     let lattice = Matrix3::from_row_slice(&cell.lattice);
     let fractional: Vec<[f64; 3]> = cell.atoms.iter().map(|a| a.2).collect();
     let species: Vec<u32> = cell

@@ -5,20 +5,15 @@
 //! error text is checked for its cause. The attempt table is in `paw_search_table.rs`.
 mod paw_search_support;
 
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::diagnose::Diagnosis;
-use mandacaru_core::paw::diagnose::{ghosts::GHOST_TOLERANCE, reference::AeLogs};
-use mandacaru_core::paw::generate::{
-    generate_with_atom,
-    ranking::Badness,
-    recipe::Recipe,
-    reference::solve_reference,
-    search::{
-        examine, general, search, search_reviewed, search_with_atom, Attempt, Error, Faithful,
-        Mode, Options, Pinned, Review, Searched, Why,
-    },
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::{diagnose::ghosts::GHOST_TOLERANCE, diagnose::reference::AeLogs};
+use mandacaru_paw::{
+    generate::recipe::Recipe, generate::reference::solve_reference, generate::search::examine,
+    generate::search::search, generate::search::search_with_atom, generate::search::Error,
+    generate::search::Mode, generate::search::Options, generate::search::Pinned,
+    generate::search::Searched,
 };
-use paw_search_support::{context, nan_min};
+use paw_search_support::context;
 
 /// Oxygen with the local potential lowered 3 Ha below its table value: the first construction
 /// binds an s ghost at -0.8677 Ha, and zero norm deficit (the first remedy) removes it.
@@ -44,10 +39,6 @@ fn run(recipe: &Recipe, options: &Options) -> Result<Searched, Error> {
     let ctx = context();
     let atom = solve_reference(&ctx, recipe).unwrap();
     search_with_atom(&ctx, recipe, options, &atom)
-}
-
-fn texts(searched: &Searched) -> Vec<String> {
-    searched.tried.iter().map(|t| t.to_string()).collect()
 }
 
 #[test]
@@ -140,28 +131,6 @@ fn a_choice_pinned_by_the_caller_is_refused_not_overridden() {
     assert_eq!(two.names(), ["r_cut", "local_shift"]);
 }
 
-/// Silicon with a local radius a tenth of the cutoff: every one of the 33 constructions binds an
-/// s ghost between -7.9 and -35 Ha, so no remedy removes it.
-fn hopeless_silicon() -> Recipe {
-    let base = Recipe::for_dataset("Si", "lda", Treatment::Scalar).unwrap();
-    Recipe {
-        local_factor: 0.1,
-        local_shift: 0.0,
-        ..base
-    }
-}
-
-/// Repair of silicon with the zero-deficit construction already first: its first remedy is the
-/// first construction, so the search must not build it twice.
-fn duplicated_silicon() -> Recipe {
-    Recipe {
-        norm_deficit: 0.0,
-        local_factor: 0.2,
-        local_shift: 0.0,
-        ..Recipe::for_dataset("Si", "lda", Treatment::Scalar).unwrap()
-    }
-}
-
 /// Aligned with the generator this replaces: a `local_shift` the caller assigned is a choice
 /// the repair would change, so a ghost it binds is refused with the cause, never repaired and
 /// never returned flagged. Live Python, oxygen with `local_shift=-3.0` and `ghosts="repair"`
@@ -196,11 +165,12 @@ fn a_local_shift_assigned_by_the_caller_is_refused_with_the_python_cause() {
 /// lithium, whose empty p channel takes the widest sphere) they equal the radii of the built one.
 #[test]
 fn the_radii_a_failed_first_construction_would_have_had_are_those_of_the_built_one() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::{
-        channel_radii, generate_with_atom, recipe::Recipe, reference::solve_reference,
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::{
+        generate::channel_radii, generate::generate_with_atom, generate::recipe::Recipe,
+        generate::reference::solve_reference,
     };
-    let ctx = mandacaru_core::Context::new(Some(1), 1 << 30).unwrap();
+    let ctx = mandacaru_math::Context::new(Some(1), 1 << 30).unwrap();
     for symbol in ["O", "Li"] {
         let recipe = Recipe::for_dataset(symbol, "lda", Treatment::Scalar).unwrap();
         let atom = solve_reference(&ctx, &recipe).unwrap();

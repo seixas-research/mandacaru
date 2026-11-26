@@ -4,12 +4,12 @@
 //! dense sum under a small memory limit.
 mod setup_support;
 
-use mandacaru_core::{
-    periodic::setup::{
-        electrostatics::{coulomb, couplings, hats, ion_charge, kernel, max_wavenumber},
-        shapes::{Shapes, Sites, COMPENSATION_CUTOFF},
-    },
-    Context, Error,
+use mandacaru_math::{Context, Error};
+use mandacaru_periodic::{
+    setup::electrostatics::coulomb, setup::electrostatics::couplings, setup::electrostatics::hats,
+    setup::electrostatics::ion_charge, setup::electrostatics::kernel,
+    setup::electrostatics::max_wavenumber, setup::shapes::Shapes, setup::shapes::Sites,
+    setup::shapes::COMPENSATION_CUTOFF,
 };
 use nalgebra::DMatrix;
 use num_complex::Complex64;
@@ -48,16 +48,15 @@ fn the_grid_arrays_have_the_shape_of_the_crystal() {
         assert_eq!(k.as_slice().len(), 1000);
         assert_eq!(ion.as_slice().len(), 1000);
         assert_eq!(h.as_slice().len(), si.channels.len() * 1000);
-        assert!(h.as_slice().iter().all(|x| x.re.is_finite() && x.im.is_finite()));
+        assert!(h
+            .as_slice()
+            .iter()
+            .all(|x| x.re.is_finite() && x.im.is_finite()));
         // The kernel is the Coulomb kernel with the mean of its alias star: the fcc grid cuts the
         // star, so the plain box value is not it, and the two agree where the star is a point.
-        let b = mandacaru_core::math::reciprocal::reciprocal_cell(&si.grid).unwrap();
+        let b = mandacaru_math::reciprocal::reciprocal_cell(&si.grid).unwrap();
         let plain: Vec<f64> = (0..1000)
-            .map(|at| {
-                coulomb(mandacaru_core::math::reciprocal::box_vector(
-                    &b, [10; 3], at,
-                ))
-            })
+            .map(|at| coulomb(mandacaru_math::reciprocal::box_vector(&b, [10; 3], at)))
             .collect();
         let control = relative(&plain, k.as_slice());
         println!("the box value without the alias mean differs from the kernel by {control:.2e}");
@@ -121,9 +120,9 @@ fn reused_tables_preserve_dense_sums_and_reject_missing_tables() {
 
 /// A trapezoid-free reference: Gauss-Legendre on `[0, r_g]` of `g_L j_L(qr) r^2`.
 fn quadrature(l: usize, radius: f64, q: f64) -> f64 {
-    use mandacaru_core::math::radial::gauss_legendre;
-    use mandacaru_core::paw::multipole::shape_function;
     use mandacaru_kernels::two_center::spherical_bessel;
+    use mandacaru_math::radial::gauss_legendre;
+    use mandacaru_paw::multipole::shape_function;
     let rule = gauss_legendre(400).unwrap();
     let r: Vec<f64> = rule.iter().map(|(x, _)| 0.5 * radius * (x + 1.)).collect();
     let g = shape_function(&r, radius, l).unwrap();
@@ -342,10 +341,9 @@ fn a_small_memory_limit_blocks_the_sums_or_raises_budget_cleanly() {
 /// the plan's memory gate), 72 channels, the shipped Al table, grid_spacing = 0.25 A.
 #[test]
 fn eight_aluminum_atoms_stay_inside_the_transient_budget() {
-    use mandacaru_core::periodic::setup::shapes::{Atom, Transient};
-    use mandacaru_core::{
-        math::SpatialGrid, paw::local_split::grid_spacing, units::BOHR_TO_ANGSTROM,
-    };
+    use mandacaru_math::{units::BOHR_TO_ANGSTROM, SpatialGrid};
+    use mandacaru_paw::local_split::grid_spacing;
+    use mandacaru_periodic::{setup::shapes::Atom, setup::shapes::Transient};
     let shipped = Shipped::read("lda-sr", "Al");
     let to_bohr = 1.0 / BOHR_TO_ANGSTROM;
     let a = 4.05 * to_bohr;

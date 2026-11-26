@@ -22,7 +22,8 @@ pub mod reference;
 pub mod scf;
 
 use crate::hubbard_gradient_support::{functional::Functional, Kind, Matrix, Toy, NP};
-use mandacaru_core::{periodic::hubbard_gradient::Shell, quantum::C64};
+use mandacaru_math::C64;
+use mandacaru_periodic::hubbard_gradient::Shell;
 use nalgebra::DMatrix;
 
 /// Orbitals per Hubbard shell in this toy (a p shell, `l = 1`, so the production form applies).

@@ -1,13 +1,9 @@
 //! Bindings of the tabulated radial functions of the PAW-LCAO basis: spline
 //! evaluation with the continuation below the first node, and the piecewise
 //! cubic coefficients. Arrays are copied in and returned owned; the numerics are
-//! in `mandacaru_core::basis::table`.
+//! in `mandacaru_basis::table`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::basis::{
-    ladders, nao_ae,
-    sampling::{self, Orbital, Sampled},
-    table,
-};
+use mandacaru_basis::{ladders, nao_ae, sampling, sampling::Orbital, sampling::Sampled, table};
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyDict};
 

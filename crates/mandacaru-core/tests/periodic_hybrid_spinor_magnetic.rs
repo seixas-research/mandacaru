@@ -11,12 +11,9 @@ mod periodic_screened_onecenter_spinor_support;
 mod periodic_screened_onecenter_support;
 mod setup_support;
 
-use mandacaru_core::{
-    math::storage::MatrixSource,
-    paw::onecenter::Basis,
-    periodic::{Crystal, Options, PeriodicResult},
-    Context,
-};
+use mandacaru_math::{storage::MatrixSource, Context};
+use mandacaru_paw::onecenter::Basis;
+use mandacaru_periodic::{Crystal, Options, PeriodicResult};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 use serde_json::{json, Value};
@@ -188,7 +185,7 @@ fn the_moment_direction_does_not_change_the_energy() {
 fn the_remainder_is_what_the_moment_direction_test_depends_on() {
     // At the converged state the non-collinear remainder of the sphere is -a P: its size, against
     // the 1e-9 gate above, is what a spinor run that dropped it would miss by.
-    use mandacaru_core::paw::{
+    use mandacaru_paw::{
         pair_tables::layout, record::PawDataset, screened_atom::screened,
         species_tables::SpeciesTables,
     };

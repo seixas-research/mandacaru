@@ -12,8 +12,8 @@ The radial multipole moments :math:`\Delta^{(L)}_{ij} = \int (R_iR_j -
 \tilde R_i\tilde R_j)\,r^{L+2}\,dr` between any two partial waves of a dataset are
 computed in Rust (``paw_smooth_waves``, ``paw_radial_moments``); this module adapts the
 dataset's arrays to those routines and carries no numerics of its own.  The shape
-function, the Gaunt coefficients and the angular rule it once wrapped are called through
-``mandacaru._native`` (``paw_shape_function``, ``paw_gaunt``, ``paw_angular_grid``).
+function, the Gaunt coefficients and the angular rule it once wrapped live in Rust
+(``mandacaru-paw``'s ``multipole`` module) and run inside the native PAW builds.
 """
 
 from __future__ import annotations

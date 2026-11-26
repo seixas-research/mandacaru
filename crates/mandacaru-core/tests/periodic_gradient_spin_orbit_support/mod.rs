@@ -7,11 +7,10 @@
 #![allow(dead_code)]
 
 use crate::hubbard_gradient_support::{Kind, Matrix, Toy, NP};
-use mandacaru_core::{
-    models::spin_orbit::{pair, Channel, Projectors},
-    periodic::gradient::spin_orbit::{operator, Gradient, SpinOrbit},
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_models::{spin_orbit::pair, spin_orbit::Channel, spin_orbit::Projectors};
+use mandacaru_periodic::{
+    gradient::spin_orbit::operator, gradient::spin_orbit::Gradient, gradient::spin_orbit::SpinOrbit,
 };
 
 pub fn context() -> Context {

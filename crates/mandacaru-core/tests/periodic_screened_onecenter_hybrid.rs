@@ -4,7 +4,8 @@
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::{periodic::Crystal, Context};
+use mandacaru_math::Context;
+use mandacaru_periodic::Crystal;
 use periodic_screened_augmentation_support::GB;
 
 /// The fixture as a hybrid on its first point, with `edit` applied to the JSON first.
@@ -12,7 +13,7 @@ fn gamma(
     ctx: &Context,
     name: &str,
     edit: &dyn Fn(&mut serde_json::Value),
-) -> mandacaru_core::Result<Crystal> {
+) -> mandacaru_math::Result<Crystal> {
     use serde_json::json;
     let mut value = periodic_screened_augmentation_support::fixture(name);
     value["functional"] = json!("hse06");
@@ -77,7 +78,7 @@ fn a_saved_hybrid_crystal_keeps_its_spheres() {
 
 #[test]
 fn a_spinor_without_spin_orbit_coupling_is_the_scalar_hybrid() {
-    use mandacaru_core::periodic::Options;
+    use mandacaru_periodic::Options;
     use serde_json::json;
     let ctx = Context::new(Some(1), 768 << 20).unwrap();
     let options = Options {

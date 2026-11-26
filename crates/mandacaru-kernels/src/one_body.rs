@@ -24,6 +24,8 @@ impl Complex32 {
         }
     }
     #[inline(always)]
+    // The kernels' own C-ABI complex type: plain methods, no operator traits.
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         Self {
             re: self.re * rhs.re - self.im * rhs.im,
@@ -226,6 +228,11 @@ fn laplacian_general_slice(
     }
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn laplacian_real(
     field: *const f64,
     lap: *mut f64,
@@ -252,7 +259,7 @@ pub unsafe fn laplacian_real(
 
     let n_threads = get_num_threads();
     let total_planes = n_usize * nx_usize;
-    let planes_per_thread = (total_planes + n_threads - 1) / n_threads;
+    let planes_per_thread = total_planes.div_ceil(n_threads);
 
     let field_ptr = field as usize;
     let lap_ptr = lap as usize;
@@ -368,6 +375,11 @@ pub unsafe fn laplacian_real(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn laplacian_real_f32(
     field: *const f32,
     lap: *mut f32,
@@ -394,7 +406,7 @@ pub unsafe fn laplacian_real_f32(
 
     let n_threads = get_num_threads();
     let total_planes = n_usize * nx_usize;
-    let planes_per_thread = (total_planes + n_threads - 1) / n_threads;
+    let planes_per_thread = total_planes.div_ceil(n_threads);
 
     let field_ptr = field as usize;
     let lap_ptr = lap as usize;
@@ -510,6 +522,11 @@ pub unsafe fn laplacian_real_f32(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn one_body(
     psi: *const Complex64,
     vext: *const f64,
@@ -525,7 +542,7 @@ pub unsafe fn one_body(
     let d_v = dx * dx * dx;
 
     let n_threads = get_num_threads();
-    let kets_per_thread = (m_usize + n_threads - 1) / n_threads;
+    let kets_per_thread = m_usize.div_ceil(n_threads);
 
     let psi_slice = std::slice::from_raw_parts(psi, m_usize * ngrid);
     let vext_slice = std::slice::from_raw_parts(vext, ngrid);
@@ -574,6 +591,11 @@ pub unsafe fn one_body(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn one_body_general(
     psi: *const Complex64,
     vext: *const f64,
@@ -593,7 +615,7 @@ pub unsafe fn one_body_general(
     let ngrid = nx_usize * ny_usize * nz_usize;
 
     let n_threads = get_num_threads();
-    let kets_per_thread = (m_usize + n_threads - 1) / n_threads;
+    let kets_per_thread = m_usize.div_ceil(n_threads);
 
     let psi_slice = std::slice::from_raw_parts(psi, m_usize * ngrid);
     let vext_slice = std::slice::from_raw_parts(vext, ngrid);
@@ -645,6 +667,11 @@ pub unsafe fn one_body_general(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn kb_project(
     psi: *const Complex64,
     chi: *const Complex64,
@@ -663,7 +690,7 @@ pub unsafe fn kb_project(
 
     let n_threads = get_num_threads();
     let total_pairs = m_usize * p_usize;
-    let pairs_per_thread = (total_pairs + n_threads - 1) / n_threads;
+    let pairs_per_thread = total_pairs.div_ceil(n_threads);
 
     let out_p_ptr = out_p as usize;
 

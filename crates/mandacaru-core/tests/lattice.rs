@@ -1,5 +1,6 @@
-use mandacaru_core::math::lattice::{
-    det3, input_lattice_rotations, selling_reduce, unimodular_inverse, validate_cell,
+use mandacaru_math::{
+    lattice::det3, lattice::input_lattice_rotations, lattice::selling_reduce,
+    lattice::unimodular_inverse, lattice::validate_cell,
 };
 use nalgebra::Matrix3;
 

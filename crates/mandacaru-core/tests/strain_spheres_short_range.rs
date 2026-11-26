@@ -18,11 +18,10 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_spheres_support;
 
-use mandacaru_core::{
-    periodic::setup::{
-        basis_gradient::ShortRange, pulay::Matrix, shells::Shells, sphere_table::SphereTable,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    setup::basis_gradient::ShortRange, setup::pulay::Matrix, setup::shells::Shells,
+    setup::sphere_table::SphereTable,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;
@@ -257,4 +256,3 @@ fn the_short_range_strain_is_the_central_difference_of_the_sphere_matrix_of_the_
         Control::Reported,
     );
 }
-

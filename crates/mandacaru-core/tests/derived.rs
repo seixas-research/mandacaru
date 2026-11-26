@@ -1,8 +1,8 @@
 //! Unit conversion of results (`units`) and the values the run log and the ASE results derive
 //! (`derived`): each against a value computed by hand.
-use mandacaru_core::{
-    derived,
-    units::{self, EnergyConversion, Quantity, BOHR_TO_ANGSTROM, HARTREE_TO_EV},
+use mandacaru_math::{
+    derived, units, units::EnergyConversion, units::Quantity, units::BOHR_TO_ANGSTROM,
+    units::HARTREE_TO_EV,
 };
 
 #[test]

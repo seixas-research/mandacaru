@@ -5,7 +5,8 @@
 #![allow(dead_code)]
 
 use super::periodic_screened_onecenter_support::*;
-use mandacaru_core::{paw::screened_atom::ScreenedAtom, quantum::C64, Context};
+use mandacaru_math::{Context, C64};
+use mandacaru_paw::screened_atom::ScreenedAtom;
 use nalgebra::DMatrix;
 
 /// The blocks `Q_st` of a `2n x 2n` spinor density.
@@ -37,7 +38,7 @@ pub fn remainder(ctx: &Context, atom: &ScreenedAtom, q: &Matrix) -> (f64, Matrix
     let n = q.nrows() / 2;
     let terms = atom
         .polarization
-        .evaluate_vector(ctx, &pauli(q, n))
+        .evaluate_vector_gradient(ctx, &pauli(q, n))
         .unwrap();
     let o: Vec<Matrix> = terms
         .operators

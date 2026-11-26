@@ -4,12 +4,8 @@
 //! signed one-center Coulomb factors and the local potential. Real datasets
 //! (partial core, closed-1s core exchange) are covered in `paw_forces_dataset`.
 #![allow(dead_code)]
-use mandacaru_core::{
-    math::{storage::Precision, SpatialGrid},
-    molecular::{MeanField, MolecularIntegrals, ScfOptions},
-    paw::molecular::{build, Arrays},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{paw::build, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -154,7 +150,7 @@ pub fn try_integrals_with(
     precision: Precision,
     lmax: usize,
     hubbard: Option<&str>,
-) -> mandacaru_core::Result<MolecularIntegrals> {
+) -> mandacaru_math::Result<MolecularIntegrals> {
     try_integrals_with_metadata(
         ctx,
         positions,
@@ -173,7 +169,7 @@ pub fn try_integrals_with_metadata(
     precision: Precision,
     lmax: usize,
     hubbard: Option<Value>,
-) -> mandacaru_core::Result<MolecularIntegrals> {
+) -> mandacaru_math::Result<MolecularIntegrals> {
     let geometry = Geometry::new(
         vec![1; positions.len()],
         positions.to_vec(),

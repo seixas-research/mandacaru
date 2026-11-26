@@ -20,12 +20,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use mandacaru_core::parquet::format::FileMetaData;
-use mandacaru_core::parquet::{self, Codec, WriteOptions};
-use mandacaru_core::paw::record::{
-    tree_cost, PawDataset, METADATA_KEY, TREE_BYTES_PER_MEMBER, TREE_BYTES_PER_VALUE,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::format::FileMetaData;
+use mandacaru_parquet::{self as parquet, Codec, WriteOptions};
+use mandacaru_paw::{
+    record::tree_cost, record::PawDataset, record::METADATA_KEY, record::TREE_BYTES_PER_MEMBER,
+    record::TREE_BYTES_PER_VALUE,
 };
-use mandacaru_core::{Context, Error};
 use paw_record_support::{dataset_path, TempDir};
 use serde_json::Value;
 
@@ -201,7 +202,7 @@ fn a_version_three_record_stays_inside_its_reservation() {
     {
         let mut ds = PawDataset::read(&writer, &dataset_path("lda-sr", "Na")).unwrap();
         let orbital = writer.copy_slice(ds.core_density.as_slice()).unwrap();
-        ds.core_states = Some(vec![mandacaru_core::paw::record::CoreState {
+        ds.core_states = Some(vec![mandacaru_paw::record::CoreState {
             n: 1,
             l: 0,
             occupation: 2.,
@@ -211,9 +212,9 @@ fn a_version_three_record_stays_inside_its_reservation() {
         ds.write(
             &writer,
             &path,
-            &mandacaru_core::paw::record::WriteSpec {
+            &mandacaru_paw::record::WriteSpec {
                 stride: 1,
-                codec: mandacaru_core::parquet::Codec::Zstd,
+                codec: mandacaru_parquet::Codec::Zstd,
             },
         )
         .unwrap();

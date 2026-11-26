@@ -10,24 +10,17 @@
 //!    reciprocal-space grid-vs-remainder cross term for `3d` / heavy shells where `r_g < r_c`.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::{
-        fft::Fft3,
-        reciprocal::{alias_table, box_vector, reciprocal_cell},
-        storage::MatrixSource,
-    },
-    molecular::{MeanField, MolecularIntegrals, ScfOptions},
-    paw::{molecular::Arrays, onecenter::Basis as OneCenterBasis, record::PawDataset},
-    periodic::{
-        setup::{
-            create_setup, parse_input_json,
-            remainder::{onsite_remainder, projector_columns, Remainder, REMAINDER_TABLE_MAX},
-            shapes::Shapes,
-        },
-        Crystal, Options as PeriodicOptions,
-    },
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{
+    fft::Fft3, reciprocal::alias_table, reciprocal::box_vector, reciprocal::reciprocal_cell,
+    storage::MatrixSource, Context, Geometry, LengthUnit, C64,
+};
+use mandacaru_molecular::{paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_paw::{onecenter::Basis as OneCenterBasis, record::PawDataset};
+use mandacaru_periodic::{
+    setup::create_setup, setup::parse_input_json, setup::remainder::onsite_remainder,
+    setup::remainder::projector_columns, setup::remainder::Remainder,
+    setup::remainder::REMAINDER_TABLE_MAX, setup::shapes::Shapes, Crystal,
+    Options as PeriodicOptions,
 };
 use nalgebra::DMatrix;
 use paw_molecular_support::{analytic_shells, dataset};
@@ -359,7 +352,7 @@ fn load_dataset(ctx: &Context, set: &str, symbol: &str) -> Arc<PawDataset> {
 
 fn periodic_reference_density_raw(
     ds: &PawDataset,
-    projectors: &[mandacaru_core::paw::onecenter::Projector],
+    projectors: &[mandacaru_paw::onecenter::Projector],
 ) -> DMatrix<f64> {
     let n = projectors.len();
     let mut ref_mat = DMatrix::zeros(n, n);
@@ -397,7 +390,7 @@ fn reciprocal_lattice_sum(
     datasets: &[Arc<PawDataset>],
     atoms_species: &[usize],
     centers: &[[f64; 3]],
-    projectors_all: &[mandacaru_core::periodic::setup::spheres::Projector],
+    projectors_all: &[mandacaru_periodic::setup::spheres::Projector],
 ) -> (f64, f64, f64, f64, f64, usize, usize, f64) {
     let ctx = &c.context;
     let n = c.grid.index.points();
@@ -442,16 +435,14 @@ fn reciprocal_lattice_sum(
             s.column(2) * sh[2] as f64,
         ])
     };
-    let sites_atoms: Vec<mandacaru_core::periodic::setup::shapes::Atom> = centers
+    let sites_atoms: Vec<mandacaru_periodic::setup::shapes::Atom> = centers
         .iter()
         .enumerate()
-        .map(
-            |(a, &center)| mandacaru_core::periodic::setup::shapes::Atom {
-                center,
-                charge: datasets[atoms_species[a]].valence_charge,
-                compensation_radius: datasets[atoms_species[a]].compensation_radius,
-            },
-        )
+        .map(|(a, &center)| mandacaru_periodic::setup::shapes::Atom {
+            center,
+            charge: datasets[atoms_species[a]].valence_charge,
+            compensation_radius: datasets[atoms_species[a]].compensation_radius,
+        })
         .collect();
     let mut channels = Vec::new();
     for (atom, &s) in atoms_species.iter().enumerate() {
@@ -462,7 +453,7 @@ fn reciprocal_lattice_sum(
             }
         }
     }
-    let sites = mandacaru_core::periodic::setup::shapes::Sites {
+    let sites = mandacaru_periodic::setup::shapes::Sites {
         atoms: &sites_atoms,
         channels: &channels,
         lattice,
@@ -493,9 +484,9 @@ fn reciprocal_lattice_sum(
 
     for (atom, &s) in atoms_species.iter().enumerate() {
         let cols = projector_columns(&owners, atom);
-        let oc_projs: Vec<mandacaru_core::paw::onecenter::Projector> = cols
+        let oc_projs: Vec<mandacaru_paw::onecenter::Projector> = cols
             .iter()
-            .map(|&col| mandacaru_core::paw::onecenter::Projector {
+            .map(|&col| mandacaru_paw::onecenter::Projector {
                 l: projectors_all[col].l,
                 m: projectors_all[col].m,
                 index: projectors_all[col].index,
@@ -570,14 +561,6 @@ fn reciprocal_lattice_sum(
     )
 }
 
-struct RemainderMetrics {
-    scf_energy: f64,
-    onsite_2nd: f64,
-    cross_delta_elec: f64,
-    inter_rem: f64,
-    self_delta_g: f64,
-}
-
 struct CrystalCaseSpec {
     label: &'static str,
     symbol: &'static str,
@@ -596,7 +579,7 @@ fn run_periodic_remainder_cases(
     let mut by_label: BTreeMap<&'static str, RemainderMetrics> = BTreeMap::new();
 
     for case in cases {
-        let ds = load_dataset(&ctx, "pbe-sr", case.symbol);
+        let ds = load_dataset(ctx, "pbe-sr", case.symbol);
         let r_g = ds.compensation_radius;
         let r_c_max = ds.channels.values().map(|c| c.r_cut).fold(0.0f64, f64::max);
 
@@ -629,11 +612,11 @@ fn run_periodic_remainder_cases(
             "spin": case.spin,
             "projector_basis": "raw",
         });
-        let setup = create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![ds.clone()]).unwrap();
+        let setup = create_setup(ctx, parse_input_json(&raw).unwrap(), vec![ds.clone()]).unwrap();
         let projectors_all = setup.projectors.clone();
         let centers = setup.centers.clone();
         let atoms_species = setup.atoms_species.clone();
-        let crystal = setup.build(&ctx).unwrap();
+        let crystal = setup.build(ctx).unwrap();
 
         let opts = PeriodicOptions {
             tolerance: 1e-8,
@@ -650,7 +633,7 @@ fn run_periodic_remainder_cases(
         let mut projected = DMatrix::<C64>::zeros(p, p);
         for s in 0..crystal.spins {
             for (k, point) in crystal.points.iter().enumerate() {
-                let d = res.matrices[s * nk + k].matrix(&ctx).unwrap();
+                let d = res.matrices[s * nk + k].matrix(ctx).unwrap();
                 projected += point.projections.adjoint()
                     * &*d
                     * &point.projections
@@ -669,9 +652,9 @@ fn run_periodic_remainder_cases(
         for atom in 0..natoms {
             let cols = projector_columns(&owners, atom);
             let m = cols.len();
-            let oc_projs: Vec<mandacaru_core::paw::onecenter::Projector> = cols
+            let oc_projs: Vec<mandacaru_paw::onecenter::Projector> = cols
                 .iter()
-                .map(|&col| mandacaru_core::paw::onecenter::Projector {
+                .map(|&col| mandacaru_paw::onecenter::Projector {
                     l: projectors_all[col].l,
                     m: projectors_all[col].m,
                     index: projectors_all[col].index,
@@ -686,7 +669,7 @@ fn run_periodic_remainder_cases(
             }
 
             // Evaluate exact one-center Coulomb remainder DeltaW in Raw basis.
-            let delta_w = onsite_remainder(&ctx, &ds, OneCenterBasis::Raw, &oc_projs).unwrap();
+            let delta_w = onsite_remainder(ctx, &ds, OneCenterBasis::Raw, &oc_projs).unwrap();
             let mut sum_2nd = C64::default();
             let mut sum_quad_tot = C64::default();
             let mut sum_quad_ref = C64::default();
@@ -830,3 +813,12 @@ fn periodic_beyond_multipole_remainder_3d_metals_audit() {
     assert!(by_label["Si_diamond"].inter_rem.abs() < 1e-5);
 }
 
+// Its reader was a slow test deleted on 2026-11-25; the record is still filled.
+#[allow(dead_code)]
+struct RemainderMetrics {
+    scf_energy: f64,
+    onsite_2nd: f64,
+    cross_delta_elec: f64,
+    inter_rem: f64,
+    self_delta_g: f64,
+}

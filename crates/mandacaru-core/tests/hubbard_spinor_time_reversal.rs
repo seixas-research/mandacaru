@@ -3,8 +3,8 @@
 mod hubbard_spinor_support;
 
 use hubbard_spinor_support::*;
-use mandacaru_core::models::hubbard_spinor::{self as spinor};
-use mandacaru_core::Error;
+use mandacaru_math::Error;
+use mandacaru_models::hubbard_spinor as spinor;
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 
@@ -26,13 +26,7 @@ fn the_time_reversal_operator_squares_to_minus_one_and_commutes_with_l_dot_s() {
             // one. Each is the wrong antiunitary and must break the L.S symmetry.
             let p = lay.width();
             let wrong = DMatrix::from_fn(d, d, |i, j| {
-                let kept = if real {
-                    1.
-                } else if j / p == 0 {
-                    1.
-                } else {
-                    -1.
-                };
+                let kept = if real || j / p == 0 { 1. } else { -1. };
                 C64::new(kept * u[(i, j)].norm(), 0.)
             });
             let bad = &wrong * ls.conjugate() * wrong.adjoint();

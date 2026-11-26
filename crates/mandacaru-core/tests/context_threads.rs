@@ -1,6 +1,6 @@
 //! The worker counts a context reports: the default a context takes and the hardware width.
 
-use mandacaru_core::{default_threads, hardware_threads, Context};
+use mandacaru_math::{default_threads, hardware_threads, Context};
 
 #[test]
 fn a_context_without_a_request_takes_the_default_and_a_request_overrides_it() {
@@ -20,7 +20,7 @@ fn the_hardware_width_is_at_least_one_thread_and_does_not_follow_a_context() {
 
 #[test]
 fn concurrent_jobs_share_the_hardware_threads_and_each_keeps_one() {
-    use mandacaru_core::worker_threads;
+    use mandacaru_math::worker_threads;
     assert_eq!(worker_threads(1), hardware_threads());
     assert_eq!(worker_threads(0), hardware_threads());
     assert_eq!(worker_threads(hardware_threads() * 1000), 1);

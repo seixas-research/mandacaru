@@ -1,12 +1,13 @@
 //! The recipe of a PAW-LCAO / UPAW-LCAO dataset (`paw::generate::recipe` and the policy tables
 //! behind it, A3): every tabulated dataset resolves to a valid recipe that carries its own
 //! table entries, and the refusals.
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::generate::recipe::{Cutoffs, Nlcc, Recipe};
-use mandacaru_core::paw::generate::{
-    tables_cutoffs, tables_elements as elements, tables_repairs, tables_upaw,
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::record::Family;
+use mandacaru_paw::{generate::recipe::Cutoffs, generate::recipe::Nlcc, generate::recipe::Recipe};
+use mandacaru_paw::{
+    generate::tables_cutoffs, generate::tables_elements as elements, generate::tables_repairs,
+    generate::tables_upaw,
 };
-use mandacaru_core::paw::record::Family;
 use std::collections::BTreeMap;
 
 #[test]
@@ -88,8 +89,8 @@ fn every_tabulated_upaw_dataset_resolves_to_a_valid_recipe_without_a_norm_defici
 
 #[test]
 fn what_the_generator_cannot_honor_is_refused() {
-    let refused = |result: mandacaru_core::Result<Recipe>, needle: &str| {
-        let message = result.err().expect("must be refused").to_string();
+    let refused = |result: mandacaru_math::Result<Recipe>, needle: &str| {
+        let message = result.expect_err("must be refused").to_string();
         assert!(message.contains(needle), "{message}");
     };
     for functional in ["hse06", "r2scan", "LDA", "pbe+rvv10", ""] {
@@ -106,11 +107,7 @@ fn what_the_generator_cannot_honor_is_refused() {
     let broken = |edit: &dyn Fn(&mut Recipe)| {
         let mut recipe = base.clone();
         edit(&mut recipe);
-        recipe
-            .validate()
-            .err()
-            .expect("must be refused")
-            .to_string()
+        recipe.validate().expect_err("must be refused").to_string()
     };
     assert!(broken(&|r| r.q_cut = 0.).contains("q_cut"));
     assert!(broken(&|r| r.q_cut = f64::NAN).contains("q_cut"));

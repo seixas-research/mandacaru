@@ -9,17 +9,16 @@
 //! - time reversal: `Omega(-k) = -Omega(k)` and zero Chern numbers and Hall conductivity;
 //! - Stokes on the DFT links, and random gauges on them;
 //! - a metal is refused, its Hall conductivity as not implemented.
+//!
 //! Needs `MANDACARU_PAW_PATH`.
 mod berry_support;
 mod setup_shells_support;
 
 use berry_support::*;
-use mandacaru_core::{
-    periodic::berry::{
-        curvature, hall, links, polarization, strings, Bands, Metal, LINK_TOLERANCE,
-    },
-    quantum::C64,
-    Error,
+use mandacaru_math::{Error, C64};
+use mandacaru_periodic::{
+    berry::curvature, berry::links, berry::polarization, berry::strings, berry::Bands,
+    berry::Metal, berry::LINK_TOLERANCE,
 };
 use nalgebra::{DMatrix, Vector3};
 use std::f64::consts::PI;
@@ -200,4 +199,3 @@ fn bad_requests_are_refused() {
     assert!(strings::berry_phase(&sampler, 0, [2, 1, 1], Bands::Range(0, too_many)).is_err());
     assert!(polarization::polarization(&sampler, [2, 2, 1]).is_err());
 }
-

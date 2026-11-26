@@ -5,20 +5,16 @@
 mod setup_gradients_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    basis::table,
-    math::angular,
-    periodic::setup::{
-        basis_gradient::{basis_gradient, radial_slope, short_range_cross, ShortRange},
-        shells::{Shell, Shells},
-    },
-    Context,
+use mandacaru_basis::table;
+use mandacaru_math::{angular, Context};
+use mandacaru_periodic::{
+    setup::basis_gradient::basis_gradient, setup::basis_gradient::radial_slope,
+    setup::shells::Shell, setup::shells::Shells,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;
 use setup_gradients_support::*;
 use setup_shells_support::{minimal_basis, Basis};
-use std::sync::Arc;
 
 /// The minimal SZ basis of the case's atoms (their datasets, the filter of the grid) and the
 /// function list `(atom, l, m, center)` in row order.
@@ -89,8 +85,8 @@ fn the_radial_slope_is_the_difference_of_the_function() {
             .unwrap();
             let mut checked = 0;
             for (j, x) in nodes.iter().enumerate() {
-                let near_node = t.r.iter().any(|b| (b - x).abs() < 2. * fd_step)
-                    || *x < 2. * fd_step + t.r[0];
+                let near_node =
+                    t.r.iter().any(|b| (b - x).abs() < 2. * fd_step) || *x < 2. * fd_step + t.r[0];
                 if !near_node && *x < t.r[t.r.len() - 1] - 2. * fd_step {
                     fd = fd.max((slope[j] - (plus[j] - minus[j]) / (2. * fd_step)).abs());
                     checked += 1;
@@ -156,7 +152,8 @@ fn the_basis_gradient_is_the_difference_of_the_function() {
                 let value = |p: [f64; 3]| -> Complex64 {
                     let d = Vector3::from(p) - Vector3::from(center);
                     let rho = d.norm();
-                    let radial = table::evaluate(&ctx, &t.r, &t.values, l, &[rho], false).unwrap()[0];
+                    let radial =
+                        table::evaluate(&ctx, &t.r, &t.values, l, &[rho], false).unwrap()[0];
                     angular::complex(l, m, [d[0] / rho, d[1] / rho, d[2] / rho]) * radial
                 };
                 for (j, p) in points.iter().enumerate() {
@@ -187,4 +184,3 @@ fn the_basis_gradient_is_the_difference_of_the_function() {
         assert!(relative(&swapped, &got) > 1e-3);
     }
 }
-

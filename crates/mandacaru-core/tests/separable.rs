@@ -1,10 +1,4 @@
-use mandacaru_core::{
-    math::{
-        linalg::real_eigen,
-        separable::{eigenpair, Pencil},
-    },
-    Context,
-};
+use mandacaru_math::{linalg::real_eigen, separable::eigenpair, separable::Pencil, Context};
 use nalgebra::DMatrix;
 
 #[test]

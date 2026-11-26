@@ -1,15 +1,15 @@
 //! Real-time propagation of a converged molecular reference after a delta kick, and the
 //! time-to-frequency transforms of its trace: the request is copied in, Python is detached for
-//! the run, and owned arrays come back. No numerics here; `mandacaru_core::molecular::realtime`
-//! and `mandacaru_core::models::time_spectrum` compute every value (atomic units).
+//! the run, and owned arrays come back. No numerics here; `mandacaru_molecular::realtime`
+//! and `mandacaru_models::time_spectrum` compute every value (atomic units).
 use super::{array, error, molecular::PyMeanField, periodic::PyPeriodicResult, Array};
-use mandacaru_core::{
-    math::propagator::Scheme,
-    models::time_spectrum::{self as spectra, Kind, Window},
-    molecular::realtime::{self, Gauge, Kick, Request},
-    periodic::{bloch_mesh::Sampler, optics::realtime as crystal},
-    Context,
+use mandacaru_math::{propagator::Scheme, Context};
+use mandacaru_models::{
+    realtime::Gauge, realtime::Kick, realtime::Request, time_spectrum as spectra,
+    time_spectrum::Kind, time_spectrum::Window,
 };
+use mandacaru_molecular::realtime;
+use mandacaru_periodic::{bloch_mesh::Sampler, optics::realtime as crystal};
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 
@@ -57,7 +57,7 @@ pub fn molecular_real_time<'py>(
     kernel: &str,
     kpts: Option<[usize; 3]>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    realtime::check_molecular_options(kernel, kpts).map_err(error)?;
+    realtime::check_molecular_options(kpts).map_err(error)?;
     let direction = directions(direction)?.ok_or_else(|| {
         pyo3::exceptions::PyNotImplementedError::new_err(
             "direction='all' is offered for a crystal; a molecule is kicked along one direction \
@@ -70,6 +70,7 @@ pub fn molecular_real_time<'py>(
             .map_err(error)?;
     request.kick = Kick::parse(kick).map_err(error)?;
     request.gauge = Gauge::parse(gauge).map_err(error)?;
+    request.kernel = mandacaru_models::realtime::Kernel::parse(kernel).map_err(error)?;
     request.scheme = Scheme::parse(propagator).map_err(error)?;
     request.corrector_tolerance = corrector_tolerance;
     request.max_corrector_iterations = max_corrector_iterations;
@@ -101,6 +102,7 @@ pub fn molecular_real_time<'py>(
     out.set_item("propagator", request.scheme.name())?;
     out.set_item("kick", request.kick.name())?;
     out.set_item("gauge", request.gauge.name())?;
+    out.set_item("kernel", request.kernel.name())?;
     out.set_item("strength_au", request.strength)?;
     out.set_item("direction", request.direction.to_vec())?;
     out.set_item("time_step_au", request.time_step)?;
@@ -190,7 +192,7 @@ pub fn crystal_real_time<'py>(
         atomic_units,
     )
     .map_err(error)?;
-    request.kernel = crystal::Kernel::parse(kernel).map_err(error)?;
+    request.kernel = mandacaru_models::realtime::Kernel::parse(kernel).map_err(error)?;
     request.scheme = Scheme::parse(propagator).map_err(error)?;
     request.corrector_tolerance = corrector_tolerance;
     request.max_corrector_iterations = max_corrector_iterations;
@@ -424,10 +426,8 @@ pub fn crystal_dielectric_function<'py>(
     kpts: Option<[usize; 3]>,
     alpha: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_core::{
-        periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics},
-        units::{from_user, to_user, Quantity},
-    };
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics};
     let direction = match direction.map(directions).transpose()? {
         Some(None) => {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -488,7 +488,7 @@ pub fn crystal_dielectric_function<'py>(
     let along = out.along(direction).map_err(error)?;
     let n = out.frequencies.len();
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
-    let complex = |values: Vec<mandacaru_core::quantum::C64>| -> Vec<Complex64> {
+    let complex = |values: Vec<mandacaru_math::C64>| -> Vec<Complex64> {
         values.iter().map(|v| Complex64::new(v.re, v.im)).collect()
     };
     let flat = |rows: &[[f64; 3]; 3]| rows.iter().flatten().copied().collect::<Vec<f64>>();
@@ -638,13 +638,8 @@ pub fn crystal_excitations<'py>(
     cutoff: Option<f64>,
     kpts: Option<[usize; 3]>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_core::{
-        periodic::{
-            bloch_mesh::MeshIndex,
-            optics::{bse, dielectric::Kernel},
-        },
-        units::{from_user, to_user, Quantity},
-    };
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::bse, optics::dielectric::Kernel};
     let coupling = match approximation {
         "tda" => false,
         "casida" => true,
@@ -688,7 +683,7 @@ pub fn crystal_excitations<'py>(
             let sampler = Sampler::new(periodic, state, &setup)?;
             let op = bse::operator(&sampler, &MeshIndex::new(size, [0.; 3])?, &request)?;
             let excitons = op.lowest(num_states, tolerance, max_iterations)?;
-            Ok::<_, mandacaru_core::Error>((op, excitons))
+            Ok::<_, mandacaru_math::Error>((op, excitons))
         })
         .map_err(error)?;
     let roots = excitons.energies.len();

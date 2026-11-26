@@ -1,6 +1,6 @@
 //! The read-back check of a generated dataset (`paw::record::reload_errors`): a bound level that
 //! moved by more than the tolerance fails its channel, a box state or a small move does not.
-use mandacaru_core::paw::record::{reload_errors, RELOAD_LEVEL_TOLERANCE};
+use mandacaru_paw::{record::reload_errors, record::RELOAD_LEVEL_TOLERANCE};
 
 #[test]
 fn only_a_bound_level_that_moved_beyond_the_tolerance_is_reported() {

@@ -1,4 +1,4 @@
-use mandacaru_core::math::{angular, radial::gauss_legendre};
+use mandacaru_math::{angular, radial::gauss_legendre};
 use std::f64::consts::PI;
 
 #[test]

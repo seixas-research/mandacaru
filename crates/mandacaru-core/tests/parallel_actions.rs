@@ -7,11 +7,8 @@
 //! overlap) gives the same energy, gradient and state on every thread count, in both storage
 //! precisions.
 
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{sparse::SparseMatrix, Basis, Encoding, Operator, C64},
-    Context,
-};
+use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator};
+use mandacaru_math::{storage::Precision, Context, C64};
 
 /// A deterministic Pauli sum on `n` qubits: `groups` flip masks with several `Z` patterns each,
 /// so the strings of one mask must be summed together, and no identity string.
@@ -254,11 +251,10 @@ fn product_run(
     let ctx = Context::new(Some(threads), 1 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", modes, electrons).unwrap();
     let h = hubbard(&ctx, &encoding, modes / 2);
-    let mut problem =
-        mandacaru_core::quantum::QuantumProblem::new(&ctx, encoding, h, true, false, true)
-            .unwrap()
-            .with_precision(precision);
-    let pool = mandacaru_core::quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
+    let mut problem = mandacaru_quantum::QuantumProblem::new(&ctx, encoding, h, true, false, true)
+        .unwrap()
+        .with_precision(precision);
+    let pool = mandacaru_quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
     let mut combined = Vec::new();
     let mut members = Vec::new();
     for (g, visible) in pool.operators.into_iter().zip(pool.screenable) {

@@ -1,9 +1,10 @@
 //! The Dirac quantum numbers of a subshell (`models::relativity`): `kappa`, `l`, `j`, the
 //! degeneracy, the spin-orbit difference and the hydrogenic Dirac level, against their
 //! definitions.
-use mandacaru_core::models::relativity::{
-    degeneracy, hydrogenic_dirac_energy, j_average, j_of, kappa_of, kappa_values, l_of,
-    spin_orbit_difference, SPEED_OF_LIGHT,
+use mandacaru_models::{
+    relativity::degeneracy, relativity::hydrogenic_dirac_energy, relativity::j_average,
+    relativity::j_of, relativity::kappa_of, relativity::kappa_values, relativity::l_of,
+    relativity::spin_orbit_difference, relativity::SPEED_OF_LIGHT,
 };
 
 #[test]
@@ -49,14 +50,15 @@ fn the_hydrogenic_dirac_level_has_its_limits_and_refuses_an_unbound_state() {
 fn the_j_average_weights_each_j_by_its_degeneracy() {
     assert_eq!(j_average(0, |_| -0.25), -0.25);
     let levels = |kappa: i32| if kappa > 0 { -1.0 } else { -0.4 };
-    assert_eq!(j_average(1, levels), (2. * -1.0 + 4. * -0.4) / 6.);
+    assert_eq!(j_average(1, levels), (-2. + 4. * -0.4) / 6.);
 }
 
 #[test]
 fn the_mass_terms_and_the_two_components_follow_their_definitions() {
-    use mandacaru_core::math::radial::uniform_grid;
-    use mandacaru_core::models::relativity::{
-        large_component, mass_terms, small_component, spin_orbit_radial, PotentialTerms,
+    use mandacaru_math::radial::uniform_grid;
+    use mandacaru_models::{
+        relativity::large_component, relativity::mass_terms, relativity::small_component,
+        relativity::spin_orbit_radial, relativity::PotentialTerms,
     };
     let r = uniform_grid(400, 10.0);
     assert_eq!(r.len(), 400);

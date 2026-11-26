@@ -17,7 +17,7 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_support;
 
-use mandacaru_core::periodic::stress_terms::{electrostatic, Strain};
+use mandacaru_periodic::{stress_terms::electrostatic, stress_terms::Strain};
 use periodic_stress_support::{
     entry,
     gates::{bites, gate, negated, transposed, Tensor},

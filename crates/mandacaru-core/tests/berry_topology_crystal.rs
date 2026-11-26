@@ -11,7 +11,7 @@ mod berry_support;
 mod setup_shells_support;
 
 use berry_support::*;
-use mandacaru_core::periodic::berry::{flow, parity, Bands};
+use mandacaru_periodic::{berry::flow, berry::parity, berry::Bands};
 
 #[test]
 fn a_spin_degenerate_centrosymmetric_crystal_has_z2_zero_by_parity_and_by_one_flow() {
@@ -93,22 +93,3 @@ fn a_crystal_without_an_inversion_center_refuses_the_parity_route_and_keeps_the_
     let plane = flow::plane_flow(&sampler, 2, 0, [3, 3, 3], 0.5, Bands::Occupied).unwrap();
     assert_eq!(plane.z2.as_ref().unwrap().parity, 0);
 }
-
-/// HI (3.04 Bohr bond along a_1) in a skew cell on lda-fr, the cell of `berry_functionals`.
-fn hi_spinor() -> Cell {
-    Cell {
-        library: "lda-fr",
-        symbols: vec!["I", "H"],
-        lattice: nalgebra::Matrix3::new(8.5, 0.8, 0.4, 0., 7., 0.6, 0., 0., 7.5),
-        grid: [23, 19, 20],
-        fractional: vec![[0.1, 0.2, 0.15], [0.1 + 3.04 / 8.5, 0.2, 0.15]],
-        moments: vec![0.; 2],
-        spin: false,
-        spinor: true,
-        functional: "lda",
-        mesh: [2, 1, 1],
-        hubbard: None,
-        width: 1e-3,
-    }
-}
-

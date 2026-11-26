@@ -2,7 +2,7 @@
 //! it replaces: the energy at once and the gradient when the optimizer asks for it.
 mod product_ansatz_support;
 
-use mandacaru_core::math::storage::Precision;
+use mandacaru_math::storage::Precision;
 use product_ansatz_support::problem;
 
 /// The deferred gradient of a probe, forced after the energy was read, is the evaluation's: the

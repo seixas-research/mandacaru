@@ -6,13 +6,9 @@
 //! largest element on the library's water, is projected out).
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{
-        multipoles::{gradient_integrals, position_integrals},
-        MolecularIntegrals,
-    },
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{
+    multipoles::gradient_integrals, multipoles::position_integrals, MolecularIntegrals,
 };
 use nalgebra::DMatrix;
 
@@ -89,7 +85,7 @@ fn the_dipole_of_a_symmetric_pair_sits_at_its_center() {
 
 fn library_water(ctx: &Context, set: &str) -> MolecularIntegrals {
     use paw_molecular_support::{analytic_shells, dataset, molecule};
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let oxygen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, set, "O"));
     let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, set, "H"));
     molecule(
@@ -134,7 +130,7 @@ fn the_gradient_integrals_are_antisymmetric() {
 
 /// Library water with the projectors in `basis` (`"raw"` or `"dual"`).
 fn library_water_in(ctx: &Context, basis: &str) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let (o, h) = (
         paw_molecular_support::dataset::read(ctx, "lda-sr", "O"),
         paw_molecular_support::dataset::read(ctx, "lda-sr", "H"),
@@ -187,7 +183,7 @@ fn the_dipole_moment_is_the_field_derivative_of_the_energy() {
     // differences at 2e-3 and 1e-3 a.u. (Richardson), on every axis; the neutral molecule's
     // moment does not depend on the origin; the closed shell run unrestricted (two density
     // matrices, each counted once) has the restricted moment.
-    use mandacaru_core::molecular::{multipoles::dipole_moment, ScfOptions};
+    use mandacaru_molecular::{multipoles::dipole_moment, ScfOptions};
     use paw_molecular_support::dataset;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let mut integrals = library_water(&ctx, "lda-sr");
@@ -256,9 +252,7 @@ fn the_dipole_moment_is_the_field_derivative_of_the_energy() {
         );
         misses.push((electronic + field).abs());
     }
-    for a in 0..m * m {
-        integrals.one.as_mut_slice()[a] = base[a];
-    }
+    integrals.one.as_mut_slice()[..m * m].copy_from_slice(&base[..m * m]);
     let size = moment.iter().map(|v| v * v).sum::<f64>().sqrt();
     println!("water LDA: |mu| {size:.6} e Bohr; origin shift {origin:.2e}; unrestricted {channels:.2e}; field misses {misses:?}");
     assert!(channels < 1e-8, "{channels:e}");
@@ -266,4 +260,3 @@ fn the_dipole_moment_is_the_field_derivative_of_the_energy() {
     assert!(misses.iter().all(|m| *m < 1e-6), "{misses:?}");
     assert!(size > 0.5 && size < 1., "{size}");
 }
-

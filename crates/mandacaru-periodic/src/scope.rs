@@ -1,0 +1,85 @@
+//! The scope of the crystal's analytic derivatives, one list for the force and the stress
+//! (REFACTOR P5). [`forces`] and [`stress`] refuse a crystal the engines do not differentiate,
+//! from the crystal itself; [`check_request`] is the provider-level guard both engines run on
+//! the request of any provider (the crystal's or a test's).
+//!
+//! What is refused, in this order (a crystal with two faults raises the first):
+//! - an unknown functional and float32 data ([`check_request`]);
+//! - a DFT+U hybrid that is a spinor ([`require_hubbard_hybrid_scope`]);
+//! - a hybrid without the PAW spheres of its sites block;
+//! - more than two spin channels;
+//! - a k mesh reduced by space-group symmetry whose operations the snapshot does not carry
+//!   ([`reduced_mesh`]; with them the engines average the k-sum over the group, CF-6).
+//!
+//! A DFT+U crystal, a collinear spin-polarized crystal and a spinor, magnetic or not, hybrid or
+//! not, are differentiated; with a hybrid the +U layer is differentiated for the collinear
+//! crystal (one or two spin channels, the whole mesh, its time-reversal half or the space-group
+//! wedge).
+use crate::gradient::scf::{is_reduced, reduced_mesh, request, require_hubbard_hybrid_scope};
+use crate::gradient::Request;
+use crate::Crystal;
+use mandacaru_math::{Error, Result};
+use mandacaru_models::hubbard_request::Use;
+
+/// The derivative a scope is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Derivative {
+    Force,
+    Stress,
+}
+
+impl Derivative {
+    fn refusal(self, what: &str) -> Error {
+        Error::Unsupported(match self {
+            Derivative::Force => format!("crystal forces are not available for {what}"),
+            Derivative::Stress => {
+                format!("the analytic crystal stress is not available for {what}")
+            }
+        })
+    }
+    fn hubbard_scope(self) -> Use {
+        match self {
+            Derivative::Force => Use::CrystalForce,
+            Derivative::Stress => Use::CrystalStress,
+        }
+    }
+}
+
+/// Refuses a crystal whose analytic forces the engine does not differentiate (module docs).
+pub fn forces(c: &Crystal) -> Result<()> {
+    require(c, Derivative::Force)
+}
+
+/// Refuses a crystal whose analytic stress the engine does not differentiate (module docs).
+pub fn stress(c: &Crystal) -> Result<()> {
+    require(c, Derivative::Stress)
+}
+
+fn require(c: &Crystal, derivative: Derivative) -> Result<()> {
+    check_request(&request(c), derivative)?;
+    require_hubbard_hybrid_scope(c, derivative.hubbard_scope())?;
+    if c.screened_exchange()?.is_some() && c.hybrid.is_none() {
+        return Err(
+            derivative.refusal("a hybrid crystal without the PAW spheres of its sites block")
+        );
+    }
+    if c.spins != 1 && c.spins != 2 {
+        return Err(derivative.refusal("a crystal with more than two spin channels"));
+    }
+    if is_reduced(c) {
+        reduced_mesh(c).map_err(|cause| derivative.refusal(&cause))?;
+    }
+    Ok(())
+}
+
+/// The provider-level guard of both engines: an unknown functional raises, and float32 data is
+/// refused. Every known functional is differentiated (a meta-GGA through P6/E6, spinor included;
+/// rVV10 needs no term of its own: its kernel depends on the positions only through the density,
+/// and its partials join the semilocal ones in `v_xc`, which the Local and core terms contract).
+pub fn check_request(request: &Request, derivative: Derivative) -> Result<()> {
+    mandacaru_models::functional(&request.functional)?;
+    if request.single_precision {
+        return Err(derivative.refusal("float32 data"));
+    }
+    Ok(())
+}

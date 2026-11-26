@@ -1,9 +1,7 @@
-use mandacaru_core::{
-    quantum::search::learning::{
-        data::Dataset,
-        training::{self, Model, Options},
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_quantum::{
+    search::learning::data::Dataset, search::learning::training, search::learning::training::Model,
+    search::learning::training::Options,
 };
 use serde_json::json;
 
@@ -136,7 +134,7 @@ fn native_training_lowers_observed_loss_preserves_archives_and_releases_every_bu
 
 #[test]
 fn both_kinds_are_assessed_and_the_ranker_draws_from_its_own_scores() {
-    use mandacaru_core::quantum::search::learning::training::Kind;
+    use mandacaru_quantum::search::learning::training::Kind;
     let context = Context::new(Some(1), 256 << 20).unwrap();
     let data = Dataset::from_json(&context, &observations(), "molecule").unwrap();
     let options = Options {
@@ -202,8 +200,9 @@ fn both_kinds_are_assessed_and_the_ranker_draws_from_its_own_scores() {
 
 #[test]
 fn the_gradient_teaches_only_the_first_stage_of_training() {
-    use mandacaru_core::quantum::search::learning::training::{
-        first_choice, softmax, taught_choice, teacher_weight,
+    use mandacaru_quantum::{
+        search::learning::training::first_choice, search::learning::training::softmax,
+        search::learning::training::taught_choice, search::learning::training::teacher_weight,
     };
     // The weight starts at `mixing` and reaches zero at the fraction of the steps, then stays there.
     assert_eq!(teacher_weight(0.3, 0.2, 0, 100), 0.3);
@@ -234,7 +233,9 @@ fn the_gradient_teaches_only_the_first_stage_of_training() {
 
 #[test]
 fn edit_dataset_ingests_insert_delete_and_replace_with_optional_curvatures() {
-    use mandacaru_core::quantum::search::learning::data::{EditDataset, EditKind};
+    use mandacaru_quantum::{
+        search::learning::data::EditDataset, search::learning::data::EditKind,
+    };
 
     let context = Context::new(Some(1), 64 << 20).unwrap();
     let problem = json!({
@@ -301,9 +302,9 @@ fn edit_dataset_ingests_insert_delete_and_replace_with_optional_curvatures() {
 
 #[test]
 fn fit_edit_model_fits_insert_delete_and_replace_heads() {
-    use mandacaru_core::quantum::search::learning::{
-        data::{EditDataset, EditKind},
-        training::fit_edit_model,
+    use mandacaru_quantum::{
+        search::learning::data::EditDataset, search::learning::data::EditKind,
+        search::learning::training::fit_edit_model,
     };
 
     let context = Context::new(Some(1), 64 << 20).unwrap();
@@ -364,7 +365,7 @@ fn fit_edit_model_fits_insert_delete_and_replace_heads() {
         }
     }
     let fitted: serde_json::Value = serde_json::from_str(
-        &mandacaru_core::quantum::search::learning::training::fit_edit_json(
+        &mandacaru_quantum::search::learning::training::fit_edit_json(
             &context,
             &payload,
             "molecule",

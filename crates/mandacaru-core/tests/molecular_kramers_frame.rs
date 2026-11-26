@@ -1,10 +1,8 @@
 //! The deterministic frame of a Kramers pair of spinors: whatever unitary rotation and global phase
 //! the eigensolver returned for the pair, the frame is the same, and the spin projection on the
 //! frame axis is diagonal with the larger eigenvalue first.
-use mandacaru_core::{
-    molecular::kramers_frame::{fix_pair, spin_projection},
-    quantum::C64,
-};
+use mandacaru_math::C64;
+use mandacaru_molecular::{kramers_frame::fix_pair, kramers_frame::spin_projection};
 use nalgebra::DMatrix;
 
 /// A tiny deterministic generator (xorshift), uniform in (-0.5, 0.5).
@@ -45,8 +43,8 @@ fn rotation(random: &mut Random) -> [[C64; 2]; 2] {
     let norm = (a[0].norm_sqr() + a[1].norm_sqr()).sqrt();
     let a = [a[0] / norm, a[1] / norm];
     let b = [-a[1].conj(), a[0].conj()];
-    let phase = C64::from_polar(1., 6.283 * (random.next() + 0.5));
-    let second = C64::from_polar(1., 6.283 * (random.next() + 0.5));
+    let phase = C64::from_polar(1., std::f64::consts::TAU * (random.next() + 0.5));
+    let second = C64::from_polar(1., std::f64::consts::TAU * (random.next() + 0.5));
     [[a[0] * phase, b[0] * second], [a[1] * phase, b[1] * second]]
 }
 

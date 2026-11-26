@@ -22,10 +22,8 @@ mod setup_shells_support;
 
 use paw_supercell_support::{cells_with_basis, lithium_hydride_cell, silicon_cell, Primitive};
 
-use mandacaru_core::{
-    molecular::{integrals::Eri, periodic::paw::PawSupercell, MolecularIntegrals},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_molecular::{integrals::Eri, periodic::paw::PawSupercell, MolecularIntegrals};
 use std::sync::Arc;
 
 const BUDGET: usize = 2 << 30;
@@ -137,4 +135,3 @@ fn silicon_two_cells_dzp_stays_under_the_estimate() {
         52
     );
 }
-

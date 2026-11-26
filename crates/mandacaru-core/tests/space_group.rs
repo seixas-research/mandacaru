@@ -1,4 +1,4 @@
-use mandacaru_core::periodic::space_group::{find, Cell};
+use mandacaru_periodic::{space_group::find, space_group::Cell};
 use nalgebra::Matrix3;
 
 #[test]
@@ -247,7 +247,7 @@ fn test_error_handling() {
 
 #[test]
 fn test_million_length_axis_sparse_grid() {
-    use mandacaru_core::periodic::space_group::search::SparseGrid;
+    use mandacaru_periodic::space_group::search::SparseGrid;
     let lat = Matrix3::new(2.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1e6);
     let frac = [[0.0, 0.0, 0.0]];
     let labels = [1];
@@ -258,8 +258,8 @@ fn test_million_length_axis_sparse_grid() {
 
 #[test]
 fn test_find_with_context_respects_budget() {
-    use mandacaru_core::periodic::space_group::find_with_context;
-    use mandacaru_core::{Context, Error};
+    use mandacaru_math::{Context, Error};
+    use mandacaru_periodic::space_group::find_with_context;
 
     let lat = Matrix3::new(2.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 12.0);
     let frac = [[0.0, 0.0, 0.0]];

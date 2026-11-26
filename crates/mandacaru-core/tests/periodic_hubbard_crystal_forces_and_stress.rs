@@ -2,25 +2,19 @@
 mod periodic_gradient_crystals_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    models::{
-        hubbard::Form,
-        hubbard_request::{Request, Use},
-        hubbard_slater::Ratios,
-        hubbard_spinor::{
-            require_time_reversal_invariant, Layout as SpinorLayout, Occupation as SpinorOcc,
-        },
-    },
-    paw::digest::dataset_content_sha256,
-    periodic::{
-        gradient::{scf, Derivatives},
-        hubbard::{Seed, Shell, Spec},
-        response::{forces as crystal_forces, stress_all_entries},
-        setup::parse::{create_setup, AtomSpec, SetupInput},
-        solver::Options as SolverOptions,
-        stress_terms::crystal::{crystal_strain, crystal_stress, refuse as stress_refuse},
-    },
-    Context, Error,
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{
+    hubbard::Form, hubbard_request::Request, hubbard_request::Use, hubbard_slater::Ratios,
+    hubbard_spinor::require_time_reversal_invariant, hubbard_spinor::Layout as SpinorLayout,
+    hubbard_spinor::Occupation as SpinorOcc,
+};
+use mandacaru_paw::digest::dataset_content_sha256;
+use mandacaru_periodic::{
+    gradient::Derivatives, hubbard::Seed, hubbard::Shell, hubbard::Spec,
+    response::forces as crystal_forces, response::stress_all_entries, scope,
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    solver::Options as SolverOptions, stress_terms::crystal::crystal_strain,
+    stress_terms::crystal::crystal_stress,
 };
 use nalgebra::{Matrix3, Vector3};
 use periodic_gradient_crystals_support::{inputs, provider, Data};
@@ -55,8 +49,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
 
     // 1. Inactive/None hubbard hook returns None
     assert!(data.crystal.hubbard_hook().is_none());
-    scf::refuse(&data.crystal).expect("plain crystal is differentiated");
-    stress_refuse(&data.crystal).expect("plain crystal stress is differentiated");
+    scope::forces(&data.crystal).expect("plain crystal is differentiated");
+    scope::stress(&data.crystal).expect("plain crystal stress is differentiated");
 
     // Inactive hubbard (U - J = 0)
     data.crystal.hubbard = Some(Spec {
@@ -65,8 +59,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     });
     assert!(!data.crystal.hubbard.as_ref().unwrap().is_active());
     assert!(data.crystal.hubbard_hook().is_none());
-    scf::refuse(&data.crystal).expect("inactive hubbard crystal is differentiated");
-    stress_refuse(&data.crystal).expect("inactive hubbard crystal stress is differentiated");
+    scope::forces(&data.crystal).expect("inactive hubbard crystal is differentiated");
+    scope::stress(&data.crystal).expect("inactive hubbard crystal stress is differentiated");
 
     // 2. Active hubbard (U = 0.1) on semilocal scalar crystal is ACCEPTED
     data.crystal.hubbard = Some(Spec {
@@ -75,16 +69,16 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     });
     assert!(data.crystal.hubbard.as_ref().unwrap().is_active());
     assert!(data.crystal.hubbard_hook().is_some());
-    scf::refuse(&data.crystal).expect("active DFT+U semilocal crystal must be accepted");
-    stress_refuse(&data.crystal).expect("active DFT+U semilocal crystal stress must be accepted");
+    scope::forces(&data.crystal).expect("active DFT+U semilocal crystal must be accepted");
+    scope::stress(&data.crystal).expect("active DFT+U semilocal crystal stress must be accepted");
 
     // 3. Active Dudarev and Liechtenstein DFT+U on spinor crystal are both ACCEPTED
     data.crystal.spinor = true;
-    scf::refuse(&data.crystal).expect("Dudarev spinor DFT+U forces must be accepted");
-    stress_refuse(&data.crystal).expect("Dudarev spinor DFT+U stress must be accepted");
+    scope::forces(&data.crystal).expect("Dudarev spinor DFT+U forces must be accepted");
+    scope::stress(&data.crystal).expect("Dudarev spinor DFT+U stress must be accepted");
     data.crystal.hubbard.as_mut().unwrap().form = Form::Liechtenstein;
-    scf::refuse(&data.crystal).expect("Liechtenstein spinor DFT+U forces must be accepted");
-    stress_refuse(&data.crystal).expect("Liechtenstein spinor DFT+U stress must be accepted");
+    scope::forces(&data.crystal).expect("Liechtenstein spinor DFT+U forces must be accepted");
+    scope::stress(&data.crystal).expect("Liechtenstein spinor DFT+U stress must be accepted");
     data.crystal.hubbard.as_mut().unwrap().form = Form::Dudarev;
     data.crystal.spinor = false;
 
@@ -98,14 +92,14 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
         shells: vec![dummy_shell(0.1)],
     });
     assert!(hybrid.crystal.hubbard_hook().is_some());
-    scf::refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's forces must be accepted");
-    stress_refuse(&hybrid.crystal).expect("a DFT+U hybrid crystal's stress must be accepted");
+    scope::forces(&hybrid.crystal).expect("a DFT+U hybrid crystal's forces must be accepted");
+    scope::stress(&hybrid.crystal).expect("a DFT+U hybrid crystal's stress must be accepted");
     // ... and the crystal that arm leaves out (a spinor) is refused by name, forces and stress
     // alike. Two spin channels are accepted.
-    let named = |crystal: &mandacaru_core::periodic::Crystal, cause: &str| {
+    let named = |crystal: &mandacaru_periodic::Crystal, cause: &str| {
         for error in [
-            scf::refuse(crystal).expect_err("must be refused"),
-            stress_refuse(crystal).expect_err("must be refused"),
+            scope::forces(crystal).expect_err("must be refused"),
+            scope::stress(crystal).expect_err("must be refused"),
         ] {
             assert!(
                 matches!(&error, Error::Unsupported(m) if m.contains("hubbard_u")
@@ -115,8 +109,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
         }
     };
     hybrid.crystal.spins = 2;
-    scf::refuse(&hybrid.crystal).expect("two spin channels are in scope");
-    stress_refuse(&hybrid.crystal).expect("two spin channels are in scope");
+    scope::forces(&hybrid.crystal).expect("two spin channels are in scope");
+    scope::stress(&hybrid.crystal).expect("two spin channels are in scope");
     hybrid.crystal.spins = 1;
     hybrid.crystal.spinor = true;
     named(&hybrid.crystal, Use::Spinor.name());
@@ -126,8 +120,8 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     let original_functional = data.crystal.functional.clone();
     data.crystal.functional = "hse06".to_string();
     for error in [
-        scf::refuse(&data.crystal).expect_err("a hybrid without spheres must be refused"),
-        stress_refuse(&data.crystal).expect_err("a hybrid without spheres must be refused"),
+        scope::forces(&data.crystal).expect_err("a hybrid without spheres must be refused"),
+        scope::stress(&data.crystal).expect_err("a hybrid without spheres must be refused"),
     ] {
         assert!(
             matches!(&error, Error::Unsupported(m) if m.contains("PAW spheres")),
@@ -215,10 +209,7 @@ fn dim_setup_input(
     mesh: Option<([usize; 3], bool)>,
     symmetry: bool,
     hubbard_json: Option<&str>,
-) -> (
-    SetupInput,
-    Vec<Arc<mandacaru_core::paw::record::PawDataset>>,
-) {
+) -> (SetupInput, Vec<Arc<mandacaru_paw::record::PawDataset>>) {
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join(library);
     let files: Vec<_> = species
@@ -640,7 +631,6 @@ fn e8_6_liechtenstein_unpolarized_forces_and_stress() {
         r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.6, "form": "liechtenstein", "f4_f2": 0.7}}"#,
     );
 }
-
 
 #[test]
 fn e8_6_liechtenstein_spinor_forces_and_stress() {

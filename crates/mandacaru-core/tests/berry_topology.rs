@@ -12,12 +12,9 @@
 mod berry_models_support;
 
 use berry_models_support::*;
-use mandacaru_core::{
-    periodic::berry::{
-        links,
-        topology::{self, Adaptive, Flow},
-    },
-    quantum::C64,
+use mandacaru_math::C64;
+use mandacaru_periodic::{
+    berry::links, berry::topology, berry::topology::Adaptive, berry::topology::Flow,
 };
 use std::f64::consts::PI;
 

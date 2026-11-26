@@ -17,17 +17,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use mandacaru_core::{
-    molecular::{
-        integrals::{cholesky_from_columns, Eri, PairColumns},
-        variational_gradient::{
-            closed_shell::{relax, ClosedShell, Rotation},
-            cphf::{self, Closed},
-            kernels::{coulomb_exchange, fock_response, Factors},
-        },
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_molecular::{
+    integrals::cholesky_from_columns, integrals::Eri, variational_gradient::closed_shell::relax,
+    variational_gradient::closed_shell::ClosedShell, variational_gradient::closed_shell::Rotation,
+    variational_gradient::cphf, variational_gradient::cphf::Closed,
+    variational_gradient::kernels::coulomb_exchange, variational_gradient::kernels::Factors,
 };
+use mandacaru_paw::pair_leaves::PairColumns;
 use nalgebra::{DMatrix, DVector};
 
 struct Counting;
@@ -167,12 +164,12 @@ impl PairColumns for Columns {
     fn m(&self) -> usize {
         self.m
     }
-    fn diagonal(&self) -> mandacaru_core::Result<Vec<f64>> {
+    fn diagonal(&self) -> mandacaru_math::Result<Vec<f64>> {
         Ok((0..self.f.nrows())
             .map(|a| self.f.row(a).norm_squared())
             .collect())
     }
-    fn column(&self, pivot: usize) -> mandacaru_core::Result<Vec<f64>> {
+    fn column(&self, pivot: usize) -> mandacaru_math::Result<Vec<f64>> {
         let row = self.f.row(pivot).transpose();
         Ok((&self.f * row).as_slice().to_vec())
     }
@@ -188,24 +185,6 @@ fn from_columns(ctx: &Context, m: usize, rank: usize, rng: &mut Rng) -> Eri {
     let scale = (0.45 / rank as f64).sqrt();
     let f = DMatrix::from_fn(pairs, rank, |_, _| scale * rng.next());
     cholesky_from_columns(ctx, &Columns { m, f }, 1e-12, None).unwrap()
-}
-
-/// The report of one relaxation.
-struct Measured {
-    factors: usize,
-    peak: usize,
-    reserved: usize,
-    forms: usize,
-    seconds: f64,
-}
-
-/// The relaxation of `o` doubly occupied orbitals with the first frozen and an MP2 selection
-/// (`active` orbitals), on `m` orbitals whose factors have rank `ratio` of the pairs, under a
-/// `Context` of `budget` bytes.
-fn relaxation(m: usize, o: usize, active: usize, ratio: f64, budget: usize) -> Measured {
-    relaxation_of(m, o, active, budget, |ctx, rng| {
-        factored(ctx, m, ratio, rng)
-    })
 }
 
 /// [`relaxation`] on the factors `build` makes in the `Context`.
@@ -284,8 +263,8 @@ fn relaxation_of(
         // occupations in descending order within the virtual block.
         let keep: Vec<usize> = (1..o).collect();
         let local = DMatrix::from_fn(keep.len(), keep.len(), |a, b| doo[(keep[a], keep[b])]);
-        let (occ_values, occ_vectors) = mandacaru_core::math::linalg::real_eigen(local).unwrap();
-        let (vir_values, vir_vectors) = mandacaru_core::math::linalg::real_eigen(dvv).unwrap();
+        let (occ_values, occ_vectors) = mandacaru_math::linalg::real_eigen(local).unwrap();
+        let (vir_values, vir_vectors) = mandacaru_math::linalg::real_eigen(dvv).unwrap();
         let mut rotation = DMatrix::<f64>::zeros(m, m);
         let mut occupations = vec![0.; m];
         rotation[(0, 0)] = 1.;
@@ -430,3 +409,13 @@ fn the_relaxation_of_96_orbitals_from_synthetic_pair_columns_runs_under_a_512_mb
     assert!(measured.peak < 512 << 20, "{} MB", megabytes(measured.peak));
 }
 
+/// The report of one relaxation.
+// Its reader was a slow test deleted on 2026-11-25; the record is still filled.
+#[allow(dead_code)]
+struct Measured {
+    factors: usize,
+    peak: usize,
+    reserved: usize,
+    forms: usize,
+    seconds: f64,
+}

@@ -17,7 +17,6 @@ mod derived;
 mod dipole;
 mod downfold;
 mod excitations;
-mod factorization;
 mod finite_size;
 mod geometry;
 mod hubbard;
@@ -25,13 +24,11 @@ mod kpath;
 mod measurement;
 mod models;
 mod molecular;
-mod orbitals;
 mod parquet;
 mod paw_basis;
 mod paw_diagnose;
 mod paw_generate;
 mod paw_multipole;
-mod paw_onecenter;
 mod paw_pseudize;
 mod paw_record;
 mod paw_validate;
@@ -39,6 +36,7 @@ mod periodic;
 mod persistence;
 mod quantum;
 mod real_time;
+mod request;
 mod run_log;
 mod sparse;
 mod symmetry;
@@ -54,84 +52,100 @@ use geometry::{PyGeometry, PyGrid, PySpatialGrid, Workspace};
 // in detached work. Free-threaded support needs a separate NumPy alias audit.
 #[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("BOHR_TO_ANGSTROM", mandacaru_core::units::BOHR_TO_ANGSTROM)?;
-    m.add("HARTREE_TO_EV", mandacaru_core::units::HARTREE_TO_EV)?;
-    m.add("ANGSTROM_TO_BOHR", mandacaru_core::units::ANGSTROM_TO_BOHR)?;
+    m.add("BOHR_TO_ANGSTROM", mandacaru_math::units::BOHR_TO_ANGSTROM)?;
+    m.add("HARTREE_TO_EV", mandacaru_math::units::HARTREE_TO_EV)?;
+    m.add("ANGSTROM_TO_BOHR", mandacaru_math::units::ANGSTROM_TO_BOHR)?;
     m.add(
         "PERIODIC_FORCE_STEP",
-        mandacaru_core::quantum::periodic_response::FORCE_STEP,
+        mandacaru_quantum::periodic_response::FORCE_STEP,
     )?;
-    m.add("EV_TO_HARTREE", mandacaru_core::units::EV_TO_HARTREE)?;
+    m.add("EV_TO_HARTREE", mandacaru_math::units::EV_TO_HARTREE)?;
     m.add(
         "DEFAULT_CHOLESKY_TOLERANCE_EV",
-        mandacaru_core::molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_EV,
+        mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_EV,
     )?;
     // The defaults of the basis options, one definition, in Rust.
     m.add(
         "DEFAULT_ENERGY_SHIFT",
-        mandacaru_core::paw::basis_recipe::DEFAULT_ENERGY_SHIFT,
+        mandacaru_paw::basis_recipe::DEFAULT_ENERGY_SHIFT,
     )?;
     m.add(
         "MIN_ENERGY_SHIFT",
-        mandacaru_core::paw::basis_recipe::MIN_ENERGY_SHIFT,
+        mandacaru_paw::basis_recipe::MIN_ENERGY_SHIFT,
     )?;
     m.add(
         "CONFINEMENT_AMPLITUDE",
-        mandacaru_core::basis::confinement::AMPLITUDE,
+        mandacaru_basis::confinement::AMPLITUDE,
     )?;
     m.add(
         "CONFINEMENT_INNER_FRACTION",
-        mandacaru_core::basis::confinement::INNER_FRACTION,
+        mandacaru_basis::confinement::INNER_FRACTION,
     )?;
     m.add(
         "FILTER_NYQUIST_FRACTION",
-        mandacaru_core::basis::filter::NYQUIST_FRACTION,
+        mandacaru_basis::filter::NYQUIST_FRACTION,
     )?;
     m.add(
         "DEFAULT_RMS_RATIO",
-        mandacaru_core::basis::diffuse::DEFAULT_RMS_RATIO,
+        mandacaru_basis::diffuse::DEFAULT_RMS_RATIO,
     )?;
     m.add(
         "DEFAULT_SHELL_RATIO",
-        mandacaru_core::basis::diffuse::default_shell_ratio(),
+        mandacaru_basis::diffuse::default_shell_ratio(),
     )?;
     m.add(
         "DEFAULT_CUTOFF_NORM",
-        mandacaru_core::basis::diffuse::DEFAULT_CUTOFF_NORM,
+        mandacaru_basis::diffuse::DEFAULT_CUTOFF_NORM,
     )?;
-    m.add(
-        "MAX_CUTOFF_NORM",
-        mandacaru_core::basis::diffuse::MAX_CUTOFF_NORM,
-    )?;
+    m.add("MAX_CUTOFF_NORM", mandacaru_basis::diffuse::MAX_CUTOFF_NORM)?;
     m.add(
         "LINEAR_DEPENDENCE_TOL",
-        mandacaru_core::paw::basis_recipe::DIFFUSE_LINEAR_DEPENDENCE_TOL,
+        mandacaru_paw::basis_recipe::DIFFUSE_LINEAR_DEPENDENCE_TOL,
     )?;
     m.add(
         "FUNCTIONALS",
-        mandacaru_core::models::FUNCTIONALS
+        mandacaru_models::FUNCTIONALS
             .iter()
             .map(|f| f.name)
             .collect::<Vec<_>>(),
     )?;
     m.add(
         "ACTIVE_SPACE_METHODS",
-        mandacaru_core::molecular::active::METHODS.to_vec(),
+        mandacaru_molecular::active::METHODS.to_vec(),
     )?;
     m.add(
         "OPTIMIZERS",
-        mandacaru_core::quantum::optimizer::Method::NAMES.to_vec(),
+        mandacaru_quantum::optimizer::Method::NAMES.to_vec(),
     )?;
+    m.add(
+        "OPERATOR_POOLS",
+        mandacaru_engine::request::OPERATOR_POOLS.to_vec(),
+    )?;
+    m.add(
+        "ANSATZ_NAMES",
+        mandacaru_engine::request::ANSATZ_NAMES.to_vec(),
+    )?;
+    m.add(
+        "TWO_BODY_METHODS",
+        mandacaru_engine::request::TWO_BODY_METHODS.to_vec(),
+    )?;
+    m.add("MAPPINGS", mandacaru_engine::request::MAPPINGS.to_vec())?;
     // The smallest settings a complex64 state resolves: one definition, in Rust.
     m.add(
         "FLOAT32_ENERGY_FLOOR_HA",
-        mandacaru_core::quantum::amplitude::FLOAT32_FLOORS.energy,
+        mandacaru_algebra::amplitude::FLOAT32_FLOORS.energy,
     )?;
     m.add(
         "FLOAT32_GRADIENT_FLOOR",
-        mandacaru_core::quantum::amplitude::FLOAT32_FLOORS.gradient,
+        mandacaru_algebra::amplitude::FLOAT32_FLOORS.gradient,
     )?;
     m.add_function(wrap_pyfunction!(context::num_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(models::parse_method, m)?)?;
+    m.add_function(wrap_pyfunction!(request::method_table, m)?)?;
+    m.add_class::<request::PyRequest>()?;
+    m.add_function(wrap_pyfunction!(models::capability_table, m)?)?;
+    m.add_function(wrap_pyfunction!(models::functional_table, m)?)?;
+    m.add_function(wrap_pyfunction!(models::dispersion_total, m)?)?;
     m.add_function(wrap_pyfunction!(molecular::two_body_representation, m)?)?;
     m.add_function(wrap_pyfunction!(excitations::molecular_excitations, m)?)?;
     m.add_function(wrap_pyfunction!(excitations::excited_state_options, m)?)?;
@@ -177,7 +191,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(derived::ratio, m)?)?;
     m.add_function(wrap_pyfunction!(derived::grid_cell, m)?)?;
     m.add_function(wrap_pyfunction!(derived::grid_coordinates, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::decimal_digits, m)?)?;
     m.add_function(wrap_pyfunction!(derived::rounded, m)?)?;
     m.add_function(wrap_pyfunction!(derived::descending_weights, m)?)?;
     m.add_function(wrap_pyfunction!(derived::max_abs, m)?)?;
@@ -205,7 +218,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(measurement::budget_check, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;
-    m.add_function(wrap_pyfunction!(quantum::state_norm_squared, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_norm, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_inner, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::require_normalized_state, m)?)?;
@@ -222,7 +234,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     paw_diagnose::register(m)?;
     paw_generate::register(m)?;
     paw_multipole::register(m)?;
-    paw_onecenter::register(m)?;
     paw_pseudize::register(m)?;
     paw_record::register(m)?;
     paw_validate::register(m)?;
@@ -240,7 +251,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     angular::register(m)?;
     models::register(m)?;
     geometry::register(m)?;
-    orbitals::register(m)?;
     sparse::register(m)?;
     measurement::register(m)?;
     m.add_class::<PyContext>()?;
@@ -252,14 +262,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<quantum::PyOperator>()?;
     m.add_class::<advanced::PyPropagator>()?;
     m.add_function(wrap_pyfunction!(advanced::fourier_spectrum, m)?)?;
-    m.add_function(wrap_pyfunction!(advanced::givens_decomposition, m)?)?;
-    m.add_function(wrap_pyfunction!(factorization::double_factorization, m)?)?;
-    m.add_function(wrap_pyfunction!(
-        factorization::spatial_double_factorization,
-        m
-    )?)?;
-    m.add_function(wrap_pyfunction!(factorization::pair_spectrum, m)?)?;
-    m.add_function(wrap_pyfunction!(factorization::factorized_energy_rdm, m)?)?;
     m.add_class::<quantum::PyQuantumProblem>()?;
     m.add_class::<quantum::PyRdmMeasurement>()?;
     m.add_class::<PySpatialGrid>()?;

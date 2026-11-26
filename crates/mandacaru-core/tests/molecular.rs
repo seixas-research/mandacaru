@@ -1,9 +1,7 @@
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{MolecularIntegrals, ScfOptions},
-    quantum::{SolveOptions, C64},
-    Context, Error, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Error, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::SolveOptions;
 fn geometry() -> Geometry {
     Geometry::new(
         vec![1, 1],
@@ -31,7 +29,7 @@ fn integrals(ctx: &Context) -> MolecularIntegrals {
 }
 #[test]
 fn displaced_coulomb_factors_follow_reference_pivots_and_match_independent_columns() {
-    use mandacaru_core::molecular::integrals::pair_integrals;
+    use mandacaru_molecular::integrals::pair_integrals;
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     {
         let geometry = geometry();
@@ -311,7 +309,7 @@ fn complex_hermitian_eigensolver_preserves_the_matrix_equation() {
             C64::new(2., 0.),
         ],
     );
-    let (energies, c) = mandacaru_core::math::linalg::eigen(h.clone()).unwrap();
+    let (energies, c) = mandacaru_math::linalg::eigen(h.clone()).unwrap();
     assert!((energies[0] - (3. - 5f64.sqrt()) / 2.).abs() < 1e-13);
     assert!(
         (&h * &c
@@ -327,7 +325,7 @@ fn complex_hermitian_eigensolver_preserves_the_matrix_equation() {
 
 #[test]
 fn factor_mo_transform_matches_full_contraction_for_complex_orbitals() {
-    use mandacaru_core::molecular::{integrals::Eri, transform};
+    use mandacaru_molecular::{integrals::Eri, transform};
     let ctx = Context::new(Some(1), 1 << 20).unwrap();
     let mut values = ctx.allocate::<f64>(6).unwrap();
     values
@@ -446,7 +444,7 @@ fn semilocal_scf_and_snapshots_do_not_construct_a_hamiltonian() {
 fn column_cholesky_matches_independently_built_coulomb_pairs() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     let integrals = integrals(&ctx);
-    let exact = mandacaru_core::molecular::integrals::pair_integrals(
+    let exact = mandacaru_molecular::integrals::pair_integrals(
         &ctx,
         &integrals.grid,
         integrals.orthonormal_samples.rows().float64().unwrap(),
@@ -456,7 +454,7 @@ fn column_cholesky_matches_independently_built_coulomb_pairs() {
     let factorized = integrals.eri().unwrap();
     assert!(matches!(
         factorized.as_ref(),
-        mandacaru_core::molecular::integrals::Eri::Cholesky { .. }
+        mandacaru_molecular::integrals::Eri::Cholesky { .. }
     ));
     for p in 0..2 {
         for q in 0..2 {

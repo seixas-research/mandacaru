@@ -3,7 +3,7 @@
 //! `ScratchDir` creates its folder): only the exact `mandacaru-scratch-<pid>-<n>` names of
 //! processes that no longer exist are removed.
 #![cfg(unix)]
-use mandacaru_core::math::archive::sweep_stale_folders;
+use mandacaru_math::archive::sweep_stale_folders;
 
 #[test]
 fn only_the_folders_of_dead_processes_are_swept() {

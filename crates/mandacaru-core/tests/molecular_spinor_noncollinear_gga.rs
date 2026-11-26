@@ -15,13 +15,10 @@
 //!   sets its floor).
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    molecular::{spinor_dft::spinor_response, MolecularIntegrals},
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::{spinor_dft::spinor_response, MolecularIntegrals};
 use nalgebra::{DMatrix, DVector};
-use paw_molecular_support::{analytic_shells, integrals, molecule, species, H2};
+use paw_molecular_support::{integrals, H2};
 
 type Matrix = DMatrix<C64>;
 
@@ -258,44 +255,6 @@ fn rotation_gate(names: &[&str]) {
                 println!("{label} {name}: |E(U D U+) - E(D)| {worst:.3e} Ha, |Re tr(F [i sigma, D])| {differential:.3e}");
                 assert!(worst < 1e-12 && differential < 1e-12, "{label} {name}");
             }
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-fn far_atoms_gate(names: &[&str]) {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-        let hydrogen = species(&ctx, &mut arrays);
-        let base = molecule(
-            &ctx,
-            &[1, 1],
-            &[[0., 0., -8.], [0., 0., 8.]],
-            24.,
-            0.5,
-            (vec![hydrogen], vec![0, 0], arrays),
-            "dual",
-            &analytic_shells(&[0, 1]),
-        );
-        let xc = |angles: [f64; 2], atoms: &[usize], name: &str| {
-            spinor_response(&base, &moments(&base, &angles, atoms), name, None)
-                .unwrap()
-                .xc
-        };
-        let half = std::f64::consts::FRAC_PI_2;
-        for &name in names {
-            let cross = |angles: [f64; 2]| {
-                xc(angles, &[0, 1], name) - xc(angles, &[0], name) - xc(angles, &[1], name)
-            };
-            let (parallel, perpendicular) = (cross([0., 0.]), cross([0., half]));
-            println!(
-                "{name}: cross term parallel {parallel:+.3e}, z and x {perpendicular:+.3e} Ha"
-            );
-            assert!(
-                perpendicular.abs() < 1e-9_f64.max(10. * parallel.abs()),
-                "{name}: {perpendicular:e} against the parallel {parallel:e}"
-            );
         }
     }
     assert_eq!(ctx.memory_used(), 0);

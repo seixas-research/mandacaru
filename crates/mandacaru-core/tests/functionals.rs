@@ -1,10 +1,7 @@
-use mandacaru_core::{
-    basis::{radial, Basis},
-    math::SpatialGrid,
-    models::{atom, xc},
-    molecular::{MolecularIntegrals, ScfOptions},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_basis::{radial, Basis};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_models::{atom, xc};
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 fn geometry(displacement: f64) -> Geometry {
     Geometry::new(
         vec![1, 1],
@@ -75,17 +72,26 @@ fn standalone_kohn_sham_and_stationary_hf_gradients_follow_the_energy() {
 fn xc_partials_are_energy_derivatives_and_respect_spin_swap() {
     for name in ["lda", "pbe"] {
         let point = [0.12, 0.03, 0.015, -0.002, 0.008];
-        let (f, partials) = xc::partials(name, point).unwrap();
-        let swapped =
-            xc::partials(name, [point[1], point[0], point[4], point[3], point[2]]).unwrap();
+        let (f, partials) =
+            xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), point).unwrap();
+        let swapped = xc::partials(
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            [point[1], point[0], point[4], point[3], point[2]],
+        )
+        .unwrap();
         assert!((f - swapped.0).abs() < 1e-15);
         for axis in 0..5 {
             let mut plus = point;
             let mut minus = point;
             plus[axis] += 1e-7;
             minus[axis] -= 1e-7;
-            let fd =
-                (xc::partials(name, plus).unwrap().0 - xc::partials(name, minus).unwrap().0) / 2e-7;
+            let fd = (xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), plus)
+                .unwrap()
+                .0
+                - xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), minus)
+                    .unwrap()
+                    .0)
+                / 2e-7;
             assert!((fd - partials[axis]).abs() < 1e-8);
         }
     }
@@ -270,7 +276,7 @@ fn only_the_orbital_product_rule_keeps_an_unresolved_orbital_iso_orbital() {
 }
 #[test]
 fn the_hse06_range_separation_and_fraction_have_one_definition() {
-    use mandacaru_core::models::{functional, HSE06_EXACT_FRACTION, HSE06_OMEGA};
+    use mandacaru_models::{functional, HSE06_EXACT_FRACTION, HSE06_OMEGA};
     // The literals are the published values on purpose, independent of the constants under test.
     assert_eq!(HSE06_OMEGA, 0.11);
     assert_eq!(HSE06_EXACT_FRACTION, 0.25);

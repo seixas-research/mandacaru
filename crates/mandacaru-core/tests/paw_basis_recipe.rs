@@ -1,8 +1,9 @@
 //! The defaults and the refusals of the PAW-LCAO basis recipe (`paw::basis_recipe`), the values
 //! the Python interface reads from Rust instead of repeating them.
-use mandacaru_core::basis::confinement::{AMPLITUDE, INNER_FRACTION};
-use mandacaru_core::paw::basis_recipe::{
-    Recipe, DEFAULT_ENERGY_SHIFT, DEFAULT_WALL, MIN_ENERGY_SHIFT,
+use mandacaru_basis::{confinement::AMPLITUDE, confinement::INNER_FRACTION};
+use mandacaru_paw::{
+    basis_recipe::Recipe, basis_recipe::DEFAULT_ENERGY_SHIFT, basis_recipe::DEFAULT_WALL,
+    basis_recipe::MIN_ENERGY_SHIFT,
 };
 use serde_json::json;
 

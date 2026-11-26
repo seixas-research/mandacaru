@@ -9,10 +9,8 @@
 //! wrong variant, which must miss the oracle by more than 100 gates.
 mod paw_forces_support;
 
-use mandacaru_core::{
-    molecular::{MeanField, MolecularIntegrals},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_molecular::{MeanField, MolecularIntegrals};
 use paw_forces_support::{
     ao_state, bite as bite_of, by_term, floor,
     synthetic::{integrals, solve, Method, H2},

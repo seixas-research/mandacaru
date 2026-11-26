@@ -13,14 +13,11 @@
 //!   polarization, which the reduction layer does not give: it raises by name.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    molecular::{
-        excitations::{excitations, spinor::Spinor, Approximation, Request, Spin},
-        spinor_dft::spinor_response,
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::{
+    excitations::excitations, excitations::spinor::Spinor, excitations::Approximation,
+    excitations::Request, excitations::Spin, spinor_dft::spinor_response, MeanField,
+    MolecularIntegrals, ScfOptions,
 };
 use nalgebra::DMatrix;
 use paw_molecular_support::{integrals, H2};
@@ -62,12 +59,6 @@ fn spinor_state(base: &MolecularIntegrals, name: &str, electrons: usize) -> Mean
     let state = base.spinor_kohn_sham(name, electrons, &options()).unwrap();
     assert!(state.converged, "{name}, {electrons} electrons");
     state
-}
-
-/// `max |G_fd - G|` against `max |G|` for `G(k) = <a| F1[dD(k)] |i>`, `F1` the central difference
-/// of the Fock `spinor_response` builds, Richardson over `t` and `t / 2`.
-fn first_order_gap(base: &MolecularIntegrals, name: &str, state: &MeanField) -> (f64, f64) {
-    first_order_gap_at(base, name, state, 1e-3)
 }
 
 /// [`first_order_gap`] with the coarse step `step` (the fine one is half of it).
@@ -131,7 +122,7 @@ fn the_spinor_first_order_fock_of_a_magnetized_reference_is_the_derivative_of_th
 /// H2+ nor, in its first-order Fock, on H2 with three electrons: see the two tests above).
 #[test]
 fn the_excited_state_force_of_a_magnetized_pbe_reference_is_refused_by_name() {
-    use mandacaru_core::molecular::excitations::excited_state;
+    use mandacaru_molecular::excitations::excited_state;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
@@ -234,6 +225,23 @@ fn the_spinor_pbe_roots_of_a_magnetized_reference_hold_the_unrestricted_ones() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// The spinor response of an r2SCAN reference is refused by name: the kernel of the four-branch
+/// lift is in place, the paramagnetic spin current of the gauge-invariant kinetic density is not.
+#[test]
+fn the_spinor_r2scan_response_is_refused_by_name() {
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        let base = integrals(&ctx, &H2, "dual");
+        let state = spinor_state(&base, "r2scan", 3);
+        let error = excitations(&base, &state, &request(None, Approximation::TammDancoff, 2))
+            .err()
+            .expect("the spinor r2SCAN response must be refused");
+        let text = error.to_string();
+        assert!(text.contains("spin-current"), "{text}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
 #[test]
 fn a_hybrid_response_at_a_magnetized_reference_is_refused_by_name() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -297,8 +305,8 @@ fn the_hartree_fock_second_derivative_is_the_quadratic_form_of_the_spinor_respon
 /// natural transition orbitals rebuild the amplitude.
 #[test]
 fn the_spinor_transition_density_carries_both_moments_and_the_orbitals_rebuild_the_amplitude() {
-    use mandacaru_core::models::noncollinear::assemble_into;
-    use mandacaru_core::molecular::multipoles::{gradient_integrals, position_integrals};
+    use mandacaru_models::noncollinear::assemble_into;
+    use mandacaru_molecular::{multipoles::gradient_integrals, multipoles::position_integrals};
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
@@ -481,4 +489,3 @@ fn the_generalized_hartree_fock_roots_of_a_closed_shell_are_the_restricted_multi
     }
     assert_eq!(ctx.memory_used(), 0);
 }
-

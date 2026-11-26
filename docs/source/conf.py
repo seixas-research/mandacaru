@@ -6,10 +6,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# On Read the Docs and in installed environments, mandacaru and its compiled
-# Rust extension (_native) are installed into site-packages. We only prepend
-# ROOT / "src" if mandacaru is not already importable with its native binary,
-# preventing an in-tree source checkout from shadowing the installed extension.
+# In an installed environment mandacaru and its compiled Rust extension (_native)
+# are importable, and ROOT / "src" is prepended only when they are not, so an
+# in-tree checkout never shadows the installed extension. Read the Docs does not
+# compile the extension (.readthedocs.yaml): it reads the package from the source
+# tree and mocks _native, which autodoc needs only for import.
 try:
     import mandacaru._native  # noqa: F401
 except ImportError:

@@ -4,14 +4,10 @@
 //! tested without a search that would repair the damage.
 mod paw_validate_support;
 
-use mandacaru_core::paw::{
-    diagnose::reference::AeLogs,
-    generate::{
-        build::{release, Error, Format, Release},
-        reference::solve_reference,
-    },
-    record::PawDataset,
-    validate::Status,
+use mandacaru_paw::{
+    diagnose::reference::AeLogs, generate::build::release, generate::build::Error,
+    generate::build::Format, generate::build::Release, generate::reference::solve_reference,
+    record::PawDataset, validate::Status,
 };
 use paw_validate_support::{context, damaged, ghosted, good, request, status, table, Folder};
 use serde_json::json;
@@ -24,6 +20,7 @@ fn how(recorded_defects: bool) -> Release {
         phases: false,
         recorded_defects,
         spin_orbit_width: None,
+        atom_solver: mandacaru_periodic::atom_scf::levels,
     }
 }
 

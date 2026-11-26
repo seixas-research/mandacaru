@@ -3,12 +3,9 @@
 //! Kramers degenerate, and the channels follow the projectors. Needs `MANDACARU_PAW_PATH`.
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::linalg::eigen,
-    models::spin_orbit::Coupling,
-    periodic::setup::spin_orbit::{labels, matrices},
-    Context, Error,
-};
+use mandacaru_math::{linalg::eigen, Context, Error};
+use mandacaru_models::spin_orbit::Coupling;
+use mandacaru_periodic::{setup::spin_orbit::labels, setup::spin_orbit::matrices};
 use nalgebra::{Cholesky, DMatrix, Matrix3};
 use num_complex::Complex64;
 use setup_shells_support::*;
@@ -17,17 +14,17 @@ use std::collections::BTreeMap;
 /// The channels of the crystal's projectors (`models::spin_orbit::channels` on their labels).
 fn channels(
     ctx: &Context,
-    projectors: &[mandacaru_core::periodic::setup::spheres::Projector],
+    projectors: &[mandacaru_periodic::setup::spheres::Projector],
     couplings: &BTreeMap<(usize, usize), Coupling>,
-) -> mandacaru_core::Result<Vec<mandacaru_core::models::spin_orbit::Channel>> {
-    mandacaru_core::models::spin_orbit::channels(ctx, &labels(projectors), couplings, false)
+) -> mandacaru_math::Result<Vec<mandacaru_models::spin_orbit::Channel>> {
+    mandacaru_models::spin_orbit::channels(ctx, &labels(projectors), couplings, false)
 }
 
 struct Silicon {
     ctx: Context,
     cell: Cell,
     basis: Basis,
-    projectors: Vec<mandacaru_core::periodic::setup::spheres::Projector>,
+    projectors: Vec<mandacaru_periodic::setup::spheres::Projector>,
     couplings: BTreeMap<(usize, usize), Coupling>,
 }
 fn silicon() -> Silicon {

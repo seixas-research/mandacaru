@@ -8,17 +8,11 @@
 //! `test/migration/test_native_search_chain.py` is the pin of the whole chain; this file proves the
 //! two pieces that pin cannot see: the matched-only `log_q` is bit-equal to the full one, and the
 //! lazily completed states and the work counts are what the staging says.
-use mandacaru_core::{
-    math::random::Rng,
-    quantum::{
-        evolution::Work,
-        search::{
-            kernel::{self, Kernel},
-            vasqa::SearchOptions,
-        },
-        Encoding, Operator, QuantumProblem, C64,
-    },
-    Context,
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{random::Rng, Context, C64};
+use mandacaru_quantum::{
+    evolution::Work, search::kernel, search::kernel::Kernel, search::vasqa::SearchOptions,
+    QuantumProblem,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -290,8 +284,8 @@ fn a_chain_computes_a_gradient_only_where_its_optimizer_reads_one() {
             max_length: 4,
             seed: 7,
             memoize_warm: false,
-            optimizer: mandacaru_core::quantum::optimizer::Options {
-                method: mandacaru_core::quantum::optimizer::Method::Slsqp,
+            optimizer: mandacaru_quantum::optimizer::Options {
+                method: mandacaru_quantum::optimizer::Method::Slsqp,
                 tolerance: Some(1e-10),
                 ..Default::default()
             },

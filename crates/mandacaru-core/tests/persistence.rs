@@ -1,10 +1,8 @@
-use mandacaru_core::{
-    execution,
-    math::storage::Precision,
-    persistence::{self, Document, CHECKPOINT},
-    quantum::{Encoding, Operator, QuantumProblem, SolveOptions, C64},
-    Context, Error,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_core::{persistence, persistence::Document, persistence::CHECKPOINT};
+use mandacaru_math::{storage::Precision, Context, Error, C64};
+use mandacaru_quantum::{measurement, QuantumProblem, SolveOptions};
 use serde_json::json;
 use std::{
     fs,
@@ -67,7 +65,7 @@ fn atomic_failure_keeps_old_file_and_cleans_staging() {
     let dir = Directory::new();
     let path = dir.0.join("state.json");
     fs::write(&path, "previous").unwrap();
-    let result = persistence::atomic_write(&path, |out| {
+    let result = mandacaru_math::files::atomic_write(&path, |out| {
         out.write_all(b"partial").unwrap();
         Err(Error::Invalid("injected failure".into()))
     });
@@ -198,7 +196,7 @@ fn a_checkpoint_states_its_lineage_and_a_hamiltonian_snapshot_has_none() {
 fn quotas_reject_before_accounting_and_keep_failed_jobs_charged() {
     let ctx = context();
     {
-        let mut ledger = execution::RunLedger::new(&ctx, Some(2), Some(100));
+        let mut ledger = measurement::RunLedger::new(&ctx, Some(2), Some(100));
         let tickets = ledger.reserve(2, 100).unwrap();
         assert!(ledger.reserve(1, 1).is_err());
         assert_eq!(ledger.usage.attempted_jobs, 2);
@@ -218,16 +216,16 @@ fn grouping_counts_and_circuit_validation_without_sdks() {
     let ctx = context();
     let labels = vec!["IX".into(), "ZX".into(), "YI".into(), "II".into()];
     {
-        let groups = execution::qwc(&ctx, &labels, None).unwrap();
+        let groups = measurement::qwc(&ctx, &labels, None).unwrap();
         assert_eq!(
             groups.groups,
             vec![("YX".into(), vec![3, 0, 2]), ("ZX".into(), vec![1])]
         );
         let values =
-            execution::expectations(&ctx, &labels, &[("00".into(), 3.), ("11".into(), 1.)])
+            measurement::expectations(&ctx, &labels, &[("00".into(), 3.), ("11".into(), 1.)])
                 .unwrap();
         assert_eq!(values, vec![0.5, 1., 0.5, 1.]);
-        let circuit = execution::compile(
+        let circuit = measurement::compile(
             &ctx,
             2,
             &[0],
@@ -236,7 +234,7 @@ fn grouping_counts_and_circuit_validation_without_sdks() {
         )
         .unwrap();
         assert_eq!(circuit.gates.iter().filter(|g| g.name == "cx").count(), 4);
-        assert!(execution::compile(
+        assert!(measurement::compile(
             &ctx,
             1,
             &[],
@@ -252,7 +250,7 @@ fn grouping_counts_and_circuit_validation_without_sdks() {
 fn native_band_writer_repeats_planes_without_padded_tensor() {
     let ctx = Context::new(Some(1), 8192).unwrap();
     let dir = Directory::new();
-    mandacaru_core::volumetric::bxsf(
+    mandacaru_math::volumetric::bxsf(
         &ctx,
         &dir.0.join("bands.bxsf"),
         [1, 1, 1, 1],
@@ -275,8 +273,8 @@ fn a_band_grid_reads_back_on_the_periodic_mesh_and_refuses_a_short_or_long_band(
     let shape = [2, 3, 2, 4];
     let data: Vec<f64> = (0..48).map(|i| i as f64 / 7.0 - 3.0).collect();
     let cell = [[1.0, 0.2, 0.0], [0.0, 1.3, 0.1], [0.3, 0.0, 0.9]];
-    mandacaru_core::volumetric::bxsf(&ctx, &path, shape, &data, cell, 1.25, "round trip").unwrap();
-    let grid = mandacaru_core::volumetric::read_bxsf(&ctx, &path).unwrap();
+    mandacaru_math::volumetric::bxsf(&ctx, &path, shape, &data, cell, 1.25, "round trip").unwrap();
+    let grid = mandacaru_math::volumetric::read_bxsf(&ctx, &path).unwrap();
     assert_eq!(grid.shape, shape);
     assert_eq!(grid.cell, cell);
     assert_eq!(grid.fermi, 1.25);
@@ -296,17 +294,17 @@ fn a_band_grid_reads_back_on_the_periodic_mesh_and_refuses_a_short_or_long_band(
     let short = path.with_extension("short");
     lines.remove(last - 1);
     fs::write(&short, lines.join("\n")).unwrap();
-    assert!(mandacaru_core::volumetric::read_bxsf(&ctx, &short).is_err());
+    assert!(mandacaru_math::volumetric::read_bxsf(&ctx, &short).is_err());
     let long = path.with_extension("long");
     fs::write(&long, text.replace("  BAND: 2\n", "  BAND: 2\n 9.0\n")).unwrap();
-    let message = mandacaru_core::volumetric::read_bxsf(&ctx, &long)
+    let message = mandacaru_math::volumetric::read_bxsf(&ctx, &long)
         .err()
         .unwrap()
         .to_string();
     assert!(message.contains("band 2 has 61 values"), "{message}");
     let missing = path.with_extension("missing");
     fs::write(&missing, text.replace("Fermi Energy", "Fermi")).unwrap();
-    let message = mandacaru_core::volumetric::read_bxsf(&ctx, &missing)
+    let message = mandacaru_math::volumetric::read_bxsf(&ctx, &missing)
         .err()
         .unwrap()
         .to_string();
@@ -314,7 +312,7 @@ fn a_band_grid_reads_back_on_the_periodic_mesh_and_refuses_a_short_or_long_band(
     // A header that names more points than the budget holds is refused before any allocation.
     let huge = path.with_extension("huge");
     fs::write(&huge, text.replace("  4 3 5\n", "  4000 3000 5000\n")).unwrap();
-    let refused = mandacaru_core::volumetric::read_bxsf(&ctx, &huge)
+    let refused = mandacaru_math::volumetric::read_bxsf(&ctx, &huge)
         .err()
         .unwrap();
     assert!(matches!(refused, Error::Budget { .. }), "{refused}");
@@ -322,12 +320,12 @@ fn a_band_grid_reads_back_on_the_periodic_mesh_and_refuses_a_short_or_long_band(
 }
 
 /// Hamiltonians stored as Parquet: the document layer on top of
-/// `mandacaru_core::parquet` (the container itself is tested in `parquet.rs`,
+/// `mandacaru_parquet` (the container itself is tested in `parquet.rs`,
 /// `parquet_interop.rs` and `parquet_errors.rs`).
 mod hamiltonian_parquet {
     use super::*;
-    use mandacaru_core::parquet::{self, Codec, Column, Table, Utf8Column, WriteOptions};
     use mandacaru_core::persistence::HAMILTONIAN;
+    use mandacaru_parquet::{self as parquet, Codec, Column, Table, Utf8Column, WriteOptions};
     use serde_json::Value;
     use std::collections::BTreeMap;
 
@@ -1063,9 +1061,9 @@ fn a_hamiltonian_keeps_every_coefficient_bit_for_bit_through_json_and_parquet() 
     let document = Document::parse(&ctx, &text, persistence::HAMILTONIAN).unwrap();
     let path = dir.0.join("h.parquet");
     document
-        .save_parquet(&ctx, &path, mandacaru_core::parquet::Codec::Zstd)
+        .save_parquet(&ctx, &path, mandacaru_parquet::Codec::Zstd)
         .unwrap();
-    let table = mandacaru_core::parquet::read_table(&ctx, &path).unwrap();
+    let table = mandacaru_parquet::read_table(&ctx, &path).unwrap();
     let pauli = table.column("pauli").unwrap().as_utf8().unwrap();
     let got_real = table.column("real").unwrap().as_f64().unwrap();
     let got_imag = table.column("imag").unwrap().as_f64().unwrap();
@@ -1085,7 +1083,7 @@ fn a_hamiltonian_keeps_every_coefficient_bit_for_bit_through_json_and_parquet() 
     assert_eq!(changed, 0, "{changed} coefficients changed by an ulp");
 }
 
-fn random_model(ctx: &Context, m: usize, seed: u64) -> mandacaru_core::molecular::transform::Model {
+fn random_model(ctx: &Context, m: usize, seed: u64) -> mandacaru_molecular::transform::Model {
     let mut state = seed;
     let mut random = move || {
         state ^= state << 13;
@@ -1097,7 +1095,7 @@ fn random_model(ctx: &Context, m: usize, seed: u64) -> mandacaru_core::molecular
     let two: Vec<C64> = (0..m * m * m * m)
         .map(|_| C64::new(random(), random()))
         .collect();
-    mandacaru_core::molecular::transform::Model::new(
+    mandacaru_molecular::transform::Model::new(
         ctx,
         m,
         [m / 2, m / 2],
@@ -1111,7 +1109,7 @@ fn random_model(ctx: &Context, m: usize, seed: u64) -> mandacaru_core::molecular
 
 #[test]
 fn a_model_written_straight_to_parquet_equals_its_document_written_to_parquet() {
-    use mandacaru_core::parquet::Codec;
+    use mandacaru_parquet::Codec;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let dir = Directory::new();
     let model = random_model(&ctx, 5, 0x1234_5678_9ABC_DEF1);
@@ -1160,12 +1158,7 @@ fn a_model_with_hundreds_of_thousands_of_terms_writes_as_parquet_bit_exact() {
     let operator_peak = ctx.memory_peak();
     let held = ctx.memory_used();
     model
-        .save_parquet(
-            &ctx,
-            &path,
-            "jordan_wigner",
-            mandacaru_core::parquet::Codec::Zstd,
-        )
+        .save_parquet(&ctx, &path, "jordan_wigner", mandacaru_parquet::Codec::Zstd)
         .unwrap();
     assert_eq!(
         ctx.memory_used(),
@@ -1177,10 +1170,10 @@ fn a_model_with_hundreds_of_thousands_of_terms_writes_as_parquet_bit_exact() {
         "building the operator peaks at {operator_peak} bytes, the save at {}",
         ctx.memory_peak()
     );
-    let footer = mandacaru_core::parquet::read_metadata(&ctx, &path).unwrap();
+    let footer = mandacaru_parquet::read_metadata(&ctx, &path).unwrap();
     assert!(footer.num_rows > 200_000, "only {} terms", footer.num_rows);
     // The file holds exactly the operator's terms, bit for bit.
-    let table = mandacaru_core::parquet::read_table(&ctx, &path).unwrap();
+    let table = mandacaru_parquet::read_table(&ctx, &path).unwrap();
     let pauli = table.column("pauli").unwrap().as_utf8().unwrap();
     let real = table.column("real").unwrap().as_f64().unwrap();
     let imag = table.column("imag").unwrap().as_f64().unwrap();

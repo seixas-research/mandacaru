@@ -1,18 +1,18 @@
 //! Bindings of the Bloch methods: the Born-von Karman supercell Hamiltonian, its unfolded
 //! mean-field bands, the Lehmann spectral function and the tetrahedron density of states.
 //! Validated inputs are copied in, owned arrays come back; the numerics are in
-//! `mandacaru_core::{molecular::periodic, quantum::spectral, periodic::tetrahedron}`.
+//! `mandacaru_core::{molecular::periodic, molecular::spectral, periodic::tetrahedron}`.
 use crate::arrays::{array, copy, error};
 use crate::context::PyContext;
 use crate::geometry::PyGeometry;
 use crate::molecular::{PyIntegrals, PyMeanField, PyModel};
 use crate::quantum::PyQuantumProblem;
-use mandacaru_core::math::storage::Precision;
-use mandacaru_core::molecular::bloch_path::bloch_path_spectral;
-use mandacaru_core::molecular::periodic::{bloch_spectral, mean_field_bands};
-use mandacaru_core::molecular::MolecularIntegrals;
-use mandacaru_core::periodic::tetrahedron::TetrahedronMesh;
-use mandacaru_core::quantum::spectral::Poles;
+use mandacaru_math::storage::Precision;
+use mandacaru_molecular::bloch_path::bloch_path_spectral;
+use mandacaru_molecular::spectral::Poles;
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_molecular::{periodic::bloch_spectral, periodic::mean_field_bands};
+use mandacaru_periodic::tetrahedron::TetrahedronMesh;
 use numpy::{
     Complex64, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4,
     PyUntypedArrayMethods,
@@ -154,10 +154,10 @@ pub fn bloch_bands<'py>(
 
 /// The state of `problem` in occupation form, for the Lehmann representation.
 fn occupation_state(
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     problem: &PyQuantumProblem,
     state: &PyReadonlyArray1<'_, Complex64>,
-) -> PyResult<Vec<(u64, mandacaru_core::quantum::C64)>> {
+) -> PyResult<Vec<(u64, mandacaru_math::C64)>> {
     let cached = &problem.inner;
     if cached.taper.is_some() {
         return Err(PyValueError::new_err(
@@ -212,7 +212,7 @@ pub fn bloch_spectral_function<'py>(
         None => None,
     };
     let (spectral, axis, values) = py
-        .detach(|| -> mandacaru_core::Result<_> {
+        .detach(|| -> mandacaru_math::Result<_> {
             let spectral = bloch_spectral(
                 ctx,
                 integrals,
@@ -299,21 +299,19 @@ pub fn bloch_path_spectral_function<'py>(
         None
     };
     let (selected, spectral, axis, values, audit) = py
-        .detach(|| -> mandacaru_core::Result<_> {
+        .detach(|| -> mandacaru_math::Result<_> {
             let mesh = supercell.kpoints();
-            let selected = mandacaru_core::periodic::kpath::select(&band, &metric, &mesh)?;
+            let selected = mandacaru_periodic::kpath::select(&band, &metric, &mesh)?;
             let zone = match &reduction {
-                Some((fractional, labels)) => {
-                    Some(mandacaru_core::periodic::kpath::irreducible_zone(
-                        ctx,
-                        &lattice,
-                        fractional,
-                        labels,
-                        supercell.mesh,
-                        true,
-                        symprec,
-                    )?)
-                }
+                Some((fractional, labels)) => Some(mandacaru_periodic::kpath::irreducible_zone(
+                    ctx,
+                    &lattice,
+                    fractional,
+                    labels,
+                    supercell.mesh,
+                    true,
+                    symprec,
+                )?),
                 None => None,
             };
             let result = bloch_path_spectral(
@@ -353,7 +351,7 @@ pub fn bloch_path_spectral_function<'py>(
 /// The arrays of a Lehmann spectral function at `spectral.kpoints`.
 fn spectral_dict<'py>(
     py: Python<'py>,
-    spectral: &mandacaru_core::molecular::periodic::BlochSpectral,
+    spectral: &mandacaru_molecular::periodic::BlochSpectral,
     axis: Vec<f64>,
     values: Vec<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {

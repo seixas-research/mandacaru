@@ -1,6 +1,7 @@
-use mandacaru_core::paw::basis_blocks::{
-    atom_multipole_blocks, multipole_transform, projector_basis_transform, projector_sphere,
-    ProjectorSpec,
+use mandacaru_paw::{
+    basis_blocks::atom_multipole_blocks, basis_blocks::multipole_transform,
+    basis_blocks::projector_basis_transform, basis_blocks::projector_sphere,
+    basis_blocks::ProjectorSpec,
 };
 use nalgebra::DMatrix;
 use std::collections::BTreeMap;

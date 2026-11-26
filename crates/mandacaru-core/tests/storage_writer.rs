@@ -1,7 +1,6 @@
-use mandacaru_core::{
-    math::storage::{ComplexSamples, Precision},
-    periodic::setup::shells::{ArchiveRows, ComplexSamplesRows, RowSink},
-    Context,
+use mandacaru_math::{storage::ComplexSamples, storage::Precision, Context};
+use mandacaru_periodic::{
+    setup::shells::ArchiveRows, setup::shells::ComplexSamplesRows, setup::shells::RowSink,
 };
 use num_complex::Complex64;
 

@@ -1,16 +1,18 @@
 //! The DFT+U shell table built from the option and the labels of a crystal, and the rule that
 //! compares an option with the table of a loaded crystal file.
-use mandacaru_core::math::storage::Precision;
-use mandacaru_core::models::hubbard::Form;
-use mandacaru_core::models::hubbard_request::Request;
-use mandacaru_core::paw::onecenter::{Basis, Channel};
-use mandacaru_core::paw::shell;
-use mandacaru_core::periodic::hubbard::{Seed, Spec};
-use mandacaru_core::periodic::hubbard_table::{
-    build, build_paw, check_datasets, check_loaded, ChannelData, Dataset, Layout, PawLayout,
-    Projector, Species,
+use mandacaru_math::storage::Precision;
+use mandacaru_math::{Context, Error};
+use mandacaru_models::hubbard::Form;
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_paw::shell;
+use mandacaru_paw::{onecenter::Basis, onecenter::Channel};
+use mandacaru_periodic::{hubbard::Seed, hubbard::Spec};
+use mandacaru_periodic::{
+    hubbard_table::build, hubbard_table::build_paw, hubbard_table::check_datasets,
+    hubbard_table::check_loaded, hubbard_table::ChannelData, hubbard_table::Dataset,
+    hubbard_table::Layout, hubbard_table::PawLayout, hubbard_table::Projector,
+    hubbard_table::Species,
 };
-use mandacaru_core::{Context, Error};
 use std::collections::BTreeMap;
 
 fn context() -> Context {
@@ -22,8 +24,7 @@ fn paw_records_produce_the_same_table_without_flattening_waves() {
     let ctx = context();
     let root = std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH is unset");
     let path = std::path::PathBuf::from(root).join("lda-sr/Fe.parquet");
-    let ds =
-        std::sync::Arc::new(mandacaru_core::paw::record::PawDataset::read(&ctx, &path).unwrap());
+    let ds = std::sync::Arc::new(mandacaru_paw::record::PawDataset::read(&ctx, &path).unwrap());
     let d = &ds.channels[&2];
     let old = Species {
         r: ds.r.as_slice().to_vec(),
@@ -87,9 +88,7 @@ fn paw_table_matches_flattened_mixed_species_and_repeated_atoms() {
         .collect();
     let records: Vec<_> = paths
         .iter()
-        .map(|p| {
-            std::sync::Arc::new(mandacaru_core::paw::record::PawDataset::read(&ctx, p).unwrap())
-        })
+        .map(|p| std::sync::Arc::new(mandacaru_paw::record::PawDataset::read(&ctx, p).unwrap()))
         .collect();
     let old_species: Vec<_> = records
         .iter()
@@ -278,8 +277,8 @@ fn the_table_has_one_shell_per_atom_of_the_element_in_projector_order() {
     assert_eq!((first.symbol.as_str(), first.l), ("Ni", 2));
     assert_eq!(first.projectors, (0..10).collect::<Vec<_>>());
     assert_eq!(spec.shells[1].projectors, (13..23).collect::<Vec<_>>());
-    assert_eq!(first.u, 3.0 / mandacaru_core::units::HARTREE_TO_EV);
-    assert_eq!(first.j, 0.5 / mandacaru_core::units::HARTREE_TO_EV);
+    assert_eq!(first.u, 3.0 / mandacaru_math::units::HARTREE_TO_EV);
+    assert_eq!(first.j, 0.5 / mandacaru_math::units::HARTREE_TO_EV);
     assert_eq!(first.basis.as_deref(), Some("raw"));
     // The seed carries the shell's reference electrons and the atom's own signed moment.
     let seeds: Vec<_> = spec
@@ -396,14 +395,14 @@ fn what_the_crystal_cannot_give_is_refused_naming_the_option_and_the_element() {
     let spec_liech = build(&ctx, &ni_liech, &layout(true)).unwrap();
     assert_eq!(
         spec_liech.shells[0].ratios,
-        mandacaru_core::models::hubbard_slater::Ratios::new(2, Some(0.7), None).unwrap()
+        mandacaru_models::hubbard_slater::Ratios::new(2, Some(0.7), None).unwrap()
     );
     let spec_back = Spec::parse(
         &spec_liech.to_json(),
         projectors.len(),
         1,
         true,
-        mandacaru_core::math::storage::Precision::Float64,
+        mandacaru_math::storage::Precision::Float64,
     )
     .unwrap()
     .unwrap();

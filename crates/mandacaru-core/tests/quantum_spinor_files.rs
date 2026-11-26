@@ -5,14 +5,14 @@
 //! The oracle of every energy is the exact diagonalization of the same qubit Hamiltonian in the
 //! total-number sector (a dense matrix and `math::linalg::eigen`).
 
-use mandacaru_core::{
-    math::linalg::eigen,
-    molecular::transform::Model,
-    parquet::Codec,
-    persistence::{Document, HAMILTONIAN},
-    quantum::{optimizer, Encoding, Operator, QuantumProblem, SolveOptions, Space, C64},
-    Context, Error,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
+use mandacaru_math::{linalg::eigen, Context, Error, C64};
+use mandacaru_molecular::transform::Model;
+use mandacaru_parquet::Codec;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions, Space};
 use nalgebra::DMatrix;
 use std::path::PathBuf;
 

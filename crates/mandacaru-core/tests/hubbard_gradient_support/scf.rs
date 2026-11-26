@@ -2,7 +2,7 @@
 //! occupations (the lowest `atoms` states), `n = W^T (sum_k w C^dagger D C) W` per shell, damped
 //! fixed-point iteration to a density residual below `TOLERANCE`.
 use super::{functional::Functional, shell_weights, Kind, Matrix, Toy, NM, NP};
-use mandacaru_core::{math::linalg::eigen, quantum::C64};
+use mandacaru_math::{linalg::eigen, C64};
 use nalgebra::{linalg::Cholesky, DMatrix};
 
 pub const TOLERANCE: f64 = 1e-14;

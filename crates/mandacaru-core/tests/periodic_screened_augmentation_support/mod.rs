@@ -5,17 +5,11 @@
 #![allow(dead_code)]
 
 use crate::setup_support::{fixture_spec, reals, snapshot_json, Shipped};
-use mandacaru_core::{
-    math::linalg::eigen,
-    periodic::{
-        screened_exchange::{ExxDivTreatment, Screening},
-        setup::{
-            electrostatics::max_wavenumber,
-            shapes::{Atom, Channel, Shapes, Sites},
-        },
-        Crystal,
-    },
-    Context,
+use mandacaru_math::{linalg::eigen, Context};
+use mandacaru_periodic::{
+    screened_exchange::ExxDivTreatment, screened_exchange::Screening,
+    setup::electrostatics::max_wavenumber, setup::shapes::Atom, setup::shapes::Channel,
+    setup::shapes::Shapes, setup::shapes::Sites, Crystal,
 };
 use nalgebra::{DMatrix, Matrix3};
 use num_complex::Complex64;
@@ -216,7 +210,7 @@ pub fn densities(c: &Crystal, occupied: &[usize]) -> Vec<Matrix> {
 }
 
 /// The generalized-eigenvector coefficients `c_n` (columns, `c^+ S c = 1`) at a point.
-pub fn coefficients(point: &mandacaru_core::periodic::KPoint) -> Matrix {
+pub fn coefficients(point: &mandacaru_periodic::KPoint) -> Matrix {
     let h = point.lowdin.adjoint() * &point.fixed * &point.lowdin;
     let (_, y) = eigen(h).unwrap();
     &point.lowdin * y

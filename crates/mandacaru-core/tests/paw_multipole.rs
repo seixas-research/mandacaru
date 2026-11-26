@@ -1,11 +1,13 @@
-use mandacaru_core::math::radial::gauss_legendre;
-use mandacaru_core::paw::multipole::{
-    angular_grid, gaunt, gaunt_grid, multipole_range, shape_function, shape_norm, shape_potential,
+use mandacaru_math::radial::gauss_legendre;
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    multipole::angular_grid, multipole::gaunt, multipole::gaunt_grid, multipole::multipole_range,
+    multipole::shape_function, multipole::shape_norm, multipole::shape_potential,
 };
-use mandacaru_core::paw::multipole_pairs::{
-    pair_cut, radial_moments, radial_remainder, smooth_waves, ChannelWaves, Pair,
+use mandacaru_paw::{
+    multipole_pairs::pair_cut, multipole_pairs::radial_moments, multipole_pairs::radial_remainder,
+    multipole_pairs::smooth_waves, multipole_pairs::ChannelWaves, multipole_pairs::Pair,
 };
-use mandacaru_core::Context;
 use std::f64::consts::PI;
 
 fn moment(radius: f64, l: usize, power: i32) -> f64 {

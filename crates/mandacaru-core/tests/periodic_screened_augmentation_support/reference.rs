@@ -5,13 +5,10 @@
 //! the shape transforms are shared with the code under test (each has its own gate elsewhere: the
 //! alias sets in `tests/reciprocal.rs`).
 use super::Matrix;
-use mandacaru_core::{
-    math::{fft::frequency, linalg::eigen, reciprocal},
-    periodic::{
-        screened_exchange::{gygi_baldereschi_screened_kernel, screened_kernel, ExxDivTreatment},
-        setup::shapes::{Shapes, Sites},
-        Crystal,
-    },
+use mandacaru_math::{fft::frequency, linalg::eigen, reciprocal};
+use mandacaru_periodic::{
+    screened_exchange::gygi_baldereschi_screened_kernel, screened_exchange::screened_kernel,
+    screened_exchange::ExxDivTreatment, setup::shapes::Shapes, setup::shapes::Sites, Crystal,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;

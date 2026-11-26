@@ -2,9 +2,9 @@
 //! of integer triples (`G = B n`, the list of the reference cell), so that the strained sum
 //! differs from the reference only by smooth dependences. `periodic::setup::electrostatics::couplings`
 //! re-enumerates `|G| <= cutoff` at whatever cell it is given, which is the negative control.
-use mandacaru_core::periodic::setup::{
-    electrostatics::{coulomb, ion_transform},
-    shapes::{visit_lattice, Shapes, Sites},
+use mandacaru_periodic::{
+    setup::electrostatics::coulomb, setup::electrostatics::ion_transform,
+    setup::shapes::visit_lattice, setup::shapes::Shapes, setup::shapes::Sites,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;

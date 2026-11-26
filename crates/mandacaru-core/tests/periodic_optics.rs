@@ -8,18 +8,15 @@ mod paw_molecular_support;
 mod setup_shells_support;
 
 use berry_support::*;
-use mandacaru_core::{
-    molecular::{
-        excitations::{excitations, Approximation, Coupling, Request, Spin},
-        ScfOptions,
-    },
-    periodic::{
-        bloch_mesh::MeshIndex,
-        optics::{
-            momentum::{check_inversion_closed, diamagnetic_sum, one_center_momentum, transitions},
-            realtime::{self, Formulation},
-        },
-    },
+use mandacaru_models::realtime::Kernel;
+use mandacaru_molecular::{
+    excitations::excitations, excitations::Approximation, excitations::Request, excitations::Spin,
+    ScfOptions,
+};
+use mandacaru_periodic::{
+    bloch_mesh::MeshIndex, optics::momentum::check_inversion_closed,
+    optics::momentum::diamagnetic_sum, optics::momentum::one_center_momentum,
+    optics::momentum::transitions, optics::realtime, optics::realtime::Formulation,
 };
 use nalgebra::{Matrix3, Vector3};
 use paw_molecular_support::{dataset, molecule_with};
@@ -201,7 +198,7 @@ fn a_molecule_in_a_box_has_the_molecular_velocity_strengths() {
             }
         }
         let ctx = &solved.ctx;
-        let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+        let mut arrays = mandacaru_molecular::paw::Arrays::new();
         let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
         let positions: Vec<[f64; 3]> = cell
             .fractional
@@ -236,7 +233,7 @@ fn a_molecule_in_a_box_has_the_molecular_velocity_strengths() {
         let mut request = Request::new(m - 1);
         request.approximation = Approximation::Casida;
         request.spin = Some(Spin::Singlet);
-        request.coupling = Coupling::Independent;
+        request.coupling = Kernel::Independent;
         request.tolerance = 1e-10;
         let roots = excitations(&integrals, &state, &request).unwrap();
         let molecule: Vec<(f64, f64)> = roots
@@ -347,58 +344,12 @@ fn the_first_moment_of_the_independent_epsilon2_is_the_band_sum() {
     }
 }
 
-/// Silicon (fcc, 10.26 Bohr, two atoms) on 20^3 points.
-fn silicon() -> Cell {
-    let a = 10.26 / 2.;
-    Cell {
-        library: "lda-sr",
-        symbols: vec!["Si", "Si"],
-        lattice: Matrix3::from_columns(&[
-            Vector3::new(0., a, a),
-            Vector3::new(a, 0., a),
-            Vector3::new(a, a, 0.),
-        ]),
-        grid: [20, 20, 20],
-        fractional: vec![[0.; 3], [0.25; 3]],
-        moments: vec![0., 0.],
-        spin: false,
-        spinor: false,
-        functional: "lda",
-        mesh: [4, 4, 4],
-        hubbard: None,
-        width: 1e-3,
-    }
-}
-
-/// Lithium fluoride (rocksalt, 4.03 Angstrom, primitive cell) on 24^3 points.
-fn lithium_fluoride() -> Cell {
-    let a = 4.03 / 0.529177210903 / 2.;
-    Cell {
-        library: "lda-sr",
-        symbols: vec!["Li", "F"],
-        lattice: Matrix3::from_columns(&[
-            Vector3::new(0., a, a),
-            Vector3::new(a, 0., a),
-            Vector3::new(a, a, 0.),
-        ]),
-        grid: [24, 24, 24],
-        fractional: vec![[0.; 3], [0.5; 3]],
-        moments: vec![0., 0.],
-        spin: false,
-        spinor: false,
-        functional: "lda",
-        mesh: [4, 4, 4],
-        hubbard: None,
-        width: 1e-3,
-    }
-}
-
 /// The F2 transfer weights of `solved` at the fractional `k`: per occupied-empty transition of
 /// channel 0, its gap and `|<u_c,k+A|u_v,k>|^2 / A^2` (the symmetric pair of `+-A` along the
 /// Cartesian `axis`), the first-order population a Bloch sum re-formed at `k + A` gives (Q20's
 /// F2), which is `|x_cv|^2` if the periodic-part overlap carries the intra-atomic position.
 fn transfer_weights(solved: &Solved, k: [f64; 3], axis: usize, strength: f64) -> Vec<(f64, f64)> {
-    use mandacaru_core::periodic::wannier::sampling::Frame;
+    use mandacaru_periodic::wannier::sampling::Frame;
     let sampler = solved.sampler();
     let (crystal, state, setup) = (&*solved.crystal, &*solved.state, &*solved.setup);
     let ctx = &solved.ctx;
@@ -458,7 +409,7 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
         }
     }
     let ctx = &solved.ctx;
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
     let positions: Vec<[f64; 3]> = cell
         .fractional
@@ -492,7 +443,7 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
     let mut request = Request::new(m - 1);
     request.approximation = Approximation::Casida;
     request.spin = Some(Spin::Singlet);
-    request.coupling = Coupling::Independent;
+    request.coupling = Kernel::Independent;
     request.tolerance = 1e-10;
     let roots = excitations(&integrals, &state, &request).unwrap();
     let molecule = grouped(
@@ -524,10 +475,9 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
     let strength = 1e-3;
     let mut moved = realtime::Request::new([1., 0., 0.], strength, 0.2, 1);
     moved.formulation = Formulation::Moved;
-    moved.kernel = realtime::Kernel::Independent;
+    moved.kernel = mandacaru_models::realtime::Kernel::Independent;
     let prepared = realtime::prepare(&solved.sampler(), &moved).unwrap();
-    let (levels, vectors) =
-        mandacaru_core::math::linalg::eigen(prepared.ground[0].clone()).unwrap();
+    let (levels, vectors) = mandacaru_math::linalg::eigen(prepared.ground[0].clone()).unwrap();
     let orbitals = &prepared.channels[0].orbitals;
     let o = orbitals.ncols();
     let populations: Vec<(f64, f64)> = (o..levels.len())
@@ -574,4 +524,3 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
         velocity.total, velocity.electrons
     );
 }
-

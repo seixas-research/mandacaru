@@ -17,15 +17,13 @@
 //! - refusals of the references the propagation does not take.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::{linalg::real_eigen, propagator::Scheme},
-    molecular::{
-        excitations::{Coupling, Response, Spin, Unrestricted},
-        multipoles::{gradient_integrals, position_integrals},
-        realtime::{fock_matrices, propagate, Gauge, Kick, RealTime, Request},
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    Context,
+use mandacaru_math::{linalg::real_eigen, propagator::Scheme, Context};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_models::{realtime::Gauge, realtime::Kick, realtime::Request};
+use mandacaru_molecular::{
+    excitations::Response, excitations::Spin, excitations::Unrestricted,
+    multipoles::gradient_integrals, multipoles::position_integrals, realtime::fock_matrices,
+    realtime::propagate, realtime::RealTime, MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::{DMatrix, DVector};
 use paw_molecular_support::{analytic_shells, dataset, molecule, species, H2};
@@ -39,7 +37,7 @@ fn options() -> ScfOptions {
 }
 /// H2 on the synthetic PAW species with an s and a p shell.
 fn paw_hydrogen(ctx: &Context) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let species = species(ctx, &mut arrays);
     molecule(
         ctx,
@@ -246,7 +244,7 @@ fn check_v9(
         );
     for (method, axis, kick, spin) in cases {
         let state = reference(&integrals, method);
-        let response = Response::new(&integrals, &state, spin, Coupling::Adiabatic).unwrap();
+        let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
         let lines = restricted_lines(&integrals, &response, axis);
         let alpha = |t: f64| lines.alpha(t);
         let coarse = v9_error(
@@ -282,10 +280,10 @@ fn the_r2scan_weak_kick_response_is_the_amended_casida_response_function() {
 /// antisymmetric kernel -2 int (v_tau / n) j^ia . j^jb (plain tau gives zero there). Returns the
 /// largest kernel entry.
 fn check_current_term(integrals: &MolecularIntegrals, state: &MeanField, label: &str) -> f64 {
-    use mandacaru_core::quantum::C64;
+    use mandacaru_math::C64;
     let mut largest = 0f64;
     for spin in [Spin::Singlet, Spin::Triplet] {
-        let response = Response::new(integrals, state, spin, Coupling::Adiabatic).unwrap();
+        let response = Response::new(integrals, state, spin, Kernel::Adiabatic).unwrap();
         let (o, v) = (response.occupied(), response.virtual_orbitals());
         let c = response.orbitals();
         let y: Vec<f64> = (0..o * v)
@@ -340,8 +338,7 @@ fn the_initial_slope_of_the_dipole_is_the_finite_basis_f_sum() {
     let integrals = paw_hydrogen(&ctx);
     for method in ["lda", "rhf", "r2scan"] {
         let state = reference(&integrals, method);
-        let response =
-            Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+        let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
         let n = response.dimension();
         let difference = response.difference(&DMatrix::identity(n, n)).unwrap();
         let (o, v) = (response.occupied(), response.virtual_orbitals());
@@ -418,7 +415,7 @@ fn the_energy_is_conserved_after_a_kick_in_both_gauges() {
 fn the_corrector_tolerance_scales_with_the_kick() {
     // Q18c: the requested tolerance holds at the default kick (0.002 / Angstrom) and scales with
     // the strength, because the induced density does.
-    use mandacaru_core::molecular::realtime::{default_strength, effective_corrector_tolerance};
+    use mandacaru_models::{realtime::default_strength, realtime::effective_corrector_tolerance};
     let at_default = Request::new([1., 0., 0.], default_strength(), 0.1, 1);
     assert_eq!(effective_corrector_tolerance(&at_default), 1e-6);
     let weak = Request::new([1., 0., 0.], -1e-4, 0.1, 1);
@@ -506,8 +503,8 @@ fn the_unrestricted_weak_kick_response_is_the_unrestricted_casida_response_funct
             integrals.kohn_sham(method, [1, 0], true, &options())
         }
         .unwrap();
-        assert!(state.converged && state.method == "uhf");
-        let operator = Unrestricted::new(&integrals, &state, Coupling::Adiabatic).unwrap();
+        assert!(state.converged && state.method == mandacaru_models::spin::SpinRep::Unrestricted);
+        let operator = Unrestricted::new(&integrals, &state, Kernel::Adiabatic).unwrap();
         let lines = unrestricted_lines(&integrals, &operator, 2);
         let errors: Vec<f64> = [0.1, 0.05]
             .iter()
@@ -537,7 +534,7 @@ fn the_velocity_kick_momentum_follows_the_casida_velocity_lines() {
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let integrals = paw_hydrogen(&ctx);
     let state = reference(&integrals, "lda");
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let lines = restricted_lines(&integrals, &response, 2);
     let errors: Vec<f64> = [0.1, 0.05]
         .iter()
@@ -588,7 +585,7 @@ fn both_gauges_approach_the_electron_count_as_the_basis_grows() {
     // sum is bounded by N in a finite basis (the Hylleraas bound needs an exact reference; the
     // synthetic PAW H2 of R6 gives N_dia = 2.549): only their convergence is asserted.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let hydrogen = dataset::species(&ctx, &mut arrays, &dataset::read(&ctx, "lda-sr", "H"));
     let integrals = molecule(
         &ctx,
@@ -602,7 +599,7 @@ fn both_gauges_approach_the_electron_count_as_the_basis_grows() {
     );
     assert_eq!(integrals.m(), 16);
     let state = reference(&integrals, "lda");
-    let response = Response::new(&integrals, &state, Spin::Singlet, Coupling::Adiabatic).unwrap();
+    let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let lines = restricted_lines(&integrals, &response, 2);
     let length: f64 = lines.0.iter().map(|l| l.1).sum();
     let velocity: f64 = lines.0.iter().map(|l| l.2).sum();
@@ -672,37 +669,9 @@ fn trajectories_are_bit_identical_across_thread_counts() {
     }
 }
 
-/// Copper hydride from the `lda-sr` library with a +U shell on the copper d channel when
-/// `hubbard` is `Some((form, U, J))` (eV), as `molecular_excitations.rs` builds it, and its
-/// electron count.
-fn copper_hydride(ctx: &Context, hubbard: Option<(&str, f64, f64)>) -> (MolecularIntegrals, usize) {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
-    let copper = dataset::read(ctx, "lda-sr", "Cu");
-    let electrons = copper.valence_charge.round() as usize + 1;
-    let copper = dataset::species(ctx, &mut arrays, &copper);
-    let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
-    let mut extra = Vec::new();
-    if let Some((form, u, j)) = hubbard {
-        let request = format!(r#"{{"Cu": {{"l": "d", "U": {u}, "J": {j}, "form": "{form}"}}}}"#);
-        extra.push(("hubbard", serde_json::Value::String(request)));
-    }
-    let integrals = paw_molecular_support::molecule_with(
-        ctx,
-        &[29, 1],
-        &[[8.5, 8.5, 7.12], [8.5, 8.5, 9.88]],
-        17.,
-        0.5,
-        (vec![copper, hydrogen], vec![0, 1], arrays),
-        "raw",
-        &analytic_shells(&[0, 1, 2]),
-        &extra,
-    );
-    (integrals, electrons)
-}
-
 /// Water on the shipped `lda-sr` set, as `molecular_excitations.rs` builds it.
 fn library_water(ctx: &Context) -> MolecularIntegrals {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let (o, h) = (
         dataset::read(ctx, "lda-sr", "O"),
         dataset::read(ctx, "lda-sr", "H"),
@@ -740,7 +709,7 @@ fn library_water(ctx: &Context) -> MolecularIntegrals {
 /// (`add_partial_core`, `subtract_current`).
 #[test]
 fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
-    use mandacaru_core::molecular::dft::kinetic_fields;
+    use mandacaru_molecular::dft::kinetic_fields;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let particles = dataset::neutral(&ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
@@ -879,7 +848,7 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
 /// field in the fields (the code before) the share is lost entirely, which the red line shows.
 #[test]
 fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
-    use mandacaru_core::molecular::dft::kinetic_fields;
+    use mandacaru_molecular::dft::kinetic_fields;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = library_water(&ctx);
     let state = integrals
@@ -950,4 +919,3 @@ fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
         assert!(plain_miss < 1e-12 * scale && flow_miss < 1e-12 * flow);
     }
 }
-

@@ -3,7 +3,7 @@
 mod hubbard_spinor_support;
 
 use hubbard_spinor_support::*;
-use mandacaru_core::math::angular;
+use mandacaru_math::angular;
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 

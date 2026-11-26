@@ -168,6 +168,18 @@ def test_a_hybrid_molecule_with_hubbard_u_has_an_analytic_force(hybrid_molecule)
     assert hybrid_molecule.calc.result.force_details["scheme"] == "analytic"
 
 
+def test_the_hartree_kernel_refuses_hubbard_u_in_real_time():
+    """The linear response's Hartree kernel drops the +U kernel and a crystal keeps it: a molecule
+    refuses to freeze it rather than run either."""
+    molecule = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[8.0] * 3)
+    molecule.center()
+    molecule.calc = Mandacaru(
+        method="dft", xc="pbe", hubbard_u=CU_D, trace=False, basis=SZ, grid_spacing=0.4
+    )
+    with pytest.raises(NotImplementedError, match=r"\+U"):
+        molecule.calc.get_real_time(duration=0.1, time_step=0.01, kernel="hartree")
+
+
 def test_a_hybrid_molecule_with_hubbard_u_refuses_its_linear_response_by_name(hybrid_molecule):
     with pytest.raises(NotImplementedError, match=r"hybrid functional 'hse06'.*hubbard_response"):
         hybrid_molecule.calc.hubbard_response()

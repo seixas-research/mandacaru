@@ -1,13 +1,13 @@
 //! `paw::generate::build`: generate, write, read back, check and move into place, the whole of
 //! one element of `mandacaru-build`, with the record never leaving Rust.
 
-use mandacaru_core::paw::generate::{
-    build::{build, Error, Format},
-    request::{resolve, Overrides},
-    search::{Mode, Options},
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    generate::build::build, generate::build::Error, generate::build::Format,
+    generate::request::resolve, generate::request::Overrides, generate::search::Mode,
+    generate::search::Options,
 };
-use mandacaru_core::paw::record::{PawDataset, FORMAT_VERSION};
-use mandacaru_core::Context;
+use mandacaru_paw::{record::PawDataset, record::FORMAT_VERSION};
 use std::path::PathBuf;
 
 /// A fresh folder under the system's temporary directory, removed on drop.
@@ -39,10 +39,10 @@ impl Drop for Folder {
     }
 }
 
-fn request(symbol: &str) -> (mandacaru_core::paw::generate::recipe::Recipe, Options) {
+fn request(symbol: &str) -> (mandacaru_paw::generate::recipe::Recipe, Options) {
     let (recipe, pinned) = resolve(
         symbol,
-        mandacaru_core::paw::record::Family::PawLcao,
+        mandacaru_paw::record::Family::PawLcao,
         "lda",
         "scalar",
         Overrides::default(),
@@ -63,7 +63,17 @@ fn hydrogen_is_written_read_back_and_checked_in_place() {
     let folder = Folder::new("h");
     let path = folder.0.join("H.parquet");
     let (recipe, options) = request("H");
-    let built = build(&ctx, &recipe, &options, &path, Format::Parquet, 4, true).unwrap();
+    let built = build(
+        &ctx,
+        &recipe,
+        &options,
+        &path,
+        Format::Parquet,
+        4,
+        true,
+        mandacaru_periodic::atom_scf::levels,
+    )
+    .unwrap();
     assert_eq!(built.path, path);
     assert_eq!(
         folder.names(),
@@ -104,7 +114,7 @@ fn hydrogen_is_written_read_back_and_checked_in_place() {
         .tables
         .iter()
         .map(|(n, buf)| Ok((n.clone(), ctx.copy_slice(buf)?)))
-        .collect::<mandacaru_core::Result<Vec<_>>>()
+        .collect::<mandacaru_math::Result<Vec<_>>>()
         .unwrap();
     let without_provenance = PawDataset::from_parts(&ctx, &stripped.text, columns).unwrap();
     assert!(without_provenance.provenance.is_none());
@@ -127,7 +137,17 @@ fn a_cored_element_reaches_the_file_with_its_core_states() {
     let folder = Folder::new("li");
     let path = folder.0.join("Li.parquet");
     let (recipe, options) = request("Li");
-    let built = build(&ctx, &recipe, &options, &path, Format::Parquet, 4, false).unwrap();
+    let built = build(
+        &ctx,
+        &recipe,
+        &options,
+        &path,
+        Format::Parquet,
+        4,
+        false,
+        mandacaru_periodic::atom_scf::levels,
+    )
+    .unwrap();
     let back = PawDataset::read(&ctx, &path).unwrap();
     let states = back
         .core_states
@@ -141,12 +161,22 @@ fn a_cored_element_reaches_the_file_with_its_core_states() {
 
 #[test]
 fn the_build_checks_the_file_on_the_atom_the_search_used() {
-    use mandacaru_core::paw::diagnose::{diagnose_record_with_unprojected, reference::AeLogs};
+    use mandacaru_paw::{diagnose::diagnose_record_with_unprojected, diagnose::reference::AeLogs};
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let folder = Folder::new("li-diagnosis");
     let path = folder.0.join("Li.parquet");
     let (recipe, options) = request("Li");
-    let built = build(&ctx, &recipe, &options, &path, Format::Parquet, 4, true).unwrap();
+    let built = build(
+        &ctx,
+        &recipe,
+        &options,
+        &path,
+        Format::Parquet,
+        4,
+        true,
+        mandacaru_periodic::atom_scf::levels,
+    )
+    .unwrap();
     // The reference atom is solved once per element. Checking the file on a second, independent
     // solve of the same atom gives the same answer to the last bit: the shared atom changes no check.
     let (again, missing) =
@@ -167,7 +197,16 @@ fn nothing_is_left_beside_the_path_when_the_build_fails() {
     // generated levels (or cannot even be checked), and nothing may be released.
     let path = folder.0.join("H.parquet");
     let (recipe, options) = request("H");
-    let result = build(&ctx, &recipe, &options, &path, Format::Parquet, 64, false);
+    let result = build(
+        &ctx,
+        &recipe,
+        &options,
+        &path,
+        Format::Parquet,
+        64,
+        false,
+        mandacaru_periodic::atom_scf::levels,
+    );
     match &result {
         Err(Error::Reload(moved)) => assert!(!moved.is_empty()),
         Err(Error::Failed(error)) => println!("refused before the level check: {error}"),
@@ -189,6 +228,7 @@ fn nothing_is_left_beside_the_path_when_the_build_fails() {
         Format::Parquet,
         4,
         false,
+        mandacaru_periodic::atom_scf::levels,
     );
     assert!(
         matches!(blocked, Err(Error::Failed(_))),
@@ -199,13 +239,13 @@ fn nothing_is_left_beside_the_path_when_the_build_fails() {
 
 #[test]
 fn dirac_build_reports_j_branch_phases_in_diagnosis_and_g3() {
-    use mandacaru_core::paw::validate::Status;
+    use mandacaru_paw::validate::Status;
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let folder = Folder::new("dirac-c");
     let path = folder.0.join("C.parquet");
     let (recipe, pinned) = resolve(
         "C",
-        mandacaru_core::paw::record::Family::PawLcao,
+        mandacaru_paw::record::Family::PawLcao,
         "lda",
         "dirac",
         Overrides::default(),
@@ -215,7 +255,17 @@ fn dirac_build_reports_j_branch_phases_in_diagnosis_and_g3() {
         mode: Mode::Repair,
         pinned,
     };
-    let built = build(&ctx, &recipe, &options, &path, Format::Parquet, 4, true).unwrap();
+    let built = build(
+        &ctx,
+        &recipe,
+        &options,
+        &path,
+        Format::Parquet,
+        4,
+        true,
+        mandacaru_periodic::atom_scf::levels,
+    )
+    .unwrap();
     let branch_phases = built.diagnosis.branch_phases();
     assert_eq!(branch_phases.len(), 2 * built.loaded.spin_orbit.len());
     let g3_jbranch: Vec<_> = built

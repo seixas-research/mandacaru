@@ -1,8 +1,8 @@
 //! Toy probes. Each is a small Hubbard-corrected Kohn-Sham model whose response
 //! kernel is known in closed form or measured by differencing its own potential.
 use super::exact::*;
-use mandacaru_core::models::hubbard_response::Probe;
-use mandacaru_core::{Error, Result};
+use mandacaru_math::{Error, Result};
+use mandacaru_models::hubbard_response::Probe;
 use nalgebra::DMatrix;
 
 /// Response given by matrices: `N(a) = c + M a + even a^2 + cubic a^3` (elementwise),

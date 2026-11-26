@@ -1,13 +1,9 @@
-//! The Lehmann spectral function (`quantum::spectral`) against an exact diagonalization of a
+//! The Lehmann spectral function (`molecular::spectral`) against an exact diagonalization of a
 //! Hubbard ring, built from the library's own Jordan-Wigner ladder operators.
-use mandacaru_core::{
-    math::linalg::eigen,
-    molecular::transform::Model,
-    quantum::{
-        spectral::{lehmann, lorentzian, Poles},
-        Basis, Encoding, Operator, C64,
-    },
-    Context,
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_molecular::{
+    spectral::lehmann, spectral::lorentzian, spectral::Poles, transform::Model,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;

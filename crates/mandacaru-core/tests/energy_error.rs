@@ -6,17 +6,14 @@
 //! the exact `sigma` of the state (`sum_b Var(H_b) / N` over the commuting bases, from operator
 //! algebra in the original frame, no rotation and no product string), and the scatter of the
 //! sampled energy over repeated runs.
-use mandacaru_core::{
-    execution::qwc,
-    math::SpatialGrid,
-    molecular::MolecularIntegrals,
-    persistence::Document,
-    quantum::{
-        execution::{CircuitExecution, Request, Response},
-        solver::Execution,
-        Basis, Operator, Space, C64,
-    },
-    Context, Geometry, LengthUnit,
+use mandacaru_algebra::{Basis, Operator};
+use mandacaru_core::persistence::Document;
+use mandacaru_core::persistence::ModelDocument;
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::{
+    execution::CircuitExecution, execution::Request, execution::Response, measurement::qwc,
+    solver::Execution, Space,
 };
 use std::cell::Cell;
 
@@ -100,7 +97,7 @@ fn the_sampled_energy_reports_its_shot_noise() {
     let reference = problem.register_reference();
     let shots = 2000u64;
     let seed = Cell::new(1u64);
-    let mut sample = |requests: &[Request]| -> mandacaru_core::Result<Response> {
+    let mut sample = |requests: &[Request]| -> mandacaru_math::Result<Response> {
         let mut x = seed.get();
         let mut uniform = || {
             x = x
@@ -149,8 +146,7 @@ fn the_sampled_energy_reports_its_shot_noise() {
     let (indices, parameters) = (vec![0usize], vec![0.4f64]);
     // The exact sigma, from the state the circuit prepares and the commuting bases of H.
     let circuit =
-        mandacaru_core::quantum::execution::circuit_rotations(&problem, &indices, &parameters)
-            .unwrap();
+        mandacaru_quantum::execution::circuit_rotations(&problem, &indices, &parameters).unwrap();
     let state = prepared(
         &ctx,
         &register,
@@ -234,7 +230,7 @@ fn a_basis_past_the_product_limit_leaves_the_energy_without_an_error() {
         }
     }
     let hamiltonian = Operator::new(&ctx, n, &terms).unwrap();
-    let plan = mandacaru_core::quantum::energy_error::Plan::commuting(&ctx, &hamiltonian).unwrap();
+    let plan = mandacaru_quantum::energy_error::Plan::commuting(&ctx, &hamiltonian).unwrap();
     let reason = plan.unavailable.clone().expect("past the limit: no error");
     assert!(
         reason.contains("not reported") && reason.contains("20000"),

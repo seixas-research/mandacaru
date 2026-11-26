@@ -6,11 +6,8 @@
 //! `delta_ab E`) and through the wave numbers of the kernel, which is `nonlocal::strain`; the
 //! gradient and density responses belong to the xc potential and are not in either. The oracle is
 //! the Richardson difference of two central steps on `x -> (1 + eps) x`.
-use mandacaru_core::{
-    math::SpatialGrid,
-    models::nonlocal::{evaluate, strain, Options},
-    Context,
-};
+use mandacaru_math::{Context, SpatialGrid};
+use mandacaru_models::{nonlocal::evaluate, nonlocal::strain, nonlocal::Options};
 
 const STEP: f64 = 1e-4;
 

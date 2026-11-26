@@ -14,16 +14,13 @@
 //! projector-sphere quadrature above it for the cubic cells (fcc Ni, NiO).
 mod periodic_symmetry_support;
 
-use mandacaru_core::periodic::setup::{create_setup, parse_input_json};
+use mandacaru_periodic::{setup::create_setup, setup::parse_input_json};
 use periodic_symmetry_support::*;
 use serde_json::{json, Value};
 
 /// `(energy eV, magnetization in mu_B, occupations and shell moments, density tolerance)`.
 type Gates = (f64, f64, f64, f64);
-const EXACT_MAGNETIC: Gates = (1e-8, 1e-8, 1e-10, 5e-10);
 const CUBIC_MAGNETIC: Gates = (2e-5, 1e-6, 3e-6, 2e-8);
-/// The type-II cell's plain-DFT floor is 3.15e-5 eV (`periodic_hubbard_symmetry.rs`).
-const AFM_CELL: Gates = (1e-4, 1e-6, 3e-6, 2e-8);
 
 fn with_moments(mut cell: Cell, moments: &[f64]) -> Cell {
     cell.moments = moments.to_vec();
@@ -63,7 +60,7 @@ fn compare_magnetic(
     if let (Some(x), Some(y)) = (a.hubbard.as_ref(), b.hubbard.as_ref()) {
         occupations = occupation_error(&a, &b);
         let shells = x.shells;
-        let trace = |r: &mandacaru_core::periodic::hubbard::Report, spin: usize, shell: usize| {
+        let trace = |r: &mandacaru_periodic::hubbard::Report, spin: usize, shell: usize| {
             let n = r.occupation(spin, shell);
             let p = (n.len() as f64).sqrt() as usize;
             (0..p).map(|i| n[i * p + i].re).sum::<f64>()
@@ -138,4 +135,3 @@ fn ferromagnetic_fcc_nickel_with_u_on_the_wedge_equals_the_whole_mesh() {
     let (wedge, whole) = compare_magnetic(&cell, dudarev(4.), [3, 3, 3], CUBIC_MAGNETIC);
     assert!(wedge < whole);
 }
-

@@ -2,7 +2,8 @@
 //! `test/migration/export_gaussian_fits.py` freezes): the Slater-Gaussian overlaps by 64-point
 //! Gauss-Legendre quadrature and the projected-overlap maximization by Nelder-Mead from three
 //! even-tempered starts.
-use crate::{quantum::optimizer, Context, Error, Result};
+use mandacaru_math::{Context, Error, Result};
+use mandacaru_quantum::optimizer;
 use nalgebra::{DMatrix, DVector};
 
 fn gamma_half_integer(l: usize) -> f64 {
@@ -225,7 +226,7 @@ pub fn fit_sto_reference(
         let decomp = mat_s.lu();
         let c = decomp.solve(&vec_b)?;
         let val = vec_b.dot(&c);
-        if !val.is_finite() || val > 1.0 + 1e-9 || val < 0.0 {
+        if !val.is_finite() || !(0.0..=1.0 + 1e-9).contains(&val) {
             return None;
         }
         Some((val, c.as_slice().to_vec()))
@@ -233,7 +234,7 @@ pub fn fit_sto_reference(
 
     let neg_overlap_sq = |log_alpha: &[f64]| -> f64 {
         for &la in log_alpha {
-            if la < -12.0 || la > 12.0 || !la.is_finite() {
+            if !(-12.0..=12.0).contains(&la) || !la.is_finite() {
                 return 1.0;
             }
         }

@@ -6,12 +6,11 @@
 //! with the head's cell volume strained too. Needs `MANDACARU_PAW_PATH`.
 mod strain_support;
 
-use mandacaru_core::{
-    math::reciprocal,
-    periodic::{
-        screened_exchange::{gygi_baldereschi_screened_kernel, screened_kernel, ExxDivTreatment},
-        stress::{kernel_strain_from_moments, screened_kernel_strain},
-    },
+use mandacaru_math::reciprocal;
+use mandacaru_periodic::{
+    screened_exchange::gygi_baldereschi_screened_kernel, screened_exchange::screened_kernel,
+    screened_exchange::ExxDivTreatment, stress::kernel_strain_from_moments,
+    stress::screened_kernel_strain,
 };
 use nalgebra::Vector3;
 use strain_support::*;

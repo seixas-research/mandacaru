@@ -1,5 +1,5 @@
 //! Input validation and owned NumPy transfers; no scientific computation.
-use mandacaru_core::{product, Buffer, Context, Error, Reservation};
+use mandacaru_math::{product, Buffer, Context, Error, Reservation};
 use numpy::{
     ndarray::{ArrayD, Dimension, IxDyn},
     Complex64, IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArray, PyUntypedArrayMethods,
@@ -11,7 +11,7 @@ use pyo3::{
     prelude::*,
 };
 pub(crate) type Array<'py, T> = Bound<'py, PyArrayDyn<T>>;
-pub(crate) type NativeComplex = mandacaru_core::Complex64;
+pub(crate) type NativeComplex = mandacaru_math::Complex64;
 pub(crate) fn error(error: Error) -> PyErr {
     match error {
         Error::Invalid(_) => PyValueError::new_err(error.to_string()),
@@ -91,7 +91,7 @@ pub(crate) fn complex_array<'py>(
 
 pub(crate) fn partial_charges_dict<'py>(
     py: Python<'py>,
-    out: mandacaru_core::math::partial_charges::PartialCharges,
+    out: mandacaru_math::partial_charges::PartialCharges,
 ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
     let n = out.charges.len();
     let dict = pyo3::types::PyDict::new(py);

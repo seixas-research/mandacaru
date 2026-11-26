@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import re
+import runpy
 
 import pytest
 
@@ -255,3 +256,10 @@ def test_example_files_named_in_the_manual_exist():
             if not os.path.isfile(os.path.join(REPO, name)):
                 missing.append(f"{relative}: {name}")
     assert not missing, "example(s) that do not exist:\n  " + "\n  ".join(missing)
+
+
+def test_the_generated_capability_sections_match_the_code():
+    """The census and functional sections are what ``scripts/generate_capability_docs.py`` writes."""
+    generator = runpy.run_path(os.path.join(REPO, "scripts", "generate_capability_docs.py"))
+    assert generator["stale"]() == [], (
+        "run python scripts/generate_capability_docs.py to regenerate the reference sections")

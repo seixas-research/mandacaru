@@ -1,7 +1,9 @@
 //! Electron configurations of a spherical reference atom (`models::configuration`): the aufbau
 //! filling, the valence set and the one-electron rearrangements a reference atom is chosen among.
 //! These are the invariants the retired Python copy (`basis/_config.py`) was tested for.
-use mandacaru_core::models::configuration::{ground_state, rearrangements, valence_subshells};
+use mandacaru_models::{
+    configuration::ground_state, configuration::rearrangements, configuration::valence_subshells,
+};
 
 /// The default number of unoccupied subshells a move may land in.
 const VIRTUALS: usize = 3;

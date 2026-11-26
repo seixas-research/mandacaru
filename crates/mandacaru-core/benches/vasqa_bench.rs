@@ -3,14 +3,11 @@
 //! Run with:
 //! `cargo bench -p mandacaru-core --bench vasqa_bench`
 
-use mandacaru_core::{
-    quantum::{
-        evolution::{self, evaluate, evaluate_from, forward_from_with_mode},
-        optimizer,
-        search::vasqa::SearchOptions,
-        Encoding, Operator, QuantumProblem, SolveOptions, C64,
-    },
-    Context,
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{
+    evolution, evolution::evaluate, evolution::evaluate_from, evolution::forward_from_with_mode,
+    optimizer, search::vasqa::SearchOptions, QuantumProblem, SolveOptions,
 };
 use std::time::Instant;
 

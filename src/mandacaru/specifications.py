@@ -6,37 +6,19 @@ from dataclasses import asdict, dataclass
 
 @dataclass(frozen=True)
 class Capability:
-    """What a method can do.
-
-    ``default_pool`` is the operator pool a quantum method uses when ``pool=`` is left
-    out (``None`` for a classical method, which has no pool). The growing ADAPT methods
-    default to ``"ceo"``; every other quantum method keeps ``"fermionic"``, because a
-    fixed ansatz (``"vqe"``, ``ansatz="hva"``) and the search methods are built on the
-    fermionic excitations. A spinor model (a molecule on a spin-orbit dataset) takes
-    ``"spin-orbit"`` instead, whatever the method: its spin slots are not spins.
-    """
+    """What a method can do (the engine's table, ``mandacaru_engine::methods``)."""
 
     quantum: bool; forces: bool; periodic: bool = False; default_pool: str | None = None
     objective: str = "single"; solver: str = "mean-field"; learned: bool = False
 
-METHODS = {
-    "rhf": Capability(False, True), "uhf": Capability(False, True), "ghf": Capability(False, True),
-    "dft": Capability(False, True, True),
-    "vqe": Capability(True, True, True, "fermionic", "single", "vqe"),
-    "adapt-vqe": Capability(True, True, True, "ceo", "single", "adapt"),
-    "subspace-vqe": Capability(True, True, False, "fermionic", "subspace", "vqe"),
-    "subspace-adapt-vqe": Capability(True, True, False, "ceo", "subspace", "adapt"),
-    "vasqa": Capability(True, True, True, "fermionic", "single", "search"),
-    "valsqa": Capability(True, True, True, "fermionic", "single", "search", True),
-    "subspace-vasqa": Capability(True, True, True, "fermionic", "subspace", "search"),
-    "subspace-valsqa": Capability(True, True, True, "fermionic", "subspace", "search", True),
-}
 from . import _native
+
+METHODS = {row.pop("name"): Capability(**row) for row in _native.method_table()}
 from ._native import FUNCTIONALS as _FUNCTIONALS
 from .resources import native_context
 
 FUNCTIONALS = tuple(_FUNCTIONALS)
-MAPPINGS = ("jordan_wigner", "parity", "bravyi_kitaev", "parity_reduced")
+MAPPINGS = tuple(_native.MAPPINGS)
 
 
 def _element_key(value):

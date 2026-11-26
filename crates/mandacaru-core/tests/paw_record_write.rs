@@ -3,9 +3,9 @@
 
 mod paw_record_support;
 
-use mandacaru_core::parquet::{self, Codec};
-use mandacaru_core::paw::record::{digits, PawDataset, WriteSpec};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_parquet::{self as parquet, Codec};
+use mandacaru_paw::{record::digits, record::PawDataset, record::WriteSpec};
 use paw_record_support::*;
 use serde_json::Value;
 

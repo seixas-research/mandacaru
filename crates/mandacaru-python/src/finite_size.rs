@@ -1,12 +1,14 @@
 //! Python bindings for finite-size corrections (KZK, MPC, CCMH).
 use crate::arrays::{array, error, layout, Array};
 use crate::context::PyContext;
-use mandacaru_core::math::wigner_seitz::{
-    minimum_image_kernel, voxel_self_potential as core_voxel_self_potential,
+use mandacaru_math::SpatialGrid;
+use mandacaru_math::{
+    wigner_seitz::minimum_image_kernel,
+    wigner_seitz::voxel_self_potential as core_voxel_self_potential,
 };
-use mandacaru_core::math::SpatialGrid;
-use mandacaru_core::periodic::finite_size::{
-    ccmh_extrapolate as core_ccmh_extrapolate, kzk as core_kzk, kzk_flexible, CcmhShell,
+use mandacaru_periodic::{
+    finite_size::ccmh_extrapolate as core_ccmh_extrapolate, finite_size::kzk as core_kzk,
+    finite_size::kzk_flexible, finite_size::CcmhShell,
 };
 use nalgebra::Matrix3;
 use numpy::{
@@ -278,7 +280,7 @@ pub fn ccmh_shells<'py>(
 ) -> PyResult<(Array<'py, f64>, Array<'py, f64>)> {
     layout(&magnitudes)?;
     layout(&values)?;
-    let (k, v) = mandacaru_core::periodic::finite_size::ccmh::shell_means(
+    let (k, v) = mandacaru_periodic::finite_size::ccmh::shell_means(
         magnitudes.as_slice()?,
         values.as_slice()?,
         count,
@@ -301,8 +303,7 @@ pub fn ccmh_reciprocal_vectors<'py>(
     }
     let c: [f64; 9] = cell.as_slice()?.try_into().expect("a (3, 3) cell");
     let (triples, kvectors) =
-        mandacaru_core::periodic::finite_size::ccmh::reciprocal_triples(&c, limit)
-            .map_err(error)?;
+        mandacaru_periodic::finite_size::ccmh::reciprocal_triples(&c, limit).map_err(error)?;
     let n = triples.len() / 3;
     Ok((array(py, &[n, 3], triples)?, array(py, &[n, 3], kvectors)?))
 }
@@ -371,7 +372,7 @@ pub fn compute_structure_factor<'py>(
     let ctx = &context.inner;
     let out = py
         .detach(|| {
-            mandacaru_core::periodic::finite_size::structure_factor(
+            mandacaru_periodic::finite_size::structure_factor(
                 ctx,
                 &psi,
                 [nx, ny, nz],
@@ -440,7 +441,7 @@ pub fn wigner_seitz_kernel<'py>(
 
     let ctx = match _context {
         Some(c) => c.borrow().inner.clone(),
-        None => mandacaru_core::Context::new(None, 64 << 20).map_err(error)?,
+        None => mandacaru_math::Context::new(None, 64 << 20).map_err(error)?,
     };
 
     let grid =
@@ -465,7 +466,7 @@ pub fn periodic_poisson_kernel<'py>(
     }
     let s: [f64; 9] = step.as_slice()?.try_into().expect("a (3, 3) step");
     let shape = [shape.0, shape.1, shape.2];
-    let k = mandacaru_core::periodic::finite_size::mpc::periodic_poisson_kernel(shape, &s, dv)
+    let k = mandacaru_periodic::finite_size::mpc::periodic_poisson_kernel(shape, &s, dv)
         .map_err(error)?;
     array(py, &shape, k)
 }
@@ -478,8 +479,8 @@ pub fn truncated_coulomb_kernel<'py>(
 ) -> PyResult<Array<'py, f64>> {
     layout(&real_kernel)?;
     let shape = [shape.0, shape.1, shape.2];
-    let ctx = mandacaru_core::Context::new(None, 64 << 20).map_err(error)?;
-    let out = mandacaru_core::periodic::finite_size::mpc::truncated_coulomb_kernel(
+    let ctx = mandacaru_math::Context::new(None, 64 << 20).map_err(error)?;
+    let out = mandacaru_periodic::finite_size::mpc::truncated_coulomb_kernel(
         &ctx,
         real_kernel.as_slice()?,
         shape,
@@ -511,8 +512,8 @@ pub fn poisson_solve_stack<'py>(
         ));
     }
     let p_count = rho_stack.shape()[0];
-    let ctx = mandacaru_core::Context::new(None, 64 << 20).map_err(error)?;
-    let out = mandacaru_core::periodic::finite_size::mpc::poisson_solve_stack(
+    let ctx = mandacaru_math::Context::new(None, 64 << 20).map_err(error)?;
+    let out = mandacaru_periodic::finite_size::mpc::poisson_solve_stack(
         &ctx,
         kernel.as_slice()?,
         shape,
@@ -529,7 +530,10 @@ pub fn wigner_seitz_metrics<'py>(
     dv: f64,
 ) -> PyResult<(f64, f64)> {
     layout(&kernel)?;
-    Ok(mandacaru_core::periodic::finite_size::mpc::wigner_seitz_metrics(kernel.as_slice()?, dv))
+    Ok(mandacaru_periodic::finite_size::mpc::wigner_seitz_metrics(
+        kernel.as_slice()?,
+        dv,
+    ))
 }
 
 #[pyfunction]
@@ -566,7 +570,7 @@ pub fn mpc_hole_energies<'py>(
         ));
     }
 
-    mandacaru_core::periodic::finite_size::mpc::hole_energies(
+    mandacaru_periodic::finite_size::mpc::hole_energies(
         eri_periodic.as_slice()?,
         eri_truncated.as_slice()?,
         d.as_slice()?,
@@ -604,9 +608,8 @@ pub fn spatial_rdms<'py>(
         }
     }
     let g2 = gamma2.as_ref().map(|g| g.as_slice()).transpose()?;
-    let (d, g) =
-        mandacaru_core::periodic::finite_size::two_body::spatial_rdms(gamma.as_slice()?, g2, m)
-            .map_err(error)?;
+    let (d, g) = mandacaru_periodic::finite_size::two_body::spatial_rdms(gamma.as_slice()?, g2, m)
+        .map_err(error)?;
     let g = g.map(|g| array(py, &[m, m, m, m], g)).transpose()?;
     Ok((array(py, &[m, m], d)?, g))
 }
@@ -618,8 +621,7 @@ pub fn compute_pair_densities<'py>(
 ) -> PyResult<Array<'py, f64>> {
     layout(&psi)?;
     let (m, points) = (psi.shape()[0], psi.shape()[1]);
-    let out =
-        mandacaru_core::periodic::finite_size::two_body::pair_densities(psi.as_slice()?, m, points);
+    let out = mandacaru_periodic::finite_size::two_body::pair_densities(psi.as_slice()?, m, points);
     array(py, &[m * m, points], out)
 }
 
@@ -651,12 +653,9 @@ pub fn orbital_rotation<'py>(
     v: Option<PyReadonlyArray2<'py, Complex64>>,
 ) -> PyResult<Array<'py, Complex64>> {
     let (x, v) = (optional_real(x)?, optional_complex(v)?);
-    let a = mandacaru_core::periodic::finite_size::two_body::orbital_rotation(
-        m,
-        x.as_deref(),
-        v.as_deref(),
-    )
-    .map_err(super::error)?;
+    let a =
+        mandacaru_periodic::finite_size::two_body::orbital_rotation(m, x.as_deref(), v.as_deref())
+            .map_err(super::error)?;
     array(py, &[m, m], a)
 }
 
@@ -679,8 +678,8 @@ pub fn rotated_density<'py>(
     let ctx = &context.inner;
     let out = py
         .detach(|| {
-            use mandacaru_core::periodic::finite_size::two_body::{
-                orbital_rotation, rotated_density,
+            use mandacaru_periodic::{
+                finite_size::two_body::orbital_rotation, finite_size::two_body::rotated_density,
             };
             let a = orbital_rotation(m, x.as_deref(), v.as_deref())?;
             rotated_density(ctx, &psi, points, &a, &d, m)
@@ -726,7 +725,7 @@ pub fn pair_two_body<'py>(
     let ctx = &context.inner;
     let out = py
         .detach(|| {
-            mandacaru_core::periodic::finite_size::two_body::pair_two_body(
+            mandacaru_periodic::finite_size::two_body::pair_two_body(
                 ctx,
                 &rho,
                 &phi,

@@ -50,23 +50,16 @@ fn the_energy_is_the_closed_form_of_the_mixture() {
     let q = toy.pauli(AMPLITUDE);
     let seen = oracle_gradient(&ctx, &toy, &q, direction());
     let terms = toy.polarization.evaluate_vector_gradient(&ctx, &q).unwrap();
-    let local = toy.polarization.evaluate_vector(&ctx, &q).unwrap();
     println!(
-        "P {:.12e} oracle {:.12e} ({:.2e}); local frame {:.9e}; F[n_0] {:.9e}",
+        "P {:.12e} oracle {:.12e} ({:.2e}); F[n_0] {:.9e}",
         terms.energy,
         seen.energy,
         relative(terms.energy, seen.energy),
-        local.energy,
         terms.unpolarized
     );
     assert!(terms.energy.abs() > 1e-6, "the remainder must be active");
     assert_eq!(seen.clamped, 0, "no clamp may be active in this gate");
     assert!(relative(terms.energy, seen.energy) < 1e-9);
-    assert!(
-        relative(terms.energy, local.energy) > 1e-4,
-        "the gradient functional must differ from the local frame on this sphere"
-    );
-    assert_eq!(terms.unpolarized, local.unpolarized);
 }
 
 /// The five directions in `Q` against the finite difference of the oracle.
@@ -161,7 +154,6 @@ fn a_sign_changing_collinear_magnetization_is_the_two_spin_evaluation_in_any_dir
         seen.clamped
     );
     let terms = toy.polarization.evaluate_vector_gradient(&ctx, &q).unwrap();
-    let local = toy.polarization.evaluate_vector(&ctx, &q).unwrap();
     // `Q^a = e_a (Q_up - Q_dn)`, so the spin matrices are `(Q^0 +- Q_s) / 2` with `Q_s = e . Q`.
     let spin = (0..3).fold(DMatrix::zeros(toy.size(), toy.size()), |sum, a| {
         sum + &q[a + 1] * e[a]
@@ -189,16 +181,12 @@ fn a_sign_changing_collinear_magnetization_is_the_two_spin_evaluation_in_any_dir
         .fold(0f64, f64::max)
         / projected.abs().max();
     println!(
-        "sign-changing m ({} changes) along e, against evaluate(D_up, D_dn): energy, F, O_up, O_dn {worst:?}, transverse operators {transverse:.2e}; local frame {:.9e} against {:.9e}",
-        seen.sign_changes, local.energy, terms.energy
+        "sign-changing m ({} changes) along e, against evaluate(D_up, D_dn): energy, F, O_up, O_dn {worst:?}, transverse operators {transverse:.2e}",
+        seen.sign_changes
     );
     assert!(collinear.energy.abs() > 1e-6);
     assert!(worst.iter().all(|w| *w < 1e-12), "{worst:?}");
     assert!(transverse < 1e-12, "{transverse:e}");
-    assert!(
-        relative(local.energy, collinear.energy) > 1e-4,
-        "the local frame must differ here"
-    );
     // The same collinear state with its magnetization reversed swaps the spin densities: the same
     // energy, the reversed magnetization operators.
     let reversed: Pauli = std::array::from_fn(|a| if a == 0 { q[0].clone() } else { -&q[a] });
@@ -226,7 +214,6 @@ fn without_magnetization_there_is_nothing() {
         .polarization
         .evaluate_vector_gradient(&ctx, &none)
         .unwrap();
-    let local = toy.polarization.evaluate_vector(&ctx, &none).unwrap();
     let scale = active
         .operators
         .iter()
@@ -243,7 +230,6 @@ fn without_magnetization_there_is_nothing() {
     );
     assert!(terms.energy.abs() < 1e-13 * active.energy.abs());
     assert!(size < 1e-12 * scale, "{size:e} of {scale:e}");
-    assert_eq!(terms.unpolarized, local.unpolarized);
 }
 
 #[test]

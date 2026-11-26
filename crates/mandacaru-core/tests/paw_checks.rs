@@ -1,9 +1,10 @@
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::checks::{
-    bound_levels, interpolate_linear, log_derivative_of_u, log_derivatives_ae, node_count,
-    peak_radius, phase_summary, spectrum_extent, spurious_nodes, window_offsets,
+use mandacaru_math::Context;
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::{
+    checks::bound_levels, checks::interpolate_linear, checks::log_derivative_of_u,
+    checks::log_derivatives_ae, checks::node_count, checks::peak_radius, checks::phase_summary,
+    checks::spectrum_extent, checks::spurious_nodes, checks::window_offsets,
 };
-use mandacaru_core::Context;
 use std::f64::consts::PI;
 
 fn grid() -> Vec<f64> {

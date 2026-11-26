@@ -1,4 +1,4 @@
-use mandacaru_core::math::symmetric_solve::{solve, Options};
+use mandacaru_math::{symmetric_solve::solve, symmetric_solve::Options};
 use nalgebra::{DMatrix, DVector};
 
 /// `Q diag(values) Q^T` for a fixed orthogonal `Q` (a Householder reflection chain).
@@ -7,7 +7,7 @@ fn with_spectrum(values: &[f64]) -> DMatrix<f64> {
     let mut q = DMatrix::<f64>::identity(n, n);
     for k in 0..3 {
         let v = DVector::from_fn(n, |i, _| ((i * (k + 2) + k + 1) as f64).sin() + 0.3);
-        q = q * (DMatrix::identity(n, n) - &v * v.transpose() * (2. / v.norm_squared()));
+        q *= DMatrix::identity(n, n) - &v * v.transpose() * (2. / v.norm_squared());
     }
     &q * DMatrix::from_diagonal(&DVector::from_column_slice(values)) * q.transpose()
 }

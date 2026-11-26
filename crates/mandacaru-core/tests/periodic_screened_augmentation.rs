@@ -9,14 +9,11 @@
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::{
-    periodic::{
-        screened_augmentation::Augmentation,
-        screened_exchange::{
-            exchange_operator_at_k_with, exchange_operators_with, ExxDivTreatment, Screening,
-        },
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::exchange_operator_at_k_with,
+    screened_exchange::exchange_operators_with, screened_exchange::ExxDivTreatment,
+    screened_exchange::Screening,
 };
 use num_complex::Complex64;
 use periodic_screened_augmentation_support::{reference::Compensation, *};
@@ -158,7 +155,7 @@ fn k_is_hermitian_and_positive_semidefinite() {
                 .map(|v| v.norm())
                 .fold(0., f64::max);
             let scale = k.iter().map(|v| v.norm()).fold(0., f64::max);
-            let (eig, _) = mandacaru_core::math::linalg::eigen(k.clone()).unwrap();
+            let (eig, _) = mandacaru_math::linalg::eigen(k.clone()).unwrap();
             println!(
                 "{fixture}: |K - K^+| {skew:.1e}, lowest eigenvalue {:.2e} of {scale:.2e}",
                 eig[0]

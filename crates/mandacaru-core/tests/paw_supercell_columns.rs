@@ -1,7 +1,7 @@
 //! The streamed Cholesky columns of the PAW-LCAO supercell's two-body source against the stored
 //! pair densities (`BLOCH_VQE_PLAN.md` 4.5): `BasisCoulomb` forms each column from the `n`
 //! functions of the supercell, `StoredColumns` reads it from the `n^2` held transforms of their
-//! products ([`mandacaru_core::periodic::wannier::downfold::pairs`]). The diagonal, every column
+//! products ([`mandacaru_periodic::wannier::downfold::pairs`]). The diagonal, every column
 //! and the Cholesky-factored integrals agree to rounding. The factors the Hamiltonian stores per
 //! translation orbit (`cholesky_by_translation_orbits`) reproduce every pair integral to the
 //! residual they report, against the exact columns. Needs `MANDACARU_PAW_PATH`.
@@ -13,14 +13,14 @@ use paw_supercell_support::{
     silicon_cell, Primitive,
 };
 
-use mandacaru_core::{
-    molecular::{
-        integrals::{cholesky_from_columns, Eri, PairColumns},
-        periodic::paw::PawSupercell,
-        MolecularIntegrals,
-    },
-    periodic::wannier::downfold::basis::{BasisCoulomb, StoredColumns},
-    Context,
+use mandacaru_math::Context;
+use mandacaru_molecular::{
+    integrals::cholesky_from_columns, integrals::Eri, periodic::paw::PawSupercell,
+    MolecularIntegrals,
+};
+use mandacaru_paw::pair_leaves::PairColumns;
+use mandacaru_periodic::{
+    wannier::downfold::basis::BasisCoulomb, wannier::downfold::basis::StoredColumns,
 };
 use std::sync::Arc;
 

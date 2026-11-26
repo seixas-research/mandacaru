@@ -5,12 +5,9 @@
 //! shift, the refused mesh, and the memory budget.
 mod setup_symmetry_support;
 
-use mandacaru_core::{
-    periodic::{
-        setup::symmetry::Symmetry,
-        space_group::{find, Cell as SpaceCell},
-    },
-    Context, Error,
+use mandacaru_math::{Context, Error};
+use mandacaru_periodic::{
+    setup::symmetry::Symmetry, space_group::find, space_group::Cell as SpaceCell,
 };
 use num_complex::Complex64;
 use setup_symmetry_support::*;

@@ -6,14 +6,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mandacaru_core::parquet::{
-    format::{
-        self, codec as codec_id, encoding, page_type, physical, repetition, FileMetaData,
-        PageHeader,
-    },
-    read_table, write_table, Codec, Column, Table, Utf8Column, WriteOptions, CREATED_BY, MAGIC,
+use mandacaru_math::Context;
+use mandacaru_parquet::{
+    format, format::codec as codec_id, format::encoding, format::page_type, format::physical,
+    format::repetition, format::FileMetaData, format::PageHeader, read_table, write_table, Codec,
+    Column, Table, Utf8Column, WriteOptions, CREATED_BY, MAGIC,
 };
-use mandacaru_core::Context;
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -310,7 +308,7 @@ fn written_files_have_the_layout_other_readers_depend_on() {
                         assert_eq!(
                             header.crc,
                             Some(
-                                mandacaru_core::parquet::crc32::crc32(&bytes[body_start..body_end])
+                                mandacaru_parquet::crc32::crc32(&bytes[body_start..body_end])
                                     as i32
                             ),
                             "every page carries the CRC32 of its stored body"

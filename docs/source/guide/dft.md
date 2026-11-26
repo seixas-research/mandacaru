@@ -142,7 +142,13 @@ The gold-beryllium dimer with spin-orbit coupling has an analytic HSE06 force wi
 The price is time: the closed-shell HSE06 spinor SCF of a small molecule takes about 5 to 6
 times as long as it did before this formulation, and the spin-orbit gold-beryllium cell about
 the same time.
-A crystal and the molecular `r2scan` keep the local spin frame of the earlier form.
+A magnetic spinor crystal takes the same formulation for LDA, PBE, PBE+rVV10 and HSE06, on
+the grid and in the hybrid's spheres; a collinear crystal state has the spin-polarized energy
+and potentials to round-off. `r2scan` (and `r2scan+rvv10`), molecular and crystal, takes its
+extension to the kinetic densities: the spin kinetic density pairs with the magnetization and
+the gradient split through the same smooth mixture, so it too has no spin frame or axis, and a
+collinear state has the unrestricted energy and potentials to round-off. The spinor response
+(excitations) of `r2scan` is not available.
 
 ### Meta-GGA response
 
@@ -423,7 +429,9 @@ the processors as one task, whatever `kpts` and `bands` say.
 ## Dispersion correction
 
 `vdw="ts"` adds the Tkatchenko-Scheffler pairwise dispersion correction, with
-analytic forces. `vdw="rvv10"` is not a correction added afterwards: it selects
+analytic forces and, for a crystal, its strain derivative in the stress. Its C6
+coefficients are the free-atom ones, so both are the derivatives of the energy it adds.
+`vdw="rvv10"` is not a correction added afterwards: it selects
 the rVV10 nonlocal correlation functional described above (`pbe+rvv10` or
 `r2scan+rvv10`). Any other `vdw` value raises `ValueError`.
 

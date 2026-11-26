@@ -1,18 +1,12 @@
 //! Molecular DFT+U linear-response U/J tests (`MP-6`, `MP-7`, and spinor smearing `U3`).
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    models::{
-        hubbard::Form,
-        hubbard_response::{Kernel, Probe},
-    },
-    molecular::{
-        hubbard_response::{hubbard_response, sum_over_states_chi0, MolecularProbe},
-        occupation::DEFAULT_WIDTH,
-        MolecularIntegrals, ScfOptions,
-    },
-    paw::molecular::Arrays,
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::{hubbard::Form, hubbard_response::Kernel, hubbard_response::Probe};
+use mandacaru_molecular::{
+    hubbard_response::hubbard_response, hubbard_response::sum_over_states_chi0,
+    hubbard_response::MolecularProbe, occupation::DEFAULT_WIDTH, paw::Arrays, MolecularIntegrals,
+    ScfOptions,
 };
 use paw_molecular_support::{analytic_shells, dataset, molecule_with};
 use serde_json::json;

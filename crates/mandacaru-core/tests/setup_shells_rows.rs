@@ -4,12 +4,11 @@
 //! the inputs the sums refuse. Needs `MANDACARU_PAW_PATH` (the shipped `lda-sr` Si dataset).
 mod setup_shells_support;
 
-use mandacaru_core::{
-    periodic::setup::{
-        images::{reaching, Images, Region},
-        shells::{DenseRows, Radial, RowSink, Sampling, Shell, Shells},
-    },
-    Context, Error, Result,
+use mandacaru_math::{Context, Error, Result};
+use mandacaru_periodic::{
+    setup::images::reaching, setup::images::Images, setup::images::Region,
+    setup::shells::DenseRows, setup::shells::Radial, setup::shells::RowSink,
+    setup::shells::Sampling, setup::shells::Shell, setup::shells::Shells,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;

@@ -1,14 +1,14 @@
 //! Run with `cargo run -p mandacaru-core --example solve_quantum -- CACHE [adapt]`.
-use mandacaru_core::{
-    quantum::{QuantumProblem, SolveOptions},
-    Context,
-};
+use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
+use mandacaru_math::Context;
+use mandacaru_quantum::SolveOptions;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: solve_quantum CACHE [adapt]")?;
     let context = Context::new(Some(1), 512 * 1024 * 1024)?;
-    let problem = QuantumProblem::load(&context, std::path::Path::new(&path), true, false, true)?;
+    let problem = Document::read(&context, std::path::Path::new(&path), HAMILTONIAN)?
+        .problem(&context, true, false, true)?;
     let options = SolveOptions {
         adapt: std::env::args().nth(2).as_deref() == Some("adapt"),
         ..Default::default()

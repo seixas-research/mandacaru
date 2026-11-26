@@ -1,6 +1,6 @@
-//! The digest that guards a dataset handed to a crystal (`paw::digest`): SHA-256 against the
-//! NIST vectors, across block boundaries.
-use mandacaru_core::paw::digest::sha256;
+//! The digest that guards a dataset handed to a crystal (`paw::digest`, built on
+//! `math::sha256`): SHA-256 against the NIST vectors, across block boundaries.
+use mandacaru_math::sha256::sha256;
 
 #[test]
 fn the_digest_equals_the_nist_vectors_and_streams_a_file_across_block_boundaries() {
@@ -25,7 +25,7 @@ fn the_digest_equals_the_nist_vectors_and_streams_a_file_across_block_boundaries
 
 #[test]
 fn a_pinned_entry_gives_its_content_digest_and_an_old_file_pin_is_refused() {
-    use mandacaru_core::paw::digest::pinned_content;
+    use mandacaru_paw::digest::pinned_content;
     use serde_json::json;
     let digest = "ab".repeat(32);
     assert_eq!(

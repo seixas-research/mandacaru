@@ -416,17 +416,11 @@ class TestAtomic:
         shell = 4.0 * np.pi * r * r
         # Smooth valence + compensation is neutral with the ion.
         n_smooth = np.trapezoid(pp.valence_density * shell, r)
-        from mandacaru import _native
-        from mandacaru.pseudopotentials.native_context import context
-
-        g = np.asarray(_native.paw_shape_function(context(), r, pp.compensation_radius, 0))
-        g = g / (4.0 * np.pi)                             # the engine's L=0 shape carries 4 pi
-        # Trapezoid on the radial grid: 1.2e-6 off for hydrogen's 1.0 Bohr sphere.
-        assert np.trapezoid(g * shell, r) == pytest.approx(1.0, abs=5e-6)
+        # The compensation shape's unit moment and compact support are pinned in Rust
+        # (`multipole` tests of `mandacaru-paw`).
         assert n_smooth + pp.compensation_charge == pytest.approx(
             pp.valence_charge, abs=1e-3)
         assert pp.compensation_charge > 1e-3
-        assert np.all(g[r >= pp.compensation_radius] == 0.0)
         # The ionic local potential tends to -Z_ion/r.
         far = r > 20.0
         assert np.allclose(pp.v_local[far], -pp.valence_charge / r[far],

@@ -10,15 +10,13 @@ mod setup_pulay_support;
 mod setup_shells_support;
 mod strain_samples_support;
 
-use mandacaru_core::{
-    kernels::{bloch_shell, bloch_shell_weighted, ShellImages},
-    periodic::setup::{
-        images::Images,
-        pulay::{KSamples, Matrix, Mesh},
-        shells::{DenseRows, Sampling},
-        strain_samples::{tangent_bytes, weighted_derivatives, StrainSamples},
-    },
-    Context,
+use mandacaru_math::{
+    kernels::bloch_shell, kernels::bloch_shell_weighted, kernels::ShellImages, Context,
+};
+use mandacaru_periodic::{
+    setup::images::Images, setup::pulay::KSamples, setup::pulay::Matrix, setup::pulay::Mesh,
+    setup::shells::DenseRows, setup::shells::Sampling, setup::strain_samples::tangent_bytes,
+    setup::strain_samples::weighted_derivatives, setup::strain_samples::StrainSamples,
 };
 use num_complex::Complex64;
 use setup_gradients_support::context;

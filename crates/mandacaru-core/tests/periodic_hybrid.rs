@@ -3,13 +3,10 @@
 //!
 //! The crystal is the silicon fixture on the Gamma point alone, which is a whole mesh (the wedge
 //! of the 2x2x2 mesh is refused by a hybrid). It is a mechanics fixture, not a physical reference.
-use mandacaru_core::{
-    periodic::{
-        exchange_state,
-        solver::{diagonalize_with_exchange, Iteration},
-        Crystal, Options, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    exchange_state, solver::diagonalize_with_exchange, solver::Iteration, Crystal, Options,
+    PeriodicResult,
 };
 mod setup_support;
 

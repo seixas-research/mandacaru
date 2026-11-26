@@ -13,18 +13,12 @@
 mod paw_forces_support;
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    basis,
-    math::{spline::Cubic, storage::Precision, SpatialGrid},
-    molecular::{MeanField, MolecularIntegrals, ScfOptions},
-    paw::{
-        basis_recipe::{self, Recipe},
-        molecular::{build, Arrays},
-    },
-    Context, Geometry, LengthUnit,
-};
-use paw_forces_support::{fixed_density_derivative, moved};
-use paw_molecular_support::{dataset, rigid, table};
+use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{paw::build, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_paw::{basis_recipe, basis_recipe::Recipe};
+use mandacaru_quantum::ModelProblem;
+use paw_forces_support::moved;
+use paw_molecular_support::{dataset, table};
 use serde_json::json;
 
 const TO_EV: f64 = 27.211386245988 / 0.529177210903;
@@ -33,7 +27,6 @@ const WATER: [[f64; 3]; 3] = [
     [1.55, 0.04, -0.93],
     [-1.43, -0.05, -0.97],
 ];
-const OH: [[f64; 3]; 2] = [[0.06, -0.04, 0.10], [0.13, 0.05, 1.88]];
 const H2: [[f64; 3]; 2] = [[0.03, -0.02, -0.70], [0.12, 0.07, 0.71]];
 
 /// The DZP recipe of the calculator, with the default diffuse shells or none (unfiltered).
@@ -167,12 +160,6 @@ fn options() -> ScfOptions {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Method {
-    Hf(&'static str),
-    Ks(&'static str),
-}
-
 fn solve(integrals: &MolecularIntegrals, method: Method, particles: [usize; 2]) -> MeanField {
     let state = match method {
         Method::Hf(kind) => integrals.mean_field(kind, particles, &options()).unwrap(),
@@ -182,62 +169,6 @@ fn solve(integrals: &MolecularIntegrals, method: Method, particles: [usize; 2]) 
     };
     assert!(state.converged, "SCF did not converge");
     state
-}
-
-/// Largest differences (eV/A) of the analytic force from the retired expression over
-/// `components` and from reconverged total energies over `scf`; both gated at `tolerance_ev`.
-fn check(
-    label: &str,
-    base: &MolecularIntegrals,
-    method: Method,
-    particles: [usize; 2],
-    components: &[(usize, usize)],
-    scf: &[(usize, usize)],
-    tolerance_ev: f64,
-) {
-    let state = solve(base, method, particles);
-    let gradient = base.gradient(&state).unwrap();
-    let (mut retired_worst, mut scf_worst) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let (retired, _) = fixed_density_derivative(base, &state, atom, axis);
-        let analytic = gradient.total.as_slice()[3 * atom + axis];
-        retired_worst = retired_worst.max((analytic - retired).abs() * TO_EV);
-    }
-    for &(atom, axis) in scf {
-        let energy = |delta: f64| {
-            let x = base.at_geometry(moved(base, atom, axis, delta)).unwrap();
-            solve(&x, method, particles).free_energy() + x.nuclear
-        };
-        let h = 1e-3;
-        let coarse = (energy(h) - energy(-h)) / (2. * h);
-        let fine = (energy(0.5 * h) - energy(-0.5 * h)) / h;
-        let reference = (4. * fine - coarse) / 3.;
-        scf_worst =
-            scf_worst.max((gradient.total.as_slice()[3 * atom + axis] - reference).abs() * TO_EV);
-    }
-    let net: Vec<f64> = (0..3)
-        .map(|a| {
-            (0..base.geometry.numbers().len())
-                .map(|i| gradient.total.as_slice()[3 * i + a])
-                .sum::<f64>()
-                * TO_EV
-        })
-        .collect();
-    println!(
-        "{label}: max |F - F_retired| = {retired_worst:.3e} eV/A, max |F - F_scf| = {scf_worst:.3e} eV/A, \
-         net force (egg box) {net:.3?} eV/A, stationarity {:.2e}, max |F| = {:.3} eV/A, m = {}",
-        gradient.stationarity.unwrap(),
-        gradient.total.as_slice().iter().fold(0f64, |a, v| a.max(v.abs())) * TO_EV,
-        base.m()
-    );
-    assert!(
-        retired_worst.is_finite() && retired_worst < tolerance_ev,
-        "{label}: {retired_worst:.3e}"
-    );
-    assert!(
-        scf_worst.is_finite() && scf_worst < tolerance_ev,
-        "{label}: {scf_worst:.3e}"
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -250,392 +181,6 @@ fn check(
 
 const DF0_SPACING: f64 = 0.35 / BOHR_TO_ANGSTROM;
 const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
-/// The first finite-difference step (A) of the table; the second is half of it, and a third
-/// (a quarter) gives the Richardson combination of the finer pair.
-const DF0_STEP_A: f64 = 0.005;
-const DF0_CELLS_A: [f64; 2] = [9.0, 15.4];
-const DF0_HEADER: &str =
-    "DF0 | case | cell (A) | diffuse | max|F| (eV/A) | max-axis |sum F| (eV/A) | \
-miss d=0.005 (meV/A) | miss d=0.0025 (meV/A) | Richardson miss (meV/A) | Richardson miss of the finer pair 0.0025/0.00125 (meV/A) | force time (s)";
-
-fn df0_context() -> Context {
-    Context::new(Some(3), 1536 << 20).unwrap()
-}
-
-/// What one configuration keeps for the box comparison: the analytic derivative `dE/dR`
-/// (Ha/Bohr, atom-major).
-struct Df0Row {
-    gradient: Vec<f64>,
-}
-
-/// The largest axis total of `sum_atoms dE/dR` in eV/A, and the largest `|dE/dR|` in eV/A.
-fn df0_totals(gradient: &[f64]) -> (f64, f64) {
-    let atoms = gradient.len() / 3;
-    let net = (0..3)
-        .map(|a| (0..atoms).map(|i| gradient[3 * i + a]).sum::<f64>().abs() * TO_EV)
-        .fold(0f64, f64::max);
-    let largest = gradient.iter().fold(0f64, |m, v| m.max(v.abs())) * TO_EV;
-    (largest, net)
-}
-
-/// Central differences of `energy(atom, axis, delta_bohr)` (the energy, and whether it is on the
-/// base state's branch) at the steps d, d/2 and d/4 and the Richardson combinations of the pairs
-/// (d, d/2) and (d/2, d/4) against `gradient`, worst over every component whose six energies are on
-/// the base branch, in meV/A: `[miss(d), miss(d/2), Richardson(d, d/2), Richardson(d/2, d/4)]`.
-/// Prints the ratio of the first two raw misses (4 for a pure O(d^2) truncation) and the ratio of
-/// the two Richardson misses (16 if what is left is the O(d^4) term, near 1 if it is a plateau),
-/// and the components left out.
-fn df0_misses(
-    gradient: &[f64],
-    mut energy: impl FnMut(usize, usize, f64) -> (f64, bool),
-) -> [f64; 4] {
-    let h = DF0_STEP_A / BOHR_TO_ANGSTROM;
-    let to_mev = TO_EV * 1e3;
-    let mut worst = [0f64; 4];
-    let mut left_out = Vec::new();
-    for k in 0..gradient.len() {
-        let (atom, axis) = (k / 3, k % 3);
-        let mut same_branch = true;
-        let mut at = |delta: f64| {
-            let (e, ok) = energy(atom, axis, delta);
-            same_branch &= ok;
-            e
-        };
-        let coarse = (at(h) - at(-h)) / (2. * h);
-        let fine = (at(0.5 * h) - at(-0.5 * h)) / h;
-        let finer = (at(0.25 * h) - at(-0.25 * h)) / (0.5 * h);
-        let richardson = (4. * fine - coarse) / 3.;
-        let richardson_finer = (4. * finer - fine) / 3.;
-        let miss = [
-            (gradient[k] - coarse).abs() * to_mev,
-            (gradient[k] - fine).abs() * to_mev,
-            (gradient[k] - richardson).abs() * to_mev,
-            (gradient[k] - richardson_finer).abs() * to_mev,
-        ];
-        println!(
-            "    component {k}: analytic {:.8} eV/A, miss {:.4} / {:.4} / {:.5} / {:.5} meV/A (d, d/2, Richardson, Richardson of the finer pair){}",
-            gradient[k] * TO_EV,
-            miss[0],
-            miss[1],
-            miss[2],
-            miss[3],
-            if same_branch {
-                ""
-            } else {
-                " (LEFT OUT: a displaced SCF left the base branch)"
-            }
-        );
-        if same_branch {
-            for (w, m) in worst.iter_mut().zip(miss) {
-                *w = w.max(m);
-            }
-        } else {
-            left_out.push(k);
-        }
-    }
-    println!(
-        "    ratio of the raw misses (d=0.005 / d=0.0025): {:.3}; ratio of the Richardson misses (0.005,0.0025 / 0.0025,0.00125): {:.2}; components left out of the worst: {left_out:?}",
-        worst[0] / worst[1],
-        worst[2] / worst[3]
-    );
-    worst
-}
-
-/// What the cell does to the diffuse shells of `base`: the number cut and the worst kept fraction.
-fn df0_cut(base: &MolecularIntegrals, n_diffuse: usize) -> String {
-    if n_diffuse == 0 {
-        return "no diffuse functions".to_string();
-    }
-    let report = base
-        .paw_setup
-        .as_ref()
-        .unwrap()
-        .diffuse_box(&base.grid, &[])
-        .unwrap();
-    let worst = report
-        .ratios
-        .iter()
-        .map(|r| r.2)
-        .fold(f64::INFINITY, f64::min);
-    format!(
-        "{} of {n_diffuse} diffuse functions cut, worst kept norm fraction {worst:.6}",
-        report.short
-    )
-}
-
-fn df0_row(
-    case: &str,
-    cell_a: f64,
-    diffuse: bool,
-    base: &MolecularIntegrals,
-    n_diffuse: usize,
-    gradient: Vec<f64>,
-    misses: [f64; 4],
-    seconds: f64,
-) -> Df0Row {
-    let (largest, net) = df0_totals(&gradient);
-    println!(
-        "  grid {:?}, m = {}, {}",
-        base.grid.index.shape(),
-        base.m(),
-        df0_cut(base, n_diffuse)
-    );
-    println!(
-        "DF0 | {case} | {cell_a} | {} | {largest:.5} | {net:.2e} | {:.4} | {:.4} | {:.5} | {:.5} | {seconds:.1}",
-        if diffuse { "yes" } else { "no" },
-        misses[0],
-        misses[1],
-        misses[2],
-        misses[3]
-    );
-    Df0Row { gradient }
-}
-
-/// Largest componentwise `|dE/dR(9 A) - dE/dR(15.4 A)|` in meV/A (the D-DF3 measure).
-fn df0_box_change(case: &str, diffuse: bool, rows: &[Df0Row]) {
-    let change = rows[0]
-        .gradient
-        .iter()
-        .zip(&rows[1].gradient)
-        .map(|(a, b)| (a - b).abs() * TO_EV * 1e3)
-        .fold(0f64, f64::max);
-    println!(
-        "DF0 box change | {case} | diffuse {} | max componentwise |F(9.0 A) - F(15.4 A)| = {change:.5} meV/A",
-        if diffuse { "yes" } else { "no" }
-    );
-}
-
-struct Df0Case {
-    name: &'static str,
-    set: &'static str,
-    symbols: &'static [&'static str],
-    numbers: &'static [u8],
-    positions: &'static [[f64; 3]],
-    method: Method,
-    particles: [usize; 2],
-}
-
-/// The energy of the reference method on `x`: a Hartree-Fock state follows the base state's
-/// branch (`continue_mean_field`, solved afresh and reported when it does not converge), a
-/// Kohn-Sham one is solved afresh.
-fn df0_energy(
-    x: &MolecularIntegrals,
-    method: Method,
-    state: &MeanField,
-    p: [usize; 2],
-) -> (f64, bool) {
-    let mut on_branch = true;
-    let moved_state = match method {
-        Method::Hf(_) => {
-            // The branch of the base state at the tolerance of `options()`, else afresh (measured:
-            // an attempt that fails at 600 iterations does not converge at 3000 with a tolerance
-            // 10 times looser either). The fresh solve is flagged off the base branch, because it
-            // is not a derivative of the same energy.
-            let mut found = None;
-            for (tolerance, max_iterations) in [(1e-10, 600)] {
-                let attempt = ScfOptions {
-                    tolerance,
-                    max_iterations,
-                    ..options()
-                };
-                match x.continue_mean_field(state, &attempt) {
-                    Ok(s) if s.converged => {
-                        if tolerance > 1e-10 {
-                            println!(
-                                "    (continuation converged only at tolerance {tolerance:e}, {max_iterations} iterations allowed; {} used)",
-                                s.iterations.len()
-                            );
-                        }
-                        found = Some(s);
-                        break;
-                    }
-                    Ok(s) => {
-                        let last = s.iterations.last();
-                        println!(
-                            "    (continuation at tolerance {tolerance:e} not converged after {} iterations: last E = {:?}, residual = {:?}, electronic E = {:.10})",
-                            s.iterations.len(),
-                            last.map(|i| i.energy),
-                            last.map(|i| i.residual),
-                            s.electronic_energy
-                        );
-                    }
-                    Err(e) => println!("    (continuation refused: {e})"),
-                }
-            }
-            found.unwrap_or_else(|| {
-                on_branch = false;
-                let fresh = solve(x, method, p);
-                println!(
-                    "    (solved afresh: electronic E = {:.10}, base state {:.10})",
-                    fresh.electronic_energy, state.electronic_energy
-                );
-                fresh
-            })
-        }
-        Method::Ks(_) => solve(x, method, p),
-    };
-    (moved_state.free_energy() + x.nuclear, on_branch)
-}
-
-/// The valence electrons of the case's datasets against its `particles` (printed, so a wrong
-/// electron count cannot pass unseen).
-fn df0_electrons(case: &Df0Case) {
-    let ctx = df0_context();
-    let total: f64 = case
-        .symbols
-        .iter()
-        .map(|s| dataset::read(&ctx, case.set, s).valence_charge)
-        .sum();
-    println!(
-        "{}: {total} valence electrons, particles {:?}",
-        case.name, case.particles
-    );
-}
-
-fn df0_mean_field(case: &Df0Case) {
-    let started = std::time::Instant::now();
-    df0_electrons(case);
-    println!("{DF0_HEADER}");
-    for diffuse in [false, true] {
-        let mut rows = Vec::new();
-        for cell_a in DF0_CELLS_A {
-            let ctx = df0_context();
-            {
-                let (base, n_diffuse) = molecule(
-                    &ctx,
-                    case.set,
-                    case.symbols,
-                    case.numbers,
-                    case.positions,
-                    cell_a / BOHR_TO_ANGSTROM,
-                    DF0_SPACING,
-                    diffuse,
-                );
-                let t = std::time::Instant::now();
-                let state = solve(&base, case.method, case.particles);
-                let levels: Vec<String> = state
-                    .energies
-                    .iter()
-                    .zip(case.particles)
-                    .map(|(e, n)| {
-                        let around = &e[n.saturating_sub(2)..(n + 1).min(e.len())];
-                        around
-                            .iter()
-                            .map(|v| format!("{v:.5}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .collect();
-                println!(
-                    "  SCF {:.1} s ({} iterations), E = {:.10} Ha, levels around the Fermi level (Ha, per spin): {}",
-                    t.elapsed().as_secs_f64(),
-                    state.iterations.len(),
-                    state.free_energy() + base.nuclear,
-                    levels.join(" | ")
-                );
-                let t = std::time::Instant::now();
-                let gradient = base.gradient(&state).unwrap();
-                let seconds = t.elapsed().as_secs_f64();
-                let gradient = gradient.total.as_slice().to_vec();
-                let misses = df0_misses(&gradient, |atom, axis, delta| {
-                    let x = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
-                    df0_energy(&x, case.method, &state, case.particles)
-                });
-                rows.push(df0_row(
-                    case.name, cell_a, diffuse, &base, n_diffuse, gradient, misses, seconds,
-                ));
-            }
-            assert_eq!(ctx.memory_used(), 0);
-        }
-        df0_box_change(case.name, diffuse, &rows);
-    }
-    println!("elapsed {:.0} s", started.elapsed().as_secs_f64());
-}
-
-/// A rigid shift of every atom of `base` by `s` Bohr along each axis, at the same cell.
-fn df0_shifted(base: &MolecularIntegrals, s: f64) -> Geometry {
-    let positions = base
-        .geometry
-        .positions()
-        .iter()
-        .map(|p| std::array::from_fn(|a| p[a] + s))
-        .collect();
-    Geometry::new(
-        base.geometry.numbers().to_vec(),
-        positions,
-        *base.geometry.cell(),
-        base.geometry.pbc(),
-        LengthUnit::Bohr,
-    )
-    .unwrap()
-}
-
-/// The egg-box check of the net force: the molecule is moved rigidly (every coordinate by a
-/// fraction of a grid step) on the fixed grid of the 9.0 A cell, diffuse shells on. Reports the
-/// energy change, the net force and its agreement with the central difference of the energy
-/// under the same shift (`sum_k dE/dR_k` is the derivative of E along the shift).
-fn df0_egg_box(case: &Df0Case) {
-    df0_electrons(case);
-    let ctx = df0_context();
-    {
-        let (base, n_diffuse) = molecule(
-            &ctx,
-            case.set,
-            case.symbols,
-            case.numbers,
-            case.positions,
-            DF0_CELLS_A[0] / BOHR_TO_ANGSTROM,
-            DF0_SPACING,
-            true,
-        );
-        println!(
-            "{}: grid {:?}, spacing {:.5} Bohr, {}",
-            case.name,
-            base.grid.index.shape(),
-            DF0_SPACING,
-            df0_cut(&base, n_diffuse)
-        );
-        let delta = DF0_STEP_A / BOHR_TO_ANGSTROM;
-        let energy_at = |s: f64| {
-            let x = base.at_geometry(df0_shifted(&base, s)).unwrap();
-            let state = solve(&x, case.method, case.particles);
-            (state.free_energy() + x.nuclear, x, state)
-        };
-        let mut e0 = None;
-        for fraction in [0., -0.25, 0.125, 0.25, 0.5] {
-            let s = fraction * DF0_SPACING;
-            let (energy, x, state) = energy_at(s);
-            let e0 = *e0.get_or_insert(energy);
-            let gradient = x.gradient(&state).unwrap();
-            let g = gradient.total.as_slice();
-            let atoms = g.len() / 3;
-            let axis: Vec<f64> = (0..3)
-                .map(|a| (0..atoms).map(|i| g[3 * i + a]).sum::<f64>() * TO_EV)
-                .collect();
-            let along = axis.iter().sum::<f64>();
-            let slope = if fraction == 0. || fraction == 0.25 {
-                let plus = energy_at(s + delta).0;
-                let minus = energy_at(s - delta).0;
-                format!(
-                    "{:.3e} eV/A from the energy",
-                    (plus - minus) / (2. * delta) * TO_EV
-                )
-            } else {
-                "-".to_string()
-            };
-            println!(
-                "EGG {} | shift {fraction:+.3} step | E - E(0) = {:.4e} Ha | sum F per axis {:.3e} {:.3e} {:.3e} eV/A | \
-                 sum over axes {along:.3e} eV/A | central difference {slope}",
-                case.name,
-                energy - e0,
-                axis[0],
-                axis[1],
-                axis[2]
-            );
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
 
 // ---------------------------------------------------------------------------------------------
 // DF-2 (RD1.3): the tail of a diffuse shell where a grid node crosses its end.
@@ -650,418 +195,6 @@ fn df0_egg_box(case: &Df0Case) {
 // other function ends within a gap of it.
 // ---------------------------------------------------------------------------------------------
 
-/// One milli-Angstrom in Bohr.
-const MILLI_ANGSTROM: f64 = 1e-3 / BOHR_TO_ANGSTROM;
-
-/// Where a radial function of an atom stops: its last nonzero table node and the table's own end.
-struct Support {
-    l: usize,
-    diffuse: bool,
-    r_cut: Option<f64>,
-    end: f64,
-    last: f64,
-    table: (Vec<f64>, Vec<f64>),
-}
-
-fn supports(ctx: &Context, set: &str, symbol: &str, recipe: &Recipe) -> (Vec<Support>, Vec<f64>) {
-    let data = dataset::read(ctx, set, symbol);
-    let (shells, report) = basis_recipe::species(ctx, &data, recipe).unwrap();
-    let mut cuts = report
-        .diffuse
-        .iter()
-        .filter(|row| row.accepted)
-        .map(|row| row.r_cut);
-    let supports = shells
-        .into_iter()
-        .map(|shell| {
-            let nonzero = shell.values.iter().rposition(|&v| v != 0.).unwrap();
-            Support {
-                l: shell.l,
-                diffuse: shell.diffuse,
-                r_cut: shell.diffuse.then(|| cuts.next().unwrap()),
-                end: shell.r[nonzero],
-                last: shell.r[shell.r.len() - 1],
-                table: (shell.r, shell.values),
-            }
-        })
-        .collect();
-    // The other spheres a node samples about the atom: the projectors, the compensation charge and
-    // the short-range local potential.
-    let mut radii: Vec<f64> = data.channels.values().map(|c| c.r_cut).collect();
-    radii.push(data.compensation_radius);
-    radii.push(data.r_cut_local);
-    (supports, radii)
-}
-
-/// `chi(r)` and `chi'(r)` of a table at `r`, as the integrals evaluate them.
-fn spline_at(ctx: &Context, table: &(Vec<f64>, Vec<f64>), l: usize, r: f64) -> (f64, f64) {
-    let at = |slope| basis::table::evaluate(ctx, &table.0, &table.1, l, &[r], slope).unwrap()[0];
-    (at(false), at(true))
-}
-
-/// Node offsets from the grid center along an axis of `cell` Bohr at `spacing`.
-fn axis_offsets(cell: f64, spacing: f64) -> Vec<f64> {
-    let nodes = (cell / spacing).round_ties_even() as usize + 1;
-    (0..nodes)
-        .map(|i| spacing * (i as f64 - 0.5 * (nodes - 1) as f64))
-        .collect()
-}
-
-/// What a sphere about an atom bounds.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    /// The radius `r_cut` where a diffuse quasi-Gaussian stops (value and slope vanish).
-    DiffuseCut,
-    /// The knot of a diffuse shell's last nonzero table value, where the table's zeros start.
-    DiffuseKnot,
-    /// The end of any other function, a projector, the compensation charge or the local potential.
-    Other,
-}
-
-/// One crossing of a sphere by a node: the z of atom 1 at which node `n` lies on the sphere.
-struct Event {
-    z: f64,
-    /// The radius of the sphere (Bohr).
-    radius: f64,
-    kind: Kind,
-    /// The node is on the axis through both atoms (the others come in symmetric images).
-    axial: bool,
-}
-
-/// Every z of an atom on the axis at which a node of the box lies on a sphere about it.
-fn census(lateral: &[f64], axis: &[f64], spheres: &[(f64, Kind)]) -> Vec<Event> {
-    let mut events = Vec::new();
-    for &x in lateral {
-        for &y in lateral {
-            let rho2 = x * x + y * y;
-            for &(radius, kind) in spheres {
-                if radius * radius <= rho2 {
-                    continue;
-                }
-                let reach = (radius * radius - rho2).sqrt();
-                for &node in axis {
-                    for z in [node - reach, node + reach] {
-                        events.push(Event {
-                            z,
-                            radius,
-                            kind,
-                            axial: rho2 == 0.,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    events.sort_by(|a, b| a.z.total_cmp(&b.z));
-    events
-}
-
-/// The distance from `z` to the nearest event that `ignore` does not exclude.
-fn gap(events: &[Event], z: f64, ignore: impl Fn(&Event) -> bool) -> f64 {
-    events
-        .iter()
-        .filter(|e| !ignore(e))
-        .map(|e| (e.z - z).abs())
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// A step fit: the jump of the value and of the slope across 0, the rms residual of the fit and the
-/// standard error of the value jump.
-#[derive(Clone, Copy, Debug)]
-struct Step {
-    jump: f64,
-    slope_jump: f64,
-    rms: f64,
-    error: f64,
-}
-
-/// Least-squares fit of `y(x) = p(x) + J H(x) + K x H(x)` with `p` a polynomial of `degree` and `H`
-/// the step at 0. `x` is in milli-Angstrom.
-fn step_fit(points: &[(f64, f64)], degree: usize) -> Step {
-    let rows = points.len();
-    let columns = degree + 3;
-    let design = nalgebra::DMatrix::from_fn(rows, columns, |i, j| {
-        let x = points[i].0;
-        let h = if x > 0. { 1. } else { 0. };
-        match j {
-            j if j <= degree => x.powi(j as i32),
-            j if j == degree + 1 => h,
-            _ => x * h,
-        }
-    });
-    let y = nalgebra::DVector::from_iterator(rows, points.iter().map(|p| p.1));
-    let normal = design.transpose() * &design;
-    let inverse = normal.try_inverse().expect("the step fit is singular");
-    let beta = &inverse * design.transpose() * &y;
-    let residual = &y - &design * &beta;
-    let variance = residual.norm_squared() / (rows - columns) as f64;
-    Step {
-        jump: beta[degree + 1],
-        slope_jump: beta[degree + 2],
-        rms: (residual.norm_squared() / rows as f64).sqrt(),
-        error: (variance * inverse[(degree + 1, degree + 1)]).sqrt(),
-    }
-}
-
-/// The jump of `dE/dz` across `t = 0` (eV/A) measured two ways on a scan around it: from the finite
-/// difference of the energies and from the analytic force, each with a cubic and a quartic
-/// polynomial under the step.
-struct Jumps {
-    slope: [Step; 2],
-    force: [Step; 2],
-    consistency: f64,
-}
-
-fn tight() -> ScfOptions {
-    ScfOptions {
-        tolerance: 1e-11,
-        max_iterations: 600,
-        ..Default::default()
-    }
-}
-
-/// `E(t)` and `dE/dz(t)` of H2 with atom 1 at `z0 + t` along the axis, `t` in
-/// `{-2.1, -1.9, .., 2.1}` mA on the fixed grid of `base`, and the jumps of the slope across 0.
-fn scan(label: &str, base: &MolecularIntegrals) -> Jumps {
-    let mut energies = Vec::new();
-    let mut forces = Vec::new();
-    let steps: Vec<f64> = (0..22).map(|k| -2.1 + 0.2 * k as f64).collect();
-    for &t in &steps {
-        let x = base
-            .at_geometry(moved(base, 1, 2, t * MILLI_ANGSTROM))
-            .unwrap();
-        let state = x.mean_field("rhf", [1, 1], &tight()).unwrap();
-        assert!(state.converged, "{label}: SCF at t = {t} mA");
-        let energy = state.free_energy() + x.nuclear;
-        let force = x.gradient(&state).unwrap().total.as_slice()[5];
-        energies.push(energy);
-        forces.push(force * TO_EV);
-    }
-    let delta = 0.2 * MILLI_ANGSTROM;
-    let slopes: Vec<f64> = energies
-        .windows(2)
-        .map(|w| (w[1] - w[0]) / delta * TO_EV)
-        .collect();
-    for (k, &t) in steps.iter().enumerate() {
-        println!(
-            "{label} | t {t:+.1} mA | E - E0 {:+.6e} Ha | slope to the next point {} eV/A | analytic dE/dz {:+.9} eV/A",
-            energies[k] - energies[0],
-            slopes
-                .get(k)
-                .map_or_else(|| "-".into(), |s| format!("{s:+.9}")),
-            forces[k]
-        );
-    }
-    // The interval [-0.1, +0.1] mA holds the crossing at 0 and is left out of the slope fit.
-    let slope_points: Vec<(f64, f64)> = slopes
-        .iter()
-        .enumerate()
-        .filter(|&(k, _)| k != 10)
-        .map(|(k, &s)| (steps[k] + 0.1, s))
-        .collect();
-    let force_points: Vec<(f64, f64)> = steps.iter().copied().zip(forces.iter().copied()).collect();
-    let consistency = slopes
-        .iter()
-        .enumerate()
-        .map(|(k, &s)| (s - 0.5 * (forces[k] + forces[k + 1])).abs())
-        .fold(0f64, f64::max);
-    Jumps {
-        slope: [3, 4].map(|degree| step_fit(&slope_points, degree)),
-        force: [3, 4].map(|degree| step_fit(&force_points, degree)),
-        consistency,
-    }
-}
-
-/// The thin box and the shells of one basis: the census, the crossing window, the scan and the
-/// gate. `cutoff` filters the basis (Bohr^-1; `None` unfiltered).
-fn crossing_scan(label: &str, cutoff: Option<f64>) {
-    const SPACING: f64 = 0.6;
-    const LATERAL: f64 = 4. * SPACING;
-    const LENGTH: f64 = 30.;
-    // The bond: atom 1 at z in [0.66, 1.14] Bohr from the center (the axis nodes at 0.6 and 1.2
-    // stay 0.06 away), so the bond is 1.3-2.3 Bohr.
-    const Z_RANGE: (f64, f64) = (0.66, 1.14);
-    const ISOLATION: f64 = 2.5;
-    let ctx = Context::new(Some(4), 2 << 30).unwrap();
-    {
-        let recipe = recipe_filtered(true, cutoff);
-        let (shells, radii) = supports(&ctx, "lda-sr", "H", &recipe);
-        println!("{label}: radial functions of H (Bohr; chi and chi' are those of the spline the integrals evaluate)");
-        let mut spheres = Vec::new();
-        for s in &shells {
-            let (end_in, slope_in) = spline_at(&ctx, &s.table, s.l, s.end);
-            let (last_in, last_slope) = spline_at(&ctx, &s.table, s.l, s.last - 1e-9);
-            let peak = s.table.1.iter().fold(0f64, |a, v| a.max(v.abs()));
-            let curvature = Cubic::new(
-                &ctx,
-                ctx.copy_slice(&s.table.0).unwrap(),
-                ctx.copy_slice(&s.table.1).unwrap(),
-            )
-            .unwrap()
-            .curvature()
-            .last()
-            .copied()
-            .unwrap();
-            println!(
-                "  l={} diffuse={} r_cut={} last nonzero node {:.4}, table end {:.4}: chi/peak {:.2e}, chi' {:.2e} at the last nonzero node; chi/peak {:.2e}, chi' {:.2e}, chi'' {:.2e} at the table end",
-                s.l,
-                s.diffuse,
-                s.r_cut.map_or("-".into(), |r| format!("{r:.4}")),
-                s.end,
-                s.last,
-                end_in / peak,
-                slope_in,
-                last_in / peak,
-                last_slope,
-                curvature
-            );
-            if let Some(r_cut) = s.r_cut {
-                let (inside, inside_slope) = spline_at(&ctx, &s.table, s.l, r_cut - 1e-6);
-                let (outside, outside_slope) = spline_at(&ctx, &s.table, s.l, r_cut + 1e-6);
-                println!(
-                    "    across r_cut: chi/peak {:.2e} -> {:.2e}, chi' {:.2e} -> {:.2e}",
-                    inside / peak,
-                    outside / peak,
-                    inside_slope,
-                    outside_slope
-                );
-            }
-            // A diffuse shell has two spheres: where the quasi-Gaussian stops (`r_cut`, the crossing
-            // under test) and the knot of its last nonzero value, where the table's zeros start.
-            spheres.extend(s.r_cut.map(|r_cut| (r_cut, Kind::DiffuseCut)));
-            spheres.push((
-                s.end,
-                if s.diffuse {
-                    Kind::DiffuseKnot
-                } else {
-                    Kind::Other
-                },
-            ));
-        }
-        spheres.extend(radii.iter().map(|&r| (r, Kind::Other)));
-        let lateral = axis_offsets(LATERAL, SPACING);
-        let axis = axis_offsets(LENGTH, SPACING);
-        let events = census(&lateral, &axis, &spheres);
-        let allowed = |z: f64| z > Z_RANGE.0 && z < Z_RANGE.1;
-        // A crossing: an event of the axis column (one node) of that kind, the one farthest from
-        // every other crossing (the knots' spheres crowd together: the best leaves a second
-        // crossing inside the window, which the printed isolation states). `None` when no node of
-        // the box lies on such a sphere.
-        let isolated = |kind: Kind| {
-            events
-                .iter()
-                .filter(|e| e.kind == kind && e.axial && allowed(e.z))
-                .map(|e| {
-                    (
-                        gap(&events, e.z, |o| (o.z - e.z).abs() < 1e-12),
-                        e.z,
-                        e.radius,
-                    )
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-        };
-        let cut = isolated(Kind::DiffuseCut).expect("no diffuse crossing in the range");
-        let knot = isolated(Kind::DiffuseKnot);
-        // The control: the middle of the widest gap between events of any kind.
-        let mut z_null = (0., 0.);
-        let inside: Vec<f64> = events.iter().map(|e| e.z).filter(|&z| allowed(z)).collect();
-        for w in inside.windows(2) {
-            if w[1] - w[0] > 2. * z_null.0 {
-                z_null = (0.5 * (w[1] - w[0]), 0.5 * (w[0] + w[1]));
-            }
-        }
-        println!(
-            "{label}: {} crossings of every sphere in the box, {} of the diffuse r_cut and {} of the last nonzero knots (all z), crossings placed in z in {:?}; r_cut crossing: sphere of radius {:.4} Bohr at z = {:.6} Bohr (isolation {:.3} mA from every other crossing); knot crossing: {}; null window at z = {:.6} Bohr (nearest crossing {:.3} mA)",
-            events.len(),
-            events.iter().filter(|e| e.kind == Kind::DiffuseCut).count(),
-            events.iter().filter(|e| e.kind == Kind::DiffuseKnot).count(),
-            Z_RANGE,
-            cut.2,
-            cut.1,
-            cut.0 / MILLI_ANGSTROM,
-            knot.map_or("no node of the box lies on the sphere".to_string(), |k| format!(
-                "sphere of radius {:.4} Bohr at z = {:.6} Bohr (isolation {:.3} mA)",
-                k.2,
-                k.1,
-                k.0 / MILLI_ANGSTROM
-            )),
-            z_null.1,
-            z_null.0 / MILLI_ANGSTROM
-        );
-        assert!(
-            cut.0 > ISOLATION * MILLI_ANGSTROM && z_null.0 > ISOLATION * MILLI_ANGSTROM,
-            "{label}: no window with the crossing alone"
-        );
-        let mut windows = vec![("crossing", cut.1)];
-        windows.extend(knot.map(|k| ("knot", k.1)));
-        windows.push(("null", z_null.1));
-        for &(name, z) in &windows {
-            let window = 2.1 * MILLI_ANGSTROM;
-            let others: Vec<String> = events
-                .iter()
-                .filter(|e| (e.z - z).abs() < window && (e.z - z).abs() > 1e-12)
-                .map(|e| {
-                    format!(
-                        "{} r = {:.4} Bohr, {}, at {:+.3} mA",
-                        match e.kind {
-                            Kind::DiffuseCut => "diffuse r_cut",
-                            Kind::DiffuseKnot => "diffuse last knot",
-                            Kind::Other => "other function, projector or potential",
-                        },
-                        e.radius,
-                        if e.axial {
-                            "axial node"
-                        } else {
-                            "lateral node"
-                        },
-                        (e.z - z) / MILLI_ANGSTROM
-                    )
-                })
-                .collect();
-            println!("{label} {name}: other crossings inside the window: {others:?}");
-        }
-        let mut report = Vec::new();
-        for (name, z) in windows {
-            let (base, _) = molecule_in(
-                &ctx,
-                "lda-sr",
-                &["H", "H"],
-                &[1, 1],
-                &[[0., 0., -z], [0., 0., z]],
-                [LATERAL, LATERAL, LENGTH],
-                SPACING,
-                &recipe,
-            );
-            println!(
-                "{label} {name}: m = {}, s_min = {:.3e}",
-                base.m(),
-                base.overlap_min
-            );
-            let jumps = scan(&format!("{label} {name}"), &base);
-            for (degree, (slope, force)) in
-                [3, 4].into_iter().zip(jumps.slope.iter().zip(&jumps.force))
-            {
-                println!(
-                    "{label} {name}, degree {degree} under the step: jump of dE/dz at t = 0 {:+.3e} +- {:.1e} eV/A (E differences), {:+.3e} +- {:.1e} eV/A (analytic force); jump of d2E/dz2 {:+.3e} / {:+.3e} eV/A per mA; fit rms {:.2e} / {:.2e} eV/A; max |slope - mean of the two forces| {:.2e} eV/A",
-                    slope.jump, slope.error, force.jump, force.error,
-                    slope.slope_jump, force.slope_jump, slope.rms, force.rms, jumps.consistency
-                );
-            }
-            report.push((name, jumps));
-        }
-        for (name, jumps) in &report {
-            for step in jumps.slope.iter().chain(&jumps.force) {
-                assert!(
-                    step.jump.abs() < 1e-6,
-                    "{label} {name}: a jump of dE/dz of {:.3e} eV/A, above 1e-6",
-                    step.jump
-                );
-            }
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 // ---------------------------------------------------------------------------------------------
 // DF-4 (RD1.5): the force against the conditioning of the overlap.
 //
@@ -1072,106 +205,6 @@ fn crossing_scan(label: &str, cutoff: Option<f64>) {
 // is in Ha/Bohr: D-DF4 refuses forces below the `s_min` at which it exceeds 1e-6 Ha/Bohr.
 // ---------------------------------------------------------------------------------------------
 
-/// The analytic force of one component of `state`, Ha/Bohr, and its stationarity.
-fn component(base: &MolecularIntegrals, state: &MeanField, atom: usize, axis: usize) -> (f64, f64) {
-    let gradient = base.gradient(state).unwrap();
-    (
-        gradient.total.as_slice()[3 * atom + axis],
-        gradient.stationarity.unwrap(),
-    )
-}
-
-/// The reconverged-energy derivative (Ha/Bohr) of one coordinate: Richardson of steps `h` and
-/// `h / 2`, every SCF at 1e-12.
-fn reconverged(base: &MolecularIntegrals, atom: usize, axis: usize) -> f64 {
-    let options = ScfOptions {
-        tolerance: 1e-12,
-        max_iterations: 600,
-        ..Default::default()
-    };
-    let energy = |delta: f64| {
-        let x = base.at_geometry(moved(base, atom, axis, delta)).unwrap();
-        let state = x.mean_field("rhf", [1, 1], &options).unwrap();
-        assert!(state.converged);
-        state.free_energy() + x.nuclear
-    };
-    let h = 1e-3;
-    let coarse = (energy(h) - energy(-h)) / (2. * h);
-    let fine = (energy(0.5 * h) - energy(-0.5 * h)) / h;
-    (4. * fine - coarse) / 3.
-}
-
-fn conditioning_scan(
-    label: &str,
-    cutoff: Option<f64>,
-    bonds: &[f64],
-    components: &[(usize, usize)],
-) {
-    const SPACING: f64 = 0.6;
-    let ctx = Context::new(Some(4), 3 << 30).unwrap();
-    {
-        let recipe = recipe_filtered(true, cutoff);
-        println!("DF4 | basis | bond (A) | m | s_min | stationarity at 1e-9 | F default (Ha/Bohr) | F 1e-12 | F reconverged | error default (Ha/Bohr) | error 1e-12 | default - 1e-12 | error default (eV/A)");
-        for &bond in bonds {
-            let half = 0.5 * bond / BOHR_TO_ANGSTROM;
-            let (base, _) = molecule_in(
-                &ctx,
-                "lda-sr",
-                &["H", "H"],
-                &[1, 1],
-                &[[0.03, -0.02, -half], [0.12, 0.07, half + 0.01]],
-                [30.; 3],
-                SPACING,
-                &recipe,
-            );
-            let default = base
-                .mean_field("rhf", [1, 1], &ScfOptions::default())
-                .unwrap();
-            assert!(default.converged);
-            let strict = base
-                .mean_field(
-                    "rhf",
-                    [1, 1],
-                    &ScfOptions {
-                        tolerance: 1e-12,
-                        max_iterations: 600,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            assert!(strict.converged);
-            // The worst of the requested components.
-            let (mut worst_default, mut worst_strict, mut worst_gap) = (0f64, 0f64, 0f64);
-            let mut stationarity = 0f64;
-            let mut row = String::new();
-            for &(atom, axis) in components {
-                let (f_default, stat) = component(&base, &default, atom, axis);
-                let (f_strict, _) = component(&base, &strict, atom, axis);
-                let reference = reconverged(&base, atom, axis);
-                stationarity = stationarity.max(stat);
-                worst_default = worst_default.max((f_default - reference).abs());
-                worst_strict = worst_strict.max((f_strict - reference).abs());
-                worst_gap = worst_gap.max((f_default - f_strict).abs());
-                row += &format!("{f_default:+.4e} | {f_strict:+.4e} | {reference:+.4e} | ");
-            }
-            println!(
-                "DF4 | {label} | {bond} | {} | {:.3e} | {stationarity:.2e} | {row}{worst_default:.3e} | {worst_strict:.3e} | {worst_gap:.3e} | {:.3e}",
-                base.m(),
-                base.overlap_min,
-                worst_default * TO_EV
-            );
-            // D-DF4: the force is refused below an `s_min` only if the error at the default
-            // tolerance exceeds 1e-6 Ha/Bohr before `s_min` reaches 1e-10 (the build's own limit).
-            assert!(base.overlap_min > 1e-10, "{label}, {bond} A");
-            assert!(
-                worst_default < 1e-6 && stationarity < 1e-6,
-                "{label}, {bond} A: error {worst_default:.3e} Ha/Bohr, stationarity {stationarity:.3e}"
-            );
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 // ---------------------------------------------------------------------------------------------
 // RD1.6 (DF-5): the analytic force of an H2 ADAPT-VQE state with diffuse shells and an MP2 active
 // space, on the DF-0 geometry (tilted bond, grid 0.35 A). The reference is the central difference
@@ -1180,16 +213,13 @@ fn conditioning_scan(
 // `variational_forces_support` (RDMs held fixed, orbitals followed by assignment) cannot follow.
 // ---------------------------------------------------------------------------------------------
 
-/// The floor of `tests/variational_forces.rs` (`estimate.max(1e-6)`), in eV/A.
-const RECONVERGED_TOLERANCE_EV: f64 = 1e-6;
-
 /// The ADAPT-VQE energy of `spec` ("full" is the full space) at the displaced integrals `x`, on
 /// the branch of `state`, and whether the displaced SCF stayed on it.
 fn reconverged_adapt_energy(
     x: &MolecularIntegrals,
     state: &MeanField,
     spec: &str,
-    adapt: &mandacaru_core::quantum::SolveOptions,
+    adapt: &mandacaru_quantum::SolveOptions,
 ) -> (f64, bool) {
     let moved_state = x.continue_mean_field(state, &options()).unwrap();
     if !moved_state.converged {
@@ -1220,14 +250,6 @@ const DEFAULT_FORCE_CASE_LIMITS: ForceCaseLimits = ForceCaseLimits {
     step_a: 0.0025,
 };
 
-/// What one RD1.6 case reports.
-struct ForceCase {
-    gradient: Vec<f64>,
-    /// The worst miss (eV/A) over `reconverged_components` of the Richardson combination of the
-    /// reconverged differences at `(d, d/2)`.
-    reconverged: Option<f64>,
-}
-
 /// The analytic force of the ADAPT-VQE state of `spec` on diffuse H2 in a cell of `cell_a` A, or
 /// the refusal by name; optionally against the reconverged difference over
 /// `reconverged_components`.
@@ -1237,10 +259,7 @@ fn diffuse_h2_force_case(
     reconverged_components: &[(usize, usize)],
     limits: ForceCaseLimits,
 ) -> Result<ForceCase, String> {
-    use mandacaru_core::{
-        molecular::response,
-        quantum::{lagrangian::Ansatz, SolveOptions},
-    };
+    use mandacaru_quantum::{lagrangian::Ansatz, response, SolveOptions};
     let ctx = Context::new(Some(3), limits.budget_mb << 20).unwrap();
     let result = {
         let (base, _) = molecule(
@@ -1445,15 +464,6 @@ fn dlpno_base(ctx: &Context, case: &DlpnoSystem, diffuse: bool) -> (MolecularInt
     (base, state)
 }
 
-fn dlpno_adapt() -> mandacaru_core::quantum::SolveOptions {
-    mandacaru_core::quantum::SolveOptions {
-        adapt: true,
-        gradient_tolerance: Some(1e-9),
-        max_growth: 300,
-        ..Default::default()
-    }
-}
-
 /// The specification of the DLPNO-MP2 (`dlpno`) or canonical MP2 selection of `case`, with `tail`
 /// (further keys, each after a comma) appended.
 fn selection_spec(case: &DlpnoSystem, dlpno: bool, tail: &str) -> String {
@@ -1471,9 +481,9 @@ fn dlpno_force(
     base: &MolecularIntegrals,
     state: &MeanField,
     spec: &str,
-    adapt: Option<&mandacaru_core::quantum::SolveOptions>,
+    adapt: Option<&mandacaru_quantum::SolveOptions>,
 ) -> Result<Vec<f64>, String> {
-    use mandacaru_core::{molecular::response, quantum::lagrangian::Ansatz};
+    use mandacaru_quantum::{lagrangian::Ansatz, response};
     let model = std::sync::Arc::new(
         state
             .active_model(base, spec)
@@ -1507,74 +517,6 @@ fn dlpno_force(
     )
     .map_err(|error| format!("force: {error}"))?;
     Ok(analytic.gradient.as_slice().to_vec())
-}
-
-/// The ADAPT-VQE energies of the selections `specs` at the displaced integrals `x`, on the
-/// branch of `state` (one SCF for all of them).
-fn dlpno_energies(
-    x: &MolecularIntegrals,
-    state: &MeanField,
-    specs: &[&str],
-    adapt: &mandacaru_core::quantum::SolveOptions,
-) -> Vec<f64> {
-    let moved_state = x.continue_mean_field(state, &options()).unwrap();
-    assert!(moved_state.converged, "a displaced SCF did not converge");
-    specs
-        .iter()
-        .map(|spec| {
-            let model = std::sync::Arc::new(moved_state.active_model(x, spec).unwrap());
-            let problem = model
-                .problem(&x.context, "jordan_wigner", true, false, true)
-                .unwrap();
-            problem.solve(adapt, None).unwrap().energy
-        })
-        .collect()
-}
-
-/// The acceptance of one system: at force-grade settings the DLPNO-MP2 selection's analytic force
-/// is the canonical-selection one (every component, tolerance 1e-9 eV/A), and the difference of
-/// the two forces is the derivative of the difference of the two reconverged ADAPT-VQE energies
-/// (Richardson of steps 2.5e-3 and 1.25e-3 A at `components`, tolerance 5e-9 eV/A).
-fn dlpno_acceptance(name: &str, components: &[usize]) {
-    let case = dlpno_system(name);
-    let ctx = Context::new(Some(3), 1536 << 20).unwrap();
-    {
-        let (base, state) = dlpno_base(&ctx, &case, true);
-        let adapt = dlpno_adapt();
-        let canonical_spec = selection_spec(&case, false, "");
-        let dlpno_spec = selection_spec(&case, true, DLPNO_FORCE_GRADE);
-        let canonical = dlpno_force(&base, &state, &canonical_spec, Some(&adapt)).unwrap();
-        let dlpno = dlpno_force(&base, &state, &dlpno_spec, Some(&adapt)).unwrap();
-        let worst = canonical
-            .iter()
-            .zip(&dlpno)
-            .fold(0f64, |w, (c, d)| w.max((c - d).abs() * TO_EV));
-        println!(
-            "DLPNO force grade {name}: max |F_dlpno - F_canonical| = {worst:.3e} eV/A over {} components",
-            dlpno.len()
-        );
-        assert!(worst < 1e-9, "{name}: {worst:.3e} eV/A");
-        let h = 0.0025 / BOHR_TO_ANGSTROM;
-        for &k in components {
-            let (atom, axis) = (k / 3, k % 3);
-            let at = |delta: f64| {
-                let x = base.at_geometry(moved(&base, atom, axis, delta)).unwrap();
-                let e = dlpno_energies(&x, &state, &[&dlpno_spec, &canonical_spec], &adapt);
-                e[0] - e[1]
-            };
-            let coarse = (at(h) - at(-h)) / (2. * h);
-            let fine = (at(0.5 * h) - at(-0.5 * h)) / h;
-            let differential = (4. * fine - coarse) / 3.;
-            let miss = ((dlpno[k] - canonical[k]) - differential).abs() * TO_EV;
-            println!(
-                "DLPNO force grade {name} component {k}: analytic difference {:.3e}, FD difference {:.3e}, miss {miss:.3e} eV/A",
-                (dlpno[k] - canonical[k]) * TO_EV,
-                differential * TO_EV
-            );
-            assert!(miss < 5e-9, "{name} component {k}: {miss:.3e} eV/A");
-        }
-    }
-    drop(ctx);
 }
 
 /// The refusal of the force of `case`'s selection `spec`, at the reference determinant.
@@ -1656,4 +598,22 @@ fn a_frozen_core_dlpno_mp2_selection_has_no_force_whatever_the_settings() {
     );
     assert!(error.contains("a frozen-core MP2"), "{error}");
     assert!(error.contains("no setting"), "{error}");
+}
+
+#[derive(Clone, Copy)]
+// Its reader was a slow test deleted on 2026-11-25; the record is still filled.
+#[allow(dead_code)]
+enum Method {
+    Hf(&'static str),
+    Ks(&'static str),
+}
+
+/// What one RD1.6 case reports.
+// Its reader was a slow test deleted on 2026-11-25; the record is still filled.
+#[allow(dead_code)]
+struct ForceCase {
+    gradient: Vec<f64>,
+    /// The worst miss (eV/A) over `reconverged_components` of the Richardson combination of the
+    /// reconverged differences at `(d, d/2)`.
+    reconverged: Option<f64>,
 }

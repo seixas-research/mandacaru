@@ -5,20 +5,12 @@
 //! has no other operation). Needs `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    models::hubbard_request::Request,
-    paw::digest::dataset_content_sha256,
-    periodic::{
-        hubbard::Seed,
-        setup::{
-            parse::{create_setup, AtomSpec, SetupInput},
-            PeriodicSetup,
-        },
-        solver::Options,
-        Crystal, PeriodicResult,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_paw::digest::dataset_content_sha256;
+use mandacaru_periodic::{
+    hubbard::Seed, setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::PeriodicSetup, solver::Options, Crystal, PeriodicResult,
 };
 use nalgebra::Matrix3;
 use std::sync::Arc;
@@ -101,10 +93,7 @@ pub fn input(
     functional: &str,
     hubbard_u: Option<&str>,
     size: [usize; 3],
-) -> (
-    SetupInput,
-    Vec<Arc<mandacaru_core::paw::record::PawDataset>>,
-) {
+) -> (SetupInput, Vec<Arc<mandacaru_paw::record::PawDataset>>) {
     let root = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
         .join(cell.library);
     let files: Vec<_> = cell

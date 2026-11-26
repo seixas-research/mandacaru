@@ -1,10 +1,8 @@
-use mandacaru_core::{
-    molecular::correlation,
-    quantum::{
-        dynamics::{qpe, Propagator},
-        evolution, optimizer, Basis, Encoding, Operator, QuantumProblem, SolveOptions, C64,
-    },
-    Context,
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::correlation;
+use mandacaru_quantum::{
+    dynamics::qpe, dynamics::Propagator, evolution, optimizer, QuantumProblem, SolveOptions,
 };
 
 fn context() -> Context {

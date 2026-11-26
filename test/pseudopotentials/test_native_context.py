@@ -29,5 +29,8 @@ def test_a_radial_call_releases_its_memory():
     """Every native call reserves its workspace through the context and gives
     it back."""
     before = context().memory_used_bytes
-    _native.paw_shape_function(context(), np.linspace(0.0, 3.0, 50), 1.5, 2)
+    r = np.linspace(0.01, 3.0, 50)
+    ae = np.exp(-r)[None, :]
+    smooth = np.ascontiguousarray(0.9 * ae)
+    _native.paw_radial_moments(context(), 0, r, 1.5, 1.5, ae, smooth, ae, smooth)
     assert context().memory_used_bytes == before

@@ -5,7 +5,7 @@
 //! multipole average.
 mod setup_symmetry_support;
 
-use mandacaru_core::Context;
+use mandacaru_math::Context;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use setup_symmetry_support::*;
@@ -27,7 +27,11 @@ fn the_kept_operations_atom_maps_and_permutations_form_a_group() {
             sym.atom_map(k, &mut map);
             let mut seen = map.clone();
             seen.sort_unstable();
-            assert_eq!(seen, (0..n_atoms).collect::<Vec<_>>(), "{name} atom map {k}");
+            assert_eq!(
+                seen,
+                (0..n_atoms).collect::<Vec<_>>(),
+                "{name} atom map {k}"
+            );
         }
         // The first operation is the identity, and the permutations close under composition.
         assert_eq!(*sym.rotation(0), Matrix3::<i32>::identity(), "{name}");
@@ -50,10 +54,11 @@ fn the_harmonic_rotations_are_unitary_and_the_inversion_is_the_parity_of_l() {
             for k in 0..sym.len() {
                 let d = sym.harmonic(k, l);
                 assert_eq!((d.nrows(), d.ncols()), (size, size));
-                let defect = (d * d.adjoint() - nalgebra::DMatrix::<Complex64>::identity(size, size))
-                    .iter()
-                    .map(|v| v.norm())
-                    .fold(0., f64::max);
+                let defect = (d * d.adjoint()
+                    - nalgebra::DMatrix::<Complex64>::identity(size, size))
+                .iter()
+                .map(|v| v.norm())
+                .fold(0., f64::max);
                 worst = worst.max(defect);
             }
         }
@@ -68,7 +73,9 @@ fn the_harmonic_rotations_are_unitary_and_the_inversion_is_the_parity_of_l() {
                 for i in 0..size {
                     for j in 0..size {
                         let want = if i == j { sign } else { 0. };
-                        assert!((sym.harmonic(k, l)[(i, j)] - Complex64::new(want, 0.)).norm() < 1e-12);
+                        assert!(
+                            (sym.harmonic(k, l)[(i, j)] - Complex64::new(want, 0.)).norm() < 1e-12
+                        );
                     }
                 }
             }
@@ -152,9 +159,9 @@ fn the_mesh_wedges_are_the_orbits_of_the_full_mesh() {
         assert!((wedge.weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
         // Every point of the full mesh maps to a representative.
         assert_eq!(wedge.mapping.len(), wedge.full.len(), "{name}");
-        assert!(wedge.mapping.iter().all(|&m| (m as usize) < wedge.points.len()));
+        assert!(wedge.mapping.iter().all(|&m| m < wedge.points.len()));
         // Time reversal alone never reduces below the wedge.
-        let alone = mandacaru_core::periodic::spectrum::mesh(&ctx, size, gamma, &[], true).unwrap();
+        let alone = mandacaru_periodic::spectrum::mesh(&ctx, size, gamma, &[], true).unwrap();
         assert!(alone.points.len() >= wedge.points.len(), "{name}");
         assert!((alone.weights.iter().sum::<f64>() - 1.).abs() < 1e-14);
         let generic = wedge
@@ -200,7 +207,9 @@ fn the_multipole_average_is_a_projector() {
     assert!(idempotent < 1e-12);
     // The projector is Hermitian and not the identity (the group is not trivial).
     assert!((&m - m.adjoint()).iter().all(|v| v.norm() < 1e-12));
-    assert!((&m - nalgebra::DMatrix::identity(n, n)).iter().any(|v| v.norm() > 0.1));
+    assert!((&m - nalgebra::DMatrix::identity(n, n))
+        .iter()
+        .any(|v| v.norm() > 0.1));
     // A trivial group is the identity and takes no rotation table.
     let single = Cell::new(
         [[5., 0., 0.], [0., 5.7, 0.], [0., 0., 6.1]],
@@ -210,7 +219,7 @@ fn the_multipole_average_is_a_projector() {
     );
     let sym = single.symmetry();
     let id = sym.qsym(&ctx, &[(0, 0, 0), (0, 1, -1), (0, 1, 0)]).unwrap();
-    assert!(sym.len() >= 1);
+    assert!(!sym.is_empty());
     let trace: Complex64 = (0..3).map(|i| id.as_slice()[4 * i]).sum();
     assert!((trace.re - 3.).abs() < 1e-12);
 }

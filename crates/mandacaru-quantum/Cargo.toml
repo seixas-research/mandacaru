@@ -1,0 +1,27 @@
+[package]
+name = "mandacaru-quantum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Quantum problems, pools, VQE, ADAPT-VQE and measurement"
+
+[dependencies]
+mandacaru-math.workspace = true
+mandacaru-algebra.workspace = true
+mandacaru-models.workspace = true
+mandacaru-basis.workspace = true
+mandacaru-paw.workspace = true
+mandacaru-periodic.workspace = true
+mandacaru-molecular.workspace = true
+mandacaru-parquet.workspace = true
+nalgebra.workspace = true
+rustfft.workspace = true
+num-complex.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+mandacaru-kernels.workspace = true
+
+[lints]
+workspace = true

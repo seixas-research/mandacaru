@@ -13,8 +13,10 @@ mod hubbard_gradient_support;
 mod periodic_gradient_support;
 
 use hubbard_gradient_support::{functional::Functional, Kind, Matrix, Toy};
-use mandacaru_core::periodic::gradient::{contract, freeze, gradient, Breakdown, Frozen};
-use mandacaru_core::Error;
+use mandacaru_math::Error;
+use mandacaru_periodic::{
+    gradient::contract, gradient::freeze, gradient::gradient, gradient::Breakdown, gradient::Frozen,
+};
 use periodic_gradient_support::{
     c,
     derivatives::{ToyDerivatives, ToyHubbard},
@@ -190,7 +192,7 @@ fn the_matrix_terms_equal_the_toy_block_derivatives() {
 }
 
 fn hamiltonian_operator(d: &ToyDerivatives, f: &Frozen<scf::Fields>, o: Option<&Matrix>) -> Matrix {
-    mandacaru_core::periodic::gradient::pulay::projector_operator(d, &f.fields, o)
+    mandacaru_periodic::gradient::pulay::projector_operator(d, &f.fields, o)
 }
 
 #[test]

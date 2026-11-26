@@ -2,12 +2,9 @@
 //! expectation values of their Pauli strings, they equal the state-vector route's
 //! (`quantum::properties::spatial_rdms`) in every mapping, and the plan refuses a budget it
 //! would exceed.
-use mandacaru_core::{
-    quantum::{
-        properties::spatial_rdms, rdm_measurement::RdmMeasurement, Basis, Encoding, Operator, C64,
-    },
-    Context,
-};
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{properties::spatial_rdms, rdm_measurement::RdmMeasurement};
 
 fn state(n: usize, seed: u64, complex: bool) -> Vec<C64> {
     let mut x = seed;
@@ -265,7 +262,7 @@ fn a_fifty_qubit_grouping_finishes() {
     assert!(plan.bases() < plan.observables().len());
 }
 
-/// The structured grouping against the general first-fit grouper (`execution::qwc`), where the
+/// The structured grouping against the general first-fit grouper (`quantum::measurement::qwc`), where the
 /// latter still finishes: no more bases (measured 11,661 against 12,743 on 24 qubits).
 #[test]
 fn the_structured_grouping_is_close_to_first_fit() {
@@ -274,7 +271,7 @@ fn the_structured_grouping_is_close_to_first_fit() {
     let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
     let labels = plan.observables();
     let start = std::time::Instant::now();
-    let first_fit = mandacaru_core::execution::qwc(&ctx, &labels, None)
+    let first_fit = mandacaru_quantum::measurement::qwc(&ctx, &labels, None)
         .unwrap()
         .groups
         .len();

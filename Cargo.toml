@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-python"]
-default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels"]
+members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-python", "crates/mandacaru-math", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
+default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-math", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
 resolver = "2"
 
 [workspace.package]
-version = "26.11.27"
+version = "26.11.28"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -15,9 +15,32 @@ dead_code = "warn"
 unused_variables = "warn"
 unused_imports = "warn"
 
+# `cargo clippy --workspace --all-targets` is clean at these levels (REFACTOR.md P1). Allowed, by
+# the nature of the code: numerical kernels index several arrays in lockstep
+# (needless_range_loop); reference constants are written as published (excessive_precision);
+# `!(x < tol)` is the deliberate NaN-rejecting form (neg_cmp_op_on_partial_ord). Deferred to
+# P4/P5, which replace the assemblers that carry them (59 and 75 sites on 2026-11-25):
+# too_many_arguments, type_complexity.
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+excessive_precision = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 mandacaru-kernels = { path = "crates/mandacaru-kernels" }
 mandacaru-core = { path = "crates/mandacaru-core" }
+mandacaru-math = { path = "crates/mandacaru-math" }
+mandacaru-algebra = { path = "crates/mandacaru-algebra" }
+mandacaru-parquet = { path = "crates/mandacaru-parquet" }
+mandacaru-models = { path = "crates/mandacaru-models" }
+mandacaru-basis = { path = "crates/mandacaru-basis" }
+mandacaru-paw = { path = "crates/mandacaru-paw" }
+mandacaru-periodic = { path = "crates/mandacaru-periodic" }
+mandacaru-molecular = { path = "crates/mandacaru-molecular" }
+mandacaru-quantum = { path = "crates/mandacaru-quantum" }
+mandacaru-engine = { path = "crates/mandacaru-engine" }
 num-complex = "0.4.6"
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 nalgebra = { version = "0.33", default-features = false, features = ["std"] }

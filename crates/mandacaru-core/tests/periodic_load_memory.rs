@@ -6,7 +6,8 @@
 mod hubbard_support;
 
 use hubbard_support::load;
-use mandacaru_core::{periodic::Crystal, Context};
+use mandacaru_math::Context;
+use mandacaru_periodic::Crystal;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

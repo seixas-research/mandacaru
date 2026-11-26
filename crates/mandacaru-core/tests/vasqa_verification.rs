@@ -10,18 +10,15 @@
 //! - End-to-end VASQA optimization on Transverse Field Ising Model (TFIM), minimal-basis H2, and
 //!   MaxCut Hamiltonians verified against exact diagonalization (`nalgebra::SymmetricEigen`).
 
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{
-        algebra::Generator,
-        evolution::{evaluate, forward_from_with_mode, tangent_gradient},
-        optimizer::{self, Method},
-        properties::{oscillator_strength, transition_dipole},
-        search::{kernel::Kernel, vasqa::SearchOptions},
-        Basis, CrystalMomentum, CrystalPointSymmetry, Encoding, Operator, QuantumProblem,
-        SolveOptions, C64,
-    },
-    Context,
+use mandacaru_algebra::{
+    Basis, CrystalMomentum, CrystalPointSymmetry, Encoding, Generator, Operator,
+};
+use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    evolution::evaluate, evolution::forward_from_with_mode, evolution::tangent_gradient, optimizer,
+    optimizer::Method, properties::oscillator_strength, properties::transition_dipole,
+    search::kernel::Kernel, search::vasqa::SearchOptions, QuantumProblem, SolveOptions,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -426,7 +423,7 @@ fn vasqa_converges_on_transverse_field_ising_and_maxcut_hamiltonians() {
             &ctx,
             encoding,
             tfim_h,
-            mandacaru_core::quantum::Space::Register,
+            mandacaru_quantum::Space::Register,
             false,
             true,
         )
@@ -492,7 +489,7 @@ fn vasqa_converges_on_transverse_field_ising_and_maxcut_hamiltonians() {
             &ctx,
             Encoding::new("jordan_wigner", n, [0, 0]).unwrap(),
             mc_h,
-            mandacaru_core::quantum::Space::Register,
+            mandacaru_quantum::Space::Register,
             false,
             true,
         )
@@ -923,7 +920,7 @@ fn vasqa_strip_zero_operators_removes_zero_angle_identity_gates() {
             &ctx,
             Encoding::new("jordan_wigner", 2, [0, 0]).unwrap(),
             h,
-            mandacaru_core::quantum::Space::Register,
+            mandacaru_quantum::Space::Register,
             false,
             true,
         )
@@ -1615,7 +1612,7 @@ fn bloch_crystal_momentum_decouples_and_accelerates_vqe_adapt_vasqa_and_subspace
 
 #[test]
 fn vasqa_search_with_execution_runs_on_register_free_pauli_problem() {
-    use mandacaru_core::quantum::{solver::Execution, Space};
+    use mandacaru_quantum::{solver::Execution, Space};
     use std::cell::Cell;
 
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
@@ -1658,7 +1655,7 @@ fn vasqa_search_with_execution_runs_on_register_free_pauli_problem() {
             indices: &[usize],
             parameters: &[f64],
             _gradients: bool,
-        ) -> mandacaru_core::Result<mandacaru_core::quantum::evolution::Evaluation> {
+        ) -> mandacaru_math::Result<mandacaru_quantum::evolution::Evaluation> {
             self.eval_calls.set(self.eval_calls.get() + 1);
             self.sim.evaluate(indices, parameters, true)
         }
@@ -1667,7 +1664,7 @@ fn vasqa_search_with_execution_runs_on_register_free_pauli_problem() {
             _problem: &QuantumProblem,
             indices: &[usize],
             parameters: &[f64],
-        ) -> mandacaru_core::Result<Vec<f64>> {
+        ) -> mandacaru_math::Result<Vec<f64>> {
             self.grad_calls.set(self.grad_calls.get() + 1);
             let st = self.sim.prepare_state(indices, parameters, true)?;
             self.sim.pool_gradients(&st, true)
@@ -1773,7 +1770,7 @@ fn vasqa_surrogate_screening_and_pool_curvatures_match_exact_derivatives() {
 
 #[test]
 fn vasqa_chain_checkpoint_roundtrips_and_resumes_identically() {
-    use mandacaru_core::quantum::search::vasqa::SearchCheckpoint;
+    use mandacaru_quantum::search::vasqa::SearchCheckpoint;
 
     let p = sector_test_problem(1, 6, [1, 1], "fermionic");
     let t = 0.01;
@@ -1811,9 +1808,9 @@ fn vasqa_chain_checkpoint_roundtrips_and_resumes_identically() {
 
 #[test]
 fn valsqa_multimove_edit_model_records_curvatures_roundtrips_and_converges() {
-    use mandacaru_core::quantum::search::learning::{
-        data::{EditDataset, EditKind},
-        training::{fit_edit_model, Model},
+    use mandacaru_quantum::{
+        search::learning::data::EditDataset, search::learning::data::EditKind,
+        search::learning::training::fit_edit_model, search::learning::training::Model,
     };
 
     let p = sector_test_problem(1, 6, [1, 1], "fermionic");
@@ -1905,10 +1902,8 @@ fn valsqa_multimove_edit_model_records_curvatures_roundtrips_and_converges() {
 
 #[test]
 fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
-    use mandacaru_core::{
-        molecular::{MolecularIntegrals, ScfOptions},
-        Geometry, LengthUnit,
-    };
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
     const BOHR: f64 = 0.529177210903;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
@@ -1953,7 +1948,7 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
         .bloch_model(
             &integrals,
             None,
-            mandacaru_core::molecular::double_factorized::Representation::Dense,
+            mandacaru_molecular::double_factorized::Representation::Dense,
         )
         .unwrap();
     assert_eq!(momentum.mesh, [2, 1, 1]);
@@ -2023,7 +2018,7 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
     assert!(sub.energies[0] >= e_bloch - 1e-10);
 
     // Active-space and Double-Factorized k-space Bloch models preserve crystal momentum labels.
-    use mandacaru_core::molecular::double_factorized::Representation;
+    use mandacaru_molecular::double_factorized::Representation;
     let (act_dense, act_mom) = rhf
         .bloch_model(
             &integrals,
@@ -2049,10 +2044,10 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
     // Lehmann Bloch spectral function directly consumes k-space Bloch eigenvectors and keeps unit sum rule.
     let kpts = [[0., 0., 0.], [0.5, 0., 0.]];
     let basis = bloch_prob.register("spectral").unwrap();
-    let mandacaru_core::quantum::State::Float64(state_buf) = &adapt.state else {
+    let mandacaru_algebra::State::Float64(state_buf) = &adapt.state else {
         panic!("expected float64 state");
     };
-    let occ_state: Vec<(u64, mandacaru_core::quantum::C64)> = basis
+    let occ_state: Vec<(u64, mandacaru_math::C64)> = basis
         .indices
         .as_slice()
         .iter()
@@ -2060,7 +2055,7 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
         .filter(|(_, c)| c.norm_sqr() > 0.)
         .map(|(&ket, &c)| (bloch_prob.encoding.decode(ket), c))
         .collect();
-    let spec_k = mandacaru_core::molecular::periodic::bloch_spectral(
+    let spec_k = mandacaru_molecular::periodic::bloch_spectral(
         &ctx,
         &integrals,
         &rhf,
@@ -2076,14 +2071,12 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
 
 #[test]
 fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_search() {
-    use mandacaru_core::{
-        math::SpatialGrid,
-        molecular::{MolecularIntegrals, ScfOptions},
-        quantum::search::{
-            learning::training::{self, Kind, Model, Options},
-            vasqa::SearchOptions,
-        },
-        Context, Geometry, LengthUnit,
+    use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+    use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+    use mandacaru_quantum::{
+        search::learning::training, search::learning::training::Kind,
+        search::learning::training::Model, search::learning::training::Options,
+        search::vasqa::SearchOptions,
     };
     use serde_json::json;
 
@@ -2161,7 +2154,7 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
                 .bloch_model(
                     &integrals,
                     None,
-                    mandacaru_core::molecular::double_factorized::Representation::Dense,
+                    mandacaru_molecular::double_factorized::Representation::Dense,
                 )
                 .unwrap();
             (m, Some(mom))
@@ -2261,7 +2254,7 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
         .bloch_model(
             &unseen_int,
             None,
-            mandacaru_core::molecular::double_factorized::Representation::Dense,
+            mandacaru_molecular::double_factorized::Representation::Dense,
         )
         .unwrap();
     let unseen_prob = unseen_model
@@ -2297,14 +2290,12 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
 
 #[test]
 fn crystal_point_group_symmetry_prunes_momentum_allowed_excitations_across_solvers_hva_and_taper() {
-    use mandacaru_core::{
-        molecular::{double_factorized::Representation, MolecularIntegrals, ScfOptions},
-        quantum::search::learning::{
-            data::{EditDataset, EditKind},
-            graph::BipartiteGraph,
-            training::{fit_edit_model, Model},
-        },
-        Geometry, LengthUnit,
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::{double_factorized::Representation, MolecularIntegrals, ScfOptions};
+    use mandacaru_quantum::{
+        search::learning::data::EditDataset, search::learning::data::EditKind,
+        search::learning::graph::BipartiteGraph, search::learning::training::fit_edit_model,
+        search::learning::training::Model,
     };
 
     let ctx = Context::new(Some(1), 512 << 20).unwrap();

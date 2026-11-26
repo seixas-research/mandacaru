@@ -1,13 +1,7 @@
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::MolecularIntegrals,
-    quantum::{
-        properties,
-        transfer::{self, Frame},
-        SolveOptions, C64,
-    },
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{properties, transfer, transfer::Frame, SolveOptions};
 use nalgebra::DMatrix;
 
 #[test]
@@ -260,8 +254,8 @@ fn a_coupled_exchange_ansatz_follows_orbital_sign_flips() {
             first.energy,
             second.energy
         );
-        let rdm = |problem: &mandacaru_core::quantum::QuantumProblem,
-                   state: &mandacaru_core::quantum::State| {
+        let rdm = |problem: &mandacaru_quantum::QuantumProblem,
+                   state: &mandacaru_algebra::State| {
             properties::spatial_rdms(
                 &context,
                 &problem.encoding,
@@ -289,11 +283,9 @@ fn a_coupled_exchange_ansatz_follows_orbital_sign_flips() {
 
 #[test]
 fn captured_handover_releases_the_previous_frame_before_the_next_budgeted_build() {
-    use mandacaru_core::{
-        molecular::{transform::Model, MeanField},
-        quantum::QuantumProblem,
-        Error, Result,
-    };
+    use mandacaru_math::{Error, Result};
+    use mandacaru_molecular::{transform::Model, MeanField};
+    use mandacaru_quantum::QuantumProblem;
     use std::sync::Arc;
     struct Calculation {
         integrals: MolecularIntegrals,

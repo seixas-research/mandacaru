@@ -1,13 +1,8 @@
-use mandacaru_core::{
-    math::random::Rng,
-    quantum::{
-        search::{
-            kernel::{self, Action, Kernel, Move},
-            vasqa::SearchOptions,
-        },
-        Encoding, Operator, QuantumProblem, C64,
-    },
-    Context,
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{random::Rng, Context, C64};
+use mandacaru_quantum::{
+    search::kernel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
+    search::vasqa::SearchOptions, QuantumProblem,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -171,7 +166,7 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
                 first.solution.state.complex128().unwrap(),
             )
             .unwrap();
-        let expected = mandacaru_core::quantum::evolution::inner(
+        let expected = mandacaru_quantum::evolution::inner(
             first.solution.state.complex128().unwrap(),
             action.as_slice(),
         )

@@ -8,13 +8,11 @@ mod setup_gradients_support;
 mod setup_pulay_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::reciprocal,
-    periodic::setup::pulay::{
-        grid_cross, kinetic_cross, kinetic_form, kinetic_grid, kinetic_grid_f32, kinetic_self,
-        samples_bytes, KSamples, Matrix, Mesh,
-    },
-    Context,
+use mandacaru_math::{reciprocal, Context};
+use mandacaru_periodic::{
+    setup::pulay::grid_cross, setup::pulay::kinetic_cross, setup::pulay::kinetic_form,
+    setup::pulay::kinetic_grid, setup::pulay::kinetic_grid_f32, setup::pulay::kinetic_self,
+    setup::pulay::samples_bytes, setup::pulay::KSamples, setup::pulay::Matrix, setup::pulay::Mesh,
 };
 use nalgebra::DMatrix;
 use num_complex::Complex64;
@@ -138,8 +136,8 @@ fn the_samples_are_the_negative_center_derivative_of_the_bloch_sums() {
 fn references(
     ctx: &Context,
     fx: &Fixture,
-    shells: &mandacaru_core::periodic::setup::shells::Shells,
-    mesh: &mandacaru_core::periodic::setup::pulay::Mesh,
+    shells: &mandacaru_periodic::setup::shells::Shells,
+    mesh: &mandacaru_periodic::setup::pulay::Mesh,
     v: &[f64],
 ) -> [Matrix; 3] {
     let n = mesh.len();

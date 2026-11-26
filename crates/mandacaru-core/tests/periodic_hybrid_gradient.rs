@@ -11,10 +11,10 @@ mod periodic_hybrid_gradient_support;
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::periodic::hybrid_gradient::explicit;
-use mandacaru_core::periodic::{
-    screened_augmentation::Augmentation,
-    screened_exchange::{exchange_operators_with, ExxDivTreatment},
+use mandacaru_periodic::hybrid_gradient::explicit;
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::exchange_operators_with,
+    screened_exchange::ExxDivTreatment,
 };
 use periodic_hybrid_gradient_support::*;
 use periodic_screened_augmentation_support::{Geometry, Rig, GB};
@@ -201,7 +201,6 @@ fn the_function_derivative_is_the_energy_slope_of_perturbing_the_bloch_samples()
             Some(&motion),
         )
         .unwrap();
-        drop(aug);
         let functions = g.functions.unwrap();
         let mut worst = 0f64;
         let mut floor = 0f64;

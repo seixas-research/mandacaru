@@ -32,7 +32,7 @@ pub fn radial_value(r: f64, breaks: &[f64], coeffs: &[f64], nb: usize, rc: f64, 
     let mut lo = 0usize;
     let mut hi = nb - 2;
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if breaks[mid] <= r {
             lo = mid;
         } else {
@@ -67,7 +67,7 @@ pub fn radial_slope(r: f64, breaks: &[f64], coeffs: &[f64], nb: usize, rc: f64, 
     let mut lo = 0usize;
     let mut hi = nb - 2;
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if breaks[mid] <= r {
             lo = mid;
         } else {
@@ -89,7 +89,7 @@ pub fn legendre(l: i32, m: i32, c: f64, s: f64) -> f64 {
         return p;
     }
     let mut previous = p;
-    p = (2.0 * m as f64 + 3.0).sqrt() * c * p;
+    p *= (2.0 * m as f64 + 3.0).sqrt() * c;
     for d in (m + 2)..=l {
         let a = ((4.0 * (d * d) as f64 - 1.0) / ((d * d - m * m) as f64)).sqrt();
         let b = ((((d - 1) * (d - 1) - m * m) as f64) / (4.0 * ((d - 1) * (d - 1)) as f64 - 1.0))
@@ -152,6 +152,8 @@ impl Complex64 {
         }
     }
     #[inline(always)]
+    // The kernels' own C-ABI complex type: plain methods, no operator traits.
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         Self {
             re: self.re * rhs.re - self.im * rhs.im,
@@ -166,6 +168,8 @@ impl Complex64 {
         }
     }
     #[inline(always)]
+    // The kernels' own C-ABI complex type: plain methods, no operator traits.
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         Self {
             re: self.re + rhs.re,
@@ -173,6 +177,8 @@ impl Complex64 {
         }
     }
     #[inline(always)]
+    // The kernels' own C-ABI complex type: plain methods, no operator traits.
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         Self {
             re: self.re - rhs.re,
@@ -412,6 +418,11 @@ fn block_hits(
     n_hits
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn real_shell(
     x: *const f64,
     y: *const f64,
@@ -451,7 +462,7 @@ pub unsafe fn real_shell(
     };
 
     let n_threads = crate::runtime::thread_count();
-    let chunk_size = (npts_usize + n_threads - 1) / n_threads;
+    let chunk_size = npts_usize.div_ceil(n_threads);
     let out_ptr = out as usize;
 
     std::thread::scope(|s| {
@@ -579,6 +590,11 @@ pub unsafe fn real_shell(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn bloch_shell(
     x: *const f64,
     y: *const f64,
@@ -633,6 +649,11 @@ pub unsafe fn bloch_shell(
 /// component `weight` of that image's own argument `r - center - R`, so the output is the strain
 /// tangent `sum_R e^{i k.R} (d_derivative phi)(y) y_weight`. The pointer contract is that of
 /// [`bloch_shell`]; `weight` is not read through a pointer.
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn bloch_shell_weighted(
     x: *const f64,
     y: *const f64,
@@ -676,9 +697,9 @@ pub unsafe fn bloch_shell_weighted(
     let ms_slice = std::slice::from_raw_parts(ms, nm_usize);
     let rows_slice = std::slice::from_raw_parts(rows, nm_usize);
 
-    let n_blocks = (npts_usize + BLOCK - 1) / BLOCK;
+    let n_blocks = npts_usize.div_ceil(BLOCK);
     let n_threads = crate::runtime::thread_count();
-    let blocks_per_thread = (n_blocks + n_threads - 1) / n_threads;
+    let blocks_per_thread = n_blocks.div_ceil(n_threads);
 
     let out_ptr = out as usize;
 
@@ -765,6 +786,11 @@ pub unsafe fn bloch_shell_weighted(
     });
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn bloch_project(
     x: *const f64,
     y: *const f64,
@@ -809,8 +835,8 @@ pub unsafe fn bloch_project(
         *item = Complex64::default();
     }
 
-    let n_blocks = (npts_usize + BLOCK - 1) / BLOCK;
-    let n_groups = (n_blocks + PROJECT_GROUP_BLOCKS - 1) / PROJECT_GROUP_BLOCKS;
+    let n_blocks = npts_usize.div_ceil(BLOCK);
+    let n_groups = n_blocks.div_ceil(PROJECT_GROUP_BLOCKS);
     let rows = nm_usize * p_usize;
 
     // The point blocks form fixed groups of `PROJECT_GROUP_BLOCKS`, whatever the thread count:

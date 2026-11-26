@@ -1,5 +1,10 @@
-use mandacaru_core::periodic::space_group::catalog::{centering_vectors, iter_groups, lookup};
-use mandacaru_core::periodic::space_group::classify::{classify_point_group, CrystalSystem};
+use mandacaru_periodic::{
+    space_group::catalog::centering_vectors, space_group::catalog::iter_groups,
+    space_group::catalog::lookup,
+};
+use mandacaru_periodic::{
+    space_group::classify::classify_point_group, space_group::classify::CrystalSystem,
+};
 use nalgebra::Matrix3;
 use std::collections::HashSet;
 
@@ -202,7 +207,7 @@ fn test_catalog_snf_invariant_factors_divide_24() {
         };
 
         let factors =
-            mandacaru_core::periodic::space_group::shift::invariant_factors_for_group(&rots, &m_l);
+            mandacaru_periodic::space_group::shift::invariant_factors_for_group(&rots, &m_l);
 
         for &factor in &factors {
             assert!(
@@ -251,22 +256,21 @@ fn test_catalog_affine_inequivalence_and_enantiomorphic_pairs() {
             let ops1 = to_i8_ops(g1.operations);
             let ops2 = to_i8_ops(g2.operations);
 
-            let is_proper =
-                mandacaru_core::periodic::space_group::matching::are_groups_affine_equivalent(
-                    &ops1,
-                    &ops2,
-                    g1.crystal_system,
-                    g2.crystal_system,
-                    g1.centering,
-                    g2.centering,
-                    false,
-                );
+            let is_proper = mandacaru_periodic::space_group::matching::are_groups_affine_equivalent(
+                &ops1,
+                &ops2,
+                g1.crystal_system,
+                g2.crystal_system,
+                g1.centering,
+                g2.centering,
+                false,
+            );
             if is_proper {
                 proper_equiv.push((g1.number, g2.number));
             }
 
             let is_improper =
-                mandacaru_core::periodic::space_group::matching::are_groups_affine_equivalent(
+                mandacaru_periodic::space_group::matching::are_groups_affine_equivalent(
                     &ops1,
                     &ops2,
                     g1.crystal_system,

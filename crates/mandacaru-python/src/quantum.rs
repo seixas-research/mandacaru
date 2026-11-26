@@ -1,12 +1,7 @@
 use super::{array, copy, error, Array};
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{
-        optimizer, Amplitude, Basis, Encoding, Operator, QuantumProblem, SolveOptions, Space,
-        State, C64,
-    },
-    Context, Reservation,
-};
+use mandacaru_algebra::{Amplitude, Basis, Encoding, Operator, State};
+use mandacaru_math::{storage::Precision, Context, Reservation, C64};
+use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions, Space};
 use numpy::{
     Complex32, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
@@ -21,9 +16,9 @@ use pyo3::{
 fn call_executor(
     context: &Context,
     executor: &Py<PyAny>,
-    requests: &[mandacaru_core::quantum::execution::Request],
-) -> PyResult<mandacaru_core::quantum::execution::Response> {
-    use mandacaru_core::quantum::execution::Response;
+    requests: &[mandacaru_quantum::execution::Request],
+) -> PyResult<mandacaru_quantum::execution::Response> {
+    use mandacaru_quantum::execution::Response;
     Python::attach(|py| {
         let batch: Vec<_> = requests
             .iter()
@@ -103,7 +98,7 @@ pub(crate) fn space(register_free: bool, sector: bool) -> Space {
 pub(crate) fn attach_sparse(py: Python<'_>, problem: &mut QuantumProblem) -> PyResult<()> {
     let matrix = py
         .detach(|| {
-            mandacaru_core::quantum::sparse::SparseMatrix::new(
+            mandacaru_algebra::sparse::SparseMatrix::new(
                 &problem.context,
                 problem.register("a sparse Hamiltonian matrix")?,
                 &problem.hamiltonian,
@@ -189,16 +184,10 @@ macro_rules! read_state {
     }};
 }
 
-/// `<psi|psi>` of a stored state, summed in float64 whatever its dtype.
-#[pyfunction]
-pub fn state_norm_squared(state: &Bound<'_, PyAny>) -> PyResult<f64> {
-    read_state!(state, values => Ok(mandacaru_core::quantum::amplitude::norm_squared(values)))
-}
-
 /// `sqrt(<psi|psi>)` of a stored state, summed in float64 whatever its dtype.
 #[pyfunction]
 pub fn state_norm(state: &Bound<'_, PyAny>) -> PyResult<f64> {
-    read_state!(state, values => Ok(mandacaru_core::quantum::amplitude::norm(values)))
+    read_state!(state, values => Ok(mandacaru_algebra::amplitude::norm(values)))
 }
 
 /// Raise `ValueError` unless `|<psi|psi> - 1|` is within the dtype's input
@@ -217,7 +206,7 @@ pub fn require_normalized_state(state: &Bound<'_, PyAny>) -> PyResult<()> {
             .as_slice()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         off(
-            mandacaru_core::quantum::amplitude::norm_squared(values),
+            mandacaru_algebra::amplitude::norm_squared(values),
             <C64 as Amplitude>::INPUT_NORM_TOLERANCE,
         )
     } else if let Ok(array) = state.extract::<PyReadonlyArray1<'_, Complex32>>() {
@@ -225,7 +214,7 @@ pub fn require_normalized_state(state: &Bound<'_, PyAny>) -> PyResult<()> {
             .as_slice()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         off(
-            mandacaru_core::quantum::amplitude::norm_squared(values),
+            mandacaru_algebra::amplitude::norm_squared(values),
             <Complex32 as Amplitude>::INPUT_NORM_TOLERANCE,
         )
     } else {
@@ -255,7 +244,7 @@ pub fn state_inner(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<(f64,
         if x.len() != y.len() {
             return Err(PyValueError::new_err("states must have the same length"));
         }
-        let v = mandacaru_core::quantum::amplitude::inner(x, y);
+        let v = mandacaru_algebra::amplitude::inner(x, y);
         Ok((v.re, v.im))
     } else if let (Ok(x), Ok(y)) = (
         a.extract::<PyReadonlyArray1<'_, Complex32>>(),
@@ -270,7 +259,7 @@ pub fn state_inner(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<(f64,
         if x.len() != y.len() {
             return Err(PyValueError::new_err("states must have the same length"));
         }
-        let v = mandacaru_core::quantum::amplitude::inner(x, y);
+        let v = mandacaru_algebra::amplitude::inner(x, y);
         Ok((v.re, v.im))
     } else {
         Err(mismatch())
@@ -312,7 +301,7 @@ impl PyOperator {
         window: Option<[f64; 2]>,
     ) -> PyResult<(f64, f64)> {
         let [lo, hi] =
-            mandacaru_core::quantum::dynamics::qpe_window(&self.inner, evaluation_qubits, window)
+            mandacaru_quantum::dynamics::qpe_window(&self.inner, evaluation_qubits, window)
                 .map_err(error)?;
         Ok((lo, hi))
     }
@@ -396,12 +385,12 @@ impl PyOperator {
             .detach(|| {
                 let basis = Basis::register(&self.context, self.inner.n)?;
                 let csr = self.inner.csr(&self.context, &basis)?;
-                Ok::<_, mandacaru_core::Error>((basis.len(), csr))
+                Ok::<_, mandacaru_math::Error>((basis.len(), csr))
             })
             .map_err(error)?;
         let nnz = csr.nnz;
         Ok(crate::sparse::PyCSRMatrix {
-            inner: mandacaru_core::math::csr::ComplexCsr {
+            inner: mandacaru_math::csr::ComplexCsr {
                 rows: d,
                 cols: d,
                 offsets: csr.offsets.as_slice().to_vec(),
@@ -415,7 +404,7 @@ impl PyOperator {
             .detach(|| {
                 let basis = Basis::register(&self.context, self.inner.n)?;
                 let out = self.inner.dense(&self.context, &basis)?;
-                Ok::<_, mandacaru_core::Error>((basis.len(), out))
+                Ok::<_, mandacaru_math::Error>((basis.len(), out))
             })
             .map_err(error)?;
         array(py, &[d, d], out.as_slice().to_vec())
@@ -490,14 +479,14 @@ fn build_search_options(
     seeded_temperatures: Option<[f64; 2]>,
     sparse_kernels: bool,
     screen_hamiltonian_terms: Option<usize>,
-) -> PyResult<mandacaru_core::quantum::search::vasqa::SearchOptions> {
+) -> PyResult<mandacaru_quantum::search::vasqa::SearchOptions> {
     if !["gradient", "uniform"].contains(&proposal) || !["zero", "inherit"].contains(&replace_start)
     {
         return Err(PyValueError::new_err(
             "search proposals are gradient or uniform; replacement starts are zero or inherit",
         ));
     }
-    Ok(mandacaru_core::quantum::search::vasqa::SearchOptions {
+    Ok(mandacaru_quantum::search::vasqa::SearchOptions {
         max_steps,
         transfer_steps,
         max_length,
@@ -554,7 +543,7 @@ fn search_details_json(
     swaps: Vec<serde_json::Value>,
     steps: Vec<serde_json::Value>,
     records: Vec<serde_json::Value>,
-    checkpoint: &mandacaru_core::quantum::search::vasqa::SearchCheckpoint,
+    checkpoint: &mandacaru_quantum::search::vasqa::SearchCheckpoint,
 ) -> PyResult<String> {
     let mut details = serde_json::json!({
         "acceptance_by_move": acceptance,
@@ -662,7 +651,7 @@ impl PyQuantumProblem {
             .map(|raw| {
                 let v: serde_json::Value =
                     serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
-                mandacaru_core::quantum::search::vasqa::SearchCheckpoint::from_json(
+                mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
                     &v,
                     self.inner.pool.len(),
                     options.max_length,
@@ -674,7 +663,7 @@ impl PyQuantumProblem {
         let result_or_err = py.detach(|| {
             let model = proposal_model
                 .map(|s| {
-                    mandacaru_core::quantum::search::learning::training::Model::from_json(
+                    mandacaru_quantum::search::learning::training::Model::from_json(
                         &self.inner.context,
                         s,
                     )
@@ -683,11 +672,11 @@ impl PyQuantumProblem {
             let init_idx = initial_indices.unwrap_or_default();
             let init_params = initial_parameters.unwrap_or_default();
             if let Some(executor) = executor.as_ref() {
-                use mandacaru_core::quantum::execution::{CircuitExecution, Request};
+                use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
                 let mut invoke = |requests: &[Request]| {
                     call_executor(&self.inner.context, executor, requests).map_err(|error| {
                         execution_error = Some(error);
-                        mandacaru_core::Error::Kernel("circuit execution failed".into())
+                        mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
                 };
                 let mut exec = CircuitExecution::new(&mut invoke).with_shots(shots);
@@ -817,7 +806,7 @@ impl PyQuantumProblem {
             .map(|raw| {
                 let v: serde_json::Value =
                     serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
-                mandacaru_core::quantum::search::vasqa::SearchCheckpoint::from_json(
+                mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
                     &v,
                     self.inner.pool.len(),
                     options.max_length,
@@ -830,7 +819,7 @@ impl PyQuantumProblem {
             .detach(|| {
                 let model = proposal_model
                     .map(|s| {
-                        mandacaru_core::quantum::search::learning::training::Model::from_json(
+                        mandacaru_quantum::search::learning::training::Model::from_json(
                             &self.inner.context,
                             s,
                         )
@@ -946,7 +935,7 @@ impl PyQuantumProblem {
                 if let Some(point_symmetry) = &self.inner.point_symmetry {
                     problem.restrict_point_symmetry(point_symmetry)?;
                 }
-                Ok::<_, mandacaru_core::Error>(problem)
+                Ok::<_, mandacaru_math::Error>(problem)
             })
             .map_err(error)?;
         let mut inner = inner;
@@ -1023,7 +1012,7 @@ impl PyQuantumProblem {
         let rows = if shape.len() == 1 { 1 } else { shape[0] };
         let n = 1usize
             .checked_shl(basis.n as u32)
-            .ok_or_else(|| error(mandacaru_core::Error::Overflow))?;
+            .ok_or_else(|| error(mandacaru_math::Error::Overflow))?;
         let flat = state.call_method1("reshape", (rows * dimension,))?;
         let input = input_state(&self.inner.context, self.inner.precision, &flat)?;
         let out = py
@@ -1058,7 +1047,7 @@ impl PyQuantumProblem {
                 let state = self.inner.prepare_state(&indices, &parameters, trotter)?;
                 let ctx = &self.inner.context;
                 let basis = self.inner.register("state")?;
-                Ok::<_, mandacaru_core::Error>(match &state {
+                Ok::<_, mandacaru_math::Error>(match &state {
                     State::Float64(v) => State::Float64(basis.expand_state(ctx, v.as_slice())?),
                     State::Float32(v) => State::Float32(basis.expand_state(ctx, v.as_slice())?),
                 })
@@ -1090,16 +1079,16 @@ impl PyQuantumProblem {
         let inner = py
             .detach(|| {
                 if status_json.len() > mandacaru_core::persistence::MAX_JSON_BYTES {
-                    return Err(mandacaru_core::Error::Invalid(
+                    return Err(mandacaru_math::Error::Invalid(
                         "checkpoint status exceeds JSON limit".into(),
                     ));
                 }
                 let _status = self
                     .inner
                     .context
-                    .reserve(mandacaru_core::product(&[status_json.len() + 1, 32])?)?;
+                    .reserve(mandacaru_math::product(&[status_json.len() + 1, 32])?)?;
                 let status = serde_json::from_str(status_json)
-                    .map_err(|e| mandacaru_core::Error::Invalid(e.to_string()))?;
+                    .map_err(|e| mandacaru_math::Error::Invalid(e.to_string()))?;
                 let status = mandacaru_core::persistence::status_with_hessian(
                     status,
                     hessian_optimizer.unwrap_or(""),
@@ -1115,7 +1104,7 @@ impl PyQuantumProblem {
                     status,
                     energy_ha,
                 )?;
-                Ok::<_, mandacaru_core::Error>(doc)
+                Ok::<_, mandacaru_math::Error>(doc)
             })
             .map_err(error)?;
         Ok(super::persistence::PySnapshot {
@@ -1148,12 +1137,12 @@ impl PyQuantumProblem {
         let inner = py
             .detach(|| {
                 if status_json.len() > mandacaru_core::persistence::MAX_JSON_BYTES {
-                    return Err(mandacaru_core::Error::Invalid(
+                    return Err(mandacaru_math::Error::Invalid(
                         "checkpoint status exceeds JSON limit".into(),
                     ));
                 }
                 let status = serde_json::from_str(status_json)
-                    .map_err(|e| mandacaru_core::Error::Invalid(e.to_string()))?;
+                    .map_err(|e| mandacaru_math::Error::Invalid(e.to_string()))?;
                 let status = mandacaru_core::persistence::status_with_hessian(
                     status,
                     hessian_optimizer.unwrap_or(""),
@@ -1291,7 +1280,7 @@ impl PyQuantumProblem {
     ) -> PyResult<Self> {
         let inner = py
             .detach(|| {
-                let momentum = mandacaru_core::quantum::CrystalMomentum::new(mesh, orbital_k)?;
+                let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
                 self.inner.with_momentum(&momentum)
             })
             .map_err(error)?;
@@ -1310,7 +1299,7 @@ impl PyQuantumProblem {
             .collect();
         let inner = py
             .detach(|| {
-                let symmetry = mandacaru_core::quantum::CrystalPointSymmetry::new(labels, chars)?;
+                let symmetry = mandacaru_algebra::CrystalPointSymmetry::new(labels, chars)?;
                 self.inner.with_point_symmetry(&symmetry)
             })
             .map_err(error)?;
@@ -1331,8 +1320,8 @@ impl PyQuantumProblem {
             .collect();
         let inner = py
             .detach(|| {
-                let momentum = mandacaru_core::quantum::CrystalMomentum::new(mesh, orbital_k)?;
-                let symmetry = mandacaru_core::quantum::CrystalPointSymmetry::new(labels, chars)?;
+                let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
+                let symmetry = mandacaru_algebra::CrystalPointSymmetry::new(labels, chars)?;
                 self.inner
                     .with_crystal_symmetry(Some(&momentum), Some(&symmetry))
             })
@@ -1468,7 +1457,7 @@ impl PyQuantumProblem {
                         .map(|(l, c)| (l, c.re, c.im))
                         .collect())
                 })
-                .collect::<mandacaru_core::Result<Vec<_>>>()
+                .collect::<mandacaru_math::Result<Vec<_>>>()
         })
         .map_err(error)
     }
@@ -1482,7 +1471,7 @@ impl PyQuantumProblem {
         py: Python<'py>,
         limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_core::quantum::pool_measurement::{batch_bytes, PoolWalk};
+        use mandacaru_quantum::{pool_measurement::batch_bytes, pool_measurement::PoolWalk};
         let walk = py
             .detach(|| {
                 self.inner
@@ -1548,10 +1537,7 @@ impl PyQuantumProblem {
     fn rdm_measurement(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<PyRdmMeasurement> {
         let inner = py
             .detach(|| {
-                mandacaru_core::quantum::rdm_measurement::RdmMeasurement::of_problem(
-                    &self.inner,
-                    limit,
-                )
+                mandacaru_quantum::rdm_measurement::RdmMeasurement::of_problem(&self.inner, limit)
             })
             .map_err(error)?;
         Ok(PyRdmMeasurement {
@@ -1566,7 +1552,7 @@ impl PyQuantumProblem {
         indices: Vec<usize>,
         parameters: Vec<f64>,
     ) -> PyResult<(Vec<String>, Vec<f64>)> {
-        mandacaru_core::quantum::execution::circuit_rotations(&self.inner, &indices, &parameters)
+        mandacaru_quantum::execution::circuit_rotations(&self.inner, &indices, &parameters)
             .map_err(error)
     }
     /// The cost of the device Hessian before any job: `(rotations, energy evaluations,
@@ -1579,7 +1565,7 @@ impl PyQuantumProblem {
         parameters: Vec<f64>,
         sampled: bool,
     ) -> PyResult<(usize, usize, usize)> {
-        mandacaru_core::quantum::execution::device_hessian_plan(
+        mandacaru_quantum::execution::device_hessian_plan(
             &self.inner,
             &indices,
             &parameters,
@@ -1601,9 +1587,9 @@ impl PyQuantumProblem {
         executor: Py<PyAny>,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_core::quantum::execution::{CircuitExecution, Request};
+        use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
         let mut execution_error = None;
-        let mut options = mandacaru_core::quantum::lagrangian::Options::default();
+        let mut options = mandacaru_quantum::lagrangian::Options::default();
         if let Some(floor) = gradient_floor {
             options.floor = floor;
         }
@@ -1615,13 +1601,13 @@ impl PyQuantumProblem {
                 let mut invoke = |requests: &[Request]| {
                     call_executor(&self.inner.context, &executor, requests).map_err(|error| {
                         execution_error = Some(error);
-                        mandacaru_core::Error::Kernel("circuit execution failed".into())
+                        mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
                 };
                 let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
                 let measured =
                     execution.gradient_and_hessian(&self.inner, &indices, &parameters)?;
-                let solved = mandacaru_core::quantum::lagrangian::measured_z(
+                let solved = mandacaru_quantum::lagrangian::measured_z(
                     &measured.gradient,
                     &measured.hessian,
                     &measured.energies,
@@ -1687,7 +1673,7 @@ impl PyQuantumProblem {
         parameters: Vec<f64>,
         z: Vec<f64>,
     ) -> PyResult<Vec<(Vec<String>, Vec<f64>, usize, f64)>> {
-        mandacaru_core::quantum::execution::shifted_circuits(&self.inner, &indices, &parameters, &z)
+        mandacaru_quantum::execution::shifted_circuits(&self.inner, &indices, &parameters, &z)
             .map_err(error)
     }
     #[pyo3(signature=(state,*,two_body=true))]
@@ -1740,7 +1726,7 @@ impl PyQuantumProblem {
             .detach(|| match (bra_in, ket_in) {
                 (Input::Float64(b, _), Input::Float64(k, _)) => self.inner.transition_rdms(&b, &k),
                 (Input::Float32(b, _), Input::Float32(k, _)) => self.inner.transition_rdms(&b, &k),
-                _ => Err(mandacaru_core::Error::Invalid(
+                _ => Err(mandacaru_math::Error::Invalid(
                     "transition_rdms requires bra and ket of matching precision".into(),
                 )),
             })
@@ -1814,12 +1800,16 @@ impl PyQuantumProblem {
                 "a mid-run checkpoint needs both a path and a positive cadence",
             ));
         }
-        let checkpoint =
-            checkpoint_path.map(|path| mandacaru_core::quantum::solver::Checkpointing {
-                path: path.into(),
-                every: checkpoint_every,
-                method: if adapt { "adapt-vqe" } else { "vqe" }.into(),
-            });
+        let checkpoint = checkpoint_path
+            .map(|path| {
+                mandacaru_core::persistence::checkpointing(
+                    path,
+                    checkpoint_every,
+                    if adapt { "adapt-vqe" } else { "vqe" },
+                )
+            })
+            .transpose()
+            .map_err(error)?;
         let options = SolveOptions {
             adapt,
             trotter,
@@ -1888,16 +1878,16 @@ impl PyQuantumProblem {
                         };
                         invoke().map_err(|error| {
                             callback_error = Some(error);
-                            mandacaru_core::Error::Kernel("growth observer failed".into())
+                            mandacaru_math::Error::Kernel("growth observer failed".into())
                         })
                     })
                 };
                 if let Some(executor) = executor.as_ref() {
-                    use mandacaru_core::quantum::execution::{CircuitExecution, Request};
+                    use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
                     let mut invoke = |requests: &[Request]| {
                         call_executor(&self.inner.context, executor, requests).map_err(|error| {
                             execution_error = Some(error);
-                            mandacaru_core::Error::Kernel("circuit execution failed".into())
+                            mandacaru_math::Error::Kernel("circuit execution failed".into())
                         })
                     };
                     let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
@@ -1966,7 +1956,7 @@ impl PyQuantumProblem {
 
 fn solution_dict<'py>(
     py: Python<'py>,
-    result: mandacaru_core::quantum::SolveResult,
+    result: mandacaru_quantum::SolveResult,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("energy_ha", result.energy)?;
@@ -2088,9 +2078,7 @@ fn complex_values(
         "integrals must be float64 or complex128 arrays",
     ))
 }
-fn fermion_term_list(
-    terms: Vec<mandacaru_core::quantum::fermion_terms::FermionTerm>,
-) -> FermionTerms {
+fn fermion_term_list(terms: Vec<mandacaru_quantum::fermion_terms::FermionTerm>) -> FermionTerms {
     terms
         .into_iter()
         .map(|(ladders, c)| (ladders, c.re, c.im))
@@ -2122,7 +2110,7 @@ pub fn fermion_integral_terms(
     }
     let terms = py
         .detach(|| {
-            mandacaru_core::quantum::fermion_terms::from_spin_orbital(
+            mandacaru_quantum::fermion_terms::from_spin_orbital(
                 context,
                 n,
                 &one,
@@ -2184,7 +2172,7 @@ pub fn fermion_spatial_terms(
     }
     let terms = py
         .detach(|| {
-            mandacaru_core::quantum::fermion_terms::from_spatial(
+            mandacaru_quantum::fermion_terms::from_spatial(
                 context,
                 m,
                 resolved,
@@ -2208,11 +2196,11 @@ impl PyQuantumProblem {
         values: &[A],
         rows: usize,
         n: usize,
-    ) -> mandacaru_core::Result<State> {
+    ) -> mandacaru_math::Result<State> {
         let ctx = &self.inner.context;
         let basis = self.inner.register("expand_state")?;
         let dimension = basis.len();
-        let mut out = ctx.allocate::<A>(mandacaru_core::product(&[rows, n])?)?;
+        let mut out = ctx.allocate::<A>(mandacaru_math::product(&[rows, n])?)?;
         for row in 0..rows {
             let expanded =
                 basis.expand_state(ctx, &values[row * dimension..(row + 1) * dimension])?;
@@ -2224,8 +2212,8 @@ impl PyQuantumProblem {
 /// The Pauli strings of the spatial RDMs and their assembly (`quantum::rdm_measurement`).
 #[pyclass(name = "RdmMeasurement", module = "mandacaru._native", frozen)]
 pub struct PyRdmMeasurement {
-    context: mandacaru_core::Context,
-    inner: mandacaru_core::quantum::rdm_measurement::RdmMeasurement,
+    context: mandacaru_math::Context,
+    inner: mandacaru_quantum::rdm_measurement::RdmMeasurement,
 }
 #[pymethods]
 impl PyRdmMeasurement {
@@ -2274,7 +2262,7 @@ impl PyRdmMeasurement {
             })
             .map_err(error)?;
         let m = rdms.m;
-        let real = |v: &[mandacaru_core::quantum::C64]| v.iter().map(|c| c.re).collect::<Vec<_>>();
+        let real = |v: &[mandacaru_math::C64]| v.iter().map(|c| c.re).collect::<Vec<_>>();
         let (one_error, two_error) = match spread {
             Some((a, b)) => (
                 Some(array(py, &[m, m], a)?),
@@ -2295,7 +2283,7 @@ impl PyQuantumProblem {
         &self,
         state: &[A],
         two_body: bool,
-    ) -> mandacaru_core::Result<mandacaru_core::quantum::properties::Rdms> {
+    ) -> mandacaru_math::Result<mandacaru_quantum::properties::Rdms> {
         self.inner.rdms(state, two_body)
     }
 }
@@ -2309,7 +2297,7 @@ pub fn periodic_quantum_forces_fd<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let result = py
         .detach(|| {
-            mandacaru_core::quantum::periodic_response::periodic_quantum_forces_fd(
+            mandacaru_quantum::periodic_response::periodic_quantum_forces_fd(
                 &energies_plus,
                 &energies_minus,
                 h,

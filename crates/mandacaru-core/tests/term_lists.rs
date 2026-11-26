@@ -1,6 +1,7 @@
 //! The ordered term-list algebra behind the Python operator builders keeps insertion order:
 //! sums list a key where it first occurs, products visit left outer and right inner.
-use mandacaru_core::quantum::{term_lists, C64};
+use mandacaru_math::C64;
+use mandacaru_quantum::term_lists;
 
 fn c(re: f64, im: f64) -> C64 {
     C64::new(re, im)
@@ -110,7 +111,7 @@ fn a_propagator_keeps_the_real_terms_and_sums_their_magnitudes() {
 
 #[test]
 fn a_pauli_fingerprint_depends_on_the_terms_above_the_tolerance_and_not_on_their_order() {
-    use mandacaru_core::quantum::term_lists::pauli_fingerprint;
+    use mandacaru_quantum::term_lists::pauli_fingerprint;
     let a = vec![
         ("ZZ".to_string(), c(0.5, 0.)),
         ("XI".to_string(), c(-0.25, 0.1)),

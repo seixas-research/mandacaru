@@ -8,12 +8,10 @@
 
 use super::{density, row_derivative};
 use crate::hubbard_gradient_support::{Kind, Matrix, Toy};
-use mandacaru_core::{
-    periodic::gradient::{
-        spin_orbit::SpinOrbit, Bands, Dense, Derivatives, Frozen, Layout, Request, State, Term,
-    },
-    quantum::C64,
-    Error, Result,
+use mandacaru_math::{Error, Result, C64};
+use mandacaru_periodic::{
+    gradient::spin_orbit::SpinOrbit, gradient::Bands, gradient::Dense, gradient::Derivatives,
+    gradient::Frozen, gradient::Layout, gradient::Request, gradient::State, gradient::Term,
 };
 
 pub struct SpinorToy {

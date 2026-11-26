@@ -5,9 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Scientific models and calculation state independent of Python"
+description = "Snapshots and the top of the engine; the integration tests of every layer"
 
 [dependencies]
+mandacaru-math.workspace = true
+mandacaru-algebra.workspace = true
+mandacaru-parquet.workspace = true
+mandacaru-models.workspace = true
+mandacaru-basis.workspace = true
+mandacaru-paw.workspace = true
+mandacaru-periodic.workspace = true
+mandacaru-molecular.workspace = true
+mandacaru-quantum.workspace = true
 mandacaru-kernels.workspace = true
 num-complex.workspace = true
 serde_json.workspace = true
@@ -15,7 +24,6 @@ nalgebra.workspace = true
 rustfft.workspace = true
 libm.workspace = true
 rayon.workspace = true
-ruzstd.workspace = true
 
 [[bench]]
 name = "vasqa_bench"

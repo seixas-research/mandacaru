@@ -1,7 +1,8 @@
 //! The numbers an SDK adapter consumes (`execution`): device-force sizing, job packing and gate
 //! tallies, each against a count made by hand.
-use mandacaru_core::execution::{
-    device_force_cost, equal_chunks, gate_tally, pack_jobs, reversed_wire,
+use mandacaru_quantum::{
+    measurement::device_force_cost, measurement::equal_chunks, measurement::gate_tally,
+    measurement::pack_jobs, measurement::reversed_wire,
 };
 
 fn names(list: &[&str]) -> Vec<String> {

@@ -1,8 +1,8 @@
 //! Diffuse shells: the incomplete gamma function, the closed-form width and
 //! support, the extended grid, the one-center projection and the box geometry.
-use mandacaru_core::basis::{diffuse, pao::radial_norm};
-use mandacaru_core::math::special::{gamma_q, gamma_q_inverse};
-use mandacaru_core::Context;
+use mandacaru_basis::{diffuse, pao::radial_norm};
+use mandacaru_math::Context;
+use mandacaru_math::{special::gamma_q, special::gamma_q_inverse};
 use std::f64::consts::PI;
 
 fn context() -> Context {

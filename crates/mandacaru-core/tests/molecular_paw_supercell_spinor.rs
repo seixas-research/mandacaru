@@ -18,17 +18,15 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::linalg::eigen,
-    molecular::{
-        periodic::paw::{HamiltonianKind, PawSupercell},
-        spinor_dft::spin_orbit_term,
-        MolecularIntegrals, ScfOptions,
-    },
-    periodic::setup::PeriodicSetup,
-    quantum::{optimizer, Encoding, QuantumProblem, SolveOptions, C64},
-    Context,
+use mandacaru_algebra::Encoding;
+use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_molecular::{
+    periodic::paw::HamiltonianKind, periodic::paw::PawSupercell, spinor_dft::spin_orbit_term,
+    MolecularIntegrals, ScfOptions,
 };
+use mandacaru_periodic::setup::PeriodicSetup;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions};
 use nalgebra::{DMatrix, Matrix3};
 use paw_supercell_support::{cells_of, molecular_integrals, Primitive};
 use std::sync::Arc;
@@ -69,11 +67,7 @@ fn ghf_per_cell(
     ctx: &Context,
     setup: PeriodicSetup,
     mesh: [usize; 3],
-) -> (
-    f64,
-    MolecularIntegrals,
-    mandacaru_core::molecular::MeanField,
-) {
+) -> (f64, MolecularIntegrals, mandacaru_molecular::MeanField) {
     let integrals = MolecularIntegrals::paw_supercell(ctx, Arc::new(setup), mesh, None).unwrap();
     assert_eq!(integrals.kind(), HamiltonianKind::PawSupercell);
     let n = integrals.neutral_electrons();
@@ -250,7 +244,7 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
     // The state feels the term: its spin-orbit energy is not roundoff.
-    let term = mandacaru_core::molecular::spinor_dft::spin_orbit_term(&integrals)
+    let term = mandacaru_molecular::spinor_dft::spin_orbit_term(&integrals)
         .unwrap()
         .expect("the supercell carries its spin-orbit term");
     let spin_orbit_energy = (&state.densities[0] * &term).trace().re;

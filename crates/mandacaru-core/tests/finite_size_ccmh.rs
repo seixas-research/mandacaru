@@ -5,7 +5,9 @@
 //! - Quadratic regime detection and `reliable` flag.
 //! - Shell grouping, input validation and the RPA correction.
 
-use mandacaru_core::periodic::finite_size::{ccmh_extrapolate, CcmhShell, StructureFactor};
+use mandacaru_periodic::{
+    finite_size::ccmh_extrapolate, finite_size::CcmhShell, finite_size::StructureFactor,
+};
 
 /// In a Gaussian xc hole, `S(k) = 1 - exp(-k^2 a^2 / 4)`, so `S(k) / k^2 -> a^2 / 4` as `k -> 0`
 /// and the correction per electron is `2 pi (a^2 / 4) / Omega`. The linear fit in `k^2` over the
@@ -121,9 +123,9 @@ fn input_validation_and_errors() {
 fn a_uniform_orbital_has_no_structure_at_finite_k() {
     // One orbital constant over a 4^3 box of unit volume: psi^2 dv integrates to one and its FFT
     // vanishes off k = 0, so M'(0) = 1 (zero overlap error) and S(k) = 0 for every k != 0.
-    use mandacaru_core::periodic::finite_size::structure_factor;
+    use mandacaru_periodic::finite_size::structure_factor;
     use num_complex::Complex64 as C64;
-    let ctx = mandacaru_core::Context::new(Some(1), 64 << 20).unwrap();
+    let ctx = mandacaru_math::Context::new(Some(1), 64 << 20).unwrap();
     let shape = [4usize, 4, 4];
     let points = 64;
     let dv = 1.0 / points as f64;

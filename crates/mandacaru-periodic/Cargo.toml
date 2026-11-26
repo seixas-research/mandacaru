@@ -1,0 +1,24 @@
+[package]
+name = "mandacaru-periodic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Crystal setup, SCF, forces, stress, optics and Wannier functions"
+
+[dependencies]
+mandacaru-math.workspace = true
+mandacaru-models.workspace = true
+mandacaru-basis.workspace = true
+mandacaru-paw.workspace = true
+mandacaru-parquet.workspace = true
+nalgebra.workspace = true
+num-complex.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+libm.workspace = true
+mandacaru-kernels.workspace = true
+
+[lints]
+workspace = true

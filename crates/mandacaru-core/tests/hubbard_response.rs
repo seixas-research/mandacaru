@@ -5,8 +5,10 @@
 mod hubbard_response_support;
 
 use hubbard_response_support::*;
-use mandacaru_core::models::hubbard_response::{measure, Fit, Options};
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{
+    hubbard_response::measure, hubbard_response::Fit, hubbard_response::Options,
+};
 use nalgebra::DMatrix;
 
 // ---- the fit -----------------------------------------------------------------------

@@ -7,11 +7,8 @@
 //! added. A four-atom hydrogen chain (HAO basis, 2 A apart) for Hartree-Fock, a stretched H2
 //! (2 A) for Kohn-Sham: the broken-symmetry start lies lower in energy and is still moving when
 //! the budget ends, the others are nearly stationary.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{MeanField, MolecularIntegrals, ScfOptions},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
 
 fn chain(ctx: &Context, atoms: usize, spacing: f64) -> MolecularIntegrals {
     let start = 2.5 - spacing * (atoms as f64 - 1.) / 2.;

@@ -6,11 +6,10 @@
 mod setup_shells_support;
 mod wannier_downfold_support;
 
-use mandacaru_core::{
-    math::linalg::eigen,
-    molecular::transform::Model,
-    quantum::{optimizer, Encoding, QuantumProblem, SolveOptions, Space, C64},
-};
+use mandacaru_algebra::Encoding;
+use mandacaru_math::{linalg::eigen, C64};
+use mandacaru_molecular::transform::Model;
+use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions, Space};
 use nalgebra::DMatrix;
 use wannier_downfold_support::{hcl_spinor, request};
 
@@ -18,7 +17,7 @@ use wannier_downfold_support::{hcl_spinor, request};
 fn a_downfolded_spin_orbit_fragment_reaches_its_exact_ground_state_through_the_supplied_route() {
     let (ctx, hcl) = hcl_spinor([2, 1, 1]);
     let fragment = hcl
-        .downfold(&mandacaru_core::periodic::wannier::downfold::Request {
+        .downfold(&mandacaru_periodic::wannier::downfold::Request {
             num_particles: Some([3, 3]),
             ..request(None)
         })

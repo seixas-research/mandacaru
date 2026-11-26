@@ -9,10 +9,10 @@ use super::{
     Geometry, Model, Prepared,
 };
 use crate::hubbard_gradient_support::{Kind, Matrix};
-use mandacaru_core::{
-    periodic::gradient::{Bands, Dense, Derivatives, Hubbard, Layout, Request, State, Term},
-    quantum::C64,
-    Result,
+use mandacaru_math::{Result, C64};
+use mandacaru_periodic::{
+    gradient::Bands, gradient::Dense, gradient::Derivatives, gradient::Hubbard, gradient::Layout,
+    gradient::Request, gradient::State, gradient::Term,
 };
 
 pub struct ToyDerivatives {
@@ -94,7 +94,7 @@ impl Derivatives for ToyDerivatives {
             Term::ShortRange => (Kind::Short, 1.0),
             // The toy has no meta-GGA; the engine asks for this term only when tau is needed.
             Term::KineticDensity => {
-                return Err(mandacaru_core::Error::Unsupported(
+                return Err(mandacaru_math::Error::Unsupported(
                     "the toy has no meta-GGA".into(),
                 ))
             }

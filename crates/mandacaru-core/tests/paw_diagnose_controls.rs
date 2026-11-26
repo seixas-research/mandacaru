@@ -11,23 +11,20 @@
 
 mod paw_diagnose_support;
 
-use mandacaru_core::models::atom::Atom;
-use mandacaru_core::paw::diagnose::{
-    ghosts::{ghost_errors, missing_states, reference_offsets, GHOST_TOLERANCE, MISSING_TOLERANCE},
-    reference::{reference_atom, AeLogs, AllElectron},
-    scattering::{scattering_errors, PHASE_TOLERANCE, RESONANCE_TOLERANCE},
-    spectrum::{self, nodes},
-    view::{Key, Smooth},
-    Error,
+use mandacaru_models::atom::Atom;
+use mandacaru_paw::{
+    diagnose::ghosts::ghost_errors, diagnose::ghosts::missing_states,
+    diagnose::ghosts::reference_offsets, diagnose::ghosts::GHOST_TOLERANCE,
+    diagnose::ghosts::MISSING_TOLERANCE, diagnose::reference::reference_atom,
+    diagnose::reference::AeLogs, diagnose::reference::AllElectron,
+    diagnose::scattering::scattering_errors, diagnose::scattering::PHASE_TOLERANCE,
+    diagnose::spectrum, diagnose::spectrum::nodes, diagnose::view::Key, diagnose::view::Smooth,
+    diagnose::Error,
 };
 use paw_diagnose_support::*;
 
-/// Agreement expected of the phase of a dataset with itself across the two resolutions of the
-/// tables (rad); the bite of a scattering control is measured against it.
-const PHASE_AGREEMENT: f64 = 1e-3;
-
 struct Bench {
-    ctx: mandacaru_core::Context,
+    ctx: mandacaru_math::Context,
     smooth: Smooth,
     atom: Atom,
 }
@@ -158,21 +155,6 @@ fn a_deep_local_well_binds_a_ghost_at_the_depths_vera_measured() {
     }
 }
 
-/// `(l, near, far)` of every channel.
-fn phases(b: &Bench) -> Vec<(usize, f64, f64)> {
-    let ae = AllElectron::new(
-        &b.atom,
-        b.smooth.atomic_number,
-        &b.smooth.frozen,
-        &b.smooth.semicore,
-    );
-    scattering_errors(&b.ctx, &b.smooth, &ae, &mut AeLogs::new())
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.l, v[0], v[1]))
-        .collect()
-}
-
 /// Remove projector `k` of channel `l` of `b` and report `(offset, distance)` of that channel
 /// from `reference_offsets` / `missing_states`; the dataset is restored.
 fn remove_projector(b: &mut Bench, l: usize, k: usize) -> (f64, Option<f64>) {
@@ -246,7 +228,7 @@ fn a_potential_that_is_not_finite_is_never_a_pass() {
 
 #[test]
 fn the_recording_rule_keeps_ghosts_alone_and_applies_each_tolerance() {
-    use mandacaru_core::paw::diagnose::Diagnosis;
+    use mandacaru_paw::diagnose::Diagnosis;
     let channel = |l| Key { l, kappa: None };
     let mut d = Diagnosis::default();
     d.phases.insert(channel(1), [0.06, 0.1]); // near over 0.05
@@ -275,8 +257,10 @@ fn the_recording_rule_keeps_ghosts_alone_and_applies_each_tolerance() {
     assert_eq!(only.ghosts[&0], -3.0);
     assert!(only.phases.is_empty() && only.unprojected.is_empty() && only.s_miss.is_none());
     // Nothing found, nothing recorded; a missing state alone makes the dataset unclean.
-    let mut clean = Diagnosis::default();
-    clean.s_miss = Some(0.99);
+    let mut clean = Diagnosis {
+        s_miss: Some(0.99),
+        ..Default::default()
+    };
     assert!(clean.is_clean());
     clean.missing.insert(1, 0.5);
     assert!(!clean.is_clean() && clean.defects().phases.is_empty());
@@ -287,11 +271,10 @@ fn the_recording_rule_keeps_ghosts_alone_and_applies_each_tolerance() {
 /// "converged false" inside a mismatch sentence for the pbe lanthanides.)
 #[test]
 fn an_unconverged_reference_atom_is_named_as_such() {
-    use mandacaru_core::models::{
-        atom::{solve_model, AtomModel, AtomOptions},
-        relativity::Treatment,
+    use mandacaru_models::{
+        atom::solve_model, atom::AtomModel, atom::AtomOptions, relativity::Treatment,
     };
-    use mandacaru_core::paw::diagnose::reference::check_reference;
+    use mandacaru_paw::diagnose::reference::check_reference;
     let ctx = context();
     let ds = read(&ctx, &dataset_path("lda-sr", "O"));
     let options = |max_iterations| AtomOptions {
@@ -305,7 +288,7 @@ fn an_unconverged_reference_atom_is_named_as_such() {
         functional: functional.into(),
         relativity: Treatment::Scalar,
         polish: 0,
-        j_shares: mandacaru_core::models::configuration::JShares::LowerFirst,
+        j_shares: mandacaru_models::configuration::JShares::LowerFirst,
     };
     let stopped = solve_model(&ctx, 8, &options(2), &model("lda"), None, None).unwrap();
     assert!(!stopped.converged);
@@ -325,7 +308,9 @@ fn an_unconverged_reference_atom_is_named_as_such() {
 
 #[test]
 fn local_potential_ghosts_uses_scalar_relativistic_all_electron_count() {
-    use mandacaru_core::paw::diagnose::ghosts::{local_potential_ghosts, EXCITED_GHOST_MARGIN};
+    use mandacaru_paw::{
+        diagnose::ghosts::local_potential_ghosts, diagnose::ghosts::EXCITED_GHOST_MARGIN,
+    };
     let mut b = bench("lda-sr", "O");
     let ae = AllElectron::new(
         &b.atom,

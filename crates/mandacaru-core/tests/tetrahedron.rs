@@ -1,5 +1,5 @@
 //! The linear tetrahedron density of states (`periodic::tetrahedron`) against analytic densities.
-use mandacaru_core::periodic::tetrahedron::TetrahedronMesh;
+use mandacaru_periodic::tetrahedron::TetrahedronMesh;
 use nalgebra::Matrix3;
 use std::f64::consts::PI;
 

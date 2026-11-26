@@ -1,0 +1,16 @@
+[package]
+name = "mandacaru-algebra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Second-quantized algebra: encodings, Pauli operators, determinant bases"
+
+[dependencies]
+mandacaru-math.workspace = true
+num-complex.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

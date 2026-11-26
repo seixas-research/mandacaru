@@ -257,8 +257,7 @@ def free_energy(atoms):
 def test_lih_force_equals_the_reconverged_central_difference(dispersion):
     """Richardson over two steps of the free energy of the same discretized functional (no symmetry, tight SCF).
 
-    With ``vdw="ts"`` the energy carries the Tkatchenko-Scheffler dispersion and so must the force (its stress is
-    refused)."""
+    With ``vdw="ts"`` the energy carries the Tkatchenko-Scheffler dispersion and so must the force."""
     atoms = lih()
     atoms.calc = calculator(**dispersion)
     analytic = atoms.get_forces()
@@ -278,11 +277,22 @@ def test_lih_force_equals_the_reconverged_central_difference(dispersion):
         assert abs(analytic[atom, axis]) > 0.05
 
 
-def test_the_dispersion_correction_has_no_crystal_stress():
-    atoms = lih()
-    atoms.calc = calculator(vdw="ts")
-    with pytest.raises(NotImplementedError, match="Tkatchenko-Scheffler"):
-        atoms.get_stress()
+def test_the_dispersion_correction_adds_its_strain_derivative_to_the_crystal_stress():
+    """The dispersion is added after the SCF, so the stress with ``vdw="ts"`` is the plain one plus
+    the dispersion's own strain derivative (its identities, the virial of its forces and the
+    degree -6 homogeneity, are gated in ``tests/ts.rs``): a symmetric tensor, nonzero, equal to
+    the dispersion's stress in user units. (Its sign is not fixed: a pair inside the damping range
+    pulls apart.)"""
+    from mandacaru.units import BOHR_TO_ANGSTROM
+
+    plain, dispersed = lih(), lih()
+    plain.calc = calculator()
+    dispersed.calc = calculator(vdw="ts")
+    added = dispersed.get_stress(voigt=False) - plain.get_stress(voigt=False)
+    own = np.asarray(dispersed.calc.result.dispersion["stress_ha_bohr3"]) * HARTREE_TO_EV / BOHR_TO_ANGSTROM**3
+    assert np.allclose(added, added.T, rtol=0, atol=1e-12)
+    assert np.abs(added).max() > 1e-6
+    assert np.allclose(added, own, rtol=1e-10, atol=1e-14)
 
 
 def strained_aluminum(strain, shape, sigma):

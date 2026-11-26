@@ -1,8 +1,7 @@
 //! The model problem the solver tests share.
-use mandacaru_core::{
-    quantum::{Encoding, Operator, QuantumProblem, C64},
-    Context,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::QuantumProblem;
 
 /// A correlated two-electron problem on three spatial orbitals (six spin orbitals), in the
 /// particle-number sector: one-body levels and hoppings, on-site repulsion and a pair hopping,

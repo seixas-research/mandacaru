@@ -1,7 +1,8 @@
-//! Bindings of the ordered term-list algebra (`mandacaru_core::quantum::term_lists`) behind the
+//! Bindings of the ordered term-list algebra (`mandacaru_quantum::term_lists`) behind the
 //! Python `PauliSum` and `Fermion` builders. Terms cross as `(key, re, im)`.
 use crate::arrays::error;
-use mandacaru_core::quantum::{term_lists, C64};
+use mandacaru_math::C64;
+use mandacaru_quantum::term_lists;
 use pyo3::prelude::*;
 
 type Pauli = (String, f64, f64);

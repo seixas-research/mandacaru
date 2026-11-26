@@ -3,13 +3,11 @@
 //! molecule in a box with its molecular PAW-LCAO Hamiltonian (also `molecular_stability`).
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    molecular::MolecularIntegrals,
-    periodic::setup::{
-        parse::{create_setup, AtomSpec, SetupInput},
-        PeriodicSetup,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_periodic::{
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::PeriodicSetup,
 };
 use nalgebra::{DMatrix, Matrix3};
 use std::sync::Arc;
@@ -125,7 +123,7 @@ pub fn cells_with_basis(
         .iter()
         .map(|symbol| {
             let path = root.join(format!("{symbol}.parquet"));
-            let digest = mandacaru_core::paw::digest::dataset_content_sha256(ctx, &path).unwrap();
+            let digest = mandacaru_paw::digest::dataset_content_sha256(ctx, &path).unwrap();
             (path.to_string_lossy().into_owned(), digest)
         })
         .collect();
@@ -164,7 +162,7 @@ pub fn raw_atomic_orbitals(
     integrals: &MolecularIntegrals,
 ) -> (DMatrix<f64>, DMatrix<f64>, Vec<f64>) {
     let m = integrals.m();
-    let square = |b: &mandacaru_core::Buffer<f64>| DMatrix::from_row_slice(m, m, b.as_slice());
+    let square = |b: &mandacaru_math::Buffer<f64>| DMatrix::from_row_slice(m, m, b.as_slice());
     let y = integrals.lowdin.clone().try_inverse().unwrap();
     let h = y.transpose() * square(&integrals.one) * &y;
     let eri = integrals.eri().unwrap();
@@ -292,23 +290,20 @@ pub fn molecular_integrals(ctx: &Context, setup: &PeriodicSetup) -> MolecularInt
         .collect();
     let lattice: [[f64; 3]; 3] =
         std::array::from_fn(|a| std::array::from_fn(|x| setup.lattice[(x, a)]));
-    let geometry = mandacaru_core::Geometry::new(
+    let geometry = mandacaru_math::Geometry::new(
         numbers,
         setup.centers.clone(),
         lattice,
         [false; 3],
-        mandacaru_core::LengthUnit::Bohr,
+        mandacaru_math::LengthUnit::Bohr,
     )
     .unwrap();
     let shape = setup.grid.index.shape();
-    let grid = mandacaru_core::math::SpatialGrid::new(
-        shape,
-        setup.grid.origin,
-        setup.grid.step_values(),
-        false,
-    )
-    .unwrap();
-    let integrals = mandacaru_core::paw::molecular::build(
+    let grid =
+        mandacaru_math::SpatialGrid::new(shape, setup.grid.origin, setup.grid.step_values(), false)
+            .unwrap();
+
+    mandacaru_molecular::paw::build(
         ctx,
         geometry,
         grid,
@@ -316,8 +311,7 @@ pub fn molecular_integrals(ctx: &Context, setup: &PeriodicSetup) -> MolecularInt
         arrays,
         "spectral",
         1e-10,
-        mandacaru_core::math::storage::Precision::Float64,
+        mandacaru_math::storage::Precision::Float64,
     )
-    .unwrap();
-    integrals
+    .unwrap()
 }

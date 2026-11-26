@@ -13,10 +13,10 @@ use crate::{
     setup_pulay_support::{form, trace},
     strain_samples_support::Carried,
 };
-use mandacaru_core::periodic::setup::{
-    basis_gradient::{short_range_cross, ShortRange},
-    pulay::{kinetic_form, projection, Matrix, Mesh},
-    shells::{DenseRows, Sampling},
+use mandacaru_periodic::{
+    setup::basis_gradient::short_range_cross, setup::basis_gradient::ShortRange,
+    setup::pulay::kinetic_form, setup::pulay::projection, setup::pulay::Matrix, setup::pulay::Mesh,
+    setup::shells::DenseRows, setup::shells::Sampling,
 };
 use nalgebra::linalg::SymmetricEigen;
 use num_complex::Complex64;

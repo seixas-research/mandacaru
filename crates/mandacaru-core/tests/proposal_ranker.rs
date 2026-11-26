@@ -1,7 +1,10 @@
 //! MG-Q8: the pairwise ranker of VALSQA's decision A (`quantum::search::learning::ranker`): the
 //! standardization, the pair count and the weights. The weights are checked to be the minimizer
 //! to round-off independently: the gradient of the objective vanishes at them.
-use mandacaru_core::quantum::search::learning::ranker::{Ranker, Sample, DESCRIPTORS};
+use mandacaru_quantum::{
+    search::learning::ranker::Ranker, search::learning::ranker::Sample,
+    search::learning::ranker::DESCRIPTORS,
+};
 
 /// Deterministic pseudo-random numbers in [-1, 1).
 struct Lcg(u64);

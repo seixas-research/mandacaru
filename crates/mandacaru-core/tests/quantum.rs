@@ -1,9 +1,8 @@
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::MolecularIntegrals,
-    quantum::{optimizer, Basis, Encoding, Operator, QuantumProblem, SolveOptions, C64},
-    Context, Error, Geometry, LengthUnit,
-};
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{Context, Error, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions};
 
 fn context() -> Context {
     Context::new(Some(1), 64 * 1024 * 1024).unwrap()
@@ -42,7 +41,7 @@ fn h2_problem(ctx: &Context, sector: bool, dense: bool) -> QuantumProblem {
 }
 #[test]
 fn energy_gradients_are_invariant_under_large_identity_shifts_in_every_storage() {
-    use mandacaru_core::quantum::sparse::SparseMatrix;
+    use mandacaru_algebra::sparse::SparseMatrix;
     let ctx = context();
     let mut expected: Option<(f64, f64)> = None;
     for storage in 0..3 {

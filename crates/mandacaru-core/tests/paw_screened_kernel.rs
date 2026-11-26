@@ -5,36 +5,13 @@
 //! agree with direct quadrature of the same radial kernel. A wrong factor in
 //! the `L >= 1` channels (p and d shells make `L` up to 2 and 4) would show
 //! here and nowhere in the unit-charge sum rule, which only sees `L = 0`.
-use mandacaru_core::{
-    math::{radial::gauss_legendre, spline::simpson},
-    paw::{
-        multipole::{shape_at, shape_function, shape_potential, shape_potential_at},
-        onecenter_radial::{
-            long_range_radial_kernel, long_range_radial_kernel_rows, long_range_shape_potential,
-            radial_coulomb,
-        },
-    },
-    Context,
+use mandacaru_math::{radial::gauss_legendre, Context};
+use mandacaru_paw::{
+    multipole::shape_at, multipole::shape_function, multipole::shape_potential,
+    multipole::shape_potential_at, onecenter_radial::long_range_radial_kernel,
+    onecenter_radial::long_range_radial_kernel_rows, onecenter_radial::long_range_shape_potential,
 };
 use std::f64::consts::PI;
-
-/// `Gamma(L + 1/2) = sqrt(pi) (2L-1)!! / 2^L`.
-fn gamma_half(l: usize) -> f64 {
-    (1..=l).fold(PI.sqrt(), |g, k| g * (k as f64 - 0.5))
-}
-
-/// `int_0^inf f_a f_b r^2 s^2 r_<^L / r_>^(L+1)` for `f = r^L exp(-a r^2)` under
-/// the bare kernel, and under its erf part, from the plane-wave representation
-/// `r_<^L / r_>^(L+1) = (2L+1) (2/pi) int dq j_L(qr) j_L(qs)`, where
-/// `int r^(L+2) exp(-a r^2) j_L(qr) dr = c_a q^L exp(-q^2 / 4a)`.
-fn closed_form(l: usize, a: f64, b: f64, omega: f64) -> (f64, f64) {
-    let c = |e: f64| PI.sqrt() / (2f64.powi(l as i32 + 2) * e.powf(l as f64 + 1.5));
-    let beta = 0.25 / a + 0.25 / b;
-    let long = beta + 0.25 / (omega * omega);
-    let scale = (2 * l + 1) as f64 * (2. / PI) * c(a) * c(b) * 0.5 * gamma_half(l);
-    let power = -(l as f64 + 0.5);
-    (scale * beta.powf(power), scale * long.powf(power))
-}
 
 #[test]
 fn the_compensation_shape_and_its_potentials_agree_with_the_radial_kernels() {

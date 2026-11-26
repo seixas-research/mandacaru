@@ -18,10 +18,8 @@ mod hubbard_gradient_support;
 mod periodic_gradient_spin_orbit_support;
 
 use hubbard_gradient_support::{Kind, Matrix, Toy};
-use mandacaru_core::{
-    periodic::gradient::spin_orbit::{Gradient, SpinOrbit},
-    quantum::C64,
-};
+use mandacaru_math::C64;
+use mandacaru_periodic::{gradient::spin_orbit::Gradient, gradient::spin_orbit::SpinOrbit};
 use periodic_gradient_spin_orbit_support::*;
 
 const GATE: f64 = 1e-10;

@@ -14,20 +14,18 @@
 mod paw_supercell_support;
 mod setup_shells_support;
 
+use mandacaru_quantum::ModelProblem;
 use paw_supercell_support::{
     cells_of, closed_shell_energy, hydrogen_chain_cell, lithium_hydride_cell, molecular_integrals,
     molecule_in_a_box, raw_atomic_orbitals,
 };
 
-use mandacaru_core::math::storage::MatrixSource;
-use mandacaru_core::{
-    molecular::{
-        periodic::paw::{HamiltonianKind, PawSupercell},
-        MolecularIntegrals, ScfOptions,
-    },
-    periodic::setup::PeriodicSetup,
-    Context,
+use mandacaru_math::storage::MatrixSource;
+use mandacaru_math::Context;
+use mandacaru_molecular::{
+    periodic::paw::HamiltonianKind, periodic::paw::PawSupercell, MolecularIntegrals, ScfOptions,
 };
+use mandacaru_periodic::setup::PeriodicSetup;
 use std::sync::Arc;
 
 /// LiH in a skew cell (`lda-sr`, SZ, raw projectors) on the Rust setup.
@@ -300,79 +298,6 @@ fn molecular_rhf(ctx: &Context, setup: &PeriodicSetup) -> f64 {
     rhf.electronic_energy + integrals.nuclear
 }
 
-/// The RHF total energy (Hartree), the ADAPT-VQE total energy of the 4-qubit active space `active`
-/// (the RHF energy plus the correlation the solver adds to its reference), the MP2 natural
-/// occupations (occupied, then virtual) of the Hamiltonian `integrals`, and the levels of its MP2
-/// denominators (the RHF levels, the occupied ones with `v_M` added on a supercell).
-fn correlated(
-    ctx: &Context,
-    integrals: &MolecularIntegrals,
-    active: &str,
-) -> (f64, f64, Vec<f64>, Vec<f64>) {
-    use mandacaru_core::quantum::SolveOptions;
-    let n = integrals.neutral_electrons();
-    let options = ScfOptions {
-        tolerance: 1e-11,
-        ..ScfOptions::default()
-    };
-    let rhf = integrals
-        .mean_field("rhf", [n / 2, n / 2], &options)
-        .unwrap();
-    let total = rhf.electronic_energy + integrals.nuclear;
-    let model = rhf.active_model(integrals, active).unwrap();
-    assert_eq!(model.m, 2, "a 4-qubit active space");
-    let problem = model
-        .problem(ctx, "jordan_wigner", true, false, true)
-        .unwrap();
-    let solved = problem
-        .solve(
-            &SolveOptions {
-                adapt: true,
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    let full = rhf.model(integrals).unwrap();
-    let mp2 = mandacaru_core::molecular::correlation::natural_orbitals(
-        ctx,
-        full.m,
-        full.one.as_slice(),
-        full.two.as_slice(),
-        n / 2,
-        full.exchange_madelung,
-    )
-    .unwrap();
-    let mut occupations = mp2.occupied_occupations.as_slice().to_vec();
-    occupations.extend_from_slice(mp2.virtual_occupations.as_slice());
-    let levels = mandacaru_core::molecular::correlation::denominator_levels(
-        &rhf.energies[0],
-        n / 2,
-        integrals.exchange_madelung().unwrap(),
-    );
-    (
-        total,
-        total + solved.energy - solved.reference,
-        occupations,
-        levels,
-    )
-}
-
-/// Least squares of `d = a + b L^-p` over `(L, d)`: `(a, b)`.
-fn tail_fit(rows: &[(f64, f64)], power: i32) -> (f64, f64) {
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0., 0., 0., 0.);
-    for (side, d) in rows {
-        let x = side.powi(-power);
-        sx += x;
-        sy += d;
-        sxx += x * x;
-        sxy += x * d;
-    }
-    let n = rows.len() as f64;
-    let b = (n * sxy - sx * sy) / (n * sxx - sx * sx);
-    ((sy - b * sx) / n, b)
-}
-
 /// The audit of the one-center Hartree-Fock operator (S4-3's N2 gap): the molecule's
 /// `Delta W . reference` (from its operator, `-onsite - xc + core_exchange`) against the crystal's
 /// remainder contracted with the same reference, per channel at `m = 0`.
@@ -382,10 +307,10 @@ fn the_one_center_reference_hartree_is_the_molecules() {
     for symbol in ["H", "Li", "N"] {
         let setup = molecule_in_a_box(&ctx, &[(symbol, [0., 0., 0.])], 12., 30);
         let crystal = setup.build(&ctx).unwrap();
-        let ours = mandacaru_core::periodic::wannier::downfold::basis::reference_hartree(&crystal)
-            .unwrap();
+        let ours =
+            mandacaru_periodic::wannier::downfold::basis::reference_hartree(&crystal).unwrap();
         let channels =
-            mandacaru_core::paw::molecular::hartree_fock_onsite_channels(&ctx, &setup.datasets[0])
+            mandacaru_paw::atom_terms::hartree_fock_onsite_channels(&ctx, &setup.datasets[0])
                 .unwrap();
         let mut worst = 0f64;
         for ch in &channels {
@@ -453,7 +378,7 @@ fn the_pair_engine_sees_p_functions_orthonormal_and_symmetric() {
 /// one-center treatment leaves out: printed for H2 and N2.
 #[test]
 fn the_pair_integrals_carry_the_crystals_hartree_energy() {
-    use mandacaru_core::periodic::solver::{hartree_energy, Options};
+    use mandacaru_periodic::{solver::hartree_energy, solver::Options};
     let ctx = Context::new(Some(4), 1 << 30).unwrap();
     let bohr = 1. / 0.529177210903;
     let spacing = 0.25 * bohr;
@@ -509,19 +434,19 @@ fn the_pair_integrals_carry_the_crystals_hartree_energy() {
             let own: Vec<usize> = (0..setup.projectors.len())
                 .filter(|&j| setup.projectors[j].atom == atom)
                 .collect();
-            let projectors: Vec<mandacaru_core::paw::onecenter::Projector> = own
+            let projectors: Vec<mandacaru_paw::onecenter::Projector> = own
                 .iter()
-                .map(|&j| mandacaru_core::paw::onecenter::Projector {
+                .map(|&j| mandacaru_paw::onecenter::Projector {
                     l: setup.projectors[j].l,
                     m: setup.projectors[j].m,
                     index: setup.projectors[j].index,
                     real: false,
                 })
                 .collect();
-            let w = mandacaru_core::periodic::setup::remainder::onsite_remainder(
+            let w = mandacaru_periodic::setup::remainder::onsite_remainder(
                 &ctx,
                 &setup.datasets[setup.atoms_species[atom]],
-                mandacaru_core::paw::onecenter::Basis::Raw,
+                mandacaru_paw::onecenter::Basis::Raw,
                 &projectors,
             )
             .unwrap();
@@ -651,7 +576,7 @@ fn the_supercell_and_the_molecule_agree_at_one_density_and_each_reaches_its_mini
         assert!(roots.iter().all(|r| *r > 0.), "{name}: {roots:?}");
         // Each route's energy at both RHF densities (raw AOs, constants included).
         let total = closed_shell_energy;
-        let ao_density = |state: &mandacaru_core::molecular::MeanField,
+        let ao_density = |state: &mandacaru_molecular::MeanField,
                           frame: &nalgebra::DMatrix<f64>| {
             frame * state.densities[0].map(|v| v.re) * frame.transpose() * 2.
         };
@@ -690,8 +615,8 @@ fn the_supercell_and_the_molecule_agree_at_one_density_and_each_reaches_its_mini
 /// name (rotations are not a symmetry of a crystal).
 #[test]
 fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
-    use mandacaru_core::molecular::response;
-    use mandacaru_core::quantum::SolveOptions;
+    use mandacaru_quantum::response;
+    use mandacaru_quantum::SolveOptions;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
     let atoms = setup.centers.len();
@@ -743,7 +668,7 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
     .err()
     .expect("internal directions are refused on a crystal");
     assert!(
-        matches!(error, mandacaru_core::Error::Unsupported(_)),
+        matches!(error, mandacaru_math::Error::Unsupported(_)),
         "{error}"
     );
     assert!(error.to_string().contains("PAW-LCAO supercell"), "{error}");
@@ -751,8 +676,7 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
     // Device gradient (per-cell Cartesian) from spatial RDMs matches state-vector response::gradient.
     let basis = problem.register("supercell device gradient test").unwrap();
     let rdms =
-        mandacaru_core::quantum::properties::spatial_rdms(&ctx, &problem.encoding, basis, state)
-            .unwrap();
+        mandacaru_quantum::properties::spatial_rdms(&ctx, &problem.encoding, basis, state).unwrap();
     let one_real: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
     let two_real: Vec<f64> = rdms.two.as_slice().iter().map(|v| v.re).collect();
     let mut one_err = vec![0.; one_real.len()];

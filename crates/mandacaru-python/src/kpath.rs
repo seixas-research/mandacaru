@@ -1,11 +1,12 @@
 //! Bindings of the band-path and irreducible-zone views: validated inputs are copied in, owned
-//! arrays come back; the numerics are in `mandacaru_core::periodic::kpath`.
+//! arrays come back; the numerics are in `mandacaru_periodic::kpath`.
 use crate::arrays::{array, copy, error};
 use crate::context::PyContext;
-use mandacaru_core::periodic::kpath::{
-    interpolate, irreducible_zone as reduce, select, BandPath, Metric, PathPoints,
+use mandacaru_periodic::spectrum;
+use mandacaru_periodic::{
+    kpath::interpolate, kpath::irreducible_zone as reduce, kpath::select, kpath::BandPath,
+    kpath::Metric, kpath::PathPoints,
 };
-use mandacaru_core::periodic::spectrum;
 use nalgebra::Matrix3;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -129,8 +130,7 @@ pub fn ase_band_path<'py>(
             }
         }
         None => {
-            let convention =
-                mandacaru_core::periodic::kpath::convention(&lattice, pbc).map_err(error)?;
+            let convention = mandacaru_periodic::kpath::convention(&lattice, pbc).map_err(error)?;
             let axes: Vec<usize> = (0..3).filter(|&a| pbc[a]).collect();
             for (label, local) in &convention.points {
                 let mut fractional = [0.; 3];

@@ -9,7 +9,7 @@
 //! $2\pi s^2 / \Omega$, the extrapolation meets it) is
 //! `wigner_seitz::the_n1_gaussian_gate_is_met_by_richardson_and_failed_by_the_raw_kernel`.
 
-use mandacaru_core::periodic::finite_size::{mpc_from_hole_energies, verify_hole_trace};
+use mandacaru_periodic::{finite_size::mpc_from_hole_energies, finite_size::verify_hole_trace};
 
 #[test]
 fn mpc_from_hole_energies_is_the_hole_difference_plus_the_madelung_shift() {
@@ -41,8 +41,8 @@ fn hole_trace_identity_t5() {
     // sum_q (Gamma_{pqrq} - D_{pr} D_{qq}) = - sum_q D_{pq} D_{qr} = -(D^2)_{pr} = -D_{pr}.
     let m = 2;
     let mut d = vec![0.0; m * m];
-    d[0 * m + 0] = 1.0;
-    d[1 * m + 1] = 1.0;
+    d[0] = 1.0;
+    d[m + 1] = 1.0;
 
     let mut gamma = vec![0.0; m * m * m * m];
     for p in 0..m {

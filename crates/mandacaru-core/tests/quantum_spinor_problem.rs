@@ -3,10 +3,9 @@
 //! allowed, and a subspace calculation, whose determinant references the problem cannot choose
 //! with symmetry, is refused by name. A collinear problem keeps all of its behavior.
 
-use mandacaru_core::{
-    quantum::{Encoding, Operator, QuantumProblem, Space, C64},
-    Context, Error,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, Error, C64};
+use mandacaru_quantum::{QuantumProblem, Space};
 
 fn context() -> Context {
     Context::new(Some(1), 64 << 20).unwrap()

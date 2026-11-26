@@ -1,11 +1,7 @@
 mod setup_support;
 
-use mandacaru_core::{
-    math::fft::Fft3,
-    periodic::{fields, Crystal, Options},
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{fft::Fft3, Context, C64};
+use mandacaru_periodic::{fields, Crystal, Options};
 use nalgebra::DMatrix;
 
 /// The Si crystal the Rust setup builds (SZ, `lda-sr`, 10^3 grid, the 2 x 2 x 2 wedge).

@@ -3,16 +3,12 @@
 //! spline items of the placement.
 mod setup_support;
 
-use mandacaru_core::{
-    math::spline::Cubic,
-    periodic::setup::{
-        fields::{
-            core, core_table, initial_charges, initial_density, initial_magnetization, kerker,
-            phase, reference, valence_field, Placed, Tables,
-        },
-        shapes::Sites,
-    },
-    Context, Error,
+use mandacaru_math::{spline::Cubic, Context, Error};
+use mandacaru_periodic::{
+    setup::fields::core, setup::fields::core_table, setup::fields::initial_charges,
+    setup::fields::initial_density, setup::fields::initial_magnetization, setup::fields::kerker,
+    setup::fields::phase, setup::fields::reference, setup::fields::valence_field,
+    setup::fields::Placed, setup::fields::Tables, setup::shapes::Sites,
 };
 use nalgebra::Vector3;
 use setup_support::*;
@@ -22,7 +18,7 @@ fn valence_cutoff_does_not_truncate_the_spline_boundary_data() {
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
     let r = [0., 1., 2., 3., 4., 5., 6., 7.];
     let values = [1., 2., 3., 4., 5., 1., 0., 0.];
-    let grid = mandacaru_core::math::SpatialGrid::new(
+    let grid = mandacaru_math::SpatialGrid::new(
         [1, 1, 1],
         [0.; 3],
         [1., 0., 0., 0., 1., 0., 0., 0., 1.],
@@ -83,15 +79,14 @@ fn the_symmetric_wave_vectors_are_not_the_plain_box_on_an_fcc_grid() {
     let si = Silicon::load();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     {
-        let wave = mandacaru_core::math::reciprocal::symmetric_wavevectors(&ctx, &si.grid).unwrap();
+        let wave = mandacaru_math::reciprocal::symmetric_wavevectors(&ctx, &si.grid).unwrap();
         assert_eq!(wave.as_slice().len(), 3000);
         // The plain FFT box differs on this fcc grid.
-        let b = mandacaru_core::math::reciprocal::reciprocal_cell(&si.grid).unwrap();
+        let b = mandacaru_math::reciprocal::reciprocal_cell(&si.grid).unwrap();
         let plain: Vec<f64> = (0..3)
             .flat_map(|a| {
                 let b = &b;
-                (0..1000)
-                    .map(move |at| mandacaru_core::math::reciprocal::box_vector(b, [10; 3], at)[a])
+                (0..1000).map(move |at| mandacaru_math::reciprocal::box_vector(b, [10; 3], at)[a])
             })
             .collect();
         let control = relative(&plain, wave.as_slice());

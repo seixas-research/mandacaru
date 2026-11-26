@@ -4,13 +4,16 @@
 
 pub mod items;
 
-use mandacaru_core::models::atom::Atom;
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::generate::recipe::Recipe;
-use mandacaru_core::paw::generate::reference::solve_reference;
-use mandacaru_core::paw::generate::search::{plan, radii_of, search_with_atom, Mode, Options};
-use mandacaru_core::paw::generate::{generate_with_atom, Generated};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_models::atom::Atom;
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::generate::recipe::Recipe;
+use mandacaru_paw::generate::reference::solve_reference;
+use mandacaru_paw::{generate::generate_with_atom, generate::Generated};
+use mandacaru_paw::{
+    generate::search::plan, generate::search::radii_of, generate::search::search_with_atom,
+    generate::search::Mode, generate::search::Options,
+};
 
 /// The light Dirac datasets (Na and Si through 16,500 and 12,000 points, Fe), named
 /// `<set>_<element>`.

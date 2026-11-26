@@ -1,7 +1,7 @@
-//! Bindings of unit conversion (`mandacaru_core::units::to_user`) and of the values the run log
-//! and the ASE results derive (`mandacaru_core::derived`). Python formats what these return.
+//! Bindings of unit conversion (`mandacaru_math::units::to_user`) and of the values the run log
+//! and the ASE results derive (`mandacaru_math::derived`). Python formats what these return.
 use crate::arrays::error;
-use mandacaru_core::{derived, units};
+use mandacaru_math::{derived, units};
 use numpy::{
     IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn,
     PyUntypedArrayMethods,
@@ -34,7 +34,7 @@ pub fn to_user_units<'py>(
     }
     if let Ok(complex) = values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex64>>() {
         if plus.is_some() || total {
-            return Err(error(mandacaru_core::Error::Invalid(
+            return Err(error(mandacaru_math::Error::Invalid(
                 "a complex array converts without plus or total".into(),
             )));
         }
@@ -118,7 +118,7 @@ pub fn force_summary<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let array = forces.as_array();
     if array.ncols() != 3 {
-        return Err(error(mandacaru_core::Error::Invalid(
+        return Err(error(mandacaru_math::Error::Invalid(
             "forces must be (atoms, 3)".into(),
         )));
     }
@@ -177,7 +177,7 @@ fn convert_any<'py>(
     values: &Bound<'py, PyAny>,
     conversion: units::EnergyConversion,
 ) -> PyResult<Bound<'py, PyAny>> {
-    use mandacaru_core::quantum::C64;
+    use mandacaru_math::C64;
     if let Ok(value) = values.extract::<f64>() {
         return Ok(conversion.apply(value).into_pyobject(py)?.into_any());
     }
@@ -356,7 +356,7 @@ pub fn displaced<'py>(
     let n = rows.len();
     let out = derived::displaced(rows, index, axis, sign, step).map_err(error)?;
     let flat: Vec<f64> = out.into_iter().flatten().collect();
-    Ok(flat.into_pyarray(py).reshape([n, 3])?)
+    flat.into_pyarray(py).reshape([n, 3])
 }
 
 /// `a / b` (`derived::ratio`).
@@ -383,16 +383,10 @@ pub fn grid_coordinates<'py>(
     step: [[f64; 3]; 3],
     shape: [usize; 3],
 ) -> PyResult<Bound<'py, numpy::PyArray4<f64>>> {
-    Ok(derived::grid_coordinates(origin, step, shape)
+    derived::grid_coordinates(origin, step, shape)
         .into_pyarray(py)
-        .reshape([3, shape[0], shape[1], shape[2]])?)
+        .reshape([3, shape[0], shape[1], shape[2]])
 }
-/// The decimal digits a tolerance resolves (`derived::decimal_digits`).
-#[pyfunction]
-pub fn decimal_digits(atol: f64) -> PyResult<u32> {
-    derived::decimal_digits(atol).map_err(error)
-}
-
 /// `values` rounded to `decimals` places, ties to even (`derived::rounded`).
 #[pyfunction]
 pub fn rounded(values: Vec<f64>, decimals: i32) -> Vec<f64> {
@@ -444,8 +438,8 @@ pub fn max_abs(values: PyReadonlyArrayDyn<'_, f64>) -> f64 {
 #[pyfunction]
 pub fn array_minimum(values: PyReadonlyArrayDyn<'_, f64>) -> PyResult<f64> {
     let data: Vec<f64> = values.as_array().iter().copied().collect();
-    mandacaru_core::math::numpy_rules::minimum(&data).ok_or_else(|| {
-        error(mandacaru_core::Error::Invalid(
+    mandacaru_math::numpy_rules::minimum(&data).ok_or_else(|| {
+        error(mandacaru_math::Error::Invalid(
             "the minimum of no values".into(),
         ))
     })
@@ -455,8 +449,8 @@ pub fn array_minimum(values: PyReadonlyArrayDyn<'_, f64>) -> PyResult<f64> {
 #[pyfunction]
 pub fn array_argmax(values: PyReadonlyArrayDyn<'_, f64>) -> PyResult<usize> {
     let data: Vec<f64> = values.as_array().iter().copied().collect();
-    mandacaru_core::math::numpy_rules::argmax(&data).ok_or_else(|| {
-        error(mandacaru_core::Error::Invalid(
+    mandacaru_math::numpy_rules::argmax(&data).ok_or_else(|| {
+        error(mandacaru_math::Error::Invalid(
             "the argmax of no values".into(),
         ))
     })

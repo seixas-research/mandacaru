@@ -1,10 +1,11 @@
 //! The Fourier filter of a radial basis function: parity with the frozen numbers of
 //! the Python implementation it replaced, the transform identities, input
 //! validation and the memory bound (independent of the cutoff).
-use mandacaru_core::basis::filter::{
-    band_weight, filter, mask_at, window_at, Method, Options, MAX_L,
+use mandacaru_basis::{
+    filter::band_weight, filter::filter, filter::mask_at, filter::window_at, filter::Method,
+    filter::Options, filter::MAX_L,
 };
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1053,7 +1054,7 @@ fn the_windows_are_smooth_and_compact() {
     assert_eq!(mask_at(1.5, 1., 1.), 0.);
 }
 
-fn invalid(result: Result<(Vec<f64>, mandacaru_core::basis::filter::Report), Error>) -> String {
+fn invalid(result: Result<(Vec<f64>, mandacaru_basis::filter::Report), Error>) -> String {
     match result {
         Err(Error::Invalid(message)) => message,
         Err(other) => panic!("expected Invalid, got {other:?}"),

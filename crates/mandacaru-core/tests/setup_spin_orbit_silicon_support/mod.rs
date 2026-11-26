@@ -5,14 +5,10 @@
 #![allow(dead_code)]
 
 use crate::setup_shells_support::*;
-use mandacaru_core::{
-    periodic::setup::{
-        pulay::Matrix,
-        shells::{Shell, Shells},
-        spheres::Projector,
-        spin_orbit::{matrices, matrix_derivative, Block},
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    setup::pulay::Matrix, setup::shells::Shell, setup::shells::Shells, setup::spheres::Projector,
+    setup::spin_orbit::matrices, setup::spin_orbit::matrix_derivative, setup::spin_orbit::Block,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;
@@ -29,7 +25,7 @@ pub struct Silicon {
     pub shells: Shells,
     pub row_owner: Vec<usize>,
     pub projectors: Vec<Projector>,
-    pub couplings: BTreeMap<(usize, usize), mandacaru_core::models::spin_orbit::Coupling>,
+    pub couplings: BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>,
 }
 
 pub fn silicon() -> Silicon {

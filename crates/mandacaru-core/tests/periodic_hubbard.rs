@@ -11,15 +11,11 @@
 mod hubbard_support;
 
 use hubbard_support::{load, try_load, HARTREE_EV};
-use mandacaru_core::{
-    math::linalg::eigen,
-    periodic::{
-        hubbard::{Seed, Spec, MAX_SHELLS, MAX_SHELL_BYTES, MAX_TABLE_BYTES},
-        solver::{diagonalize, diagonalize_with},
-        Crystal, Options, PeriodicResult,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_periodic::{
+    hubbard::Seed, hubbard::Spec, hubbard::MAX_SHELLS, hubbard::MAX_SHELL_BYTES,
+    hubbard::MAX_TABLE_BYTES, solver::diagonalize, solver::diagonalize_with, Crystal, Options,
+    PeriodicResult,
 };
 use nalgebra::DMatrix;
 use serde_json::Value;
@@ -131,7 +127,10 @@ fn the_afm_nickel_pair_has_mirror_shells_and_a_positive_e_u_that_raises_the_ener
         // A moment on each site, opposite in sign.
         let moment = trace(report.occupation(0, 0)) - trace(report.occupation(1, 0));
         assert!(moment.abs() > 0.1, "U = {u}: moment {moment}");
-        println!("U = {u}: E {e:.9} eV, E_U {e_u:.9} eV, gap {:.6} eV", gap_ev(&r));
+        println!(
+            "U = {u}: E {e:.9} eV, E_U {e_u:.9} eV, gap {:.6} eV",
+            gap_ev(&r)
+        );
         energies.push((u, e, e_u));
     }
     // E_U is zero at U = 0 and positive after, and the energy rises with U.
@@ -466,9 +465,7 @@ fn an_explicit_seed_selects_between_the_orbital_patterns_of_a_ni_atom() {
     println!("Ni atom U = 3: holes on m = -1, +1: {lowest:.9} eV, holes on m = -2, +2: {broken:.9} eV ({:.3} eV higher)", broken - lowest);
     for s in [&spectrum, &other] {
         assert!(s[0].abs() < 1e-6 && s[1].abs() < 1e-6);
-        assert!(s[2..]
-            .iter()
-            .all(|x| (0.8..1.).contains(x)));
+        assert!(s[2..].iter().all(|x| (0.8..1.).contains(x)));
     }
     assert!(
         broken - lowest > 0.05,
@@ -571,7 +568,7 @@ fn the_shell_table_is_bounded_by_the_documented_size() {
             count * 56,
             2,
             false,
-            mandacaru_core::math::storage::Precision::Float64,
+            mandacaru_math::storage::Precision::Float64,
         )
     };
     let spec = parse(MAX_SHELLS).unwrap().unwrap();
@@ -579,9 +576,9 @@ fn the_shell_table_is_bounded_by_the_documented_size() {
     // The widest shell is the one the bound is written for.
     assert_eq!(spec.table_bytes(), MAX_TABLE_BYTES);
     assert_eq!(spec.table_bytes() / MAX_SHELLS, MAX_SHELL_BYTES);
-    assert!(MAX_TABLE_BYTES < 16 << 20, "{MAX_TABLE_BYTES}");
+    const { assert!(MAX_TABLE_BYTES < 16 << 20) };
     // One shell more raises, with its own message.
-    let message = parse(MAX_SHELLS + 1).err().expect("must raise").to_string();
+    let message = parse(MAX_SHELLS + 1).expect_err("must raise").to_string();
     assert!(message.contains("at most 4096"), "{message}");
 }
 
@@ -612,7 +609,7 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
             "{case}: a full mesh must carry no symmetry table"
         );
     }
-    let error = |r: mandacaru_core::Result<Crystal>| r.err().expect("must raise").to_string();
+    let error = |r: mandacaru_math::Result<Crystal>| r.err().expect("must raise").to_string();
     // float32 samples
     let message = error(try_load(&ctx, "cuh_7", |m| {
         m["precision"] = "float32".into()
@@ -649,12 +646,12 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
     let cuh = load(&ctx, "cuh_7");
     let (projectors, spec) = (cuh.p, cuh.hubbard.unwrap().to_json());
     let parse = |raw: &Value, spinor| {
-        mandacaru_core::periodic::hubbard::Spec::parse(
+        mandacaru_periodic::hubbard::Spec::parse(
             raw,
             projectors,
             1,
             spinor,
-            mandacaru_core::math::storage::Precision::Float64,
+            mandacaru_math::storage::Precision::Float64,
         )
     };
     assert!(parse(&spec, false).unwrap().is_some());
@@ -668,8 +665,7 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
     let potential = vec![0.; c.grid.index.points()];
     let moments = vec![C64::default(); c.channels];
     let message = diagonalize(&c, &c.points[0], &potential, &moments, None)
-        .err()
-        .expect("must raise")
+        .expect_err("must raise")
         .to_string();
     assert!(message.contains("diagonalize_with"), "{message}");
     assert!(try_load(&ctx, "cuh_7", |_| {}).is_ok());

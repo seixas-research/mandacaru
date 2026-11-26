@@ -17,280 +17,21 @@ from .integrations.ase_properties import ASEProperties
 from . import _native, hubbard, spinor_pool
 from .resources import CalculationResources, parse_parallelization
 from .results import CalculationResult
-from .specifications import (
-    METHODS,
-    FUNCTIONALS,
-    MAPPINGS,
-    basis_specification,
-)
+from .specifications import METHODS, basis_specification
 from .structure import geometry_value
 from .units import convert_energy, to_bohr
 
 DEFAULT_METHOD = "adapt-vqe"
-#: The ADAPT operator pools the native solver builds (``_native.pool_kind``).
-OPERATOR_POOLS = ("fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit")
-#: The circuit templates of ``method="vqe"`` (``ansatz=``).
-ANSATZ_NAMES = ("uccsd", "hva")
-#: The ``two_body=`` factorization methods (the integrals are always Cholesky factors).
-TWO_BODY_METHODS = ("cholesky",)
-#: The default stopping threshold of the Cholesky factorization, in eV (defined once, in Rust).
-DEFAULT_TWO_BODY_TOLERANCE_EV = _native.DEFAULT_CHOLESKY_TOLERANCE_EV
-#: Methods that difference the energy at tiny steps: refused on a measured energy.
-NOISE_INTOLERANT = ("SLSQP", "BFGS", "L-BFGS", "CG")
+#: The ADAPT operator pools, the ``ansatz=`` templates and the ``two_body=`` methods
+#: (the engine's tables, ``mandacaru_engine::request``).
+OPERATOR_POOLS = tuple(_native.OPERATOR_POOLS)
+ANSATZ_NAMES = tuple(_native.ANSATZ_NAMES)
+TWO_BODY_METHODS = tuple(_native.TWO_BODY_METHODS)
 STABLE_METHODS = tuple(METHODS)
 
-_SEARCH_METHODS = tuple(name for name, cap in METHODS.items() if cap.solver == "search")
-#: Options that act only for some methods, and the methods they act for. A value
-#: other than the default on any other method raises: nothing is silently ignored.
-#: ``spin``/``unrestricted`` also suit ``uhf``, which is unrestricted by definition.
-#: ``mapping`` and ``active_space`` are not listed: the classical methods use them
-#: to export their Hamiltonian as a quantum problem.
-_METHOD_SCOPED_OPTIONS = {
-    **dict.fromkeys((
-        "seed", "min_length", "max_length", "move_weights", "temperature", "length_penalty",
-        "warm_start", "replace_start", "proposal_temperature", "proposal", "replicas",
-        "replica_spacing", "early_reject", "screen_hamiltonian_terms", "strip_zero_operators",
-        "carry_hessian",
-    ), _SEARCH_METHODS),
-    **dict.fromkeys((
-        "xc", "vdw", "smearing", "periodic_scf_options", "eigensolver", "hubbard_u",
-        "exxdiv_treatment", "gygi_baldereschi",
-    ), ("dft",)),
-    "excited_state": ("dft", "rhf", "uhf"),
-    "taper": tuple(name for name, cap in METHODS.items() if cap.solver in ("vqe", "adapt")),
-    "measurement_scheme": tuple(name for name, cap in METHODS.items() if cap.objective == "single" and cap.solver in ("vqe", "adapt")),
-    "quenching": tuple(name for name, cap in METHODS.items() if cap.objective == "single" and cap.solver in ("vqe", "adapt")),
-    "checkpoint_every": tuple(name for name, cap in METHODS.items() if cap.objective == "single" and cap.solver in ("vqe", "adapt")),
-    **dict.fromkeys(("tetris", "prune"), tuple(name for name, cap in METHODS.items() if cap.objective == "single" and cap.solver == "adapt")),
-    "kpts": tuple(name for name, cap in METHODS.items() if cap.periodic),
-    "crystal_orbitals": tuple(name for name, cap in METHODS.items() if cap.quantum and cap.periodic),
-    **dict.fromkeys(("spin", "unrestricted"), ("dft", "uhf")),
-    "pool": tuple(name for name, capability in METHODS.items() if capability.quantum),
-}
-
-
-def _refuse_inapplicable(method, arguments):
-    """Raise for an option given a non-default value that ``method`` would ignore."""
-    import inspect
-
-    parameters = inspect.signature(Mandacaru.__init__).parameters
-    refused = []
-    for name, methods in _METHOD_SCOPED_OPTIONS.items():
-        if method in methods:
-            continue
-        value, default = arguments[name], parameters[name].default
-        try:
-            changed = bool(value is not default and value != default)
-        except (TypeError, ValueError):
-            changed = True
-        if changed:
-            refused.append(f"{name} (for {', '.join(methods)})")
-    if refused:
-        raise ValueError(
-            f"method={method!r} does not use: {'; '.join(refused)}; "
-            "remove the option or choose a method it applies to"
-        )
-
-
-def _refuse_unavailable_levels(layout, method, xc):
-    """Raise for a ``parallelization`` level the calculation does not have.
-
-    ``kpts`` and ``bands`` distribute the k-point tasks and the occupied states of a crystal's
-    Kohn-Sham equations: a method other than ``"dft"`` has neither (a molecule is refused at
-    ``run()``, when the structure is known). ``bands`` groups the occupied states of a crystal's
-    exact exchange, so it needs a hybrid functional.
-    """
-    for level in ("kpts", "bands"):
-        if layout[level] > 1 and method != "dft":
-            raise ValueError(
-                f"parallelization {level}={layout[level]} applies to method='dft' on a "
-                f"crystal; method={method!r} takes parallelization={{'threads': N}}"
-            )
-    if layout["bands"] > 1 and xc != "hse06":
-        raise ValueError(
-            f"parallelization bands={layout['bands']} groups the occupied states of the "
-            f"exact exchange, which only a hybrid functional (xc='hse06') has; "
-            f"xc={'lda' if xc is None else xc!r} has none"
-        )
-
-
-_EXXDIV_TREATMENTS = ("none", "gygi-baldereschi")
-
-
-def _exchange_divergence(exxdiv_treatment, gygi_baldereschi, periodic_scf_options):
-    """The canonical divergence treatment of the exact exchange.
-
-    ``exxdiv_treatment`` is ``None`` (left out), ``"none"`` or
-    ``"gygi-baldereschi"``; ``gygi_baldereschi=True`` is the one shorthand for
-    the second. Any other spelling, a non-boolean flag, a flag that contradicts
-    an explicit ``exxdiv_treatment`` and the old route through
-    ``periodic_scf_options`` raise.
-    """
-    for key in ("exxdiv_treatment", "gygi_baldereschi"):
-        if key in (periodic_scf_options or {}):
-            raise ValueError(
-                f"{key} is a Mandacaru option, not a periodic_scf_options key; "
-                f"pass Mandacaru({key}=...)"
-            )
-    if exxdiv_treatment is not None and exxdiv_treatment not in _EXXDIV_TREATMENTS:
-        raise ValueError(
-            f"unknown exxdiv_treatment {exxdiv_treatment!r}; "
-            "use 'none' or 'gygi-baldereschi'"
-        )
-    if gygi_baldereschi is not None and not isinstance(gygi_baldereschi, bool):
-        raise TypeError("gygi_baldereschi must be True, False or None")
-    if gygi_baldereschi is None:
-        return "none" if exxdiv_treatment is None else exxdiv_treatment
-    wanted = "gygi-baldereschi" if gygi_baldereschi else "none"
-    if exxdiv_treatment is not None and exxdiv_treatment != wanted:
-        raise ValueError(
-            f"gygi_baldereschi={gygi_baldereschi} contradicts "
-            f"exxdiv_treatment={exxdiv_treatment!r}; give one of them"
-        )
-    return wanted
-
-
-def _refuse_exchange_divergence_without_hybrid(treatment, functional, periodic):
-    """Raise for a divergence treatment that no exact exchange would use."""
-    if treatment == "none":
-        return
-    if not periodic:
-        raise ValueError(
-            f"exxdiv_treatment={treatment!r} treats the divergence of a periodic "
-            "exact exchange; a molecule has none, so leave the option out"
-        )
-    if functional != "hse06":
-        raise ValueError(
-            f"exxdiv_treatment={treatment!r} applies to a hybrid functional "
-            f"(xc='hse06'), not to xc={functional!r}"
-        )
-
-
 def _normalize_vdw_xc(xc, vdw):
-    """Validate and canonicalize `(xc, vdw)` calculation options."""
-    if xc is not None and not isinstance(xc, str):
-        raise TypeError(f"xc must be a string or None, not {type(xc).__name__}")
-    vdw_norm = None
-    if vdw is not None:
-        if not isinstance(vdw, (str, bool)):
-            raise TypeError("vdw must be a string, boolean, or None")
-        if isinstance(vdw, bool):
-            vdw_norm = "rvv10" if vdw else None
-        else:
-            vdw_norm = vdw.strip().lower()
-        if vdw_norm == "rvv10":
-            base_xc = "pbe" if xc is None else xc.strip().lower()
-            if not base_xc.endswith("+rvv10"):
-                if base_xc not in ("pbe", "r2scan"):
-                    raise ValueError(
-                        f"vdw='rvv10' can only be combined with 'pbe' or 'r2scan', not {xc!r}")
-                xc = f"{base_xc}+rvv10"
-        elif vdw_norm == "ts":
-            if ("lda" if xc is None else xc.strip().lower()).endswith("+rvv10"):
-                raise ValueError("cannot combine vdw='ts' with an rvv10 functional")
-        elif vdw_norm is not None:
-            raise ValueError(f"unknown vdw choice {vdw!r}; supported vdw options are 'rvv10' and 'ts'")
-    elif xc is not None and xc.strip().lower().endswith("+rvv10"):
-        vdw_norm = "rvv10"
-    if xc is not None and xc not in FUNCTIONALS:
-        raise ValueError(f"expected a canonical XC name in {FUNCTIONALS}")
-    return xc, vdw_norm
-
-
-def _parse_two_body(two_body):
-    """Parse `(representation, trunc_ev, trunc_ha, tolerance_ev, cholesky_tol)` from `two_body`."""
-    tolerance_ev, two_body_rep, trunc_ev, trunc_ha = DEFAULT_TWO_BODY_TOLERANCE_EV, "dense", None, None
-    if two_body is not None:
-        spec = {"method": two_body} if isinstance(two_body, str) else dict(two_body)
-        if set(spec) - {"method", "tolerance", "representation", "truncation"} or spec.get("method", "cholesky") not in TWO_BODY_METHODS:
-            raise ValueError(
-                "two_body accepts Cholesky factors with their tolerance, and a "
-                "representation ('dense' or 'double-factorized') with its truncation")
-        trunc_ev = spec.get("truncation")
-        if trunc_ev is not None and (isinstance(trunc_ev, bool) or not isinstance(trunc_ev, (int, float))):
-            raise ValueError("two_body truncation must be an energy in eV")
-        trunc_ha = None if trunc_ev is None else _native.energy_to_hartree(float(trunc_ev), "eV")
-        two_body_rep = _native.two_body_representation(spec.get("representation", "dense"), trunc_ha)
-        trunc_ev = None if trunc_ev is None else float(trunc_ev)
-        tolerance_ev = spec.get("tolerance", tolerance_ev)
-        if isinstance(tolerance_ev, bool) or not isinstance(tolerance_ev, (int, float)) or not np.isfinite(tolerance_ev) or tolerance_ev <= 0:
-            raise ValueError("two_body tolerance must be a finite positive energy in eV")
-    return two_body_rep, trunc_ev, trunc_ha, float(tolerance_ev), _native.energy_to_hartree(float(tolerance_ev), "eV")
-
-
-def _resolve_optimizer(optimizer, precision, capabilities, execute_circuits, shots, convergence, method):
-    """Build and validate native optimizer configuration."""
-    keys = {"method", "maxiter", "maxfev", "tol", "track_best"}
-    if isinstance(optimizer, str):
-        requested = {"method": optimizer}
-    elif hasattr(optimizer, "method") and not isinstance(optimizer, dict):
-        raw = {"method": optimizer.method, "maxiter": optimizer.maxiter, "tol": optimizer.tol,
-               **getattr(optimizer, "options", {})}
-        requested = {k: v for k, v in raw.items() if k in keys and v is not None}
-    else:
-        requested = dict(optimizer or {})
-    float32_state = precision == "float32" and capabilities.quantum and not execute_circuits
-    if shots > 0 and requested.get("method", "SPSA") == "SPSA":
-        defaults = {"method": "SPSA", "maxiter": 100, "tol": None, "track_best": False}
-    else:
-        defaults = {"method": "SLSQP", "maxiter": 2000,
-                    "tol": _native.FLOAT32_ENERGY_FLOOR_HA if float32_state else 1e-12}
-    config = {**defaults, **requested}
-    if config["method"] not in _native.OPTIMIZERS:
-        raise ValueError(f"expected a native optimizer in {tuple(_native.OPTIMIZERS)}")
-    unknown = sorted(set(config) - keys)
-    if unknown:
-        raise ValueError(f"unknown optimizer option(s) {unknown}; optimizer options are method, maxiter, maxfev, tol and track_best")
-    if shots > 0 and config["method"] in NOISE_INTOLERANT:
-        raise ValueError(
-            f"optimizer {config['method']!r} differences the energy at tiny steps, which turns "
-            "shot noise into gradient noise; with shots > 0 use 'SPSA' (the default) or 'COBYLA'")
-    if set(convergence) - {"gradient", "energy"}:
-        raise ValueError("convergence options are gradient and energy")
-    if float32_state:
-        _check_float32_floors(
-            config["method"], config.get("tol"), convergence, adapt=method.endswith("adapt-vqe"))
-    return config
-
-
-def _check_float32_floors(method, tolerance, convergence, *, adapt):
-    """Raise for a setting a complex64 state cannot resolve, naming the floor.
-
-    The floors are Rust constants (``FLOAT32_ENERGY_FLOOR_HA`` and
-    ``FLOAT32_GRADIENT_FLOOR``); the solver checks them again as defense in depth.
-    ``convergence["energy"]`` is in eV like every convergence energy of the
-    calculator; the optimizer ``tol`` is in Hartree.
-    """
-    energy_floor = _native.FLOAT32_ENERGY_FLOOR_HA
-    gradient_floor = _native.FLOAT32_GRADIENT_FLOOR
-    if tolerance is None and method != "SPSA":
-        raise ValueError(
-            "optimizer tol=None resolves to the solver default, which is below the "
-            f"float32 energy floor {energy_floor:g} Ha of the complex64 state; give "
-            "a tol at or above the floor or use precision='float64'"
-        )
-    if tolerance is not None and tolerance < energy_floor:
-        raise ValueError(
-            f"optimizer tol {tolerance:g} Ha is below the float32 energy floor "
-            f"{energy_floor:g} Ha of the complex64 state; raise it or use "
-            "precision='float64'"
-        )
-    if not adapt:
-        return
-    energy = convergence.get("energy")
-    if energy is not None and _native.energy_to_hartree(float(energy), "eV") < energy_floor:
-        raise ValueError(
-            f"convergence['energy'] {energy:g} eV is below the float32 energy floor "
-            f"{energy_floor:g} Ha ({_native.energy_from_hartree(float(energy_floor), 'eV'):g} eV) of the "
-            "complex64 state; raise it or use precision='float64'"
-        )
-    gradient = convergence.get("gradient")
-    if gradient is not None and gradient < gradient_floor:
-        raise ValueError(
-            f"convergence['gradient'] {gradient:g} Ha/rad is below the float32 gradient "
-            f"floor {gradient_floor:g} Ha/rad of the complex64 state; raise it or use "
-            "precision='float64'"
-        )
+    """Validate and canonicalize `(xc, vdw)` calculation options (`models::method::Method`, Rust)."""
+    return _native.parse_method(xc, vdw)
 
 
 def _close_log_at_exit(reference):
@@ -298,17 +39,6 @@ def _close_log_at_exit(reference):
     calculator = reference()
     if calculator is not None:
         calculator._write_summary_at_exit()
-
-
-def resolve_method(name):
-    if isinstance(name, str) and name.startswith("bloch-") and name[6:] in METHODS:
-        raise ValueError(
-            f"{name!r} is not a method name: use method={name[6:]!r}, which solves a crystal "
-            "(any periodic axis in atoms.pbc) as the Born-von Karman supercell of kpts"
-        )
-    if name not in METHODS:
-        raise ValueError(f"unsupported native method {name!r}; available: {', '.join(METHODS)}")
-    return name, METHODS[name]
 
 
 class Mandacaru(ASEProperties, Calculator):
@@ -1362,8 +1092,14 @@ class Mandacaru(ASEProperties, Calculator):
         # calculation at displaced geometries (integrations/bloch.py::finite_difference_forces).
         opts = {name: value for name, value in locals().items() if name not in ("self", "__class__")}
         self._constructor_options = opts
-        self._method, self._capabilities = resolve_method(method)
-        _refuse_inapplicable(method, opts)
+        # The engine's request: the method resolved, the options it would ignore refused.
+        import inspect
+
+        self._request = _native.Request(opts, {
+            name: p.default for name, p in inspect.signature(Mandacaru.__init__).parameters.items()
+            if p.default is not inspect.Parameter.empty})
+        self._method = self._request.method
+        self._capabilities = METHODS[self._method]
         self._init_execution_controls(opts)
         xc_norm, vdw_norm = _normalize_vdw_xc(xc, vdw)
         self._init_ansatz_controls(opts)
@@ -1372,60 +1108,12 @@ class Mandacaru(ASEProperties, Calculator):
         self._init_runtime_and_periodic(opts)
 
     def _init_execution_controls(self, opts):
-        precision, gradient = opts["precision"], opts["gradient"]
-        if precision not in ("float32", "float64"):
-            raise ValueError("precision must be 'float32' or 'float64'")
-        self._precision = precision
-        if gradient != "analytic":
-            raise ValueError("the native state-vector solver uses analytic gradients")
-        self._quenching, self._tetris, self._prune = opts["quenching"], opts["tetris"], opts["prune"]
-        for key in (
-            "quenching", "tetris", "prune", "spin", "unrestricted", "trotter",
-            "include_singles", "sparse", "atomic_units", "trace", "symmetry",
-        ):
-            if type(opts[key]) is not bool:
-                raise TypeError("boolean calculation controls require booleans")
-        if opts["profile"] is not None and type(opts["profile"]) is not bool:
-            raise TypeError("profile must be True, False or None")
-        execute_circuits = opts["execute_circuits"]
-        if execute_circuits is not None and type(execute_circuits) is not bool:
-            raise TypeError("execute_circuits must be a boolean or None")
-        backend_provider, device, shots = opts["backend_provider"], opts["device"], opts["shots"]
-        if not self._capabilities.quantum:
-            requested = [name for name, given in (
-                ("shots", shots > 0), ("execute_circuits", execute_circuits is True),
-                ("backend_provider", backend_provider is not None), ("device", device != "AER_simulator"),
-                ("backend_options", opts["backend_options"] is not None), ("measurement_budget", opts["measurement_budget"] is not None),
-            ) if given]
-            if requested:
-                raise ValueError(
-                    f"{', '.join(requested)} apply to quantum methods: method={opts['method']!r} "
-                    "is a classical mean-field calculation with no quantum state to measure"
-                )
-        if execute_circuits is None:
-            # Naming a non-Qiskit provider is a request to use it; the Qiskit
-            # default keeps the fast state-vector numerics unless asked.
-            from .backends.providers import normalize_provider
+        from .backends.providers import normalize_provider
 
-            execute_circuits = (
-                backend_provider is not None
-                and normalize_provider(backend_provider) != "qiskit"
-            )
-        self._execute_circuits = execute_circuits or shots > 0 or device != "AER_simulator"
-        if precision == "float32" and self._capabilities.quantum:
-            supplied = [name for name, given in (
-                ("hamiltonian", opts["hamiltonian"] is not None),
-                ("load_hamiltonian", opts["load_hamiltonian"] is not None),
-                ("native_model", opts["native_model"] is not None),
-            ) if given]
-            if supplied and self._execute_circuits:
-                raise ValueError(
-                    f"precision='float32' acts on the sampled orbitals and the state "
-                    f"vector; {', '.join(supplied)} on a circuit device (shots > 0, a "
-                    "hardware device or execute_circuits=True) builds neither, so it "
-                    "has nothing to store in float32: use precision='float64'"
-                )
-        self._device, self._shots = device, shots
+        self._execute_circuits = self._request.execution(opts, normalize_provider)
+        self._precision = opts["precision"]
+        self._quenching, self._tetris, self._prune = opts["quenching"], opts["tetris"], opts["prune"]
+        self._device, self._shots = opts["device"], opts["shots"]
         from .integrations.transfer import configure as configure_transfer
 
         configure_transfer(
@@ -1436,50 +1124,16 @@ class Mandacaru(ASEProperties, Calculator):
         self._profile = opts["profile"]
 
     def _init_ansatz_controls(self, opts):
-        mapping, pool, ansatz = opts["mapping"], opts["pool"], opts["ansatz"]
-        if mapping is not None and mapping not in MAPPINGS:
-            raise ValueError(f"expected a canonical mapping in {MAPPINGS}")
-        if pool is None:
-            # The one owner of the default: ``METHODS[method].default_pool`` (``None`` for a
-            # classical method, which has no pool and refuses an explicit one above).
-            pool = self._capabilities.default_pool
-        elif pool not in OPERATOR_POOLS:
-            raise ValueError("unknown native operator pool")
-        ansatz_spec = {"name": ansatz} if isinstance(ansatz, str) else dict(ansatz)
-        if ansatz_spec.get("name") not in ANSATZ_NAMES:
-            raise ValueError("native variational ansätze are uccsd and hva")
-        self._hva = None
-        if ansatz_spec["name"] == "hva":
-            if opts["method"] != "vqe" or pool != "fermionic":
-                raise ValueError("HVA uses fixed VQE Hamiltonian groups")
-            if set(ansatz_spec) - {"name", "layers", "evolution", "order", "steps", "seed_angle"}:
-                raise ValueError("unknown HVA option")
-            self._hva = {k: v for k, v in ansatz_spec.items() if k != "name"}
-            if self._hva.get("layers", 2) == 1:
-                warnings.warn(
-                    "ansatz='hva' with layers=1 cannot lower the Hartree-Fock energy: each "
-                    "Hamiltonian group acts on the real reference with an imaginary relative "
-                    "amplitude, so the energy has no first-order term. The result is exactly "
-                    "the Hartree-Fock energy; use layers >= 2.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-        elif len(ansatz_spec) != 1:
-            raise ValueError("uccsd accepts only its name")
-        self._pool, self._given = pool, (opts["pool"], opts["sector"])
-        if opts["sector"] is not None and type(opts["sector"]) is not bool:
-            raise TypeError("sector must be True, False or None for automatic selection")
-        project_translation = opts["project_translation"]
-        if type(project_translation) is not bool and project_translation != "auto":
-            raise ValueError("project_translation must be True, False or 'auto'")
-        self._project_translation = project_translation
+        self._pool, self._hva = self._request.ansatz(
+            opts["mapping"], opts["pool"], opts["ansatz"], opts["sector"],
+            opts["project_translation"],
+        )
+        self._given = (opts["pool"], opts["sector"])
+        self._project_translation = opts["project_translation"]
 
     def _init_resources_and_basis(self, opts, xc, vdw_norm):
-        grid_spacing, charge = opts["grid_spacing"], opts["charge"]
-        if not np.isfinite(grid_spacing) or grid_spacing <= 0:
-            raise ValueError("grid_spacing must be positive and finite")
-        if type(charge) is not int:
-            raise TypeError("charge must be an integer")
+        grid_spacing = _native.Request.grid_spacing(opts["grid_spacing"])
+        charge = _native.Request.charge(opts["charge"])
         native_model, parallelization = opts["native_model"], opts["parallelization"]
         if native_model is not None and (opts["resources"] or parallelization is not None):
             raise ValueError(
@@ -1488,7 +1142,7 @@ class Mandacaru(ASEProperties, Calculator):
             )
         layout = parse_parallelization(parallelization)
         if layout is not None:
-            _refuse_unavailable_levels(layout, self._method, xc)
+            self._request.unavailable_levels(layout["kpts"], layout["bands"], xc)
         self.resources = CalculationResources(
             parallelization=parallelization,
             resources=opts["resources"],
@@ -1541,12 +1195,12 @@ class Mandacaru(ASEProperties, Calculator):
         )
         self._mapping = opts["mapping"] or "jordan_wigner"
         self._active_spec = opts["active_space"]
-        self._grid_spacing = float(grid_spacing)
+        self._grid_spacing = grid_spacing
         self._explicit_grid, self._kinetic, self._loaded_two_body = opts["grid"], opts["kinetic"], None
         (
             self._two_body_representation, self._two_body_truncation_ev,
             self._two_body_truncation_ha, self._two_body_tolerance_ev, self._cholesky_tolerance,
-        ) = _parse_two_body(opts["two_body"])
+        ) = self._request.two_body(opts["two_body"])
         self._two_body_requested = opts["two_body"] is not None
         load_hamiltonian, load_crystal = opts["load_hamiltonian"], opts["load_crystal"]
         self._load_hamiltonian, self._save_hamiltonian = load_hamiltonian, opts["save_hamiltonian"]
@@ -1568,13 +1222,9 @@ class Mandacaru(ASEProperties, Calculator):
                 raise ValueError("a supplied Hamiltonian needs n_spatial_orbitals and num_particles")
 
     def _init_solver_controls(self, opts):
-        checkpoint, checkpoint_every = opts["checkpoint"], opts["checkpoint_every"]
-        self._checkpoint_path = checkpoint
-        if checkpoint_every is not None and (
-            type(checkpoint_every) is not int or checkpoint_every < 1 or checkpoint is None
-        ):
-            raise ValueError("checkpoint_every must be a positive integer, together with checkpoint=")
-        self._checkpoint_every = checkpoint_every
+        self._checkpoint_path = opts["checkpoint"]
+        self._checkpoint_every = _native.Request.checkpoint_every(
+            opts["checkpoint_every"], opts["checkpoint"])
         self._resume_path = opts["resume"]
         self._trotter = (
             opts["trotter"]
@@ -1602,16 +1252,7 @@ class Mandacaru(ASEProperties, Calculator):
             else opts["sector"]
         )
         self._sparse, self._max_growth = opts["sparse"], opts["max_iterations"]
-        num_states, weights = opts["num_states"], opts["weights"]
-        if type(num_states) is not int or num_states < 1:
-            raise ValueError("num_states must be a positive integer")
-        self._weights = (
-            _native.descending_weights(num_states)
-            if weights is None
-            else np.asarray(weights, dtype=float).copy()
-        )
-        if self._weights.shape != (num_states,) or not np.isfinite(self._weights).all() or np.any(self._weights <= 0):
-            raise ValueError("weights must contain one positive finite value per requested state")
+        self._weights = _native.Request.state_weights(opts["num_states"], opts["weights"])
         self._convergence = dict({"gradient": 1e-3, "energy": 1e-3} if opts["convergence"] is None else opts["convergence"])
         self._atomic_units = opts["atomic_units"]
         self._search = None
@@ -1634,9 +1275,9 @@ class Mandacaru(ASEProperties, Calculator):
         elif opts["max_steps"] is not None or opts["record"] is not None or opts["screen_insertions"] or opts["proposal_model"] is not None:
             raise ValueError("architecture-search controls require vasqa, valsqa, subspace-vasqa or subspace-valsqa")
         self.trace, self.txt = opts["trace"], opts["txt"]
-        self._optimizer = _resolve_optimizer(
-            opts["optimizer"], opts["precision"], self._capabilities,
-            self._execute_circuits, opts["shots"], self._convergence, opts["method"],
+        self._optimizer = self._request.optimizer(
+            opts["optimizer"], opts["precision"], self._execute_circuits, opts["shots"],
+            self._convergence,
         )
         if not self.capabilities.quantum and (
             opts["load_hamiltonian"] is not None or opts["native_model"] is not None or opts["hamiltonian"] is not None
@@ -1662,42 +1303,22 @@ class Mandacaru(ASEProperties, Calculator):
         self._exit_hook_armed = False
         load_crystal = opts["load_crystal"]
         self._load_crystal, self._save_crystal = load_crystal, opts["save_crystal"]
-        kpts = opts["kpts"]
-        self._kpts_spec = (
-            {"size": (1, 1, 1), "gamma": True}
-            if kpts is None
-            else dict(kpts)
-            if isinstance(kpts, dict)
-            else {"size": tuple(kpts), "gamma": False}
-        )
-        size = self._kpts_spec.get("size", (1, 1, 1))
-        if len(size) != 3 or any(type(n) is not int or n < 1 for n in size):
-            raise ValueError("kpts needs three positive integer mesh sizes")
-        crystal_orbitals = opts["crystal_orbitals"]
-        if crystal_orbitals not in ("k-space", "real-space"):
-            raise ValueError(
-                f"crystal_orbitals must be 'k-space' or 'real-space', got {crystal_orbitals!r}"
-            )
-        self._crystal_orbitals = crystal_orbitals
+        self._kpts_spec = _native.Request.kpts(opts["kpts"])
+        self._crystal_orbitals = _native.Request.crystal_orbitals(opts["crystal_orbitals"])
         periodic_scf_options = opts["periodic_scf_options"]
         self._periodic_options = dict(periodic_scf_options or {})
         # The occupations of a molecular Kohn-Sham run (``smearing=``); empty: Rust's default.
         self._molecular_smearing = {}
-        eigensolver = opts["eigensolver"]
+        eigensolver = _native.Request.eigensolver(opts["eigensolver"])
         if eigensolver is not None:
-            eigen_norm = str(eigensolver).strip().lower().replace("_", "-")
-            if eigen_norm not in ("direct", "davidson", "rmm-diis", "mixed"):
-                raise ValueError(
-                    f"unknown eigensolver {eigensolver!r}; supported options are 'direct', 'davidson', 'rmm-diis', 'mixed'"
-                )
-            self._periodic_options.setdefault("eigensolver", eigen_norm)
+            self._periodic_options.setdefault("eigensolver", eigensolver)
         self._periodic_options.setdefault("switch_tolerance", 0.01)
-        self._periodic_options["exxdiv_treatment"] = _exchange_divergence(
+        self._periodic_options["exxdiv_treatment"] = self._request.exchange_divergence(
             opts["exxdiv_treatment"], opts["gygi_baldereschi"], periodic_scf_options
         )
         if load_crystal is None and self._periodic_options["exxdiv_treatment"] != "none":
             # A crystal file owns its functional: it is checked when the file is read.
-            _refuse_exchange_divergence_without_hybrid(
+            _native.Request.refuse_divergence_without_hybrid(
                 self._periodic_options["exxdiv_treatment"], self._xc, periodic=True
             )
         self._periodic_symmetry = opts["symmetry"]
@@ -1721,19 +1342,9 @@ class Mandacaru(ASEProperties, Calculator):
         self._save_hamiltonian = opts["save_hamiltonian"]
         # The processor layout is the context's (`calc.context.parallelization`): not repeated here.
         self.options = {"memory_limit_bytes": self.context.memory_limit_bytes}
-        smearing = opts["smearing"]
+        smearing = _native.Request.smearing(opts["smearing"])
         if smearing is not None:
-            from numbers import Real
-
-            if isinstance(smearing, dict):
-                if set(smearing) - {"method", "width"}:
-                    raise ValueError("smearing accepts method and width")
-                sm_method, width = (smearing.get("method", "fermi-dirac"), smearing.get("width", 0.1))
-            else:
-                sm_method, width = (
-                    ("fermi-dirac", smearing) if isinstance(smearing, Real) else smearing
-                )
-            width_ha = _native.energy_to_hartree(float(width), "eV")
+            sm_method, width_ha = smearing
             self._periodic_options.update(smearing=sm_method, width_ha=width_ha)
             self._molecular_smearing = {"smearing": sm_method, "width": width_ha}
 
@@ -2425,7 +2036,7 @@ class Mandacaru(ASEProperties, Calculator):
         ):
             raise ValueError("xc disagrees with the crystal functional")
         self._xc = self.periodic_problem.functional
-        _refuse_exchange_divergence_without_hybrid(
+        _native.Request.refuse_divergence_without_hybrid(
             self._periodic_options["exxdiv_treatment"], self._xc, periodic=True
         )
         if self._save_crystal:
@@ -2594,7 +2205,7 @@ class Mandacaru(ASEProperties, Calculator):
                             "axis: use parallelization={'threads': N}"
                         )
                 hubbard.require_crystal(self._hubbard_u, value.pbc, method=self._method)
-                _refuse_exchange_divergence_without_hybrid(
+                _native.Request.refuse_divergence_without_hybrid(
                     self._periodic_options["exxdiv_treatment"], self._xc, periodic=False
                 )
                 reference = self._mean_field(value)

@@ -1,7 +1,5 @@
-use mandacaru_core::{
-    quantum::optimizer::{self, Method, Options},
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_quantum::{optimizer, optimizer::Method, optimizer::Options};
 
 #[test]
 fn quasi_newton_reaches_the_requested_gradient_accuracy_on_an_energy_plateau() {
@@ -113,7 +111,7 @@ fn gradient_and_simplex_methods_solve_a_nonseparable_rosenbrock_problem() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-fn shifted_quadratic(x: &[f64]) -> mandacaru_core::Result<(f64, Vec<f64>)> {
+fn shifted_quadratic(x: &[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)> {
     Ok((
         (x[0] - 0.7).powi(2) + 2. * (x[1] + 0.4).powi(2),
         vec![2. * (x[0] - 0.7), 4. * (x[1] + 0.4)],
@@ -391,7 +389,7 @@ fn convergence_needs_patience_calm_steps_a_finite_cost_and_works_without_paramet
 }
 
 /// `f = 0.5 x' A x + b' x` on three parameters, `A` coupled.
-fn coupled_quadratic(x: &[f64]) -> mandacaru_core::Result<(f64, Vec<f64>)> {
+fn coupled_quadratic(x: &[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)> {
     const A: [[f64; 3]; 3] = [[4., 1., 0.5], [1., 3., -0.4], [0.5, -0.4, 2.]];
     const B: [f64; 3] = [1., -2., 0.5];
     let gradient: Vec<f64> = (0..3)
@@ -533,9 +531,9 @@ fn bfgs_returns_its_inverse_hessian_and_restarts_from_it() {
 
 /// An objective whose gradient is computed only when the optimizer reads it, counting the reads.
 fn deferred<'p>(
-    objective: &'p impl Fn(&[f64]) -> mandacaru_core::Result<(f64, Vec<f64>)>,
+    objective: &'p impl Fn(&[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)>,
     reads: &'p std::cell::Cell<usize>,
-) -> impl FnMut(&[f64]) -> mandacaru_core::Result<optimizer::Probe<'p>> {
+) -> impl FnMut(&[f64]) -> mandacaru_math::Result<optimizer::Probe<'p>> {
     move |x| {
         let energy = objective(x)?.0;
         let point = x.to_vec();
@@ -546,7 +544,7 @@ fn deferred<'p>(
     }
 }
 
-fn rosenbrock(x: &[f64]) -> mandacaru_core::Result<(f64, Vec<f64>)> {
+fn rosenbrock(x: &[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)> {
     let residual = x[1] - x[0] * x[0];
     Ok((
         (1. - x[0]).powi(2) + 100. * residual.powi(2),
@@ -568,7 +566,7 @@ fn a_deferred_gradient_leaves_every_method_run_unchanged_and_is_read_only_where_
         };
         let cases: [(
             bool,
-            fn(&[f64]) -> mandacaru_core::Result<(f64, Vec<f64>)>,
+            fn(&[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)>,
             &[f64],
         ); 2] = [
             (true, rosenbrock, &[-1.2, 1.]),
@@ -627,7 +625,7 @@ fn a_deferred_gradient_leaves_every_method_run_unchanged_and_is_read_only_where_
 #[test]
 fn a_gradient_that_a_run_never_reads_is_never_checked_and_one_it_reads_is() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    let broken = |x: &[f64]| -> mandacaru_core::Result<optimizer::Probe<'static>> {
+    let broken = |x: &[f64]| -> mandacaru_math::Result<optimizer::Probe<'static>> {
         let energy = (x[0] - 0.7).powi(2);
         Ok(optimizer::Probe::deferred(energy, || Ok(vec![f64::NAN])))
     };

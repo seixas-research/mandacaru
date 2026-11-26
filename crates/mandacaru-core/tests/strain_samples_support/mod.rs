@@ -6,14 +6,10 @@
 #![allow(dead_code)]
 
 use crate::setup_pulay_support::*;
-use mandacaru_core::{
-    math::SpatialGrid,
-    periodic::setup::{
-        pulay::{Matrix, Mesh},
-        shells::{DenseRows, Sampling, Shell, Shells},
-        spheres::Projector,
-    },
-    Context,
+use mandacaru_math::{Context, SpatialGrid};
+use mandacaru_periodic::{
+    setup::pulay::Matrix, setup::pulay::Mesh, setup::shells::DenseRows, setup::shells::Sampling,
+    setup::shells::Shell, setup::shells::Shells, setup::spheres::Projector,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;

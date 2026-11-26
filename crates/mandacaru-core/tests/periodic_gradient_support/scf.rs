@@ -2,14 +2,8 @@
 //! and the fixed point of the damped iteration `x -> f(x)` for `x = (n_shell, r, q)`.
 use super::{c, d_eps, eps, shell_weights, shells, Prepared, ORBITALS};
 use crate::hubbard_gradient_support::{Matrix, NP};
-use mandacaru_core::{
-    math::linalg::eigen,
-    periodic::{
-        gradient::{Bands, State},
-        hubbard_gradient::operator,
-    },
-    quantum::C64,
-};
+use mandacaru_math::{linalg::eigen, C64};
+use mandacaru_periodic::{gradient::Bands, gradient::State, hubbard_gradient::operator};
 use nalgebra::linalg::Cholesky;
 
 pub const TOLERANCE: f64 = 1e-14;

@@ -1,10 +1,8 @@
 //! A complete geometry -> integrals -> RHF -> VQE calculation without Python.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{MolecularIntegrals, ScfOptions},
-    quantum::SolveOptions,
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::SolveOptions;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = Context::new(Some(1), 512 * 1024 * 1024)?;
     let geometry = Geometry::new(

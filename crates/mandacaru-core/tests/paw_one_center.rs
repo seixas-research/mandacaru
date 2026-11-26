@@ -2,8 +2,10 @@
 //! matches value, slope and curvature at the cutoff and the fit is exact on a polynomial, and a
 //! hydrogenic core density integrates to its occupancy.
 
-use mandacaru_core::math::radial::local_derivatives;
-use mandacaru_core::paw::generate::core::{core_density, pseudize_density, CoreShell};
+use mandacaru_math::radial::local_derivatives;
+use mandacaru_paw::{
+    generate::core::core_density, generate::core::pseudize_density, generate::core::CoreShell,
+};
 use std::f64::consts::PI;
 
 #[test]
@@ -86,7 +88,7 @@ fn a_hydrogenic_core_density_integrates_to_its_occupancy() {
         .zip(&density)
         .map(|(x, rho)| 4. * PI * x * x * rho)
         .collect::<Vec<_>>();
-    let electrons = mandacaru_core::math::radial::integrate(&r, &shell).unwrap();
+    let electrons = mandacaru_math::radial::integrate(&r, &shell).unwrap();
     // The trapezoid rule leaves out the first interval, 1.7e-6 electrons here.
     assert!((electrons - 2.).abs() < 1e-5, "{electrons}");
     let none = core_density(&r, &[]).unwrap();

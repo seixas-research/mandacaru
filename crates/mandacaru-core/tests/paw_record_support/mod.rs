@@ -6,7 +6,7 @@ pub mod sha;
 
 use std::path::{Path, PathBuf};
 
-use mandacaru_core::paw::record::PawDataset;
+use mandacaru_paw::record::PawDataset;
 use serde_json::Value;
 
 pub const SETS: [&str; 4] = ["lda-sr", "pbe-sr", "lda-fr", "pbe-fr"];
@@ -151,13 +151,13 @@ pub fn dataset_path(set: &str, element: &str) -> PathBuf {
 }
 
 /// The context of the tests: two threads, 512 MB.
-pub fn context() -> mandacaru_core::Context {
-    mandacaru_core::Context::new(Some(2), 512 << 20).unwrap()
+pub fn context() -> mandacaru_math::Context {
+    mandacaru_math::Context::new(Some(2), 512 << 20).unwrap()
 }
 
 /// The JSON payload of a table read from a dataset file.
-pub fn payload_of(table: &mandacaru_core::parquet::Table) -> Value {
-    serde_json::from_str(&table.metadata[mandacaru_core::paw::record::METADATA_KEY]).unwrap()
+pub fn payload_of(table: &mandacaru_parquet::Table) -> Value {
+    serde_json::from_str(&table.metadata[mandacaru_paw::record::METADATA_KEY]).unwrap()
 }
 
 pub fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {

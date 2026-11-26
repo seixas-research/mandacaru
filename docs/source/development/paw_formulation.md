@@ -2,7 +2,7 @@
 # PAW-LCAO formulation
 
 Mandacaru implements a frozen-augmentation Blöchl projector augmented-wave (PAW)
-formulation across molecular (`paw/molecular/`) and periodic (`periodic/`)
+formulation across molecular (`molecular/paw/`) and periodic (`periodic/`)
 calculations, with separate one-center treatments for Kohn–Sham density
 functional theory and two-body wave-function methods.
 
@@ -12,7 +12,7 @@ functional theory and two-body wave-function methods.
    all-electron minus smooth-plus-compensation one-center Hartree and
    exchange–correlation terms are **linearized** around the reference atom's
    projector density matrix $D^0$ (`paw/onecenter_terms.rs`,
-   `paw/molecular/onecenter.rs`). This gives a constant species offset
+   `molecular/paw/onecenter.rs`). This gives a constant species offset
    (`dft_constant` / `one_center_energy`), the linear projector coupling
    `ks_difference`, and full nonlinear multipole compensation
    $\frac{1}{2} Q^T U Q + Q^T W^s$ (molecules) or `hats` + `u`/`uion`/`linear`
@@ -62,7 +62,7 @@ polynomial shape $g_L(r) \propto r^L (1 - r^2 / r_g^2)^3$. On molecules:
   atom-centered spherical quadratures and remain translation invariant
   ($|\Delta S| < 10^{-16}$, mesh-free net force sum $< 4\times 10^{-14}\ \text{Ha/Bohr}$).
 - The cross-term $W^s_a = \sum_k \phi_i(\mathbf{r}_k)\phi_j(\mathbf{r}_k) V_a(\mathbf{r}_k - \mathbf{R}_A)\, dV$
-  is summed on the spatial grid (`paw/molecular/mod.rs`) because $\phi_i\phi_j$
+  is summed on the spatial grid (`molecular/paw/mod.rs`) because $\phi_i\phi_j$
   spans two-center basis products against long-range multipole potentials
   $V_a$. Under rigid shifts on fixed grids (`paw_audit.rs`), `ws` contributes
   ~1–2% (`H2`) to ~15–26% (`O2`, `H2O`, `CO`) of the grid egg-box ripple,

@@ -5,21 +5,13 @@
 //! is read.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    math::SpatialGrid,
-    models::hubbard_request::Request,
-    parquet::read_table,
-    paw::{digest::dataset_content_sha256, record::PawDataset},
-    periodic::{
-        setup::{
-            parse::{create_setup, AtomSpec, SetupInput},
-            shapes::{Atom, Channel},
-            PeriodicSetup,
-        },
-        wannier::sampling,
-        Crystal,
-    },
-    Context,
+use mandacaru_math::{Context, SpatialGrid};
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_parquet::read_table;
+use mandacaru_paw::{digest::dataset_content_sha256, record::PawDataset};
+use mandacaru_periodic::{
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::shapes::Atom, setup::shapes::Channel, setup::PeriodicSetup, wannier::sampling, Crystal,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;

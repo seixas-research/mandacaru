@@ -7,12 +7,15 @@
 //!
 //! Non-cubic Wigner-Seitz cells have no independent `f~(Q)` for `Q != 0` in Rust; their kernel
 //! sums are checked for the order-two convergence of successive grids.
-use mandacaru_core::math::radial::gauss_legendre;
-use mandacaru_core::math::wigner_seitz::{
-    asymmetry, minimum_image_kernel, voxel_self_potential, wigner_seitz, RealKernel, CUBE_CONSTANT,
+use mandacaru_math::radial::gauss_legendre;
+use mandacaru_math::SpatialGrid;
+use mandacaru_math::{
+    wigner_seitz::asymmetry, wigner_seitz::minimum_image_kernel,
+    wigner_seitz::voxel_self_potential, wigner_seitz::wigner_seitz, wigner_seitz::RealKernel,
+    wigner_seitz::CUBE_CONSTANT,
 };
-use mandacaru_core::math::SpatialGrid;
-use mandacaru_core::{periodic::ewald::Ewald, Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_periodic::ewald::Ewald;
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;

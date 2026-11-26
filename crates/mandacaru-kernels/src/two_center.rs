@@ -60,6 +60,11 @@ pub fn spherical_bessel(l: i32, x: f64) -> f64 {
 }
 
 /// Compute spherical Bessel table block: out[i, j] = j_l(k[j] * r[i])
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_spherical_bessel_matrix(
     l: i32,
     r_ptr: *const f64,
@@ -85,6 +90,11 @@ pub unsafe fn mandacaru_spherical_bessel_matrix(
 
 /// Fast Fourier-Bessel Transform of a radial function sampled on Gauss-Legendre panels:
 /// out_f_k[j] += sum_{i=0}^{nr-1} values[i] * j_l(k[j] * r[i])
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_fourier_bessel_transform(
     l: i32,
     r_ptr: *const f64,
@@ -105,7 +115,7 @@ pub unsafe fn mandacaru_fourier_bessel_transform(
     let out_addr = out_f_k as usize;
 
     std::thread::scope(|s| {
-        let chunk_size = (nk_u + num_threads - 1) / num_threads;
+        let chunk_size = nk_u.div_ceil(num_threads);
         for t in 0..num_threads {
             let j_start = t * chunk_size;
             if j_start >= nk_u {

@@ -11,10 +11,8 @@
 mod berry_models_support;
 
 use berry_models_support::*;
-use mandacaru_core::{
-    periodic::berry::links::{self, ALIASING},
-    quantum::C64,
-};
+use mandacaru_math::C64;
+use mandacaru_periodic::{berry::links, berry::links::ALIASING};
 use std::f64::consts::PI;
 
 #[test]
@@ -288,7 +286,7 @@ fn an_aliased_plaquette_raises_and_a_resolved_one_does_not() {
             assert!((field.max_flux - theta).abs() < 1e-12);
         }
     }
-    assert!(ALIASING < PI);
+    const { assert!(ALIASING < PI) };
 }
 
 #[test]

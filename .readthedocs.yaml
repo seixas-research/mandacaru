@@ -4,13 +4,14 @@ build:
   os: ubuntu-22.04
   tools:
     python: "3.14"
-    # `pip install .` builds the Rust extension (build_hooks/native.py runs cargo).
-    rust: "latest"
 
+# The documentation does not compile the Rust engine: `pip install .` builds the extension with
+# cargo (thirteen crates and a fat-LTO link), which outgrew Read the Docs' 15-minute build limit
+# after the crate split (v26.11.26 and v26.11.27 timed out at 900 s). Autodoc imports the Python
+# package from the source tree, and `docs/source/conf.py` mocks the compiled `mandacaru._native`
+# when it is not importable; the requirements carry what the documented modules import.
 python:
   install:
-    - method: pip
-      path: .
     - requirements: docs/requirements.txt
 
 sphinx:

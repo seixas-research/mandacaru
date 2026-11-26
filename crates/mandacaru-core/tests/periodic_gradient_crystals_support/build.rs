@@ -2,15 +2,9 @@
 //! atom, and the block-diagonal `q` and `D_ion` in the raw projector basis.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    paw::record::PawDataset,
-    periodic::setup::{
-        pulay::Matrix,
-        shells::Radial,
-        spheres::Projector,
-    },
-    Context,
-};
+use mandacaru_math::Context;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_periodic::{setup::pulay::Matrix, setup::shells::Radial, setup::spheres::Projector};
 use num_complex::Complex64;
 use std::sync::Arc;
 
@@ -46,7 +40,7 @@ pub fn projector_list(ctx: &Context, ds: &PawDataset, center: [f64; 3]) -> Vec<P
 pub fn assemble(
     projectors: &[Projector],
     datasets: &[PawDataset],
-    pick: impl Fn(&mandacaru_core::paw::record::Channel) -> &[f64],
+    pick: impl Fn(&mandacaru_paw::record::Channel) -> &[f64],
 ) -> Matrix {
     let p = projectors.len();
     let mut out = Matrix::zeros(p, p);

@@ -1,6 +1,6 @@
-use mandacaru_core::{
-    models::ts::{fermi_damping, free_atom_params, functional_s_r, tkatchenko_scheffler},
-    Geometry, LengthUnit,
+use mandacaru_math::{Geometry, LengthUnit};
+use mandacaru_models::{
+    ts::fermi_damping, ts::free_atom_params, ts::functional_s_r, ts::tkatchenko_scheffler,
 };
 
 #[test]
@@ -39,7 +39,7 @@ fn ts_parameters_and_damping() {
             (f_prime - num_prime).abs() < 1e-7,
             "failed at r={r}: f_prime={f_prime}, num_prime={num_prime}"
         );
-        assert!(f0 >= 0.0 && f0 <= 1.0);
+        assert!((0.0..=1.0).contains(&f0));
     }
 }
 
@@ -197,6 +197,111 @@ fn ts_periodic_diamond_reproduces_ase_and_net_forces_vanish() {
                 res.forces_ev_angstrom[atom][axis].abs() < 1e-8,
                 "atom {atom} axis {axis} force should be zero, got {}",
                 res.forces_ev_angstrom[atom][axis]
+            );
+        }
+    }
+}
+
+/// A bent Ar trimer: its strain derivative is the virial of its forces,
+/// `dE / d eps_ab = -sum_i F_ia R_ib` (exact for any pair energy of the distances), and with the
+/// damping switched off (`s_R` small, so `f_damp = 1`) the energy is homogeneous of degree -6 in
+/// the distances, so `tr(dE / d eps) = -6 E` (Euler).
+#[test]
+fn the_ts_strain_derivative_is_the_virial_and_homogeneous_of_degree_minus_six() {
+    let geom = Geometry::new(
+        vec![18, 18, 18],
+        vec![[0.0, 0.0, 0.0], [3.7, 0.0, 0.0], [1.1, 3.4, 0.4]],
+        [[0.0; 3]; 3],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let positions = geom.positions();
+    let res = tkatchenko_scheffler(&geom, "pbe", None, None, None, None).unwrap();
+    assert!(res.stress_ha_bohr3.is_none(), "a molecule has no stress");
+    let scale = res
+        .strain_ha
+        .iter()
+        .flatten()
+        .fold(0f64, |m, v| m.max(v.abs()));
+    assert!(scale > 1e-6, "a vacuous strain derivative {scale:e}");
+    for a in 0..3 {
+        for b in 0..3 {
+            let virial: f64 = (0..3)
+                .map(|i| -res.forces_ha_bohr[i][a] * positions[i][b])
+                .sum();
+            assert!(
+                (res.strain_ha[a][b] - virial).abs() <= 1e-12 * scale,
+                "({a}, {b}): strain {}, virial {virial}",
+                res.strain_ha[a][b]
+            );
+        }
+    }
+    let bare = tkatchenko_scheffler(&geom, "pbe", None, Some(1e-3), None, None).unwrap();
+    let trace = bare.strain_ha[0][0] + bare.strain_ha[1][1] + bare.strain_ha[2][2];
+    assert!(
+        (trace + 6. * bare.energy_ha).abs() <= 1e-12 * bare.energy_ha.abs(),
+        "trace {trace}, -6 E {}",
+        -6. * bare.energy_ha
+    );
+}
+
+/// A cubic crystal's dispersion stress is isotropic (`sigma_xx = sigma_yy = sigma_zz`, no shear),
+/// and the attraction pulls the cell in (negative pressure in the sign ASE uses is a positive
+/// trace: `sigma = dE / d eps / Omega` with `dE / d eps_aa > 0` when stretching costs energy).
+/// A dimer in a box wider than the cutoff has the molecule's strain derivative.
+#[test]
+fn the_ts_stress_of_a_cubic_crystal_is_isotropic_and_a_boxed_dimer_is_the_molecule() {
+    let a = 3.8;
+    let crystal = Geometry::new(
+        vec![18],
+        vec![[0.0, 0.0, 0.0]],
+        [[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]],
+        [true; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let res = tkatchenko_scheffler(&crystal, "pbe", None, None, None, None).unwrap();
+    let sigma = res.stress_ha_bohr3.expect("a crystal has a stress");
+    let scale = sigma[0][0].abs();
+    assert!(
+        sigma[0][0] > 0.,
+        "stretching an attractive lattice costs energy: {sigma:?}"
+    );
+    for (x, row) in sigma.iter().enumerate() {
+        for (y, &v) in row.iter().enumerate() {
+            let want = if x == y { sigma[0][0] } else { 0. };
+            assert!(
+                (v - want).abs() <= 1e-12 * scale,
+                "({x}, {y}): {v} vs {want}"
+            );
+        }
+    }
+    let dimer = |pbc: bool| {
+        let width = if pbc { 30.0 } else { 0.0 };
+        Geometry::new(
+            vec![18, 18],
+            vec![[0.0, 0.0, 0.0], [3.1, 1.2, 0.5]],
+            [[width, 0.0, 0.0], [0.0, width, 0.0], [0.0, 0.0, width]],
+            [pbc; 3],
+            LengthUnit::Angstrom,
+        )
+        .unwrap()
+    };
+    let boxed = tkatchenko_scheffler(&dimer(true), "pbe", None, None, None, None).unwrap();
+    let free = tkatchenko_scheffler(&dimer(false), "pbe", None, None, None, None).unwrap();
+    let scale = free
+        .strain_ha
+        .iter()
+        .flatten()
+        .fold(0f64, |m, v| m.max(v.abs()));
+    for x in 0..3 {
+        for y in 0..3 {
+            assert!(
+                (boxed.strain_ha[x][y] - free.strain_ha[x][y]).abs() <= 1e-10 * scale,
+                "({x}, {y}): boxed {}, free {}",
+                boxed.strain_ha[x][y],
+                free.strain_ha[x][y]
             );
         }
     }

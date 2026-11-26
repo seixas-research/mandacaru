@@ -1,10 +1,7 @@
 //! The adiabatic XC kernel (`models::xc::point_hessian`, `models::xc_kernel::Kernel`): the
 //! exact second derivative of the energy whose first derivative is the potential.
-use mandacaru_core::{
-    math::SpatialGrid,
-    models::{xc, xc_kernel::Kernel},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_models::{xc, xc_kernel::Kernel};
 
 /// Sample points `(n_up, n_dn, s_uu, s_ud, s_dd)`: unpolarized, polarized, a weak and a
 /// strong gradient, a low and a high density (both Perdew-Zunger branches).
@@ -20,8 +17,14 @@ const POINTS: [[f64; 5]; 5] = [
 fn the_point_hessian_is_the_derivative_of_the_partials() {
     for name in ["lda", "pbe"] {
         for point in POINTS {
-            let (energy, first, second) = xc::point_hessian(name, point, false).unwrap();
-            let (reference, partials) = xc::partials(name, point).unwrap();
+            let (energy, first, second) = xc::point_hessian(
+                mandacaru_models::Semilocal::parse(name).unwrap(),
+                point,
+                false,
+            )
+            .unwrap();
+            let (reference, partials) =
+                xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), point).unwrap();
             assert!((energy - reference).abs() <= 1e-14 * reference.abs().max(1e-300));
             for i in 0..5 {
                 assert!(
@@ -37,7 +40,9 @@ fn the_point_hessian_is_the_derivative_of_the_partials() {
                 let at = |h: f64| {
                     let mut p = point;
                     p[j] += h;
-                    xc::partials(name, p).unwrap().1
+                    xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), p)
+                        .unwrap()
+                        .1
                 };
                 let difference = |h: f64| {
                     let (plus, minus) = (at(h), at(-h));
@@ -66,17 +71,30 @@ fn the_point_hessian_is_the_derivative_of_the_partials() {
 fn the_relativistic_kernel_follows_the_relativistic_partials() {
     for name in ["lda", "pbe"] {
         let point = [4.0, 4.0, 3.0, 3.0, 3.0];
-        let (_, first, second) = xc::point_hessian(name, point, true).unwrap();
+        let (_, first, second) = xc::point_hessian(
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            point,
+            true,
+        )
+        .unwrap();
         let step = 1e-5;
         let mut p = point;
         p[0] += step;
-        let plus = xc::point_partials(name, [p[0], p[1], p[2], p[3], p[4], 0., 0.], true)
-            .unwrap()
-            .1;
+        let plus = xc::point_partials(
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            [p[0], p[1], p[2], p[3], p[4], 0., 0.],
+            true,
+        )
+        .unwrap()
+        .1;
         p[0] -= 2. * step;
-        let minus = xc::point_partials(name, [p[0], p[1], p[2], p[3], p[4], 0., 0.], true)
-            .unwrap()
-            .1;
+        let minus = xc::point_partials(
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            [p[0], p[1], p[2], p[3], p[4], 0., 0.],
+            true,
+        )
+        .unwrap()
+        .1;
         let fd = (plus[0] - minus[0]) / (2. * step);
         assert!(
             (second[0][0] - fd).abs() < 1e-6 * fd.abs(),
@@ -118,7 +136,14 @@ fn the_grid_kernel_is_the_derivative_of_the_grid_potential() {
     let (grid, rho, delta) = gaussian_densities(0.3);
     let n = grid.index.points();
     for name in ["lda", "pbe"] {
-        let kernel = Kernel::new(&ctx, &grid, &rho, name, false).unwrap();
+        let kernel = Kernel::new(
+            &ctx,
+            &grid,
+            &rho,
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            false,
+        )
+        .unwrap();
         let mut scratch = kernel.scratch(&ctx).unwrap();
         let mut response = vec![0.; 2 * n];
         kernel
@@ -165,7 +190,14 @@ fn the_grid_kernel_is_symmetric() {
         })
         .collect();
     for name in ["lda", "pbe"] {
-        let kernel = Kernel::new(&ctx, &grid, &rho, name, false).unwrap();
+        let kernel = Kernel::new(
+            &ctx,
+            &grid,
+            &rho,
+            mandacaru_models::Semilocal::parse(name).unwrap(),
+            false,
+        )
+        .unwrap();
         let mut scratch = kernel.scratch(&ctx).unwrap();
         let (mut ka, mut kb) = (vec![0.; 2 * n], vec![0.; 2 * n]);
         kernel.apply(&grid, &delta, &mut ka, &mut scratch).unwrap();
@@ -184,11 +216,20 @@ fn the_screened_hybrid_point_kernel_is_the_derivative_of_its_partials() {
     // The semilocal part of HSE06: PBE correlation, the hole-model exchange and minus a quarter
     // of its short-range part, through the adaptive quadrature of the screened hole.
     for point in POINTS {
-        let (_, first, second) = xc::point_hessian("hse06", point, false).unwrap();
+        let (_, first, second) = xc::point_hessian(
+            mandacaru_models::Semilocal::parse("hse06").unwrap(),
+            point,
+            false,
+        )
+        .unwrap();
         let partials = |p: [f64; 5]| {
-            xc::point_partials("hse06", [p[0], p[1], p[2], p[3], p[4], 0., 0.], false)
-                .unwrap()
-                .1
+            xc::point_partials(
+                mandacaru_models::Semilocal::parse("hse06").unwrap(),
+                [p[0], p[1], p[2], p[3], p[4], 0., 0.],
+                false,
+            )
+            .unwrap()
+            .1
         };
         let reference = partials(point);
         for i in 0..5 {
@@ -225,7 +266,14 @@ fn the_screened_hybrid_grid_kernel_is_the_derivative_of_its_grid_potential() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     let (grid, rho, delta) = gaussian_densities(0.35);
     let n = grid.index.points();
-    let kernel = Kernel::new(&ctx, &grid, &rho, "hse06", false).unwrap();
+    let kernel = Kernel::new(
+        &ctx,
+        &grid,
+        &rho,
+        mandacaru_models::Semilocal::parse("hse06").unwrap(),
+        false,
+    )
+    .unwrap();
     let mut scratch = kernel.scratch(&ctx).unwrap();
     let mut response = vec![0.; 2 * n];
     kernel
@@ -267,7 +315,14 @@ const META_POINTS: [[f64; 7]; 4] = [
 fn the_meta_gga_point_hessian_is_the_derivative_of_its_partials() {
     for point in META_POINTS {
         let (energy, first, second) = xc::point_hessian_meta(point).unwrap();
-        let partials = |p: [f64; 7]| xc::point_partials("r2scan", p, false).unwrap();
+        let partials = |p: [f64; 7]| {
+            xc::point_partials(
+                mandacaru_models::Semilocal::parse("r2scan").unwrap(),
+                p,
+                false,
+            )
+            .unwrap()
+        };
         let (reference, slopes) = partials(point);
         assert!((energy - reference).abs() <= 1e-14 * reference.abs());
         for i in 0..7 {
@@ -304,7 +359,7 @@ fn the_meta_gga_point_hessian_is_the_derivative_of_its_partials() {
 fn the_meta_gga_grid_kernel_is_the_derivative_of_its_grid_potential() {
     // The density gradient and the kinetic density are inputs (as the orbitals give them); the
     // kernel's three outputs are the changes of dE/dn, dE/dtau and the flux dE/d(grad n).
-    use mandacaru_core::models::xc_kernel::{MetaChange, MetaKernel};
+    use mandacaru_models::{xc_kernel::MetaChange, xc_kernel::MetaKernel};
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     let (grid, rho, delta) = gaussian_densities(0.35);
     let n = grid.index.points();

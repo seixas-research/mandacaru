@@ -6,15 +6,12 @@
 //! so it vanishes for equal spin densities, is even and quadratic in the
 //! magnetization, reproduces the frozen unpolarized exchange of the reference
 //! atom through the same density, and has a potential that is its derivative.
-use mandacaru_core::{
-    models::xc::exchange_hole_batch,
-    paw::{
-        onecenter_radial::{gradient_first_edge, trapezoid},
-        pair_tables::{layout, ChannelView, Projector, SpeciesView},
-        screened_atom::screened,
-        screened_polarization::Polarization,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::xc::exchange_hole_batch;
+use mandacaru_paw::{
+    onecenter_radial::gradient_first_edge, onecenter_radial::trapezoid, pair_tables::layout,
+    pair_tables::ChannelView, pair_tables::Projector, pair_tables::SpeciesView,
+    screened_atom::screened, screened_polarization::Polarization,
 };
 use nalgebra::DMatrix;
 

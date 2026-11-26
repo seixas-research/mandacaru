@@ -8,9 +8,10 @@ use crate::hubbard_gradient_support::{
     reference::{richardson, POSITION_STEP},
     Kind, Matrix,
 };
-use mandacaru_core::periodic::{
-    gradient::State,
-    hubbard_gradient::{gradient as layer, operator, Channel, Geometry as LayerGeometry, Input},
+use mandacaru_periodic::{
+    gradient::State, hubbard_gradient::gradient as layer, hubbard_gradient::operator,
+    hubbard_gradient::Channel, hubbard_gradient::Geometry as LayerGeometry,
+    hubbard_gradient::Input,
 };
 
 /// `dE/dtau` per atom from reconverged energies, each started from the converged state.

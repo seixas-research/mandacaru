@@ -2,13 +2,10 @@
 //! an explicitly time-dependent Hermitian matrix (R1), and an interacting many-level mean-field
 //! model whose matrix is the derivative of its energy (stationarity, energy conservation, time
 //! reversal, R3, and the stability map against `dt W`, R1b; TDDFT_PLAN.md section 13).
-use mandacaru_core::{
-    math::{
-        linalg::eigen,
-        propagator::{evolve, Channel, Evaluation, FockMap, Options, Propagator, Scheme},
-        random::Rng,
-    },
-    Context, Result,
+use mandacaru_math::{
+    linalg::eigen, propagator::evolve, propagator::Channel, propagator::Evaluation,
+    propagator::FockMap, propagator::Options, propagator::Propagator, propagator::Scheme,
+    random::Rng, Context, Result,
 };
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
@@ -289,15 +286,6 @@ fn kicked(model: &Model, strength: f64) -> Channel {
     }
 }
 
-/// The worst energy deviation over `steps` in units of the kick energy, the worst corrector
-/// iteration count, whether every corrector converged, and the Fock builds; `None` if the energy
-/// leaves `1e3` kick energies (a blow-up).
-struct Trajectory {
-    drift: Option<f64>,
-    iterations: usize,
-    converged: bool,
-    builds: usize,
-}
 fn trajectory(model: &Model, scheme: Scheme, dt_w: f64, steps: usize, strength: f64) -> Trajectory {
     trajectory_to(model, scheme, dt_w, steps, strength, 1e-10, 8)
 }
@@ -471,3 +459,14 @@ fn the_stability_thresholds_hold_on_the_interacting_model() {
     }
 }
 
+/// The worst energy deviation over `steps` in units of the kick energy, the worst corrector
+/// iteration count, whether every corrector converged, and the Fock builds; `None` if the energy
+/// leaves `1e3` kick energies (a blow-up).
+// Its reader was a slow test deleted on 2026-11-25; the record is still filled.
+#[allow(dead_code)]
+struct Trajectory {
+    drift: Option<f64>,
+    iterations: usize,
+    converged: bool,
+    builds: usize,
+}

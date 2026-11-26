@@ -1,7 +1,4 @@
-use mandacaru_core::{
-    math::{reciprocal, SpatialGrid},
-    Context,
-};
+use mandacaru_math::{reciprocal, Context, SpatialGrid};
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
 use std::f64::consts::PI;

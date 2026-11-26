@@ -17,124 +17,14 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_support;
 
-use mandacaru_core::periodic::{
-    gradient::{Frozen, Matrix, Term},
-    stress_terms::{pulay, SpinMatrices, Strain},
-};
-use num_complex::Complex64;
+use mandacaru_periodic::{gradient::Term, stress_terms::SpinMatrices, stress_terms::Strain};
 use periodic_stress_support::{
-    gates::{bites, gate, map, miss, negated, transposed, Tensor},
-    oracle, seq, Eps, World, GAMMA, GENERIC_K,
+    gates::{bites, gate, map},
+    oracle, World, GAMMA,
 };
 
 const GATE: f64 = 1e-8;
 const STEP: f64 = 1e-5;
-const ZERO: Eps = [[0.; 3]; 3];
-
-fn hubbard(p: usize) -> Matrix {
-    let a = Matrix::from_fn(p, p, |i, j| {
-        Complex64::new(seq(i * p + j, 71), seq(i * p + j, 72)) * 0.2
-    });
-    (&a + a.adjoint()) * Complex64::new(0.5, 0.)
-}
-
-fn run(case: &'static str, kpoints: &[[f64; 3]], plus_u: bool) {
-    let started = std::time::Instant::now();
-    let w = World::new(case, &vec![0; kpoints.len()], "lda").at(kpoints);
-    let o = plus_u.then(|| hubbard(w.data.crystal.p));
-    let (got, without_u) = w.with_setup(None, |setup, frozen| {
-        let with = |hubbard: Option<Vec<Matrix>>| Frozen {
-            state: frozen.state.clone(),
-            fields: frozen.fields.clone(),
-            q: frozen.q.clone(),
-            hubbard,
-        };
-        let got = pulay::contract(setup, &with(o.clone().map(|o| vec![o]))).unwrap();
-        // The +U branch is taken: without the operator the projection term is another number.
-        let without = o
-            .is_some()
-            .then(|| pulay::contract(setup, &with(None)).unwrap().projection);
-        (got, without)
-    });
-    println!(
-        "  analytic contraction done at {:.1} s",
-        started.elapsed().as_secs_f64()
-    );
-    // The oracle: every entry, every piece, one central difference at a time.
-    let mut fd = [[[0f64; 5]; 3]; 3];
-    for a in 0..3 {
-        for b in 0..3 {
-            fd[a][b] = oracle::central(a, b, STEP, |e| oracle::matrix_energies(&w, e, o.as_ref()));
-        }
-    }
-    println!("  oracle done at {:.1} s", started.elapsed().as_secs_f64());
-    let term = |i: usize| -> Tensor { map(&[[0.; 3]; 3], |a, b, _| fd[a][b][i]) };
-    let names = ["overlap", "kinetic", "local", "short_range", "projection"];
-    let analytic = [
-        got.overlap,
-        got.kinetic,
-        got.local,
-        got.short_range,
-        got.projection,
-    ];
-    for i in 0..5 {
-        gate(names[i], &analytic[i], &term(i), GATE);
-    }
-    // Controls, each against the oracle term it damages.
-    if let Some(without) = &without_u {
-        bites(
-            "projection without the +U operator",
-            without,
-            &term(4),
-            GATE,
-        );
-    }
-    // The nine entries are compared unsymmetrized: the transposed tensor must miss (an entry
-    // whose antisymmetric part is below the gate cannot discriminate and is reported).
-    let mut discriminating = 0;
-    for i in 0..5 {
-        let bite = miss(&transposed(&analytic[i]), &term(i)) / GATE;
-        println!("  control {} transposed: bites {bite:.2e} gates", names[i]);
-        discriminating += usize::from(bite > 100.);
-    }
-    // The cells with a symmetric overlap, kinetic and local derivative (the skew LiH at Gamma)
-    // cannot tell the order there: the projections and the spheres still do.
-    let needed = if case == "lih" { 2 } else { 4 };
-    assert!(
-        discriminating >= needed,
-        "a transposed index order must miss the oracle"
-    );
-    let base = oracle::matrix_energies(&w, &ZERO, o.as_ref());
-    let jacobian = |t: &Tensor, e: f64| map(t, |a, b, x| if a == b { x - e } else { x });
-    // -W dS without its dv: the overlap term minus delta_ab (-W S) is the tangent part alone.
-    bites(
-        "overlap without delta_ab",
-        &jacobian(&got.overlap, base[0]),
-        &term(0),
-        GATE,
-    );
-    bites("no -W dS", &[[0.; 3]; 3], &term(0), GATE);
-    bites(
-        "kinetic without delta_ab",
-        &jacobian(&got.kinetic, base[1]),
-        &term(1),
-        GATE,
-    );
-    bites(
-        "local potential with delta_ab",
-        &map(&got.local, |a, b, x| if a == b { x + base[2] } else { x }),
-        &term(2),
-        GATE,
-    );
-    bites("local sign", &negated(&got.local), &term(2), GATE);
-    bites(
-        "short-range sign",
-        &negated(&got.short_range),
-        &term(3),
-        GATE,
-    );
-    bites("projection sign", &negated(&got.projection), &term(4), GATE);
-}
 
 /// The kinetic symbol is the alias MEAN of `Q_a Q_b`. At Gamma a frequency sits on the Nyquist
 /// faces, where the product of the mean vectors (zero there) is another number; the control forms

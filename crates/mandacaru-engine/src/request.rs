@@ -1,0 +1,1019 @@
+//! The options a calculation is asked for, validated once (REFACTOR P6): each rule and its message
+//! as the Python interface wrote them, so a refused option reads the same.
+
+use crate::format::{g, repr};
+use crate::methods::{self, Capability};
+use crate::RequestError;
+use mandacaru_math::units::{energy_factor, EnergyConversion};
+
+/// An option value as the interface passes it: what Python's `None`, `bool`, `int`, `float` and
+/// `str` hold, and anything else by its `repr`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    /// Another object, by its Python `repr`.
+    Other(String),
+}
+
+impl Value {
+    /// Python's `repr` of the value.
+    pub fn repr(&self) -> String {
+        match self {
+            Value::None => "None".into(),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+            Value::Int(i) => i.to_string(),
+            Value::Float(x) => python_float(*x),
+            Value::Str(s) => repr(s),
+            Value::Other(r) => r.clone(),
+        }
+    }
+    /// Python's `str` of the value (a string unquoted).
+    pub fn text(&self) -> String {
+        match self {
+            Value::Str(s) => s.clone(),
+            other => other.repr(),
+        }
+    }
+    /// The number of an `int` or a `float` (not of a `bool`).
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Value::Int(i) => Some(*i as f64),
+            Value::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// `repr(float)`: the shortest text that reads back as the value, with Python's spelling.
+fn python_float(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0. { "inf".into() } else { "-inf".into() };
+    }
+    let text = format!("{x:?}");
+    let magnitude = x.abs();
+    if magnitude != 0. && !(1e-4..1e16).contains(&magnitude) {
+        // Python switches to the exponent form outside [1e-4, 1e16).
+        let e = format!("{x:e}");
+        let (mantissa, exponent) = e.split_once('e').expect("an exponent form");
+        let exponent: i32 = exponent.parse().expect("an integer exponent");
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{mantissa}e{sign}{:02}", exponent.abs());
+    }
+    text
+}
+
+/// An ordered set of named values (a Python `dict`, insertion order kept).
+pub type Entries = Vec<(String, Value)>;
+
+fn get<'a>(entries: &'a Entries, key: &str) -> Option<&'a Value> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn set(entries: &mut Entries, key: &str, value: Value) {
+    match entries.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((key.to_string(), value)),
+    }
+}
+
+fn to_hartree(ev: f64) -> f64 {
+    EnergyConversion::ToHartree(energy_factor("eV").expect("eV is a unit")).apply(ev)
+}
+
+fn from_hartree(ha: f64) -> f64 {
+    EnergyConversion::FromHartree(energy_factor("eV").expect("eV is a unit")).apply(ha)
+}
+
+/// The divergence treatments of a periodic exact exchange.
+pub const EXCHANGE_DIVERGENCE: [&str; 2] = ["none", "gygi-baldereschi"];
+
+/// The canonical divergence treatment of the exact exchange: `exxdiv_treatment` is `None` (left
+/// out), `"none"` or `"gygi-baldereschi"`; `gygi_baldereschi=True` is the one shorthand for the
+/// second. Any other spelling, a non-boolean flag, a flag that contradicts an explicit treatment,
+/// and the old route through `periodic_scf_options` (`scf_keys`) raise.
+pub fn exchange_divergence(
+    treatment: &Value,
+    gygi_baldereschi: &Value,
+    scf_keys: &[String],
+) -> Result<&'static str, RequestError> {
+    for key in ["exxdiv_treatment", "gygi_baldereschi"] {
+        if scf_keys.iter().any(|k| k == key) {
+            return Err(RequestError::Value(format!(
+                "{key} is a Mandacaru option, not a periodic_scf_options key; pass Mandacaru({key}=...)"
+            )));
+        }
+    }
+    let named = match treatment {
+        Value::None => None,
+        Value::Str(s) if EXCHANGE_DIVERGENCE.contains(&s.as_str()) => {
+            EXCHANGE_DIVERGENCE.iter().copied().find(|t| t == s)
+        }
+        other => {
+            return Err(RequestError::Value(format!(
+                "unknown exxdiv_treatment {}; use 'none' or 'gygi-baldereschi'",
+                other.repr()
+            )))
+        }
+    };
+    let flag = match gygi_baldereschi {
+        Value::None => return Ok(named.unwrap_or("none")),
+        Value::Bool(b) => *b,
+        _ => {
+            return Err(RequestError::Type(
+                "gygi_baldereschi must be True, False or None".into(),
+            ))
+        }
+    };
+    let wanted = if flag { "gygi-baldereschi" } else { "none" };
+    if let Some(named) = named {
+        if named != wanted {
+            return Err(RequestError::Value(format!(
+                "gygi_baldereschi={} contradicts exxdiv_treatment={}; give one of them",
+                gygi_baldereschi.repr(),
+                repr(named)
+            )));
+        }
+    }
+    Ok(wanted)
+}
+
+/// Raises for a divergence treatment no exact exchange would use.
+pub fn refuse_exchange_divergence_without_hybrid(
+    treatment: &str,
+    functional: &str,
+    periodic: bool,
+) -> Result<(), RequestError> {
+    if treatment == "none" {
+        return Ok(());
+    }
+    if !periodic {
+        return Err(RequestError::Value(format!(
+            "exxdiv_treatment={} treats the divergence of a periodic exact exchange; a molecule \
+             has none, so leave the option out",
+            repr(treatment)
+        )));
+    }
+    if functional != "hse06" {
+        return Err(RequestError::Value(format!(
+            "exxdiv_treatment={} applies to a hybrid functional (xc='hse06'), not to xc={}",
+            repr(treatment),
+            repr(functional)
+        )));
+    }
+    Ok(())
+}
+
+/// `two_body=`: the two-body representation, its truncation and the Cholesky tolerance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwoBody {
+    pub representation: &'static str,
+    pub truncation_ev: Option<f64>,
+    pub truncation_ha: Option<f64>,
+    pub tolerance_ev: f64,
+    pub cholesky_tolerance_ha: f64,
+}
+
+/// The two-body factorization methods (the integrals are always Cholesky factors).
+pub const TWO_BODY_METHODS: [&str; 1] = ["cholesky"];
+
+/// Parses `two_body=`: `None`, a method name, or `{method, tolerance, representation,
+/// truncation}` (`entries`).
+pub fn two_body(spec: Option<&Entries>) -> Result<TwoBody, RequestError> {
+    let default_tolerance = mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_EV;
+    let Some(spec) = spec else {
+        return Ok(TwoBody {
+            representation: "dense",
+            truncation_ev: None,
+            truncation_ha: None,
+            tolerance_ev: default_tolerance,
+            cholesky_tolerance_ha: to_hartree(default_tolerance),
+        });
+    };
+    let known = ["method", "tolerance", "representation", "truncation"];
+    let method_ok = match get(spec, "method") {
+        None => true,
+        Some(Value::Str(m)) => TWO_BODY_METHODS.contains(&m.as_str()),
+        Some(_) => false,
+    };
+    if spec.iter().any(|(k, _)| !known.contains(&k.as_str())) || !method_ok {
+        return Err(RequestError::Value(
+            "two_body accepts Cholesky factors with their tolerance, and a representation \
+             ('dense' or 'double-factorized') with its truncation"
+                .into(),
+        ));
+    }
+    let truncation_ev = match get(spec, "truncation") {
+        None | Some(Value::None) => None,
+        Some(v) => Some(v.number().ok_or_else(|| {
+            RequestError::Value("two_body truncation must be an energy in eV".into())
+        })?),
+    };
+    let truncation_ha = truncation_ev.map(to_hartree);
+    let name = match get(spec, "representation") {
+        None => "dense".to_string(),
+        Some(Value::Str(s)) => s.clone(),
+        Some(other) => {
+            return Err(RequestError::Type(format!(
+                "argument 'name': {} object cannot be converted to 'PyString'",
+                python_type(other)
+            )))
+        }
+    };
+    use mandacaru_molecular::double_factorized::Representation;
+    let representation = match Representation::parse(&name, truncation_ha)? {
+        Representation::Dense => "dense",
+        Representation::DoubleFactorized { .. } => "double-factorized",
+    };
+    let tolerance_ev = match get(spec, "tolerance") {
+        None => default_tolerance,
+        Some(v) => match v.number() {
+            Some(t) if t.is_finite() && t > 0. => t,
+            _ => {
+                return Err(RequestError::Value(
+                    "two_body tolerance must be a finite positive energy in eV".into(),
+                ))
+            }
+        },
+    };
+    Ok(TwoBody {
+        representation,
+        truncation_ev,
+        truncation_ha,
+        tolerance_ev,
+        cholesky_tolerance_ha: to_hartree(tolerance_ev),
+    })
+}
+
+fn python_type(value: &Value) -> &'static str {
+    match value {
+        Value::None => "'NoneType'",
+        Value::Bool(_) => "'bool'",
+        Value::Int(_) => "'int'",
+        Value::Float(_) => "'float'",
+        Value::Str(_) => "'str'",
+        Value::Other(_) => "'object'",
+    }
+}
+
+/// Raises for a `parallelization` level the calculation does not have: `kpts` and `bands`
+/// distribute a crystal's Kohn-Sham k-point tasks and occupied states, which only `"dft"` has;
+/// `bands` groups the occupied states of a crystal's exact exchange, so it needs a hybrid.
+pub fn refuse_unavailable_levels(
+    kpts: usize,
+    bands: usize,
+    method: &str,
+    xc: Option<&str>,
+) -> Result<(), RequestError> {
+    for (level, count) in [("kpts", kpts), ("bands", bands)] {
+        if count > 1 && method != "dft" {
+            return Err(RequestError::Value(format!(
+                "parallelization {level}={count} applies to method='dft' on a crystal; method={} \
+                 takes parallelization={{'threads': N}}",
+                repr(method)
+            )));
+        }
+    }
+    if bands > 1 && xc != Some("hse06") {
+        return Err(RequestError::Value(format!(
+            "parallelization bands={bands} groups the occupied states of the exact exchange, \
+             which only a hybrid functional (xc='hse06') has; xc={} has none",
+            repr(xc.unwrap_or("lda"))
+        )));
+    }
+    Ok(())
+}
+
+/// The optimizers that difference the energy at tiny steps: refused on a measured energy.
+pub const NOISE_INTOLERANT: [&str; 4] = ["SLSQP", "BFGS", "L-BFGS", "CG"];
+
+/// What `_resolve_optimizer` was given and the run it configures.
+pub struct OptimizerRequest<'a> {
+    /// The requested settings (`optimizer=` as a dict, a name or an `Optimizer`).
+    pub requested: Entries,
+    pub precision: &'a str,
+    pub capability: Capability,
+    pub execute_circuits: bool,
+    /// `shots=` as given (a count; the interface does not require an integer here).
+    pub shots: f64,
+    /// `convergence=` resolved (`{"gradient": 1e-3, "energy": 1e-3}` when left out).
+    pub convergence: &'a Entries,
+}
+
+/// The validated optimizer configuration: the defaults of the run, overridden by the request.
+pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
+    let keys = ["method", "maxiter", "maxfev", "tol", "track_best"];
+    let float32_state =
+        request.precision == "float32" && request.capability.quantum && !request.execute_circuits;
+    let spsa = get(&request.requested, "method").is_none()
+        || get(&request.requested, "method") == Some(&Value::Str("SPSA".into()));
+    let mut config: Entries = if request.shots > 0. && spsa {
+        vec![
+            ("method".into(), Value::Str("SPSA".into())),
+            ("maxiter".into(), Value::Int(100)),
+            ("tol".into(), Value::None),
+            ("track_best".into(), Value::Bool(false)),
+        ]
+    } else {
+        vec![
+            ("method".into(), Value::Str("SLSQP".into())),
+            ("maxiter".into(), Value::Int(2000)),
+            (
+                "tol".into(),
+                Value::Float(if float32_state {
+                    mandacaru_algebra::amplitude::FLOAT32_FLOORS.energy
+                } else {
+                    1e-12
+                }),
+            ),
+        ]
+    };
+    for (k, v) in &request.requested {
+        set(&mut config, k, v.clone());
+    }
+    let names = mandacaru_quantum::optimizer::Method::NAMES;
+    let method = get(&config, "method").cloned().unwrap_or(Value::None);
+    if !method.as_str().is_some_and(|m| names.contains(&m)) {
+        return Err(RequestError::Value(format!(
+            "expected a native optimizer in ({})",
+            names.iter().map(|n| repr(n)).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let method = method.as_str().expect("checked above").to_string();
+    let mut unknown: Vec<&str> = config
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| !keys.contains(k))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(RequestError::Value(format!(
+            "unknown optimizer option(s) [{}]; optimizer options are method, maxiter, maxfev, tol \
+             and track_best",
+            unknown
+                .iter()
+                .map(|k| repr(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if request.shots > 0. && NOISE_INTOLERANT.contains(&method.as_str()) {
+        return Err(RequestError::Value(format!(
+            "optimizer {} differences the energy at tiny steps, which turns shot noise into \
+             gradient noise; with shots > 0 use 'SPSA' (the default) or 'COBYLA'",
+            repr(&method)
+        )));
+    }
+    if request
+        .convergence
+        .iter()
+        .any(|(k, _)| k != "gradient" && k != "energy")
+    {
+        return Err(RequestError::Value(
+            "convergence options are gradient and energy".into(),
+        ));
+    }
+    if float32_state {
+        float32_floors(
+            &method,
+            get(&config, "tol").unwrap_or(&Value::None),
+            request.convergence,
+            request.capability.name.ends_with("adapt-vqe"),
+        )?;
+    }
+    Ok(config)
+}
+
+/// Raises for a setting a complex64 state cannot resolve, naming the floor (the solver checks
+/// them again as defense in depth). `convergence["energy"]` is in eV like every convergence
+/// energy of the calculator; the optimizer `tol` is in Hartree.
+fn float32_floors(
+    method: &str,
+    tolerance: &Value,
+    convergence: &Entries,
+    adapt: bool,
+) -> Result<(), RequestError> {
+    let floors = mandacaru_algebra::amplitude::FLOAT32_FLOORS;
+    let (energy_floor, gradient_floor) = (floors.energy, floors.gradient);
+    if *tolerance == Value::None && method != "SPSA" {
+        return Err(RequestError::Value(format!(
+            "optimizer tol=None resolves to the solver default, which is below the float32 \
+             energy floor {} Ha of the complex64 state; give a tol at or above the floor or use \
+             precision='float64'",
+            g(energy_floor)
+        )));
+    }
+    if let Some(t) = tolerance.number() {
+        if t < energy_floor {
+            return Err(RequestError::Value(format!(
+                "optimizer tol {} Ha is below the float32 energy floor {} Ha of the complex64 \
+                 state; raise it or use precision='float64'",
+                g(t),
+                g(energy_floor)
+            )));
+        }
+    }
+    if !adapt {
+        return Ok(());
+    }
+    if let Some(energy) = get(convergence, "energy").and_then(Value::number) {
+        if to_hartree(energy) < energy_floor {
+            return Err(RequestError::Value(format!(
+                "convergence['energy'] {} eV is below the float32 energy floor {} Ha ({} eV) of \
+                 the complex64 state; raise it or use precision='float64'",
+                g(energy),
+                g(energy_floor),
+                g(from_hartree(energy_floor))
+            )));
+        }
+    }
+    if let Some(gradient) = get(convergence, "gradient").and_then(Value::number) {
+        if gradient < gradient_floor {
+            return Err(RequestError::Value(format!(
+                "convergence['gradient'] {} Ha/rad is below the float32 gradient floor {} Ha/rad \
+                 of the complex64 state; raise it or use precision='float64'",
+                g(gradient),
+                g(gradient_floor)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The options that act only for some methods (a value other than the default on any other
+/// method raises: nothing is silently ignored), and the methods each acts for. `spin` and
+/// `unrestricted` also suit `uhf`, unrestricted by definition. `mapping` and `active_space` are
+/// not listed: the classical methods use them to export their Hamiltonian as a quantum problem.
+pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
+    let search = methods::names(|m| m.solver == "search");
+    let single_variational =
+        methods::names(|m| m.objective == "single" && (m.solver == "vqe" || m.solver == "adapt"));
+    let single_adapt = methods::names(|m| m.objective == "single" && m.solver == "adapt");
+    let mut out: Vec<(&'static str, Vec<&'static str>)> = [
+        "seed",
+        "min_length",
+        "max_length",
+        "move_weights",
+        "temperature",
+        "length_penalty",
+        "warm_start",
+        "replace_start",
+        "proposal_temperature",
+        "proposal",
+        "replicas",
+        "replica_spacing",
+        "early_reject",
+        "screen_hamiltonian_terms",
+        "strip_zero_operators",
+        "carry_hessian",
+    ]
+    .into_iter()
+    .map(|o| (o, search.clone()))
+    .collect();
+    for o in [
+        "xc",
+        "vdw",
+        "smearing",
+        "periodic_scf_options",
+        "eigensolver",
+        "hubbard_u",
+        "exxdiv_treatment",
+        "gygi_baldereschi",
+    ] {
+        out.push((o, vec!["dft"]));
+    }
+    out.push(("excited_state", vec!["dft", "rhf", "uhf"]));
+    out.push((
+        "taper",
+        methods::names(|m| m.solver == "vqe" || m.solver == "adapt"),
+    ));
+    out.push(("measurement_scheme", single_variational.clone()));
+    out.push(("quenching", single_variational.clone()));
+    out.push(("checkpoint_every", single_variational));
+    out.push(("tetris", single_adapt.clone()));
+    out.push(("prune", single_adapt));
+    out.push(("kpts", methods::names(|m| m.periodic)));
+    out.push((
+        "crystal_orbitals",
+        methods::names(|m| m.quantum && m.periodic),
+    ));
+    out.push(("spin", vec!["dft", "uhf"]));
+    out.push(("unrestricted", vec!["dft", "uhf"]));
+    out.push(("pool", methods::names(|m| m.quantum)));
+    out
+}
+
+/// Raises for the options `changed` (given a non-default value) that `method` would ignore, in
+/// the order of [`scoped_options`].
+pub fn refuse_inapplicable(method: &str, changed: &[String]) -> Result<(), RequestError> {
+    let refused: Vec<String> = scoped_options()
+        .into_iter()
+        .filter(|(name, methods)| !methods.contains(&method) && changed.iter().any(|c| c == name))
+        .map(|(name, methods)| format!("{name} (for {})", methods.join(", ")))
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(RequestError::Value(format!(
+        "method={} does not use: {}; remove the option or choose a method it applies to",
+        repr(method),
+        refused.join("; ")
+    )))
+}
+
+/// The execution controls the constructor checks first: precision, gradient, the boolean
+/// controls, `profile`, `execute_circuits`, and the quantum-only options on a classical method.
+pub struct Execution<'a> {
+    pub capability: Capability,
+    /// The options by name (`precision`, `gradient`, the boolean controls, `profile`,
+    /// `execute_circuits`, `backend_provider`, `device`, `shots`, `backend_options`,
+    /// `measurement_budget`, `hamiltonian`, `load_hamiltonian`, `native_model`); the objects among
+    /// them (a provider, a model) as `Value::Other`.
+    pub options: &'a Entries,
+    /// Normalizes `backend_provider` (the interface's SDK adapter), called only when a provider
+    /// is given and `execute_circuits` is left out.
+    pub provider: &'a dyn Fn() -> Result<String, RequestError>,
+}
+
+/// The boolean controls of the constructor.
+pub const BOOLEAN_CONTROLS: [&str; 11] = [
+    "quenching",
+    "tetris",
+    "prune",
+    "spin",
+    "unrestricted",
+    "trotter",
+    "include_singles",
+    "sparse",
+    "atomic_units",
+    "trace",
+    "symmetry",
+];
+
+/// Checks the execution controls; returns whether the run executes circuits (a device, shots,
+/// `execute_circuits=True`, or a non-Qiskit provider named with `execute_circuits` left out).
+pub fn execution(e: Execution) -> Result<bool, RequestError> {
+    let opt = |k: &str| get(e.options, k).cloned().unwrap_or(Value::None);
+    if !matches!(opt("precision").as_str(), Some("float32" | "float64")) {
+        return Err(RequestError::Value(
+            "precision must be 'float32' or 'float64'".into(),
+        ));
+    }
+    if opt("gradient") != Value::Str("analytic".into()) {
+        return Err(RequestError::Value(
+            "the native state-vector solver uses analytic gradients".into(),
+        ));
+    }
+    if let Some(name) = BOOLEAN_CONTROLS
+        .iter()
+        .find(|k| !matches!(opt(k), Value::Bool(_)))
+    {
+        return Err(RequestError::Type(format!("{name} must be True or False")));
+    }
+    if !matches!(opt("profile"), Value::None | Value::Bool(_)) {
+        return Err(RequestError::Type(
+            "profile must be True, False or None".into(),
+        ));
+    }
+    let execute = opt("execute_circuits");
+    if !matches!(execute, Value::None | Value::Bool(_)) {
+        return Err(RequestError::Type(
+            "execute_circuits must be a boolean or None".into(),
+        ));
+    }
+    let shots = opt("shots").number().unwrap_or(0.);
+    let device_is_default = opt("device") == Value::Str("AER_simulator".into());
+    if !e.capability.quantum {
+        let requested: Vec<&str> = [
+            ("shots", shots > 0.),
+            ("execute_circuits", execute == Value::Bool(true)),
+            ("backend_provider", opt("backend_provider") != Value::None),
+            ("device", !device_is_default),
+            ("backend_options", opt("backend_options") != Value::None),
+            (
+                "measurement_budget",
+                opt("measurement_budget") != Value::None,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, given)| *given)
+        .map(|(name, _)| name)
+        .collect();
+        if !requested.is_empty() {
+            return Err(RequestError::Value(format!(
+                "{} apply to quantum methods: method={} is a classical mean-field calculation \
+                 with no quantum state to measure",
+                requested.join(", "),
+                opt("method").repr()
+            )));
+        }
+    }
+    // Naming a non-Qiskit provider is a request to use it; the Qiskit default keeps the fast
+    // state-vector numerics unless asked.
+    let requested = match execute {
+        Value::Bool(b) => b,
+        _ => opt("backend_provider") != Value::None && (e.provider)()? != "qiskit",
+    };
+    let execute_circuits = requested || shots > 0. || !device_is_default;
+    if opt("precision").as_str() == Some("float32") && e.capability.quantum && execute_circuits {
+        let supplied: Vec<&str> = ["hamiltonian", "load_hamiltonian", "native_model"]
+            .into_iter()
+            .filter(|k| opt(k) != Value::None)
+            .collect();
+        if !supplied.is_empty() {
+            return Err(RequestError::Value(format!(
+                "precision='float32' acts on the sampled orbitals and the state vector; {} on a \
+                 circuit device (shots > 0, a hardware device or execute_circuits=True) builds \
+                 neither, so it has nothing to store in float32: use precision='float64'",
+                supplied.join(", ")
+            )));
+        }
+    }
+    Ok(execute_circuits)
+}
+
+/// The operator pools the native solver builds.
+pub const OPERATOR_POOLS: [&str; 6] = ["fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit"];
+/// The circuit templates of `method="vqe"` (`ansatz=`).
+pub const ANSATZ_NAMES: [&str; 2] = ["uccsd", "hva"];
+/// The canonical fermion-to-qubit mappings.
+pub const MAPPINGS: [&str; 4] = ["jordan_wigner", "parity", "bravyi_kitaev", "parity_reduced"];
+
+/// The ansatz controls resolved.
+#[derive(Debug, PartialEq)]
+pub struct Ansatz {
+    pub pool: Option<String>,
+    /// The HVA options (`layers`, `evolution`, `order`, `steps`, `seed_angle`), `None` for UCCSD.
+    pub hva: Option<Entries>,
+    /// The warning to give (an HVA with one layer cannot lower the Hartree-Fock energy).
+    pub warning: Option<&'static str>,
+}
+
+/// Checks `mapping`, `pool`, `ansatz` (a name or `{name, ...}`), `sector` and
+/// `project_translation`.
+pub fn ansatz(
+    capability: Capability,
+    mapping: &Value,
+    pool: &Value,
+    ansatz: &Entries,
+    sector: &Value,
+    project_translation: &Value,
+) -> Result<Ansatz, RequestError> {
+    if *mapping != Value::None && !mapping.as_str().is_some_and(|m| MAPPINGS.contains(&m)) {
+        return Err(RequestError::Value(format!(
+            "expected a canonical mapping in ({})",
+            MAPPINGS
+                .iter()
+                .map(|m| repr(m))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let pool = match pool {
+        // The one owner of the default: the method's (`None` for a classical method, which has
+        // no pool and refuses an explicit one).
+        Value::None => capability.default_pool.map(str::to_string),
+        Value::Str(p) if OPERATOR_POOLS.contains(&p.as_str()) => Some(p.clone()),
+        _ => return Err(RequestError::Value("unknown native operator pool".into())),
+    };
+    let name = get(ansatz, "name").and_then(Value::as_str);
+    if !name.is_some_and(|n| ANSATZ_NAMES.contains(&n)) {
+        return Err(RequestError::Value(
+            "native variational ansätze are uccsd and hva".into(),
+        ));
+    }
+    let (hva, warning) = if name == Some("hva") {
+        if capability.name != "vqe" || pool.as_deref() != Some("fermionic") {
+            return Err(RequestError::Value(
+                "HVA uses fixed VQE Hamiltonian groups".into(),
+            ));
+        }
+        let known = [
+            "name",
+            "layers",
+            "evolution",
+            "order",
+            "steps",
+            "seed_angle",
+        ];
+        if ansatz.iter().any(|(k, _)| !known.contains(&k.as_str())) {
+            return Err(RequestError::Value("unknown HVA option".into()));
+        }
+        let options: Entries = ansatz
+            .iter()
+            .filter(|(k, _)| k != "name")
+            .cloned()
+            .collect();
+        let one_layer = get(&options, "layers").is_some_and(|l| l.number() == Some(1.));
+        let warning = one_layer.then_some(
+            "ansatz='hva' with layers=1 cannot lower the Hartree-Fock energy: each Hamiltonian \
+             group acts on the real reference with an imaginary relative amplitude, so the energy \
+             has no first-order term. The result is exactly the Hartree-Fock energy; use layers \
+             >= 2.",
+        );
+        (Some(options), warning)
+    } else {
+        if ansatz.len() != 1 {
+            return Err(RequestError::Value("uccsd accepts only its name".into()));
+        }
+        (None, None)
+    };
+    if !matches!(sector, Value::None | Value::Bool(_)) {
+        return Err(RequestError::Type(
+            "sector must be True, False or None for automatic selection".into(),
+        ));
+    }
+    if !matches!(project_translation, Value::Bool(_))
+        && project_translation.as_str() != Some("auto")
+    {
+        return Err(RequestError::Value(
+            "project_translation must be True, False or 'auto'".into(),
+        ));
+    }
+    Ok(Ansatz { pool, hva, warning })
+}
+
+/// Checks a k-point mesh size: three positive integers (`Value::Int` only: the interface passes
+/// any other type, a NumPy integer included, as another value).
+pub fn kpts_size(size: &[Value]) -> Result<(), RequestError> {
+    if size.len() != 3 || size.iter().any(|n| !matches!(n, Value::Int(i) if *i >= 1)) {
+        return Err(RequestError::Value(
+            "kpts needs three positive integer mesh sizes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `crystal_orbitals=`: `"k-space"` or `"real-space"`.
+pub fn crystal_orbitals(value: &Value) -> Result<&'static str, RequestError> {
+    match value.as_str() {
+        Some("k-space") => Ok("k-space"),
+        Some("real-space") => Ok("real-space"),
+        _ => Err(RequestError::Value(format!(
+            "crystal_orbitals must be 'k-space' or 'real-space', got {}",
+            value.repr()
+        ))),
+    }
+}
+
+/// The crystal eigensolvers.
+pub const EIGENSOLVERS: [&str; 4] = ["direct", "davidson", "rmm-diis", "mixed"];
+
+/// `eigensolver=` canonicalized (`text`: its `str`, case and underscores free; `given`: the
+/// value, for the message).
+pub fn eigensolver(text: &str, given: &Value) -> Result<&'static str, RequestError> {
+    let canonical = text.trim().to_lowercase().replace('_', "-");
+    EIGENSOLVERS
+        .iter()
+        .copied()
+        .find(|e| *e == canonical)
+        .ok_or_else(|| {
+            RequestError::Value(format!(
+                "unknown eigensolver {}; supported options are 'direct', 'davidson', 'rmm-diis', \
+                 'mixed'",
+                given.repr()
+            ))
+        })
+}
+
+/// `grid_spacing=`: positive and finite (a bool counts as its number, as NumPy read it).
+pub fn grid_spacing(value: &Value) -> Result<f64, RequestError> {
+    let x = match value {
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        other => other.number().ok_or_else(|| {
+            RequestError::Type(format!(
+                "grid_spacing must be a number, not {}",
+                other.repr()
+            ))
+        })?,
+    };
+    if !x.is_finite() || x <= 0. {
+        return Err(RequestError::Value(
+            "grid_spacing must be positive and finite".into(),
+        ));
+    }
+    Ok(x)
+}
+
+/// `charge=`: exactly an integer.
+pub fn charge(value: &Value) -> Result<i64, RequestError> {
+    match value {
+        Value::Int(i) => Ok(*i),
+        _ => Err(RequestError::Type("charge must be an integer".into())),
+    }
+}
+
+/// `checkpoint_every=`: left out, or a positive integer together with `checkpoint=`.
+pub fn checkpoint_every(
+    every: &Value,
+    checkpoint_given: bool,
+) -> Result<Option<i64>, RequestError> {
+    match every {
+        Value::None => Ok(None),
+        Value::Int(i) if *i >= 1 && checkpoint_given => Ok(Some(*i)),
+        _ => Err(RequestError::Value(
+            "checkpoint_every must be a positive integer, together with checkpoint=".into(),
+        )),
+    }
+}
+
+/// The state weights of a subspace objective: `num_states` exactly a positive integer; the
+/// weights `n, n - 1, ..., 1` when left out, otherwise one positive finite value per state.
+pub fn state_weights(
+    num_states: &Value,
+    weights: Option<&[f64]>,
+) -> Result<Vec<f64>, RequestError> {
+    let n = match num_states {
+        Value::Int(i) if *i >= 1 => *i as usize,
+        _ => {
+            return Err(RequestError::Value(
+                "num_states must be a positive integer".into(),
+            ))
+        }
+    };
+    let weights = match weights {
+        None => mandacaru_math::derived::descending_weights(n)?,
+        Some(w) => w.to_vec(),
+    };
+    if weights.len() != n || weights.iter().any(|w| !w.is_finite() || *w <= 0.) {
+        return Err(RequestError::Value(
+            "weights must contain one positive finite value per requested state".into(),
+        ));
+    }
+    Ok(weights)
+}
+
+/// The Born-von Karman supercell mesh of a quantum method on a crystal: a Gamma-centered mesh
+/// (`gamma`, or every size odd), with one point along every axis that is not periodic.
+pub fn supercell_mesh(
+    gamma: bool,
+    size: [usize; 3],
+    periodic: [bool; 3],
+) -> Result<[usize; 3], RequestError> {
+    if !(gamma || size.iter().all(|n| n % 2 == 1)) {
+        return Err(RequestError::Value(
+            "a quantum method on a crystal solves the Born-von Karman supercell of a \
+             Gamma-centered mesh: pass kpts={'size': (n1, n2, n3), 'gamma': True}"
+                .into(),
+        ));
+    }
+    for (axis, (p, n)) in periodic.iter().zip(size).enumerate() {
+        if !p && n != 1 {
+            return Err(RequestError::Value(format!(
+                "kpts has {n} points along lattice vector {}, which is not periodic: use 1 there",
+                ['a', 'b', 'c'][axis]
+            )));
+        }
+    }
+    Ok(size)
+}
+
+/// The smearing width in Hartree of a width in eV.
+pub fn smearing_width_ha(width_ev: f64) -> f64 {
+    to_hartree(width_ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crystal_controls_check_their_values() {
+        assert!(kpts_size(&[Value::Int(2), Value::Int(2), Value::Int(1)]).is_ok());
+        assert!(kpts_size(&[Value::Int(2), Value::Int(0), Value::Int(1)]).is_err());
+        assert!(kpts_size(&[Value::Int(2), Value::Bool(true), Value::Int(1)]).is_err());
+        assert_eq!(
+            crystal_orbitals(&Value::Str("k-space".into())).unwrap(),
+            "k-space"
+        );
+        assert_eq!(
+            crystal_orbitals(&Value::Str("bloch".into()))
+                .unwrap_err()
+                .to_string(),
+            "crystal_orbitals must be 'k-space' or 'real-space', got 'bloch'"
+        );
+        assert_eq!(
+            eigensolver(" RMM_DIIS ", &Value::Str(" RMM_DIIS ".into())).unwrap(),
+            "rmm-diis"
+        );
+    }
+
+    #[test]
+    fn float_repr_is_pythons() {
+        for (x, want) in [
+            (1e-12, "1e-12"),
+            (0.001, "0.001"),
+            (2.0, "2.0"),
+            (1e16, "1e+16"),
+            (0.1, "0.1"),
+            (5e-5, "5e-05"),
+        ] {
+            assert_eq!(Value::Float(x).repr(), want);
+        }
+    }
+
+    #[test]
+    fn the_divergence_treatment_resolves_and_contradictions_raise() {
+        assert_eq!(
+            exchange_divergence(&Value::None, &Value::None, &[]).unwrap(),
+            "none"
+        );
+        assert_eq!(
+            exchange_divergence(&Value::None, &Value::Bool(true), &[]).unwrap(),
+            "gygi-baldereschi"
+        );
+        let e = exchange_divergence(&Value::Str("none".into()), &Value::Bool(true), &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "gygi_baldereschi=True contradicts exxdiv_treatment='none'; give one of them"
+        );
+        let e = exchange_divergence(&Value::Int(3), &Value::None, &[]).unwrap_err();
+        assert!(e.to_string().starts_with("unknown exxdiv_treatment 3;"));
+        assert!(matches!(
+            exchange_divergence(&Value::None, &Value::Int(1), &[]),
+            Err(RequestError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn an_inapplicable_option_names_the_methods_it_acts_for() {
+        let e = refuse_inapplicable("rhf", &["kpts".into(), "pool".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("method='rhf' does not use: kpts (for dft, vqe, adapt-vqe,"));
+        assert!(e.contains("; pool (for vqe, adapt-vqe"));
+        assert!(refuse_inapplicable("dft", &["kpts".into()]).is_ok());
+    }
+
+    #[test]
+    fn the_optimizer_defaults_follow_the_run_and_noise_intolerant_methods_raise_on_shots() {
+        let convergence: Entries = vec![
+            ("gradient".into(), Value::Float(1e-3)),
+            ("energy".into(), Value::Float(1e-3)),
+        ];
+        let vqe = methods::resolve("vqe").unwrap();
+        let config = optimizer(OptimizerRequest {
+            requested: vec![],
+            precision: "float64",
+            capability: vqe,
+            execute_circuits: false,
+            shots: 0.,
+            convergence: &convergence,
+        })
+        .unwrap();
+        assert_eq!(config[0].1, Value::Str("SLSQP".into()));
+        let shot = optimizer(OptimizerRequest {
+            requested: vec![],
+            precision: "float64",
+            capability: vqe,
+            execute_circuits: true,
+            shots: 100.,
+            convergence: &convergence,
+        })
+        .unwrap();
+        assert_eq!(shot[0].1, Value::Str("SPSA".into()));
+        let e = optimizer(OptimizerRequest {
+            requested: vec![("method".into(), Value::Str("BFGS".into()))],
+            precision: "float64",
+            capability: vqe,
+            execute_circuits: true,
+            shots: 100.,
+            convergence: &convergence,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.starts_with("optimizer 'BFGS' differences the energy"));
+    }
+
+    #[test]
+    fn two_body_parses_and_refuses_by_name() {
+        let dense = two_body(None).unwrap();
+        assert_eq!(dense.representation, "dense");
+        let e = two_body(Some(&vec![("bogus".into(), Value::Int(1))]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("two_body accepts Cholesky factors"));
+        let e = two_body(Some(&vec![("tolerance".into(), Value::Float(-1.))]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "two_body tolerance must be a finite positive energy in eV"
+        );
+    }
+}

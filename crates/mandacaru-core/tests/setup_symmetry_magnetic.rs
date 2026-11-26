@@ -23,7 +23,7 @@
 //! No moment at all keeps nothing (a nonmagnetic crystal does not call this constructor).
 mod setup_symmetry_support;
 
-use mandacaru_core::periodic::setup::symmetry::Symmetry;
+use mandacaru_periodic::setup::symmetry::Symmetry;
 use setup_symmetry_support::Cell;
 
 fn cubic(atoms: &[[f64; 3]]) -> Cell {

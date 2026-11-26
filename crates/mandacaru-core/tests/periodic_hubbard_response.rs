@@ -3,22 +3,19 @@ mod hubbard_support;
 mod setup_shells_support;
 
 use hubbard_support::{load, HARTREE_EV};
-use mandacaru_core::{
-    models::{
-        hubbard::Form,
-        hubbard_request::Request,
-        hubbard_response::{ColumnSource, Fit, Kernel, Options as ResponseOptions, Probe},
-    },
-    paw::digest::dataset_content_sha256,
-    periodic::{
-        hubbard_response::{
-            hubbard_response, hubbard_response_with_symmetry, sum_over_states_chi0, PeriodicProbe,
-        },
-        response_scf::{converge_hubbard_u, Options as ScfLoopOptions},
-        setup::parse::{create_setup, AtomSpec, SetupInput},
-        Crystal, Options, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::{
+    hubbard::Form, hubbard_request::Request, hubbard_response::ColumnSource, hubbard_response::Fit,
+    hubbard_response::Kernel, hubbard_response::Options as ResponseOptions,
+    hubbard_response::Probe,
+};
+use mandacaru_paw::digest::dataset_content_sha256;
+use mandacaru_periodic::{
+    hubbard_response::hubbard_response, hubbard_response::hubbard_response_with_symmetry,
+    hubbard_response::sum_over_states_chi0, hubbard_response::PeriodicProbe,
+    response_scf::converge_hubbard_u, response_scf::Options as ScfLoopOptions,
+    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput, Crystal, Options,
+    PeriodicResult,
 };
 use nalgebra::Matrix3;
 use setup_shells_support::dataset;
@@ -211,11 +208,13 @@ fn symmetry_column_reduction_and_lr_scf_match_direct_response_on_crystals() {
     let mut cuh = load(&ctx, "cuh_7");
     with_u(&mut cuh, 0.0);
     let cuh_state = solve(&cuh, 0.01);
-    let mut lr_opts = ScfLoopOptions::default();
-    lr_opts.alphas = vec![0.05 / HARTREE_EV];
-    lr_opts.max_iterations = 6;
-    lr_opts.tolerance = 0.05 / HARTREE_EV;
-    lr_opts.damping = 0.7;
+    let mut lr_opts = ScfLoopOptions {
+        alphas: vec![0.05 / HARTREE_EV],
+        max_iterations: 6,
+        tolerance: 0.05 / HARTREE_EV,
+        damping: 0.7,
+        ..Default::default()
+    };
     lr_opts.scf_options = Options {
         width: 0.01 / HARTREE_EV,
         ..Default::default()
@@ -223,18 +222,15 @@ fn symmetry_column_reduction_and_lr_scf_match_direct_response_on_crystals() {
     let sc = converge_hubbard_u(&cuh, &cuh_state, &lr_opts).unwrap();
     assert!(sc.converged, "LR-12 did not converge: {:?}", sc.history);
     assert!(sc.response.self_consistent);
-    assert_eq!(
-        sc.final_hubbard.shells[0].source.as_deref(),
-        Some("lr-scf")
-    );
+    assert_eq!(sc.final_hubbard.shells[0].source.as_deref(), Some("lr-scf"));
     assert!(sc.elements[0].1 > 0.0);
 }
 
 #[test]
 fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let root = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
-        .join("lda-fr");
+    let root =
+        std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-fr");
     let build = |sym: &str, moment: f64, hub_spec: &str| {
         let species = [sym, "H"];
         let files: Vec<_> = species

@@ -3,12 +3,8 @@
 //! exactly in the space of determinants, with the same partition (`H0` the semicanonical spin
 //! orbital energies of the reference's spin Fock operators, `V = H - H0`), and against the
 //! closed-shell MP2 in its closed-shell limit.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{correlation, MolecularIntegrals, ScfOptions},
-    quantum::C64,
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::{correlation, MolecularIntegrals, ScfOptions};
 use nalgebra::{DMatrix, SymmetricEigen};
 
 fn integrals(ctx: &Context, numbers: Vec<u8>, positions: Vec<[f64; 3]>) -> MolecularIntegrals {

@@ -5,16 +5,10 @@
 //! same energy on both registers, and the tapered register's lowest eigenvalue equals the
 //! untapered one (the reference's sector holds the ground state) where the untapered register
 //! is small enough to diagonalize.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{MolecularIntegrals, ScfOptions},
-    quantum::{
-        algebra::{Basis, Operator},
-        tapering::Taper,
-        Encoding, C64,
-    },
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_algebra::{Basis, Encoding, Operator};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::tapering::Taper;
 
 /// `(hamiltonian, encoding)` of a molecule under `mapping`: H2 at 0.74 Angstrom (2 orbitals),
 /// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen

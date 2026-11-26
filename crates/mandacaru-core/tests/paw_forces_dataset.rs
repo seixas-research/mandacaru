@@ -9,30 +9,10 @@
 mod paw_forces_support;
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    molecular::{MeanField, MolecularIntegrals, ScfOptions},
-    paw::molecular::Arrays,
-    Context,
-};
-use paw_forces_support::{ao_state, by_term, fixed_density_derivative, moved, term_derivatives};
-use paw_molecular_support::{analytic_shells, dataset, molecule, rigid};
+use mandacaru_math::Context;
+use mandacaru_molecular::{paw::Arrays, MolecularIntegrals, ScfOptions};
+use paw_molecular_support::{analytic_shells, dataset, molecule};
 
-const TO_EV: f64 = 27.211386245988 / 0.529177210903;
-const WATER: [[f64; 3]; 3] = [
-    [0.11, 0.07, 0.12],
-    [1.55, 0.04, -0.93],
-    [-1.43, -0.05, -0.97],
-];
-const OH: [[f64; 3]; 2] = [[0.06, -0.04, 0.10], [0.13, 0.05, 1.88]];
-const N2: [[f64; 3]; 2] = [[0.05, -0.03, -1.04], [-0.02, 0.06, 1.09]];
-const O2: [[f64; 3]; 2] = [[0.04, -0.05, -1.15], [0.01, 0.03, 1.14]];
-const CH4: [[f64; 3]; 5] = [
-    [0.03, -0.02, 0.05],
-    [1.45, 0.05, 1.12],
-    [-1.43, -0.04, 1.14],
-    [-0.02, 1.62, -1.05],
-    [0.04, -1.58, -1.08],
-];
 const LIH: [[f64; 3]; 2] = [[0.04, -0.06, -0.08], [0.09, 0.03, 3.07]];
 
 fn build(
@@ -85,75 +65,6 @@ fn options() -> ScfOptions {
         ..Default::default()
     }
 }
-#[derive(Clone, Copy)]
-enum Method {
-    Hf(&'static str),
-    Ks(&'static str),
-}
-fn solve(integrals: &MolecularIntegrals, method: Method, particles: [usize; 2]) -> MeanField {
-    let state = match method {
-        Method::Hf(kind) => integrals.mean_field(kind, particles, &options()).unwrap(),
-        Method::Ks(name) => integrals
-            .kohn_sham(name, particles, particles[0] != particles[1], &options())
-            .unwrap(),
-    };
-    assert!(state.converged, "SCF did not converge");
-    state
-}
-/// Largest differences (eV/A) from the retired expression and from reconverged
-/// total energies over `components`; the reconverged check is made on `scf`.
-fn check(
-    label: &str,
-    base: &MolecularIntegrals,
-    method: Method,
-    particles: [usize; 2],
-    components: &[(usize, usize)],
-    scf: &[(usize, usize)],
-    tolerance_ev: f64,
-) {
-    let state = solve(base, method, particles);
-    let gradient = base.gradient(&state).unwrap();
-    let (mut retired_worst, mut scf_worst) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let (retired, _) = fixed_density_derivative(base, &state, atom, axis);
-        let analytic = gradient.total.as_slice()[3 * atom + axis];
-        retired_worst = retired_worst.max((analytic - retired).abs() * TO_EV);
-    }
-    for &(atom, axis) in scf {
-        let energy = |delta: f64| {
-            let x = base.at_geometry(moved(base, atom, axis, delta)).unwrap();
-            solve(&x, method, particles).free_energy() + x.nuclear
-        };
-        let h = 1e-3;
-        let coarse = (energy(h) - energy(-h)) / (2. * h);
-        let fine = (energy(0.5 * h) - energy(-0.5 * h)) / h;
-        let reference = (4. * fine - coarse) / 3.;
-        scf_worst =
-            scf_worst.max((gradient.total.as_slice()[3 * atom + axis] - reference).abs() * TO_EV);
-    }
-    let net: Vec<f64> = (0..3)
-        .map(|a| {
-            (0..base.geometry.numbers().len())
-                .map(|i| gradient.total.as_slice()[3 * i + a])
-                .sum::<f64>()
-                * TO_EV
-        })
-        .collect();
-    println!(
-        "{label}: max |F - F_retired| = {retired_worst:.3e} eV/A, max |F - F_scf| = {scf_worst:.3e} eV/A, \
-         net force {net:?} eV/A, stationarity {:.2e}, max |F| = {:.3} eV/A",
-        gradient.stationarity.unwrap(),
-        gradient.total.as_slice().iter().fold(0f64, |a, v| a.max(v.abs())) * TO_EV
-    );
-    assert!(
-        retired_worst.is_finite() && retired_worst < tolerance_ev,
-        "{label}: {retired_worst:.3e}"
-    );
-    assert!(
-        scf_worst.is_finite() && scf_worst < tolerance_ev,
-        "{label}: {scf_worst:.3e}"
-    );
-}
 
 /// Neutral lithium hydride (one valence electron per atom, `[1, 1]`) is the ground state the
 /// `[2, 2]` gate above is not (that is LiH with charge -2). Measured 2026-11-15 (`pbe-sr`, 3 threads): the
@@ -178,4 +89,3 @@ fn neutral_lithium_hydride_hse06_converges_in_a_few_iterations() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
-

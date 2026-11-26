@@ -1,10 +1,7 @@
 //! Active-space selection (`molecular::active`): correlating pairs, and MP2 ranking of an
 //! open-shell reference.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{active::correlating_partners, MolecularIntegrals, ScfOptions},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{active::correlating_partners, MolecularIntegrals, ScfOptions};
 
 fn chain(ctx: &Context, atoms: usize) -> MolecularIntegrals {
     let positions = (0..atoms).map(|i| [3., 3., 2.2 + 0.9 * i as f64]).collect();

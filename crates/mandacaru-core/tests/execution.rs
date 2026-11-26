@@ -1,13 +1,10 @@
 //! A circuit executor that answers `Stop` ends the solve at its best point.
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::MolecularIntegrals,
-    quantum::{
-        execution::{CircuitExecution, Request, Response},
-        optimizer::{Method, Options},
-        QuantumProblem, SolveOptions,
-    },
-    Context, Error, Geometry, LengthUnit,
+use mandacaru_math::{Context, Error, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    execution::CircuitExecution, execution::Request, execution::Response, optimizer::Method,
+    optimizer::Options, QuantumProblem, SolveOptions,
 };
 use std::cell::{Cell, RefCell};
 
@@ -413,7 +410,7 @@ fn adapt_stop_when_the_next_step_is_first_measured_reports_the_optimized_energy(
 
 #[test]
 fn measurement_cost_counts_jobs_and_shots_as_the_providers_submit_them() {
-    use mandacaru_core::execution::measurement_cost;
+    use mandacaru_quantum::measurement::measurement_cost;
     // One Estimator job carries every basis; split at 2 bases a job, 5 bases are 3 jobs.
     assert_eq!(
         measurement_cost(5, None, false, 1000, 1, 1, 0).unwrap(),
@@ -443,7 +440,7 @@ fn measurement_cost_counts_jobs_and_shots_as_the_providers_submit_them() {
 
 #[test]
 fn count_statistics_give_each_string_its_mean_and_standard_error() {
-    use mandacaru_core::execution::count_statistics;
+    use mandacaru_quantum::measurement::count_statistics;
     let ctx = context();
     let labels: Vec<String> = ["ZZ", "ZI", "II"].iter().map(|s| s.to_string()).collect();
     let counts = vec![("00".to_string(), 3.), ("11".to_string(), 1.)];
@@ -457,7 +454,7 @@ fn count_statistics_give_each_string_its_mean_and_standard_error() {
 
 #[test]
 fn a_hamiltonian_is_grouped_with_its_identity_counted_once() {
-    use mandacaru_core::execution::qwc_hamiltonian;
+    use mandacaru_quantum::measurement::qwc_hamiltonian;
     let ctx = context();
     let terms = vec![
         ("I".to_string(), 2., 0.),
@@ -484,7 +481,7 @@ fn a_hamiltonian_is_grouped_with_its_identity_counted_once() {
 
 #[test]
 fn the_shot_noise_bound_is_the_coefficient_one_norm_over_the_root_shots() {
-    use mandacaru_core::execution::shot_noise;
+    use mandacaru_quantum::measurement::shot_noise;
     let terms = vec![
         ("II".to_string(), -1., 0.),
         ("ZI".to_string(), 0.3, 0.),
@@ -501,7 +498,7 @@ fn the_shot_noise_bound_is_the_coefficient_one_norm_over_the_root_shots() {
 
 #[test]
 fn twirled_instances_share_the_shots_by_the_estimator_rule() {
-    use mandacaru_core::execution::twirled_instances;
+    use mandacaru_quantum::measurement::twirled_instances;
     assert_eq!(twirled_instances(1000, None, None).unwrap(), (16, 64));
     assert_eq!(twirled_instances(4096, None, None).unwrap(), (32, 128));
     assert_eq!(twirled_instances(1000, None, Some(100)).unwrap(), (10, 100));
@@ -512,7 +509,7 @@ fn twirled_instances_share_the_shots_by_the_estimator_rule() {
 
 #[test]
 fn basis_chunks_keep_whole_bases_and_batches_count_strings_and_bases() {
-    use mandacaru_core::execution::{basis_chunks, batch_size};
+    use mandacaru_quantum::{measurement::basis_chunks, measurement::batch_size};
     let ctx = context();
     let labels: Vec<String> = ["ZI", "XI", "IZ", "IX"]
         .iter()
@@ -549,7 +546,9 @@ fn basis_chunks_keep_whole_bases_and_batches_count_strings_and_bases() {
 
 #[test]
 fn the_budget_check_reports_every_limit_a_submission_passes() {
-    use mandacaru_core::execution::{budget_check, estimator_precision, mps_job_gigabytes};
+    use mandacaru_quantum::{
+        measurement::budget_check, measurement::estimator_precision, measurement::mps_job_gigabytes,
+    };
     let (after, exceeded) = budget_check((1, 100), (2, 50), 3, (Some(6), None)).unwrap();
     assert_eq!(after, (7, 250));
     assert_eq!(exceeded, vec![("jobs", 7, 6)]);
@@ -563,7 +562,8 @@ fn the_budget_check_reports_every_limit_a_submission_passes() {
 
 #[test]
 fn state_expectations_read_the_exact_value_of_each_string() {
-    use mandacaru_core::{execution::state_expectations, quantum::C64};
+    use mandacaru_math::C64;
+    use mandacaru_quantum::measurement::state_expectations;
     let ctx = context();
     // |01>: qubit zero (the most significant bit) empty, qubit one occupied.
     let mut state = vec![C64::default(); 4];

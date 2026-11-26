@@ -3,12 +3,10 @@
 //! of the frozen constant `X0 - V . D0` between the raw and the dual projector basis.
 //!
 //! Reads the shipped library: `MANDACARU_PAW_PATH`; a missing one fails the tests.
-use mandacaru_core::{
-    paw::{
-        onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened,
-        species_tables::SpeciesTables,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened,
+    species_tables::SpeciesTables,
 };
 use std::path::PathBuf;
 

@@ -5,6 +5,11 @@
 
 pub const MANDACARU_RADIAL_ABI: i32 = 2;
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_numerov_outward(
     n: i32,
     f_ptr: *const f64,
@@ -29,6 +34,11 @@ pub unsafe fn mandacaru_numerov_outward(
     }
 }
 
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_numerov_inward(
     n: i32,
     f_ptr: *const f64,
@@ -86,10 +96,8 @@ fn shifted_solve(
     for i in 0..n {
         dd[i] = d[i] - lambda;
     }
-    for i in 0..(n - 1) {
-        dl[i] = e[i];
-        du[i] = e[i];
-    }
+    dl[..n - 1].copy_from_slice(&e[..n - 1]);
+    du[..n - 1].copy_from_slice(&e[..n - 1]);
     for i in 0..(n - 2) {
         du2[i] = 0.0;
     }
@@ -200,6 +208,10 @@ fn twisted_vector(
     0
 }
 
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
 pub unsafe fn mandacaru_tridiagonal_eigenpair(
     n: i32,
     d_ptr: *const f64,

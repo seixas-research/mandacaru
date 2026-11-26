@@ -1,7 +1,9 @@
 //! Python bindings for crystal symmetry detection and space group identification.
 use crate::arrays::{array, error, layout};
 use crate::context::PyContext;
-use mandacaru_core::periodic::space_group::{find, find_with_context, identify, Cell};
+use mandacaru_periodic::{
+    space_group::find, space_group::find_with_context, space_group::identify, space_group::Cell,
+};
 use nalgebra::Matrix3;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -81,7 +83,7 @@ pub fn crystal_symmetry<'py>(
                 None => find(&crystal_cell, symprec)?,
             };
             let id = identify(&ops, &crystal_cell)?;
-            Ok::<_, mandacaru_core::Error>((ops, id))
+            Ok::<_, mandacaru_math::Error>((ops, id))
         })
         .map_err(error)?;
 
@@ -107,7 +109,7 @@ pub fn crystal_symmetry<'py>(
     let py_rotations = array(py, &[n_ops, 3, 3], rot_flat)?;
     let py_translations = array(py, &[n_ops, 3], trans_flat)?;
 
-    let pg_symbol = mandacaru_core::periodic::space_group::catalog::lookup(id.number)
+    let pg_symbol = mandacaru_periodic::space_group::catalog::lookup(id.number)
         .map(|g| g.point_group)
         .unwrap_or(ops.point_group.symbol);
     let dict = PyDict::new(py);
@@ -126,7 +128,7 @@ pub fn crystal_symmetry<'py>(
 
 fn length_scale(units: &str) -> PyResult<f64> {
     if units.eq_ignore_ascii_case("angstrom") || units.eq_ignore_ascii_case("ang") {
-        Ok(mandacaru_core::units::ANGSTROM_TO_BOHR)
+        Ok(mandacaru_math::units::ANGSTROM_TO_BOHR)
     } else if units.eq_ignore_ascii_case("bohr") {
         Ok(1.0)
     } else {
@@ -304,14 +306,14 @@ pub fn symmetry_log_fields<'py>(
     };
     let ctx = match context {
         Some(c) => c.borrow().inner.clone(),
-        None => mandacaru_core::Context::new(Some(1), usize::MAX).map_err(error)?,
+        None => mandacaru_math::Context::new(Some(1), usize::MAX).map_err(error)?,
     };
 
     let pairs = py
         .detach(|| {
             if is_periodic {
                 if let Some(rows) = lattice_rows {
-                    return mandacaru_core::periodic::space_group::report::crystal_symmetry_fields(
+                    return mandacaru_periodic::space_group::report::crystal_symmetry_fields(
                         &ctx,
                         rows,
                         &positions_bohr,
@@ -325,7 +327,7 @@ pub fn symmetry_log_fields<'py>(
                     );
                 }
             }
-            mandacaru_core::molecular::symmetry::molecular_symmetry_fields(
+            mandacaru_molecular::symmetry::molecular_symmetry_fields(
                 &positions_bohr,
                 &numbers_u8,
                 moment_vecs.as_deref(),

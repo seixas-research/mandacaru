@@ -15,6 +15,16 @@ doctest = false
 
 [dependencies]
 mandacaru-core.workspace = true
+mandacaru-engine.workspace = true
+mandacaru-math.workspace = true
+mandacaru-algebra.workspace = true
+mandacaru-parquet.workspace = true
+mandacaru-models.workspace = true
+mandacaru-basis.workspace = true
+mandacaru-paw.workspace = true
+mandacaru-periodic.workspace = true
+mandacaru-molecular.workspace = true
+mandacaru-quantum.workspace = true
 nalgebra.workspace = true
 num-complex.workspace = true
 pyo3.workspace = true

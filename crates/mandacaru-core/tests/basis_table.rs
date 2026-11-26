@@ -1,7 +1,7 @@
 //! Tabulated radial functions: the spline, the continuation below the first node and
 //! the piecewise-cubic coefficients.
-use mandacaru_core::basis::table::{coefficients, evaluate};
-use mandacaru_core::Context;
+use mandacaru_basis::{table::coefficients, table::evaluate};
+use mandacaru_math::Context;
 
 fn context() -> Context {
     Context::new(Some(1), 256 << 20).unwrap()

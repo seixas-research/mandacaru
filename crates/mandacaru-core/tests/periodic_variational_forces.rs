@@ -12,20 +12,16 @@ mod paw_supercell_support;
 mod setup_shells_support;
 mod variational_forces_support;
 
-use mandacaru_core::{
-    molecular::{
-        periodic::paw::{
-            metric_gradient, one_body_gradient, two_body_energies, two_body_gradient, PawSupercell,
-        },
-        ScfOptions,
-    },
-    periodic::{
-        setup::PeriodicSetup, solver::bare_hamiltonian,
-        wannier::downfold::basis::hartree_fock_onsite,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_molecular::{
+    periodic::paw::metric_gradient, periodic::paw::one_body_gradient,
+    periodic::paw::two_body_energies, periodic::paw::two_body_gradient,
+    periodic::paw::PawSupercell, ScfOptions,
 };
+use mandacaru_periodic::{
+    setup::PeriodicSetup, solver::bare_hamiltonian, wannier::downfold::basis::hartree_fock_onsite,
+};
+use mandacaru_quantum::ModelProblem;
 use nalgebra::DMatrix;
 use paw_supercell_support::{
     cells_of, closed_shell_energy, displaced, hydrogen_chain_cell, lithium_hydride_cell,
@@ -225,7 +221,7 @@ fn the_fixed_density_oracle_of_a_paw_supercell_converges_and_closes_the_rhf_forc
     let rhf = base.mean_field("rhf", [n / 2, n / 2], &options).unwrap();
     let raw = &base.lowdin * rhf.coefficients[0].map(|v| v.re);
     let occupied = raw.columns(0, n / 2);
-    let p: DMatrix<f64> = &occupied * occupied.transpose() * 2.;
+    let p: DMatrix<f64> = occupied * occupied.transpose() * 2.;
     let (_, h, eri) = raw_atomic_orbitals(&base);
     let m = h.nrows();
     let fock = DMatrix::from_fn(m, m, |a, b| {
@@ -422,7 +418,7 @@ fn rhf_state(
     mesh: [usize; 3],
     cholesky: Option<f64>,
 ) -> (
-    mandacaru_core::molecular::MolecularIntegrals,
+    mandacaru_molecular::MolecularIntegrals,
     DMatrix<f64>,
     DMatrix<f64>,
     DMatrix<f64>,
@@ -431,7 +427,7 @@ fn rhf_state(
     let copy = setup
         .with_positions(ctx, &setup.fractional().unwrap())
         .unwrap();
-    let base = mandacaru_core::molecular::MolecularIntegrals::paw_supercell(
+    let base = mandacaru_molecular::MolecularIntegrals::paw_supercell(
         ctx,
         std::sync::Arc::new(copy),
         mesh,
@@ -615,12 +611,12 @@ fn the_two_body_derivative_of_a_paw_supercell_closes_g1() {
 /// `sum gamma h + 1/2 sum Gamma <pq|rs> + E_nn` of the raw-AO orbitals `a` on `integrals`
 /// (spin-summed RDMs over the columns of `a`).
 fn energy_at_fixed_orbitals(
-    integrals: &mandacaru_core::molecular::MolecularIntegrals,
+    integrals: &mandacaru_molecular::MolecularIntegrals,
     a: &DMatrix<f64>,
     one: &[f64],
     two: &[f64],
 ) -> f64 {
-    use mandacaru_core::molecular::transform;
+    use mandacaru_molecular::transform;
     let ctx = &integrals.context;
     let m = integrals.m();
     let t = a.ncols();
@@ -650,11 +646,11 @@ fn energy_at_fixed_orbitals(
 #[test]
 fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_derivative_at_fixed_orbitals(
 ) {
-    use mandacaru_core::{
-        molecular::variational_gradient::{two_body_forms, FixedDensities},
-        quantum::{properties, SolveOptions},
-        Geometry, LengthUnit,
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::{
+        variational_gradient::two_body_forms, variational_gradient::FixedDensities,
     };
+    use mandacaru_quantum::{properties, SolveOptions};
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     let mesh = [2, 1, 1];
     let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
@@ -767,7 +763,7 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
     };
     let mesh = [2, 1, 1];
     let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    let rhf = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
+    let rhf = |integrals: &mandacaru_molecular::MolecularIntegrals| {
         let n = integrals.neutral_electrons();
         let state = integrals
             .mean_field("rhf", [n / 2, n / 2], &options)
@@ -775,7 +771,7 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
         assert!(state.converged);
         state
     };
-    let force = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
+    let force = |integrals: &mandacaru_molecular::MolecularIntegrals| {
         integrals
             .gradient(&rhf(integrals))
             .unwrap()
@@ -815,7 +811,7 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
     // in 23 iterations to residuals of 2e-15 to 1e-13 (measured 2026-11-15; an earlier state of
     // the integrals stalled one displaced triplet at 2.8e-12, and the branch ran at 1e-11).
     let uhf_options = options.clone();
-    let uhf = |integrals: &mandacaru_core::molecular::MolecularIntegrals| {
+    let uhf = |integrals: &mandacaru_molecular::MolecularIntegrals| {
         let n = integrals.neutral_electrons();
         let state = integrals
             .mean_field("uhf", [n / 2 + 1, n / 2 - 1], &uhf_options)
@@ -895,7 +891,7 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
             .map_or_else(|e| format!("refused: {e}"), |_| "a force".into())
     );
     if rhf.converged && gap < 1e-8 {
-        assert!(matches!(answer, Err(mandacaru_core::Error::Unsupported(_))));
+        assert!(matches!(answer, Err(mandacaru_math::Error::Unsupported(_))));
     }
     rhf.converged = true;
     rhf.energies[0][2] = rhf.energies[0][1];
@@ -905,9 +901,8 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
         .expect("a degenerate Fermi level is refused");
     println!("G7 degenerate Fermi level: {error}");
     assert!(
-        matches!(error, mandacaru_core::Error::Unsupported(_))
+        matches!(error, mandacaru_math::Error::Unsupported(_))
             && error.to_string().contains("Fermi level"),
         "{error}"
     );
 }
-

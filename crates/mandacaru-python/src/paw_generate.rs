@@ -1,18 +1,16 @@
 //! Binding of the PAW-LCAO / UPAW-LCAO generator. The options a caller names are copied into
-//! `mandacaru_core::paw::generate::request::Overrides`; the policy tables, the construction and
+//! `mandacaru_paw::generate::request::Overrides`; the policy tables, the construction and
 //! the ghost search run in the core crate. The result is the record in the layout of a dataset
 //! file ([`super::paw_record`]) plus what the search noted; a refusal of the search is returned
 //! as data, so the exceptions and their wording stay in Python.
 use super::{error, paw_record, PyContext};
-use mandacaru_core::paw::{
-    generate::{
-        build::{build, build_at_library_stride, Error as BuildError, Format},
-        recipe::{Cutoffs, Nlcc, Recipe},
-        request::{resolve, Overrides},
-        search::{search, Error as SearchError, Mode, Options, Searched},
-        tables_elements::Subshell,
-    },
-    record::Family,
+use mandacaru_paw::{
+    generate::build::build, generate::build::build_at_library_stride,
+    generate::build::Error as BuildError, generate::build::Format, generate::recipe::Cutoffs,
+    generate::recipe::Nlcc, generate::recipe::Recipe, generate::request::resolve,
+    generate::request::Overrides, generate::search::search, generate::search::Error as SearchError,
+    generate::search::Mode, generate::search::Options, generate::search::Searched,
+    generate::tables_elements::Subshell, record::Family,
 };
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -247,8 +245,25 @@ fn paw_build<'py>(
     let (recipe, search_options) = request(symbol, options)?;
     let path = std::path::Path::new(path);
     let built = py.detach(|| match stride {
-        Some(stride) => build(ctx, &recipe, &search_options, path, format, stride, check),
-        None => build_at_library_stride(ctx, &recipe, &search_options, path, format, check),
+        Some(stride) => build(
+            ctx,
+            &recipe,
+            &search_options,
+            path,
+            format,
+            stride,
+            check,
+            mandacaru_periodic::atom_scf::levels,
+        ),
+        None => build_at_library_stride(
+            ctx,
+            &recipe,
+            &search_options,
+            path,
+            format,
+            check,
+            mandacaru_periodic::atom_scf::levels,
+        ),
     });
     let out = PyDict::new(py);
     match built {

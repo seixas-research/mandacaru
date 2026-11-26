@@ -19,22 +19,13 @@
 
 mod paw_diagnose_support;
 
-use mandacaru_core::models::{atom::Atom, relativity::Treatment};
-use mandacaru_core::paw::{
-    diagnose::{
-        quality::{
-            grid_residual, hardness, partition_mismatch, residual_kinetic, sphere_reach,
-            unprojected_missing_states, unrecorded_defects, working_spacing, HARDNESS_TOLERANCE,
-        },
-        reference::AllElectron,
-        view::Smooth,
-    },
-    generate::{
-        generate_with_atom,
-        recipe::{Cutoffs, Recipe},
-        reference::solve_reference,
-    },
-    record::{Defects, PawDataset},
+use mandacaru_models::{atom::Atom, relativity::Treatment};
+use mandacaru_paw::{
+    diagnose::quality::partition_mismatch, diagnose::quality::sphere_reach,
+    diagnose::quality::unprojected_missing_states, diagnose::quality::unrecorded_defects,
+    diagnose::reference::AllElectron, diagnose::view::Smooth, generate::generate_with_atom,
+    generate::recipe::Cutoffs, generate::recipe::Recipe, generate::reference::solve_reference,
+    record::Defects, record::PawDataset,
 };
 use paw_diagnose_support::*;
 
@@ -43,7 +34,7 @@ const BOHR_PER_ANGSTROM: f64 = 1. / 0.529177210903;
 /// A dataset of `symbol` (LDA, scalar-relativistic) from the default recipe with `change`
 /// applied, the first construction (no search), and the atom it was built on.
 fn generated(
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     symbol: &str,
     change: impl FnOnce(&mut Recipe),
 ) -> (PawDataset, Atom) {
@@ -52,11 +43,6 @@ fn generated(
     let atom = solve_reference(ctx, &recipe).unwrap();
     let dataset = generate_with_atom(ctx, &recipe, &atom).unwrap().dataset;
     (dataset, atom)
-}
-
-/// Copper's 3d forced into a 1.0 Bohr sphere (the table gives 2.2).
-fn compact_d(recipe: &mut Recipe) {
-    recipe.cutoff_table.insert(2, 1.0);
 }
 
 #[test]
@@ -70,7 +56,7 @@ fn sphere_reach_finds_a_neighbor_nucleus_inside_a_wide_sphere() {
     assert!(sphere_reach(&o, o_h).is_none());
     // The per-element gate: oxygen's own bond to hydrogen is 0.97 Angstrom (Cordero radii 0.66 +
     // 0.31), inside the 2.0 Bohr sphere and outside the shipped 1.45 Bohr one.
-    use mandacaru_core::paw::diagnose::quality::{shortest_bond, sphere_against_bond};
+    use mandacaru_paw::{diagnose::quality::shortest_bond, diagnose::quality::sphere_against_bond};
     let bond = shortest_bond(8).unwrap();
     assert!((bond - 0.97 * BOHR_PER_ANGSTROM).abs() < 1e-9, "{bond}");
     let (widest, against) = sphere_against_bond(&wide).expect("the O-H nucleus is inside");
@@ -137,7 +123,7 @@ fn unrecorded_defects_are_what_the_fresh_diagnosis_adds() {
 /// transform of the same expansion, read back from the file (the tail on the stored grid).
 #[test]
 fn the_kinetic_energy_above_q_cut_is_the_stored_residual() {
-    use mandacaru_core::paw::diagnose::quality::kinetic_above;
+    use mandacaru_paw::diagnose::quality::kinetic_above;
     let ctx = context();
     for (set, element, l) in [
         ("pbe-sr", "O", 1usize),
@@ -155,4 +141,3 @@ fn the_kinetic_energy_above_q_cut_is_the_stored_residual() {
         );
     }
 }
-

@@ -1,12 +1,9 @@
 //! Owned Wannier result bindings. Numerical work detaches from Python.
 use super::{array, copy, downfold::PyDownfolded, error};
-use mandacaru_core::{
-    periodic::wannier::{
-        downfold::{CoulombBox, Request, Screening},
-        setup::Wannier,
-        Localization,
-    },
-    quantum::C64,
+use mandacaru_math::C64;
+use mandacaru_periodic::{
+    wannier::downfold::CoulombBox, wannier::downfold::Request, wannier::downfold::Screening,
+    wannier::setup::Wannier, wannier::Localization,
 };
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};

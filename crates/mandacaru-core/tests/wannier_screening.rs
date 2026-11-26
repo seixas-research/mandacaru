@@ -16,12 +16,10 @@
 mod setup_shells_support;
 mod wannier_downfold_support;
 
-use mandacaru_core::{
-    periodic::{
-        screening::medium::gamma_polarizability,
-        wannier::downfold::{Request, Screening},
-    },
-    quantum::C64,
+use mandacaru_math::C64;
+use mandacaru_periodic::{
+    screening::medium::gamma_polarizability, wannier::downfold::Request,
+    wannier::downfold::Screening,
 };
 use nalgebra::DMatrix;
 use wannier_downfold_support::{
@@ -145,7 +143,7 @@ fn a_fragment_of_one_function_is_screened_between_the_rpa_and_the_bare_interacti
         .unwrap()
         .problem;
     let ev = 27.211386;
-    let u = |p: &mandacaru_core::periodic::wannier::downfold::problem::Problem| {
+    let u = |p: &mandacaru_periodic::wannier::downfold::problem::Problem| {
         p.wannier.two_body[0][0].re * ev
     };
     println!(
@@ -247,7 +245,7 @@ fn the_mesh_polarizability_equals_the_gamma_polarizability_of_the_supercell_crys
         d.iter().cloned().fold(f64::MIN, f64::max) - d.iter().cloned().fold(f64::MAX, f64::min)
     };
     let bands: Vec<usize> = (0..crystal.bands()).collect();
-    let frame = mandacaru_core::periodic::wannier::sampling::Frame::from_point(
+    let frame = mandacaru_periodic::wannier::sampling::Frame::from_point(
         &crystal,
         &state,
         &crystal.points[0],
@@ -323,7 +321,7 @@ fn the_mesh_polarizability_equals_the_gamma_polarizability_of_the_supercell_crys
 /// `h_s + sum_t sum_rs gamma^t_rs <p r|q s>^{st} - sum_rs gamma^s_rs <p r|s q>^{ss}` (a restricted
 /// problem's one block holds both spins: its exchange is halved).
 fn fock(
-    problem: &mandacaru_core::periodic::wannier::downfold::problem::Problem,
+    problem: &mandacaru_periodic::wannier::downfold::problem::Problem,
     s: usize,
 ) -> DMatrix<C64> {
     let n = problem.n;
@@ -354,7 +352,7 @@ fn two_spin_channels_are_the_restricted_problem_without_moments_and_keep_the_foc
     let (_a, restricted) = chain([3, 1, 1]);
     let (_b, nonmagnetic) = chain_with([3, 1, 1], Some([0., 0.]));
     for screening in [None, Some(Screening::Rpa)] {
-        let ask = |w: &mandacaru_core::periodic::wannier::setup::Wannier| {
+        let ask = |w: &mandacaru_periodic::wannier::setup::Wannier| {
             w.downfold(&Request {
                 screening,
                 cutoff: screening.map(|_| 2.0),
@@ -493,9 +491,8 @@ fn the_screened_downfold_is_bit_identical_for_one_two_and_four_workers() {
 
 #[test]
 fn the_periodic_setup_rebuilt_from_a_snapshot_matches_the_screened_downfold_head() {
-    use mandacaru_core::periodic::{
-        setup::PeriodicSetup,
-        wannier::{setup::Wannier, Options as WannierOptions},
+    use mandacaru_periodic::{
+        setup::PeriodicSetup, wannier::setup::Wannier, wannier::Options as WannierOptions,
     };
     let (_ctx, direct) = chain([3, 1, 1]);
     let expected = direct
@@ -549,7 +546,7 @@ fn the_periodic_setup_rebuilt_from_a_snapshot_matches_the_screened_downfold_head
 
 #[test]
 fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
-    let fock_spinor = |problem: &mandacaru_core::periodic::wannier::downfold::problem::Problem| {
+    let fock_spinor = |problem: &mandacaru_periodic::wannier::downfold::problem::Problem| {
         let n = problem.n;
         let g = &problem.wannier.two_body[0];
         let gamma = &problem.density_matrix[0];
@@ -603,9 +600,8 @@ fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
     let n = s_crpa.n;
     let idx = |a: usize, b: usize, c: usize, d: usize| ((a * n + b) * n + c) * n + d;
     assert!(
-        (s_crpa.wannier.two_body[0][idx(0, 0, 0, 0)]
-            - s_crpa.wannier.two_body[0][idx(0, 1, 0, 1)])
-        .norm()
+        (s_crpa.wannier.two_body[0][idx(0, 0, 0, 0)] - s_crpa.wannier.two_body[0][idx(0, 1, 0, 1)])
+            .norm()
             < 1e-8
     );
     assert!(fock_spinor(&s_crpa) < 1e-10, "zero-SOC cRPA Fock identity");
@@ -641,8 +637,7 @@ fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
     assert!(fock_spinor(&hcl_crpa) < 1e-9, "SOC cRPA Fock identity");
 
     // Kramers pairs in the screened Kohn-Sham Hamiltonian & screening lowers on-site U.
-    let mut evals: Vec<f64> = hcl_crpa
-        .kohn_sham[0]
+    let mut evals: Vec<f64> = hcl_crpa.kohn_sham[0]
         .clone()
         .symmetric_eigenvalues()
         .as_slice()
@@ -668,18 +663,15 @@ fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
 
 #[test]
 fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
-    use mandacaru_core::{
-        math::{angular, radial},
-        paw::{
-            multipole::shape_at,
-            multipole_pairs::{pair_cut, radial_moments, smooth_waves, ChannelWaves, Pair},
-            onecenter::{Basis, Projector},
-        },
-        periodic::setup::{
-            remainder::Remainder,
-            shapes::{Atom, Shapes, Sites},
-        },
-        Context,
+    use mandacaru_math::{angular, radial, Context};
+    use mandacaru_paw::{
+        multipole::shape_at, multipole_pairs::pair_cut, multipole_pairs::radial_moments,
+        multipole_pairs::smooth_waves, multipole_pairs::ChannelWaves, multipole_pairs::Pair,
+        onecenter::Basis, onecenter::Projector,
+    };
+    use mandacaru_periodic::{
+        setup::remainder::Remainder, setup::shapes::Atom, setup::shapes::Shapes,
+        setup::shapes::Sites,
     };
     use nalgebra::Matrix3;
     use setup_shells_support::dataset;
@@ -712,12 +704,26 @@ fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
     };
     let shapes = Shapes::new(&ctx, &sites, 13.0).unwrap();
     let projectors = [
-        Projector { l: 0, m: 0, index: 0, real: false },
-        Projector { l: 1, m: 0, index: 0, real: false },
-        Projector { l: 1, m: 1, index: 0, real: false },
+        Projector {
+            l: 0,
+            m: 0,
+            index: 0,
+            real: false,
+        },
+        Projector {
+            l: 1,
+            m: 0,
+            index: 0,
+            real: false,
+        },
+        Projector {
+            l: 1,
+            m: 1,
+            index: 0,
+            real: false,
+        },
     ];
-    let remainder =
-        Remainder::new(&ctx, &ds, &shapes, Basis::Dual, &projectors, center).unwrap();
+    let remainder = Remainder::new(&ctx, &ds, &shapes, Basis::Dual, &projectors, center).unwrap();
 
     // Small-Q finite-field derivative around Q = 0: after factoring out exp(-i Q.R), both L = 0
     // monopoles and L = 1 dipoles are completely absorbed by the compensation charges, so
@@ -771,10 +777,22 @@ fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
     }
     let ch0 = &ds.channels[&0];
     let ch1 = &ds.channels[&1];
-    let rebuild_ps = |ch: &mandacaru_core::paw::record::Channel, l: usize| -> Vec<f64> {
-        let ae: Vec<f64> = ch.ae_waves.iter().flat_map(|b| b.as_slice().iter().copied()).collect();
-        let coeff: Vec<f64> = ch.wave_coefficients.iter().flat_map(|a| a.data().iter().copied()).collect();
-        let wv: Vec<f64> = ch.wavevectors.iter().flat_map(|a| a.data().iter().copied()).collect();
+    let rebuild_ps = |ch: &mandacaru_paw::record::Channel, l: usize| -> Vec<f64> {
+        let ae: Vec<f64> = ch
+            .ae_waves
+            .iter()
+            .flat_map(|b| b.as_slice().iter().copied())
+            .collect();
+        let coeff: Vec<f64> = ch
+            .wave_coefficients
+            .iter()
+            .flat_map(|a| a.data().iter().copied())
+            .collect();
+        let wv: Vec<f64> = ch
+            .wavevectors
+            .iter()
+            .flat_map(|a| a.data().iter().copied())
+            .collect();
         smooth_waves(
             r,
             &ChannelWaves {
@@ -792,17 +810,26 @@ fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
     let ps1 = rebuild_ps(ch1, 1);
     let ae_ps = |p: Projector, i: usize| -> (f64, f64) {
         if p.l == 0 {
-            (ch0.ae_waves[p.index].as_slice()[i], ps0[p.index * r.len() + i])
+            (
+                ch0.ae_waves[p.index].as_slice()[i],
+                ps0[p.index * r.len() + i],
+            )
         } else {
-            (ch1.ae_waves[p.index].as_slice()[i], ps1[p.index * r.len() + i])
+            (
+                ch1.ae_waves[p.index].as_slice()[i],
+                ps1[p.index * r.len() + i],
+            )
         }
     };
     let gl_mu = radial::gauss_legendre(16).unwrap();
     let n_phi = 32usize;
     let d_phi = 2.0 * PI / n_phi as f64;
     let r_cut = pair_cut(ch0.r_cut, ch1.r_cut).max(ds.compensation_radius);
-    let shape_l: [Vec<f64>; 3] =
-        std::array::from_fn(|l| r.iter().map(|&rv| shape_at(rv, ds.compensation_radius, l)).collect());
+    let shape_l: [Vec<f64>; 3] = std::array::from_fn(|l| {
+        r.iter()
+            .map(|&rv| shape_at(rv, ds.compensation_radius, l))
+            .collect()
+    });
 
     for (a, &pa) in projectors.iter().enumerate() {
         for (b, &pb) in projectors.iter().enumerate() {
@@ -817,7 +844,10 @@ fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
                 let ps_b: Vec<f64> = (0..r.len()).map(|i| ae_ps(pb, i).1).collect();
                 let pair = Pair {
                     r,
-                    r_cut: pair_cut(ds.channels[&(pa.l as u32)].r_cut, ds.channels[&(pb.l as u32)].r_cut),
+                    r_cut: pair_cut(
+                        ds.channels[&(pa.l as u32)].r_cut,
+                        ds.channels[&(pb.l as u32)].r_cut,
+                    ),
                     ae: [&ae_a, &ae_b],
                     smooth: [&ps_a, &ps_b],
                     waves: [1, 1],
@@ -869,7 +899,8 @@ fn the_paw_remainder_at_finite_wave_vector_matches_independent_quadrature() {
                         let comp_part = shape_l[0][i] * ang_comp_l[0]
                             + shape_l[1][i] * ang_comp_l[1]
                             + shape_l[2][i] * ang_comp_l[2];
-                        direct += w_ang * (r_weights[i] * r[i] * r[i]) * exp_q * (ae_part - comp_part);
+                        direct +=
+                            w_ang * (r_weights[i] * r[i] * r[i]) * exp_q * (ae_part - comp_part);
                     }
                 }
             }

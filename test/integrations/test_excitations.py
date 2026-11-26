@@ -70,8 +70,12 @@ def test_unsupported_states_raise_by_name():
         crystal.calc.get_excitations(1)
     with pytest.raises(ValueError, match="spin-conserving"):
         hydrogen(unrestricted=True).calc.get_excitations(1, spin="singlet")
-    with pytest.raises(NotImplementedError, match="rVV10"):
-        hydrogen(xc="pbe+rvv10").calc.get_excitations(1)
+
+
+def test_rvv10_with_a_meta_gga_takes_its_kernel():
+    # The rVV10 kernel beside r2SCAN's: a bound, bright-enough excitation, no refusal.
+    found = hydrogen(xc="r2scan+rvv10").calc.get_excitations(1)
+    assert 5.0 < found.energies[0] < 25.0
 
 
 def test_each_request_writes_one_excited_states_block(tmp_path):

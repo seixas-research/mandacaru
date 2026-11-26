@@ -3,11 +3,8 @@
 //! gives the same energy, bands and density, and saves the same file.
 mod setup_support;
 
-use mandacaru_core::{
-    math::storage::MatrixSource,
-    periodic::{Crystal, Options},
-    Context,
-};
+use mandacaru_math::{storage::MatrixSource, Context};
+use mandacaru_periodic::{Crystal, Options};
 
 /// The Si crystal the Rust setup builds, saved under the target folder of the test run.
 fn fixture(name: &str) -> String {

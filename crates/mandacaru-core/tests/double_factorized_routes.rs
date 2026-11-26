@@ -23,38 +23,20 @@ mod paw_supercell_support;
 mod setup_shells_support;
 mod variational_forces_support;
 
-use mandacaru_core::{
-    molecular::{
-        double_factorized::{DoubleFactorized, Representation},
-        integrals::Eri,
-        response::{self, MeasuredDensities, SubspaceOptions},
-        transform, MeanField, MolecularIntegrals, ScfOptions,
-    },
-    quantum::{lagrangian::Ansatz, optimizer, properties, QuantumProblem, SolveOptions, C64},
-    Context, Error,
+use mandacaru_math::{Context, Error, C64};
+use mandacaru_molecular::{
+    double_factorized::DoubleFactorized, double_factorized::Representation, integrals::Eri,
+    transform, MeanField, MolecularIntegrals, ScfOptions,
+};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    lagrangian::Ansatz, optimizer, properties, response, response::MeasuredDensities,
+    response::SubspaceOptions, QuantumProblem, SolveOptions,
 };
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
-use variational_forces_support::oracle;
 
 /// The truncation-0 gate against the dense force, Hartree per Bohr.
 const GATE_ZERO: f64 = 1e-9;
-/// The truncated force against the replay oracle, eV per Angstrom (the gate of FF-4c).
-const GATE_ORACLE: f64 = 1e-6;
-const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
-
-/// Linear H4: two occupied orbitals, degenerate pi pairs, a frozen orbital.
-const H4: [[f64; 3]; 4] = [[0., 0., -2.5], [0., 0., -0.8], [0., 0., 0.9], [0., 0., 2.6]];
-
-/// The linear H4 bent so that no orbital pair is degenerate (the truncated rows of FF-4c).
-const BENT_H4: [[f64; 3]; 4] = [
-    [0., 0., -2.5],
-    [0.35, 0.1, -0.8],
-    [-0.2, 0.3, 0.9],
-    [0.1, -0.15, 2.6],
-];
-
-/// A doublet H3, the unrestricted fixture of `variational_forces.rs`.
-const H3: [[f64; 3]; 3] = [[0., 0., -1.7], [0.3, 0., 0.1], [0., 0.2, 1.6]];
 
 fn worst(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
@@ -90,30 +72,6 @@ fn problem_of(base: &MolecularIntegrals, model: &transform::Model) -> QuantumPro
         .unwrap()
 }
 
-/// The ADAPT sequence of the problem of `model`.
-fn sequence(base: &MolecularIntegrals, model: &transform::Model) -> (Vec<usize>, Vec<f64>) {
-    let solved = problem_of(base, model)
-        .solve(
-            &SolveOptions {
-                adapt: true,
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    (solved.indices, solved.parameters)
-}
-
-/// The state of `sequence` on the problem of `model`, as a vector.
-fn state_of(
-    problem: &QuantumProblem,
-    sequence: &(Vec<usize>, Vec<f64>),
-) -> mandacaru_core::quantum::State {
-    problem
-        .prepare_state(&sequence.0, &sequence.1, true)
-        .unwrap()
-}
-
 /// The real spin-summed RDMs `(gamma, Gamma)` of `psi` over the active orbitals of `problem`.
 fn real_rdms(
     base: &MolecularIntegrals,
@@ -128,49 +86,13 @@ fn real_rdms(
     )
 }
 
-/// The device force of the measured densities `(one, two)` of the model; `two_error` gives the
-/// standard error of every element of `Gamma`.
-fn device(
-    base: &MolecularIntegrals,
-    reference: &MeanField,
-    model: &transform::Model,
-    densities: &(Vec<f64>, Vec<f64>),
-    two_error: Option<&[f64]>,
-    internal: bool,
-) -> response::DeviceGradient {
-    response::device_gradient(
-        base,
-        reference,
-        model,
-        &MeasuredDensities {
-            one: &densities.0,
-            two: &densities.1,
-            one_error: None,
-            two_error,
-        },
-        None,
-        internal,
-    )
-    .unwrap()
-}
-
-/// A row of a truncated gate may be refused by the crossing rule of the force (a kept set within
-/// the trust length of a crossing, `cholesky_force`): that is recorded and the row skipped. Any
-/// other error is a failure of the route.
-fn crossing_or_panic(error: &Error) {
-    assert!(
-        matches!(error, Error::Unsupported(message) if message.contains("crossing")),
-        "the route failed for a reason other than the crossing refusal: {error}"
-    );
-}
-
 /// The Rayleigh-Ritz states of `problem` at the fixed ansatz `sequence`, weights `weights`: the
 /// `k x d` stacked eigenstates.
 fn subspace_states(
     problem: &QuantumProblem,
     sequence: &(Vec<usize>, Vec<f64>),
     weights: &[f64],
-) -> mandacaru_core::quantum::State {
+) -> mandacaru_algebra::State {
     problem
         .solve_subspace_sequence(
             &SolveOptions {
@@ -269,11 +191,6 @@ fn subspace_forces_at_truncation_zero_equal_the_dense_forces() {
         }
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-/// The unrestricted fixture: the doublet H3 with three active orbitals.
-fn doublet() -> (Context, [[f64; 3]; 3]) {
-    (Context::new(Some(2), 1 << 30).unwrap(), H3)
 }
 
 /// The H2 chain on two cells of the PAW-LCAO supercell (the fixture of the supercell pins of

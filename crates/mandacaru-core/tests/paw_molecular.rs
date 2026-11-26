@@ -1,17 +1,11 @@
-use mandacaru_core::{
-    basis::Basis,
-    math::{
-        spline::{simpson, Cubic},
-        SpatialGrid,
-    },
-    molecular::{
-        integrals::{Eri, MolecularCorrections},
-        pair_leaves::PairCorrection,
-        transform, MolecularIntegrals,
-    },
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_basis::Basis;
+use mandacaru_math::{
+    spline::simpson, spline::Cubic, Context, Geometry, LengthUnit, SpatialGrid, C64,
 };
+use mandacaru_molecular::{
+    integrals::Eri, integrals::MolecularCorrections, transform, MolecularIntegrals,
+};
+use mandacaru_paw::pair_leaves::PairCorrection;
 use nalgebra::DMatrix;
 use std::sync::Arc;
 
@@ -195,7 +189,7 @@ fn molecular_paw_species_from_dataset_file() {
             }
         ]
     });
-    let result = mandacaru_core::paw::molecular::build(
+    let result = mandacaru_molecular::paw::build(
         &ctx,
         geometry,
         grid,
@@ -203,7 +197,7 @@ fn molecular_paw_species_from_dataset_file() {
         arrays,
         "spectral",
         1e-5,
-        mandacaru_core::math::storage::Precision::Float64,
+        mandacaru_math::storage::Precision::Float64,
     );
     assert!(result.is_ok());
 }

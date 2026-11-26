@@ -1,8 +1,8 @@
 //! The pieces a spin-orbit construction is rebuilt from.
 use super::Case;
-use mandacaru_core::paw::generate::shells::{partition, Shells};
-use mandacaru_core::paw::generate::spin_orbit::Inputs;
-use mandacaru_core::paw::generate::Generated;
+use mandacaru_paw::generate::spin_orbit::Inputs;
+use mandacaru_paw::generate::Generated;
+use mandacaru_paw::{generate::shells::partition, generate::shells::Shells};
 use std::collections::BTreeMap;
 
 /// What the spin-orbit construction reads of a finished generation. The shells are returned

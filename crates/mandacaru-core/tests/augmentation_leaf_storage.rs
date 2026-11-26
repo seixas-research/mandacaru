@@ -1,4 +1,4 @@
-//! The compact store of the PAW augmentation leaves (`molecular::pair_leaves`): a one-center leaf
+//! The compact store of the PAW augmentation leaves (`paw::pair_leaves`): a one-center leaf
 //! is `F K F^T` with the atom's `m x r` frame shared by its leaves and a small `r x r` core, a
 //! compensation leaf is one dense `m x m` matrix held once for the Hartree-Fock and the
 //! Kohn-Sham stores. The structure (what is held, what is shared) and every operation the
@@ -6,11 +6,8 @@
 //! core only as the test's own oracle.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    molecular::pair_leaves::{Leaf, PairCorrection, PairFactor},
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{Context, C64};
+use mandacaru_paw::{pair_leaves::Leaf, pair_leaves::PairCorrection, pair_leaves::PairFactor};
 use nalgebra::{DMatrix, DVector};
 use paw_molecular_support::{integrals, H2};
 use std::sync::Arc;

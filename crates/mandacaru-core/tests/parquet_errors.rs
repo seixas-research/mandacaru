@@ -11,7 +11,7 @@
 //! untrusted number before charging it would exceed that bound by orders of
 //! magnitude.
 //!
-//! The well-formed inputs are files written by `mandacaru_core::parquet` (the corpus of
+//! The well-formed inputs are files written by `mandacaru_parquet` (the corpus of
 //! `parquet_support`); hand-built files use the public `format` and `thrift` layers.
 
 mod parquet_support;
@@ -23,18 +23,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mandacaru_core::parquet::{
-    self,
-    codec::{self, zstd as zstd_codec},
-    format::{
-        codec as codec_id, encoding, page_type, physical, repetition, ColumnChunk, ColumnMetaData,
-        DataPageHeader, DataPageHeaderV2, DictionaryPageHeader, FileMetaData, KeyValue, PageHeader,
-        RowGroup, SchemaElement,
-    },
-    read_metadata, read_table, Codec, MAGIC,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{
+    self as parquet, codec, codec::zstd as zstd_codec, format::codec as codec_id, format::encoding,
+    format::page_type, format::physical, format::repetition, format::ColumnChunk,
+    format::ColumnMetaData, format::DataPageHeader, format::DataPageHeaderV2,
+    format::DictionaryPageHeader, format::FileMetaData, format::KeyValue, format::PageHeader,
+    format::RowGroup, format::SchemaElement, read_metadata, read_table, Codec, MAGIC,
 };
-use mandacaru_core::{Context, Error};
-use parquet_support::{fixture, mutate, target, Directory, Part, Rng, Target};
+use parquet_support::{fixture, mutate, target, Directory, Rng, Target};
 
 // ---------------------------------------------------------------------------
 // Counting allocator (per thread, armed only inside `measured`).
@@ -1532,34 +1529,9 @@ fn snappy_pages_the_decoder_must_refuse() {
 // Truncation and mutation sweeps.
 // ---------------------------------------------------------------------------
 
-fn weight(part: Part) -> usize {
-    match part {
-        Part::Head => 1,
-        Part::Trailer => 2,
-        Part::Footer => 6,
-        Part::PageHeader => 6,
-        Part::ZstdBody | Part::SnappyBody => 6,
-        Part::PlainBody => 3,
-    }
-}
-
-const MUTATION_TARGETS: [&str; 8] = [
-    "hamiltonian/zstd.parquet",
-    "hamiltonian/uncompressed.parquet",
-    "hamiltonian/zstd_multi_page.parquet",
-    "hamiltonian/uncompressed_multi_page.parquet",
-    "hamiltonian/zstd_empty.parquet",
-    "generic/zstd.parquet",
-    "generic/zstd_multi_page.parquet",
-    "generic/uncompressed_multi_page.parquet",
-];
-
-/// Cases of the main mutation sweep: well above the 100,000 the plan asks for.
-const MUTATION_CASES: usize = 120_000;
-
 #[test]
 fn a_mutated_hamiltonian_file_never_panics_through_document_read() {
-    use mandacaru_core::persistence::{Document, HAMILTONIAN};
+    use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
     let names = [
         "hamiltonian/zstd.parquet",
         "hamiltonian/uncompressed.parquet",
@@ -1894,7 +1866,7 @@ fn a_zero_row_chunk_with_an_empty_dictionary_page_still_reads() {
 
 #[test]
 fn a_large_count_entry_is_refused_before_it_becomes_a_json_tree() {
-    use mandacaru_core::persistence::{Document, HAMILTONIAN};
+    use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
     // A zero-term Hamiltonian whose particle-count entry is 1M small numbers:
     // parsed into a JSON tree it would take about 16 times its text.
     let big = format!("[{}0]", "0,".repeat(1_000_000));

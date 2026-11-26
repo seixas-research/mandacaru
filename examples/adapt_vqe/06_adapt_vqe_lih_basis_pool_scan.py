@@ -37,7 +37,6 @@ def calculate(output: Path, spacing: float, half_width: float,
     """Calculate every point and retain its convergence information."""
     import ase
     import mandacaru
-    import scipy
     from ase import Atoms
     from mandacaru import Mandacaru
     from mandacaru.integrals import Grid
@@ -54,7 +53,6 @@ def calculate(output: Path, spacing: float, half_width: float,
         "mandacaru_version": mandacaru.__version__,
         "python_version": platform.python_version(),
         "numpy_version": np.__version__,
-        "scipy_version": scipy.__version__,
         "ase_version": ase.__version__,
         "basis_sets": list(BASES), "pools": list(POOLS),
         "mapping": "jordan_wigner", "active_space": {"frozen": "auto"},

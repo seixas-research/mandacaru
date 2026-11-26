@@ -1,7 +1,7 @@
 //! The matrix-free Davidson solvers of `math::davidson` against dense eigensolves.
-use mandacaru_core::math::{
-    davidson::{lowest, lowest_paired, lowest_root, solve_shifted, Options, Paired, Symmetric},
-    linalg::real_eigen,
+use mandacaru_math::{
+    davidson::lowest, davidson::lowest_paired, davidson::lowest_root, davidson::solve_shifted,
+    davidson::Options, davidson::Paired, davidson::Symmetric, linalg::real_eigen,
 };
 use nalgebra::DMatrix;
 
@@ -32,7 +32,7 @@ impl Symmetric for Dense {
     fn diagonal(&self) -> Vec<f64> {
         self.0.diagonal().iter().copied().collect()
     }
-    fn apply(&self, block: &DMatrix<f64>) -> mandacaru_core::Result<DMatrix<f64>> {
+    fn apply(&self, block: &DMatrix<f64>) -> mandacaru_math::Result<DMatrix<f64>> {
         Ok(&self.0 * block)
     }
 }
@@ -47,10 +47,10 @@ impl Paired for DensePair {
     fn diagonal(&self) -> Vec<f64> {
         self.difference.diagonal().iter().copied().collect()
     }
-    fn sum(&self, block: &DMatrix<f64>) -> mandacaru_core::Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<f64>) -> mandacaru_math::Result<DMatrix<f64>> {
         Ok(&self.sum * block)
     }
-    fn difference(&self, block: &DMatrix<f64>) -> mandacaru_core::Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<f64>) -> mandacaru_math::Result<DMatrix<f64>> {
         Ok(&self.difference * block)
     }
 }

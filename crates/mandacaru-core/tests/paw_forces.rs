@@ -8,76 +8,13 @@
 //! densities, Richardson steps) kept as a test oracle.
 mod paw_forces_support;
 
-use mandacaru_core::{
-    math::storage::Precision,
-    molecular::{MeanField, MolecularIntegrals},
-    Context, Geometry, LengthUnit,
-};
-use paw_forces_support::{
-    fixed_density_derivative,
-    synthetic::{displaced, integrals, integrals_in, options, solve, Method, H2},
+use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit};
+use mandacaru_molecular::{MeanField, MolecularIntegrals};
+use paw_forces_support::synthetic::{
+    displaced, integrals, integrals_in, options, solve, Method, H2,
 };
 
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
-
-/// Richardson-extrapolated derivative of independently converged total
-/// energies on the same fixed grid, in Hartree per Bohr.
-fn energy_derivative(
-    base: &MolecularIntegrals,
-    method: Method,
-    particles: [usize; 2],
-    atom: usize,
-    axis: usize,
-) -> f64 {
-    let energy = |delta: f64| {
-        let moved = displaced(base, atom, axis, delta);
-        solve(&moved, method, particles).free_energy() + moved.nuclear
-    };
-    let h = 1e-3;
-    let coarse = (energy(h) - energy(-h)) / (2. * h);
-    let fine = (energy(0.5 * h) - energy(-0.5 * h)) / h;
-    (4. * fine - coarse) / 3.
-}
-/// Largest |F_analytic - F_reference| in eV/Angstrom over the listed
-/// components, for the reconverged energies and for the retired fixed-density
-/// finite difference; both are printed for the record.
-fn check(
-    label: &str,
-    base: &MolecularIntegrals,
-    method: Method,
-    particles: [usize; 2],
-    components: &[(usize, usize)],
-    tolerance_ev: f64,
-) -> Vec<f64> {
-    let state = solve(base, method, particles);
-    let gradient = base.gradient(&state).unwrap();
-    assert!(gradient.hellmann_feynman.is_none() && gradient.pulay.is_none());
-    assert_eq!(gradient.scheme, "analytic");
-    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    let (mut worst, mut worst_retired) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let reference = energy_derivative(base, method, particles, atom, axis);
-        let (retired, _) = fixed_density_derivative(base, &state, atom, axis);
-        let analytic = gradient.total.as_slice()[3 * atom + axis];
-        worst = worst.max((analytic - reference).abs() * to_ev);
-        worst_retired = worst_retired.max((analytic - retired).abs() * to_ev);
-    }
-    println!(
-        "{label}: max |F - F_scf| = {worst:.3e} eV/A, max |F - F_retired| = {worst_retired:.3e} eV/A, \
-         stationarity {:.2e}, max |F| = {:.4} eV/A",
-        gradient.stationarity.unwrap(),
-        gradient.total.as_slice().iter().fold(0f64, |a, v| a.max(v.abs())) * to_ev
-    );
-    assert!(
-        worst.is_finite() && worst < tolerance_ev,
-        "{label}: {worst:.3e} eV/A"
-    );
-    assert!(
-        worst_retired.is_finite() && worst_retired < tolerance_ev,
-        "{label} against the retired expression: {worst_retired:.3e} eV/A"
-    );
-    gradient.total.as_slice().to_vec()
-}
 
 #[test]
 fn the_net_force_is_the_egg_box_ripple_the_fixed_grid_energy_has_under_a_rigid_translation() {

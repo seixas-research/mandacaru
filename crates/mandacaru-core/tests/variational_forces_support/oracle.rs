@@ -3,21 +3,15 @@
 //! displaced SCF solutions, MP2 selections and transformations, the displaced orbitals followed
 //! by assignment and, inside exactly degenerate clusters, by the polar factor of their overlap.
 #![allow(dead_code)]
-use mandacaru_core::{
-    math::rigid,
-    molecular::{
-        double_factorized::Replay,
-        response::{match_orbitals, orbitals, Stationarity, DEGENERACY_TOLERANCE},
-        transform::Model,
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    product,
-    quantum::{
-        lagrangian::{self, Ansatz, Residual},
-        properties::{self, SpatialRdms},
-        QuantumProblem, C64,
-    },
-    Buffer, Error, Geometry, LengthUnit, Result,
+use mandacaru_math::{product, rigid, Buffer, Error, Geometry, LengthUnit, Result, C64};
+use mandacaru_models::spin::SpinRep;
+use mandacaru_molecular::{
+    double_factorized::Replay, frame::DEGENERACY_TOLERANCE, transform::Model, MeanField,
+    MolecularIntegrals, ScfOptions,
+};
+use mandacaru_quantum::{
+    lagrangian, lagrangian::Ansatz, lagrangian::Residual, properties, properties::SpatialRdms,
+    response::match_orbitals, response::orbitals, response::Stationarity, QuantumProblem,
 };
 use nalgebra::DMatrix;
 use std::{borrow::Cow, sync::Arc};
@@ -90,9 +84,9 @@ impl Alignment {
 pub fn degeneracy_labels(reference: &MeanField, model: &Model) -> Option<Vec<f64>> {
     let source: &[f64] = if let Some(rotation) = &model.orbital_rotation {
         &rotation.occupations
-    } else if reference.method == "uhf" {
+    } else if reference.method == SpinRep::Unrestricted {
         &reference.natural_occupations
-    } else if reference.method == "rhf" {
+    } else if reference.method == SpinRep::Restricted {
         reference.energies.first()?
     } else {
         return None;
@@ -113,7 +107,7 @@ pub fn degeneracy_labels(reference: &MeanField, model: &Model) -> Option<Vec<f64
 /// physical, continuous rotation.
 #[allow(clippy::too_many_arguments)]
 pub fn align_orbitals(
-    context: &mandacaru_core::Context,
+    context: &mandacaru_math::Context,
     old: &Matrix,
     new: &Matrix,
     particles: [usize; 2],
@@ -286,7 +280,7 @@ pub fn gradient(
         directions: chosen,
         replay,
     } = *options;
-    if integrals.samples.precision() != mandacaru_core::math::storage::Precision::Float64 {
+    if integrals.samples.precision() != mandacaru_math::storage::Precision::Float64 {
         return Err(invalid(
             "variational forces difference the energy over a finite step and require float64 orbital samples",
         ));
@@ -299,7 +293,7 @@ pub fn gradient(
     if !step.is_finite()
         || step <= 0.
         || reference.functional.is_some()
-        || reference.method == "ghf"
+        || reference.method == SpinRep::Spinor
         || !reference.converged
         || model.m * 2 != problem.encoding.modes
         || model.particles != problem.encoding.particles
@@ -316,7 +310,7 @@ pub fn gradient(
         let unit = vec![C64::new(1., 0.); model.m];
         let energy = contracted(model, &rdm, &identity, &unit)?;
         let action = problem.hamiltonian.apply(ctx, basis, state)?;
-        let expected = mandacaru_core::quantum::evolution::inner(state, action.as_slice()).re;
+        let expected = mandacaru_quantum::evolution::inner(state, action.as_slice()).re;
         if (energy - expected).abs() > 1e-7 {
             return Err(invalid("the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian energy"));
         }

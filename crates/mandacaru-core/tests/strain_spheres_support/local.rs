@@ -19,17 +19,15 @@ use crate::{
     setup_pulay_support::Fixture,
     strain_samples_support::{entry, Carried},
 };
-use mandacaru_core::{
-    paw::local_split::{short_range_potential, short_range_potential_derivative},
-    periodic::setup::{
-        basis_gradient::{short_range_cross, ShortRange},
-        ions::LocalPotential,
-        pulay::Matrix,
-        shapes::visit_lattice,
-        shells::{DenseRows, Sampling, Shells},
-        spheres::{chunk_size, Sphere},
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    local_split::short_range_potential, local_split::short_range_potential_derivative,
+};
+use mandacaru_periodic::{
+    setup::basis_gradient::short_range_cross, setup::basis_gradient::ShortRange,
+    setup::ions::LocalPotential, setup::pulay::Matrix, setup::shapes::visit_lattice,
+    setup::shells::DenseRows, setup::shells::Sampling, setup::shells::Shells,
+    setup::spheres::chunk_size, setup::spheres::Sphere,
 };
 use nalgebra::{DMatrixView, Matrix3, Vector3};
 use num_complex::Complex64;

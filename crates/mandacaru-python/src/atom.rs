@@ -1,10 +1,8 @@
 //! Typed reference-atom boundaries; the SCF, the radial equations and the configuration
-//! selection all execute in `mandacaru_core::models`.
+//! selection all execute in `mandacaru_models`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::models::{
-    atom::{self, AtomModel, AtomOptions},
-    relativity::{self, Treatment},
-    selection, xc,
+use mandacaru_models::{
+    atom, atom::AtomModel, atom::AtomOptions, relativity, relativity::Treatment, selection, xc,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyDict};

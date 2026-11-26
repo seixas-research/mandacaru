@@ -14,7 +14,7 @@ GOOD = {
     "names": ["mandacaru/__init__.py", "mandacaru/_native.cpython-314-darwin.so",
               "mandacaru-1.dist-info/METADATA", "mandacaru-1.dist-info/WHEEL",
               "mandacaru-1.dist-info/entry_points.txt"],
-    "metadata": "Name: mandacaru\nRequires-Dist: numpy>=2.0.0\nRequires-Dist: scipy\nRequires-Dist: pytest-cov; extra == 'dev'\n",
+    "metadata": "Name: mandacaru\nRequires-Dist: numpy>=2.0.0\nRequires-Dist: ase>=3.29\nRequires-Dist: pytest-cov; extra == 'dev'\n",
     "wheel_metadata": "Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: cp314-cp314-macosx_26_0_arm64\n",
     "entry_points": "[console_scripts]\n" + "".join(f"{k} = {v}\n" for k, v in SCRIPTS.items()),
 }
@@ -52,7 +52,7 @@ def test_the_wheel_is_a_platform_wheel():
     assert problems(wheel_metadata="Root-Is-Purelib: false\nTag: py3-none-any\n")
 
 
-@pytest.mark.parametrize("retired", ["pandas", "pyarrow", "fastparquet"])
+@pytest.mark.parametrize("retired", ["pandas", "pyarrow", "fastparquet", "scipy"])
 def test_a_retired_parquet_requirement_is_refused_with_other_requirements_present(retired):
     for line in (retired, retired + ">=1", retired + "[x]", retired + " (>=1)"):
         assert any("retired requirement" in p

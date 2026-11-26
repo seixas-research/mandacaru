@@ -1,7 +1,9 @@
 //! The split-valence multiple-zeta construction: grids that start at zero or at
 //! the step, the two splitting schemes, the polynomial match and the refusals.
-use mandacaru_core::basis::radial::{zeta_values, zeta_values_by_fraction, zetas, Table};
-use mandacaru_core::Context;
+use mandacaru_basis::{
+    radial::zeta_values, radial::zeta_values_by_fraction, radial::zetas, radial::Table,
+};
+use mandacaru_math::Context;
 
 fn context() -> Context {
     Context::new(Some(1), 256 << 20).unwrap()

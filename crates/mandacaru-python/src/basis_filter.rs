@@ -1,9 +1,9 @@
 //! Bindings of the Fourier filter of a radial basis function. Arrays are copied in
-//! and returned owned; the numerics are in `mandacaru_core::basis::filter`.
+//! and returned owned; the numerics are in `mandacaru_basis::filter`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::basis::filter::{self, Method, Options};
+use mandacaru_basis::{filter, filter::Method, filter::Options};
 use numpy::PyReadonlyArray1;
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 
 /// `(filtered, report)`: the table with the content above `k_c` removed and
 /// `(residual_before, residual_after, support_radius, mask_radius, masked,
@@ -59,35 +59,9 @@ fn radial_filter<'py>(
     Ok((array(py, &[filtered.len()], filtered)?, report))
 }
 
-/// Fraction of `int R^2 r^2 dr` carried by wave-vectors below `k_c`.
-#[pyfunction]
-#[pyo3(signature = (context, r, values, l, k_c, oversample=None))]
-fn radial_band_weight(
-    context: PyRef<'_, PyContext>,
-    py: Python<'_>,
-    r: PyReadonlyArray1<'_, f64>,
-    values: PyReadonlyArray1<'_, f64>,
-    l: usize,
-    k_c: f64,
-    oversample: Option<usize>,
-) -> PyResult<f64> {
-    let ctx = context.inner.clone();
-    let oversample = oversample.unwrap_or(Options::default().oversample);
-    if oversample == 0 {
-        return Err(PyValueError::new_err(
-            "the transform oversampling must be at least 1",
-        ));
-    }
-    let (r, _a) = copy(&ctx, &r)?;
-    let (values, _b) = copy(&ctx, &values)?;
-    py.detach(|| filter::band_weight(&ctx, &r, &values, l, k_c, oversample))
-        .map_err(error)
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The filter methods, the default first: one definition, in Rust.
     m.add("RADIAL_FILTER_METHODS", Method::NAMES.to_vec())?;
     m.add_function(wrap_pyfunction!(radial_filter, m)?)?;
-    m.add_function(wrap_pyfunction!(radial_band_weight, m)?)?;
     Ok(())
 }

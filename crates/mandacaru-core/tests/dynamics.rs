@@ -1,10 +1,8 @@
 //! The echo correlation and its spectrum (`quantum::dynamics`).
-use mandacaru_core::{
-    quantum::{
-        dynamics::{echo_peaks, fourier_spectrum, qpe_ground_overlap, qpe_readout, Propagator},
-        C64,
-    },
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{
+    dynamics::echo_peaks, dynamics::fourier_spectrum, dynamics::qpe_ground_overlap,
+    dynamics::qpe_readout, dynamics::Propagator,
 };
 
 fn context() -> Context {
@@ -85,7 +83,8 @@ fn the_nested_otoc_at_zero_time_is_the_bare_operator_product() {
 
 #[test]
 fn the_qpe_window_is_the_widened_gershgorin_bound() {
-    use mandacaru_core::quantum::{dynamics::qpe_window, Operator};
+    use mandacaru_algebra::Operator;
+    use mandacaru_quantum::dynamics::qpe_window;
     let ctx = context();
     let h = Operator::new(
         &ctx,
@@ -110,7 +109,7 @@ fn the_qpe_window_is_the_widened_gershgorin_bound() {
 
 #[test]
 fn the_qpe_memory_counts_the_full_register() {
-    use mandacaru_core::quantum::dynamics::{qpe_memory, QPE_WORKING_SET_FACTOR};
+    use mandacaru_quantum::{dynamics::qpe_memory, dynamics::QPE_WORKING_SET_FACTOR};
     let m = qpe_memory(4, 10, None, 16).unwrap();
     assert_eq!(
         (m.statevector, m.unitary, m.dense),
@@ -160,7 +159,7 @@ fn the_ground_overlap_sums_the_levels_within_the_tolerance_of_the_lowest() {
     // The same levels in eV give the same sum.
     let ev: Vec<f64> = exact
         .iter()
-        .map(|e| e * mandacaru_core::units::HARTREE_TO_EV)
+        .map(|e| e * mandacaru_math::units::HARTREE_TO_EV)
         .collect();
     assert_eq!(qpe_ground_overlap(&ev, &overlaps, false).unwrap(), 0.75);
     assert!(qpe_ground_overlap(&exact, &overlaps[..3], true).is_err());
@@ -183,7 +182,7 @@ fn the_echo_peaks_are_the_positive_energy_maxima_above_the_threshold() {
 
 #[test]
 fn the_norm_of_a_stored_state_is_the_root_of_its_float64_inner_product() {
-    use mandacaru_core::quantum::amplitude::norm;
+    use mandacaru_algebra::amplitude::norm;
     // |3 + 4i|^2 + |12i|^2 = 25 + 144, so the norm is 13; a complex64 state sums in float64 too.
     assert_eq!(norm(&[C64::new(3., 4.), C64::new(0., 12.)]), 13.);
     assert_eq!(
@@ -198,7 +197,9 @@ fn the_norm_of_a_stored_state_is_the_root_of_its_float64_inner_product() {
 
 #[test]
 fn the_qpe_unitary_shifts_by_minus_the_window_floor_and_runs_for_a_full_period() {
-    use mandacaru_core::quantum::dynamics::{qpe_layout, qpe_unitary, sign_phase, state_qubits};
+    use mandacaru_quantum::{
+        dynamics::qpe_layout, dynamics::qpe_unitary, dynamics::sign_phase, dynamics::state_qubits,
+    };
     let (shift, time) = qpe_unitary(-2.0, 0.5).unwrap();
     assert_eq!(shift, 2.0);
     assert_eq!(time, -2.0 * std::f64::consts::PI / 2.5);

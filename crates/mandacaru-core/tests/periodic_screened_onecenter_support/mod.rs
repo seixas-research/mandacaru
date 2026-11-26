@@ -2,18 +2,12 @@
 //! rotated dense tensor the older `Hybrid` evaluator takes, and reproducible densities.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    paw::{
-        onecenter::Basis,
-        pair_tables::{layout, Projector},
-        record::PawDataset,
-        screened_atom::{screened, ScreenedAtom},
-        species_tables::SpeciesTables,
-    },
-    periodic::screened_onecenter::harmonic_rotation,
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_paw::{
+    onecenter::Basis, pair_tables::layout, pair_tables::Projector, record::PawDataset,
+    screened_atom::screened, screened_atom::ScreenedAtom, species_tables::SpeciesTables,
 };
+use mandacaru_periodic::screened_onecenter::harmonic_rotation;
 use nalgebra::DMatrix;
 use std::path::PathBuf;
 

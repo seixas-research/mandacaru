@@ -2,15 +2,10 @@
 //! the same Hamiltonian, the refusals of settings float32 cannot resolve, and
 //! the state-memory saving. Hamiltonian, parameters and reductions are float64
 //! in both; only the stored state differs.
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{
-        dynamics::{qpe, Propagator},
-        evolution, optimizer,
-        sparse::SparseMatrix,
-        Basis, Encoding, Operator, QuantumProblem, SolveOptions, C64,
-    },
-    Context, Error,
+use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator};
+use mandacaru_math::{storage::Precision, Context, Error, C64};
+use mandacaru_quantum::{
+    dynamics::qpe, dynamics::Propagator, evolution, optimizer, QuantumProblem, SolveOptions,
 };
 
 fn context(megabytes: usize) -> Context {

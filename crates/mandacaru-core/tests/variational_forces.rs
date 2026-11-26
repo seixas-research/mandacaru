@@ -4,15 +4,13 @@
 mod paw_forces_support;
 mod variational_forces_support;
 
-use mandacaru_core::{
-    molecular::{
-        transform,
-        variational_gradient::{extended_rdms, two_body_forms, FixedDensities},
-        MeanField, MolecularIntegrals,
-    },
-    quantum::{properties, SolveOptions, C64},
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{Context, Geometry, LengthUnit, C64};
+use mandacaru_molecular::{
+    transform, variational_gradient::extended_rdms, variational_gradient::two_body_forms,
+    variational_gradient::FixedDensities, MeanField, MolecularIntegrals,
 };
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{properties, SolveOptions};
 use nalgebra::DMatrix;
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 
@@ -192,8 +190,8 @@ fn parity_with(
     active: Option<&str>,
     shift: f64,
 ) {
-    use mandacaru_core::molecular::response;
-    use mandacaru_core::quantum::lagrangian::Ansatz;
+    use mandacaru_quantum::lagrangian::Ansatz;
+    use mandacaru_quantum::response;
     use variational_forces_support::oracle;
     let ctx = &base.context;
     {
@@ -321,8 +319,8 @@ const H4: [[f64; 3]; 4] = [[0., 0., -2.5], [0., 0., -0.8], [0., 0., 0.9], [0., 0
 /// a stationary state of lower energy that the Lagrangian correction accepts.
 #[test]
 fn a_loosely_stopped_h4_state_is_polished_to_a_stationary_one_before_its_force() {
-    use mandacaru_core::quantum::{
-        lagrangian::{Ansatz, Options, Polishing, Residual},
+    use mandacaru_quantum::{
+        lagrangian::Ansatz, lagrangian::Options, lagrangian::Polishing, lagrangian::Residual,
         optimizer,
     };
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -549,9 +547,9 @@ fn a_triplet_with_an_mp2_active_space_matches_the_oracle() {
 
 #[test]
 fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() {
-    use mandacaru_core::{
-        molecular::response::{self, SubspaceOptions},
-        quantum::{lagrangian::Ansatz, optimizer, search::vasqa::SearchOptions},
+    use mandacaru_quantum::{
+        lagrangian::Ansatz, optimizer, response, response::SubspaceOptions,
+        search::vasqa::SearchOptions,
     };
 
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
@@ -702,9 +700,8 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 },
             )
             .unwrap();
-            if let mandacaru_core::quantum::lagrangian::SubspaceResidual::Corrected {
-                z: fixed_z,
-                ..
+            if let mandacaru_quantum::lagrangian::SubspaceResidual::Corrected {
+                z: fixed_z, ..
             } = problem
                 .subspace_lagrangian(&shifted_ansatz, &weights, shifted_root, &Default::default())
                 .unwrap()
@@ -822,12 +819,9 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
 /// `[1.0]` is the single-state polish.
 #[test]
 fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_its_force() {
-    use mandacaru_core::{
-        molecular::response::{self, SubspaceOptions},
-        quantum::{
-            lagrangian::{Ansatz, Options, Polishing, Skip, Verdict},
-            optimizer,
-        },
+    use mandacaru_quantum::{
+        lagrangian::Ansatz, lagrangian::Options, lagrangian::Polishing, lagrangian::Skip,
+        lagrangian::Verdict, optimizer, response, response::SubspaceOptions,
     };
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {

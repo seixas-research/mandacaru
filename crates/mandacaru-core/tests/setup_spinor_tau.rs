@@ -4,11 +4,10 @@
 //! `P = diag(P_a, P_b)` against the scalar densities of each spin. The Python freeze cannot be
 //! replayed: it holds the gradients of the first k-point only, and the density needs every one,
 //! so these identities (which the freeze satisfies to 0.0) are the gate.
-use mandacaru_core::{
-    periodic::setup::spinor_tau::{
-        density_and_projected, scalar_kinetic_density, spinor_kinetic_density, spinor_magnetization,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_periodic::{
+    setup::spinor_tau::density_and_projected, setup::spinor_tau::scalar_kinetic_density,
+    setup::spinor_tau::spinor_kinetic_density, setup::spinor_tau::spinor_magnetization,
 };
 use num_complex::Complex64;
 

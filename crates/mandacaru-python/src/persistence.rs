@@ -1,5 +1,6 @@
 use super::error;
-use mandacaru_core::{persistence::Document, Context};
+use mandacaru_core::persistence::Document;
+use mandacaru_math::Context;
 use pyo3::{prelude::*, types::PyDict};
 use std::{path::Path, sync::Mutex};
 
@@ -25,7 +26,7 @@ impl PySnapshot {
     }
     #[pyo3(signature = (path, compression = "zstd"))]
     fn save_parquet(&self, py: Python<'_>, path: &str, compression: &str) -> PyResult<()> {
-        let codec = mandacaru_core::parquet::Codec::parse(compression).map_err(error)?;
+        let codec = mandacaru_parquet::Codec::parse(compression).map_err(error)?;
         py.detach(|| {
             self.inner
                 .save_parquet(&self.context, Path::new(path), codec)
@@ -90,7 +91,7 @@ impl PySnapshot {
 }
 #[pyclass(name = "RunLedger", module = "mandacaru._native", frozen)]
 pub struct PyLedger {
-    pub inner: Mutex<mandacaru_core::execution::RunLedger>,
+    pub inner: Mutex<mandacaru_quantum::measurement::RunLedger>,
 }
 #[pymethods]
 impl PyLedger {

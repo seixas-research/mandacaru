@@ -1,12 +1,6 @@
 //! Geometry, grid-index and workspace values at the language boundary.
 use super::{array, error, layout, Array};
-use mandacaru_core::{
-    math::{
-        grid::{self, GridBox},
-        SpatialGrid,
-    },
-    Buffer, Geometry, Grid, LengthUnit,
-};
+use mandacaru_math::{grid, grid::GridBox, Buffer, Geometry, Grid, LengthUnit, SpatialGrid};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 #[pyclass(name = "Geometry", module = "mandacaru._native", frozen)]
@@ -190,6 +184,20 @@ impl PySpatialGrid {
     #[getter]
     fn step_bohr<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, f64>> {
         array(py, &[3, 3], self.inner.step_values().to_vec())
+    }
+    /// The cell the grid spans, one lattice vector per row (Bohr; `SpatialGrid::cell_vectors`).
+    #[getter]
+    fn cell_bohr<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, f64>> {
+        array(
+            py,
+            &[3, 3],
+            self.inner
+                .cell_vectors()
+                .iter()
+                .flatten()
+                .copied()
+                .collect(),
+        )
     }
     #[getter]
     fn dv_bohr3(&self) -> f64 {
@@ -564,7 +572,7 @@ fn fractional_coordinates<'py>(
 ) -> PyResult<Array<'py, f64>> {
     let (cell, positions) = (rows(&cell)?, points(&positions)?);
     let out = py
-        .detach(|| mandacaru_core::geometry::fractional_coordinates(&cell, &positions, pbc, wrap))
+        .detach(|| mandacaru_math::geometry::fractional_coordinates(&cell, &positions, pbc, wrap))
         .map_err(error)?;
     array(py, &[out.len(), 3], out.concat())
 }
@@ -585,7 +593,7 @@ fn repeat_cell<'py>(
         return Err(PyValueError::new_err("one moment per atom"));
     }
     let out = py
-        .detach(|| mandacaru_core::geometry::repeat_cell(&cell, &positions, &numbers, repeats))
+        .detach(|| mandacaru_math::geometry::repeat_cell(&cell, &positions, &numbers, repeats))
         .map_err(error)?;
     let moments = out.source.iter().map(|&i| moments[i]).collect();
     Ok((
@@ -608,7 +616,7 @@ fn neighbor_vectors<'py>(
 ) -> PyResult<Vec<Array<'py, f64>>> {
     let (cell, positions) = (rows(&cell)?, points(&positions)?);
     let found = py
-        .detach(|| mandacaru_core::geometry::neighbor_vectors(&cell, pbc, &positions, cutoff))
+        .detach(|| mandacaru_math::geometry::neighbor_vectors(&cell, pbc, &positions, cutoff))
         .map_err(error)?;
     found
         .into_iter()

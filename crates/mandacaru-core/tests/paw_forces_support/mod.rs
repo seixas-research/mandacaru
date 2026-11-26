@@ -12,13 +12,9 @@
 
 pub mod synthetic;
 
-use mandacaru_core::{
-    math::{fft::Poisson, storage::Precision},
-    models::{functional, xc},
-    molecular::{MeanField, MolecularIntegrals},
-    quantum::C64,
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{fft::Poisson, storage::Precision, Context, Geometry, LengthUnit, C64};
+use mandacaru_models::{functional, xc};
+use mandacaru_molecular::{MeanField, MolecularIntegrals};
 use nalgebra::{DMatrix, DVector};
 use std::collections::BTreeMap;
 
@@ -47,7 +43,7 @@ pub fn richardson(h: f64, mut value: impl FnMut(f64) -> f64) -> (f64, f64) {
 fn electronic(rebuilt: &MolecularIntegrals, state: &MeanField, d: &[Matrix]) -> f64 {
     match state.functional.as_deref() {
         Some(name) => rebuilt.kohn_sham_energy(name, d).unwrap(),
-        None => rebuilt.hartree_fock_energy(&state.method, d).unwrap(),
+        None => rebuilt.hartree_fock_energy(state.method, d).unwrap(),
     }
 }
 /// The retired route: the derivative of the energy expression at fixed
@@ -82,13 +78,14 @@ pub struct Ao {
 }
 pub fn ao_state(base: &MolecularIntegrals, state: &MeanField) -> Ao {
     let m = base.m();
-    let weight = if state.method == "rhf" { 2. } else { 1. };
+    let restricted = state.method == mandacaru_models::spin::SpinRep::Restricted;
+    let weight = if restricted { 2. } else { 1. };
     let mut density = Vec::new();
     let mut orbitals = Vec::new();
     for (spin, d) in state.densities.iter().enumerate() {
         let ortho = d.map(|v| v.re);
         density.push(&base.lowdin * &ortho * &base.lowdin);
-        let count = if state.method == "rhf" {
+        let count = if restricted {
             state.particles[0]
         } else {
             state.particles[spin]
@@ -194,7 +191,7 @@ pub fn term_energies(
         }
         let definition = functional(name).unwrap();
         let relativistic =
-            dft.relativistic_exchange && matches!(definition.semilocal, "lda" | "pbe");
+            dft.relativistic_exchange && definition.semilocal.relativistic_exchange();
         // A meta-GGA sees the orbitals' own kinetic energy density and density
         // gradient (product rule), the partial core's by the grid.
         let meta = if definition.requires_tau {
@@ -403,9 +400,7 @@ pub fn term_derivatives(
     out
 }
 /// The analytic gradient summed by term (`name` before the first `/`).
-pub fn by_term(
-    gradient: &mandacaru_core::molecular::forces::Gradient,
-) -> BTreeMap<String, Vec<f64>> {
+pub fn by_term(gradient: &mandacaru_molecular::forces::Gradient) -> BTreeMap<String, Vec<f64>> {
     let mut out: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for (name, values) in &gradient.terms {
         let term = name.split('/').next().unwrap().to_string();

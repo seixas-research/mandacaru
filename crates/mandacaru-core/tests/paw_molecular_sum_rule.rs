@@ -11,7 +11,8 @@
 //! The library is `$MANDACARU_PAW_PATH`; a missing one FAILS the test.
 mod paw_molecular_support;
 
-use mandacaru_core::{paw::molecular::Arrays, Context};
+use mandacaru_math::Context;
+use mandacaru_molecular::paw::Arrays;
 use paw_molecular_support::{analytic_shells, dataset, grid_pairs, molecule};
 use std::f64::consts::PI;
 

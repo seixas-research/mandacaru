@@ -2,8 +2,8 @@
 
 mod paw_record_support;
 
-use mandacaru_core::paw::record::PawDataset;
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_paw::record::PawDataset;
 use paw_record_support::*;
 
 // ---------------------------------------------------------------------------
@@ -43,15 +43,15 @@ fn the_local_potential_reproduces_a_cubic_exactly_and_has_the_ionic_tail() {
 
 #[test]
 fn a_potential_built_from_the_bare_table_is_the_records_own() {
-    use mandacaru_core::paw::record::LocalPotential;
+    use mandacaru_paw::record::LocalPotential;
     let ctx = context();
-    let recipe = mandacaru_core::paw::generate::recipe::Recipe::for_dataset(
+    let recipe = mandacaru_paw::generate::recipe::Recipe::for_dataset(
         "H",
         "lda",
-        mandacaru_core::models::relativity::Treatment::Scalar,
+        mandacaru_models::relativity::Treatment::Scalar,
     )
     .unwrap();
-    let ds = mandacaru_core::paw::generate::generate(&ctx, &recipe)
+    let ds = mandacaru_paw::generate::generate(&ctx, &recipe)
         .unwrap()
         .dataset;
     let (own, bare) = (

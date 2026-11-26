@@ -20,7 +20,7 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_spheres_support;
 
-use mandacaru_core::periodic::setup::strain_spheres::linear_strain;
+use mandacaru_periodic::setup::strain_spheres::linear_strain;
 use num_complex::Complex64;
 use setup_gradients_support::context;
 use strain_spheres_support::{

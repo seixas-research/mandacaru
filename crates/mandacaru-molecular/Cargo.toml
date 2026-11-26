@@ -1,0 +1,26 @@
+[package]
+name = "mandacaru-molecular"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Molecular integrals, SCF, DFT, forces, excitations and model building"
+
+[dependencies]
+mandacaru-math.workspace = true
+mandacaru-algebra.workspace = true
+mandacaru-models.workspace = true
+mandacaru-basis.workspace = true
+mandacaru-paw.workspace = true
+mandacaru-periodic.workspace = true
+mandacaru-parquet.workspace = true
+nalgebra.workspace = true
+num-complex.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+libm.workspace = true
+mandacaru-kernels.workspace = true
+
+[lints]
+workspace = true

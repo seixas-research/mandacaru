@@ -1,24 +1,19 @@
 //! Bindings of the DFT+U option and shell data. Arrays are copied in and returned owned.
-//! The option is read, validated and resolved by `mandacaru_core::models::hubbard_request`, the
-//! table by `mandacaru_core::periodic::hubbard_table`, the weights by `paw::shell`; the views of
+//! The option is read, validated and resolved by `mandacaru_models::hubbard_request`, the
+//! table by `mandacaru_periodic::hubbard_table`, the weights by `paw::shell`; the views of
 //! a converged run are read from the owned `Report`. Nothing is decided or computed here.
 use super::{array, copy, error, PyContext};
-use mandacaru_core::{
-    models::{
-        hubbard::{shell_letter, Form},
-        hubbard_request::{check_scope, Request, Use},
-        hubbard_response::{Kernel, Response},
-    },
-    molecular::hubbard_response::ResponseResult as MolecularResponseResult,
-    periodic::{
-        hubbard_response::ResponseResult as PeriodicResponseResult,
-        hubbard_table::{
-            build, check_datasets, check_loaded as check_table, ChannelData, Dataset, Layout,
-            Projector, Species,
-        },
-        Crystal, PeriodicResult,
-    },
-    product, Error, Reservation,
+use mandacaru_math::{product, Error, Reservation};
+use mandacaru_models::{
+    hubbard::shell_letter, hubbard::Form, hubbard_request::check_scope, hubbard_request::Request,
+    hubbard_request::Use, hubbard_response::Kernel, hubbard_response::Response,
+};
+use mandacaru_molecular::hubbard_response::ResponseResult as MolecularResponseResult;
+use mandacaru_periodic::{
+    hubbard_response::ResponseResult as PeriodicResponseResult, hubbard_table::build,
+    hubbard_table::check_datasets, hubbard_table::check_loaded as check_table,
+    hubbard_table::ChannelData, hubbard_table::Dataset, hubbard_table::Layout,
+    hubbard_table::Projector, hubbard_table::Species, Crystal, PeriodicResult,
 };
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{

@@ -1,21 +1,12 @@
 //! Owned periodic inputs and results. Numerical loops run detached in Rust.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::{
-    math::storage::MatrixSource,
-    periodic::{
-        spectrum::{self, Smearing},
-        Crystal, KPoint, Options, PeriodicResult,
-    },
-    product,
-    quantum::C64,
-};
+use mandacaru_math::{product, storage::MatrixSource, C64};
+use mandacaru_periodic::{spectrum, spectrum::Smearing, Crystal, KPoint, Options, PeriodicResult};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 use std::sync::Arc;
-fn corep_label(
-    corep: mandacaru_core::periodic::space_group::double_group::CorepKind,
-) -> &'static str {
-    use mandacaru_core::periodic::space_group::double_group::CorepKind;
+fn corep_label(corep: mandacaru_periodic::space_group::double_group::CorepKind) -> &'static str {
+    use mandacaru_periodic::space_group::double_group::CorepKind;
     match corep {
         CorepKind::UnitaryOnly => "unitary",
         CorepKind::TypeA => "a",
@@ -26,7 +17,7 @@ fn corep_label(
 
 fn crystal_band_irreps_to_py<'py>(
     py: Python<'py>,
-    out_data: &mandacaru_core::periodic::irreps::CrystalBandIrreps,
+    out_data: &mandacaru_periodic::irreps::CrystalBandIrreps,
 ) -> PyResult<Bound<'py, PyDict>> {
     use pyo3::types::PyList;
     let out = PyDict::new(py);
@@ -76,11 +67,11 @@ fn crystal_band_irreps_to_py<'py>(
 
 fn crystal_band_irreps_from_parts<'py>(
     py: Python<'py>,
-    dg: &mandacaru_core::periodic::space_group::double_group::DoubleGroup,
-    irreps: &mandacaru_core::periodic::irreps::BandIrreps,
+    dg: &mandacaru_periodic::space_group::double_group::DoubleGroup,
+    irreps: &mandacaru_periodic::irreps::BandIrreps,
     overlap_residual: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let wrapped = mandacaru_core::periodic::irreps::CrystalBandIrreps {
+    let wrapped = mandacaru_periodic::irreps::CrystalBandIrreps {
         double_group: dg.clone(),
         irreps: irreps.clone(),
         overlap_residual,
@@ -90,7 +81,7 @@ fn crystal_band_irreps_from_parts<'py>(
 
 fn dipole_selection_to_py<'py>(
     py: Python<'py>,
-    sel: &mandacaru_core::periodic::irreps::DipoleSelection,
+    sel: &mandacaru_periodic::irreps::DipoleSelection,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out =
         crystal_band_irreps_from_parts(py, &sel.double_group, &sel.irreps, sel.overlap_residual)?;
@@ -110,14 +101,14 @@ fn dipole_selection_to_py<'py>(
 }
 
 pub(super) fn input_arrays(
-    ctx: &mandacaru_core::Context,
+    ctx: &mandacaru_math::Context,
     values: &Bound<'_, PyDict>,
     metadata: &str,
-    precision: Option<mandacaru_core::math::storage::Precision>,
+    precision: Option<mandacaru_math::storage::Precision>,
     consume: bool,
-) -> PyResult<mandacaru_core::periodic::input::InputArrays> {
-    use mandacaru_core::math::storage::{ComplexSamples, Precision};
-    use mandacaru_core::periodic::input::{InputArray, InputArrays};
+) -> PyResult<mandacaru_periodic::input::InputArrays> {
+    use mandacaru_math::{storage::ComplexSamples, storage::Precision};
+    use mandacaru_periodic::{input::InputArray, input::InputArrays};
     let _metadata = ctx
         .reserve(product(&[metadata.len(), 32]).map_err(error)?)
         .map_err(error)?;
@@ -159,7 +150,7 @@ pub(super) fn input_arrays(
             .map_err(error)?;
             sample_bytes = sample_bytes
                 .checked_add(bytes)
-                .ok_or_else(|| error(mandacaru_core::Error::Overflow))?;
+                .ok_or_else(|| error(mandacaru_math::Error::Overflow))?;
         }
     }
     let archive = ctx.offloads(sample_bytes);
@@ -246,12 +237,12 @@ impl PyPeriodicSymmetry {
 #[pyclass(name = "PeriodicProblem", module = "mandacaru._native", frozen)]
 pub struct PyCrystal {
     pub inner: Arc<Crystal>,
-    pub setup: Option<Arc<mandacaru_core::periodic::setup::PeriodicSetup>>,
+    pub setup: Option<Arc<mandacaru_periodic::setup::PeriodicSetup>>,
 }
 
 impl Drop for PyCrystal {
     fn drop(&mut self) {
-        let _ = mandacaru_core::release_freed_memory();
+        let _ = mandacaru_math::release_freed_memory();
     }
 }
 #[pymethods]
@@ -368,12 +359,11 @@ impl PyCrystal {
         switch_tolerance: f64,
     ) -> PyResult<PyPeriodicResult> {
         let exxdiv =
-            mandacaru_core::periodic::screened_exchange::ExxDivTreatment::parse(exxdiv_treatment)
+            mandacaru_periodic::screened_exchange::ExxDivTreatment::parse(exxdiv_treatment)
                 .map_err(error)?;
-        let scf_algo =
-            mandacaru_core::periodic::solver::ScfAlgorithm::parse(algorithm).map_err(error)?;
+        let scf_algo = mandacaru_periodic::solver::ScfAlgorithm::parse(algorithm).map_err(error)?;
         let eigen_algo =
-            mandacaru_core::periodic::solver::Eigensolver::parse(eigensolver).map_err(error)?;
+            mandacaru_periodic::solver::Eigensolver::parse(eigensolver).map_err(error)?;
         let options = Options {
             max_iterations,
             tolerance,
@@ -431,18 +421,18 @@ impl PyCrystal {
 pub struct PyPeriodicResult {
     pub inner: Arc<PeriodicResult>,
     pub crystal: Arc<Crystal>,
-    pub setup: Option<Arc<mandacaru_core::periodic::setup::PeriodicSetup>>,
-    rebuilt_setup: std::sync::OnceLock<Arc<mandacaru_core::periodic::setup::PeriodicSetup>>,
+    pub setup: Option<Arc<mandacaru_periodic::setup::PeriodicSetup>>,
+    rebuilt_setup: std::sync::OnceLock<Arc<mandacaru_periodic::setup::PeriodicSetup>>,
     /// The geometry, quadrature and frozen state a force and a stress of this result share, formed
     /// by the first of them.
-    response: std::sync::OnceLock<mandacaru_core::periodic::response::Response>,
+    response: std::sync::OnceLock<mandacaru_periodic::response::Response>,
 }
 
 impl PyPeriodicResult {
     pub(crate) fn resolve_setup(
         &self,
         py: Python<'_>,
-    ) -> PyResult<Arc<mandacaru_core::periodic::setup::PeriodicSetup>> {
+    ) -> PyResult<Arc<mandacaru_periodic::setup::PeriodicSetup>> {
         if let Some(setup) = &self.setup {
             return Ok(setup.clone());
         }
@@ -450,24 +440,24 @@ impl PyPeriodicResult {
             return Ok(setup.clone());
         }
         let rebuilt = py
-            .detach(|| mandacaru_core::periodic::setup::PeriodicSetup::from_crystal(&self.crystal))
+            .detach(|| mandacaru_periodic::setup::PeriodicSetup::from_crystal(&self.crystal))
             .map(Arc::new)
             .map_err(error)?;
         Ok(self.rebuilt_setup.get_or_init(|| rebuilt).clone())
     }
 
-    fn response(&self) -> mandacaru_core::Result<&mandacaru_core::periodic::response::Response> {
+    fn response(&self) -> mandacaru_math::Result<&mandacaru_periodic::response::Response> {
         if let Some(response) = self.response.get() {
             return Ok(response);
         }
-        let response = mandacaru_core::periodic::response::Response::new(&self.crystal)?;
+        let response = mandacaru_periodic::response::Response::new(&self.crystal)?;
         Ok(self.response.get_or_init(|| response))
     }
 }
 
 impl Drop for PyPeriodicResult {
     fn drop(&mut self) {
-        let _ = mandacaru_core::release_freed_memory();
+        let _ = mandacaru_math::release_freed_memory();
     }
 }
 #[pymethods]
@@ -501,8 +491,8 @@ impl PyPeriodicResult {
     ) -> PyResult<super::hubbard::PyHubbardResponse> {
         let alphas = alphas.unwrap_or_else(|| vec![0.001837466, 0.003674932]); // ~0.05, 0.1 eV in Ha
         if self_consistent {
-            use mandacaru_core::models::hubbard::Form;
-            use mandacaru_core::periodic::response_scf::{converge_hubbard_u, Options};
+            use mandacaru_models::hubbard::Form;
+            use mandacaru_periodic::{response_scf::converge_hubbard_u, response_scf::Options};
             let kern = super::hubbard::parse_kernel(kernel)?;
             let form = self
                 .crystal
@@ -533,9 +523,7 @@ impl PyPeriodicResult {
             ));
         }
         let res = py
-            .detach(|| {
-                mandacaru_core::periodic::hubbard_response(&self.crystal, &self.inner, &alphas)
-            })
+            .detach(|| mandacaru_periodic::hubbard_response(&self.crystal, &self.inner, &alphas))
             .map_err(error)?;
         Ok(super::hubbard::PyHubbardResponse::from_periodic(
             res,
@@ -557,7 +545,7 @@ impl PyPeriodicResult {
         step: f64,
     ) -> PyResult<super::wannier::PyWannierResult> {
         let setup = self.resolve_setup(py)?;
-        let options = mandacaru_core::periodic::wannier::Options {
+        let options = mandacaru_periodic::wannier::Options {
             max_iterations,
             tolerance,
             step,
@@ -566,7 +554,7 @@ impl PyPeriodicResult {
         let (crystal, state) = (self.crystal.clone(), self.inner.clone());
         let inner = py
             .detach(|| {
-                mandacaru_core::periodic::wannier::setup::Wannier::build(
+                mandacaru_periodic::wannier::setup::Wannier::build(
                     crystal,
                     state,
                     setup,
@@ -756,7 +744,7 @@ impl PyPeriodicResult {
         let (values, _input) = copy(&self.crystal.context, &trials)?;
         let out = py
             .detach(|| {
-                mandacaru_core::periodic::analysis::projectability(
+                mandacaru_periodic::analysis::projectability(
                     &self.crystal,
                     &self.inner,
                     &values,
@@ -867,7 +855,7 @@ impl PyPeriodicResult {
                 .coefficients
                 .iter()
                 .map(|v| v.matrix(&c.context).map(|v| matrix_values(&v)))
-                .collect::<mandacaru_core::Result<Vec<_>>>()
+                .collect::<mandacaru_math::Result<Vec<_>>>()
                 .map_err(error)?;
             out.set_item(
                 "coefficients",
@@ -881,7 +869,7 @@ impl PyPeriodicResult {
                 .matrices
                 .iter()
                 .map(|v| v.matrix(&c.context).map(|v| matrix_values(&v)))
-                .collect::<mandacaru_core::Result<Vec<_>>>()
+                .collect::<mandacaru_math::Result<Vec<_>>>()
                 .map_err(error)?;
             out.set_item(
                 "density_matrices",
@@ -957,7 +945,7 @@ impl PyPeriodicResult {
                     .flat_map(|_| c.points.iter().map(|p| p.weight))
                     .collect::<Vec<_>>();
                 if projected {
-                    return mandacaru_core::periodic::analysis::projected_dos(
+                    return mandacaru_periodic::analysis::projected_dos(
                         c,
                         &self.inner,
                         &energies,
@@ -998,14 +986,14 @@ impl PyPeriodicResult {
         let (eps, projections) = py
             .detach(|| {
                 let v: serde_json::Value = serde_json::from_str(&owned)
-                    .map_err(|e| mandacaru_core::Error::Invalid(e.to_string()))?;
+                    .map_err(|e| mandacaru_math::Error::Invalid(e.to_string()))?;
                 let raw = v.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
-                    mandacaru_core::Error::Invalid("bands need a nonempty k-point list".into())
+                    mandacaru_math::Error::Invalid("bands need a nonempty k-point list".into())
                 })?;
                 let points = raw
                     .iter()
                     .map(|v| {
-                        mandacaru_core::periodic::input::kpoint_arrays(
+                        mandacaru_periodic::input::kpoint_arrays(
                             &c.context,
                             v,
                             c.m,
@@ -1015,15 +1003,14 @@ impl PyPeriodicResult {
                             c.precision,
                         )
                     })
-                    .collect::<mandacaru_core::Result<Vec<KPoint>>>()?;
+                    .collect::<mandacaru_math::Result<Vec<KPoint>>>()?;
                 if !arrays.0.is_empty() {
-                    return Err(mandacaru_core::Error::Invalid(
+                    return Err(mandacaru_math::Error::Invalid(
                         "unreferenced band input arrays".into(),
                     ));
                 }
-                let bands =
-                    mandacaru_core::periodic::analysis::bands_of_points(c, &self.inner, &points)?;
-                Ok::<_, mandacaru_core::Error>((bands.eigenvalues, bands.projections))
+                let bands = mandacaru_periodic::analysis::bands_of_points(c, &self.inner, &points)?;
+                Ok::<_, mandacaru_math::Error>((bands.eigenvalues, bands.projections))
             })
             .map_err(error)?;
         let nk = eps.len() / (c.spins * c.bands());
@@ -1047,7 +1034,7 @@ impl PyPeriodicResult {
         let c = &self.crystal;
         let bands = py
             .detach(|| {
-                mandacaru_core::periodic::analysis::bands_at(c, &setup, &self.inner, &fractional_k)
+                mandacaru_periodic::analysis::bands_at(c, &setup, &self.inner, &fractional_k)
             })
             .map_err(error)?;
         let nk = fractional_k.len();
@@ -1075,7 +1062,7 @@ impl PyPeriodicResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let classified = py
             .detach(|| {
-                mandacaru_core::periodic::irreps::classify_crystal_kpoint(
+                mandacaru_periodic::irreps::classify_crystal_kpoint(
                     &self.crystal,
                     &self.inner,
                     spin,
@@ -1100,7 +1087,7 @@ impl PyPeriodicResult {
         let setup = self.resolve_setup(py)?;
         let (classified, _, _) = py
             .detach(|| {
-                mandacaru_core::periodic::irreps::classify_crystal_at(
+                mandacaru_periodic::irreps::classify_crystal_at(
                     &self.crystal,
                     &setup,
                     &self.inner,
@@ -1125,7 +1112,7 @@ impl PyPeriodicResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let sel = py
             .detach(|| {
-                mandacaru_core::periodic::irreps::crystal_dipole_selection(
+                mandacaru_periodic::irreps::crystal_dipole_selection(
                     &self.crystal,
                     &self.inner,
                     spin,
@@ -1150,7 +1137,7 @@ impl PyPeriodicResult {
         let setup = self.resolve_setup(py)?;
         let sel = py
             .detach(|| {
-                mandacaru_core::periodic::irreps::crystal_dipole_selection_at(
+                mandacaru_periodic::irreps::crystal_dipole_selection_at(
                     &self.crystal,
                     &setup,
                     &self.inner,
@@ -1176,7 +1163,7 @@ impl PyPeriodicResult {
         let setup = self.resolve_setup(py)?;
         let steps = py
             .detach(|| {
-                mandacaru_core::periodic::irreps::classify_kpath(
+                mandacaru_periodic::irreps::classify_kpath(
                     &self.crystal,
                     &setup,
                     &self.inner,
@@ -1251,7 +1238,7 @@ impl PyPeriodicResult {
             positions.or_else(|| resolved_setup.as_ref().map(|setup| setup.centers.clone()));
         let out = py
             .detach(|| {
-                mandacaru_core::periodic::analysis::partial_charges(
+                mandacaru_periodic::analysis::partial_charges(
                     &self.crystal,
                     &self.inner,
                     method,

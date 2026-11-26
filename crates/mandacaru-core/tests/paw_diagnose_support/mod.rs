@@ -2,8 +2,8 @@
 //! deviation.
 #![allow(dead_code)]
 
-use mandacaru_core::paw::{diagnose::view::Smooth, record::PawDataset};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_paw::{diagnose::view::Smooth, record::PawDataset};
 use std::path::{Path, PathBuf};
 
 /// The larger of two deviations, with a NaN in either kept: `f64::max` would return the other
@@ -67,8 +67,8 @@ impl Comparison {
 
 /// Compare the defects a file stores with the ones diagnosed again from the file's own tables.
 pub fn compare_defects(
-    stored: &mandacaru_core::paw::record::Defects,
-    got: &mandacaru_core::paw::record::Defects,
+    stored: &mandacaru_paw::record::Defects,
+    got: &mandacaru_paw::record::Defects,
 ) -> Comparison {
     use std::collections::BTreeMap;
     let mut out = Comparison::default();
@@ -130,12 +130,12 @@ pub fn compare_defects(
 pub fn dense_levels(
     ctx: &Context,
     smooth: &Smooth,
-    channel: &mandacaru_core::paw::diagnose::view::Channel,
+    channel: &mandacaru_paw::diagnose::view::Channel,
     nodes: &[f64],
     count: usize,
 ) -> Vec<f64> {
     use nalgebra::DMatrix;
-    let prepared = mandacaru_core::paw::diagnose::spectrum::prepared(ctx, smooth, channel).unwrap();
+    let prepared = mandacaru_paw::diagnose::spectrum::prepared(ctx, smooth, channel).unwrap();
     let (v, p) = prepared.operator_on(ctx, nodes).unwrap();
     let (n, rank) = (nodes.len(), channel.rank);
     let h = nodes[0];
@@ -166,11 +166,11 @@ pub fn dense_levels(
 /// the norm correction, its table).
 pub fn without_projector(
     ctx: &Context,
-    channel: &mandacaru_core::paw::diagnose::view::Channel,
+    channel: &mandacaru_paw::diagnose::view::Channel,
     k: usize,
     n: usize,
-) -> mandacaru_core::paw::diagnose::view::Channel {
-    use mandacaru_core::paw::diagnose::view::Channel;
+) -> mandacaru_paw::diagnose::view::Channel {
+    use mandacaru_paw::diagnose::view::Channel;
     let rank = channel.rank;
     let keep = (0..rank).filter(|&i| i != k).collect::<Vec<_>>();
     let matrix = |m: &[f64]| {
@@ -183,7 +183,7 @@ pub fn without_projector(
         projectors.as_mut_slice()[row * n..(row + 1) * n]
             .copy_from_slice(&channel.projectors.as_slice()[i * n..(i + 1) * n]);
     }
-    let copy = |waves: &[mandacaru_core::Buffer<f64>]| {
+    let copy = |waves: &[mandacaru_math::Buffer<f64>]| {
         waves
             .iter()
             .map(|w| ctx.copy_slice(w.as_slice()).unwrap())
@@ -209,7 +209,7 @@ pub fn without_projector(
 /// ...): a table that is `factor` times coarser, to measure how a quantity depends on the stride
 /// the shipped files were written at.
 pub fn decimated(ctx: &Context, smooth: &Smooth, factor: usize) -> Smooth {
-    use mandacaru_core::paw::diagnose::view::Channel;
+    use mandacaru_paw::diagnose::view::Channel;
     let pick = |values: &[f64]| -> Vec<f64> {
         values
             .iter()
@@ -228,7 +228,7 @@ pub fn decimated(ctx: &Context, smooth: &Smooth, factor: usize) -> Smooth {
                 .projectors
                 .as_slice()
                 .chunks(n)
-                .map(|row| pick(row))
+                .map(&pick)
                 .collect::<Vec<_>>();
             let flat = rows.concat();
             (

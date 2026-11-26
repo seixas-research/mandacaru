@@ -1,13 +1,16 @@
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::pseudize::{
-    inner_overlaps, matching_targets, norm_targets, optimize, snap, Equation, NormCondition,
-    PseudoInput,
+use mandacaru_math::Context;
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::{
+    pseudize::inner_overlaps, pseudize::matching_targets, pseudize::norm_targets,
+    pseudize::optimize, pseudize::snap, pseudize::Equation, pseudize::NormCondition,
+    pseudize::PseudoInput,
 };
-use mandacaru_core::paw::pseudize_tables::{
-    bessel_table, gram, inner_grid, linspace, q_grid, resample, tail_transform, INNER_POINTS,
+use mandacaru_paw::{
+    pseudize_tables::bessel_table, pseudize_tables::gram, pseudize_tables::inner_grid,
+    pseudize_tables::linspace, pseudize_tables::q_grid, pseudize_tables::resample,
+    pseudize_tables::tail_transform, pseudize_tables::INNER_POINTS,
 };
-use mandacaru_core::paw::smooth::{bessel, wavevectors};
-use mandacaru_core::Context;
+use mandacaru_paw::{smooth::bessel, smooth::wavevectors};
 use std::f64::consts::PI;
 
 const NONRELATIVISTIC: Equation = Equation {
@@ -124,7 +127,7 @@ fn tilde(
     energies: &[f64],
     norm: NormCondition,
     ctx: &Context,
-) -> mandacaru_core::paw::pseudize::PseudoWaves {
+) -> mandacaru_paw::pseudize::PseudoWaves {
     let r = grid();
     let (_, v) = hydrogen(&r);
     optimize(

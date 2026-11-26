@@ -12,7 +12,7 @@ pub mod functional;
 pub mod reference;
 pub mod scf;
 
-use mandacaru_core::quantum::C64;
+use mandacaru_math::C64;
 use nalgebra::DMatrix;
 
 pub type Matrix = DMatrix<C64>;

@@ -1,14 +1,7 @@
 mod berry_models_support;
 
-use mandacaru_core::{
-    math::storage::StoredMatrix,
-    periodic::{
-        bloch_mesh::MeshIndex,
-        wannier::{self, Mesh, Options},
-    },
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{storage::StoredMatrix, Context, C64};
+use mandacaru_periodic::{bloch_mesh::MeshIndex, wannier, wannier::Mesh, wannier::Options};
 use nalgebra::{DMatrix, DVector};
 use std::f64::consts::PI;
 type Matrix = DMatrix<C64>;
@@ -363,7 +356,7 @@ fn a_saddle_is_escaped_and_an_unfinished_escape_is_not_converged() {
 
 #[test]
 fn math_boys_and_pipek_mezey_kernels_localize_synthetic_operators() {
-    use mandacaru_core::math::localization::{boys, pipek_mezey};
+    use mandacaru_math::{localization::boys, localization::pipek_mezey};
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let rot0 = DMatrix::from_row_slice(2, 2, &[s, -s, s, s]);
     let mut r_ops = [
@@ -393,9 +386,9 @@ fn math_boys_and_pipek_mezey_kernels_localize_synthetic_operators() {
 
 #[test]
 fn periodic_pipek_mezey_gradient_and_atomic_limit_hold_for_mulliken_and_lowdin() {
-    use mandacaru_core::periodic::wannier::{
-        populations::{AtomPartition, PopulationMesh, PopulationScheme},
-        Localization,
+    use mandacaru_periodic::{
+        wannier::populations::AtomPartition, wannier::populations::PopulationMesh,
+        wannier::populations::PopulationScheme, wannier::Localization,
     };
     let ctx = Context::new(Some(1), 32 << 20).unwrap();
     {
@@ -413,7 +406,7 @@ fn periodic_pipek_mezey_gradient_and_atomic_limit_hold_for_mulliken_and_lowdin()
                 C64::new(1.0, 0.),
             ],
         );
-        let (s_vals, s_vecs) = mandacaru_core::math::linalg::eigen(s_raw.clone()).unwrap();
+        let (s_vals, s_vecs) = mandacaru_math::linalg::eigen(s_raw.clone()).unwrap();
         let s_inv_sqrt = &s_vecs
             * Matrix::from_diagonal(&DVector::from_iterator(
                 2,
@@ -490,10 +483,9 @@ fn periodic_pipek_mezey_gradient_and_atomic_limit_hold_for_mulliken_and_lowdin()
 
 #[test]
 fn interpolation_and_w4_anomalous_hall_match_qwz_and_haldane_models() {
-    use mandacaru_core::periodic::{
-        berry::hall,
-        spectrum::Smearing,
-        wannier::interpolation::{anomalous_hall, Model},
+    use mandacaru_periodic::{
+        berry::hall, spectrum::Smearing, wannier::interpolation::anomalous_hall,
+        wannier::interpolation::Model,
     };
     use nalgebra::Matrix3;
     let ctx = Context::new(Some(1), 32 << 20).unwrap();

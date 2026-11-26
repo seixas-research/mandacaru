@@ -18,20 +18,14 @@ mod setup_shells_support;
 mod wannier_downfold_support;
 
 use berry_support::*;
-use mandacaru_core::{
-    models::time_spectrum::{dielectric_function, Window},
-    periodic::{
-        bloch_mesh::{MeshIndex, Sampler},
-        optics::{
-            dielectric::{dielectric, pairs, Dielectric, Kernel, Request},
-            momentum::transitions,
-            realtime::{self, propagate},
-        },
-        screening::medium::{gamma_polarizability, within},
-        spectrum::Smearing,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window};
+use mandacaru_periodic::{
+    bloch_mesh::MeshIndex, bloch_mesh::Sampler, optics::dielectric::dielectric,
+    optics::dielectric::pairs, optics::dielectric::Dielectric, optics::dielectric::Kernel,
+    optics::dielectric::Request, optics::momentum::transitions, optics::realtime,
+    optics::realtime::propagate, screening::medium::gamma_polarizability,
+    screening::medium::within, spectrum::Smearing,
 };
 use std::f64::consts::PI;
 
@@ -323,7 +317,7 @@ fn the_tensor_does_not_depend_on_the_layout() {
 /// of `strength` along x, `steps` of `dt`) on `frequencies`.
 fn real_time_epsilon(
     sampler: &Sampler<'_>,
-    kernel: realtime::Kernel,
+    kernel: mandacaru_models::realtime::Kernel,
     dt: f64,
     steps: usize,
     frequencies: &[f64],
@@ -336,7 +330,7 @@ fn real_time_epsilon(
 /// current still carries, `-Omega mean(j_odd) / A` over the second half of the run.
 fn real_time_run(
     sampler: &Sampler<'_>,
-    kernel: realtime::Kernel,
+    kernel: mandacaru_models::realtime::Kernel,
     dt: f64,
     steps: usize,
     frequencies: &[f64],
@@ -385,7 +379,7 @@ fn the_independent_tensor_is_the_real_time_spectrum() {
     let frequencies = vec![0.02, 0.1, 0.2, 0.3, 0.5];
     let time = real_time_epsilon(
         &sampler,
-        realtime::Kernel::Independent,
+        mandacaru_models::realtime::Kernel::Independent,
         0.1,
         6000,
         &frequencies,
@@ -494,29 +488,6 @@ fn a_scissor_moves_the_poles_and_keeps_the_dipoles() {
     assert!(moved.tensor[0][0][0].im > 0.);
 }
 
-/// Silicon (fcc, 10.26 Bohr, two atoms) on 20^3 points, solved on the Gamma-centered `mesh`.
-fn silicon(mesh: usize) -> Cell {
-    let a = 10.26 / 2.;
-    Cell {
-        library: "lda-sr",
-        symbols: vec!["Si", "Si"],
-        lattice: nalgebra::Matrix3::from_columns(&[
-            nalgebra::Vector3::new(0., a, a),
-            nalgebra::Vector3::new(a, 0., a),
-            nalgebra::Vector3::new(a, a, 0.),
-        ]),
-        grid: [20, 20, 20],
-        fractional: vec![[0.; 3], [0.25; 3]],
-        moments: vec![0., 0.],
-        spin: false,
-        spinor: false,
-        functional: "lda",
-        mesh: [mesh; 3],
-        hubbard: None,
-        width: 1e-3,
-    }
-}
-
 /// T8 crystals, the collinear limit: LiH on `lda-fr` solved with two-component states and its
 /// spin-orbit couplings scaled to zero (a spinor crystal without spin-orbit coupling,
 /// Kramers-unpolarized) has the collinear tensor, independent and with local fields, the same
@@ -581,15 +552,10 @@ fn differences(a: &Dielectric, b: &Dielectric) -> (f64, f64) {
 /// velocity and the Hamiltonian read one operator at the same k.
 #[test]
 fn the_spin_orbit_velocity_is_the_field_derivative_of_the_gauge_transformed_term() {
-    use mandacaru_core::{
-        models::spin_orbit::{channels, pair, Projectors},
-        periodic::{
-            setup::{
-                spheres::phased_projections,
-                spin_orbit::{labels, velocity},
-            },
-            wannier::sampling::Frame,
-        },
+    use mandacaru_models::{spin_orbit::channels, spin_orbit::pair, spin_orbit::Projectors};
+    use mandacaru_periodic::{
+        setup::spheres::phased_projections, setup::spin_orbit::labels, setup::spin_orbit::velocity,
+        wannier::sampling::Frame,
     };
     use nalgebra::{DMatrix, Vector3};
     let solved = solve_scaled_spin_orbit(&xenon("lda-fr", true), "SZP", 1.);
@@ -682,7 +648,10 @@ fn the_spin_orbit_velocity_is_the_field_derivative_of_the_gauge_transformed_term
 /// the shipped [`STATIC_TOLERANCE`] the window's static tensor is every band's.
 #[test]
 fn the_default_window_holds_the_range_and_the_static_limit() {
-    use mandacaru_core::periodic::optics::dielectric::{default_window, Pairs, STATIC_TOLERANCE};
+    use mandacaru_periodic::{
+        optics::dielectric::default_window, optics::dielectric::Pairs,
+        optics::dielectric::STATIC_TOLERANCE,
+    };
     let solved = solve_sized(&h2_chain("lda-sr", "lda"), "raw", "DZP");
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
@@ -754,7 +723,7 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
 /// window's columns fit and one more conduction band's do not.
 #[test]
 fn a_window_above_the_memory_budget_names_the_largest_that_fits() {
-    use mandacaru_core::periodic::optics::dielectric::largest_window;
+    use mandacaru_periodic::optics::dielectric::largest_window;
     assert_eq!(largest_window(4, 9, |v, c| v * c <= 12), Some((2, 6)));
     assert_eq!(largest_window(4, 9, |v, c| v <= 1 && c <= 3), Some((1, 3)));
     assert_eq!(largest_window(4, 9, |_, _| false), None);

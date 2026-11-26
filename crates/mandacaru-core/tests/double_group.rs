@@ -3,35 +3,21 @@
 //! and live PAW spinor crystal band classification.
 mod periodic_reduced_mesh_support;
 
-use mandacaru_core::{
-    math::linalg::eigen,
-    models::spin_orbit,
-    molecular::transform::Model,
-    periodic::{
-        irreps::{
-            classify_bloch_bands, classify_crystal_kpoint, classify_kpath,
-            crystal_dipole_selection, crystal_hamiltonian_and_overlap, dipole_selection_mask,
-            irrep_blocked_diagonalize, paw_ao_actions, track_band_connectivity,
-        },
-        optics::momentum::{band_momenta, one_center_momentum},
-        setup::pulay::Mesh as PulayMesh,
-        space_group::{
-            double_group::{CorepKind, DoubleGroup},
-            find, Cell,
-        },
-        wannier::sampling::Frame,
-    },
-    quantum::{
-        search::{
-            learning::{
-                data::{EditDataset, EditKind},
-                training::{fit_edit_model, Model as SearchProposalModel},
-            },
-            vasqa::SearchOptions,
-        },
-        CrystalPointSymmetry, SolveOptions, Space, C64,
-    },
-    Context,
+use mandacaru_algebra::CrystalPointSymmetry;
+use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_models::spin_orbit;
+use mandacaru_molecular::transform::Model;
+use mandacaru_periodic::{
+    irreps::classify_bloch_bands, irreps::dipole_selection_mask, irreps::irrep_blocked_diagonalize,
+    irreps::track_band_connectivity, space_group::double_group::CorepKind,
+    space_group::double_group::DoubleGroup, space_group::find, space_group::Cell,
+};
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{
+    search::learning::data::EditDataset, search::learning::data::EditKind,
+    search::learning::training::fit_edit_model,
+    search::learning::training::Model as SearchProposalModel, search::vasqa::SearchOptions,
+    SolveOptions, Space,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 

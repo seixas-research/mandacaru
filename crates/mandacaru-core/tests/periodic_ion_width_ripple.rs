@@ -19,25 +19,15 @@
 //! Run: `MANDACARU_PAW_PATH=<mandacaru-paw> cargo test --profile release-test -p mandacaru-core
 //! --test periodic_ion_width_ripple` (the slow one with `-- --ignored`).
 
-use mandacaru_core::{
-    derived::free_wavevector,
-    paw::{
-        digest::dataset_content_sha256,
-        local_split::{radial_rule_panels, short_range_potential},
-        record::PawDataset,
-    },
-    periodic::{
-        response,
-        setup::{
-            ions::LocalPotential,
-            parse::{create_setup, AtomSpec, SetupInput},
-            spheres::{Sphere, SHORT_RANGE_AZIMUTHAL, SHORT_RANGE_POLAR},
-        },
-        solver::Options,
-        Crystal, PeriodicResult,
-    },
-    units::ANGSTROM_TO_BOHR,
-    Context,
+use mandacaru_math::{derived::free_wavevector, units::ANGSTROM_TO_BOHR, Context};
+use mandacaru_paw::{
+    digest::dataset_content_sha256, local_split::radial_rule_panels,
+    local_split::short_range_potential, record::PawDataset,
+};
+use mandacaru_periodic::{
+    response, setup::ions::LocalPotential, setup::parse::create_setup, setup::parse::AtomSpec,
+    setup::parse::SetupInput, setup::spheres::Sphere, setup::spheres::SHORT_RANGE_AZIMUTHAL,
+    setup::spheres::SHORT_RANGE_POLAR, solver::Options, Crystal, PeriodicResult,
 };
 use nalgebra::Matrix3;
 use std::{f64::consts::PI, path::PathBuf, sync::Arc};
@@ -218,21 +208,6 @@ fn cell_solve(
         "the SCF at sigma {sigma} did not converge"
     );
     (crystal, result)
-}
-
-fn cell_energy(ctx: &Context, sigma: f64, adjust: &dyn Fn(&mut LocalPotential)) -> f64 {
-    cell_solve(ctx, sigma, None, 1.0, adjust).1.free_energy * HA_TO_EV
-}
-
-/// rms `dE/d sigma` (eV/Bohr) of the cell over `sigma` 0.80-1.36 Bohr in steps of 0.02, where the
-/// Gaussian ions are resolved by the 0.66 Bohr grid (below 0.8 Bohr the aliasing of the ions on
-/// the grid is itself 3.6e-4 eV/Bohr with a converged rule).
-fn cell_ripple(ctx: &Context, adjust: &dyn Fn(&mut LocalPotential)) -> f64 {
-    let step = 0.02;
-    let energies: Vec<f64> = (0..=28)
-        .map(|i| cell_energy(ctx, 0.80 + step * i as f64, adjust))
-        .collect();
-    rms_slope(&energies, step)
 }
 
 #[test]

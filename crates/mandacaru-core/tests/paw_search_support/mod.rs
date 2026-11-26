@@ -1,7 +1,7 @@
 //! What the search tests share: the context they run in and a NaN-propagating minimum.
 #![allow(dead_code)]
 
-use mandacaru_core::Context;
+use mandacaru_math::Context;
 
 /// The smaller of two values with a NaN in either kept (`f64::min` returns the other operand, and
 /// a depth that is not a number would then rank as no ghost at all).

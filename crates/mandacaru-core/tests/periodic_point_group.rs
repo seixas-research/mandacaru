@@ -1,7 +1,8 @@
 //! CF-6, the symmetrizer on its own (no SCF): the group average of a per-atom vector and of a
 //! rank-2 tensor over the operations a reduced k mesh was built with, and the checks that refuse
 //! operations which do not reproduce the snapshot's node permutations, atoms or lattice.
-use mandacaru_core::{periodic::point_group::PointGroup, Context};
+use mandacaru_math::Context;
+use mandacaru_periodic::point_group::PointGroup;
 use nalgebra::{Matrix3, Vector3};
 use serde_json::{json, Value};
 
@@ -54,7 +55,7 @@ fn operations() -> Value {
     })
 }
 
-fn parse(operations: &Value) -> mandacaru_core::Result<PointGroup> {
+fn parse(operations: &Value) -> mandacaru_math::Result<PointGroup> {
     PointGroup::parse(
         &Context::new(Some(1), 1 << 20).unwrap(),
         operations,

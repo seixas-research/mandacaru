@@ -9,12 +9,9 @@
 //! energy of the semilocal functional it replaces by the exchange it adds.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::spline::simpson,
-    molecular::ScfOptions,
-    paw::onecenter_radial::{long_range_radial_kernel, radial_coulomb},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{spline::simpson, Context};
+use mandacaru_molecular::ScfOptions;
+use mandacaru_paw::{onecenter_radial::long_range_radial_kernel, onecenter_radial::radial_coulomb};
 use paw_molecular_support::{grid_pairs, integrals, H2};
 use std::f64::consts::PI;
 
@@ -197,7 +194,8 @@ fn the_sphere_polarization_kernel_is_the_derivative_of_its_fock() {
     // exchange) through its exact second derivative (`SpinTerms::polarization_kernel`), against a
     // central difference of its Fock matrices, at a spin-polarized point and at a closed shell.
     // This is the fast gate of the term the triplet and unrestricted kernels of HSE06 carry.
-    use mandacaru_core::{models::HSE06_OMEGA, quantum::C64};
+    use mandacaru_math::C64;
+    use mandacaru_models::HSE06_OMEGA;
     use nalgebra::DMatrix;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let base = integrals(&ctx, &H2, "raw");
@@ -281,7 +279,8 @@ fn the_sphere_polarization_second_change_is_the_derivative_of_its_kernel() {
     // (`SpinTerms::polarization_second_change`, the HSE06 excited-state gradient's third-order
     // term of the spheres) against a central difference of the kernel's action, at a polarized
     // point and at a closed shell along a magnetizing change.
-    use mandacaru_core::{models::HSE06_OMEGA, quantum::C64};
+    use mandacaru_math::C64;
+    use mandacaru_models::HSE06_OMEGA;
     use nalgebra::DMatrix;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let base = integrals(&ctx, &H2, "raw");

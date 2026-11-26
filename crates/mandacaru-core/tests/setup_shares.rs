@@ -5,9 +5,10 @@
 //! `MANDACARU_PAW_PATH`.
 mod setup_gradients_support;
 
-use mandacaru_core::{
-    math::SpatialGrid,
-    periodic::setup::fields::{superposed_valence, valence_shares, Placed, Tables},
+use mandacaru_math::SpatialGrid;
+use mandacaru_periodic::{
+    setup::fields::superposed_valence, setup::fields::valence_shares, setup::fields::Placed,
+    setup::fields::Tables,
 };
 use nalgebra::Matrix3;
 use setup_gradients_support::*;

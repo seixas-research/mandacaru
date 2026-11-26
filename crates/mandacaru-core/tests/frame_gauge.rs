@@ -3,17 +3,13 @@
 //! dataset files), whose virtual pi orbitals are exactly degenerate pairs.
 mod paw_forces_support;
 
-use mandacaru_core::{
-    molecular::{
-        frame::{clusters, fix_cluster_gauge, lab_moments, Moments},
-        MeanField, MolecularIntegrals,
-    },
-    quantum::{
-        transfer::{self, Frame},
-        C64,
-    },
-    Context, Result,
+use mandacaru_math::{Context, Result, C64};
+use mandacaru_molecular::{
+    frame::clusters, frame::fix_cluster_gauge, frame::lab_moments, frame::Moments, MeanField,
+    MolecularIntegrals,
 };
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{transfer, transfer::Frame};
 use nalgebra::{DMatrix, DVector};
 use paw_forces_support::synthetic::{displaced, integrals, solve, Method};
 
@@ -160,8 +156,8 @@ fn a_frame_without_a_cluster_asks_for_no_operators_and_takes_only_signs() {
     assert_eq!(changed, 0);
     assert!(!operators_asked);
     for c in 0..5 {
-        let same = (&orbitals.column(c) - before.column(c)).norm();
-        let flipped = (&orbitals.column(c) + before.column(c)).norm();
+        let same = (orbitals.column(c) - before.column(c)).norm();
+        let flipped = (orbitals.column(c) + before.column(c)).norm();
         assert!(
             same < 1e-15 || flipped < 1e-15,
             "column {c} changed beyond its sign"
@@ -458,12 +454,12 @@ fn the_unrestricted_empty_block_has_a_deterministic_frame() {
 /// on the all-electron (HAO) basis: its `+-k` states are exactly degenerate pairs, and a
 /// periodic grid has no deterministic frame for them.
 fn lih_supercell(ctx: &Context) -> MolecularIntegrals {
-    let primitive = mandacaru_core::Geometry::new(
+    let primitive = mandacaru_math::Geometry::new(
         vec![3, 1],
         vec![[0.; 3], [1.45, 0.05, 0.]],
         [[3.2, 0., 0.], [0., 6., 0.], [0., 0., 6.]],
         [true, false, false],
-        mandacaru_core::LengthUnit::Angstrom,
+        mandacaru_math::LengthUnit::Angstrom,
     )
     .unwrap();
     MolecularIntegrals::supercell(
@@ -473,7 +469,7 @@ fn lih_supercell(ctx: &Context) -> MolecularIntegrals {
         r#"{"name":"HAO"}"#,
         0.3 / 0.529177210903,
         None,
-        mandacaru_core::math::storage::Precision::Float64,
+        mandacaru_math::storage::Precision::Float64,
     )
     .unwrap()
 }
@@ -484,11 +480,7 @@ fn an_active_space_that_splits_a_degenerate_supercell_pair_is_found_and_refused(
     {
         let base = lih_supercell(&ctx);
         let state = base
-            .mean_field(
-                "rhf",
-                [6, 6],
-                &mandacaru_core::molecular::ScfOptions::default(),
-            )
+            .mean_field("rhf", [6, 6], &mandacaru_molecular::ScfOptions::default())
             .unwrap();
         // Three occupied sigma orbitals and the first of the degenerate virtual pair.
         let split = state
@@ -508,7 +500,7 @@ fn an_active_space_that_splits_a_degenerate_supercell_pair_is_found_and_refused(
             .require_unsplit(&base, &split, "the test force")
             .unwrap_err();
         assert!(
-            matches!(error, mandacaru_core::Error::Unsupported(_))
+            matches!(error, mandacaru_math::Error::Unsupported(_))
                 && error
                     .to_string()
                     .contains("splits 1 exactly degenerate orbital group"),

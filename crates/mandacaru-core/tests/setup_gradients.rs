@@ -6,17 +6,15 @@
 mod setup_gradients_support;
 mod setup_support;
 
-use mandacaru_core::{
-    math::reciprocal::alias_table,
-    periodic::setup::{
-        electrostatics::{couplings, hats, ion_charge},
-        gradients::{
-            dense_gradients, hat_overlaps, ion_constants_gradient, ion_constants_strain,
-            ion_overlaps, short_range_ion_compensation_gradient,
-        },
-        ions::{ion_constants, short_range_ion_compensation},
-        shapes::{Shapes, COMPENSATION_CUTOFF},
-    },
+use mandacaru_math::reciprocal::alias_table;
+use mandacaru_periodic::{
+    setup::electrostatics::couplings, setup::electrostatics::hats,
+    setup::electrostatics::ion_charge, setup::gradients::dense_gradients,
+    setup::gradients::hat_overlaps, setup::gradients::ion_constants_gradient,
+    setup::gradients::ion_constants_strain, setup::gradients::ion_overlaps,
+    setup::gradients::short_range_ion_compensation_gradient, setup::ions::ion_constants,
+    setup::ions::short_range_ion_compensation, setup::shapes::Shapes,
+    setup::shapes::COMPENSATION_CUTOFF,
 };
 use num_complex::Complex64;
 use setup_gradients_support::*;
@@ -67,7 +65,8 @@ fn the_ion_pair_gradient_is_the_difference_of_the_sum() {
                     (0..3).map({
                         let cell = &cell;
                         move |axis| {
-                            let plus = ion_constants(&cell.moved(atom, axis, STEP).sites()).unwrap();
+                            let plus =
+                                ion_constants(&cell.moved(atom, axis, STEP).sites()).unwrap();
                             let minus =
                                 ion_constants(&cell.moved(atom, axis, -STEP).sites()).unwrap();
                             (plus - minus) / (2. * STEP)
@@ -263,8 +262,7 @@ fn the_mesh_contractions_are_the_difference_of_the_hats_and_ions_on_the_grid() {
     .moved(1, 0, 0.05)
     .moved(1, 2, -0.03);
     let sites = cell.sites();
-    let q_max =
-        mandacaru_core::periodic::setup::electrostatics::max_wavenumber(&ctx, &si.grid).unwrap();
+    let q_max = mandacaru_periodic::setup::electrostatics::max_wavenumber(&ctx, &si.grid).unwrap();
     let shapes = Shapes::new(&ctx, &sites, q_max).unwrap();
     let n = 1000;
     // The alias star is nonempty on this grid, so the alias-resolved derivative is tested.

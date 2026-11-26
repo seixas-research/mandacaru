@@ -5,19 +5,11 @@
 //! so a displaced build keeps the pins the derivatives hold fixed.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    models::hubbard_request::Request,
-    periodic::{
-        hubbard::Seed,
-        setup::{
-            parse::{create_setup, AtomSpec, SetupInput},
-            PeriodicSetup,
-        },
-        solver::Options,
-        spectrum, Crystal, PeriodicResult,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_periodic::{
+    hubbard::Seed, setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::PeriodicSetup, solver::Options, spectrum, Crystal, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -97,7 +89,7 @@ pub fn build_with_setup(
         .iter()
         .map(|symbol| {
             let path = root.join(format!("{symbol}.parquet"));
-            let digest = mandacaru_core::paw::digest::dataset_content_sha256(
+            let digest = mandacaru_paw::digest::dataset_content_sha256(
                 &Context::new(Some(1), 1 << 30).unwrap(),
                 &path,
             )

@@ -1,8 +1,5 @@
-use mandacaru_core::{
-    math::SpatialGrid,
-    molecular::{correlation, local_correlation, MolecularIntegrals},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{correlation, local_correlation, MolecularIntegrals};
 
 #[test]
 fn full_domains_and_zero_pno_cutoff_recover_canonical_mp2_energy_and_density() {

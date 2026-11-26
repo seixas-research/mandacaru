@@ -4,10 +4,10 @@
 
 mod paw_generate_support;
 
-use mandacaru_core::paw::generate::reference::solve_reference;
-use mandacaru_core::paw::generate::{generate, generate_with_atom};
-use mandacaru_core::paw::record::PawDataset;
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_paw::generate::reference::solve_reference;
+use mandacaru_paw::record::PawDataset;
+use mandacaru_paw::{generate::generate, generate::generate_with_atom};
 use paw_generate_support::arrays;
 
 fn context() -> Context {
@@ -16,17 +16,17 @@ fn context() -> Context {
 
 #[test]
 fn a_generated_dataset_survives_the_record_round_trip() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::recipe::Recipe;
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::recipe::Recipe;
     let recipe = Recipe::for_dataset("Na", "lda", Treatment::Scalar).unwrap();
     let ctx = context();
     let generated = generate(&ctx, &recipe).unwrap();
     let dir = std::env::temp_dir().join(format!("mandacaru_paw_generate_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Na.parquet");
-    let spec = mandacaru_core::paw::record::WriteSpec {
+    let spec = mandacaru_paw::record::WriteSpec {
         stride: 4,
-        codec: mandacaru_core::parquet::Codec::Zstd,
+        codec: mandacaru_parquet::Codec::Zstd,
     };
     // The record carries the core it summed (format version 3): the same subshells, whose
     // `sum occupation u^2 / (4 pi r^2)` is the core density to roundoff.
@@ -52,10 +52,7 @@ fn a_generated_dataset_survives_the_record_round_trip() {
     generated.dataset.write(&ctx, &path, &spec).unwrap();
     let back = PawDataset::read(&ctx, &path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(
-        back.format_version(),
-        mandacaru_core::paw::record::FORMAT_VERSION
-    );
+    assert_eq!(back.format_version(), mandacaru_paw::record::FORMAT_VERSION);
     assert_eq!(back.core_states.as_ref().map(Vec::len), Some(states.len()));
     assert_eq!(back.symbol, "Na");
     assert_eq!(back.family, generated.dataset.family);
@@ -81,8 +78,8 @@ fn a_generated_dataset_survives_the_record_round_trip() {
 
 #[test]
 fn the_generator_draws_its_memory_from_the_context() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::recipe::Recipe;
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::recipe::Recipe;
     let recipe = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     let measuring = context();
     let generated = generate(&measuring, &recipe).unwrap();
@@ -106,8 +103,8 @@ fn the_generator_draws_its_memory_from_the_context() {
 /// other construction is substituted.
 #[test]
 fn an_impossible_recipe_is_refused_by_name() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::recipe::{Cutoffs, Recipe};
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::{generate::recipe::Cutoffs, generate::recipe::Recipe};
     let ctx = context();
     let run = |recipe: &Recipe| -> String {
         match generate(&ctx, recipe) {
@@ -145,16 +142,14 @@ fn an_impossible_recipe_is_refused_by_name() {
     let pbe = Recipe::for_dataset("O", "pbe", Treatment::Scalar).unwrap();
     let atom = solve_reference(&ctx, &pbe).unwrap();
     let message = generate_with_atom(&ctx, &oxygen, &atom)
-        .err()
-        .expect("refused")
+        .expect_err("refused")
         .to_string();
     assert!(message.contains("was solved with xc"), "{message}");
     drop(atom);
     let nonrelativistic = Recipe::for_dataset("O", "lda", Treatment::None).unwrap();
     let atom = solve_reference(&ctx, &nonrelativistic).unwrap();
     let message = generate_with_atom(&ctx, &oxygen, &atom)
-        .err()
-        .expect("refused")
+        .expect_err("refused")
         .to_string();
     assert!(message.contains("relativity"), "{message}");
     drop(atom);
@@ -164,8 +159,8 @@ fn an_impossible_recipe_is_refused_by_name() {
 /// A fallback cutoff beyond the usual range is generated and noted, not hidden.
 #[test]
 fn a_far_fallback_cutoff_is_noted() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::recipe::Recipe;
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::recipe::Recipe;
     let ctx = context();
     let mut recipe = Recipe::for_dataset("Si", "lda", Treatment::Scalar).unwrap();
     let ordinary = generate(&ctx, &recipe).unwrap();
@@ -192,8 +187,8 @@ fn a_far_fallback_cutoff_is_noted() {
 /// the default construction's, to round-off.
 #[test]
 fn an_explicit_core_radius_changes_only_what_reads_the_core() {
-    use mandacaru_core::models::relativity::Treatment;
-    use mandacaru_core::paw::generate::recipe::{Nlcc, Recipe};
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::{generate::recipe::Nlcc, generate::recipe::Recipe};
     let ctx = context();
     let base = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     let atom = solve_reference(&ctx, &base).unwrap();
@@ -244,4 +239,3 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
         "the core correction did not reach the local potential: {moved:e}"
     );
 }
-

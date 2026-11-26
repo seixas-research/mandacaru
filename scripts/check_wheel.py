@@ -13,7 +13,8 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_SUFFIXES = (".c", ".h", ".cpp", ".f90")
 BINARY_SUFFIXES = (".so", ".dylib", ".dll", ".pyd")
-RETIRED_REQUIREMENTS = ("fastparquet", "pandas", "pyarrow")
+# SciPy: no Mandacaru module imports it (the numerics moved to Rust); ASE still brings it.
+RETIRED_REQUIREMENTS = ("fastparquet", "pandas", "pyarrow", "scipy")
 RETIRED_FILES = ("mandacaru/basis/r2scan.py",)
 SMOKE = r"""
 import importlib.abc, importlib.metadata, json, pathlib, subprocess, sys
@@ -33,8 +34,9 @@ assert pathlib.Path(sys.argv[1]).resolve() not in pathlib.Path(mandacaru.__file_
 requirements=importlib.metadata.requires('mandacaru')
 required={r.split(';')[0].split('>')[0].split('=')[0].strip().lower()
           for r in requirements if ';' not in r}
-assert {'numpy','ase','scipy','matplotlib',
+assert {'numpy','ase','matplotlib',
         'qiskit','qiskit-ibm-runtime','amazon-braket-sdk','cirq'}.issubset(required), requirements
+assert 'scipy' not in required, requirements
 assert {'pandas','fastparquet','pyarrow'}.isdisjoint(required), requirements
 g=Geometry((1,1),np.array([[2.5,2.5,2.13],[2.5,2.5,2.87]]),np.eye(3)*5)
 with Mandacaru(method='dft',xc='pbe',grid_spacing=.5,parallelization={'threads':1}) as c:

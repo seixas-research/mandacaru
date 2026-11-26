@@ -3,7 +3,9 @@
 //! swapped ones.
 mod paw_spin_orbit_support;
 
-use mandacaru_core::paw::generate::spin_orbit::{branches, combine, weights};
+use mandacaru_paw::{
+    generate::spin_orbit::branches, generate::spin_orbit::combine, generate::spin_orbit::weights,
+};
 use paw_spin_orbit_support::items::Owned;
 use paw_spin_orbit_support::{context, open};
 
@@ -14,7 +16,7 @@ const NAME: &str = "lda-fr_Na";
 /// times the 1e-14 gate.
 #[test]
 fn wrong_weights_break_the_recovery_of_each_j() {
-    use mandacaru_core::paw::generate::spin_orbit::recover;
+    use mandacaru_paw::generate::spin_orbit::recover;
     use nalgebra::DMatrix;
     let ctx = context();
     let case = open(&ctx, NAME);
@@ -25,7 +27,7 @@ fn wrong_weights_break_the_recovery_of_each_j() {
     let [down, up] = branches(&ctx, &inputs, l).unwrap();
     let count = down.projectors.len();
     let (down_ionic, up_ionic) = (down.ionic.clone(), up.ionic.clone());
-    let matrix = |a: &mandacaru_core::paw::record::Array| {
+    let matrix = |a: &mandacaru_paw::record::Array| {
         DMatrix::from_row_slice(a.shape()[0], a.shape()[1], a.data())
     };
     let miss = |weights: [f64; 2], down: &DMatrix<f64>, up: &DMatrix<f64>| {

@@ -10,13 +10,8 @@
 mod berry_models_support;
 
 use berry_models_support::*;
-use mandacaru_core::{
-    periodic::{
-        berry::{links, weighted},
-        spectrum::Smearing,
-    },
-    quantum::C64,
-};
+use mandacaru_math::C64;
+use mandacaru_periodic::{berry::links, berry::weighted, spectrum::Smearing};
 use nalgebra::SymmetricEigen;
 use std::f64::consts::PI;
 

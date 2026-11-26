@@ -6,12 +6,13 @@
 
 mod paw_record_support;
 
-use mandacaru_core::parquet::{self, Codec, Table, WriteOptions};
-use mandacaru_core::paw::digest::dataset_content_sha256;
-use mandacaru_core::paw::record::{
-    PawDataset, WriteSpec, FORMAT_VERSION, MAX_CORE_STATES, METADATA_KEY,
+use mandacaru_math::{Context, Error};
+use mandacaru_parquet::{self as parquet, Codec, Table, WriteOptions};
+use mandacaru_paw::digest::dataset_content_sha256;
+use mandacaru_paw::{
+    record::PawDataset, record::WriteSpec, record::FORMAT_VERSION, record::MAX_CORE_STATES,
+    record::METADATA_KEY,
 };
-use mandacaru_core::{Context, Error};
 use paw_record_support::*;
 use serde_json::{json, Value};
 

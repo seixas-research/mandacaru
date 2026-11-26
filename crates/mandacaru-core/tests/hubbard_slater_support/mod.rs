@@ -1,9 +1,9 @@
 //! Helpers of `hubbard_slater.rs`: the double-sphere quadrature, determinant energies from the
 //! tensor and the exact hydrogenic Slater integrals.
 #![allow(dead_code)]
-use mandacaru_core::math::angular;
-use mandacaru_core::math::radial::gauss_legendre;
-use mandacaru_core::models::hubbard_slater::{Basis, Coupling};
+use mandacaru_math::angular;
+use mandacaru_math::radial::gauss_legendre;
+use mandacaru_models::{hubbard_slater::Basis, hubbard_slater::Coupling};
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
 

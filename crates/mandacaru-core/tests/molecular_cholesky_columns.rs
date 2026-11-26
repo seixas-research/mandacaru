@@ -1,10 +1,11 @@
 //! The pivoted Cholesky of a pair matrix read one column at a time
-//! ([`mandacaru_core::molecular::integrals::cholesky_from_columns`]) on a synthetic positive
+//! ([`mandacaru_molecular::integrals::cholesky_from_columns`]) on a synthetic positive
 //! semidefinite matrix of known rank: its factors reproduce the matrix, a fixed pivot list
 //! reproduces the factors, and the reserved peak of the factorization is the factors themselves
 //! (grown block by block and assembled while the blocks are released), not twice that.
-use mandacaru_core::molecular::integrals::{cholesky_from_columns, pair, Eri, PairColumns};
-use mandacaru_core::{Context, Result};
+use mandacaru_math::{Context, Result};
+use mandacaru_molecular::{integrals::cholesky_from_columns, integrals::pair, integrals::Eri};
+use mandacaru_paw::pair_leaves::PairColumns;
 
 /// `K = A A^T` for a deterministic `A` of `rank` columns whose entries halve every `per` columns.
 struct Synthetic {
@@ -146,7 +147,7 @@ fn factors_beyond_the_budget_are_refused() {
         .err()
         .unwrap();
     assert!(
-        matches!(error, mandacaru_core::Error::Budget { .. }),
+        matches!(error, mandacaru_math::Error::Budget { .. }),
         "{error}"
     );
 }

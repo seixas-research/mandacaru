@@ -1,10 +1,8 @@
 //! A Hubbard chain with a product ansatz of coupled-exchange operators, shared by the tests of the
 //! shared-prefix importances and of the deferred gradient.
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{Encoding, Operator, QuantumProblem, C64},
-    Context,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_quantum::QuantumProblem;
 
 /// A Hubbard chain of `sites` sites (spin-blocked modes: `spin * sites + site`).
 pub fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
@@ -56,7 +54,7 @@ pub fn problem(
     let mut problem = QuantumProblem::new(&ctx, encoding, h, true, false, true)
         .unwrap()
         .with_precision(precision);
-    let pool = mandacaru_core::quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
+    let pool = mandacaru_quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
     let (mut combined, mut members) = (Vec::new(), Vec::new());
     for (g, visible) in pool.operators.into_iter().zip(pool.screenable) {
         if visible && g.label.contains(")+D(") && g.operator.terms.len() == 4 {

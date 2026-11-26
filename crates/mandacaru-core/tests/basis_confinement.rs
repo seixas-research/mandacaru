@@ -1,11 +1,10 @@
 //! Confined pseudo-atomic orbitals on a synthetic PAW channel: a harmonic well
 //! with an inert projector, whose levels are known in closed form.
-use mandacaru_core::basis::{confinement as wall, confinement::Potential, pao as radial};
-use mandacaru_core::paw::{
-    confinement::{self, ChannelData, Prepared, Radius},
-    pao,
+use mandacaru_basis::{confinement as wall, confinement::Potential, pao as radial};
+use mandacaru_math::Context;
+use mandacaru_paw::{
+    confinement, confinement::ChannelData, confinement::Prepared, confinement::Radius, pao,
 };
-use mandacaru_core::Context;
 
 const OMEGA: f64 = 1.;
 
@@ -129,7 +128,7 @@ fn the_radius_realizes_the_requested_shift() {
             panic!("{found:?}")
         };
         let level = confinement::energy(&ctx, &prepared, r_c, &DEFAULT, 0).unwrap();
-        let achieved = (level - free) * mandacaru_core::units::HARTREE_TO_EV;
+        let achieved = (level - free) * mandacaru_math::units::HARTREE_TO_EV;
         assert!((achieved - shift_ev).abs() < 1e-3 * shift_ev, "{achieved}");
         radii.push(r_c);
     }
@@ -201,7 +200,7 @@ fn the_orbital_is_tabulated_on_the_dataset_grid() {
         }
     }
     assert!(orbital.radial[100] > 0.);
-    let achieved = (orbital.energy - orbital.free_energy) * mandacaru_core::units::HARTREE_TO_EV;
+    let achieved = (orbital.energy - orbital.free_energy) * mandacaru_math::units::HARTREE_TO_EV;
     assert!((achieved - 0.1).abs() < 1e-3);
     // The free level may be supplied; the result is identical.
     let again = confinement::orbital(&ctx, &prepared, 0.1, &DEFAULT, 0, Some(orbital.free_energy))

@@ -7,13 +7,10 @@
 
 pub mod dataset;
 
-use mandacaru_core::{
-    math::{fft::Poisson, storage::Precision, SpatialGrid},
-    molecular::MolecularIntegrals,
-    paw::molecular::{build, Arrays},
-    quantum::C64,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{
+    fft::Poisson, storage::Precision, Context, Geometry, LengthUnit, SpatialGrid, C64,
 };
+use mandacaru_molecular::{paw::build, paw::Arrays, MolecularIntegrals};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
 use std::f64::consts::PI;

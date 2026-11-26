@@ -20,17 +20,11 @@
 mod setup_shells_support;
 mod wannier_downfold_support;
 
-use mandacaru_core::{
-    math::fft::Fft3,
-    periodic::wannier::{
-        downfold::{
-            coulomb::{truncated, Cell},
-            CoulombBox, Request, Screening,
-        },
-        setup::Wannier,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{fft::Fft3, Context, C64};
+use mandacaru_periodic::{
+    wannier::downfold::coulomb::truncated, wannier::downfold::coulomb::Cell,
+    wannier::downfold::CoulombBox, wannier::downfold::Request, wannier::downfold::Screening,
+    wannier::setup::Wannier,
 };
 use nalgebra::{DMatrix, Matrix3};
 use std::f64::consts::PI;
@@ -472,7 +466,7 @@ fn incoherent_screening_options_are_refused_by_name() {
     ] {
         assert!(matches!(
             wannier.downfold(&bad),
-            Err(mandacaru_core::Error::Invalid(_))
+            Err(mandacaru_math::Error::Invalid(_))
         ));
     }
     // more states than the Wannier calculation kept cannot screen
@@ -483,7 +477,7 @@ fn incoherent_screening_options_are_refused_by_name() {
     });
     assert!(matches!(
         refused,
-        Err(mandacaru_core::Error::Unsupported(_))
+        Err(mandacaru_math::Error::Unsupported(_))
     ));
 }
 
@@ -551,8 +545,7 @@ fn spinor_bare_downfold_keeps_sum_rules_fock_identity_and_matches_restricted_zer
         for q in 0..n {
             for r in 0..n {
                 for s in 0..n {
-                    fock[(p, q)] +=
-                        gamma[(r, s)] * (g[at(n, p, r, q, s)] - g[at(n, p, r, s, q)]);
+                    fock[(p, q)] += gamma[(r, s)] * (g[at(n, p, r, q, s)] - g[at(n, p, r, s, q)]);
                 }
             }
         }
@@ -582,19 +575,22 @@ fn spinor_bare_downfold_keeps_sum_rules_fock_identity_and_matches_restricted_zer
     let u_spin_uu = g[at(n, 0, 0, 0, 0)].re;
     let u_spin_dd = g[at(n, 1, 1, 1, 1)].re;
     let u_spin_ud = g[at(n, 0, 1, 0, 1)].re;
-    assert!((u_spin_uu - u_spin_dd).abs() < 1e-10, "{u_spin_uu} vs {u_spin_dd}");
-    assert!((u_spin_uu - u_spin_ud).abs() < 1e-8, "{u_spin_uu} vs {u_spin_ud}");
+    assert!(
+        (u_spin_uu - u_spin_dd).abs() < 1e-10,
+        "{u_spin_uu} vs {u_spin_dd}"
+    );
+    assert!(
+        (u_spin_uu - u_spin_ud).abs() < 1e-8,
+        "{u_spin_uu} vs {u_spin_ud}"
+    );
     assert!((u_spin_uu - u_res).abs() < 5e-3, "{u_spin_uu} vs {u_res}");
 
-    let mut eig_r: Vec<f64> = restricted
-        .problem
-        .kohn_sham[0]
+    let mut eig_r: Vec<f64> = restricted.problem.kohn_sham[0]
         .clone()
         .symmetric_eigenvalues()
         .as_slice()
         .to_vec();
-    let mut eig_s: Vec<f64> = p_s
-        .kohn_sham[0]
+    let mut eig_s: Vec<f64> = p_s.kohn_sham[0]
         .clone()
         .symmetric_eigenvalues()
         .as_slice()

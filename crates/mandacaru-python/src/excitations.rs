@@ -1,18 +1,14 @@
 //! Linear-response excitations of a converged molecular reference: the request is copied in,
 //! Python is detached for the solve, and owned arrays come back. No numerics here;
-//! `mandacaru_core::molecular::excitations` computes every value (atomic units).
+//! `mandacaru_molecular::excitations` computes every value (atomic units).
 use super::{array, error, molecular::PyMeanField, Array, PySpatialGrid};
-use mandacaru_core::{
-    models::spectrum::{line_spectrum as broaden, LineShape},
-    molecular::{
-        excitations::{
-            self, Approximation, Coupling, Excitations, ExcitedState, Followed, Picked, Request,
-            Spin, Track,
-        },
-        MeanField, MolecularIntegrals,
-    },
-    quantum::C64,
-    units, Context,
+use mandacaru_math::{units, Context, C64};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_models::{spectrum::line_spectrum as broaden, spectrum::LineShape};
+use mandacaru_molecular::{
+    excitations, excitations::Approximation, excitations::Excitations, excitations::ExcitedState,
+    excitations::Followed, excitations::Picked, excitations::Request, excitations::Spin,
+    excitations::Track, MeanField, MolecularIntegrals,
 };
 use nalgebra::DMatrix;
 use numpy::PyReadonlyArray1;
@@ -80,7 +76,7 @@ impl PyExcitations {
             .energies
             .iter()
             .map(|&w| units::wavelength_nm(w))
-            .collect::<mandacaru_core::Result<Vec<f64>>>()
+            .collect::<mandacaru_math::Result<Vec<f64>>>()
             .map_err(error)?;
         out.set_item("wavelengths_nm", array(py, &[n], wavelengths)?)?;
         out.set_item(
@@ -285,7 +281,7 @@ pub fn molecular_excitations(
         num_states,
         approximation: Approximation::parse(approximation).map_err(error)?,
         spin: spin.map(Spin::parse).transpose().map_err(error)?,
-        coupling: Coupling::parse(kernel).map_err(error)?,
+        coupling: Kernel::parse(kernel).map_err(error)?,
         tolerance,
         max_iterations,
     };
@@ -326,7 +322,7 @@ impl PyExcitedStateTarget {
         &self,
         integrals: &MolecularIntegrals,
         reference: &MeanField,
-    ) -> mandacaru_core::Result<Excited> {
+    ) -> mandacaru_math::Result<Excited> {
         let mut previous = self.previous.lock().unwrap_or_else(|p| p.into_inner());
         let followed = previous.as_ref().filter(|_| self.track == Track::Overlap);
         let picked = excitations::pick(integrals, reference, &self.request, self.root, followed)?;
@@ -394,7 +390,7 @@ pub fn excited_state_options<'py>(
             .map(|name| Spin::parse(&name))
             .transpose()
             .map_err(error)?,
-        coupling: Coupling::Adiabatic,
+        coupling: Kernel::Adiabatic,
         tolerance: 1e-9,
         max_iterations: 400,
     };
@@ -476,7 +472,7 @@ pub(crate) fn excited_gradient<'py>(
     reference: &MeanField,
 ) -> PyResult<Bound<'py, PyDict>> {
     let state = py
-        .detach(|| -> mandacaru_core::Result<Arc<ExcitedState>> {
+        .detach(|| -> mandacaru_math::Result<Arc<ExcitedState>> {
             let mut held = excited.gradient.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = held.as_ref() {
                 return Ok(state.clone());

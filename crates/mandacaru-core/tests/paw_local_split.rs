@@ -1,9 +1,11 @@
-use mandacaru_core::paw::local_split::{
-    angular_rule, grid_spacing, invariant_angular_rule, lattice_angular_rule, linspace,
-    long_range_potential, long_range_potential_derivative, radial_rule, short_range_potential,
-    short_range_potential_derivative, short_range_radius, tail_radius,
+use mandacaru_math::{reciprocal::lattice_rotations, Context};
+use mandacaru_paw::{
+    local_split::angular_rule, local_split::grid_spacing, local_split::invariant_angular_rule,
+    local_split::lattice_angular_rule, local_split::linspace, local_split::long_range_potential,
+    local_split::long_range_potential_derivative, local_split::radial_rule,
+    local_split::short_range_potential, local_split::short_range_potential_derivative,
+    local_split::short_range_radius, local_split::tail_radius,
 };
-use mandacaru_core::{math::reciprocal::lattice_rotations, Context};
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 

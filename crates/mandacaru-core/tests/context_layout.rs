@@ -3,7 +3,7 @@
 //! context from a lane without a deadlock, the share of the threads a lane's kernels inherit, the
 //! counted workers, the order of results and errors, and the refusals.
 
-use mandacaru_core::{math::fft::Fft3, quantum::C64, Context, Error, Layout, Level};
+use mandacaru_math::{fft::Fft3, Context, Error, Layout, Level, C64};
 
 #[test]
 fn a_context_has_one_level_until_its_processors_are_arranged() {
@@ -47,8 +47,7 @@ fn a_context_has_one_level_until_its_processors_are_arranged() {
     let message = Context::new(Some(2), 1 << 20)
         .unwrap()
         .with_layout(32, 32)
-        .err()
-        .expect("2048 processors exceed the limit")
+        .expect_err("2048 processors exceed the limit")
         .to_string();
     assert!(message.contains("1024"), "{message}");
 }

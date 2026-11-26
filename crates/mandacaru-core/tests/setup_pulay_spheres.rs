@@ -8,16 +8,11 @@ mod setup_gradients_support;
 mod setup_pulay_support;
 mod setup_shells_support;
 
-use mandacaru_core::{
-    math::spline::Cubic,
-    paw::fields::place,
-    periodic::setup::{
-        basis_gradient::ShortRange,
-        fields::core_table,
-        pulay::{
-            core_gradient, mesh_dot, projection, projection_gradient, short_range_gradients, Matrix,
-        },
-    },
+use mandacaru_math::spline::Cubic;
+use mandacaru_paw::fields::place;
+use mandacaru_periodic::{
+    setup::fields::core_table, setup::pulay::core_gradient, setup::pulay::mesh_dot,
+    setup::pulay::Matrix,
 };
 use num_complex::Complex64;
 use setup_gradients_support::context;
@@ -30,90 +25,6 @@ const H: f64 = 2e-4;
 /// spline has third-derivative jumps (the ten digits of the data), so the difference of the placed
 /// core has an error that falls as the step squared: a smaller step than the others'.
 const CORE_STEP: f64 = 5e-5;
-const CASES: [&str; 2] = ["si", "al2"];
-/// The pairs `(atom, axis)` that are differenced for each fixture (every projection rebuild is a
-/// full quadrature of the projector spheres).
-const MOVES: [(&str, [(usize, usize); 3]); 2] = [
-    ("si", [(0, 0), (1, 1), (1, 2)]),
-    ("al2", [(0, 2), (1, 0), (1, 2)]),
-];
-
-/// `P G - G Q`: the rows of `own_rows` kept, the columns of `own_columns` taken away.
-fn projection_identity(g: &Matrix, own_rows: &[bool], own_columns: &[bool]) -> Matrix {
-    Matrix::from_fn(g.nrows(), g.ncols(), |mu, p| {
-        let mut x = Complex64::new(0., 0.);
-        if own_rows[mu] {
-            x += g[(mu, p)];
-        }
-        if own_columns[p] {
-            x -= g[(mu, p)];
-        }
-        x
-    })
-}
-
-fn projection_identity_of(name: &'static str, moves: &[(usize, usize)]) {
-    let ctx = context();
-    let fx = Fixture::new(&ctx, name);
-    let g = projection_gradient(&ctx, &fx.shells, &fx.lattice, KPOINT, &fx.projectors).unwrap();
-    let c = projection(&ctx, &fx.shells, &fx.lattice, KPOINT, &fx.projectors).unwrap();
-    assert!(peak(&c) > 1e-3 && peak(&g[0]) > 1e-3, "non-vacuous");
-    for (index, &(atom, axis)) in moves.iter().enumerate() {
-        let rows = fx.rows_of(atom);
-        let columns: Vec<bool> = fx.projectors.iter().map(|p| p.atom == atom).collect();
-        let moved = |basis: bool, projectors: bool, d: f64| {
-            let shells = if basis {
-                fx.moved_basis(atom, axis, d)
-            } else {
-                fx.shells.clone()
-            };
-            let list = if projectors {
-                fx.moved_projectors(atom, axis, d)
-            } else {
-                fx.projectors.clone()
-            };
-            projection(&ctx, &shells, &fx.lattice, KPOINT, &list).unwrap()
-        };
-        let none = vec![false; fx.projectors.len()];
-        let no_rows = vec![false; fx.functions()];
-        // The functions alone, the projectors alone (once), both together.
-        let mut cases = vec![(true, true, projection_identity(&g[axis], &rows, &columns))];
-        if index == 0 {
-            cases.push((true, false, projection_identity(&g[axis], &rows, &none)));
-            cases.push((
-                false,
-                true,
-                projection_identity(&g[axis], &no_rows, &columns),
-            ));
-        }
-        for (basis, projectors, want) in cases {
-            let fd = central(H, &mut |d| moved(basis, projectors, d));
-            let error = gap(&fd, &want);
-            assert!(
-                error < GATE,
-                "{name} atom {atom} axis {axis} basis {basis} projectors {projectors}: {error:.2e}"
-            );
-            if peak(&want) > 1e-3 {
-                // Controls: the opposite sign, the value in place of the derivative.
-                assert!(gap(&fd, &(-&want)) > 100. * GATE);
-                assert!(gap(&fd, &c) > 100. * GATE);
-            }
-        }
-        // The projector-moving term is not zero and cannot be dropped.
-        let full = projection_identity(&g[axis], &rows, &columns);
-        let rows_only = projection_identity(&g[axis], &rows, &none);
-        assert!(gap(&full, &rows_only) > 100. * GATE);
-    }
-}
-
-/// `2 Re sum_{mu in rows} (G D)_{mu mu}`.
-fn row_trace(g: &Matrix, d: &Matrix, rows: &[bool]) -> f64 {
-    let gd = g * d;
-    2. * (0..g.nrows())
-        .filter(|&mu| rows[mu])
-        .map(|mu| gd[(mu, mu)].re)
-        .sum::<f64>()
-}
 
 #[test]
 fn the_core_gradient_equals_the_center_derivative_of_the_placed_core() {
@@ -173,7 +84,7 @@ fn the_core_gradient_of_a_shipped_dataset_core_equals_the_center_derivative() {
 
 /// `core_gradient` of the radial table `(r, core)` against the central difference of the placed
 /// core with the center moved, on the Si grid, for every axis.
-fn check_core(ctx: &mandacaru_core::Context, fx: &Fixture, r: &[f64], core: &[f64]) {
+fn check_core(ctx: &mandacaru_math::Context, fx: &Fixture, r: &[f64], core: &[f64]) {
     let mesh = fx.mesh(ctx);
     let profile = Cubic::new(
         ctx,
@@ -198,7 +109,7 @@ fn check_core(ctx: &mandacaru_core::Context, fx: &Fixture, r: &[f64], core: &[f6
             )
         };
         let fd = central(CORE_STEP, &mut |d| field(d));
-        let got = core_gradient(ctx, &fx.grid, &r, &core, center, axis).unwrap();
+        let got = core_gradient(ctx, &fx.grid, r, core, center, axis).unwrap();
         let want = Matrix::from_column_slice(
             mesh.len(),
             1,
@@ -222,7 +133,7 @@ fn check_core(ctx: &mandacaru_core::Context, fx: &Fixture, r: &[f64], core: &[f6
         );
         // Controls: the opposite sign, and another axis' field.
         assert!(gap(&fd, &(-&want)) > 100. * GATE);
-        let other = core_gradient(ctx, &fx.grid, &r, &core, center, (axis + 1) % 3).unwrap();
+        let other = core_gradient(ctx, &fx.grid, r, core, center, (axis + 1) % 3).unwrap();
         let other = Matrix::from_column_slice(
             mesh.len(),
             1,
@@ -239,7 +150,7 @@ fn check_core(ctx: &mandacaru_core::Context, fx: &Fixture, r: &[f64], core: &[f6
             center[1] + fx.lattice[(1, 0)],
             center[2] + fx.lattice[(2, 0)],
         ];
-        let again = core_gradient(ctx, &fx.grid, &r, &core, shifted, axis).unwrap();
+        let again = core_gradient(ctx, &fx.grid, r, core, shifted, axis).unwrap();
         let worst = got
             .as_slice()
             .iter()

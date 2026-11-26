@@ -13,16 +13,16 @@
 //!   dataset's `v_local` is `-Zv/r` beyond its local radius by construction on every path,
 //!   `paw::generate::ionic_tail`, checked per file by G14);
 //! * the atom is solved with this scheme.
-use mandacaru_core::models::{relativity::Treatment, spherical, xc};
-use mandacaru_core::paw::generate::{recipe::Recipe, reference::solve_reference};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_models::{relativity::Treatment, spherical, xc};
+use mandacaru_paw::{generate::recipe::Recipe, generate::reference::solve_reference};
 use std::f64::consts::PI;
 
 fn context() -> Context {
     Context::new(Some(1), 1 << 30).unwrap()
 }
 
-fn atom_of(ctx: &Context, symbol: &str, functional: &str) -> mandacaru_core::models::atom::Atom {
+fn atom_of(ctx: &Context, symbol: &str, functional: &str) -> mandacaru_models::atom::Atom {
     let recipe = Recipe::for_dataset(symbol, functional, Treatment::Scalar).unwrap();
     solve_reference(ctx, &recipe).unwrap()
 }
@@ -132,8 +132,12 @@ fn continuum(r: &[f64], rho: &[f64], functional: &str) -> Vec<f64> {
     for i in 3..n - 3 {
         let g = sixth(rho, i, h);
         let (s, sigma) = (0.5 * rho[i], 0.25 * g * g);
-        let (_, d) =
-            xc::point_partials(functional, [s, s, sigma, sigma, sigma, 0., 0.], false).unwrap();
+        let (_, d) = xc::point_partials(
+            mandacaru_models::Semilocal::parse(functional).unwrap(),
+            [s, s, sigma, sigma, sigma, 0., 0.],
+            false,
+        )
+        .unwrap();
         dfdrho[i] = 0.5 * (d[0] + d[1]);
         flux[i] = r[i] * r[i] * 0.5 * g * (d[2] + d[3] + d[4]);
     }

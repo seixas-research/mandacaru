@@ -4,7 +4,7 @@
 Born-von Karman supercell of a Gamma-centered ``kpts`` mesh (Gamma alone by default), on the
 hydrogen-like or Gaussian basis (``molecular::periodic``) or on PAW-LCAO, built from the crystal
 setup (``molecular::periodic::paw``); the Hamiltonian, the unfolded mean-field bands, the spectral
-function and the tetrahedron density of states are computed in Rust (``quantum::spectral``,
+function and the tetrahedron density of states are computed in Rust (``molecular::spectral``,
 ``periodic::tetrahedron``). This module validates options, hands arrays
 across and wraps the results; it computes nothing.
 """
@@ -44,20 +44,8 @@ def check_geometry(calculation, geometry):
             "method='dft' only: the supercell of a quantum method takes its electron counts from "
             "one moment per atom and its reference has no directed start; pass numbers or no moments"
         )
-    spec = calculation._kpts_spec
-    if not (spec.get("gamma") or all(n % 2 == 1 for n in spec.get("size", (1, 1, 1)))):
-        raise ValueError(
-            "a quantum method on a crystal solves the Born-von Karman supercell of a "
-            "Gamma-centered mesh: pass kpts={'size': (n1, n2, n3), 'gamma': True}"
-        )
-    size = tuple(int(n) for n in spec.get("size", (1, 1, 1)))
-    for axis, (periodic, n) in enumerate(zip(geometry.pbc, size)):
-        if not periodic and n != 1:
-            raise ValueError(
-                f"kpts has {n} points along lattice vector {'abc'[axis]}, which is not "
-                "periodic: use 1 there"
-            )
-    return size
+    return tuple(_native.Request.supercell_mesh(
+        calculation._kpts_spec, [bool(p) for p in geometry.pbc]))
 
 
 def kspace_model(calculation, reference):

@@ -1,12 +1,9 @@
 //! A stack on disk is streamed tile by tile into the projection and the density, and gives
 //! the very numbers the stack in memory gives (bitwise), without a whole-stack read.
-use mandacaru_core::{
-    math::{
-        projection::{hermitian_density, hermitian_density_tiles, ComplexProjector},
-        storage::{ComplexSamples, ComplexTiles, Precision, TILE},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{
+    projection::hermitian_density, projection::hermitian_density_tiles,
+    projection::ComplexProjector, storage::ComplexSamples, storage::ComplexTiles,
+    storage::Precision, storage::TILE, Context, C64,
 };
 use nalgebra::DMatrix;
 

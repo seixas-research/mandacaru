@@ -6,7 +6,7 @@
 mod periodic_gradient_crystals_support;
 mod periodic_response_support;
 
-use mandacaru_core::periodic::response::{forces, stress};
+use mandacaru_periodic::{response::forces, response::stress};
 use periodic_response_support::{solve_snapshot, ForceCase};
 use serde_json::Value;
 

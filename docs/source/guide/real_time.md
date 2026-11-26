@@ -150,8 +150,15 @@ calc.get_real_time(duration=40.0, time_step=0.005, *, direction="x", strength=0.
                    kernel="adiabatic", kpts=None)
 ```
 
-`kernel` and `kpts` are options of a crystal: on a molecule a `kernel` other than
-`"adiabatic"` raises `NotImplementedError` and `kpts` raises `ValueError`.
+`kernel` masks the terms of the Fock matrix, for a molecule as for a crystal: `"adiabatic"`
+rebuilds every term from the propagated density, `"hartree"` freezes the exchange-correlation
+term at the ground state (its potential, and its energy to first order about it: TD-Hartree,
+the random-phase approximation) and `"independent"` the whole Fock matrix (independent
+particles). Each spectrum's bright line sits at the root of `get_excitations` with the same
+`kernel`. On a molecule `"hartree"` takes a density-only functional without `hubbard_u`: a
+meta-GGA, a hybrid, `hubbard_u` (whose kernel the linear response drops and a crystal keeps), a
+spinor and Hartree-Fock raise `NotImplementedError`. `kpts` is a crystal's option and raises
+`ValueError` on a molecule.
 
 `duration` and `time_step` are in femtoseconds (atomic time units with
 `atomic_units=True`); the number of steps is their ratio, rounded, and a duration that rounds to
@@ -366,8 +373,9 @@ raises `ValueError` and names the accepted ones.
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the propagation needs a mean-field state |
 | `method="ghf"` | `ValueError` |
 | A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"` or `"pbe"`, with or without `hubbard_u`, or `xc="hse06"` without it; any other functional (`r2scan`, the rVV10 pairings) raises `NotImplementedError`, and `kick="spin"`, which splits collinear channels, raises `ValueError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
-| `xc="pbe+rvv10"` or `"r2scan+rvv10"` | `NotImplementedError`: the nonlocal correlation is not implemented in real time |
-| `kpts=`, or a `kernel` other than `"adiabatic"`, or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for the other two: they are options of a crystal |
+| `xc="pbe+rvv10"` or `"r2scan+rvv10"` on a spinor reference | `NotImplementedError` (a scalar molecule propagates both on the ground state's Fock builder, which carries the nonlocal correlation) |
+| `kpts=` or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for `direction="all"`: they are options of a crystal |
+| `kernel="hartree"` on a molecule with a meta-GGA, a hybrid, `hubbard_u`, a spinor or Hartree-Fock reference | `NotImplementedError`: only a density-only exchange-correlation potential is frozen |
 | A crystal that is a spinor meta-GGA, a hybrid or an rVV10 one, a metal, fractional occupations, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
 | `precision="float32"` | `ValueError`: the propagation runs in `float64` only |
 | An unconverged SCF | `ValueError` |

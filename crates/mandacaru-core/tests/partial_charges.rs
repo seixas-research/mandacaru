@@ -1,15 +1,14 @@
-use mandacaru_core::{
-    math::partial_charges::{compute_partial_charges, ProatomicRadial},
-    math::SpatialGrid,
-    molecular::{
-        observables::{partial_charges, ActiveDensity},
-        symmetry::molecular_symmetry_fields,
-        MolecularIntegrals, ScfOptions,
-    },
-    periodic::space_group::report::crystal_symmetry_fields,
-    quantum::SolveOptions,
-    Context, Geometry, LengthUnit,
+use mandacaru_math::{
+    partial_charges::compute_partial_charges, partial_charges::ProatomicRadial, Context, Geometry,
+    LengthUnit, SpatialGrid,
 };
+use mandacaru_molecular::{
+    observables::partial_charges, observables::ActiveDensity, symmetry::molecular_symmetry_fields,
+    MolecularIntegrals, ScfOptions,
+};
+use mandacaru_periodic::space_group::report::crystal_symmetry_fields;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::SolveOptions;
 use std::collections::BTreeMap;
 
 fn gaussian_grid_density(

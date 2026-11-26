@@ -13,12 +13,11 @@
 //! is reported as the kink floor.
 mod strain_support;
 
-use mandacaru_core::periodic::setup::{
-    electrostatics::{couplings, max_wavenumber},
-    gradients::ion_constants_strain,
-    ions::ion_constants,
-    shapes::{Shapes, COMPENSATION_CUTOFF},
-    strain_sums::{couplings_strain, CouplingsStrain, CouplingsStrainSum},
+use mandacaru_periodic::{
+    setup::electrostatics::couplings, setup::electrostatics::max_wavenumber,
+    setup::gradients::ion_constants_strain, setup::ions::ion_constants, setup::shapes::Shapes,
+    setup::shapes::COMPENSATION_CUTOFF, setup::strain_sums::couplings_strain,
+    setup::strain_sums::CouplingsStrain, setup::strain_sums::CouplingsStrainSum,
 };
 use num_complex::Complex64;
 use strain_support::{pinned, *};

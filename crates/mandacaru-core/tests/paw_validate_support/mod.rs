@@ -4,17 +4,11 @@
 //! record goes through the reader's own refusals first.
 #![allow(dead_code)]
 
-use mandacaru_core::{
-    paw::{
-        generate::{
-            build::{build, Format},
-            request::{resolve, Overrides},
-            search::{Mode, Options},
-        },
-        record::{Family, PawDataset},
-        validate::{GateReport, Row, Status},
-    },
-    Context, Result,
+use mandacaru_math::{Context, Result};
+use mandacaru_paw::{
+    generate::build::build, generate::build::Format, generate::request::resolve,
+    generate::request::Overrides, generate::search::Mode, generate::search::Options,
+    record::Family, record::PawDataset, validate::GateReport, validate::Row, validate::Status,
 };
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
@@ -54,7 +48,7 @@ pub fn context() -> Context {
 }
 
 /// The recipe and search options of an LDA scalar-relativistic element.
-pub fn request(symbol: &str) -> (mandacaru_core::paw::generate::recipe::Recipe, Options) {
+pub fn request(symbol: &str) -> (mandacaru_paw::generate::recipe::Recipe, Options) {
     let (recipe, pinned) = resolve(
         symbol,
         Family::PawLcao,
@@ -85,8 +79,17 @@ fn lithium() -> &'static Fixture {
         let folder = Folder::new("fixture");
         let path = folder.0.join("Li.parquet");
         let (recipe, options) = request("Li");
-        let built = build(&ctx, &recipe, &options, &path, Format::Parquet, 4, true)
-            .expect("the lithium fixture builds and passes every gate");
+        let built = build(
+            &ctx,
+            &recipe,
+            &options,
+            &path,
+            Format::Parquet,
+            4,
+            true,
+            mandacaru_periodic::atom_scf::levels,
+        )
+        .expect("the lithium fixture builds and passes every gate");
         Fixture {
             bytes: std::fs::read(&path).unwrap(),
             report: built.report,
@@ -180,7 +183,7 @@ pub fn with_well(ctx: &Context, dataset: &PawDataset, depth: f64) -> PawDataset 
 
 /// The first well of 4, 8, 16, ... Hartree that binds a ghost in `dataset`, with its depth.
 pub fn ghosted(ctx: &Context, dataset: &PawDataset) -> (PawDataset, f64) {
-    use mandacaru_core::paw::diagnose::{diagnose_record, reference::AeLogs};
+    use mandacaru_paw::{diagnose::diagnose_record, diagnose::reference::AeLogs};
     (1..8)
         .map(|k| 2f64.powi(k + 1))
         .find_map(|depth| {

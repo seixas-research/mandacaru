@@ -7,12 +7,9 @@
 //! Needs `MANDACARU_PAW_PATH` for the shape tests.
 mod strain_support;
 
-use mandacaru_core::{
-    math::{angular, reciprocal},
-    periodic::setup::{
-        electrostatics::max_wavenumber,
-        shapes::{Shapes, SHAPE_TABLE_STEP},
-    },
+use mandacaru_math::{angular, reciprocal};
+use mandacaru_periodic::{
+    setup::electrostatics::max_wavenumber, setup::shapes::Shapes, setup::shapes::SHAPE_TABLE_STEP,
 };
 use num_complex::Complex64;
 use strain_support::*;
@@ -152,7 +149,7 @@ fn the_outer_product_symbol_is_the_mean_of_products_and_the_derivative_of_the_sq
 }
 
 fn strain_voigt() -> [(usize, usize); 6] {
-    mandacaru_core::periodic::setup::strain_grid::VOIGT
+    mandacaru_periodic::setup::strain_grid::VOIGT
 }
 
 #[test]
@@ -183,7 +180,7 @@ fn the_shape_slope_is_the_smooth_cubic_derivative() {
 
 #[test]
 fn the_shape_gradient_is_the_difference_of_the_shapes_under_a_strain() {
-    use mandacaru_core::math::spline::Cubic;
+    use mandacaru_math::spline::Cubic;
     use std::f64::consts::PI;
     let ctx = context();
     for name in ["si", "lih"] {

@@ -5,11 +5,11 @@
 
 mod paw_record_support;
 
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::parquet::Codec;
-use mandacaru_core::paw::generate::{generate, recipe::Recipe};
-use mandacaru_core::paw::record::{PawDataset, WriteSpec};
-use mandacaru_core::Context;
+use mandacaru_math::Context;
+use mandacaru_models::relativity::Treatment;
+use mandacaru_parquet::Codec;
+use mandacaru_paw::{generate::generate, generate::recipe::Recipe};
+use mandacaru_paw::{record::PawDataset, record::WriteSpec};
 use paw_record_support::TempDir;
 
 fn context() -> Context {
@@ -23,8 +23,8 @@ fn hydrogen(ctx: &Context) -> PawDataset {
 
 fn copies(
     ctx: &Context,
-    parts: &mandacaru_core::paw::record::Parts<'_>,
-) -> Vec<(String, mandacaru_core::Buffer<f64>)> {
+    parts: &mandacaru_paw::record::Parts<'_>,
+) -> Vec<(String, mandacaru_math::Buffer<f64>)> {
     parts
         .tables
         .iter()
@@ -54,7 +54,7 @@ fn a_record_survives_parts_bit_for_bit_and_unrounded() {
     let r = parts.tables.iter().find(|(n, _)| n == "v_local").unwrap().1;
     assert!(
         r.iter()
-            .any(|&v| v != mandacaru_core::paw::record::digits::round_digits(v)),
+            .any(|&v| v != mandacaru_paw::record::digits::round_digits(v)),
         "the in-memory record is not rounded to the storage digits"
     );
 }

@@ -1,11 +1,13 @@
 //! Slater coupling tensor of a d or f shell: the tensor against a double-sphere quadrature of
 //! the `P_k(cos gamma)` kernel built here, selection rules and symmetries, the sum rules `S_k`,
 //! the J weights, the ratios, refusals and `Context` memory.
-use mandacaru_core::math::angular;
-use mandacaru_core::models::hubbard_slater::{
-    real_coefficients, reduced, Basis, Coupling, Ratios, D_F4_F2, F_F4_F2, F_F6_F2,
+use mandacaru_math::angular;
+use mandacaru_math::{Context, Error};
+use mandacaru_models::{
+    hubbard_slater::real_coefficients, hubbard_slater::reduced, hubbard_slater::Basis,
+    hubbard_slater::Coupling, hubbard_slater::Ratios, hubbard_slater::D_F4_F2,
+    hubbard_slater::F_F4_F2, hubbard_slater::F_F6_F2,
 };
-use mandacaru_core::{Context, Error};
 use num_complex::Complex64 as C64;
 mod hubbard_slater_support;
 use hubbard_slater_support::{determinant, hydrogenic, quadrature, spread};

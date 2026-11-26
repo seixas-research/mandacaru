@@ -67,11 +67,12 @@ class CalculationResult:
         """``value_ha`` (Hartree, a float or an array) in the result's energy unit, in Rust."""
         return _native.to_user_units(value_ha, "energy", atomic_units=self.energy_unit == "Ha")
 
-    @staticmethod
-    def _total(*addends_ha):
-        """The sum of Hartree energies, added in order in Rust."""
-        return _native.to_user_units(
-            np.array(addends_ha, dtype=float), "energy", atomic_units=True, total=True)
+    def _total(self, parts, total):
+        """``total`` in Hartree from ``parts`` and the dispersion, composed and summed in Rust."""
+        ts = None if self._dispersion is None else self._dispersion.get("energy_ha", 0.0)
+        if ts is None and len(parts) == 1:
+            return parts[0]
+        return _native.dispersion_total([float(p) for p in parts], total, ts)
 
     @property
     def energy_hartree(self):
@@ -83,9 +84,7 @@ class CalculationResult:
             parts = [self._raw.get(
                 "energy_ha", self._raw.get("extrapolated_energy", self._raw.get("energy"))
             )]
-        if self._dispersion is not None:
-            parts.append(self._dispersion.get("energy_ha", 0.0))
-        return self._total(*parts) if len(parts) > 1 else parts[0]
+        return self._total(parts, "energy")
 
     def in_units(self, units):
         if units == "Ha":
@@ -131,10 +130,9 @@ class CalculationResult:
 
     @property
     def free_energy_hartree(self):
-        parts = [self._raw.get("free_energy", self.energy_hartree)]
-        if self._dispersion is not None and "free_energy" in self._raw:
-            parts.append(self._dispersion.get("energy_ha", 0.0))
-        return self._total(*parts) if len(parts) > 1 else parts[0]
+        if "free_energy" not in self._raw:
+            return self.energy_hartree
+        return self._total([self._raw["free_energy"]], "free_energy")
 
     @property
     def free_energy_ev(self):
@@ -649,36 +647,39 @@ class CalculationResult:
             return np.ascontiguousarray(self._dispersion["forces_ev_angstrom"], dtype=float)
         return None
 
+    def _dispersion_stress(self):
+        """The dispersion stress (user units, 3x3) a crystal result adds to its own, or ``None``.
+
+        A crystal result whose dispersion record has no stress (saved before the TS strain
+        derivative existed) raises rather than report the stress without it."""
+        record = self._dispersion or {}
+        if "stress_ha_bohr3" not in record:
+            if self._dispersion is not None and self.periodic is not None:
+                raise NotImplementedError(
+                    "this result's Tkatchenko-Scheffler dispersion record carries no stress (it was "
+                    "saved before the dispersion stress existed): recompute the crystal for its stress")
+            return None
+        return _native.to_user_units(
+            np.ascontiguousarray(record["stress_ha_bohr3"], dtype=float), "stress")
+
     def stress(self, voigt=True):
         """Stress tensor in eV/Angstrom^3 (ASE Voigt order ``[xx, yy, zz, yz, xz, xy]`` by default, or 3x3).
 
         The analytic stress of the Rust engine at the pins of the crystal (node counts, ion width,
         basis): ``sigma = (g + g^T) / (2 Omega)`` with ``g_ab = dF/d eps_ab``, the sign ASE uses.
+        With ``vdw="ts"`` the strain derivative of the dispersion energy is added (its C6 are the
+        free-atom ones, so it is the derivative of that energy).
         """
-        if hasattr(self, "_crystal_stress"):
-            s = self._crystal_stress
-            if s.shape == (6,):
-                from ase.stress import voigt_6_to_full_3x3_stress
-                full = _native.to_user_units(
-                    np.ascontiguousarray(voigt_6_to_full_3x3_stress(s), dtype=float), "stress")
-                return _native.to_user_units(np.ascontiguousarray(s, dtype=float), "stress") \
-                    if voigt else full
-            else:
-                full = _native.to_user_units(np.ascontiguousarray(s, dtype=float), "stress")
-                if not voigt:
-                    return np.array(full, copy=True)
-                return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]])
-        if self.periodic is None:
-            raise ValueError("stress tensor requires a periodic crystal calculation")
-        if self._dispersion is not None:
-            raise NotImplementedError(
-                "the crystal stress does not include the Tkatchenko-Scheffler dispersion "
-                "(its stress is not available), so it would not be the derivative of the energy"
-            )
         if not hasattr(self, "_crystal_stress"):
+            if self.periodic is None:
+                raise ValueError("stress tensor requires a periodic crystal calculation")
             self._crystal_stress = self.periodic.stress()["sigma"]
-        full = _native.to_user_units(
-            np.ascontiguousarray(self._crystal_stress, dtype=float), "stress")
+        s = self._crystal_stress
+        if s.shape == (6,):
+            from ase.stress import voigt_6_to_full_3x3_stress
+            s = voigt_6_to_full_3x3_stress(s)
+        full = _native.to_user_units(np.ascontiguousarray(s, dtype=float), "stress",
+                                     plus=self._dispersion_stress())
         if not voigt:
             return np.array(full, copy=True)
         return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]])

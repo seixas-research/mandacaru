@@ -1,4 +1,4 @@
-use mandacaru_core::periodic::space_group::{find, identify, Cell};
+use mandacaru_periodic::{space_group::find, space_group::identify, space_group::Cell};
 use nalgebra::Matrix3;
 
 #[test]
@@ -150,22 +150,22 @@ fn test_identify_aln_wurtzite() {
 }
 
 fn standard_cell_for_group(number: usize) -> Matrix3<f64> {
-    let g = mandacaru_core::periodic::space_group::catalog::lookup(number).unwrap();
+    let g = mandacaru_periodic::space_group::catalog::lookup(number).unwrap();
     match g.crystal_system {
-        mandacaru_core::periodic::space_group::CrystalSystem::Triclinic => {
+        mandacaru_periodic::space_group::CrystalSystem::Triclinic => {
             Matrix3::new(4.1, 0.2, 0.3, 0.4, 4.8, 0.5, 0.6, 0.7, 5.5)
         }
-        mandacaru_core::periodic::space_group::CrystalSystem::Monoclinic => {
+        mandacaru_periodic::space_group::CrystalSystem::Monoclinic => {
             Matrix3::new(4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 6.0)
         }
-        mandacaru_core::periodic::space_group::CrystalSystem::Orthorhombic => {
+        mandacaru_periodic::space_group::CrystalSystem::Orthorhombic => {
             Matrix3::new(4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 6.0)
         }
-        mandacaru_core::periodic::space_group::CrystalSystem::Tetragonal => {
+        mandacaru_periodic::space_group::CrystalSystem::Tetragonal => {
             Matrix3::new(4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 6.0)
         }
-        mandacaru_core::periodic::space_group::CrystalSystem::Trigonal
-        | mandacaru_core::periodic::space_group::CrystalSystem::Hexagonal => {
+        mandacaru_periodic::space_group::CrystalSystem::Trigonal
+        | mandacaru_periodic::space_group::CrystalSystem::Hexagonal => {
             let a = 4.0;
             let c = 6.0;
             Matrix3::new(
@@ -180,7 +180,7 @@ fn standard_cell_for_group(number: usize) -> Matrix3<f64> {
                 c,
             )
         }
-        mandacaru_core::periodic::space_group::CrystalSystem::Cubic => {
+        mandacaru_periodic::space_group::CrystalSystem::Cubic => {
             Matrix3::new(5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0)
         }
     }
@@ -192,9 +192,9 @@ fn generate_atoms_from_catalog(
     shift: [f64; 3],
     transform_c: Option<Matrix3<i32>>,
 ) -> (Matrix3<f64>, Vec<[f64; 3]>, Vec<u32>) {
-    let g = mandacaru_core::periodic::space_group::catalog::lookup(number)
+    let g = mandacaru_periodic::space_group::catalog::lookup(number)
         .unwrap_or_else(|| panic!("lookup({}) failed", number));
-    let c_trans = mandacaru_core::periodic::space_group::catalog::centering_vectors(g.centering);
+    let c_trans = mandacaru_periodic::space_group::catalog::centering_vectors(g.centering);
 
     let base_positions = [[0.1234, 0.2789, 0.3912], [0.4111, 0.1923, 0.6345]];
     let base_labels = [1u32, 2u32];
@@ -303,7 +303,7 @@ fn build_from_catalog(
     cell: Matrix3<f64>,
     shift: [f64; 3],
     transform_c: Option<Matrix3<i32>>,
-) -> mandacaru_core::periodic::space_group::Identity {
+) -> mandacaru_periodic::space_group::Identity {
     let (lat, frac_vec, labels_vec) = generate_atoms_from_catalog(number, cell, shift, transform_c);
     let cell_obj = Cell {
         lattice: lat,
@@ -684,7 +684,7 @@ fn test_hard_case_g_h_i_metric_special_supercells_and_spellings() {
 
     // 3. Modern spglib 2.x spellings
     let check_spelling = |num: usize, expected: &str| {
-        let g = mandacaru_core::periodic::space_group::catalog::lookup(num).unwrap();
+        let g = mandacaru_periodic::space_group::catalog::lookup(num).unwrap();
         assert_eq!(g.symbol, expected, "SG {} spelling mismatch", num);
     };
     check_spelling(39, "Aem2");

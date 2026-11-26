@@ -9,10 +9,8 @@
 //! precisions, and check the work the routine reports.
 mod product_ansatz_support;
 
-use mandacaru_core::{
-    math::storage::Precision,
-    quantum::{evolution::Work, QuantumProblem},
-};
+use mandacaru_math::storage::Precision;
+use mandacaru_quantum::{evolution::Work, QuantumProblem};
 use product_ansatz_support::problem;
 
 /// The importances as the zero-and-evaluate loop computes them.

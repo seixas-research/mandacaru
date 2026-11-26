@@ -1,14 +1,12 @@
-//! The analytic variational force (`molecular::response`): its refusals, the orbital matching
+//! The analytic variational force (`quantum::response`): its refusals, the orbital matching
 //! the transfer of an ansatz relies on, and the Lagrangian (Z-vector) correction of a state off
 //! its optimum, on the synthetic PAW hydrogen molecule (`paw_forces_support`).
 mod paw_forces_support;
 
-use mandacaru_core::{
-    math::{assignment, rigid, SpatialGrid},
-    molecular::{response, MolecularIntegrals},
-    quantum::{SolveOptions, C64},
-    Context, Geometry, LengthUnit,
-};
+use mandacaru_math::{assignment, rigid, Context, Geometry, LengthUnit, SpatialGrid, C64};
+use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::{response, SolveOptions};
 use nalgebra::DMatrix;
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 
@@ -124,7 +122,7 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
         .err()
         .expect("an all-electron variational force is refused");
         assert!(
-            matches!(error, mandacaru_core::Error::Unsupported(_)),
+            matches!(error, mandacaru_math::Error::Unsupported(_)),
             "{error}"
         );
         assert!(error.to_string().contains("PAW-LCAO only"), "{error}");
@@ -151,8 +149,8 @@ fn h2_adapt(
     context: &Context,
 ) -> (
     MolecularIntegrals,
-    mandacaru_core::molecular::MeanField,
-    std::sync::Arc<mandacaru_core::molecular::transform::Model>,
+    mandacaru_molecular::MeanField,
+    std::sync::Arc<mandacaru_molecular::transform::Model>,
 ) {
     let integrals = integrals(context, &H2, "lda");
     let reference = solve(&integrals, Method::Hf("rhf"), [1, 1]);
@@ -166,7 +164,7 @@ fn h2_adapt(
 
 #[test]
 fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_order() {
-    use mandacaru_core::quantum::lagrangian::Ansatz;
+    use mandacaru_quantum::lagrangian::Ansatz;
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {
         let (integrals, reference, model) = h2_adapt(&context);
@@ -298,13 +296,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
                 }
             }
             response::Stationarity::Lagrangian { gradient_norm, .. } => {
-                let correction = (|a: &[f64], b: &[f64]| {
-                    a.iter()
-                        .zip(b)
-                        .map(|(x, y)| (x - y) * (x - y))
-                        .sum::<f64>()
-                        .sqrt()
-                })(
+                let correction = distance(
                     at_optimum.gradient.as_slice(),
                     at_optimum_bare.gradient.as_slice(),
                 );
@@ -331,25 +323,18 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
                     parameters: &solved.parameters,
                     product_form: true,
                 }),
-                lagrangian: mandacaru_core::quantum::lagrangian::Options {
+                lagrangian: mandacaru_quantum::lagrangian::Options {
                     floor: 0.,
                     ..Default::default()
                 },
                 internal: true,
-                ..Default::default()
             },
         )
         .unwrap();
         let response::Stationarity::Lagrangian { .. } = forced.stationarity else {
             panic!("a zero floor forces the solve");
         };
-        let correction = (|a: &[f64], b: &[f64]| {
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| (x - y) * (x - y))
-                .sum::<f64>()
-                .sqrt()
-        })(
+        let correction = distance(
             forced.gradient.as_slice(),
             at_optimum_bare.gradient.as_slice(),
         );
@@ -406,7 +391,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
 
 #[test]
 fn a_redundant_parameter_is_dropped_and_leaves_the_force_of_the_single_parameter_ansatz() {
-    use mandacaru_core::quantum::lagrangian::Ansatz;
+    use mandacaru_quantum::lagrangian::Ansatz;
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {
         let (integrals, reference, model) = h2_adapt(&context);
@@ -468,4 +453,13 @@ fn a_redundant_parameter_is_dropped_and_leaves_the_force_of_the_single_parameter
         }
     }
     assert_eq!(context.memory_used(), 0);
+}
+
+/// The Euclidean distance between two gradients.
+fn distance(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
 }

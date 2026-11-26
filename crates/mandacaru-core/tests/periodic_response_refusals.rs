@@ -6,15 +6,8 @@
 mod periodic_gradient_crystals_support;
 mod periodic_response_support;
 
-use mandacaru_core::{
-    periodic::{
-        gradient::scf,
-        response::{forces, stress},
-        stress_terms::crystal,
-        Crystal,
-    },
-    Context, Error, Result,
-};
+use mandacaru_math::{Context, Error, Result};
+use mandacaru_periodic::{response::forces, response::stress, scope, Crystal};
 use periodic_gradient_crystals_support::{support, Data};
 use periodic_response_support::{options_of, solve_snapshot, ForceCase};
 use serde_json::Value;
@@ -77,7 +70,10 @@ fn a_dataset_that_was_not_read_from_a_file_is_refused() {
     let error = refused(&edited, &c.manifest);
     assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
     let message = error.to_string();
-    assert!(message.contains("was not read from a file"), "{message}");
+    assert!(
+        message.contains("was not recorded with a file path"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -124,10 +120,10 @@ fn a_state_that_did_not_converge_is_refused() {
 fn a_hybrid_with_a_symmetry_table_and_no_operations_is_refused() {
     let mut data = Data::load("lih_hse06");
     assert_eq!(data.crystal.points.len(), 1, "a Gamma-only mesh");
-    scf::refuse(&data.crystal).expect("the plain hybrid is differentiated");
+    scope::forces(&data.crystal).expect("the plain hybrid is differentiated");
     data.crystal.permutations = vec![vec![0]];
-    let forces_cause = refusal(scf::refuse(&data.crystal)).to_string();
-    let stress_cause = refusal(crystal::refuse(&data.crystal)).to_string();
+    let forces_cause = refusal(scope::forces(&data.crystal)).to_string();
+    let stress_cause = refusal(scope::stress(&data.crystal)).to_string();
     for message in [&forces_cause, &stress_cause] {
         assert!(
             message.contains("a k mesh reduced by space-group symmetry")
@@ -150,12 +146,12 @@ fn a_magnetic_spin_orbit_crystal_on_a_reduced_mesh_is_refused() {
     spec.reduce = false;
     let mut spinor = spec.crystal(&ctx);
     let crystal = &mut spinor;
-    scf::refuse(crystal).expect("the spinor crystal on a whole mesh is differentiated");
-    crystal::refuse(crystal).expect("and so is its stress");
+    scope::forces(crystal).expect("the spinor crystal on a whole mesh is differentiated");
+    scope::stress(crystal).expect("and so is its stress");
     crystal.time_reversal = false;
     crystal.qsym.as_mut_slice()[1] = num_complex::Complex64::new(0.5, 0.);
-    let forces_cause = refusal(scf::refuse(crystal)).to_string();
-    let stress_cause = refusal(crystal::refuse(crystal)).to_string();
+    let forces_cause = refusal(scope::forces(crystal)).to_string();
+    let stress_cause = refusal(scope::stress(crystal)).to_string();
     for message in [&forces_cause, &stress_cause] {
         assert!(
             message.contains("a spin-orbit crystal on a k mesh reduced by space-group symmetry")

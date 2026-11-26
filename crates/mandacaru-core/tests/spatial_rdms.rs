@@ -1,7 +1,6 @@
-use mandacaru_core::{
-    quantum::{properties, Basis, Encoding, C64},
-    Context,
-};
+use mandacaru_algebra::{Basis, Encoding};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::properties;
 
 #[test]
 fn occupied_transition_rdms_match_independent_spin_orbital_expectations_for_every_mapping() {

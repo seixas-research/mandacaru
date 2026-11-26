@@ -1,7 +1,8 @@
 //! The shell ladders of the named Gaussian families (`basis::ladders`): the counts the
 //! cc-pVXZ family stacks at each level, the Pople marks and the def2 table.
-use mandacaru_core::basis::ladders::{
-    dunning, karlsruhe, polarization_spec, pople, MAX_CONTRACTION,
+use mandacaru_basis::{
+    ladders::dunning, ladders::karlsruhe, ladders::polarization_spec, ladders::pople,
+    ladders::MAX_CONTRACTION,
 };
 
 #[test]

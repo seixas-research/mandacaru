@@ -14,22 +14,14 @@ pub mod oracle;
 pub mod xc;
 
 use crate::periodic_gradient_crystals_support::Data;
-use mandacaru_core::{
-    math::{fft::Fft3, spline::Cubic, SpatialGrid},
-    paw::fields::place,
-    periodic::{
-        gradient::{Bands, Frozen, Layout, Request, State},
-        setup::{
-            electrostatics::kernel,
-            fields::phase,
-            provider::Inputs,
-            shapes::COMPENSATION_CUTOFF,
-            strain_provider::{StrainFields, StrainSetup, XcFields},
-        },
-        stress_terms::Directions,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{fft::Fft3, spline::Cubic, Context, SpatialGrid, C64};
+use mandacaru_paw::fields::place;
+use mandacaru_periodic::{
+    gradient::Bands, gradient::Frozen, gradient::Layout, gradient::Request, gradient::State,
+    setup::electrostatics::kernel, setup::fields::phase, setup::provider::Inputs,
+    setup::shapes::COMPENSATION_CUTOFF, setup::strain_provider::StrainFields,
+    setup::strain_provider::StrainSetup, setup::strain_provider::XcFields,
+    stress_terms::Directions,
 };
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
@@ -64,7 +56,7 @@ pub fn voigt_row(a: usize, b: usize) -> usize {
 /// pairs `B_b = s B_a^+` (`s = +-1`, the complex harmonics `M` and `-M`) and take `x_b = s conj(x_a)`.
 /// The stress contraction (like the force engine's) assumes a Hermitian `D_ion + sum_a m_a B_a`.
 pub fn paired(
-    blocks: &[mandacaru_core::periodic::setup::pulay::Matrix],
+    blocks: &[mandacaru_periodic::setup::pulay::Matrix],
     salt: usize,
     scale: f64,
 ) -> Vec<C64> {
@@ -375,7 +367,7 @@ pub struct Frame {
     pub map: Matrix3<f64>,
     pub lattice: Matrix3<f64>,
     pub grid: SpatialGrid,
-    pub atoms: Vec<mandacaru_core::periodic::setup::shapes::Atom>,
+    pub atoms: Vec<mandacaru_periodic::setup::shapes::Atom>,
 }
 
 impl Frame {
@@ -399,7 +391,7 @@ impl Frame {
             .atoms
             .iter()
             .map(|a| {
-                let mut a = a.clone();
+                let mut a = *a;
                 a.center = (map * Vector3::from(a.center)).into();
                 a
             })
@@ -416,11 +408,8 @@ impl Frame {
         self.atoms.iter().map(|a| a.center).collect()
     }
 
-    pub fn sites<'a>(
-        &'a self,
-        world: &'a World,
-    ) -> mandacaru_core::periodic::setup::shapes::Sites<'a> {
-        mandacaru_core::periodic::setup::shapes::Sites {
+    pub fn sites<'a>(&'a self, world: &'a World) -> mandacaru_periodic::setup::shapes::Sites<'a> {
+        mandacaru_periodic::setup::shapes::Sites {
             atoms: &self.atoms,
             channels: &world.data.channels,
             lattice: self.lattice,

@@ -3,19 +3,12 @@
 //! `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
 use crate::setup_shells_support::dataset;
-use mandacaru_core::{
-    models::hubbard_request::Request,
-    periodic::{
-        bloch_mesh::Sampler,
-        setup::{
-            parse::{create_setup, AtomSpec, SetupInput},
-            PeriodicSetup,
-        },
-        solver::Options,
-        wannier::sampling,
-        Crystal, PeriodicResult,
-    },
-    Context,
+use mandacaru_math::Context;
+use mandacaru_models::hubbard_request::Request;
+use mandacaru_periodic::{
+    bloch_mesh::Sampler, setup::parse::create_setup, setup::parse::AtomSpec,
+    setup::parse::SetupInput, setup::PeriodicSetup, solver::Options, wannier::sampling, Crystal,
+    PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -151,8 +144,8 @@ fn solve_set(
             let path = root.join(format!("{symbol}.parquet"));
             (
                 path.to_string_lossy().into_owned(),
-                mandacaru_core::paw::digest::dataset_content_sha256(
-                    &mandacaru_core::Context::new(Some(1), 1 << 30).unwrap(),
+                mandacaru_paw::digest::dataset_content_sha256(
+                    &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
                     &path,
                 )
                 .unwrap(),

@@ -1,7 +1,7 @@
 //! The initial moment of an atom in a periodic request: a number is a moment along `+z` (signed), a
 //! vector of three is a moment of its length along its direction (a vector along `z` being the number
 //! `m_z`), and anything else is refused before a dataset is read.
-use mandacaru_core::periodic::setup::{parse_directions_json, parse_input_json};
+use mandacaru_periodic::{setup::parse_directions_json, setup::parse_input_json};
 use serde_json::{json, Value};
 
 fn request(moments: &[Value]) -> Value {
@@ -43,7 +43,7 @@ fn a_malformed_moment_is_an_error() {
         json!([1., "x", 0.]),
         json!(null),
     ] {
-        let raw = request(&[bad.clone()]);
+        let raw = request(std::slice::from_ref(&bad));
         assert!(parse_input_json(&raw).is_err(), "{bad} must be refused");
     }
 }

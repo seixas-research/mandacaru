@@ -12,13 +12,12 @@ use crate::{
     strain_samples_support::Carried,
     strain_support::{pinned, straddles},
 };
-use mandacaru_core::periodic::setup::{
-    basis_gradient::{short_range_cross, ShortRange},
-    electrostatics::{hats, ion_charge, kernel},
-    ions::{ion_constants, linear},
-    pulay::{kinetic_form, projection, Matrix, Mesh},
-    shapes::COMPENSATION_CUTOFF,
-    shells::{DenseRows, Sampling},
+use mandacaru_periodic::{
+    setup::basis_gradient::short_range_cross, setup::basis_gradient::ShortRange,
+    setup::electrostatics::hats, setup::electrostatics::ion_charge, setup::electrostatics::kernel,
+    setup::ions::ion_constants, setup::ions::linear, setup::pulay::kinetic_form,
+    setup::pulay::projection, setup::pulay::Matrix, setup::pulay::Mesh,
+    setup::shapes::COMPENSATION_CUTOFF, setup::shells::DenseRows, setup::shells::Sampling,
 };
 use num_complex::Complex64;
 
@@ -216,7 +215,7 @@ pub fn central<const N: usize>(
 /// formed with the alias MEAN of the products (`bloch_outer`, index 0) and with the product of
 /// the mean vectors (`BlochSymbols::vectors`, index 1: the wrong symbol of the plan's control).
 pub fn symbol_terms(w: &World) -> [[[f64; 3]; 3]; 2] {
-    use mandacaru_core::math::{fft::Fft3, reciprocal};
+    use mandacaru_math::{fft::Fft3, reciprocal};
     let ctx = w.ctx();
     let data = &w.data;
     let grid = w.grid();

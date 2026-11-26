@@ -1,6 +1,6 @@
 //! What the 3D viewer computes before it plots (`math::viewer`): weights, isovalue, shading,
 //! bonds, extent and camera path, each against a value worked out by hand.
-use mandacaru_core::math::viewer::{self, Pose, Rotation};
+use mandacaru_math::{viewer, viewer::Pose, viewer::Rotation};
 
 #[test]
 fn weights_are_the_amplitude_or_the_density_and_the_isovalue_takes_them_back() {

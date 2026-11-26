@@ -11,7 +11,7 @@ mod berry_support;
 mod setup_shells_support;
 
 use berry_support::*;
-use mandacaru_core::periodic::berry::{curvature, hall, polarization, strings, Bands};
+use mandacaru_periodic::{berry::curvature, berry::hall, berry::polarization, berry::Bands};
 
 fn on_inversion_lattice(x: f64) -> bool {
     x.abs() < 1e-6 || (x.abs() - 0.5).abs() < 1e-6
@@ -59,44 +59,3 @@ fn r2scan_berry_quantities_satisfy_the_symmetries() {
 fn pbe_rvv10_berry_quantities_satisfy_the_symmetries() {
     invariances(&solve(&h2_chain("pbe-sr", "pbe+rvv10")), true);
 }
-
-/// A Zn atom (3d10 4s2) at the center of a cubic 8 Bohr cell and an H2 molecule (1.4 Bohr, along
-/// x) at its corner, U = 3 eV on the Zn 3d shell: two closed shells with a clear gap, and inversion
-/// through either. (Linear ZnH2, the first choice, is not an insulator in this SZ setup: its band
-/// 10 holds 1.13 of 2 electrons at Gamma, measured 2026-11-11, and the occupation check refuses it.)
-fn zn_and_h2() -> Cell {
-    Cell {
-        library: "lda-sr",
-        symbols: vec!["Zn", "H", "H"],
-        lattice: nalgebra::Matrix3::from_diagonal(&nalgebra::Vector3::new(8., 8., 8.)),
-        grid: [32, 32, 32],
-        fractional: vec![[0.5, 0.5, 0.5], [-0.7 / 8., 0., 0.], [0.7 / 8., 0., 0.]],
-        moments: vec![0.; 3],
-        spin: false,
-        spinor: false,
-        functional: "lda",
-        mesh: [1, 1, 1],
-        hubbard: Some(r#"{"Zn": {"l": "d", "U": 3.0}}"#),
-        width: 1e-3,
-    }
-}
-
-/// HI (3.04 Bohr bond along a_1) in a skew cell on lda-fr: the I 5p spin-orbit term is large.
-fn hi_spinor() -> Cell {
-    Cell {
-        library: "lda-fr",
-        symbols: vec!["I", "H"],
-        // Columns a_1 = (8.5, 0, 0), a_2 = (0.8, 7, 0), a_3 = (0.4, 0.6, 7.5).
-        lattice: nalgebra::Matrix3::new(8.5, 0.8, 0.4, 0., 7., 0.6, 0., 0., 7.5),
-        grid: [23, 19, 20],
-        fractional: vec![[0.1, 0.2, 0.15], [0.1 + 3.04 / 8.5, 0.2, 0.15]],
-        moments: vec![0.; 2],
-        spin: false,
-        spinor: true,
-        functional: "lda",
-        mesh: [2, 1, 1],
-        hubbard: None,
-        width: 1e-3,
-    }
-}
-

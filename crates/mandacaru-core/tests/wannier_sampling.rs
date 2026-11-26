@@ -2,14 +2,10 @@ mod berry_support;
 mod setup_shells_support;
 
 use berry_support::{lih, solve, solve_in, Solved};
-use mandacaru_core::{
-    math::storage::MatrixSource,
-    periodic::wannier::{
-        model,
-        sampling::{self, Augmentation, Frame, Trial},
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{storage::MatrixSource, Context, C64};
+use mandacaru_periodic::{
+    wannier::model, wannier::sampling, wannier::sampling::Augmentation, wannier::sampling::Frame,
+    wannier::sampling::Trial,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;
@@ -123,7 +119,7 @@ fn archived_bloch_links_match_independent_ao_contractions_and_boundary_sewing() 
             let frame = left.coefficients.columns(lo, hi - lo);
             let solver = DMatrix::from_fn(c.bands(), hi - lo, |r, j| vectors[(r, bands[lo + j])]);
             assert!(
-                (&frame * frame.adjoint() - &solver * solver.adjoint()).norm() < 1e-9,
+                (frame * frame.adjoint() - &solver * solver.adjoint()).norm() < 1e-9,
                 "the projector of bands {lo}..{hi} differs from the solver's"
             );
             lo = hi;
@@ -135,16 +131,14 @@ fn archived_bloch_links_match_independent_ao_contractions_and_boundary_sewing() 
 /// product rule on the sphere and Simpson's rule on the dataset's radial grid (no Bessel
 /// expansion), in the dual (partial-wave) projector basis.
 fn quadrature_one_center(
-    setup: &mandacaru_core::periodic::setup::PeriodicSetup,
+    setup: &mandacaru_periodic::setup::PeriodicSetup,
     atom: usize,
     b: [f64; 3],
 ) -> Vec<((usize, usize), C64)> {
-    use mandacaru_core::{
-        math::spline::simpson,
-        paw::{
-            multipole::{angular_grid, directions, harmonic},
-            multipole_pairs::{smooth_waves, ChannelWaves},
-        },
+    use mandacaru_math::spline::simpson;
+    use mandacaru_paw::{
+        multipole::angular_grid, multipole::directions, multipole::harmonic,
+        multipole_pairs::smooth_waves, multipole_pairs::ChannelWaves,
     };
     let ds = &setup.datasets[setup.atoms_species[atom]];
     let r = ds.r.as_slice();
@@ -446,7 +440,7 @@ fn fourier_hoppings_recover_complex_bands_and_remain_hermitian_off_mesh() {
             .collect();
         let interpolated = hopping.interpolate(&ctx, &kpoints).unwrap();
         for (k, point) in kpoints.iter().enumerate() {
-            let (e, _) = mandacaru_core::math::linalg::eigen(h(*point)).unwrap();
+            let (e, _) = mandacaru_math::linalg::eigen(h(*point)).unwrap();
             for i in 0..2 {
                 assert!((interpolated.as_slice()[2 * k + i] - e[i]).abs() < 1e-12);
             }

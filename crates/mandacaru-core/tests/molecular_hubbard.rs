@@ -13,25 +13,20 @@
 //! The Dudarev form is invariant under the basis change and must not move by one bit.
 mod paw_molecular_support;
 
-use mandacaru_core::{
-    math::{angular, linalg::real_eigen},
-    models::{
-        hubbard::{self as model, Form, Hubbard, Spin as Channels},
-        hubbard_liechtenstein::evaluate_with_basis,
-        hubbard_slater::{Basis, Coupling, Ratios},
-    },
-    molecular::{
-        excitations::{Coupling as Approximation, Response, Spin, Unrestricted},
-        hubbard::{unitary_real_to_complex, MolecularHubbard, MolecularHubbardShell},
-        MeanField, MolecularIntegrals, ScfOptions,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{angular, linalg::real_eigen, Context, C64};
+use mandacaru_models::realtime::Kernel;
+use mandacaru_models::{
+    hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Spin as Channels,
+    hubbard_liechtenstein::evaluate_with_basis, hubbard_slater::Basis, hubbard_slater::Coupling,
+    hubbard_slater::Ratios,
+};
+use mandacaru_molecular::{
+    excitations::Response, excitations::Spin, excitations::Unrestricted,
+    hubbard::unitary_real_to_complex, hubbard::MolecularHubbard, hubbard::MolecularHubbardShell,
+    MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::{DMatrix, DVector};
 use paw_molecular_support::{analytic_shells, dataset, molecule_with};
-
-const EV: f64 = 27.211386245988;
 
 struct Lcg(u64);
 impl Lcg {
@@ -347,7 +342,7 @@ fn copper_hydride(
     hubbard: Option<(&str, f64, f64)>,
     direction: [f64; 3],
 ) -> (MolecularIntegrals, usize) {
-    let mut arrays = mandacaru_core::paw::molecular::Arrays::new();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
     let copper = dataset::read(ctx, "lda-sr", "Cu");
     let electrons = copper.valence_charge.round() as usize + 1;
     let copper = dataset::species(ctx, &mut arrays, &copper);
@@ -378,42 +373,6 @@ fn converged(integrals: &MolecularIntegrals, electrons: usize) -> MeanField {
         .unwrap();
     assert!(state.converged);
     state
-}
-
-/// The spread, over `directions`, of the total energy (Ha) and of the force on H along the bond
-/// (eV/A), and the largest force component across the bond (eV/A), of CuH with `hubbard`.
-fn orientation_spread(
-    ctx: &Context,
-    hubbard: (&str, f64, f64),
-    directions: &[[f64; 3]],
-) -> (f64, f64, f64) {
-    let (mut energies, mut bonds, mut across) = (Vec::new(), Vec::new(), 0f64);
-    for direction in directions {
-        let (integrals, electrons) = copper_hydride(ctx, Some(hubbard), *direction);
-        let state = converged(&integrals, electrons);
-        energies.push(integrals.kohn_sham_energy("lda", &state.densities).unwrap());
-        let gradient = integrals.gradient(&state).unwrap();
-        let total = gradient.total.as_slice();
-        let norm = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let force: Vec<f64> = (0..3)
-            .map(|a| -total[3 + a] * EV / 0.529177210903)
-            .collect();
-        let along: f64 = (0..3).map(|a| force[a] * direction[a] / norm).sum();
-        let transverse = (force.iter().map(|f| f * f).sum::<f64>() - along * along)
-            .max(0.)
-            .sqrt();
-        println!(
-            "{} {direction:?}: E {:.10} Ha, F on H along {along:.6}, across {transverse:.2e} eV/A",
-            hubbard.0,
-            energies.last().unwrap()
-        );
-        bonds.push(along);
-        across = across.max(transverse);
-    }
-    let top = |v: &[f64]| {
-        v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min)
-    };
-    (top(&energies), top(&bonds), across)
 }
 
 // ------------------------------------------------------------------ the +U kernel
@@ -508,7 +467,7 @@ fn the_liechtenstein_antisymmetric_kernel_is_the_second_difference_of_the_physic
     let state = converged(&integrals, electrons);
     let mut singlet = None;
     for spin in [Spin::Singlet, Spin::Triplet] {
-        let response = Response::new(&integrals, &state, spin, Approximation::Adiabatic).unwrap();
+        let response = Response::new(&integrals, &state, spin, Kernel::Adiabatic).unwrap();
         let (o, v) = (response.occupied(), response.virtual_orbitals());
         let c = response.orbitals();
         let (po, pv) = (
@@ -577,7 +536,7 @@ fn the_liechtenstein_antisymmetric_kernel_is_the_second_difference_of_the_physic
         .kohn_sham("lda", [electrons / 2, electrons / 2 - 1], true, &options())
         .unwrap();
     assert!(cation.converged);
-    let response = Unrestricted::new(&integrals, &cation, Approximation::Adiabatic).unwrap();
+    let response = Unrestricted::new(&integrals, &cation, Kernel::Adiabatic).unwrap();
     let n0: Vec<DMatrix<f64>> = (0..2)
         .map(|s| shell.q.transpose() * cation.densities[s].map(|z| z.re) * &shell.q)
         .collect();
@@ -628,7 +587,8 @@ fn the_liechtenstein_antisymmetric_kernel_is_the_second_difference_of_the_physic
 
 #[test]
 fn spinor_molecule_dft_plus_u_scf_and_analytic_forces_match_finite_differences() {
-    use mandacaru_core::{paw::molecular::Arrays, Geometry, LengthUnit};
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::paw::Arrays;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let root = std::path::PathBuf::from(
         std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),

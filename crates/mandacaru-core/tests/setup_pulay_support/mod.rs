@@ -4,16 +4,11 @@
 #![allow(dead_code)]
 
 use crate::{setup_gradients_support::*, setup_shells_support::projector_list};
-use mandacaru_core::{
-    math::SpatialGrid,
-    periodic::setup::{
-        basis_gradient::{short_range_cross, ShortRange},
-        ions::LocalPotential,
-        pulay::{Matrix, Mesh},
-        shells::{Shell, Shells},
-        spheres::Projector,
-    },
-    Context,
+use mandacaru_math::{Context, SpatialGrid};
+use mandacaru_periodic::{
+    setup::basis_gradient::short_range_cross, setup::basis_gradient::ShortRange,
+    setup::ions::LocalPotential, setup::pulay::Matrix, setup::pulay::Mesh, setup::shells::Shell,
+    setup::shells::Shells, setup::spheres::Projector,
 };
 use nalgebra::Matrix3;
 use num_complex::Complex64;
@@ -154,7 +149,7 @@ pub fn bloch_values(
     mesh: &Mesh,
     k: [f64; 3],
 ) -> Vec<Complex64> {
-    use mandacaru_core::periodic::setup::shells::{DenseRows, Sampling};
+    use mandacaru_periodic::{setup::shells::DenseRows, setup::shells::Sampling};
     let (m, n) = (shells.functions(), mesh.len());
     let mut out = vec![Complex64::new(0., 0.); m * n];
     shells

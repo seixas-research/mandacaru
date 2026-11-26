@@ -1,9 +1,11 @@
 //! A tabulated radial orbital `R(r) Y_lm` and its gradient at Cartesian points
 //! (`basis::sampling`), and the harmonics it shares with the angular bindings
 //! (`math::harmonics`).
-use mandacaru_core::basis::sampling::{gradient, values, Orbital, Sampled};
-use mandacaru_core::math::harmonics::{harmonic, harmonic_gradient, polar, NODE_OFFSET};
-use mandacaru_core::Context;
+use mandacaru_basis::{sampling::gradient, sampling::values, sampling::Orbital, sampling::Sampled};
+use mandacaru_math::Context;
+use mandacaru_math::{
+    harmonics::harmonic, harmonics::harmonic_gradient, harmonics::polar, harmonics::NODE_OFFSET,
+};
 use std::f64::consts::PI;
 
 fn table(l: usize) -> (Vec<f64>, Vec<f64>) {
@@ -37,7 +39,7 @@ fn an_s_orbital_is_its_radial_function_over_root_four_pi() {
     let (x, y, z) = ([1.1, 0.1, 0.1], [0., 1., 0.], [0., 0., -2.]);
     let out = real(values(&ctx, &orbital, &x, &y, &z).unwrap());
     let radii = [1.0, 1.0, 2.0];
-    let radial = mandacaru_core::basis::table::evaluate(&ctx, &r, &v, 0, &radii, false).unwrap();
+    let radial = mandacaru_basis::table::evaluate(&ctx, &r, &v, 0, &radii, false).unwrap();
     for i in 0..3 {
         assert_eq!(out[i], radial[i] * harmonic(0, 0, 0., 0., true).0);
         assert!((out[i] - radial[i] / (4. * PI).sqrt()).abs() < 1e-15);
@@ -53,7 +55,7 @@ fn the_gradient_is_the_derivative_of_the_orbital() {
             r: &r,
             values: &v,
             l,
-            m: m as i32,
+            m,
             center: [0.2, -0.1, 0.3],
             real: true,
         };
@@ -89,7 +91,7 @@ fn a_point_on_the_center_is_moved_out_along_z_for_the_gradient() {
     };
     let g = real(gradient(&ctx, &orbital, &[0.5], &[0.5], &[0.5]).unwrap());
     assert!(g.iter().all(|x| x.is_finite()));
-    assert!(NODE_OFFSET > 0.);
+    const { assert!(NODE_OFFSET > 0.) };
 }
 
 #[test]
@@ -108,8 +110,9 @@ fn the_complex_harmonic_of_a_real_orbital_is_the_standard_one() {
 
 #[test]
 fn the_sampled_harmonics_are_the_pointwise_ones_and_the_real_transform_is_unitary() {
-    use mandacaru_core::math::harmonics::{
-        harmonic_gradient_samples, harmonic_samples, real_transform, GradientSamples, Samples,
+    use mandacaru_math::{
+        harmonics::harmonic_gradient_samples, harmonics::harmonic_samples,
+        harmonics::real_transform, harmonics::GradientSamples, harmonics::Samples,
     };
     let theta = [0.3, 1.2, 2.9];
     let phi = [0.1, -2.0, 3.0];

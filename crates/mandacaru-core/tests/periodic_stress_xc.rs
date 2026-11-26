@@ -14,7 +14,7 @@ mod setup_shells_support;
 mod strain_samples_support;
 mod strain_support;
 
-use mandacaru_core::periodic::stress_terms::{xc as terms, Strain};
+use mandacaru_periodic::{stress_terms::xc as terms, stress_terms::Strain};
 use periodic_stress_support::{
     gates::{bites, gate, map, negated, peak, Tensor},
     oracle, xc, World,

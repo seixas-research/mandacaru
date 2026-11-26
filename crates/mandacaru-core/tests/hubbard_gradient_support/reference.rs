@@ -6,10 +6,12 @@ use super::{
     scf::{solve, State, SIGNS},
     shell_weights, Kind, Matrix, Toy,
 };
-use mandacaru_core::periodic::hubbard_gradient::{
-    gradient, gradient_with, Channel, Geometry, Gradient, Input, Shell,
+use mandacaru_math::{Result, C64};
+use mandacaru_periodic::{
+    hubbard_gradient::gradient, hubbard_gradient::gradient_with, hubbard_gradient::Channel,
+    hubbard_gradient::Geometry, hubbard_gradient::Gradient, hubbard_gradient::Input,
+    hubbard_gradient::Shell,
 };
-use mandacaru_core::{quantum::C64, Result};
 use nalgebra::DMatrix;
 
 /// `dE/dtau` per atom and `dE/d eps`, plain part. `bare_weighted` builds `W` as `D H0 D`

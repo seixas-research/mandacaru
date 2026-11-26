@@ -4,7 +4,8 @@
 //! A stack of Chern-1 layers normal to `G_2` conducts `e^2/h` per layer: `sigma_xy` times the layer
 //! spacing is `1/(2 pi)` in atomic units; in a skew cell `sigma_ab = eps_abd n_d / (2 pi V)` with
 //! `n = a_0 x a_1`, computed here from the real-space lattice, independently of `G`.
-use mandacaru_core::{periodic::berry::hall::conductivity, units::Quantity};
+use mandacaru_math::units::Quantity;
+use mandacaru_periodic::berry::hall::conductivity;
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 

@@ -4,11 +4,14 @@
 mod hubbard_spinor_support;
 
 use hubbard_spinor_support::*;
-use mandacaru_core::models::hubbard::{self, Form, Hubbard, Spin};
-use mandacaru_core::models::hubbard_liechtenstein;
-use mandacaru_core::models::hubbard_slater::{Basis, Coupling, Ratios};
-use mandacaru_core::models::hubbard_spinor::{self as spinor, Layout, Occupation, Potential};
-use mandacaru_core::{Context, Error};
+use mandacaru_math::{Context, Error};
+use mandacaru_models::hubbard_liechtenstein;
+use mandacaru_models::{hubbard, hubbard::Form, hubbard::Hubbard, hubbard::Spin};
+use mandacaru_models::{hubbard_slater::Basis, hubbard_slater::Coupling, hubbard_slater::Ratios};
+use mandacaru_models::{
+    hubbard_spinor as spinor, hubbard_spinor::Layout, hubbard_spinor::Occupation,
+    hubbard_spinor::Potential,
+};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 
@@ -350,7 +353,7 @@ fn orbital_so3(l: usize, real: bool, axis: [f64; 3], angle: f64) -> DMatrix<C64>
         rot = &rot * &rot;
     }
     if real {
-        let t_flat = mandacaru_core::models::hubbard_slater::real_coefficients(l).unwrap();
+        let t_flat = mandacaru_models::hubbard_slater::real_coefficients(l).unwrap();
         let t = dm(p, &t_flat);
         rot = t.map(|x| x.conj()) * rot * t.transpose();
     }

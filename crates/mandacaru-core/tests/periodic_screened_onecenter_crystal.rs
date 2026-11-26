@@ -10,18 +10,13 @@ mod periodic_screened_augmentation_support;
 mod periodic_screened_onecenter_support;
 mod setup_support;
 
-use mandacaru_core::{
-    paw::{
-        onecenter::Basis,
-        onecenter_hybrid::{Hybrid, HybridAtom},
-        pair_tables::{layout, Projector},
-        screened_atom::ScreenedAtom,
-    },
-    periodic::{
-        screened_augmentation::Augmentation, screened_exchange::exchange_operators_with, Crystal,
-    },
-    quantum::C64,
-    Context,
+use mandacaru_math::{Context, C64};
+use mandacaru_paw::{
+    onecenter::Basis, onecenter_hybrid::Hybrid, onecenter_hybrid::HybridAtom, pair_tables::layout,
+    pair_tables::Projector, screened_atom::ScreenedAtom,
+};
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::exchange_operators_with, Crystal,
 };
 use periodic_screened_augmentation_support::{Rig, CASES, GB};
 use periodic_screened_onecenter_support::*;
@@ -37,7 +32,12 @@ fn species(ctx: &Context, name: &str) -> Vec<(ScreenedAtom, Vec<Projector>)> {
         .iter()
         .map(|dataset| {
             let file = std::path::Path::new(dataset["file"].as_str().unwrap());
-            terms(ctx, library, file.file_stem().unwrap().to_str().unwrap(), Basis::Raw)
+            terms(
+                ctx,
+                library,
+                file.file_stem().unwrap().to_str().unwrap(),
+                Basis::Raw,
+            )
         })
         .collect()
 }
@@ -332,9 +332,8 @@ fn the_spinor_crystals_one_center_exchange_is_the_older_evaluator_on_the_project
 
 #[test]
 fn the_screened_tensor_tends_to_the_bare_one_as_the_screening_vanishes() {
-    use mandacaru_core::paw::{
-        pair_tables::{pair_tensor, Tables},
-        screened_atom::screened,
+    use mandacaru_paw::{
+        pair_tables::pair_tensor, pair_tables::Tables, screened_atom::screened,
         species_tables::SpeciesTables,
     };
     let ctx = Context::new(Some(2), 768 << 20).unwrap();

@@ -1,15 +1,12 @@
 //! Bindings of the PAW-LCAO basis construction: confined orbitals, the
 //! polarization shells, the bound state of an empty channel and the diffuse
 //! shells. Arrays are copied in and returned owned; the numerics are in
-//! `mandacaru_core::basis::{confinement, pao, diffuse}`.
+//! `mandacaru_basis::{confinement, pao, diffuse}`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_core::{
-    basis::{confinement::Potential, diffuse, pao as radial},
-    paw::{
-        confinement::{self, ChannelData, Prepared, Radius},
-        pao,
-    },
-    Reservation,
+use mandacaru_basis::{confinement::Potential, diffuse, pao as radial};
+use mandacaru_math::Reservation;
+use mandacaru_paw::{
+    confinement, confinement::ChannelData, confinement::Prepared, confinement::Radius,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -91,12 +88,8 @@ fn confinement_potential<'py>(
     amplitude: f64,
     inner_fraction: f64,
 ) -> PyResult<Array<'py, f64>> {
-    let out = mandacaru_core::basis::confinement::potential(
-        r.as_slice()?,
-        r_c,
-        amplitude,
-        inner_fraction,
-    );
+    let out =
+        mandacaru_basis::confinement::potential(r.as_slice()?, r_c, amplitude, inner_fraction);
     array(py, &[out.len()], out)
 }
 
@@ -366,70 +359,6 @@ fn pao_quasi_gaussian<'py>(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn pao_bound_level(
-    context: PyRef<'_, PyContext>,
-    py: Python<'_>,
-    r: PyReadonlyArray1<'_, f64>,
-    local: PyReadonlyArray1<'_, f64>,
-    projectors: PyReadonlyArray2<'_, f64>,
-    coupling: PyReadonlyArray2<'_, f64>,
-    overlap: PyReadonlyArray2<'_, f64>,
-    wave: PyReadonlyArray1<'_, f64>,
-    l: usize,
-    r_cut: f64,
-    r_max: f64,
-) -> PyResult<f64> {
-    let channel = Owned::take(
-        &context,
-        &r,
-        &local,
-        &projectors,
-        &coupling,
-        &overlap,
-        &wave,
-        l,
-        r_cut,
-    )?;
-    let ctx = &context.inner;
-    py.detach(|| pao::bound_level(ctx, channel.data(), r_max))
-        .map_err(error)
-}
-
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn pao_bound_radial<'py>(
-    context: PyRef<'_, PyContext>,
-    py: Python<'py>,
-    r: PyReadonlyArray1<'py, f64>,
-    local: PyReadonlyArray1<'py, f64>,
-    projectors: PyReadonlyArray2<'py, f64>,
-    coupling: PyReadonlyArray2<'py, f64>,
-    overlap: PyReadonlyArray2<'py, f64>,
-    wave: PyReadonlyArray1<'py, f64>,
-    l: usize,
-    r_cut: f64,
-    r_max: f64,
-) -> PyResult<(Array<'py, f64>, f64)> {
-    let channel = Owned::take(
-        &context,
-        &r,
-        &local,
-        &projectors,
-        &coupling,
-        &overlap,
-        &wave,
-        l,
-        r_cut,
-    )?;
-    let ctx = &context.inner;
-    let (radial, level) = py
-        .detach(|| pao::bound_radial(ctx, channel.data(), r_max))
-        .map_err(error)?;
-    Ok((array(py, &[radial.len()], radial)?, level))
-}
-
-#[pyfunction]
 fn diffuse_parameters(l: usize, rms: f64, cutoff_norm: f64) -> PyResult<(f64, f64)> {
     diffuse::parameters(l, rms, cutoff_norm).map_err(error)
 }
@@ -455,8 +384,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(confinement_radius, m)?)?;
     m.add_function(wrap_pyfunction!(confinement_orbital, m)?)?;
     m.add_function(wrap_pyfunction!(pao_quasi_gaussian, m)?)?;
-    m.add_function(wrap_pyfunction!(pao_bound_level, m)?)?;
-    m.add_function(wrap_pyfunction!(pao_bound_radial, m)?)?;
     m.add_function(wrap_pyfunction!(diffuse_parameters, m)?)?;
     m.add_function(wrap_pyfunction!(diffuse_radial, m)?)?;
     Ok(())

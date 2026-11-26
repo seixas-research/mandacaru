@@ -1,9 +1,9 @@
 //! The choices a recipe pins and the text of a refusal: static checks that build no dataset.
 
-use mandacaru_core::models::relativity::Treatment;
-use mandacaru_core::paw::generate::{
-    recipe::{Cutoffs, Recipe},
-    search::{general, Pinned},
+use mandacaru_models::relativity::Treatment;
+use mandacaru_paw::{
+    generate::recipe::Cutoffs, generate::recipe::Recipe, generate::search::general,
+    generate::search::Pinned,
 };
 use std::collections::BTreeMap;
 
@@ -54,8 +54,8 @@ fn ghost_depths_print_like_the_text_they_replace() {
 
 #[test]
 fn a_missing_state_is_a_defect_worded_as_one() {
-    use mandacaru_core::paw::diagnose::Diagnosis;
-    use mandacaru_core::paw::generate::search::{Tried, Why};
+    use mandacaru_paw::diagnose::Diagnosis;
+    use mandacaru_paw::{generate::search::Tried, generate::search::Why};
     // A construction whose only defect is a bound reference the smooth Hamiltonian does not
     // bind is not clean, is reported after every other defect, and is worded for what it is.
     let only = Diagnosis {

@@ -1,0 +1,19 @@
+[package]
+name = "mandacaru-math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Numerical foundation: grids, FFTs, linear algebra, context and memory budget"
+
+[dependencies]
+mandacaru-kernels.workspace = true
+nalgebra.workspace = true
+rustfft.workspace = true
+num-complex.workspace = true
+libm.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

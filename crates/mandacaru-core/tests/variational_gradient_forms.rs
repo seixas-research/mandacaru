@@ -9,20 +9,16 @@
 //!   `transform::four` contractions;
 //! * the orbital Hessian built from blocks of the factors, applied matrix-free, and solved by
 //!   conjugate gradients equals the dense one and its LU solve, for both spin structures.
-use mandacaru_core::{
-    molecular::{
-        integrals::{cholesky_from_columns, Eri, PairColumns},
-        transform,
-        variational_gradient::{
-            cphf::{self, Hessian},
-            forms::{cross_forms, exchange_forms, model_forms, pair_forms, FormSet},
-            kernels::{fock_response, Factors},
-            Form,
-        },
-    },
-    quantum::C64,
-    Context, Result,
+use mandacaru_math::{Context, Result, C64};
+use mandacaru_molecular::{
+    integrals::cholesky_from_columns, integrals::Eri, transform, variational_gradient::cphf,
+    variational_gradient::cphf::Hessian, variational_gradient::forms::cross_forms,
+    variational_gradient::forms::exchange_forms, variational_gradient::forms::model_forms,
+    variational_gradient::forms::pair_forms, variational_gradient::forms::FormSet,
+    variational_gradient::kernels::fock_response, variational_gradient::kernels::Factors,
+    variational_gradient::Form,
 };
+use mandacaru_paw::pair_leaves::PairColumns;
 use nalgebra::{DMatrix, DVector};
 
 /// Deterministic pseudo-random numbers in `[-1, 1]`.

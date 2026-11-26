@@ -1,7 +1,6 @@
-use mandacaru_core::{
-    quantum::{evolution, optimizer, Encoding, Operator, QuantumProblem, SolveOptions, C64},
-    Context,
-};
+use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_math::{Context, C64};
+use mandacaru_quantum::{evolution, optimizer, QuantumProblem, SolveOptions};
 
 #[test]
 fn sequential_deflation_finds_unbiased_orthogonal_levels_with_independent_restarts() {

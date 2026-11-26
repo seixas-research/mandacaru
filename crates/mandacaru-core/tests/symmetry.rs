@@ -1,4 +1,4 @@
-use mandacaru_core::math::symmetry::operations;
+use mandacaru_math::symmetry::operations;
 use nalgebra::{Matrix3, Vector3};
 
 #[test]

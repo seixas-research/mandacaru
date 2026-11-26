@@ -5,13 +5,10 @@
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::{
-    math::{fft::frequency, reciprocal},
-    periodic::{
-        screened_augmentation::{Augmentation, OneCenter, OneCenterTerms},
-        screened_exchange::exchange_operators_with,
-    },
-    Context, Result,
+use mandacaru_math::{fft::frequency, reciprocal, Context, Result};
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_augmentation::OneCenter,
+    screened_augmentation::OneCenterTerms, screened_exchange::exchange_operators_with,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;
@@ -360,7 +357,7 @@ fn the_shape_tail_beyond_the_box_is_small_against_the_compensation() {
         let c = &rig.crystal;
         let sites = rig.geometry.sites();
         let aug = Augmentation::new(c, sites, &rig.shapes).unwrap();
-        let b = mandacaru_core::math::reciprocal::reciprocal_cell(&c.grid).unwrap();
+        let b = mandacaru_math::reciprocal::reciprocal_cell(&c.grid).unwrap();
         let shape = c.grid.index.shape();
         let cutoff = (0..3)
             .map(|a| b.column(a).norm() * shape[a] as f64 / 2.)

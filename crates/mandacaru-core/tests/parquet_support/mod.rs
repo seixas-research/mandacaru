@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use mandacaru_core::parquet::format::{codec as codec_id, FileMetaData, PageHeader};
-use mandacaru_core::parquet::{write_table, Codec, Column, Table, Utf8Column, WriteOptions};
-use mandacaru_core::persistence::{Document, HAMILTONIAN};
-use mandacaru_core::Context;
+use mandacaru_core::{persistence::Document, persistence::HAMILTONIAN};
+use mandacaru_math::Context;
+use mandacaru_parquet::{format::codec as codec_id, format::FileMetaData, format::PageHeader};
+use mandacaru_parquet::{write_table, Codec, Column, Table, Utf8Column, WriteOptions};
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -41,7 +41,7 @@ impl Drop for Directory {
 }
 
 /// The corpus of well-formed files the sweeps and the hand-edited footers start from: Hamiltonian
-/// and generic tables written by `mandacaru_core::parquet` in memory, in both codecs, with one
+/// and generic tables written by `mandacaru_parquet` in memory, in both codecs, with one
 /// row group or several, with zero rows, as `(name, bytes)` sorted by name.
 pub fn corpus() -> &'static [(String, Vec<u8>)] {
     static CORPUS: OnceLock<Vec<(String, Vec<u8>)>> = OnceLock::new();

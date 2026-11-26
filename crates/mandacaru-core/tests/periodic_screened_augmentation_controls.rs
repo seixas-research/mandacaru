@@ -5,13 +5,9 @@
 mod periodic_screened_augmentation_support;
 mod setup_support;
 
-use mandacaru_core::{
-    periodic::{
-        screened_augmentation::Augmentation,
-        screened_exchange::{exchange_operators_with, Screening},
-        Crystal,
-    },
-    Context, Error,
+use mandacaru_periodic::{
+    screened_augmentation::Augmentation, screened_exchange::exchange_operators_with,
+    screened_exchange::Screening, Crystal,
 };
 use num_complex::Complex64;
 use periodic_screened_augmentation_support::*;
@@ -119,7 +115,7 @@ fn each_damaged_input_misses_the_true_operator_by_more_than_one_hundred_gates() 
                 .geometry
                 .atoms
                 .iter()
-                .map(|a| mandacaru_core::periodic::setup::shapes::Atom {
+                .map(|a| mandacaru_periodic::setup::shapes::Atom {
                     center: [0.; 3],
                     ..*a
                 })
@@ -158,26 +154,3 @@ fn each_damaged_input_misses_the_true_operator_by_more_than_one_hundred_gates() 
     }
     assert!(conjugation_tested, "no fixture has complex projections");
 }
-
-/// The least headroom (bytes of context budget beyond the loaded crystal) the exchange needs.
-fn least_headroom(rig: &Rig, fixture: &str, gamma: bool, augmented: bool) -> usize {
-    const LIMIT: usize = 1 << 30;
-    let sites = rig.geometry.sites();
-    let (mut low, mut high) = (0usize, 64usize << 20);
-    while high - low > 256 {
-        let middle = (low + high) / 2;
-        let ctx = Context::new(Some(1), LIMIT).unwrap();
-        let crystal = hybrid(&ctx, fixture, gamma);
-        let _filler = ctx.reserve(LIMIT - ctx.memory_used() - middle).unwrap();
-        let aug = Augmentation::new(&crystal, sites, &rig.shapes).unwrap();
-        let attempt =
-            exchange_operators_with(&crystal, &rig.d, SCREENING, GB, augmented.then_some(&aug));
-        match attempt {
-            Ok(_) => high = middle,
-            Err(Error::Budget { .. }) => low = middle,
-            Err(other) => panic!("{other:?}"),
-        }
-    }
-    high
-}
-

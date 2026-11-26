@@ -22,36 +22,31 @@ ASE Atoms / Geometry + options + CalculationResources
 
 ## The crates and their dependency rule
 
-The repository root `Cargo.toml` is the workspace of three crates:
+The repository root `Cargo.toml` is a workspace of one crate per layer. Each crate
+depends only on the crates below it in this table, so Cargo itself keeps the
+dependency graph acyclic (`python scripts/check_architecture.py` checks the order,
+`LAYERS`):
 
 | Crate | Owns |
 | --- | --- |
 | `mandacaru-kernels` | Low-level numerical kernels (one-body and two-center integrals, radial and localized functions). `SAFETY.md` holds the contract of its raw ABI, and every `unsafe` block needs an entry there. |
-| `mandacaru-core` | Everything scientific: grids, FFTs, linear algebra, models, basis generation, molecular and periodic solvers, PAW, quantum states and optimizers. |
+| `mandacaru-math` | Spatial grids, FFTs, radial quadrature, splines, linear algebra with a verified Jacobi fallback, symmetry, reciprocal geometry, separable generalized eigenproblems; the calculation `Context` and its memory budget, the error type, geometry, units, `sha256`, atomic files and the volumetric writers. It depends on no physical model. |
+| `mandacaru-algebra` | The second-quantized algebra: fermion-to-qubit encodings, Pauli operators and terms, determinant bases, state amplitudes, sparse Hamiltonian matrices, crystal symmetry labels. |
+| `mandacaru-parquet` | The Parquet container (Thrift footer, PLAIN and dictionary pages, Snappy and ZSTD codecs, writer); its one third-party crate, `ruzstd`, is used only in `codec/zstd.rs`. Python reads and writes Hamiltonian caches and pseudopotential datasets through it ([Parquet files](#native-parquet)). |
+| `mandacaru-models` | Atoms, spherical Hartree and exchange-correlation models, the functional registry, nonlocal correlation, dispersion primitives, spin-orbit operators, Hubbard models, the real-time request. |
+| `mandacaru-basis` | Native basis generation: radial functions, NAO and NAO-AE, the diffuse shells of a PAW-LCAO basis and the box geometry that checks them. |
+| `mandacaru-paw` | PAW dataset storage, generation and validation, the basis recipe shared by molecules and crystals, projector channels, augmentation, one-center terms, pair leaves. |
+| `mandacaru-periodic` | Crystal setup, SCF and spinors, forces and stress, Ewald sums, spectra, optics, Wannier functions, cRPA. |
+| `mandacaru-molecular` | Molecular integrals, RHF/UHF/GHF and Kohn-Sham, forces and geometry response, excitations and real time, orbital selection and MP2, molecular PAW-LCAO, the second-quantized model (`transform::Model`) and the supercell models built on the crystal engine. |
+| `mandacaru-quantum` | Pools, states, evolution, the optimizers, VQE, ADAPT, subspace and deflation solvers, architecture search, measurement planning, the problem of a molecular model (`ModelProblem`) and the variational response gradient. |
+| `mandacaru-core` | The top of the engine: Hamiltonian and checkpoint snapshots (`persistence`), Slater-type fits; it holds the integration tests of every layer. |
 | `mandacaru-python` | The PyO3 boundary: array transfer, context dispatch, and the molecular, periodic, quantum and PAW bindings. It contains no numerics. |
 
-The dependency direction is `python -> core -> kernels`. Neither `mandacaru-core` nor
-`mandacaru-kernels` depends on Python or NumPy, and each dependency version is
-declared once, in the workspace `Cargo.toml`. Inside the core, `math` depends on no
-physical model: grids, FFTs, radial quadrature, splines and the separable
-eigenproblem are usable without knowing what an atom is. The default workspace
-members are the core and the kernels, so `cargo test` tests them; the Python crate is
-a cdylib built by the installation. `python scripts/check_architecture.py` enforces
-the rules, including grouped Rust imports, retired selectors in the supported
-Python boundary and Python dependencies in either scientific crate.
-
-## Where the numerics live
-
-| Core module | Contents |
-| --- | --- |
-| `math/` | Spatial grids, FFTs, radial quadrature, splines, linear algebra with a verified Jacobi fallback, symmetry, reciprocal geometry, separable generalized eigenproblems. |
-| `models/` | Atoms, spherical Hartree and exchange-correlation models, the functional registry, nonlocal correlation, dispersion primitives, spin-orbit operators. |
-| `basis/` | Native basis generation: radial functions, NAO and NAO-AE, the diffuse shells of a PAW-LCAO basis and the box geometry that checks them. |
-| `parquet/` | The Parquet container (Thrift footer, PLAIN and dictionary pages, Snappy and ZSTD codecs, writer); depends on no physical model, and its one third-party crate, `ruzstd`, is used only in `codec/zstd.rs`. Python reads and writes Hamiltonian caches and pseudopotential datasets through it ([Parquet files](#native-parquet)). |
-| `molecular/` | Molecular integrals, RHF/UHF/GHF and Kohn-Sham, forces and geometry response, orbital selection and MP2, PAW-LCAO gradients. |
-| `periodic/` | Crystal SCF and spinors, Ewald sums, spectra, Wannier functions. |
-| `paw/` | PAW dataset storage and evaluation, generation, the basis recipe shared by molecules and crystals, projector channels, augmentation, molecular PAW. |
-| `quantum/` | Pauli and fermion algebra, mappings, sectors, pools, states, evolution, the optimizers, ADAPT, subspace and deflation solvers, architecture search, execution hooks. |
+No crate but `mandacaru-python` depends on Python or NumPy, and each dependency
+version is declared once, in the workspace `Cargo.toml`. The default workspace
+members are every crate but the Python one, so `cargo test` tests them; the Python
+crate is a cdylib built by the installation. `cargo clippy --workspace
+--all-targets` is clean at the lint levels of `[workspace.lints.clippy]`.
 
 The functional registry and the physical constants live in Rust and are exported to
 Python, so there is one list of exchange-correlation functionals.
@@ -125,9 +120,9 @@ calculator never affects another.
 A method is not finished until all of the steps below are done; the last two are
 checked by tests.
 
-1. **Rust.** Implement it in the owning core module with tests in
-   `crates/mandacaru-core/tests/` (one file per topic), including a derivative or
-   reference check. It must reproduce an independent number, or the one it replaces.
+1. **Rust.** Implement it in the crate of its layer, with tests in
+   `crates/mandacaru-core/tests/` (one file per topic), including a simple physical
+   check. It must reproduce an independent number, or the one it replaces.
 2. **Binding.** Expose it in the matching `mandacaru-python` module and update
    `_native.pyi` in the same change. Rebuild the extension (`pip install -e '.[dev]'`);
    a change under `crates/` is invisible to Python until you do.

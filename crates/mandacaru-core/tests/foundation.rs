@@ -1,4 +1,4 @@
-use mandacaru_core::{kernels, Complex64, Context, Error, Geometry, Grid, LengthUnit};
+use mandacaru_math::{kernels, Complex64, Context, Error, Geometry, Grid, LengthUnit};
 
 #[test]
 fn geometry_normalizes_once_and_preserves_partial_periodicity() {

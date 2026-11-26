@@ -1,7 +1,8 @@
-use mandacaru_core::math::radial::gradient;
-use mandacaru_core::math::roots::brent;
-use mandacaru_core::paw::core_correction::{
-    crossover_radius, partial_core_density, smooth_core_density,
+use mandacaru_math::radial::gradient;
+use mandacaru_math::roots::brent;
+use mandacaru_paw::{
+    core_correction::crossover_radius, core_correction::partial_core_density,
+    core_correction::smooth_core_density,
 };
 use std::f64::consts::PI;
 
@@ -22,7 +23,7 @@ fn brent_finds_roots_to_the_requested_tolerance() {
     let root = brent(|x| Ok(x * x * x - 2.), 0., 2., 1e-14, 1e-15, 100).unwrap();
     assert!((root - 2f64.cbrt()).abs() < 1e-14);
     assert!(brent(|x| Ok(x * x + 1.), 0., 2., 1e-14, 1e-15, 100).is_err());
-    assert_eq!(brent(|x| Ok(x), 0., 2., 1e-14, 1e-15, 100).unwrap(), 0.);
+    assert_eq!(brent(Ok, 0., 2., 1e-14, 1e-15, 100).unwrap(), 0.);
 }
 
 #[test]

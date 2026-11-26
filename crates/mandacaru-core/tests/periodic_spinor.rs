@@ -1,9 +1,5 @@
-use mandacaru_core::{
-    math::fft::Fft3,
-    periodic::{spinor, Crystal, Options},
-    quantum::C64,
-    Context,
-};
+use mandacaru_math::{fft::Fft3, Context, C64};
+use mandacaru_periodic::{spinor, Crystal, Options};
 use nalgebra::DMatrix;
 use serde_json::json;
 
@@ -81,12 +77,116 @@ fn spinor_zero_soc_recovers_scalar_energy_without_double_counting_states() {
             })
             .collect();
         let projection =
-            mandacaru_core::periodic::analysis::projectability(&spinor, &b, &values, 4).unwrap();
+            mandacaru_periodic::analysis::projectability(&spinor, &b, &values, 4).unwrap();
         assert!(projection
             .weights
             .as_slice()
             .iter()
             .all(|w| (w - 1.).abs() < 1e-12));
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The Pauli lift of a collinear state is the collinear functional (RD3.24 NC-6): with
+/// `m = s e_z`, `s` changing sign across the cell, the spinor XC energy is the spin-polarized one
+/// of `n_up/dn = (n +- s) / 2`, the Pauli potentials are `v_0 = (v_up + v_dn) / 2` and
+/// `v_z = (v_up - v_dn) / 2` (`v_x = v_y = 0`), and the stress's spectral-gradient term (X-3) of the
+/// Pauli arrays (four channels, a fifth with rVV10) is the collinear arrays' one. With and without a
+/// partial core, for a strong and a weak spin density, for every functional of the lift.
+#[test]
+fn spinor_xc_of_a_collinear_state_is_the_collinear_functional() {
+    use mandacaru_periodic::{fields, stress_terms::xc::gradient};
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    {
+        let mut c = Crystal::from_json(&ctx, &source(true, 0.)).unwrap();
+        let n = c.grid.index.points();
+        for a in 0..3 {
+            for k in 0..n {
+                let q = (k / 4usize.pow(2 - a as u32)) % 4;
+                c.xc_wave.as_mut_slice()[a * n + k] = match q {
+                    1 => std::f64::consts::PI / 2.,
+                    3 => -std::f64::consts::PI / 2.,
+                    _ => 0.,
+                };
+            }
+        }
+        let charge: Vec<f64> = (0..n)
+            .map(|k| 0.04 + 0.003 * (k as f64 * 0.2).sin())
+            .collect();
+        let core: Vec<f64> = (0..n)
+            .map(|k| 0.01 + 0.002 * (k as f64 * 0.5).cos())
+            .collect();
+        for (with_core, strength) in [(false, 0.01), (true, 0.01), (true, 1e-5)] {
+            for (k, v) in c.core.as_mut_slice().iter_mut().enumerate() {
+                *v = if with_core { core[k] } else { 0. };
+            }
+            let spin: Vec<f64> = (0..n).map(|k| strength * (k as f64 * 0.4).cos()).collect();
+            assert!(spin.iter().any(|s| *s > 0.) && spin.iter().any(|s| *s < 0.));
+            let mut pauli = vec![0.; 4 * n];
+            pauli[..n].copy_from_slice(&charge);
+            pauli[3 * n..].copy_from_slice(&spin);
+            let spins: Vec<f64> = (0..2 * n)
+                .map(|i| {
+                    let k = i % n;
+                    let sign = if i < n { 1. } else { -1. };
+                    0.5 * (charge[k] + sign * spin[k])
+                })
+                .collect();
+            for functional in ["lda", "pbe", "hse06", "pbe+rvv10"] {
+                let case = format!("{functional}, core {with_core}, s {strength:e}");
+                c.functional = functional.into();
+                let mut fft = Fft3::new(&ctx, c.grid.index.shape()).unwrap();
+                let lifted = spinor::exchange_correlation(&c, &mut fft, &pauli, None).unwrap();
+                let collinear = fields::evaluate(&c, &mut fft, &spins, None, 2).unwrap();
+                let scale = collinear.energy.abs();
+                assert!(
+                    (lifted.energy - collinear.energy).abs() < 1e-13 * scale,
+                    "{case}: {} vs {}",
+                    lifted.energy,
+                    collinear.energy
+                );
+                let (v, w) = (lifted.potential.as_slice(), collinear.potential.as_slice());
+                let largest = w.iter().fold(0f64, |a, x| a.max(x.abs()));
+                for k in 0..n {
+                    let (up, down) = (w[k], w[n + k]);
+                    assert!(
+                        (v[k] - 0.5 * (up + down)).abs() < 1e-12 * largest,
+                        "{case} v_0 at {k}"
+                    );
+                    assert!(
+                        (v[3 * n + k] - 0.5 * (up - down)).abs() < 1e-12 * largest,
+                        "{case} v_z at {k}"
+                    );
+                    assert!(
+                        v[n + k].abs() < 1e-12 * largest && v[2 * n + k].abs() < 1e-12 * largest,
+                        "{case} v_xy at {k}"
+                    );
+                }
+                let dv = c.grid.index.dv();
+                let strain = |t: &fields::Terms| {
+                    gradient(
+                        dv,
+                        n,
+                        t.gradients.as_ref().map(|b| b.as_slice()),
+                        t.flux.as_ref().map(|b| b.as_slice()),
+                    )
+                    .unwrap()
+                };
+                let (a, b) = (strain(&lifted), strain(&collinear));
+                let size = b.iter().flatten().fold(0f64, |s, x| s.max(x.abs()));
+                assert_eq!(lifted.gradients.is_some(), functional != "lda", "{case}");
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert!(
+                            (a[i][j] - b[i][j]).abs() <= 1e-12 * size.max(1e-300),
+                            "{case} X-3 [{i}][{j}]: {} vs {}",
+                            a[i][j],
+                            b[i][j]
+                        );
+                    }
+                }
+            }
+        }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -241,12 +341,10 @@ fn spinor_meta_gga_xc_is_the_derivative_in_every_density_and_kinetic_component()
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The partial core of a spinor meta-GGA enters the frame's spin densities by halves,
-/// `n_up/dn = (n + core +- u . m) / 2` and `tau_up/dn = (tau_0 + core_tau +- u . tau_vec) / 2`, and
-/// never the frame, which the valence fields alone build: `Terms::core` is the exact derivative of
-/// the energy in the core and in its kinetic density. The Pauli charge channels of the potentials
-/// carry the turn of the frame besides, so on a state whose frame turns they miss it (the second
-/// assertion of each pair, the floor that makes the first one count).
+/// The partial core of a spinor meta-GGA sits in the charge and its kinetic density in `tau_0`
+/// (the four-branch lift, RD3.24 NC-5, has no frame to turn): the Pauli charge channel of the
+/// potential and the `tau_0` channel of the kinetic potential are the exact derivatives of the
+/// energy in the core and in its kinetic density, and no separate core source is returned.
 #[test]
 fn spinor_meta_gga_core_potentials_are_the_derivatives_in_the_core_and_its_kinetic_density() {
     let ctx = Context::new(Some(1), 32 << 20).unwrap();
@@ -270,10 +368,6 @@ fn spinor_meta_gga_core_potentials_are_the_derivatives_in_the_core_and_its_kinet
         let direction: Vec<_> = (0..n).map(|i| 0.01 * (i as f64 * 0.3).cos()).collect();
         let mut fft = Fft3::new(&ctx, c.grid.index.shape()).unwrap();
         let terms = spinor::exchange_correlation(&c, &mut fft, &rho, Some(&tau)).unwrap();
-        let sources = terms
-            .core
-            .as_ref()
-            .expect("a spinor meta-GGA returns its core sources");
         let pauli_kinetic = terms
             .kinetic_potential
             .as_ref()
@@ -295,90 +389,25 @@ fn spinor_meta_gga_core_potentials_are_the_derivatives_in_the_core_and_its_kinet
             };
             let fd = (energy(1.) - energy(-1.)) / 2e-5;
             energy(0.);
-            let (exact, pauli) = if which == "core" {
-                (sources.potential.as_slice(), terms.potential.as_slice())
+            let pauli = if which == "core" {
+                terms.potential.as_slice()
             } else {
-                (sources.kinetic.as_slice(), pauli_kinetic.as_slice())
+                pauli_kinetic.as_slice()
             };
-            let contract = |v: &[f64]| (0..n).map(|k| v[k] * direction[k]).sum::<f64>();
-            let (analytic, charge) = (contract(exact), contract(&pauli[..n]));
-            eprintln!("r2SCAN {which}: fd {fd:+.10e}, exact {analytic:+.10e} ({:.2e}), Pauli charge channel {charge:+.10e} ({:.2e})", (fd - analytic).abs(), (fd - charge).abs());
-            assert!((fd - analytic).abs() < 2e-9, "{which}: {fd} vs {analytic}");
-            assert!(
-                (fd - charge).abs() > 1e-8,
-                "{which}: the frame does not turn here, the Pauli channel is as good: {charge}"
+            let charge = (0..n).map(|k| pauli[k] * direction[k]).sum::<f64>();
+            eprintln!(
+                "r2SCAN {which}: fd {fd:+.10e}, Pauli charge channel {charge:+.10e} ({:.2e})",
+                (fd - charge).abs()
             );
+            assert!((fd - charge).abs() < 2e-9, "{which}: {fd} vs {charge}");
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The spinor meta-GGA takes the molecule's gradient form: the density gradients of its frame are
-/// the projections `(grad n +- u . grad m) / 2` of the Pauli channels' spectral gradients, not the
-/// gradients of the rotated densities `u . m`, which differ by `m . grad u` where the frame turns.
-/// The state turns its frame (the second assertion is the floor that makes the first one count).
-#[test]
-fn spinor_meta_gga_gradients_are_the_projections_of_the_pauli_gradients() {
-    use mandacaru_core::models::noncollinear::{rotate, rotate_gradients};
-    let ctx = Context::new(Some(1), 32 << 20).unwrap();
-    {
-        let (c, rho, tau) = meta_state(&ctx);
-        let n = c.grid.index.points();
-        let mut fft = Fft3::new(&ctx, c.grid.index.shape()).unwrap();
-        let mut derivative = |field: &[f64], axis: usize| -> Vec<f64> {
-            let mut work: Vec<C64> = field.iter().map(|v| C64::new(*v, 0.)).collect();
-            fft.transform(&mut work, false).unwrap();
-            for (k, w) in work.iter_mut().enumerate() {
-                *w *= C64::new(0., c.xc_wave.as_slice()[axis * n + k]);
-            }
-            fft.transform(&mut work, true).unwrap();
-            work.iter().map(|v| v.re).collect()
-        };
-        let pauli: Vec<f64> = (0..12)
-            .flat_map(|row| derivative(&rho[(row / 3) * n..(row / 3 + 1) * n], row % 3))
-            .collect();
-        let rotated = rotate(&ctx, n, &rho, Some(&tau)).unwrap();
-        let projected = rotate_gradients(&ctx, n, &rho, &rotated, &pauli).unwrap();
-        let of_rotated: Vec<f64> = (0..6)
-            .flat_map(|row| {
-                derivative(
-                    &rotated.densities.as_slice()[(row / 3) * n..(row / 3 + 1) * n],
-                    row % 3,
-                )
-            })
-            .collect();
-        let mut fft = Fft3::new(&ctx, c.grid.index.shape()).unwrap();
-        let terms = spinor::exchange_correlation(&c, &mut fft, &rho, Some(&tau)).unwrap();
-        let seen = terms
-            .gradients
-            .as_ref()
-            .expect("a meta-GGA returns its gradients");
-        let gap = |a: &[f64], b: &[f64]| {
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0., f64::max)
-        };
-        let (to_projection, to_rotated) = (
-            gap(seen.as_slice(), projected.as_slice()),
-            gap(seen.as_slice(), &of_rotated),
-        );
-        eprintln!("frame gradients: to the projections {to_projection:.2e}, to the gradients of the rotated densities {to_rotated:.2e}");
-        assert!(
-            to_projection < 1e-14,
-            "the gradients the functional saw are not the projections: {to_projection:e}"
-        );
-        assert!(
-            to_rotated > 1e-6,
-            "this state does not turn its frame: {to_rotated:e}"
-        );
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
 /// The strain of the spectral gradient (the stress's X-3): scaling the wave vectors of axis `a` by
-/// `1 - eps` at fixed nodes moves the energy by `-dv sum_s sum_i flux^s_a (partial_a n_s)`, with the
-/// arrays the functional saw, so the frame's gradients and fluxes are the contraction's operands.
+/// `1 - eps` at fixed nodes moves the energy by `-dv sum_s sum_i flux^s_a (partial_a n_s)` over the
+/// channels the functional differentiates: the four Pauli channels of the lift.
 #[test]
 fn spinor_meta_gga_spectral_gradient_strain_is_the_flux_contraction() {
     let ctx = Context::new(Some(1), 32 << 20).unwrap();
@@ -406,8 +435,10 @@ fn spinor_meta_gga_spectral_gradient_strain_is_the_flux_contraction() {
             };
             let h = 1e-4;
             let fd = (energy(h) - energy(-h)) / (2. * h);
+            let channels = g.as_slice().len() / (3 * n);
+            assert_eq!(channels, 4);
             let analytic = -dv
-                * (0..2)
+                * (0..channels)
                     .map(|s| {
                         let row = 3 * s + axis;
                         (0..n)

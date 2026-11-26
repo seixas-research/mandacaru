@@ -5,10 +5,10 @@
 //! two-atom cells. Needs `MANDACARU_PAW_PATH`.
 mod setup_gradients_support;
 
-use mandacaru_core::periodic::setup::{
-    dense::{dense_compensation, dense_compensation_gradient},
-    electrostatics::{coulomb, couplings},
-    shapes::{Shapes, COMPENSATION_CUTOFF},
+use mandacaru_periodic::{
+    setup::dense::dense_compensation, setup::dense::dense_compensation_gradient,
+    setup::electrostatics::coulomb, setup::electrostatics::couplings, setup::shapes::Shapes,
+    setup::shapes::COMPENSATION_CUTOFF,
 };
 use num_complex::Complex64;
 use setup_gradients_support::*;

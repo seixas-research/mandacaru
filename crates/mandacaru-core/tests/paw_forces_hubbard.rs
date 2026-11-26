@@ -12,19 +12,13 @@
 //! (CuH, n_d = 4.9, spin-polarized) is gated in `test/algorithms/test_hubbard.py`.
 mod paw_forces_support;
 
-use mandacaru_core::{math::storage::Precision, Context};
+use mandacaru_math::{storage::Precision, Context};
 use paw_forces_support::synthetic::{
-    energy_derivative, integrals_with, solve, try_integrals_with, try_integrals_with_metadata,
-    Method, H2,
+    integrals_with, solve, try_integrals_with, try_integrals_with_metadata, Method, H2,
 };
-
-const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
 
 fn dudarev() -> String {
     r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#.into()
-}
-fn liechtenstein() -> String {
-    r#"{"H": {"l": "d", "U": 400.0, "J": 60.0, "form": "liechtenstein"}}"#.into()
 }
 
 fn refusal(request: &str, lmax: usize) -> String {
@@ -111,41 +105,6 @@ fn a_request_the_molecule_carries_builds_its_shells() {
     assert!(hubbard.shells.iter().all(|s| s.l == 2 && s.symbol == "H"));
 }
 
-/// Largest |F_analytic - F_reference| in eV/Angstrom over `components`, and the size of the +U
-/// term itself (so that the gate is not passed by a term that is zero).
-fn gate(
-    label: &str,
-    request: &str,
-    method: Method,
-    particles: [usize; 2],
-    components: &[(usize, usize)],
-) -> (f64, f64) {
-    let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(request));
-    assert_eq!(
-        base.neutral_electrons(),
-        2,
-        "synthetic H2 is two valence electrons"
-    );
-    let state = solve(&base, method, particles);
-    let gradient = base.gradient(&state).unwrap();
-    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
-    let term = gradient
-        .terms
-        .iter()
-        .find(|(name, _)| *name == "hubbard/projection")
-        .expect("a +U molecule has a hubbard/projection term");
-    let (mut worst, mut size) = (0f64, 0f64);
-    for &(atom, axis) in components {
-        let reference = energy_derivative(&base, method, particles, atom, axis);
-        let analytic = gradient.total.as_slice()[3 * atom + axis];
-        worst = worst.max((analytic - reference).abs() * to_ev);
-        size = size.max(term.1.as_slice()[3 * atom + axis].abs() * to_ev);
-    }
-    println!("{label}: max |F - F_scf| = {worst:.3e} eV/A, +U term {size:.3e} eV/A");
-    (worst, size)
-}
-
 /// The scope table (`models::hubbard_request::Use`) takes a screened hybrid for the molecular SCF
 /// (`tests/molecular_hubbard_hybrid.rs`); a spinor calculation still refuses it by name.
 #[test]
@@ -180,10 +139,8 @@ fn direct_rust_spinor_dft_refuses_hubbard_u_in_single_precision_by_name() {
 
 #[test]
 fn real_time_propagation_refuses_an_unconverged_spinor_reference_by_name() {
-    use mandacaru_core::molecular::{
-        realtime::{fock_matrices, propagate, Request},
-        ScfOptions,
-    };
+    use mandacaru_models::realtime::Request;
+    use mandacaru_molecular::{realtime::fock_matrices, realtime::propagate, ScfOptions};
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, None);
     // One iteration cannot reach the tolerance: the reference is a spinor state that is not
@@ -193,7 +150,7 @@ fn real_time_propagation_refuses_an_unconverged_spinor_reference_by_name() {
         ..Default::default()
     };
     let spinor = base.spinor_kohn_sham("lda", 2, &opts).unwrap();
-    assert_eq!(spinor.method, "ghf");
+    assert_eq!(spinor.method, mandacaru_models::spin::SpinRep::Spinor);
     assert!(
         !spinor.converged,
         "a one-iteration SCF must not report converged"
@@ -214,7 +171,8 @@ fn real_time_propagation_refuses_an_unconverged_spinor_reference_by_name() {
 
 #[test]
 fn real_time_propagation_refuses_a_float32_spinor_reference_by_name() {
-    use mandacaru_core::molecular::realtime::{propagate, Request};
+    use mandacaru_models::realtime::Request;
+    use mandacaru_molecular::realtime::propagate;
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let base = integrals_with(&ctx, &H2, "lda", Precision::Float32, 2, None);
     let spinor = base
@@ -227,4 +185,3 @@ fn real_time_propagation_refuses_a_float32_spinor_reference_by_name() {
         "{message}"
     );
 }
-
