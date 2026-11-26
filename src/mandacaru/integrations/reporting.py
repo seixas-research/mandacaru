@@ -1,9 +1,13 @@
-"""Render native scientific results using Mandacaru's structured text protocol."""
+"""Render native scientific results using Mandacaru's structured text protocol.
+
+The keyed lines of the blocks are written in Rust (``mandacaru_engine::run_log``): each
+``_native.run_log_*`` call reads the native result, integrals or problem it is given and the
+options the calculator validated, and returns the block's lines in order.
+"""
 
 from types import SimpleNamespace
 from .. import _native
 from ..utils.logging import Logger, STDOUT
-from . import run_log_fields
 from .basis_report import basis_report
 
 
@@ -159,8 +163,8 @@ def write_performance(driver, result, wall_time_s, *, solver_ran):
 def _write_scf(log, driver, result):
     """``[SCF SETUP]`` and ``[SCF ITERATIONS]`` from the native SCF's saved history."""
     snapshot = driver.native_reference.snapshot() if result._problem is not None else result._raw
-    log.write_block("SCF SETUP", run_log_fields.scf_setup(driver, snapshot))
-    log.write_scf_iterations(run_log_fields.scf_rows(driver, snapshot), result.energy_unit)
+    log.write_block("SCF SETUP", _native.run_log_scf_setup(snapshot, driver._scf_options))
+    log.write_scf_iterations(_native.run_log_scf_rows(snapshot, result.energy_unit), result.energy_unit)
 
 
 def _write_active_space(log, driver, result):
@@ -168,27 +172,9 @@ def _write_active_space(log, driver, result):
     # The block owns the warning that the selection splits a degenerate orbital group where no
     # deterministic frame fixes it (a crystal's supercell): the energy then depends on the
     # eigensolver's choice inside the group, and a force is refused (`MeanField::split_groups`).
-    split = result._reference.split_groups(model)
-    log.write_active_space(
-        {
-            "method": driver._active_spec.get("method", "energy"),
-            "frozen_orbitals": len(model.frozen_indices),
-            "warning": (
-                f"the active space splits {len(split)} exactly degenerate orbital group"
-                f"{'' if len(split) == 1 else 's'} ("
-                + "; ".join(group["description"] for group in split)
-                + "); orbitals inside a group are the eigensolver's choice here, so this "
-                "energy depends on it and forces are refused; keep each group whole"
-            ) if split else None,
-        },
-        {
-            "orbitals": [["index", "role"]] + [
-                [i, "frozen" if i in model.frozen_indices
-                 else "active" if i in model.orbital_indices else "deleted"]
-                for i in range(driver.integrals.n_orbitals)
-            ]
-        },
-    )
+    log.write_active_space(*_native.run_log_active_space(
+        model, result._reference.split_groups(model), driver._active_spec.get("method", "energy"),
+        driver.integrals.n_orbitals))
 
 
 def _expressivity(driver, result, count):
@@ -211,16 +197,23 @@ def _write_variational(log, driver, result, log_expressivity):
         log.write_block("ENERGY MEASUREMENT", driver._energy_measurement, framed=True)
     if driver._gradient_measurement is not None:
         log.write_block("GRADIENT MEASUREMENT", driver._gradient_measurement, framed=True)
-    lineage, start_energy = run_log_fields.lineage(driver, result)
     # The thresholds belong to the growth loop of the ADAPT methods; a search has no growth
     # budget, its `max_steps` is one of the search lines of `extra`.
     searching = driver._search is not None
+    lineage, start_energy = _native.run_log_lineage(
+        driver._resume_lineage, str(driver._resume_path), result._raw if searching else None, result._problem,
+        result.energy_unit)
     grows = driver.method.endswith("adapt-vqe") and not searching
     log.write_optimizer_setup(
         driver._optimizer["method"], result.reference_energy, result.energy_unit,
         convergence=driver._convergence if grows else None,
         max_iterations=None if searching else driver._max_growth, start_energy=start_energy,
-        extra=run_log_fields.optimizer_setup(driver, result),
+        extra=_native.run_log_optimizer_setup(
+            driver.problem, result._raw, result.energy_unit, driver._pool, driver._optimizer, driver._search,
+            method=driver.method, precision=driver._precision, execute_circuits=driver._execute_circuits, shots=driver._shots,
+            record=getattr(driver, "_search_record", None), sparse=driver._sparse, sector=driver._sector, device=driver._device,
+            transfer=(driver._transfer_threshold, driver._transfer_steps) if driver._transfer else None,
+            growth=(driver._quenching, driver._tetris, driver._prune), provider=getattr(driver.provider, "name", None)),
         gradient_method="analytic", gradient_units="Ha/rad", lineage=lineage,
     )
     for i, row in enumerate(result.iterations, 1):
@@ -252,7 +245,8 @@ def _write_variational(log, driver, result, log_expressivity):
         num_parameters=result.num_parameters, final_max_gradient=result.final_max_gradient,
         num_evaluations=result.num_evaluations, optimizer_steps=result.optimizer_steps,
         optimizer=driver._optimizer["method"],
-        extra={**(run_log_fields.search_summary(result) if searching else {}),
+        extra={**(_native.run_log_search_summary(result._raw, result.final_energy, result.energy_unit)
+                  if searching else {}),
                "termination": result.timings["termination"],
                **({"pruned_operators": len(result.pruned_operators)} if driver._prune else {})},
     )
@@ -276,14 +270,24 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
                 magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
             )
         log.write_basis(*basis_report(driver, geometry))
-        log.write_electrons(run_log_fields.electrons(driver, result, geometry))
+        crystal = getattr(result, "_crystal", None)
+        log.write_electrons(_native.run_log_electrons(
+            result._problem, result._raw, result.periodic if crystal is not None else None,
+            driver.integrals if geometry is not None else None, model=result._model, unit=result.energy_unit,
+            grid_spacing=driver._grid_spacing, kinetic=driver._kinetic, loaded_two_body=driver._loaded_two_body,
+            two_body=(driver._two_body_representation, driver._two_body_truncation_ev) if driver._two_body_requested
+            else None, kpts=driver._kpts_spec["size"], charge=driver._charge, taper=driver._taper, mapping=driver._mapping))
         if geometry is not None:
-            log.write_block("SYMMETRY", run_log_fields.symmetry(driver, result, geometry))
+            log.write_block("SYMMETRY", _native.symmetry_log_fields(
+                geometry.native(), result._raw, result._problem, crystal, method=result.method,
+                moments=geometry.magnetic_moments, moment_vectors=geometry.moment_vectors,
+                unrestricted=bool(driver._unrestricted), periodic_symmetry=bool(driver._periodic_symmetry),
+                spin_orbit=bool(result._raw.get("spinor") or driver._has_spin_orbit_dataset(geometry)), context=driver.context))
         if geometry is not None and driver.native_reference is not None:
             _write_scf(log, driver, result)
-        elif getattr(result, "_crystal", None) is not None:
-            log.write_block("SCF SETUP", run_log_fields.crystal_scf_setup(driver, result))
-            log.write_scf_iterations(run_log_fields.crystal_scf_rows(driver, result),
+        elif crystal is not None:
+            log.write_block("SCF SETUP", _native.run_log_crystal_scf_setup(result.periodic))
+            log.write_scf_iterations(_native.run_log_crystal_scf_rows(result.periodic, result.energy_unit),
                                      result.energy_unit, energy_name="free_energy")
         if driver._active_spec is not None and result._reference is not None:
             _write_active_space(log, driver, result)
@@ -297,7 +301,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
                     "occupation": getattr(driver.native_reference, "occupation", None),
                     f"energy_{result.energy_unit}": result.optimal_energy,
                     **result._raw.get("excited_state", {}),
-                    **run_log_fields.hubbard(result),
+                    **_native.run_log_hubbard(result._raw, result.energy_unit),
                 },
                 framed=True,
             )

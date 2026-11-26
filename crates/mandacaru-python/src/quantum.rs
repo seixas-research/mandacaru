@@ -1,7 +1,8 @@
 use super::{array, copy, error, Array};
 use mandacaru_algebra::{Amplitude, Basis, Encoding, Operator, State};
 use mandacaru_math::{storage::Precision, Context, Reservation, C64};
-use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions, Space};
+use mandacaru_quantum::hva::HvaOptions;
+use mandacaru_quantum::{optimizer, GroundSolve, QuantumProblem, SolveOptions};
 use numpy::{
     Complex32, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
@@ -80,33 +81,9 @@ macro_rules! typed {
 }
 pub(crate) use typed;
 
-/// The space a problem is built in: the sector or the whole register, or, `register_free` (a
-/// shot-based run), no register at all, where `sector` asks for the algebraic number-conservation
-/// check.
-pub(crate) fn space(register_free: bool, sector: bool) -> Space {
-    if register_free {
-        Space::Pauli {
-            number_conserving: sector,
-        }
-    } else if sector {
-        Space::Sector
-    } else {
-        Space::Register
-    }
-}
-/// Build the sparse Hamiltonian matrix of `problem` (refused when it is register-free).
+/// Build the sparse Hamiltonian matrix of `problem` (`QuantumProblem::attach_sparse`).
 pub(crate) fn attach_sparse(py: Python<'_>, problem: &mut QuantumProblem) -> PyResult<()> {
-    let matrix = py
-        .detach(|| {
-            mandacaru_algebra::sparse::SparseMatrix::new(
-                &problem.context,
-                problem.register("a sparse Hamiltonian matrix")?,
-                &problem.hamiltonian,
-            )
-        })
-        .map_err(error)?;
-    problem.sparse = Some(matrix);
-    Ok(())
+    py.detach(|| problem.attach_sparse()).map_err(error)
 }
 pub(crate) fn parse_precision(name: &str) -> PyResult<Precision> {
     Precision::parse(name).map_err(error)
@@ -890,58 +867,27 @@ impl PyQuantumProblem {
             .map_err(error)?;
         array(py, &[pairs], samples.as_slice().to_vec())
     }
-    #[pyo3(signature=(*,layers=2,evolution="exact",order=2,steps=1,seed_angle=0.1))]
+    /// The Hamiltonian-variational ansatz on this Hamiltonian (`QuantumProblem::with_hva`); an
+    /// option left out takes the default of `quantum::hva::HvaOptions`.
+    #[pyo3(signature=(*,layers=None,evolution=None,order=None,steps=None,seed_angle=None))]
     fn hva(
         &self,
         py: Python<'_>,
-        layers: usize,
-        evolution: &str,
-        order: usize,
-        steps: usize,
-        seed_angle: f64,
+        layers: Option<usize>,
+        evolution: Option<String>,
+        order: Option<usize>,
+        steps: Option<usize>,
+        seed_angle: Option<f64>,
     ) -> PyResult<Self> {
-        if self.inner.taper.is_some() {
-            return Err(PyValueError::new_err(
-                "the Hamiltonian-variational ansatz is built from the untapered Hamiltonian groups and cannot be tapered",
-            ));
-        }
-        let inner = py
-            .detach(|| {
-                let encoding = Encoding::new(
-                    &self.inner.encoding.mapping,
-                    self.inner.encoding.modes,
-                    self.inner.encoding.particles,
-                )?;
-                let h = self.inner.hamiltonian.copy_into(&self.inner.context)?;
-                let mut problem = QuantumProblem::new_in(
-                    &self.inner.context,
-                    encoding,
-                    h,
-                    if self.inner.is_register_free() {
-                        Space::Pauli {
-                            number_conserving: false,
-                        }
-                    } else {
-                        Space::Register
-                    },
-                    self.inner.dense.is_some(),
-                    true,
-                )?;
-                problem.precision = self.inner.precision;
-                problem.use_hva(layers, evolution, order, steps, seed_angle)?;
-                if let Some(momentum) = &self.inner.momentum {
-                    problem.restrict_momentum(momentum)?;
-                }
-                if let Some(point_symmetry) = &self.inner.point_symmetry {
-                    problem.restrict_point_symmetry(point_symmetry)?;
-                }
-                Ok::<_, mandacaru_math::Error>(problem)
-            })
-            .map_err(error)?;
-        let mut inner = inner;
-        if self.inner.sparse.is_some() {
-            attach_sparse(py, &mut inner)?;
-        }
+        let default = HvaOptions::default();
+        let options = HvaOptions {
+            layers: layers.unwrap_or(default.layers),
+            evolution: evolution.unwrap_or(default.evolution),
+            order: order.unwrap_or(default.order),
+            steps: steps.unwrap_or(default.steps),
+            seed_angle: seed_angle.unwrap_or(default.seed_angle),
+        };
+        let inner = py.detach(|| self.inner.with_hva(&options)).map_err(error)?;
         Ok(Self { inner })
     }
     #[getter]
@@ -1810,29 +1756,25 @@ impl PyQuantumProblem {
             })
             .transpose()
             .map_err(error)?;
-        let options = SolveOptions {
+        let options = GroundSolve {
             adapt,
             trotter,
             quenching,
             tetris,
             prune,
-            checkpoint,
             max_growth,
             gradient_tolerance,
             energy_tolerance,
-            optimizer: optimizer::Options {
-                method,
-                max_iterations,
-                max_evaluations,
-                tolerance,
-                seed: 0,
-                track_best,
-                ..Default::default()
-            },
-            hessian: initial_hessian.map(|h| h.as_array().iter().copied().collect()),
-            continuation: false,
-            ..Default::default()
-        };
+            optimizer: method,
+            max_iterations,
+            max_evaluations,
+            tolerance,
+            track_best,
+        }
+        .options(
+            initial_hessian.map(|h| h.as_array().iter().copied().collect()),
+            checkpoint,
+        );
         if resume.is_some() && (initial_parameters.is_some() || initial_indices.is_some()) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "choose initial parameters or a resume checkpoint",
@@ -2286,30 +2228,4 @@ impl PyQuantumProblem {
     ) -> mandacaru_math::Result<mandacaru_quantum::properties::Rdms> {
         self.inner.rdms(state, two_body)
     }
-}
-
-#[pyfunction]
-pub fn periodic_quantum_forces_fd<'py>(
-    py: Python<'py>,
-    energies_plus: Vec<[f64; 3]>,
-    energies_minus: Vec<[f64; 3]>,
-    h: f64,
-) -> PyResult<Bound<'py, PyDict>> {
-    let result = py
-        .detach(|| {
-            mandacaru_quantum::periodic_response::periodic_quantum_forces_fd(
-                &energies_plus,
-                &energies_minus,
-                h,
-            )
-        })
-        .map_err(error)?;
-    let out = PyDict::new(py);
-    let n = result.forces.len();
-    out.set_item(
-        "forces",
-        array(py, &[n, 3], result.forces.into_iter().flatten().collect())?,
-    )?;
-    out.set_item("scheme", result.scheme)?;
-    Ok(out)
 }

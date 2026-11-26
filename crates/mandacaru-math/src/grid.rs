@@ -107,6 +107,11 @@ impl SpatialGrid {
     pub fn spacings(&self) -> [f64; 3] {
         std::array::from_fn(|j| self.step.column(j).norm())
     }
+    /// Whether the step vectors lie along the axes: every off-diagonal step component below
+    /// `1e-12` Bohr in magnitude.
+    pub fn is_orthogonal(&self) -> bool {
+        (0..3).all(|i| (0..3).all(|j| i == j || self.step[(i, j)].abs() < 1e-12))
+    }
     pub fn step_values(&self) -> [f64; 9] {
         std::array::from_fn(|k| self.step[(k / 3, k % 3)])
     }

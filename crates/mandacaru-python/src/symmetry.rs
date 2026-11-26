@@ -126,18 +126,6 @@ pub fn crystal_symmetry<'py>(
     Ok(dict)
 }
 
-fn length_scale(units: &str) -> PyResult<f64> {
-    if units.eq_ignore_ascii_case("angstrom") || units.eq_ignore_ascii_case("ang") {
-        Ok(mandacaru_math::units::ANGSTROM_TO_BOHR)
-    } else if units.eq_ignore_ascii_case("bohr") {
-        Ok(1.0)
-    } else {
-        Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unsupported length unit in symmetry report: {units}"
-        )))
-    }
-}
-
 fn parse_moments<'py>(
     moments: Option<&Bound<'py, PyAny>>,
     vectors: Option<&Bound<'py, PyAny>>,
@@ -197,113 +185,78 @@ fn parse_moments<'py>(
     ))
 }
 
+/// The `[SYMMETRY]` block of a run on `geometry` (the native geometry, Bohr): the point or space
+/// group, the magnetic group and the spin-orbit double group. The spin state is read from the
+/// native result's record `raw` (`n_spins`, `num_particles`, `magnetization`), from `problem`'s
+/// particle numbers when the run built one, and from the initial `moments` (collinear, `(N,)`)
+/// or `moment_vectors` (`(N, 3)`); a crystal's k mesh is reduced when its setup kept symmetry
+/// operations (`crystal`) or `periodic_symmetry` asked for it.
 #[pyfunction]
 #[pyo3(signature = (
-    positions,
-    numbers,
+    geometry,
+    raw,
+    problem,
+    crystal,
     *,
-    units = "Angstrom",
-    cell = None,
-    pbc = None,
+    method,
     moments = None,
     moment_vectors = None,
-    spins = 1,
-    num_particles = None,
     unrestricted = false,
-    magnetization = None,
-    method = None,
-    magnetic = false,
     spin_orbit = false,
-    time_reversal = true,
-    kmesh_reduced = false,
-    kept_operations = None,
+    periodic_symmetry = false,
     context = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn symmetry_log_fields<'py>(
     py: Python<'py>,
-    positions: PyReadonlyArray2<'py, f64>,
-    numbers: PyReadonlyArray1<'py, i64>,
-    units: &str,
-    cell: Option<PyReadonlyArray2<'py, f64>>,
-    pbc: Option<[bool; 3]>,
+    geometry: PyRef<'py, crate::geometry::PyGeometry>,
+    raw: &Bound<'py, PyDict>,
+    problem: Option<PyRef<'py, crate::quantum::PyQuantumProblem>>,
+    crystal: Option<PyRef<'py, crate::periodic::PyCrystal>>,
+    method: &str,
     moments: Option<Bound<'py, PyAny>>,
     moment_vectors: Option<Bound<'py, PyAny>>,
-    spins: usize,
-    num_particles: Option<[usize; 2]>,
     unrestricted: bool,
-    magnetization: Option<f64>,
-    method: Option<&str>,
-    magnetic: bool,
     spin_orbit: bool,
-    time_reversal: bool,
-    kmesh_reduced: bool,
-    kept_operations: Option<usize>,
+    periodic_symmetry: bool,
     context: Option<&Bound<'py, PyContext>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    layout(&positions)?;
-    layout(&numbers)?;
-    let pos_shape = positions.shape();
-    if pos_shape.len() != 2 || pos_shape[1] != 3 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "positions must have shape (N, 3)",
-        ));
-    }
-    let n_atoms = pos_shape[0];
-    if numbers.shape() != [n_atoms] {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "numbers length must match positions count",
-        ));
-    }
-    let scale = length_scale(units)?;
-    let pos_slice = positions.as_slice()?;
-    let positions_bohr: Vec<[f64; 3]> = (0..n_atoms)
-        .map(|i| {
-            [
-                pos_slice[3 * i] * scale,
-                pos_slice[3 * i + 1] * scale,
-                pos_slice[3 * i + 2] * scale,
-            ]
-        })
-        .collect();
-    let num_slice = numbers.as_slice()?;
-    let numbers_u8: Vec<u8> = num_slice
-        .iter()
-        .map(|&z| {
-            u8::try_from(z)
-                .map_err(|_| pyo3::exceptions::PyValueError::new_err("atomic number out of range"))
-        })
-        .collect::<PyResult<_>>()?;
+    let geometry = &geometry.inner;
+    let positions_bohr = geometry.positions().to_vec();
+    let n_atoms = positions_bohr.len();
+    let numbers_u8 = geometry.numbers().to_vec();
     let labels: Vec<u32> = numbers_u8.iter().map(|&z| u32::from(z)).collect();
+    let item = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
+        Ok(raw.get_item(key)?.filter(|value| !value.is_none()))
+    };
+    let spins: usize = match item("n_spins")? {
+        Some(spins) => spins.extract()?,
+        None => 1,
+    };
+    let num_particles: Option<[usize; 2]> = match &problem {
+        Some(problem) => Some(problem.inner.encoding.particles),
+        None => item("num_particles")?.map(|n| n.extract()).transpose()?,
+    };
+    let magnetization: Option<f64> = item("magnetization")?.map(|m| m.extract()).transpose()?;
+    let kept_operations = crystal.as_ref().and_then(|c| {
+        c.setup
+            .as_ref()
+            .and_then(|s| s.symmetry.as_ref().map(|sym| sym.len()))
+    });
+    let kmesh_reduced = kept_operations.is_some() || periodic_symmetry;
     let has_noncollinear = moment_vectors.as_ref().is_some_and(|v| !v.is_none());
     let (moment_vecs, moments_nonzero) =
         parse_moments(moments.as_ref(), moment_vectors.as_ref(), n_atoms)?;
-    let is_ghf = method.is_some_and(|m| m.eq_ignore_ascii_case("ghf"));
+    let is_ghf = method.eq_ignore_ascii_case("ghf");
     let spin_orbit = spin_orbit || is_ghf || has_noncollinear;
-    let magnetic = magnetic
-        || unrestricted
+    let magnetic = unrestricted
         || spins > 1
         || num_particles.is_some_and(|[a, b]| a != b)
         || magnetization.is_some_and(|m| m.abs() > 1e-4)
         || moments_nonzero;
-    let time_reversal = time_reversal && !(magnetic && spin_orbit);
-    let is_periodic = pbc.unwrap_or([false; 3]).iter().any(|&flag| flag);
-    let lattice_rows: Option<[[f64; 3]; 3]> = match cell {
-        Some(c) => {
-            layout(&c)?;
-            if c.shape() != [3, 3] {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "cell must have shape (3, 3)",
-                ));
-            }
-            let s = c.as_slice()?;
-            Some([
-                [s[0] * scale, s[1] * scale, s[2] * scale],
-                [s[3] * scale, s[4] * scale, s[5] * scale],
-                [s[6] * scale, s[7] * scale, s[8] * scale],
-            ])
-        }
-        None => None,
-    };
+    let time_reversal = !(magnetic && spin_orbit);
+    let is_periodic = geometry.pbc().iter().any(|&flag| flag);
+    let lattice_rows = *geometry.cell();
     let ctx = match context {
         Some(c) => c.borrow().inner.clone(),
         None => mandacaru_math::Context::new(Some(1), usize::MAX).map_err(error)?,
@@ -312,20 +265,18 @@ pub fn symmetry_log_fields<'py>(
     let pairs = py
         .detach(|| {
             if is_periodic {
-                if let Some(rows) = lattice_rows {
-                    return mandacaru_periodic::space_group::report::crystal_symmetry_fields(
-                        &ctx,
-                        rows,
-                        &positions_bohr,
-                        &labels,
-                        moment_vecs.as_deref(),
-                        magnetic,
-                        spin_orbit,
-                        time_reversal,
-                        kmesh_reduced,
-                        kept_operations,
-                    );
-                }
+                return mandacaru_periodic::space_group::report::crystal_symmetry_fields(
+                    &ctx,
+                    lattice_rows,
+                    &positions_bohr,
+                    &labels,
+                    moment_vecs.as_deref(),
+                    magnetic,
+                    spin_orbit,
+                    time_reversal,
+                    kmesh_reduced,
+                    kept_operations,
+                );
             }
             mandacaru_molecular::symmetry::molecular_symmetry_fields(
                 &positions_bohr,

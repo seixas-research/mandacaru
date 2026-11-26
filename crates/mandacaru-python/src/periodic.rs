@@ -319,6 +319,20 @@ impl PyCrystal {
     fn electrons(&self) -> f64 {
         self.inner.electrons
     }
+    /// The crystal's atoms `(symbols, centers)` (Bohr, `n x 3`) from its own description
+    /// (`Description::atoms`), `None` for a crystal without one (an older snapshot).
+    #[getter]
+    fn atoms<'py>(&self, py: Python<'py>) -> PyResult<Option<(Vec<String>, Array<'py, f64>)>> {
+        let Some(description) = &self.inner.description else {
+            return Ok(None);
+        };
+        let atoms = description.atoms();
+        let centers: Vec<f64> = atoms.iter().flat_map(|(_, c)| *c).collect();
+        Ok(Some((
+            atoms.into_iter().map(|(symbol, _)| symbol).collect(),
+            array(py, &[centers.len() / 3, 3], centers)?,
+        )))
+    }
     #[getter]
     fn orbital_groups(&self) -> PyResult<Vec<(usize, usize)>> {
         if let Some(desc) = &self.inner.description {

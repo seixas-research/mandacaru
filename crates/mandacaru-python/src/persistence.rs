@@ -69,7 +69,7 @@ impl PySnapshot {
             .detach(|| {
                 self.inner.problem_in(
                     &self.context,
-                    super::quantum::space(register_free, sector),
+                    mandacaru_quantum::Space::of(register_free, sector),
                     dense,
                     include_singles,
                 )

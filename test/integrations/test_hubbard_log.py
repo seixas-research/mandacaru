@@ -1,7 +1,8 @@
 """The DFT+U facts of a real crystal run, as ``parse_output`` reads them from the run log.
 
-The fields themselves are pinned with stand-ins in ``test_run_log_fields.py``; here one CuH box
-runs end to end and the log is read back. Needs ``MANDACARU_PAW_PATH``.
+The lines themselves are pinned from plain values in the engine's tests
+(``crates/mandacaru-engine/tests/run_log.rs``); here one CuH box runs end to end and the log is
+read back. Needs ``MANDACARU_PAW_PATH``.
 """
 
 from ase import Atoms

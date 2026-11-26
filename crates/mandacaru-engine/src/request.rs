@@ -581,7 +581,10 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
         .iter()
         .find(|k| !matches!(opt(k), Value::Bool(_)))
     {
-        return Err(RequestError::Type(format!("{name} must be True or False")));
+        // Both texts the calculator raised before the port: the control's own, and the rule.
+        return Err(RequestError::Type(format!(
+            "{name} must be True or False (boolean calculation controls require booleans)"
+        )));
     }
     if !matches!(opt("profile"), Value::None | Value::Bool(_)) {
         return Err(RequestError::Type(

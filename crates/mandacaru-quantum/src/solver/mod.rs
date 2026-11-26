@@ -9,7 +9,8 @@ pub(crate) use hessian::{
     reset_hessian_parameter,
 };
 pub use options::{
-    CheckpointState, Checkpointing, Iteration, SeedRelaxation, SolveOptions, SolveResult,
+    CheckpointState, Checkpointing, GroundSolve, Iteration, SeedRelaxation, SolveOptions,
+    SolveResult,
 };
 
 use super::amplitude::State;
@@ -58,6 +59,22 @@ pub enum Space {
     /// Hamiltonian and every generator are checked algebraically to commute with the alpha and
     /// beta number operators.
     Pauli { number_conserving: bool },
+}
+
+impl Space {
+    /// The space of a problem: register-free (shot-based) with the sector's number check, else
+    /// the particle-number sector or the whole register.
+    pub fn of(register_free: bool, sector: bool) -> Self {
+        if register_free {
+            Space::Pauli {
+                number_conserving: sector,
+            }
+        } else if sector {
+            Space::Sector
+        } else {
+            Space::Register
+        }
+    }
 }
 
 /// The refusal of a state-vector operation on a register-free problem, naming the operation.
@@ -422,6 +439,17 @@ impl QuantumProblem {
     pub fn with_precision(mut self, precision: Precision) -> Self {
         self.precision = precision;
         self
+    }
+    /// Build and keep the sparse matrix of the Hamiltonian on the register (refused when the
+    /// problem is register-free).
+    pub fn attach_sparse(&mut self) -> Result<()> {
+        let matrix = mandacaru_algebra::sparse::SparseMatrix::new(
+            &self.context,
+            self.register("a sparse Hamiltonian matrix")?,
+            &self.hamiltonian,
+        )?;
+        self.sparse = Some(matrix);
+        Ok(())
     }
     /// Measure the energy of circuit executions in the `L + 1` bases of `plan`, the double
     /// factorization of the molecular model this problem was built from. Refuses what it cannot

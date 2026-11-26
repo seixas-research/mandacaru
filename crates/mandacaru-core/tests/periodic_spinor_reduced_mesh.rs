@@ -1,30 +1,28 @@
-//! Q11/SH-5a: a time-reversal-symmetric (nonmagnetic) spinor crystal on the k mesh the setup reduces
-//! by the space group of its cell.
+//! RD4.1: a magnetic spinor crystal on the k mesh the setup reduces by its magnetic space group.
 //!
-//! Such a crystal carries the charge density and the charge multipoles only (`Crystal::time_reversal`:
-//! the magnetization is zero by symmetry and no Pauli component is stored), and both are scalars
-//! under the spin rotation of an operation, so the SCF symmetrizes them with the spatial operation
-//! alone (grid-node permutation, harmonic rotation of the multipoles) and the star of a k-point
-//! needs no SU(2) factor: the band energies of `Sk` equal those of `k`. A magnetic or spin-polarized
-//! spinor still keeps the whole mesh (its magnetization needs the spin rotation).
+//! The setup keeps the operations of the cell that map the moments onto themselves, either alone
+//! (unitary) or combined with time reversal (anti-unitary, `Operations::anti_unitary`), and the
+//! SCF symmetrizes the charge, the magnetization (rotated as an axial vector, reversed by `T`) and
+//! the multipoles over that group. Gates (semilocal PBE, `pbe-fr`, SZ):
 //!
-//! Gate, Si `pbe-fr` with the second atom moved along the cubic z axis (four operations kept by the
-//! 16^3 grid, 8 points of the 2 x 2 x 2 mesh reduced to a smaller set):
+//! * the classification: FM bcc Fe keeps 4/mm'm' (8 unitary + 8 anti-unitary), AFM bcc Fe a pure
+//!   translation with `T`;
+//! * the reduced mesh is the whole mesh: free energy to 1e-10 Ha, forces to 1e-9 Ha/Bohr, stress to
+//!   1e-9 Ha, on strained FM Ni (symmorphic), displaced FM FeSi (forces) and FM hcp Co (P6_3/mmc,
+//!   the 6_3 screw and the c glide: nonsymmorphic);
+//! * the state stays magnetic, so the anti-unitary operations are exercised.
 //!
-//! * the free energy of the reduced mesh is the whole mesh's to 1e-10 Ha, the levels of the kept
-//!   points to 1e-9 Ha;
-//! * the analytic force of the reduced mesh (averaged over the group, CF-6) is the whole mesh's to
-//!   1e-8 Ha/Bohr and matches the central differences of the reconverged free energy of the WHOLE
-//!   mesh (step 1e-3 Bohr, filter cutoff and ion width pinned) to 1e-6;
-//! * controls that bite: without the group average, or with a wrong atom map, the force misses.
+//! The HSE06 half (`magnetic_spinor_reduced_mesh_hybrid`) predates the owner's stop of the hybrid
+//! work (2026-11-24) and is kept as it was.
 //!
 //! Needs `MANDACARU_PAW_PATH`. Run: `MANDACARU_PAW_PATH=... cargo test --profile release-test -p
-//! mandacaru-core --test periodic_spinor_reduced_mesh -- --ignored --nocapture --test-threads=1`.
+//! mandacaru-core --test periodic_spinor_reduced_mesh -- --nocapture --test-threads=1`.
 mod periodic_reduced_mesh_support;
 
-use mandacaru_periodic::{response::forces, response::stress, Crystal};
+use mandacaru_periodic::{response::forces, response::stress, Crystal, Options, PeriodicResult};
 use nalgebra::{Matrix3, Vector3};
 use periodic_reduced_mesh_support::{build, context, solve, tight, Cell, Points, HARTREE_EV};
+use std::time::Instant;
 
 /// The largest `|a - b|` over matching entries.
 fn worst(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
@@ -179,53 +177,151 @@ fn magnetic_spinor_setup_classifies_unitary_and_anti_unitary_operations() {
     );
 }
 
+/// FM hcp Co (P6_3/mmc, `a` = 2.507 Angstrom, `c` strained 3 percent over the ideal ratio so the
+/// stress is not zero), moments along `c`.
+fn fm_hcp_cobalt_cell(grid: [usize; 3], mesh: ([usize; 3], bool)) -> Cell {
+    let a = 4.738;
+    let c = a * (8f64 / 3.).sqrt() * 1.03;
+    Cell {
+        library: "pbe-fr",
+        functional: "pbe",
+        symbols: vec!["Co", "Co"],
+        lattice: Matrix3::from_columns(&[
+            Vector3::new(a, 0., 0.),
+            Vector3::new(-0.5 * a, 0.5 * 3f64.sqrt() * a, 0.),
+            Vector3::new(0., 0., c),
+        ]),
+        grid,
+        fractional: vec![[1. / 3., 2. / 3., 0.25], [2. / 3., 1. / 3., 0.75]],
+        spinor: true,
+        spin: false,
+        moments: Some(vec![1.6, 1.6]),
+        charge: None,
+        hubbard_u: None,
+        mesh,
+    }
+}
+
+/// The metallic SCF of these gates: 0.1 eV of smearing, converged far below the gates.
+fn metal() -> Options {
+    let mut options = tight();
+    options.width = 0.1 / HARTREE_EV;
+    options.density_tolerance = 1e-8;
+    options.tolerance = 1e-10;
+    options
+}
+
+/// The largest `|a - b|` over the stress tensors, and the largest stress entry of `b`.
+fn stress_miss(
+    reduced: &Crystal,
+    rr: &PeriodicResult,
+    whole: &Crystal,
+    rw: &PeriodicResult,
+) -> (f64, f64) {
+    let sr = stress(reduced, rr).expect("reduced magnetic spinor stress");
+    let sw = stress(whole, rw).expect("whole magnetic spinor stress");
+    let miss = (0..3)
+        .flat_map(|i| (0..3).map(move |j| (sr.gradient[i][j] - sw.gradient[i][j]).abs()))
+        .fold(0f64, f64::max);
+    let peak = sw
+        .gradient
+        .iter()
+        .flatten()
+        .fold(0f64, |m, x| m.max(x.abs()));
+    (miss, peak)
+}
+
 #[test]
-fn magnetic_spinor_reduced_mesh_matches_whole_mesh_for_semilocal_and_hybrid() {
+fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
+    let started = Instant::now();
     let ctx = context();
-    // 1) Semilocal strained FM Ni ([2,2,2] shifted: reduced vs whole, metallic smearing 0.1 eV):
+    // Strained FM Ni ([2,2,2] shifted): the reduced mesh is the whole mesh, energy and stress.
+    // The shifted mesh keeps 4 of the operations (2 anti-unitary), which leave the in-plane tilt
+    // of the moment free: there are two stationary states, the tilt along +[110] or -[110]. On a
+    // 12^3 grid the whole mesh reaches the -[110] one (1.2e-6 Ha above, the charge the same to
+    // 4e-5), so the comparison is made on 16^3, where both runs reach the same state (2026-11-26).
     let ni = fm_nickel_cell("pbe", 16, ([2, 2, 2], false));
     let whole = build(&ctx, &ni.lattice, &ni, Points::Whole);
     let reduced = build(&ctx, &ni.lattice, &ni, Points::Reduced { symmetry: true });
     assert!(!reduced.time_reversal && reduced.spinor);
     assert!(reduced.points.len() < whole.points.len());
-    let mut metal_opts = tight();
-    metal_opts.width = 0.1 / HARTREE_EV;
-    metal_opts.density_tolerance = 1e-9;
-    metal_opts.tolerance = 1e-11;
-    let rw = solve(&whole, &metal_opts);
-    let rr = solve(&reduced, &metal_opts);
+    let rw = solve(&whole, &metal());
+    let rr = solve(&reduced, &metal());
     let gap = (rw.free_energy - rr.free_energy).abs();
     let mag_gap = (rw.magnetization - rr.magnetization).abs();
     let mag_norm = rr.magnetization.abs();
+    let (miss, peak) = stress_miss(&reduced, &rr, &whole, &rw);
     println!(
-        "FM Ni PBE spinor: {} whole -> {} reduced pts, |dE|={gap:.2e} Ha, |M|={mag_norm:.4}, |dM|={mag_gap:.2e}",
+        "FM Ni PBE spinor: {} whole -> {} reduced pts, E(whole) - E(reduced) = {:.3e} Ha, \
+         M whole {:.8} reduced {:.8}, stress peak {peak:.3e} Ha, miss {miss:.2e} Ha ({:.1} s)",
         whole.points.len(),
         reduced.points.len(),
+        rw.free_energy - rr.free_energy,
+        rw.magnetization,
+        rr.magnetization,
+        started.elapsed().as_secs_f64(),
     );
     assert!(mag_norm > 0.1, "state must stay magnetic, got {mag_norm}");
-    assert!(gap < 5e-6, "energy gap {gap:e}");
-    assert!(mag_gap < 5e-4, "magnetization gap {mag_gap:e}");
+    assert!(gap < 1e-10, "energy gap {gap:e}");
+    assert!(mag_gap < 1e-5, "magnetization gap {mag_gap:e}");
+    assert!(peak > 1e-3, "stress must be non-trivial ({peak:e})");
+    assert!(miss < 1e-9, "stress miss {miss:e}");
+}
 
-    let sw = stress(&whole, &rw).expect("whole magnetic spinor stress");
-    let sr = stress(&reduced, &rr).expect("reduced magnetic spinor stress");
-    let stress_miss = (0..3)
-        .flat_map(|i| (0..3).map(move |j| (sr.gradient[i][j] - sw.gradient[i][j]).abs()))
-        .fold(0f64, f64::max);
-    let stress_peak = sw
-        .gradient
-        .iter()
-        .flatten()
-        .fold(0f64, |m, x| m.max(x.abs()));
-    println!(
-        "FM Ni PBE spinor stress peak {stress_peak:.3e} Ha, diff vs whole: {stress_miss:.2e} Ha"
-    );
+#[test]
+fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
+    let started = Instant::now();
+    let ctx = context();
+    let co = fm_hcp_cobalt_cell([10, 10, 16], ([3, 3, 2], true));
+    let whole = build(&ctx, &co.lattice, &co, Points::Whole);
+    let reduced = build(&ctx, &co.lattice, &co, Points::Reduced { symmetry: true });
+    assert!(!reduced.time_reversal && reduced.spinor);
+    assert!(reduced.points.len() < whole.points.len());
+    // The group keeps an operation that preserves c and moves half a cell along it (the 6_3 screw
+    // or the c glide), which no origin shift removes: nonsymmorphic.
+    let ops = reduced
+        .description
+        .as_ref()
+        .and_then(|d| d.operations.as_ref())
+        .expect("magnetic spinor carries setup operations");
+    let screw = ops.rotations.iter().zip(&ops.translations).any(|(r, t)| {
+        r[8] == 1 && r != &[1, 0, 0, 0, 1, 0, 0, 0, 1] && (t[2].rem_euclid(1.) - 0.5).abs() < 1e-9
+    });
     assert!(
-        stress_peak > 1e-3,
-        "stress must be non-trivial ({stress_peak:e})"
+        screw,
+        "hcp keeps a screw or glide with a half translation along c"
     );
-    assert!(stress_miss < 5e-6, "stress miss {stress_miss:e}");
+    let rw = solve(&whole, &metal());
+    let rr = solve(&reduced, &metal());
+    let gap = (rw.free_energy - rr.free_energy).abs();
+    let mag_gap = (rw.magnetization - rr.magnetization).abs();
+    let fw = forces(&whole, &rw).expect("whole forces");
+    let fr = forces(&reduced, &rr).expect("reduced magnetic spinor forces");
+    let force_miss = worst(&fw, &fr);
+    let (miss, peak) = stress_miss(&reduced, &rr, &whole, &rw);
+    println!(
+        "FM hcp Co PBE spinor: {} -> {} pts, {} operations, |dE|={gap:.2e} Ha, |M|={:.4}, \
+         |dM|={mag_gap:.2e}, force miss {force_miss:.2e}, stress peak {peak:.3e}, miss {miss:.2e} \
+         ({:.1} s)",
+        whole.points.len(),
+        reduced.points.len(),
+        ops.rotations.len(),
+        rr.magnetization.abs(),
+        started.elapsed().as_secs_f64(),
+    );
+    assert!(rr.magnetization.abs() > 0.5, "Co must stay magnetic");
+    assert!(gap < 1e-10, "energy gap {gap:e}");
+    assert!(mag_gap < 1e-5, "magnetization gap {mag_gap:e}");
+    assert!(force_miss < 1e-9, "force miss {force_miss:e}");
+    assert!(peak > 1e-3, "stress must be non-trivial ({peak:e})");
+    assert!(miss < 1e-9, "stress miss {miss:e}");
+}
 
-    // 2) Hybrid HSE06 magnetic spinor star reduction (displaced FeSi, 8 -> 1 pts via 4m'm'):
+#[test]
+fn magnetic_spinor_reduced_mesh_hybrid() {
+    let ctx = context();
+    let metal_opts = metal();
+    // Hybrid HSE06 magnetic spinor star reduction (displaced FeSi, 8 -> 1 pts via 4m'm'):
     let fesi_hse = displaced_fm_fesi_cell("hse06", 12, ([2, 2, 2], false));
     let hse_whole = build(&ctx, &fesi_hse.lattice, &fesi_hse, Points::Whole);
     let hse_red = build(
@@ -273,8 +369,9 @@ fn magnetic_spinor_reduced_mesh_matches_whole_mesh_for_semilocal_and_hybrid() {
 
 #[test]
 fn magnetic_spinor_reduced_mesh_forces_match_whole_mesh() {
+    let started = Instant::now();
     let ctx = context();
-    let cell = displaced_fm_fesi_cell("pbe", 14, ([2, 2, 2], true));
+    let cell = displaced_fm_fesi_cell("pbe", 10, ([2, 2, 2], true));
     let whole = build(&ctx, &cell.lattice, &cell, Points::Whole);
     let reduced = build(
         &ctx,
@@ -284,24 +381,23 @@ fn magnetic_spinor_reduced_mesh_forces_match_whole_mesh() {
     );
     assert!(!reduced.time_reversal && reduced.spinor);
     assert!(reduced.points.len() < whole.points.len());
-    let mut opts = tight();
-    opts.width = 0.1 / HARTREE_EV;
-    opts.density_tolerance = 1e-8;
-    opts.tolerance = 1e-10;
-    let rw = solve(&whole, &opts);
-    let rr = solve(&reduced, &opts);
-    assert!(rr.magnetization.abs() > 0.5, "FeSi must stay magnetic");
+    let rw = solve(&whole, &metal());
+    let rr = solve(&reduced, &metal());
+    let gap = (rw.free_energy - rr.free_energy).abs();
     let fw = forces(&whole, &rw).expect("whole forces");
     let fr = forces(&reduced, &rr).expect("reduced magnetic spinor forces");
     let miss = worst(&fw, &fr);
     let peak = fw.iter().flatten().fold(0f64, |m, x| m.max(x.abs()));
     println!(
-        "displaced FM FeSi spinor: {} -> {} pts, |M|={:.4}, |dE|={:.2e}, peak force {peak:.3e}, force diff {miss:.2e}",
+        "displaced FM FeSi spinor: {} -> {} pts, |M|={:.4}, |dE|={gap:.2e}, peak force \
+         {peak:.3e}, force miss {miss:.2e} ({:.1} s)",
         whole.points.len(),
         reduced.points.len(),
         rr.magnetization.abs(),
-        (rw.free_energy - rr.free_energy).abs(),
+        started.elapsed().as_secs_f64(),
     );
+    assert!(rr.magnetization.abs() > 0.5, "FeSi must stay magnetic");
+    assert!(gap < 1e-10, "energy gap {gap:e}");
     assert!(peak > 1e-3, "force must be non-trivial ({peak:e})");
-    assert!(miss < 1e-5, "force miss {miss:e}");
+    assert!(miss < 1e-9, "force miss {miss:e}");
 }

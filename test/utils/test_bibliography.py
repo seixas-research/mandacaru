@@ -208,7 +208,8 @@ class TestEveryRegisteredChoiceIsCitable:
             assert set(_XC_KEYS[name]) <= set(citation_keys(xc=name)), name
 
     def test_every_smearing_and_eigensolver_and_exchange_treatment(self):
-        from mandacaru.calculation import _EXXDIV_TREATMENTS
+        # The divergence treatments are the engine's (`request::EXCHANGE_DIVERGENCE`).
+        from mandacaru._native import EXCHANGE_DIVERGENCE as _EXXDIV_TREATMENTS
         assert set(_SMEARING_KEYS) == {"fermi-dirac", "gaussian",
                                        "methfessel-paxton"}
         assert set(_EIGENSOLVER_KEYS) == {"direct", "davidson", "rmm-diis",

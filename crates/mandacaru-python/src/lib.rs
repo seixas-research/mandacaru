@@ -55,10 +55,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("BOHR_TO_ANGSTROM", mandacaru_math::units::BOHR_TO_ANGSTROM)?;
     m.add("HARTREE_TO_EV", mandacaru_math::units::HARTREE_TO_EV)?;
     m.add("ANGSTROM_TO_BOHR", mandacaru_math::units::ANGSTROM_TO_BOHR)?;
-    m.add(
-        "PERIODIC_FORCE_STEP",
-        mandacaru_quantum::periodic_response::FORCE_STEP,
-    )?;
     m.add("EV_TO_HARTREE", mandacaru_math::units::EV_TO_HARTREE)?;
     m.add(
         "DEFAULT_CHOLESKY_TOLERANCE_EV",
@@ -130,6 +126,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mandacaru_engine::request::TWO_BODY_METHODS.to_vec(),
     )?;
     m.add("MAPPINGS", mandacaru_engine::request::MAPPINGS.to_vec())?;
+    m.add(
+        "EXCHANGE_DIVERGENCE",
+        mandacaru_engine::request::EXCHANGE_DIVERGENCE.to_vec(),
+    )?;
     // The smallest settings a complex64 state resolves: one definition, in Rust.
     m.add(
         "FLOAT32_ENERGY_FLOOR_HA",
@@ -187,7 +187,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(derived::highest_occupied, m)?)?;
     m.add_function(wrap_pyfunction!(derived::energy_axis, m)?)?;
     m.add_function(wrap_pyfunction!(derived::column_groups, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::displaced, m)?)?;
     m.add_function(wrap_pyfunction!(derived::ratio, m)?)?;
     m.add_function(wrap_pyfunction!(derived::grid_cell, m)?)?;
     m.add_function(wrap_pyfunction!(derived::grid_coordinates, m)?)?;
@@ -221,7 +220,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantum::state_norm, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_inner, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::require_normalized_state, m)?)?;
-    m.add_function(wrap_pyfunction!(quantum::periodic_quantum_forces_fd, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        bloch::periodic_quantum_finite_difference_forces,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(bloch::supercell_integrals, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::paw_supercell_integrals, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_supercell, m)?)?;

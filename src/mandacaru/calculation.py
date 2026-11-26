@@ -1088,10 +1088,7 @@ class Mandacaru(ASEProperties, Calculator):
         excited_state=None,
     ):
         super().__init__()
-        # Every constructor option: the finite-difference forces of a crystal rebuild the same
-        # calculation at displaced geometries (integrations/bloch.py::finite_difference_forces).
         opts = {name: value for name, value in locals().items() if name not in ("self", "__class__")}
-        self._constructor_options = opts
         # The engine's request: the method resolved, the options it would ignore refused.
         import inspect
 
@@ -1830,8 +1827,9 @@ class Mandacaru(ASEProperties, Calculator):
                 format=self._hamiltonian_format,
             )
 
-    def _prepare_quantum_solver_options(self, reference, initial_parameters):
-        opts = dict(
+    def _quantum_solve_options(self):
+        """The ground-state solve as the native ``problem.solve`` takes it, nothing carried in."""
+        return dict(
             adapt=self.capabilities.solver == "adapt",
             trotter=self._trotter,
             quenching=self._quenching,
@@ -1849,8 +1847,10 @@ class Mandacaru(ASEProperties, Calculator):
                 if self._convergence.get("energy") is None
                 else _native.energy_to_hartree(float(self._convergence["energy"]), "eV")
             ),
-            initial_parameters=initial_parameters,
         )
+
+    def _prepare_quantum_solver_options(self, reference, initial_parameters):
+        opts = dict(self._quantum_solve_options(), initial_parameters=initial_parameters)
         from .integrations.transfer import prepare as prepare_transfer
 
         carried = prepare_transfer(self, reference)
@@ -2061,7 +2061,8 @@ class Mandacaru(ASEProperties, Calculator):
         electrostatics, image-summed basis, commensurate periodic grid); the energy is
         reported per primitive cell by ``run()``.
         """
-        from .integrations.bloch import check_geometry, kspace_model, paw_supercell_integrals
+        from .integrations.bloch import (
+            check_geometry, hao_supercell_options, kspace_model, paw_supercell_integrals)
 
         size = check_geometry(self, geometry)
         from .structure import Geometry
@@ -2080,12 +2081,7 @@ class Mandacaru(ASEProperties, Calculator):
         with self._stage("integration: periodic supercell integrals"):
             self.integrals = paw_supercell_integrals(self, geometry, size) if (
                 self._basis_spec is None) else _native.supercell_integrals(
-                self.context, geometry.native(), list(size),
-                basis_spec=json.dumps(self._basis_spec),
-                spacing_bohr=_native.length_to_bohr(float(self._grid_spacing), "angstrom"),
-                cholesky_tolerance=self._cholesky_tolerance,
-                precision=self._precision,
-            )
+                self.context, geometry.native(), list(size), **hao_supercell_options(self))
         self.n_supercells = int(_native.bloch_supercell(self.integrals)["n_cells"])
 
         particles = self.integrals.particles(
@@ -2370,10 +2366,10 @@ class Mandacaru(ASEProperties, Calculator):
                         self.results["forces"] = result.forces()
                     write_forces(self, result, geometry, internal=False, translated=False)
                 elif periodic_geometry and self.capabilities.quantum and self._basis_spec is not None:
-                    from .integrations.bloch import finite_difference_forces  # HAO (owner Q2)
+                    from .integrations.bloch import hao_forces  # owner Q2: finite differences
 
                     with self._stage("nuclear gradient (forces)"):
-                        self.results["forces"] = finite_difference_forces(self, geometry, result)
+                        self.results["forces"] = hao_forces(self, geometry, result)
                 else:
                     project = self._project_translation is not False and len(geometry.numbers) > 1 and not periodic_geometry
                     internal = project and self.capabilities.quantum and self._basis_spec is None

@@ -12,6 +12,7 @@ across and wraps the results; it computes nothing.
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 
@@ -87,8 +88,40 @@ def paw_supercell_integrals(calculation, geometry, size):
         size), cholesky_tolerance=tolerance)
 
 
-#: Central-difference step of the crystal forces, Bohr: the engine's.
-FORCE_STEP = _native.PERIODIC_FORCE_STEP
+def hao_supercell_options(calculation):
+    """The supercell Hamiltonian's options on the hydrogen-like (HAO) basis."""
+    return dict(basis_spec=json.dumps(calculation._basis_spec), precision=calculation._precision,
+                spacing_bohr=_native.length_to_bohr(float(calculation._grid_spacing), "angstrom"),
+                cholesky_tolerance=calculation._cholesky_tolerance)
+
+
+def hao_forces(calculation, geometry, result):
+    """The crystal force (eV/A) of a quantum method on the HAO supercell (owner Q2): the engine
+    reruns the calculation at the 6N displaced geometries from one request
+    (``session::periodic_quantum``) and takes the central difference of the energies per cell;
+    this hands it the options of each stage.
+
+    An active space that splits an exactly degenerate orbital group is refused before any
+    displaced run: no deterministic frame covers a periodic grid, so every displaced calculation
+    keeps whichever members its eigensolver returned, and the differences are not a derivative
+    (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair, 2026-11-12: net force 0.016 eV/A,
+    components changing with the step, nonzero forces across a mirror plane).
+    """
+    result._reference.require_unsplit(result.hamiltonian, "the crystal force of a quantum method")
+    active = calculation._active_spec
+    raw = _native.periodic_quantum_finite_difference_forces(
+        calculation.context, geometry.native(), [float(m) for m in geometry.magnetic_moments],
+        _native.Request.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]),
+        method=calculation.method, **hao_supercell_options(calculation),
+        charge=calculation._charge, n_electrons=calculation._n_electrons,
+        crystal_orbitals=calculation._crystal_orbitals, active_space=None if active is None else json.dumps(active),
+        representation=calculation._two_body_representation, truncation=calculation._two_body_truncation_ha,
+        scf_options=calculation._scf_options, problem_options=calculation._quantum_problem_kwargs(),
+        hva=calculation._hva, solve_options=calculation._quantum_solve_options())
+    for note in raw["warnings"]:
+        warnings.warn(note, RuntimeWarning, stacklevel=3)
+    result.force_details = {"scheme": raw["scheme"], "step_bohr": raw["step_bohr"]}
+    return _native.to_user_units(np.ascontiguousarray(raw["forces_ha_per_bohr"], dtype=float), "force")
 
 
 def check_derivatives(calculation, properties):
@@ -96,10 +129,15 @@ def check_derivatives(calculation, properties):
 
     On a PAW-LCAO supercell the forces are analytic (Bloch-VQE stage 6a, the Rust gradient of the
     energy per cell). On the HAO basis they are central finite differences of the supercell energy
-    per cell (owner Q2 keeps that route). The HAO energy is exactly
+    per cell (owner Q2 keeps that route), run by the engine from one request
+    (``session::periodic_quantum``); an architecture search is refused there, since its displaced
+    runs would be separate searches. The HAO energy is exactly
     invariant under a rigid translation of the crystal (band-limited orbitals and a G-space ion
     potential, ``molecular::periodic``: 1e-12 eV per cell), so the forces sum to zero, and a
-    displacement only changes phases, so the energy is smooth in the positions. Stress is refused:
+    displacement only changes phases, so the energy is smooth in the positions. The error of the
+    force is the grid convergence of the band-limited basis (H2 chain, bond derivative: -5.155,
+    -5.033, -5.321, -5.153, -5.036, -5.056 eV/A at grid_spacing 0.25, 0.2, 0.15, 0.125, 0.1,
+    0.075), not the step (-5.03257, -5.03272, -5.03333 eV/A at 1, 2, 4 mA). Stress is refused:
     a strain moves the grid's wavevectors against the band limit, and the set of plane waves kept
     changes discontinuously (jumps of 6 to 30 meV per cell in the second difference of E under a
     1 percent uniaxial strain, H2 chain at grid_spacing 0.2 and 0.25, 2026-11-10). On a PAW-LCAO
@@ -117,62 +155,10 @@ def check_derivatives(calculation, properties):
             raise NotImplementedError(
                 "crystal forces need the state vector (HAO differences its energies, PAW-LCAO "
                 "differentiates it); a circuit run (shots, a device, execute_circuits) has none")
-        if calculation._basis_spec is not None and calculation.capabilities.solver == "search" and calculation._constructor_options.get("seed") is None:
-            raise ValueError(
-                "crystal forces of an architecture search difference energies of separate "
-                "searches: pass seed= so every displaced search runs the same chain"
-            )
-
-
-def _displaced_copy(calculation):
-    """The same calculation for a displaced geometry, without logs, checkpoints or caches."""
-    from ..calculation import Mandacaru
-
-    options = dict(calculation._constructor_options)
-    options.update(atoms=None, trace=False, txt=None, checkpoint=None, resume=None,
-                   save_hamiltonian=None, save_crystal=None, record=None)
-    if not isinstance(options["resources"], (dict, type(None))):
-        options["resources"] = None
-    return Mandacaru(**options)
-
-
-def finite_difference_forces(calculation, geometry, result):
-    """Central-difference forces (eV/A) on the atoms of the primitive cell.
-
-    Displacing a primitive atom moves every image of it, so the derivative of the energy per cell
-    is the force on that atom. Each displaced energy is a full calculation with the same options.
-    The error is the grid convergence of the band-limited basis (H2 chain, bond derivative:
-    -5.155, -5.033, -5.321, -5.153, -5.036, -5.056 eV/A at grid_spacing 0.25, 0.2, 0.15, 0.125,
-    0.1, 0.075), not the step (-5.03257, -5.03272, -5.03333 eV/A at 1, 2, 4 mA).
-
-    An active space that splits an exactly degenerate orbital group is refused before any
-    displaced run: no deterministic frame covers a periodic grid, so every displaced
-    calculation keeps whichever members its eigensolver returned, and the differences are not a
-    derivative (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair, 2026-11-12: net force
-    0.016 eV/A, components changing with the step, nonzero forces across a mirror plane).
-    """
-    import itertools
-
-    from ..structure import geometry_value
-    from .ase import atoms_from_geometry
-
-    result._reference.require_unsplit(result.hamiltonian, "the crystal force of a quantum method")
-
-    atoms = atoms_from_geometry(geometry)
-    step = _native.to_user_units(float(FORCE_STEP), "length")
-    energies = {}
-    for index, axis, sign in itertools.product(range(len(atoms)), range(3), (1.0, -1.0)):
-        moved = atoms.copy()
-        moved.positions = _native.displaced(
-            np.ascontiguousarray(atoms.positions, dtype=float), index, axis, sign, step)
-        copy = _displaced_copy(calculation)
-        copy.run(geometry_value(moved))
-        energies[index, axis, sign] = _native.energy_to_hartree(float(copy.results["energy"]), "eV")
-    plus = [[energies[i, a, 1.0] for a in range(3)] for i in range(len(atoms))]
-    minus = [[energies[i, a, -1.0] for a in range(3)] for i in range(len(atoms))]
-    raw = _native.periodic_quantum_forces_fd(plus, minus, FORCE_STEP)
-    result.force_details = {"scheme": raw["scheme"], "step_bohr": FORCE_STEP}
-    return _native.to_user_units(np.ascontiguousarray(raw["forces"], dtype=float), "force")
+        if calculation._basis_spec is not None:
+            supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model),
+                        ("load_hamiltonian", calculation._load_hamiltonian))
+            calculation._request.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
 
 
 def supercell(calculation):
@@ -208,8 +194,6 @@ def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, kryl
                       path=None, irreducible=False, symprec=1e-5, root=0):
     """The Lehmann spectral function of the correlated supercell state at mesh k-points,
     or along a band path (``path``): the mesh points on it, in path order."""
-    import warnings
-
     from ..analysis.bloch import SpectralFunction
     from ..analysis.kspace import KPath
     from . import kspace

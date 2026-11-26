@@ -478,7 +478,7 @@ impl PyContext {
                     &self.inner,
                     encoding,
                     operator,
-                    quantum::space(register_free, sector),
+                    mandacaru_quantum::Space::of(register_free, sector),
                     false,
                     include_singles,
                 )?

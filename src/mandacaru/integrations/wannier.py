@@ -6,68 +6,36 @@ import warnings
 
 import numpy as np
 from .. import _native
-from ..units import from_hartree, to_angstrom, to_bohr, to_hartree
+from ..units import from_hartree, to_angstrom, to_hartree
 
 
-def _atoms_for_wannier(calculation):
-    if calculation.atoms is not None:
-        return calculation.atoms
+def _structure(calculation):
+    """The atoms a named ``guess=`` reads (Angstrom): the calculation's, or a loaded crystal's own
+    (its description holds the atoms; its grid spans the cell)."""
+    atoms = calculation.atoms
+    if atoms is not None:
+        return dict(symbols=atoms.get_chemical_symbols(), positions=atoms.positions.tolist(),
+                    cell=atoms.cell.array.tolist(), pbc=[bool(p) for p in atoms.pbc])
     if calculation._load_crystal is None:
         raise RuntimeError("periodic Wannier guesses by symbol/bonds require ASE Atoms")
-    from pathlib import Path
-    from ase import Atoms
-
-    payload = json.loads(Path(calculation._load_crystal).read_text(encoding="utf-8"))
-    grid = payload["grid"]
-    sites = payload.get("sites")
-    if not sites or "centers" not in sites or "datasets" not in sites:
+    problem = getattr(calculation, "periodic_problem", None) or calculation.context.load_crystal(
+        str(calculation._load_crystal))
+    if problem.atoms is None:
         raise RuntimeError("loaded crystal snapshot lacks 'sites' geometry for Wannier guesses")
-    # The cell the snapshot's grid spans, from the engine (`SpatialGrid::cell_vectors`).
-    spanned = _native.SpatialGrid(grid["shape"], [0.0, 0.0, 0.0],
-                                  np.asarray(grid["step"], dtype=float).reshape(3, 3),
-                                  periodic=True).cell_bohr
-    cell_ang = np.asarray(to_angstrom(spanned), dtype=float)
-    positions_ang = np.asarray(to_angstrom(np.asarray(sites["centers"], dtype=float)), dtype=float)
-    symbols = [entry.get("symbol") or Path(entry["file"]).stem for entry in sites["datasets"]]
-    return Atoms(symbols=symbols, positions=positions_ang, cell=cell_ang, pbc=True)
+    symbols, centers = problem.atoms
+    return dict(symbols=symbols, positions=to_angstrom(centers).tolist(),
+                cell=to_angstrom(problem.grid.cell_bohr).tolist(), pbc=[True] * 3)
 
 
-def _trials(guess, calculation):
-    if isinstance(guess, str) and guess in ("bonds", "sp3"):
-        atoms = _atoms_for_wannier(calculation)
-        centers = to_bohr(atoms.positions)
-        # The neighbors within 6 Angstrom of every atom, periodic images included, are the engine's.
-        neighbors = _native.neighbor_vectors(
-            np.ascontiguousarray(atoms.cell.array, dtype=float), [bool(p) for p in atoms.pbc],
-            np.ascontiguousarray(atoms.positions, dtype=float), 6.0)
-        key = "neighbors" if guess == "sp3" else "bond_neighbors"
-        return [
-            dict(center=center.tolist(), label=f"{atom.symbol}{i}",
-                 **{key: to_bohr(neighbors[i]).tolist()})
-            for i, (atom, center) in enumerate(zip(atoms, centers))
-        ]
-    if isinstance(guess, dict):
-        atoms = _atoms_for_wannier(calculation)
-        centers = to_bohr(atoms.positions)
-        records = []
-        for selector, names in guess.items():
-            names = [names] if isinstance(names, str) else list(names)
-            sites = (
-                [i for i, atom in enumerate(atoms) if atom.symbol == selector]
-                if isinstance(selector, str) else [int(selector)]
-            )
-            if not sites:
-                raise ValueError(f"the Wannier guess names no atoms for {selector!r}")
-            for site in sites:
-                for name in names:
-                    records.append(dict(center=centers[site].tolist(), orbital=name,
-                                        label=f"{atoms[site].symbol}{site}"))
-        return records
-    centers = np.asarray(guess, dtype=float)
-    if centers.ndim != 2 or centers.shape[1] != 3:
-        raise ValueError("a Wannier guess names bonds, sp3, atomic orbitals or centers of shape (n,3)")
-    return [dict(center=to_bohr(center).tolist(), orbital="s",
-                 label=f"center{i}") for i, center in enumerate(centers)]
+def _guess(guess, calculation):
+    """``guess=`` as the engine resolves it (``wannier::setup::guess_trials``), with the atoms a
+    named guess reads (Angstrom)."""
+    if not isinstance(guess, (str, dict)):
+        return dict(guess=dict(centers=np.asarray(guess, dtype=float).tolist()))
+    named = guess if isinstance(guess, str) else dict(selectors=[
+        [k if isinstance(k, str) else int(k), v if isinstance(v, str) else list(v)]
+        for k, v in guess.items()])
+    return dict(guess=named, atoms=_structure(calculation))
 
 
 def _mesh_size(kpts, fallback):
@@ -87,7 +55,7 @@ def calculate(calculation, n_functions, *, guess, windows, bands, kpts,
     if calculation.result is None or calculation.result.periodic is None:
         raise RuntimeError("run periodic DFT before constructing Wannier functions")
     spec = dict(size=_mesh_size(kpts, calculation._kpts_spec), bands=bands,
-                n_functions=n_functions, trials=_trials(guess, calculation),
+                n_functions=n_functions, **_guess(guess, calculation),
                 localization=str(localization), populations=str(populations),
                 exponent=int(exponent))
     if windows is not None:

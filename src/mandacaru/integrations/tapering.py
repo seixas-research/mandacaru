@@ -1,8 +1,10 @@
-"""Z2 tapering as an option: its validation and its line of the run log.
+"""Z2 tapering as an option: its validation.
 
 The symmetries, the Clifford, the sector and the dropped pool generators are
-all found and applied in Rust (``QuantumProblem`` built with ``taper=True``);
-this module only decides which combinations of options the calculator accepts.
+all found and applied in Rust (``QuantumProblem`` built with ``taper=True``),
+and the run log's ``Z2 tapering`` line is written there too
+(``run_log_electrons``); this module only decides which combinations of options
+the calculator accepts.
 """
 
 
@@ -38,22 +40,3 @@ def validate(taper, *, sector, hva, transfer, save_hamiltonian):
             "written beside the untapered mapping and could not be loaded back"
         )
     return True
-
-
-def text(driver, problem):
-    """The ``Z2 tapering`` line of the ``[ELECTRONS]`` block.
-
-    ``problem.taper`` (Rust) owns what was removed; the register width after it
-    is the block's ``qubits`` line and is not restated here.
-    """
-    if not driver._taper:
-        return "none"
-    found = problem.taper
-    if found is None:
-        return "none found (no Z2 symmetry beyond the identity)"
-    signs = " ".join("+" if sign > 0 else "-" for sign in found["signs"])
-    line = (f"{found['removed']} qubit(s) removed from a {found['qubits_before']}-qubit "
-            f"register, sector signs ({signs})")
-    if found["dropped"]:
-        line += f"; {len(found['dropped'])} pool generator(s) dropped as symmetry-changing"
-    return line

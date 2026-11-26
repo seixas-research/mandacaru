@@ -216,13 +216,7 @@ impl PySpatialGrid {
         self.inner.spacings()
     }
     fn is_orthogonal(&self) -> bool {
-        let s = self.inner.step;
-        s[(0, 1)].abs() < 1e-12
-            && s[(0, 2)].abs() < 1e-12
-            && s[(1, 0)].abs() < 1e-12
-            && s[(1, 2)].abs() < 1e-12
-            && s[(2, 0)].abs() < 1e-12
-            && s[(2, 1)].abs() < 1e-12
+        self.inner.is_orthogonal()
     }
     fn is_orthorhombic(&self) -> bool {
         self.is_orthogonal()

@@ -9,6 +9,7 @@ use mandacaru_core::persistence::ModelDocument;
 use mandacaru_math::{Context, C64};
 use mandacaru_models::spin::SpinRep;
 use mandacaru_molecular::{transform::Model, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_quantum::model::{Measurement, ProblemOptions};
 use mandacaru_quantum::ModelProblem;
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
@@ -1557,69 +1558,30 @@ impl PyModel {
         measurement: &str,
         bloch_momentum: Option<([usize; 3], Vec<[i64; 3]>)>,
     ) -> PyResult<PyQuantumProblem> {
-        let factorized = match measurement {
-            "qwc" => false,
-            "double-factorized" => true,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown measurement scheme {other:?}; choose 'qwc' or 'double-factorized'"
-                )))
-            }
-        };
-        if sparse && dense {
-            return Err(PyValueError::new_err(
-                "choose either dense or sparse storage",
-            ));
-        }
-        if register_free && (sparse || dense) {
-            return Err(PyValueError::new_err(
-                "a dense or sparse Hamiltonian matrix needs a state-vector register; a register-free (shot-based) problem builds none",
-            ));
-        }
+        let measurement = Measurement::parse(measurement).map_err(error)?;
         let precision = super::quantum::parse_precision(precision)?;
-        let mut inner = py
+        let inner = py
             .detach(|| {
-                self.inner().problem_in(
-                    &self.context,
-                    mapping,
-                    super::quantum::space(register_free, sector),
+                let options = ProblemOptions {
+                    mapping: mapping.to_string(),
+                    sector,
                     dense,
                     include_singles,
-                )
-            })
-            .map_err(error)?
-            .with_precision(precision);
-        // The model's own pool (the collinear fermionic one, or the spinor model's spin-orbit one)
-        // stays as built; any other name replaces it, and a spinor model refuses the names that
-        // keep the spin of an excitation.
-        if pool != inner.pool_name {
-            py.detach(|| inner.use_pool(pool, include_singles))
-                .map_err(error)?;
-        }
-        if factorized {
-            py.detach(|| {
-                let plan = self.inner().factorized_measurement(&self.context)?;
-                inner.factorize(plan)
+                    sparse,
+                    pool: pool.to_string(),
+                    precision,
+                    taper,
+                    register_free,
+                    measurement,
+                    bloch_momentum: bloch_momentum
+                        .map(|(mesh, orbital_k)| {
+                            mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)
+                        })
+                        .transpose()?,
+                };
+                self.inner().problem_with(&self.context, &options)
             })
             .map_err(error)?;
-        }
-        if let Some((mesh, orbital_k)) = bloch_momentum {
-            py.detach(|| {
-                let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
-                inner = inner.with_crystal_symmetry(
-                    Some(&momentum),
-                    self.inner().crystal_point_symmetry.as_ref(),
-                )?;
-                Ok::<_, mandacaru_math::Error>(())
-            })
-            .map_err(error)?;
-        }
-        if taper {
-            py.detach(|| inner.taper()).map_err(error)?;
-        }
-        if sparse {
-            super::quantum::attach_sparse(py, &mut inner)?;
-        }
         Ok(PyQuantumProblem { inner })
     }
     #[pyo3(signature=(mapping="jordan_wigner"))]

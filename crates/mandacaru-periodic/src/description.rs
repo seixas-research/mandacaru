@@ -510,6 +510,22 @@ impl Description {
         })
     }
 
+    /// Each atom's element and center (Bohr): the element is the stem of its dataset file (a
+    /// library file is named for its element, `Si.parquet`).
+    pub fn atoms(&self) -> Vec<(String, [f64; 3])> {
+        self.datasets
+            .iter()
+            .zip(&self.centers)
+            .map(|((file, _), center)| {
+                let stem = std::path::Path::new(file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (stem, *center)
+            })
+            .collect()
+    }
+
     /// The `setup` and `sites` blocks of a snapshot: the exact inverse of [`Description::parse`].
     pub fn blocks(&self) -> (Value, Value) {
         let tables: Vec<Value> = self

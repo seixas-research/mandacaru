@@ -100,7 +100,7 @@ it raises `NotImplementedError` when the model drops pairs, and under
 `crystal_orbitals="k-space"` at every truncation: the supercell's factors have
 no derivative, [the forces guide](#forces-factorized)). On an HAO or Gaussian basis it is a
 central finite difference of the energy per cell (a 1e-3 Bohr step; each displaced energy is a
-full calculation with the same options), which the rest of this paragraph and the next describe;
+full calculation with the same options, run by the engine), which the rest of this paragraph and the next describe;
 the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on either basis,
 because both need the state vector. Displacing a primitive atom moves all its images, so the
 derivative of the energy per cell is the force on that atom. The energy is translation
@@ -108,8 +108,10 @@ invariant, so the forces sum to zero (1e-10 eV/A on the H2 chain), and smooth in
 (the bond derivative is -5.03257, -5.03272 and -5.03333 eV/A at steps of 1, 2 and 4 mA). Their error is the grid convergence of the band-limited
 basis: the bond derivative of the H2 chain is -5.155, -5.033, -5.321, -5.153, -5.036 and
 -5.056 eV/A at `grid_spacing` 0.25, 0.2, 0.15, 0.125, 0.1 and 0.075 A, so a force is good to
-about 0.3 eV/A at 0.25 A and to about 0.02 eV/A below 0.1 A. On the finite-difference route
-`vasqa` and `valsqa` need `seed=` (each displaced energy is a new search).
+about 0.3 eV/A at 0.25 A and to about 0.02 eV/A below 0.1 A. The finite-difference route
+refuses `vasqa`, `valsqa` and their subspace forms with `NotImplementedError` (each displaced
+energy would be a separate search, so the difference is not a derivative), and a Hamiltonian
+supplied by `hamiltonian=`, `load_hamiltonian=` or `native_model=` (no displacement moves it).
 
 **A finite-difference force with an active space that splits a degenerate orbital group is
 refused.** Translation symmetry makes exactly degenerate orbitals generic on a supercell (the

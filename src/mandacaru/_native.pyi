@@ -1,12 +1,11 @@
 from typing import Any, Callable, NotRequired, Sequence, TypedDict
+import os
 import numpy as np
 from numpy.typing import NDArray
 
 BOHR_TO_ANGSTROM: float
 HARTREE_TO_EV: float
 ANGSTROM_TO_BOHR: float
-PERIODIC_FORCE_STEP: float
-"""The central-difference step (Bohr) of a crystal force by finite differences (``quantum::periodic_response::FORCE_STEP``)."""
 EV_TO_HARTREE: float
 DEFAULT_CHOLESKY_TOLERANCE_EV: float
 DEFAULT_ENERGY_SHIFT: float
@@ -42,6 +41,8 @@ class Request:
     @staticmethod
     def refuse_divergence_without_hybrid(treatment: str, functional: str, periodic: bool) -> None: ...
     def unavailable_levels(self, kpts: int, bands: int, xc: str | None) -> None: ...
+    def refuse_finite_difference_forces(self, supplied: Sequence[str]) -> None:
+        """Raises, before any run, when the crystal force of the HAO supercell (central differences of full calculations) cannot be taken: an architecture search, or a Hamiltonian supplied by an option named in ``supplied`` (``hamiltonian``, ``load_hamiltonian``, ``native_model``), is refused by name (``engine::session::periodic_quantum::refuse_finite_difference``)."""
     @staticmethod
     def kpts(kpts: object) -> dict[str, Any]: ...
     @staticmethod
@@ -239,6 +240,7 @@ OPERATOR_POOLS: list[str]
 ANSATZ_NAMES: list[str]
 TWO_BODY_METHODS: list[str]
 MAPPINGS: list[str]
+EXCHANGE_DIVERGENCE: list[str]
 #: Smallest energy tolerance (Ha) and ADAPT gradient threshold (Ha/rad) a float32 state resolves.
 FLOAT32_ENERGY_FLOOR_HA: float
 FLOAT32_GRADIENT_FLOOR: float
@@ -352,8 +354,6 @@ def energy_axis(levels_ha: NDArray[np.float64], npoints: int, margin: float, sca
     """``npoints`` energies (eV) evenly over the levels (Hartree) widened by ``scale * margin`` eV per side (``derived::energy_axis``)."""
 def column_groups(values: NDArray[np.float64], labels: Sequence[str]) -> tuple[list[str], list[NDArray[np.float64]]]:
     """``(labels, sums)``: the columns of ``(rows, labels)`` values summed per label, in first-occurrence order (``derived::column_groups``)."""
-def displaced(positions: NDArray[np.float64], index: int, axis: int, sign: float, step: float) -> NDArray[np.float64]:
-    """``positions`` with atom ``index`` moved by ``sign * step`` along ``axis`` (``derived::displaced``)."""
 def ratio(a: float, b: float) -> float:
     """``a / b``; a zero divisor raises (``derived::ratio``)."""
 def grid_cell(step: Sequence[Sequence[float]], shape: Sequence[int]) -> tuple[float, NDArray[np.float64], float]:
@@ -388,8 +388,8 @@ def dipole_one_body(position_integrals: NDArray[np.complex128], field: Sequence[
     """``(h, constant)`` of ``V = -E . mu``: ``h_pq = E . <p|r|q>`` (alpha and beta blocks with ``spatial_orbitals``) and ``-E . mu_nuc``; non-Hermitian or non-finite integrals raise (``fermion_terms::dipole_one_body``)."""
 def state_inner(a: NDArray[np.complex64] | NDArray[np.complex128], b: NDArray[np.complex64] | NDArray[np.complex128]) -> tuple[float, float]: ...
 def require_normalized_state(state: NDArray[np.complex64] | NDArray[np.complex128]) -> None: ...
-def periodic_quantum_forces_fd(energies_plus: Sequence[Sequence[float]], energies_minus: Sequence[Sequence[float]], h: float) -> dict[str, Any]:
-    """Central differences ``-(E+ - E-) / (2 h)`` per atom and axis: ``{"forces": (n, 3), "scheme"}`` (Hartree, Bohr)."""
+def periodic_quantum_finite_difference_forces(context: Context, geometry: Geometry, magnetic_moments: Sequence[float], mesh: Sequence[int], *, method: str, basis_spec: str, spacing_bohr: float, cholesky_tolerance: float | None, precision: str, charge: int, n_electrons: int | None, crystal_orbitals: str, active_space: str | None, representation: str, truncation: float | None, scf_options: dict[str, Any], problem_options: dict[str, Any], hva: dict[str, Any] | None, solve_options: dict[str, Any]) -> dict[str, Any]:
+    """The central-difference crystal force of a quantum method on the HAO supercell, run by the engine from one request (``engine::session::periodic_quantum``): each primitive atom moves by plus and minus the engine's step along each axis, and each displaced energy per cell is a full calculation (supercell integrals, Hartree-Fock reference, model, problem, ansatz, solve) with the calculator's options; ``scf_options``, ``problem_options``, ``hva`` and ``solve_options`` are the dictionaries the calculator passes to those stages. An architecture search, a shot-based problem, an executor, a resume, a checkpoint, carried parameters and an excited state are refused by name. Returns ``{"energies_plus_ha", "energies_minus_ha"}`` (``(N, 3)``, Hartree per cell), ``"forces_ha_per_bohr"`` (``(N, 3)``), ``"scheme"``, ``"step_bohr"`` and ``"warnings"`` (what the displaced solves reported that a calculation warns about, each naming its displacement)."""
 def supercell_integrals(context: Context, primitive: Geometry, mesh: Sequence[int], *, basis_spec: str, spacing_bohr: float, cholesky_tolerance: float | None = None, precision: str = "float64") -> MolecularIntegrals:
     """The Born-von Karman supercell Hamiltonian of the Gamma-centered ``mesh`` of ``primitive``: commensurate periodic grid, image-summed orbitals, Ewald electrostatics, Madelung term."""
 def paw_supercell_integrals(context: Context, request_json: str, dataset_paths: Sequence[str], mesh: Sequence[int], *, cholesky_tolerance: float | None = None) -> MolecularIntegrals:
@@ -559,8 +559,89 @@ class SnapshotLineage(TypedDict):
     num_parameters: int
     status: str | None
 
-def problem_term_count(problem: QuantumProblem) -> int:
-    """Number of Pauli terms of the qubit Hamiltonian, without copying the terms."""
+class ScfRow(TypedDict, total=False):
+    iter: int
+    energy: float
+    dE: float | None
+    residual: float
+    moment: float
+
+# The run log's blocks (``mandacaru_engine::run_log``): each returns the block's keyed lines in
+# the order the log writes them, read from the native objects given and the validated options.
+def run_log_electrons(
+    problem: QuantumProblem | None,
+    raw: dict[str, Any],
+    periodic: PeriodicResult | None,
+    integrals: MolecularIntegrals | None,
+    *,
+    model: MolecularModel | None = None,
+    unit: str,
+    grid_spacing: float | None = None,
+    kinetic: str | None = None,
+    two_body: tuple[str, float | None] | None = None,
+    loaded_two_body: dict[str, Any] | None = None,
+    kpts: Sequence[int],
+    charge: int | None = None,
+    taper: bool,
+    mapping: str,
+) -> dict[str, str]:
+    """The ``[ELECTRONS]`` block: a crystal's (``periodic``, its result) grid, k mesh and electrons
+    per cell; otherwise the discretization (``integrals``, ``None`` without a geometry), the spin
+    state, the register of a quantum ``problem`` and the orbitals and electrons (``raw`` for a
+    classical run). ``two_body`` is the requested ``(representation, truncation_ev)`` of a run that
+    asked for ``two_body=``; ``loaded_two_body`` the record of a loaded Hamiltonian file."""
+def run_log_scf_setup(snapshot: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
+    """``[SCF SETUP]`` of a molecule: the SCF of ``snapshot`` (``functional``, ``method``) and what it
+    stops on, from the ``scf_options`` the user set over the engine's defaults."""
+def run_log_scf_rows(snapshot: dict[str, Any], unit: str) -> list[ScfRow]:
+    """The ``[SCF ITERATIONS]`` rows of ``snapshot["history"]`` in ``unit``."""
+def run_log_crystal_scf_setup(periodic: PeriodicResult) -> dict[str, str]:
+    """``[SCF SETUP]`` of a crystal: the options its SCF ran with, read from its result."""
+def run_log_crystal_scf_rows(periodic: PeriodicResult, unit: str) -> list[ScfRow]:
+    """A crystal's free-energy history in ``unit``, with the magnetization when spin-polarized."""
+def run_log_hubbard(raw: dict[str, Any], unit: str) -> dict[str, str]:
+    """The DFT+U lines of ``[SCF SUMMARY]`` (energy, and ``U``/``J``/``U_eff`` per element and
+    shell) from a result's record; empty without the correction."""
+def run_log_active_space(
+    model: MolecularModel, split: list[dict[str, Any]], method: str, orbitals: int
+) -> tuple[dict[str, str], dict[str, list[list[str]]]]:
+    """``[ACTIVE SPACE]``: its lines (with the warning of the degenerate groups in ``split``) and
+    the ``orbitals`` table of every source orbital's role."""
+def run_log_lineage(
+    resumed: SnapshotLineage | None,
+    path: str,
+    search: dict[str, Any] | None,
+    problem: QuantumProblem | None,
+    unit: str,
+) -> tuple[dict[str, str], float | None]:
+    """``(lineage lines, start energy)``: a resumed run's restore (its first ``dE`` measured from
+    the restored energy), or where a search with ``transfer=True`` started (``search``, its record)."""
+def run_log_optimizer_setup(
+    problem: QuantumProblem,
+    raw: dict[str, Any],
+    unit: str,
+    pool: str,
+    optimizer: dict[str, Any],
+    search: dict[str, Any] | None,
+    *,
+    method: str,
+    precision: str,
+    execute_circuits: bool,
+    record: str | os.PathLike[str] | None = None,
+    transfer: tuple[float, int | None] | None = None,
+    growth: tuple[bool, bool, bool],
+    shots: int,
+    sparse: bool,
+    sector: bool,
+    device: str | None = None,
+    provider: str | None = None,
+) -> dict[str, str]:
+    """The driver's ``[OPTIMIZATION SETUP]`` lines: pool, the float32 tolerance, the search controls
+    (``search``) or the growth (``growth = (quenching, tetris, prune)``), the state-vector backend
+    and the device lines."""
+def run_log_search_summary(raw: dict[str, Any], final_energy: float, unit: str) -> dict[str, str]:
+    """The lines a search adds to the summary: its final energy, acceptance per move, architectures
+    and replica exchanges."""
 def integrals_report(integrals: MolecularIntegrals) -> IntegralsReport:
     """How the two-body integrals are stored, without the matrices of ``snapshot``.
 
@@ -721,7 +802,8 @@ class QuantumProblem:
     def search(self, *, max_steps: int = 200, max_length: int = 20, move_weights: Sequence[float] = ..., temperatures: Sequence[float] = ..., length_penalty: float = 0., proposal_temperature: float = .1, proposal: str = "gradient", warm_start: bool = True, replace_start: str = "zero", screen_insertions: int = 0, record: bool = False, seed: int = 0, optimizer: str = "BFGS", max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, initial_indices: Sequence[int] | None = None, initial_parameters: Sequence[float] | None = None, proposal_model: str | None = None, transfer_steps: int | None = None, replicas: int = 1, replica_spacing: float = 2.0, carry_hessian: bool = False, memoize_warm: bool = False, early_reject: bool = False, strip_zero_operators: bool = False, seeded_temperatures: Sequence[float] | None = None, sparse_kernels: bool = True, screen_hamiltonian_terms: int | None = None, executor: object | None = None, shots: int = 0, resume_json: str | None = None) -> QuantumResult: ...
     def search_subspace(self, weights: Sequence[float], *, max_steps: int = 200, max_length: int = 20, move_weights: Sequence[float] = ..., temperatures: Sequence[float] = ..., length_penalty: float = 0., proposal_temperature: float = .1, proposal: str = "gradient", warm_start: bool = True, replace_start: str = "zero", screen_insertions: int = 0, record: bool = False, seed: int = 0, optimizer: str = "BFGS", max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, initial_indices: Sequence[int] | None = None, initial_parameters: Sequence[float] | None = None, proposal_model: str | None = None, transfer_steps: int | None = None, replicas: int = 1, replica_spacing: float = 2.0, carry_hessian: bool = False, memoize_warm: bool = True, early_reject: bool = False, strip_zero_operators: bool = False, seeded_temperatures: Sequence[float] | None = None, sparse_kernels: bool = True, screen_hamiltonian_terms: int | None = None, resume_json: str | None = None) -> dict: ...
     def sample_fidelities(self, indices: Sequence[int], *, pairs: int = 3000, seed: int = 0, product_form: bool = True) -> NDArray[np.float64]: ...
-    def hva(self, *, layers: int = 2, evolution: str = "exact", order: int = 2, steps: int = 1, seed_angle: float = 0.1) -> QuantumProblem: ...
+    def hva(self, *, layers: int | None = None, evolution: str | None = None, order: int | None = None, steps: int | None = None, seed_angle: float | None = None) -> QuantumProblem:
+        """The Hamiltonian-variational ansatz on this Hamiltonian (``QuantumProblem::with_hva``); an option left out takes the default of ``quantum::hva::HvaOptions`` (2 layers, exact evolution, order 2, 1 step, seed angle 0.1)."""
     @property
     def precision(self) -> str: ...
     @property
@@ -966,6 +1048,8 @@ class PeriodicProblem:
     @property
     def electrons(self) -> float: ...
     @property
+    def atoms(self) -> tuple[list[str], NDArray[np.float64]] | None: ...
+    @property
     def kpoints(self) -> list[list[float]] | None: ...
     @property
     def kpoints_fractional(self) -> list[list[float]] | None: ...
@@ -1142,26 +1226,23 @@ def crystal_symmetry(
 ) -> dict[str, Any]: ...
 
 def symmetry_log_fields(
-    positions: NDArray[np.float64],
-    numbers: NDArray[np.int64],
+    geometry: Geometry,
+    raw: dict[str, Any],
+    problem: QuantumProblem | None,
+    crystal: PeriodicProblem | None,
     *,
-    units: str = "Angstrom",
-    cell: NDArray[np.float64] | None = None,
-    pbc: Sequence[bool] | None = None,
+    method: str,
     moments: NDArray[np.float64] | None = None,
     moment_vectors: NDArray[np.float64] | None = None,
-    spins: int = 1,
-    num_particles: Sequence[int] | None = None,
     unrestricted: bool = False,
-    magnetization: float | None = None,
-    method: str | None = None,
-    magnetic: bool = False,
     spin_orbit: bool = False,
-    time_reversal: bool = True,
-    kmesh_reduced: bool = False,
-    kept_operations: int | None = None,
+    periodic_symmetry: bool = False,
     context: Context | None = None,
-) -> dict[str, str]: ...
+) -> dict[str, str]:
+    """``[SYMMETRY]``: the point or space group of ``geometry``, its magnetic group and the
+    spin-orbit double group; the spin state is read from the result's record ``raw``, the
+    ``problem``'s particle numbers and the initial moments, and a ``crystal`` whose setup kept
+    symmetry operations (or ``periodic_symmetry``) has a reduced k mesh."""
 
 def kzk_a0() -> float: ...
 def kzk_effective_length(volume: float) -> float: ...

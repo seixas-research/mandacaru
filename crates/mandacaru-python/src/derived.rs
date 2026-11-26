@@ -337,27 +337,6 @@ pub fn column_groups<'py>(
         sums.into_iter().map(|v| v.into_pyarray(py)).collect(),
     ))
 }
-/// `positions` with atom `index` moved by `sign * step` along `axis` (`derived::displaced`).
-#[pyfunction]
-pub fn displaced<'py>(
-    py: Python<'py>,
-    positions: PyReadonlyArray2<'py, f64>,
-    index: usize,
-    axis: usize,
-    sign: f64,
-    step: f64,
-) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
-    let rows: Vec<[f64; 3]> = positions
-        .as_array()
-        .rows()
-        .into_iter()
-        .map(|r| [r[0], r[1], r[2]])
-        .collect();
-    let n = rows.len();
-    let out = derived::displaced(rows, index, axis, sign, step).map_err(error)?;
-    let flat: Vec<f64> = out.into_iter().flatten().collect();
-    flat.into_pyarray(py).reshape([n, 3])
-}
 
 /// `a / b` (`derived::ratio`).
 #[pyfunction]

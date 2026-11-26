@@ -1,7 +1,8 @@
 //! The Wannier calculation of a converged crystal: the request (mesh, trials, bands, windows),
 //! the mesh frames made from the crystal's own setup (`bloch_mesh`), the localization of every
-//! spin channel and its result. Everything numerical is native; the request carries only what
-//! the user chose, never geometry the setup already owns.
+//! spin channel and its result. Everything numerical is native; the request carries what the
+//! user chose. The localization reads the setup's own geometry; the only structure in a request
+//! is the user's (`atoms`, in Angstrom), which a named `guess` reads to place its trials.
 use super::{
     interpolation, invalid,
     model::{self, Channel, Windows},
@@ -31,10 +32,14 @@ pub struct Wannier {
     _memory: Reservation,
 }
 
-/// The keys a Wannier request may carry; any other key raises (the geometry is the setup's).
-const REQUEST_KEYS: [&str; 8] = [
+/// The keys a Wannier request may carry; any other key raises. `guess` and `atoms` (the
+/// structure a named guess reads) resolve to `trials` (`guess_trials`); the centers and PAW
+/// channels of the localization are the setup's.
+const REQUEST_KEYS: [&str; 10] = [
     "size",
     "trials",
+    "guess",
+    "atoms",
     "n_functions",
     "windows",
     "bands",
@@ -142,6 +147,136 @@ fn hybrid(row: [f64; 4]) -> Vec<(usize, i32, f64)> {
         .map(|((l, m), c)| (l, m, c))
         .collect()
 }
+/// The trial records of the `guess=` option (Bohr): `"bonds"` (a trial at the middle of each
+/// nearest bond) or `"sp3"` (hybrids pointing to the neighbors) on every atom, the neighbors within
+/// 6 Angstrom periodic images included; `{"selectors": [[selector, names], ...]}`, atomic orbitals
+/// `names` (one or a list) on the atoms of an element (`selector` a symbol) or of one index; or
+/// `{"centers": [[x, y, z], ...]}` (Angstrom), s orbitals at those points. `atoms` (`symbols`,
+/// `positions` and `cell` in Angstrom, `pbc`) is the structure a named guess reads.
+pub fn guess_trials(guess: &Value, atoms: &Value) -> Result<Value> {
+    use mandacaru_math::units::length_factor_to_bohr;
+    let to_bohr = length_factor_to_bohr("angstrom")?;
+    let bohr = |v: &[f64; 3]| -> [f64; 3] { v.map(|x| x * to_bohr) };
+    if let Some(centers) = guess.get("centers") {
+        let rows = centers
+            .as_array()
+            .filter(|rows| {
+                rows.iter()
+                    .all(|r| r.as_array().is_some_and(|r| r.len() == 3))
+            })
+            .ok_or_else(|| {
+                invalid(
+                    "a Wannier guess names bonds, sp3, atomic orbitals or centers of shape (n,3)",
+                )
+            })?;
+        let mut out = vec![];
+        for (i, row) in rows.iter().enumerate() {
+            out.push(serde_json::json!({
+                "center": bohr(&vector(row)?), "orbital": "s", "label": format!("center{i}"),
+            }));
+        }
+        return Ok(Value::Array(out));
+    }
+    let symbols: Vec<&str> = atoms["symbols"]
+        .as_array()
+        .ok_or_else(|| invalid("a named Wannier guess needs the atoms' symbols"))?
+        .iter()
+        .map(|s| s.as_str().ok_or_else(|| invalid("an atom symbol is text")))
+        .collect::<Result<_>>()?;
+    let positions: Vec<[f64; 3]> = atoms["positions"]
+        .as_array()
+        .ok_or_else(|| invalid("a named Wannier guess needs the atoms' positions"))?
+        .iter()
+        .map(vector)
+        .collect::<Result<_>>()?;
+    if positions.len() != symbols.len() {
+        return Err(invalid("one Wannier guess position per atom symbol"));
+    }
+    if let Some(selectors) = guess.get("selectors").and_then(Value::as_array) {
+        let mut out = vec![];
+        for pair in selectors {
+            let (selector, names) = (&pair[0], &pair[1]);
+            let names: Vec<&Value> = match names.as_array() {
+                Some(list) => list.iter().collect(),
+                None => vec![names],
+            };
+            let sites: Vec<usize> = match selector.as_str() {
+                Some(symbol) => (0..symbols.len())
+                    .filter(|&i| symbols[i] == symbol)
+                    .collect(),
+                // An index counts from the end when negative, as a Python index does.
+                None => {
+                    let n = symbols.len() as i64;
+                    let i = selector
+                        .as_i64()
+                        .map(|i| if i < 0 { i + n } else { i })
+                        .filter(|i| (0..n).contains(i))
+                        .ok_or_else(|| {
+                            invalid(format!("no atom {selector} for the Wannier guess"))
+                        })?;
+                    vec![i as usize]
+                }
+            };
+            if sites.is_empty() {
+                // Only a symbol selects no atom (an index is checked above); written as Python's
+                // `repr` of the string.
+                return Err(invalid(format!(
+                    "the Wannier guess names no atoms for '{}'",
+                    selector.as_str().unwrap_or_default()
+                )));
+            }
+            for &site in &sites {
+                for name in &names {
+                    out.push(serde_json::json!({
+                        "center": bohr(&positions[site]), "orbital": name,
+                        "label": format!("{}{site}", symbols[site]),
+                    }));
+                }
+            }
+        }
+        return Ok(Value::Array(out));
+    }
+    let key = match guess.as_str() {
+        Some("sp3") => "neighbors",
+        Some("bonds") => "bond_neighbors",
+        _ => {
+            return Err(invalid(
+                "a Wannier guess names bonds, sp3, atomic orbitals or centers of shape (n,3)",
+            ))
+        }
+    };
+    let cell: [[f64; 3]; 3] = {
+        let rows = atoms["cell"]
+            .as_array()
+            .filter(|r| r.len() == 3)
+            .ok_or_else(|| invalid("a Wannier guess needs the cell"))?;
+        [vector(&rows[0])?, vector(&rows[1])?, vector(&rows[2])?]
+    };
+    let pbc: [bool; 3] = {
+        let flags = atoms["pbc"]
+            .as_array()
+            .filter(|f| f.len() == 3)
+            .ok_or_else(|| invalid("a Wannier guess needs the periodic axes"))?;
+        [0, 1, 2].map(|a| flags[a].as_bool().unwrap_or(false))
+    };
+    // The neighbors within 6 Angstrom of every atom, periodic images included.
+    let neighbors = mandacaru_math::geometry::neighbor_vectors(&cell, pbc, &positions, 6.0)?;
+    Ok(Value::Array(
+        positions
+            .iter()
+            .zip(&neighbors)
+            .enumerate()
+            .map(|(i, (center, near))| {
+                let mut record = serde_json::json!({
+                    "center": bohr(center), "label": format!("{}{i}", symbols[i]),
+                });
+                record[key] = near.iter().map(&bohr).collect::<Vec<_>>().into();
+                record
+            })
+            .collect(),
+    ))
+}
+
 fn trials(value: &Value, cell: nalgebra::Matrix3<f64>) -> Result<Vec<Trial>> {
     let inverse = cell
         .try_inverse()
@@ -296,8 +431,8 @@ impl Wannier {
             .ok_or_else(|| invalid("a Wannier request is a JSON object"))?;
         if let Some(key) = object.keys().find(|k| !REQUEST_KEYS.contains(&k.as_str())) {
             return Err(invalid(format!(
-                "unknown Wannier request key {key:?}; the keys are {REQUEST_KEYS:?} (the atom \
-                 centers and PAW channels are the crystal setup's)"
+                "unknown Wannier request key {key:?}; the keys are {REQUEST_KEYS:?} (the \
+                 localization's atom centers and PAW channels are the crystal setup's)"
             )));
         }
         let values = raw["size"]
@@ -310,7 +445,13 @@ impl Wannier {
             integer(&values[2])?,
         ];
         let mesh = MeshIndex::new(size, [0.; 3])?;
-        let mut trials = trials(&raw["trials"], sampling::lattice(&crystal.grid))?;
+        // The `guess=` option resolved here (`guess_trials`), or trial records given directly.
+        let resolved = if raw["guess"].is_null() {
+            raw["trials"].clone()
+        } else {
+            guess_trials(&raw["guess"], &raw["atoms"])?
+        };
+        let mut trials = trials(&resolved, sampling::lattice(&crystal.grid))?;
         if crystal.spinor {
             trials = trials
                 .into_iter()
@@ -497,5 +638,65 @@ impl Wannier {
             self.crystal.degeneracy(),
             refine,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn to_bohr() -> f64 {
+        mandacaru_math::units::length_factor_to_bohr("angstrom").unwrap()
+    }
+
+    /// H2 at 0.74 Angstrom in a large box, not periodic.
+    fn h2() -> Value {
+        json!({"symbols": ["H", "H"], "positions": [[0., 0., 0.], [0., 0., 0.74]],
+               "cell": [[10., 0., 0.], [0., 10., 0.], [0., 0., 10.]], "pbc": [false, false, false]})
+    }
+
+    #[test]
+    fn centers_are_s_trials_in_bohr() {
+        let out = guess_trials(&json!({"centers": [[1., 0., 0.]]}), &Value::Null).unwrap();
+        assert_eq!(out[0]["center"][0].as_f64().unwrap(), to_bohr());
+        assert_eq!(out[0]["orbital"], "s");
+        assert_eq!(out[0]["label"], "center0");
+        let e = guess_trials(&json!({"centers": [[1., 0.]]}), &Value::Null).unwrap_err();
+        assert!(e.to_string().contains("centers of shape (n,3)"), "{e}");
+    }
+
+    #[test]
+    fn selectors_name_every_atom_of_an_element_or_one_index() {
+        let out = guess_trials(&json!({"selectors": [["H", "s"]]}), &h2()).unwrap();
+        let labels: Vec<_> = out
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["label"].clone())
+            .collect();
+        assert_eq!(labels, [json!("H0"), json!("H1")]);
+        let out = guess_trials(&json!({"selectors": [[1, ["s", "p"]]]}), &h2()).unwrap();
+        assert_eq!(out.as_array().unwrap().len(), 2);
+        assert_eq!(out[0]["center"][2].as_f64().unwrap(), 0.74 * to_bohr());
+        // A negative index counts from the end; one past either end names no atom.
+        let out = guess_trials(&json!({"selectors": [[-1, "s"]]}), &h2()).unwrap();
+        assert_eq!(out[0]["label"], "H1");
+        assert!(guess_trials(&json!({"selectors": [[2, "s"]]}), &h2()).is_err());
+        assert!(guess_trials(&json!({"selectors": [[-3, "s"]]}), &h2()).is_err());
+        let e = guess_trials(&json!({"selectors": [["C", "s"]]}), &h2()).unwrap_err();
+        assert_eq!(e.to_string(), "the Wannier guess names no atoms for 'C'");
+    }
+
+    #[test]
+    fn a_bond_guess_carries_each_atoms_neighbors() {
+        let out = guess_trials(&json!("bonds"), &h2()).unwrap();
+        // Each H sees the other at 0.74 Angstrom, opposite directions.
+        let near = |i: usize| out[i]["bond_neighbors"][0][2].as_f64().unwrap();
+        assert_eq!(near(0), 0.74 * to_bohr());
+        assert_eq!(near(1), -0.74 * to_bohr());
+        let out = guess_trials(&json!("sp3"), &h2()).unwrap();
+        assert!(out[0]["neighbors"].is_array());
+        assert!(guess_trials(&json!("orbitals"), &h2()).is_err());
     }
 }

@@ -46,7 +46,7 @@ zero_sloc = 3103
 "basis/filtering.py" = { cmp = 4, nloops = 1, sloc = 116, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 108, category = "hand-off" }
-"calculation.py" = { bi = 2, imp = 1, addsub = 3, cmp = 5, nloops = 1, sloc = 1390 }
+"calculation.py" = { bi = 2, imp = 1, addsub = 3, cmp = 5, nloops = 1, sloc = 1386 }
 "circuits/profiling.py" = { imp = 5, sloc = 89 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 108 }
 "core/__init__.py" = { bi = 1, sloc = 41 }
@@ -66,7 +66,7 @@ zero_sloc = 3103
 "integrations/basis_recipe.py" = { cmp = 1, sloc = 73 }
 "integrations/basis_report.py" = { bi = 7, sloc = 152 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 194 }
-"integrations/bloch.py" = { acomp = 1, arith = 1, arithmax = 1, cmp = 6, nloops = 1, sloc = 215 }
+"integrations/bloch.py" = { cmp = 4, sloc = 199 }
 "integrations/circuits.py" = { cmp = 6, nloops = 2, sloc = 256 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/excitations.py" = { sloc = 41 }
@@ -76,13 +76,12 @@ zero_sloc = 3103
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 78, category = "hand-off" }
 "integrations/real_time.py" = { addsub = 1, sloc = 47 }
-"integrations/reporting.py" = { addsub = 1, cmp = 2, tern = 2, sloc = 235 }
-"integrations/run_log_fields.py" = { addsub = 2, cmp = 5, tern = 2, sloc = 271 }
+"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 234 }
 "integrations/search.py" = { bi = 1, arith = 2, arithmax = 2, cmp = 7, nloops = 1, sloc = 127 }
 "integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 96 }
-"integrations/tapering.py" = { cmp = 1, tern = 1, nloops = 1, sloc = 32 }
+"integrations/tapering.py" = { sloc = 20 }
 "integrations/transfer.py" = { cmp = 2, sloc = 51 }
-"integrations/wannier.py" = { bi = 1, cmp = 8, tern = 1, nloops = 1, sloc = 276 }
+"integrations/wannier.py" = { cmp = 6, tern = 1, nloops = 1, sloc = 272 }
 "models/basis.py" = { sloc = 228, category = "validation" }
 "models/datasets.py" = { cmp = 2, tern = 1, sloc = 32, category = "validation" }
 "models/elements.py" = { sloc = 3, category = "hand-off" }

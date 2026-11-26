@@ -1,0 +1,931 @@
+//! The keyed lines of the run log's blocks (`run_log`), built from plain values: no calculation
+//! runs here. Every expected string was written by the Python interface's own field builders for
+//! the same values before they moved into the engine; what a block says about a real run is
+//! pinned end to end by the interface's run-log tests.
+
+use mandacaru_engine::run_log::{self, *};
+use mandacaru_math::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
+
+fn keys(fields: &Fields) -> Vec<&str> {
+    fields.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+fn value<'a>(fields: &'a Fields, key: &str) -> &'a str {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_else(|| panic!("no line {key:?} in {fields:?}"))
+}
+
+fn grid(shape: [usize; 3], spacings_bohr: [f64; 3]) -> GridShape {
+    GridShape {
+        shape,
+        orthogonal: true,
+        spacings_bohr,
+    }
+}
+
+// ---- the grid, the k mesh, the mapping and the tapering line
+
+#[test]
+fn an_orthogonal_grid_states_points_and_spacing_per_axis() {
+    let text = grid_text(&grid([18, 20, 22], [1.0, 2.0, 3.0])).unwrap();
+    assert_eq!(
+        text,
+        "18 x 20 x 22 (spacing 0.5292 x 1.0584 x 1.5875 Angstrom)"
+    );
+    assert_eq!(BOHR_TO_ANGSTROM, 0.529177210903);
+}
+
+#[test]
+fn a_skewed_grid_does_not_pass_its_diagonal_off_as_the_spacing() {
+    let mut skewed = grid([4, 4, 4], [1.0; 3]);
+    skewed.orthogonal = false;
+    assert_eq!(
+        grid_text(&skewed).unwrap(),
+        "4 x 4 x 4 (non-orthogonal step vectors)"
+    );
+}
+
+#[test]
+fn the_shape_of_a_native_grid_is_read_from_its_step_vectors() {
+    let straight = mandacaru_math::SpatialGrid::new(
+        [4, 5, 6],
+        [0.0; 3],
+        [0.5, 0., 0., 0., 0.6, 0., 0., 0., 0.7],
+        false,
+    )
+    .unwrap();
+    let shape = GridShape::from(&straight);
+    assert_eq!(shape.shape, [4, 5, 6]);
+    assert!(shape.orthogonal);
+    assert_eq!(shape.spacings_bohr, [0.5, 0.6, 0.7]);
+    let skewed = mandacaru_math::SpatialGrid::new(
+        [4, 4, 4],
+        [0.0; 3],
+        [1.0, 0.5, 0., 0., 1.0, 0., 0., 0., 1.0],
+        false,
+    )
+    .unwrap();
+    assert!(!GridShape::from(&skewed).orthogonal);
+}
+
+#[test]
+fn the_gamma_mesh_is_named_and_another_mesh_is_not_called_gamma() {
+    assert_eq!(kpoints_text([1, 1, 1]), "Gamma (1x1x1 Monkhorst-Pack)");
+    assert_eq!(kpoints_text([2, 2, 1]), "2x2x1 Monkhorst-Pack");
+}
+
+#[test]
+fn a_mapping_is_spelled_by_its_name_and_an_unlisted_one_as_it_is() {
+    assert_eq!(mapping_label("jordan_wigner"), "Jordan-Wigner");
+    assert_eq!(mapping_label("parity_reduced"), "reduced parity");
+    assert_eq!(mapping_label("bravyi_kitaev"), "Bravyi-Kitaev");
+    assert_eq!(mapping_label("ternary_tree"), "ternary_tree");
+}
+
+#[test]
+fn the_tapering_line_reads_what_rust_removed() {
+    let removed = Tapering::Removed {
+        removed: 3,
+        qubits_before: 4,
+        signs: vec![1, -1, 1],
+        dropped: 2,
+    };
+    assert_eq!(
+        tapering_text(&removed),
+        "3 qubit(s) removed from a 4-qubit register, sector signs (+ - +); \
+         2 pool generator(s) dropped as symmetry-changing"
+    );
+    let kept_pool = Tapering::Removed {
+        removed: 1,
+        qubits_before: 4,
+        signs: vec![-1],
+        dropped: 0,
+    };
+    assert_eq!(
+        tapering_text(&kept_pool),
+        "1 qubit(s) removed from a 4-qubit register, sector signs (-)"
+    );
+    assert_eq!(
+        tapering_text(&Tapering::NoneFound),
+        "none found (no Z2 symmetry beyond the identity)"
+    );
+    assert_eq!(tapering_text(&Tapering::Off), "none");
+}
+
+// ---- the two-body line
+
+fn factors(rank: Option<usize>, residual_ha: Option<f64>, tolerance_ha: f64) -> Cholesky {
+    Cholesky {
+        tolerance_ha,
+        rank,
+        residual_ha,
+        basis_functions: 2,
+    }
+}
+
+fn dense() -> TwoBodyRequest {
+    TwoBodyRequest {
+        representation: "dense".into(),
+        truncation_ev: None,
+    }
+}
+
+fn factorized_request() -> TwoBodyRequest {
+    TwoBodyRequest {
+        representation: "double-factorized".into(),
+        truncation_ev: Some(0.01),
+    }
+}
+
+fn kept() -> Factorized {
+    Factorized {
+        kept: 5,
+        eigenpairs: 12,
+        leaves: 2,
+        candidates: 3,
+        stored_numbers: 25,
+        error_bound_ha: 1e-4,
+        gap: Some((0.031, 1)),
+        crossing_distance_bohr: Some(0.42),
+    }
+}
+
+#[test]
+fn a_requested_factorization_states_tolerance_rank_and_residual() {
+    let built = factors(Some(3), Some(2.5e-7), 1e-6 / HARTREE_TO_EV);
+    assert_eq!(
+        two_body_text(&built, &dense(), None, "eV").unwrap(),
+        "Cholesky factors, tolerance 1.000e-06 eV, rank 3 (basis functions 2), largest residual \
+         diagonal 6.803e-06 eV"
+    );
+    assert_eq!(
+        two_body_text(&built, &dense(), None, "Ha").unwrap(),
+        "Cholesky factors, tolerance 3.675e-08 Ha, rank 3 (basis functions 2), largest residual \
+         diagonal 2.500e-07 Ha"
+    );
+}
+
+#[test]
+fn integrals_that_were_never_factored_or_measured_say_so() {
+    assert_eq!(
+        two_body_text(&factors(None, None, 1e-9), &dense(), None, "eV").unwrap(),
+        "Cholesky factors, tolerance 2.721e-08 eV, not built"
+    );
+    assert_eq!(
+        two_body_text(&factors(Some(3), None, 1e-9), &dense(), None, "eV").unwrap(),
+        "Cholesky factors, tolerance 2.721e-08 eV, rank 3 (basis functions 2), largest residual \
+         diagonal not computed"
+    );
+}
+
+#[test]
+fn the_double_factorized_representation_states_its_truncation_and_size() {
+    let built = factors(Some(3), Some(2.5e-7), 1e-6 / HARTREE_TO_EV);
+    let head = "Cholesky factors, tolerance 1.000e-06 eV, rank 3 (basis functions 2), largest \
+                residual diagonal 6.803e-06 eV; double-factorized active-space tensor, truncation \
+                1.000e-02 eV";
+    assert_eq!(
+        two_body_text(&built, &factorized_request(), None, "eV").unwrap(),
+        format!("{head}, not built")
+    );
+    assert_eq!(
+        two_body_text(&built, &factorized_request(), Some(&kept()), "eV").unwrap(),
+        format!(
+            "{head}, 5 of 12 eigenpairs in 2 of 3 leaves (25 numbers), energy change bound \
+             2.721e-03 eV; smallest kept/dropped eigenvalue gap 3.100e-02 (leaf 1), crossing of \
+             that leaf 2.223e-01 Angstrom away"
+        )
+    );
+    assert_eq!(
+        two_body_text(&built, &factorized_request(), Some(&kept()), "Ha").unwrap(),
+        "Cholesky factors, tolerance 3.675e-08 Ha, rank 3 (basis functions 2), largest residual \
+         diagonal 2.500e-07 Ha; double-factorized active-space tensor, truncation 3.675e-04 Ha, \
+         5 of 12 eigenpairs in 2 of 3 leaves (25 numbers), energy change bound 1.000e-04 Ha; \
+         smallest kept/dropped eigenvalue gap 3.100e-02 (leaf 1), crossing of that leaf \
+         4.200e-01 Bohr away"
+    );
+    let mut plain = kept();
+    plain.gap = None;
+    plain.crossing_distance_bohr = None;
+    assert!(
+        two_body_text(&built, &factorized_request(), Some(&plain), "eV")
+            .unwrap()
+            .ends_with("energy change bound 2.721e-03 eV")
+    );
+}
+
+#[test]
+fn a_factorized_request_without_its_truncation_or_a_foreign_unit_is_refused() {
+    let built = factors(Some(3), Some(2.5e-7), 1e-9);
+    let no_truncation = TwoBodyRequest {
+        representation: "double-factorized".into(),
+        truncation_ev: None,
+    };
+    assert!(two_body_text(&built, &no_truncation, None, "eV").is_err());
+    assert!(two_body_text(&built, &dense(), None, "kcal").is_err());
+}
+
+#[test]
+fn a_loaded_hamiltonian_states_the_record_it_carries() {
+    let loaded = LoadedTwoBody {
+        representation: "double-factorized".into(),
+        truncation_ev: 1e-8,
+        error_bound_ev: 2.5e-9,
+    };
+    assert_eq!(
+        loaded_two_body_text(&loaded, "eV").unwrap(),
+        "double-factorized active-space tensor (recorded in the loaded Hamiltonian), truncation \
+         1.000e-08 eV, energy change bound 2.500e-09 eV"
+    );
+    assert_eq!(
+        loaded_two_body_text(&loaded, "Ha").unwrap(),
+        "double-factorized active-space tensor (recorded in the loaded Hamiltonian), truncation \
+         3.675e-10 Ha, energy change bound 9.187e-11 Ha"
+    );
+}
+
+// ---- [ELECTRONS]
+
+fn discretization() -> Discretization {
+    Discretization {
+        grid_spacing: 0.35,
+        grid: grid([18, 18, 18], [0.6614; 3]),
+        kinetic: Some("spectral".into()),
+        two_body: None,
+        kpoints: [1, 1, 1],
+        charge: 0,
+    }
+}
+
+fn register() -> Register {
+    Register {
+        tapering: Tapering::Off,
+        mapping: "jordan_wigner".into(),
+        terms: 15,
+        qubits: 4,
+    }
+}
+
+fn molecule(particles: [u64; 2], quantum: bool) -> Electrons {
+    Electrons {
+        discretization: Some(discretization()),
+        loaded_two_body: None,
+        particles,
+        spatial_orbitals: 2,
+        register: quantum.then(register),
+    }
+}
+
+#[test]
+fn a_quantum_run_from_a_geometry_writes_its_fields_in_order() {
+    let block = electrons(&molecule([1, 1], true)).unwrap();
+    assert_eq!(
+        keys(&block),
+        [
+            "grid spacing",
+            "grid points",
+            "kinetic operator",
+            "k-points",
+            "charge",
+            "spin-polarized",
+            "reference state",
+            "Z2 tapering",
+            "mapping",
+            "Hamiltonian",
+            "spatial orbitals",
+            "electrons (alpha, beta)",
+            "qubits"
+        ]
+    );
+    assert_eq!(value(&block, "grid spacing"), "0.35 Angstrom (requested)");
+    assert_eq!(
+        value(&block, "grid points"),
+        "18 x 18 x 18 (spacing 0.3500 x 0.3500 x 0.3500 Angstrom)"
+    );
+    assert_eq!(value(&block, "k-points"), "Gamma (1x1x1 Monkhorst-Pack)");
+    assert_eq!(value(&block, "Hamiltonian"), "15 Pauli terms");
+    assert_eq!(value(&block, "mapping"), "Jordan-Wigner");
+    assert_eq!(value(&block, "qubits"), "4");
+    assert_eq!(value(&block, "electrons (alpha, beta)"), "(1, 1)");
+    assert_eq!(value(&block, "reference state"), "hartree-fock");
+}
+
+#[test]
+fn the_two_body_line_follows_the_kinetic_operator() {
+    let mut run = molecule([1, 1], true);
+    run.discretization.as_mut().unwrap().two_body = Some("Cholesky factors".into());
+    let block = electrons(&run).unwrap();
+    let order = keys(&block);
+    let kinetic = order.iter().position(|k| *k == "kinetic operator").unwrap();
+    assert_eq!(order[kinetic + 1], "two-body integrals");
+}
+
+#[test]
+fn a_classical_run_describes_no_register_it_did_not_build() {
+    let block = electrons(&molecule([1, 1], false)).unwrap();
+    for key in [
+        "mapping",
+        "reference state",
+        "Z2 tapering",
+        "Hamiltonian",
+        "qubits",
+    ] {
+        assert!(!keys(&block).contains(&key), "{key}");
+    }
+    assert_eq!(value(&block, "spatial orbitals"), "2");
+}
+
+#[test]
+fn a_hamiltonian_without_a_geometry_has_no_discretization() {
+    let mut run = molecule([1, 1], true);
+    run.discretization = None;
+    run.register.as_mut().unwrap().terms = 7;
+    let block = electrons(&run).unwrap();
+    for key in [
+        "grid spacing",
+        "grid points",
+        "kinetic operator",
+        "k-points",
+        "charge",
+    ] {
+        assert!(!keys(&block).contains(&key), "{key}");
+    }
+    assert_eq!(value(&block, "Hamiltonian"), "7 Pauli terms");
+    run.loaded_two_body = Some("double-factorized active-space tensor".into());
+    assert_eq!(keys(&electrons(&run).unwrap())[0], "two-body integrals");
+}
+
+#[test]
+fn the_spin_state_is_read_from_the_particle_numbers() {
+    for (particles, text) in [
+        ([1, 1], "False (multiplicity 1)"),
+        ([2, 1], "True (multiplicity 2)"),
+        ([3, 1], "True (multiplicity 3)"),
+        ([1, 3], "True (multiplicity 3)"),
+    ] {
+        let block = electrons(&molecule(particles, false)).unwrap();
+        assert_eq!(value(&block, "spin-polarized"), text);
+    }
+}
+
+#[test]
+fn a_crystal_states_its_cell_not_a_multiplicity() {
+    let block = crystal_electrons(&CrystalElectrons {
+        grid_spacing: 0.3,
+        grid: grid([9, 9, 9], [0.5; 3]),
+        kpoints: [2, 2, 2],
+        kpoints_used: 3,
+        charge: 0,
+        spin_polarized: false,
+        spinor: false,
+        basis_functions: 2,
+        electrons: 2.0,
+    })
+    .unwrap();
+    assert_eq!(
+        keys(&block),
+        [
+            "grid spacing",
+            "grid points",
+            "k-points",
+            "charge",
+            "spin-polarized",
+            "spin-orbit (spinor)",
+            "basis functions per cell",
+            "electrons per cell"
+        ]
+    );
+    assert!(value(&block, "grid points").starts_with("9 x 9 x 9"));
+    assert_eq!(
+        value(&block, "k-points"),
+        "2x2x2 Monkhorst-Pack, 3 in the calculation"
+    );
+    assert_eq!(value(&block, "electrons per cell"), "2");
+    assert_eq!(value(&block, "spin-polarized"), "False");
+    assert_eq!(value(&block, "basis functions per cell"), "2");
+}
+
+// ---- [SCF SETUP] and the saved history
+
+#[test]
+fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
+    let block = scf_setup(None, "rhf", &ScfOverrides::default()).unwrap();
+    assert_eq!(
+        block,
+        [
+            ("scf_method", "restricted Hartree-Fock (closed shell)"),
+            ("scf_max_iterations", "300"),
+            (
+                "scf_convergence_Hartree",
+                "1e-09 (energy change and residual)"
+            ),
+            ("scf_acceleration", "DIIS"),
+            ("scf_history", "iterations of the lowest-energy start"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    let set = ScfOverrides {
+        max_iterations: Some(12),
+        tolerance: Some(1e-6),
+        diis: Some(false),
+    };
+    let block = scf_setup(None, "uhf", &set).unwrap();
+    assert_eq!(value(&block, "scf_method"), "unrestricted Hartree-Fock");
+    assert_eq!(value(&block, "scf_max_iterations"), "12");
+    assert_eq!(
+        value(&block, "scf_convergence_Hartree"),
+        "1e-06 (energy change and residual)"
+    );
+    assert_eq!(value(&block, "scf_acceleration"), "none");
+}
+
+#[test]
+fn a_functional_names_the_kohn_sham_method_and_an_unknown_method_is_refused() {
+    let block = scf_setup(Some("pbe"), "rks", &ScfOverrides::default()).unwrap();
+    assert_eq!(value(&block, "scf_method"), "Kohn-Sham DFT (pbe)");
+    assert_eq!(
+        value(
+            &scf_setup(None, "ghf", &ScfOverrides::default()).unwrap(),
+            "scf_method"
+        ),
+        "generalized (spinor) Hartree-Fock"
+    );
+    assert!(scf_setup(None, "rks", &ScfOverrides::default()).is_err());
+}
+
+#[test]
+fn a_crystal_setup_is_the_options_its_scf_ran_with() {
+    let block = crystal_scf_setup(&CrystalScf {
+        functional: "lda".into(),
+        max_iterations: 60,
+        tolerance: 1e-7,
+        density_tolerance: 1e-5,
+        algorithm: "diis".into(),
+        mixing: 0.1,
+        history: 7,
+        smearing: "fermi-dirac".into(),
+        width_ha: 0.0036,
+        eigensolver: "davidson".into(),
+    });
+    assert_eq!(
+        block,
+        [
+            ("scf_method", "periodic Kohn-Sham DFT (lda), Bloch states"),
+            ("scf_max_iterations", "60"),
+            (
+                "scf_convergence_Hartree",
+                "1e-07 (free-energy change), density residual 1e-05"
+            ),
+            ("scf_mixing", "diis, mixing 0.1, history 7"),
+            ("scf_smearing", "fermi-dirac, width 0.0036 Ha"),
+            ("scf_eigensolver", "davidson"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+}
+
+#[test]
+fn the_history_is_converted_to_the_log_unit() {
+    let history = [
+        ScfRecord {
+            iteration: 1,
+            energy_ha: -1.0,
+            delta_ha: None,
+            residual: 0.5,
+            moment: None,
+        },
+        ScfRecord {
+            iteration: 2,
+            energy_ha: -1.5,
+            delta_ha: Some(-0.5),
+            residual: 1e-9,
+            moment: Some(2.2),
+        },
+    ];
+    let rows = scf_rows(&history, "eV").unwrap();
+    assert_eq!(rows[0].delta, None);
+    assert_eq!(rows[1].energy, -1.5 * HARTREE_TO_EV);
+    assert_eq!(rows[1].delta, Some(-0.5 * HARTREE_TO_EV));
+    assert_eq!((rows[1].residual, rows[1].moment), (1e-9, Some(2.2)));
+    assert_eq!(scf_rows(&history, "Ha").unwrap()[1].energy, -1.5);
+}
+
+// ---- the DFT+U lines
+
+fn shell(symbol: &str, l: &str, u: f64, j: f64, u_eff: f64) -> HubbardShell {
+    HubbardShell {
+        symbol: symbol.into(),
+        l: l.into(),
+        u_ha: u / HARTREE_TO_EV,
+        j_ha: j / HARTREE_TO_EV,
+        u_eff_ha: u_eff / HARTREE_TO_EV,
+        source: None,
+    }
+}
+
+#[test]
+fn a_run_without_the_correction_writes_nothing() {
+    assert!(run_log::hubbard(Some(1.0), None, "eV").unwrap().is_empty());
+}
+
+#[test]
+fn the_energy_and_the_definition_are_written_in_the_result_unit() {
+    let shells = [shell("Ni", "d", 6.0, 1.0, 5.0)];
+    let block = run_log::hubbard(Some(0.25 / HARTREE_TO_EV), Some(&shells), "eV").unwrap();
+    assert_eq!(keys(&block), ["hubbard_energy_eV", "hubbard_Ni_d"]);
+    assert_eq!(
+        value(&block, "hubbard_Ni_d"),
+        "U 6.000000 eV, J 1.000000 eV, U_eff 5.000000 eV"
+    );
+    // A Python float's `str`: the shortest digits that read back.
+    let energy: f64 = value(&block, "hubbard_energy_eV").parse().unwrap();
+    assert_eq!(energy, 0.25 / HARTREE_TO_EV * HARTREE_TO_EV);
+    let atomic = run_log::hubbard(Some(0.25), Some(&shells), "Ha").unwrap();
+    assert_eq!(value(&atomic, "hubbard_energy_Ha"), "0.25");
+    assert!(value(&atomic, "hubbard_Ni_d").starts_with("U 0.220496 Ha, "));
+    assert!(
+        !keys(&run_log::hubbard(None, Some(&shells), "eV").unwrap()).contains(&"hubbard_energy_eV")
+    );
+}
+
+#[test]
+fn u_eff_is_read_from_the_result_not_recomputed_and_its_source_is_named() {
+    let mut measured = shell("Ni", "d", 6.0, 1.0, 4.5);
+    measured.source = Some("user".into());
+    let block = run_log::hubbard(Some(0.0), Some(&[measured]), "eV").unwrap();
+    assert!(value(&block, "hubbard_Ni_d").ends_with("U_eff 4.500000 eV, source user"));
+}
+
+#[test]
+fn an_element_with_several_atoms_is_written_once() {
+    let shells = [
+        shell("Ni", "d", 6.0, 1.0, 5.0),
+        shell("Ni", "d", 6.0, 1.0, 5.0),
+        shell("O", "p", 1.0, 0.0, 1.0),
+    ];
+    let block = run_log::hubbard(Some(1.0), Some(&shells), "eV").unwrap();
+    assert_eq!(
+        keys(&block),
+        ["hubbard_energy_eV", "hubbard_Ni_d", "hubbard_O_p"]
+    );
+}
+
+// ---- [ACTIVE SPACE]
+
+#[test]
+fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
+    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[]);
+    assert_eq!(
+        fields,
+        [("method", "energy"), ("frozen_orbitals", "1")].map(|(k, v)| (k.into(), v.into()))
+    );
+    assert_eq!(tables.len(), 1);
+    let (name, rows) = &tables[0];
+    assert_eq!(name, "orbitals");
+    assert_eq!(
+        rows,
+        &[
+            ["index", "role"],
+            ["0", "frozen"],
+            ["1", "active"],
+            ["2", "active"],
+            ["3", "deleted"]
+        ]
+        .map(|r| r.map(String::from).to_vec())
+    );
+    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()]);
+    assert_eq!(
+        value(&fields, "warning"),
+        "the active space splits 1 exactly degenerate orbital group (p group); orbitals inside a \
+         group are the eigensolver's choice here, so this energy depends on it and forces are \
+         refused; keep each group whole"
+    );
+    let (fields, _) = active_space("energy", &[], &[0], 3, &["a".into(), "b".into()]);
+    assert!(value(&fields, "warning")
+        .starts_with("the active space splits 2 exactly degenerate orbital groups (a; b); "));
+}
+
+// ---- the lineage
+
+#[test]
+fn a_resumed_run_states_where_it_restarted_in_the_log_unit() {
+    let (block, start) = resumed(
+        &Resumed {
+            path: "state.json".into(),
+            operators: 2,
+            parameters: 3,
+            energy_ha: -1.0,
+        },
+        "eV",
+    )
+    .unwrap();
+    assert_eq!(
+        block,
+        [
+            ("resumed_from", "state.json"),
+            ("restored_operators", "2"),
+            ("restored_parameters", "3"),
+            ("restored_energy_eV", "-27.2113862460"),
+            ("resume_same_hamiltonian", "True"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    assert_eq!(start, -HARTREE_TO_EV);
+}
+
+fn labels() -> Vec<String> {
+    (0..12).map(|i| format!("op{i}")).collect()
+}
+
+fn carried(count: usize) -> Transfer {
+    Transfer {
+        accepted: true,
+        reason: "matched".into(),
+        confidence: 0.9999,
+        indices: Some((0..count).collect()),
+    }
+}
+
+#[test]
+fn a_kept_transfer_names_its_ansatz_confidence_and_relaxed_energy() {
+    let block = transfer_start(&carried(1), Some(-1.0), &labels(), "eV").unwrap();
+    assert_eq!(
+        block,
+        [
+            ("start", "transferred ansatz (1 operator)"),
+            ("transfer_confidence", "0.9999000000"),
+            ("start_energy_eV", "-27.2113862460"),
+            ("start_operators", "op0"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+}
+
+#[test]
+fn a_long_transferred_ansatz_is_capped() {
+    let block = transfer_start(&carried(11), Some(-1.0), &labels(), "eV").unwrap();
+    assert_eq!(value(&block, "start"), "transferred ansatz (11 operators)");
+    assert_eq!(
+        value(&block, "start_operators"),
+        "op0 op1 op2 op3 op4 op5 op6 op7 (+3 more)"
+    );
+    let unrelaxed = transfer_start(&carried(2), None, &labels(), "eV").unwrap();
+    assert_eq!(
+        keys(&unrelaxed),
+        ["start", "transfer_confidence", "start_operators"]
+    );
+}
+
+#[test]
+fn a_transfer_that_did_not_survive_starts_empty_with_the_reason() {
+    let mut rejected = carried(2);
+    rejected.accepted = false;
+    rejected.reason = "the carried state did not improve\nthe  reference objective".into();
+    assert_eq!(
+        transfer_start(&rejected, Some(-1.0), &labels(), "eV").unwrap(),
+        [
+            (
+                "start",
+                "empty (the carried state did not improve the reference objective)"
+            ),
+            ("transfer_confidence", "0.9999000000"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    let first = Transfer {
+        accepted: false,
+        reason: "no previous molecular ansatz".into(),
+        confidence: 0.0,
+        indices: None,
+    };
+    assert_eq!(
+        transfer_start(&first, None, &labels(), "eV").unwrap(),
+        [(
+            "start".to_string(),
+            "empty (no previous molecular ansatz)".to_string()
+        )]
+    );
+}
+
+// ---- the search controls and summary
+
+fn search() -> SearchSetup {
+    SearchSetup {
+        max_steps: 40,
+        max_length: 6,
+        move_weights: [1.0, 0.2, 3.0],
+        temperatures_ha: [0.1 / HARTREE_TO_EV, 0.001 / HARTREE_TO_EV],
+        length_penalty_ha: 0.5 / HARTREE_TO_EV,
+        proposal: "gradient".into(),
+        proposal_temperature: 0.1,
+        proposal_model: None,
+        warm_start: true,
+        replace_start: "zero".into(),
+        screen_insertions: 0,
+        record_directory: None,
+        seed: 7,
+        replicas: 1,
+        replica_spacing: 2.0,
+        transfer: None,
+    }
+}
+
+#[test]
+fn the_search_controls_are_written_in_the_log_unit() {
+    assert_eq!(
+        search_setup(&search(), "eV").unwrap(),
+        [
+            ("max_steps", "40"),
+            ("max_length", "6"),
+            ("move_weights", "insert 1, delete 0.2, replace 3"),
+            ("temperature_initial_eV", "0.1"),
+            ("temperature_final_eV", "0.001"),
+            ("length_penalty_eV", "0.5"),
+            ("proposal", "gradient"),
+            ("proposal_temperature", "0.1"),
+            ("warm_start", "True"),
+            ("replace_start", "zero"),
+            ("screen_insertions", "0"),
+            ("seed", "7"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    let atomic = search_setup(&search(), "Ha").unwrap();
+    assert_eq!(value(&atomic, "temperature_initial_Ha"), "0.003674932218");
+    assert_eq!(value(&atomic, "temperature_final_Ha"), "3.674932218e-05");
+    assert_eq!(value(&atomic, "length_penalty_Ha"), "0.01837466109");
+}
+
+#[test]
+fn the_learned_record_replica_and_transfer_lines_are_written_only_when_asked() {
+    let mut asked = search();
+    asked.seed = u64::MAX;
+    asked.replicas = 4;
+    asked.replica_spacing = 1.5;
+    asked.record_directory = Some("store".into());
+    asked.transfer = Some((0.9, Some(3)));
+    asked.proposal_model = Some(ProposalModel {
+        ready: true,
+        reason: None,
+        update: Some("none (model is not ready)".into()),
+    });
+    let block = search_setup(&asked, "eV").unwrap();
+    assert_eq!(
+        keys(&block)[8..],
+        [
+            "proposal_model",
+            "proposal_model_update",
+            "warm_start",
+            "replace_start",
+            "screen_insertions",
+            "record_directory",
+            "seed",
+            "replicas",
+            "replica_spacing",
+            "transfer_threshold",
+            "transfer_steps"
+        ]
+    );
+    assert_eq!(value(&block, "proposal_model"), "ready (None)");
+    assert_eq!(value(&block, "seed"), "18446744073709551615");
+    assert_eq!(value(&block, "replica_spacing"), "1.5");
+    assert_eq!(value(&block, "transfer_threshold"), "0.9");
+    assert_eq!(value(&block, "transfer_steps"), "3");
+    asked.transfer = Some((0.9, None));
+    asked.proposal_model.as_mut().unwrap().ready = false;
+    asked.proposal_model.as_mut().unwrap().reason = Some("none".into());
+    let block = search_setup(&asked, "eV").unwrap();
+    assert!(!keys(&block).contains(&"transfer_steps"));
+    assert_eq!(value(&block, "proposal_model"), "not used (none)");
+}
+
+#[test]
+fn the_summary_lines_are_the_chains_outcome() {
+    let mut summary = SearchSummary {
+        final_energy: -1.5,
+        acceptance: vec![
+            ("insert".into(), 2, 5),
+            ("delete".into(), 0, 3),
+            ("replace".into(), 1, 2),
+        ],
+        architectures: 9,
+        replica_swaps: None,
+    };
+    assert_eq!(
+        search_summary(&summary, "eV"),
+        [
+            ("final_energy_eV", "-1.5000000000"),
+            ("acceptance_by_move", "insert 2/5, delete 0/3, replace 1/2"),
+            ("num_architectures", "9"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    summary.replica_swaps = Some((7, 40));
+    assert_eq!(
+        value(&search_summary(&summary, "eV"), "replica_swaps"),
+        "7/40"
+    );
+}
+
+// ---- the backend and the driver lines of [OPTIMIZATION SETUP]
+
+#[test]
+fn the_state_vector_backend_names_what_holds_the_state() {
+    let four = || Ok(4);
+    assert_eq!(
+        backend_text(0, false, true, 4, four).unwrap(),
+        "particle-number sector, 4 states of 2^4"
+    );
+    assert_eq!(
+        backend_text(0, true, false, 4, || Ok(16)).unwrap(),
+        "sparse full register, 16 amplitudes of 2^4"
+    );
+    // A measured run holds no state vector, and its size is never asked for.
+    let text = backend_text(100, false, true, 4, || panic!("no state vector")).unwrap();
+    assert!(text.starts_with("none (shots > 0"));
+}
+
+fn setup(growth: Growth) -> OptimizerSetup {
+    OptimizerSetup {
+        pool: "fermionic".into(),
+        pool_size: 4,
+        precision: "float64".into(),
+        tolerance: Some(1e-6),
+        circuit_execution: false,
+        growth,
+        backend: "full register, 16 amplitudes of 2^4".into(),
+        device: Some("AER_simulator".into()),
+        provider: None,
+        shots: 0,
+    }
+}
+
+const ADAPT: Growth = Growth::Adapt {
+    reoptimize_all: true,
+    tetris: false,
+    prune: false,
+};
+
+#[test]
+fn an_adapt_setup_writes_its_growth_and_device_lines() {
+    assert_eq!(
+        optimizer_setup(&setup(ADAPT), "eV").unwrap(),
+        [
+            ("pool", "fermionic"),
+            ("pool_class", "fermionic excitations"),
+            ("pool_size", "4"),
+            ("reoptimize_all_parameters", "True"),
+            ("growth", "single (largest gradient)"),
+            ("pruning", "off"),
+            (
+                "state_vector_backend",
+                "full register, 16 amplitudes of 2^4"
+            ),
+            ("device", "AER_simulator"),
+            ("backend_provider", "none"),
+            ("circuit_execution", "False"),
+            ("shots", "0 (exact expectation values)"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    let mut measured = setup(Growth::Adapt {
+        reoptimize_all: false,
+        tetris: true,
+        prune: true,
+    });
+    measured.precision = "float32".into();
+    measured.provider = Some("qiskit".into());
+    measured.shots = 100;
+    measured.device = None;
+    let block = optimizer_setup(&measured, "eV").unwrap();
+    assert_eq!(value(&block, "optimizer_tolerance"), "1e-06 Ha");
+    assert_eq!(value(&block, "reoptimize_all_parameters"), "False");
+    assert_eq!(
+        value(&block, "growth"),
+        "tetris (disjoint-support operators per step)"
+    );
+    assert_eq!(value(&block, "pruning"), "on");
+    assert_eq!(value(&block, "backend_provider"), "qiskit");
+    assert_eq!(value(&block, "device"), "None");
+    assert_eq!(value(&block, "shots"), "100 (sampled expectation values)");
+    // A circuit run has no float32 state vector whose tolerance the line would qualify.
+    measured.circuit_execution = true;
+    assert!(!keys(&optimizer_setup(&measured, "eV").unwrap()).contains(&"optimizer_tolerance"));
+}
+
+#[test]
+fn a_search_setup_replaces_the_growth_lines_and_an_unknown_pool_is_refused() {
+    let block = optimizer_setup(&setup(Growth::Search(Box::new(search()))), "eV").unwrap();
+    let order = keys(&block);
+    for growth in ["reoptimize_all_parameters", "growth", "pruning"] {
+        assert!(!order.contains(&growth));
+    }
+    assert_eq!(order[3], "max_steps");
+    assert_eq!(order[order.len() - 5], "state_vector_backend");
+    let mut unknown = setup(ADAPT);
+    unknown.pool = "no-such-pool".into();
+    assert!(optimizer_setup(&unknown, "eV").is_err());
+}

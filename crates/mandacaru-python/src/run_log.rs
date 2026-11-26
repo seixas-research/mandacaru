@@ -1,21 +1,606 @@
-//! Bindings of the small facts a run log states about native objects: the term
-//! count of a Hamiltonian, how the two-body integrals are stored, what a
-//! checkpoint was written by and what a pool generates. Each reads a field of
-//! an object that already exists; nothing is computed here and no array is
-//! copied.
+//! Bindings of what the run log states: the keyed lines of its blocks
+//! (`mandacaru_engine::run_log`), and the small facts it reads about native
+//! objects (how the two-body integrals are stored, what a checkpoint was
+//! written by, what a pool generates). The block bindings read the native
+//! results, integrals and problems they are given, take the options the
+//! calculator validated as plain values, and return the engine's `(key, text)`
+//! lines as an ordered `dict`; nothing is formatted or computed here.
 use super::error;
-use super::molecular::PyIntegrals;
+use super::molecular::{PyIntegrals, PyModel};
+use super::periodic::PyPeriodicResult;
 use super::persistence::PySnapshot;
 use super::quantum::PyQuantumProblem;
 use mandacaru_algebra::Encoding;
+use mandacaru_engine::run_log::{self, Fields};
 use mandacaru_math::derived;
 use mandacaru_quantum::pools;
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::conversion::FromPyObjectOwned;
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
 
-/// Number of Pauli terms of the problem's qubit Hamiltonian.
+/// `dict[key]` as `T`, `None` when the key is missing or holds `None`.
+fn get<'py, T: FromPyObjectOwned<'py>>(
+    dict: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<T>> {
+    match dict.get_item(key)? {
+        Some(value) if !value.is_none() => Ok(Some(value.extract::<T>().map_err(Into::into)?)),
+        _ => Ok(None),
+    }
+}
+
+/// `dict[key]` as `T`; a missing key raises `KeyError` naming it.
+fn require<'py, T: FromPyObjectOwned<'py>>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<T> {
+    match dict.get_item(key)? {
+        Some(value) => value.extract::<T>().map_err(Into::into),
+        None => Err(pyo3::exceptions::PyKeyError::new_err(key.to_string())),
+    }
+}
+
+/// The lines of a block as an ordered `dict`.
+fn lines<'py>(py: Python<'py>, fields: Fields) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for (key, value) in fields {
+        out.set_item(key, value)?;
+    }
+    Ok(out)
+}
+
+/// The SCF table rows the run log writes (`Logger.write_scf_iterations`): `iter`, `energy` and
+/// `dE` (the log's unit, `None` on the first row), `residual` and, spin-polarized, `moment`.
+fn rows<'py>(py: Python<'py>, rows: Vec<run_log::ScfRow>) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for row in rows {
+        let item = PyDict::new(py);
+        item.set_item("iter", row.iteration)?;
+        item.set_item("energy", row.energy)?;
+        item.set_item("dE", row.delta)?;
+        item.set_item("residual", row.residual)?;
+        if let Some(moment) = row.moment {
+            item.set_item("moment", moment)?;
+        }
+        out.append(item)?;
+    }
+    Ok(out)
+}
+
+/// The Cholesky line's facts of the integrals (`integrals_report`), read without building them.
+fn cholesky(integrals: &PyIntegrals) -> PyResult<run_log::Cholesky> {
+    let inner = &integrals.inner;
+    let factors = if inner.has_eri() {
+        inner.eri().map_err(error)?.report().cholesky
+    } else {
+        None
+    };
+    Ok(run_log::Cholesky {
+        tolerance_ha: inner.cholesky_tolerance(),
+        rank: factors.map(|(rank, _)| rank),
+        residual_ha: factors.and_then(|(_, residual)| residual),
+        basis_functions: inner.m(),
+    })
+}
+
+/// What the double-factorized tensor of `model` kept, `None` for a model without one.
+fn factorized(model: &PyModel) -> Option<run_log::Factorized> {
+    let model = &model.source;
+    if let Some(f) = &model.factorized {
+        Some(run_log::Factorized {
+            kept: f.kept,
+            eigenpairs: f.eigenpairs,
+            leaves: f.leaves.len(),
+            candidates: f.candidates,
+            stored_numbers: f.stored_numbers(),
+            error_bound_ha: f.error_bound,
+            gap: f
+                .truncation_gap
+                .as_ref()
+                .map(|gap| (gap.relative, gap.leaf)),
+            crossing_distance_bohr: f.crossing().map(|crossing| crossing.distance),
+        })
+    } else {
+        model
+            .spinor_factorized
+            .as_ref()
+            .map(|f| run_log::Factorized {
+                kept: f.kept,
+                eigenpairs: f.eigenpairs,
+                leaves: f.leaves.len(),
+                candidates: f.candidates,
+                stored_numbers: f.stored_numbers(),
+                error_bound_ha: f.error_bound,
+                gap: None,
+                crossing_distance_bohr: None,
+            })
+    }
+}
+
+/// The `[ELECTRONS]` block. A crystal (`periodic`, its native result) states its grid, k mesh and
+/// electrons per cell. Otherwise the run's `integrals` (`None` without a geometry) give the
+/// discretization lines, `problem` (`None` for a classical run) the register, and `raw` (the
+/// native result's record) the electrons of a classical run. `two_body` is the requested
+/// `(representation, truncation_ev)` of a run that asked for `two_body=`, read with `model` (the
+/// active-space model, `None` while not built); `loaded_two_body` is the record of a loaded
+/// Hamiltonian file (`snapshot_two_body`).
 #[pyfunction]
-fn problem_term_count(problem: PyRef<'_, PyQuantumProblem>) -> usize {
-    problem.inner.hamiltonian.terms.len()
+#[pyo3(signature = (problem, raw, periodic, integrals, *, model=None, unit, grid_spacing=None, kinetic=None, two_body=None, loaded_two_body=None, kpts, charge=None, taper, mapping))]
+#[allow(clippy::too_many_arguments)]
+fn run_log_electrons<'py>(
+    py: Python<'py>,
+    problem: Option<PyRef<'py, PyQuantumProblem>>,
+    raw: &Bound<'py, PyDict>,
+    periodic: Option<PyRef<'py, PyPeriodicResult>>,
+    integrals: Option<PyRef<'py, PyIntegrals>>,
+    model: Option<Bound<'py, PyAny>>,
+    unit: &str,
+    grid_spacing: Option<f64>,
+    kinetic: Option<String>,
+    two_body: Option<(String, Option<f64>)>,
+    loaded_two_body: Option<Bound<'py, PyDict>>,
+    kpts: [usize; 3],
+    charge: Option<i64>,
+    taper: bool,
+    mapping: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let needed = |what: &str| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "the run log of a geometry needs its {what}"
+        ))
+    };
+    let spacing = || grid_spacing.ok_or_else(|| needed("requested grid spacing"));
+    let charge = || charge.ok_or_else(|| needed("charge"));
+    if let Some(periodic) = periodic {
+        let crystal = &periodic.crystal;
+        let block = run_log::crystal_electrons(&run_log::CrystalElectrons {
+            grid_spacing: spacing()?,
+            grid: (&crystal.grid).into(),
+            kpoints: kpts,
+            kpoints_used: crystal.points.len(),
+            charge: charge()?,
+            spin_polarized: crystal.spins == 2,
+            spinor: crystal.spinor,
+            basis_functions: crystal.m,
+            electrons: crystal.electrons,
+        })
+        .map_err(error)?;
+        return lines(py, block);
+    }
+    let discretization = match &integrals {
+        None => None,
+        Some(integrals) => {
+            let two_body = match two_body {
+                None => None,
+                Some((representation, truncation_ev)) => {
+                    let factorized = if representation == "dense" {
+                        None
+                    } else {
+                        match &model {
+                            None => None,
+                            Some(model) => factorized(&model.cast::<PyModel>()?.borrow()),
+                        }
+                    };
+                    let request = run_log::TwoBodyRequest {
+                        representation,
+                        truncation_ev,
+                    };
+                    Some(
+                        run_log::two_body_text(
+                            &cholesky(integrals)?,
+                            &request,
+                            factorized.as_ref(),
+                            unit,
+                        )
+                        .map_err(error)?,
+                    )
+                }
+            };
+            Some(run_log::Discretization {
+                grid_spacing: spacing()?,
+                grid: (&integrals.inner.grid).into(),
+                kinetic,
+                two_body,
+                kpoints: kpts,
+                charge: charge()?,
+            })
+        }
+    };
+    let loaded = match (&discretization, loaded_two_body) {
+        (None, Some(record)) => Some(
+            run_log::loaded_two_body_text(
+                &run_log::LoadedTwoBody {
+                    representation: require(&record, "representation")?,
+                    truncation_ev: require(&record, "truncation_ev")?,
+                    error_bound_ev: require(&record, "error_bound_ev")?,
+                },
+                unit,
+            )
+            .map_err(error)?,
+        ),
+        _ => None,
+    };
+    let (particles, spatial_orbitals, register) = match &problem {
+        Some(problem) => {
+            let inner = &problem.inner;
+            let tapering = match (taper, &inner.taper) {
+                (false, _) => run_log::Tapering::Off,
+                (true, None) => run_log::Tapering::NoneFound,
+                (true, Some(found)) => run_log::Tapering::Removed {
+                    removed: found.anchors.len(),
+                    qubits_before: found.n,
+                    signs: found.signs.clone(),
+                    dropped: inner.dropped.len(),
+                },
+            };
+            let [alpha, beta] = inner.encoding.particles;
+            (
+                [alpha as u64, beta as u64],
+                inner.encoding.modes / 2,
+                Some(run_log::Register {
+                    tapering,
+                    mapping: mapping.to_string(),
+                    terms: inner.hamiltonian.terms.len(),
+                    qubits: inner.n_qubits(),
+                }),
+            )
+        }
+        None => {
+            let orbitals = integrals.as_ref().map(|i| i.inner.m()).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "a classical run log needs the integrals it ran on",
+                )
+            })?;
+            (require::<[u64; 2]>(raw, "num_particles")?, orbitals, None)
+        }
+    };
+    let block = run_log::electrons(&run_log::Electrons {
+        discretization,
+        loaded_two_body: loaded,
+        particles,
+        spatial_orbitals,
+        register,
+    })
+    .map_err(error)?;
+    lines(py, block)
+}
+
+/// The `[SCF SETUP]` block of a molecule from its SCF `snapshot` (`functional`, `method`) and the
+/// `scf_options` the user set (`max_iterations`, `tolerance`, `diis`; the engine's defaults
+/// otherwise).
+#[pyfunction]
+fn run_log_scf_setup<'py>(
+    py: Python<'py>,
+    snapshot: &Bound<'py, PyDict>,
+    options: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let functional: Option<String> = get(snapshot, "functional")?;
+    let method: String = require(snapshot, "method")?;
+    let overrides = run_log::ScfOverrides {
+        max_iterations: get(options, "max_iterations")?,
+        tolerance: get(options, "tolerance")?,
+        diis: options
+            .get_item("diis")?
+            .map(|diis| diis.is_truthy())
+            .transpose()?,
+    };
+    let block = run_log::scf_setup(functional.as_deref(), &method, &overrides).map_err(error)?;
+    lines(py, block)
+}
+
+/// The `[SCF ITERATIONS]` rows of a molecule's SCF `snapshot` (its `history` of
+/// `(iteration, energy, delta, residual)` in Hartree) in `unit`.
+#[pyfunction]
+fn run_log_scf_rows<'py>(
+    py: Python<'py>,
+    snapshot: &Bound<'py, PyDict>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let history: Vec<(usize, f64, Option<f64>, f64)> = require(snapshot, "history")?;
+    let records: Vec<run_log::ScfRecord> = history
+        .into_iter()
+        .map(
+            |(iteration, energy_ha, delta_ha, residual)| run_log::ScfRecord {
+                iteration,
+                energy_ha,
+                delta_ha,
+                residual,
+                moment: None,
+            },
+        )
+        .collect();
+    rows(py, run_log::scf_rows(&records, unit).map_err(error)?)
+}
+
+/// The `[SCF SETUP]` block of a crystal: the options its SCF ran with, read from its result.
+#[pyfunction]
+fn run_log_crystal_scf_setup<'py>(
+    py: Python<'py>,
+    periodic: PyRef<'py, PyPeriodicResult>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let options = &periodic.inner.options;
+    let block = run_log::crystal_scf_setup(&run_log::CrystalScf {
+        functional: periodic.crystal.functional.clone(),
+        max_iterations: options.max_iterations,
+        tolerance: options.tolerance,
+        density_tolerance: options.density_tolerance,
+        algorithm: options.algorithm.name().to_string(),
+        mixing: options.mixing,
+        history: options.history,
+        smearing: options.smearing.name().to_string(),
+        width_ha: options.width,
+        eigensolver: options.eigensolver.name().to_string(),
+    });
+    lines(py, block)
+}
+
+/// The `[SCF ITERATIONS]` rows of a crystal: the free energy per cell in `unit`, its change, the
+/// density residual and, spin-polarized, the magnetization per cell.
+#[pyfunction]
+fn run_log_crystal_scf_rows<'py>(
+    py: Python<'py>,
+    periodic: PyRef<'py, PyPeriodicResult>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let spin = periodic.crystal.spins == 2;
+    let records: Vec<run_log::ScfRecord> = periodic
+        .inner
+        .history
+        .iter()
+        .map(|it| run_log::ScfRecord {
+            iteration: it.iteration,
+            energy_ha: it.free_energy,
+            delta_ha: it.delta,
+            residual: it.residual,
+            moment: spin.then_some(it.magnetization),
+        })
+        .collect();
+    rows(py, run_log::scf_rows(&records, unit).map_err(error)?)
+}
+
+/// The DFT+U lines of `[SCF SUMMARY]` from the native result's record `raw` (`hubbard`, one
+/// shell per atom in Hartree, and `hubbard_energy`), in `unit`; empty without the correction.
+#[pyfunction]
+fn run_log_hubbard<'py>(
+    py: Python<'py>,
+    raw: &Bound<'py, PyDict>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shells = match get::<Vec<Bound<'py, PyDict>>>(raw, "hubbard")? {
+        None => None,
+        Some(records) => Some(
+            records
+                .iter()
+                .map(|s| {
+                    Ok(run_log::HubbardShell {
+                        symbol: require(s, "symbol")?,
+                        l: require(s, "shell")?,
+                        u_ha: require(s, "u_ha")?,
+                        j_ha: require(s, "j_ha")?,
+                        u_eff_ha: require(s, "u_eff_ha")?,
+                        source: get(s, "U_source")?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        ),
+    };
+    let block =
+        run_log::hubbard(get(raw, "hubbard_energy")?, shells.as_deref(), unit).map_err(error)?;
+    lines(py, block)
+}
+
+/// `([ACTIVE SPACE] lines, {"orbitals": rows})` of the active-space `model`: the selector
+/// `method`, the role of each of the `orbitals` source orbitals, and the warning of the exactly
+/// degenerate groups the selection splits (`split`, from `MeanField.split_groups`).
+#[pyfunction]
+fn run_log_active_space<'py>(
+    py: Python<'py>,
+    model: PyRef<'py, PyModel>,
+    split: Vec<Bound<'py, PyDict>>,
+    method: &str,
+    orbitals: usize,
+) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    let descriptions = split
+        .iter()
+        .map(|group| require::<String>(group, "description"))
+        .collect::<PyResult<Vec<_>>>()?;
+    let (fields, tables) = run_log::active_space(
+        method,
+        &model.source.frozen_indices,
+        &model.source.orbital_indices,
+        orbitals,
+        &descriptions,
+    );
+    let out = PyDict::new(py);
+    for (name, rows) in tables {
+        out.set_item(name, rows)?;
+    }
+    Ok((lines(py, fields)?, out))
+}
+
+/// `(lineage lines, start energy)` of a run that did not start from the reference. A resumed run
+/// (`resumed`, from `snapshot_lineage`, restored from `path`) states what it was restored from,
+/// and its first `dE` is measured from the restored energy. A search with `transfer=True`
+/// (`search`, its native record, `None` for a run that is not a search) states where its chain
+/// started, and its start energy is `None`. A fresh run has none.
+#[pyfunction]
+fn run_log_lineage<'py>(
+    py: Python<'py>,
+    resumed: Option<Bound<'py, PyDict>>,
+    path: &str,
+    search: Option<Bound<'py, PyDict>>,
+    problem: Option<PyRef<'py, PyQuantumProblem>>,
+    unit: &str,
+) -> PyResult<(Bound<'py, PyDict>, Option<f64>)> {
+    if let Some(record) = resumed {
+        let (block, energy) = run_log::resumed(
+            &run_log::Resumed {
+                path: path.to_string(),
+                operators: require(&record, "num_operators")?,
+                parameters: require(&record, "num_parameters")?,
+                energy_ha: require(&record, "energy_ha")?,
+            },
+            unit,
+        )
+        .map_err(error)?;
+        return Ok((lines(py, block)?, Some(energy)));
+    }
+    let carried = match &search {
+        Some(raw) => get::<Bound<'py, PyDict>>(raw, "transfer")?,
+        None => None,
+    };
+    let (Some(raw), Some(carried)) = (search, carried.filter(|c| !c.is_empty())) else {
+        return Ok((PyDict::new(py), None));
+    };
+    let transfer = run_log::Transfer {
+        accepted: require::<Bound<'py, PyAny>>(&carried, "accepted")?.is_truthy()?,
+        reason: match carried.get_item("reason")? {
+            Some(reason) => reason.str()?.to_string(),
+            None => "None".into(),
+        },
+        confidence: get(&carried, "confidence")?.unwrap_or(0.0),
+        indices: get(&carried, "indices")?,
+    };
+    let relaxed = match get::<Bound<'py, PyDict>>(&raw, "seed_relaxation")? {
+        Some(relaxation) => Some(require::<f64>(&relaxation, "energy_ha")?),
+        None => None,
+    };
+    let labels: Vec<String> = match &problem {
+        Some(problem) => problem.inner.pool.iter().map(|g| g.label.clone()).collect(),
+        None => Vec::new(),
+    };
+    let block = run_log::transfer_start(&transfer, relaxed, &labels, unit).map_err(error)?;
+    Ok((lines(py, block)?, None))
+}
+
+/// The driver's lines of `[OPTIMIZATION SETUP]` for `problem` (its pool and register) and the
+/// native result's record `raw` (a learned search's proposal model). `search` is the validated
+/// search options of a `vasqa`/`valsqa` run (`None` otherwise), with its `record` directory and
+/// the `transfer` options `(threshold, steps)` of a run that asked for `transfer=True`; `growth`
+/// is `(quenching, tetris, prune)` of every other method.
+#[pyfunction]
+#[pyo3(signature = (problem, raw, unit, pool, optimizer, search, *, method, precision, execute_circuits, record=None, transfer=None, growth, shots, sparse, sector, device=None, provider=None))]
+#[allow(clippy::too_many_arguments)]
+fn run_log_optimizer_setup<'py>(
+    py: Python<'py>,
+    problem: PyRef<'py, PyQuantumProblem>,
+    raw: &Bound<'py, PyDict>,
+    unit: &str,
+    pool: String,
+    optimizer: &Bound<'py, PyDict>,
+    search: Option<Bound<'py, PyDict>>,
+    method: &str,
+    precision: String,
+    execute_circuits: bool,
+    record: Option<std::path::PathBuf>,
+    transfer: Option<(f64, Option<u64>)>,
+    growth: (bool, bool, bool),
+    shots: u64,
+    sparse: bool,
+    sector: bool,
+    device: Option<String>,
+    provider: Option<String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let inner = &problem.inner;
+    let growth = match search {
+        None => {
+            let (reoptimize_all, tetris, prune) = growth;
+            run_log::Growth::Adapt {
+                reoptimize_all,
+                tetris,
+                prune,
+            }
+        }
+        Some(search) => {
+            let learned = mandacaru_engine::methods::resolve(method)
+                .map_err(super::request::raise)?
+                .learned;
+            let proposal_model = if learned {
+                Some(run_log::ProposalModel {
+                    ready: match raw.get_item("proposal_ready")? {
+                        Some(ready) => ready.is_truthy()?,
+                        None => false,
+                    },
+                    reason: match raw.get_item("proposal_reason")? {
+                        Some(reason) if !reason.is_none() => Some(reason.str()?.to_string()),
+                        _ => None,
+                    },
+                    update: get(raw, "model_update")?,
+                })
+            } else {
+                None
+            };
+            run_log::Growth::Search(Box::new(run_log::SearchSetup {
+                max_steps: require(&search, "max_steps")?,
+                max_length: require(&search, "max_length")?,
+                move_weights: require(&search, "move_weights")?,
+                temperatures_ha: require(&search, "temperatures")?,
+                length_penalty_ha: require(&search, "length_penalty")?,
+                proposal: require(&search, "proposal")?,
+                proposal_temperature: require(&search, "proposal_temperature")?,
+                proposal_model,
+                warm_start: require(&search, "warm_start")?,
+                replace_start: require(&search, "replace_start")?,
+                screen_insertions: require(&search, "screen_insertions")?,
+                record_directory: record.map(|path| path.display().to_string()),
+                seed: require(&search, "seed")?,
+                replicas: require(&search, "replicas")?,
+                replica_spacing: require(&search, "replica_spacing")?,
+                transfer,
+            }))
+        }
+    };
+    let backend = run_log::backend_text(shots, sparse, sector, inner.n_qubits(), || {
+        Ok(inner.register("dimension")?.len())
+    })
+    .map_err(error)?;
+    let block = run_log::optimizer_setup(
+        &run_log::OptimizerSetup {
+            pool,
+            pool_size: inner.pool.len(),
+            precision,
+            tolerance: get(optimizer, "tol")?,
+            circuit_execution: execute_circuits,
+            growth,
+            backend,
+            device,
+            provider,
+            shots,
+        },
+        unit,
+    )
+    .map_err(error)?;
+    lines(py, block)
+}
+
+/// The lines a search adds to the summary, from its native record `raw` (`acceptance_by_move`,
+/// `num_architectures`, `swap_acceptance`) and the energy of the state the chain ended on
+/// (`final_energy`, in `unit`).
+#[pyfunction]
+fn run_log_search_summary<'py>(
+    py: Python<'py>,
+    raw: &Bound<'py, PyDict>,
+    final_energy: f64,
+    unit: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut acceptance = Vec::new();
+    if let Some(moves) = get::<Bound<'py, PyDict>>(raw, "acceptance_by_move")? {
+        for (name, counts) in moves.iter() {
+            // `[accepted, proposed]`, a list or a tuple.
+            let [taken, tried]: [u64; 2] = counts.extract()?;
+            acceptance.push((name.extract::<String>()?, taken, tried));
+        }
+    }
+    let swaps: Option<[u64; 2]> = get(raw, "swap_acceptance")?;
+    let block = run_log::search_summary(
+        &run_log::SearchSummary {
+            final_energy,
+            acceptance,
+            architectures: get(raw, "num_architectures")?.unwrap_or(0),
+            replica_swaps: swaps.map(|[taken, tried]| (taken, tried)),
+        },
+        unit,
+    );
+    lines(py, block)
 }
 
 /// How the integrals are stored. `representation`, `augmentation_rank`,
@@ -194,7 +779,16 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(register_qubits, m)?)?;
     m.add_function(wrap_pyfunction!(human_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(paw_diffuse_box, m)?)?;
-    m.add_function(wrap_pyfunction!(problem_term_count, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_electrons, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_scf_setup, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_scf_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_crystal_scf_setup, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_crystal_scf_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_hubbard, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_active_space, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_lineage, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_optimizer_setup, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_search_summary, m)?)?;
     m.add_function(wrap_pyfunction!(integrals_report, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_two_body, m)?)?;

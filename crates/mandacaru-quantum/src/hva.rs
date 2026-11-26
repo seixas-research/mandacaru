@@ -1,6 +1,83 @@
 //! Hamiltonian variational groups with shared-angle product-formula stages.
-use super::{algebra::Generator, Operator, QuantumProblem, C64};
+use super::{algebra::Generator, Encoding, Operator, QuantumProblem, Space, C64};
 use mandacaru_math::{product, Error, Reservation, Result};
+
+/// The options of the Hamiltonian-variational ansatz (`ansatz={"name": "hva", ...}`), with the
+/// defaults an option left out takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HvaOptions {
+    pub layers: usize,
+    /// `"exact"` or `"trotter"`.
+    pub evolution: String,
+    pub order: usize,
+    pub steps: usize,
+    pub seed_angle: f64,
+}
+
+impl Default for HvaOptions {
+    fn default() -> Self {
+        Self {
+            layers: 2,
+            evolution: "exact".into(),
+            order: 2,
+            steps: 1,
+            seed_angle: 0.1,
+        }
+    }
+}
+
+impl QuantumProblem {
+    /// The same Hamiltonian with the Hamiltonian-variational ansatz of `options` in place of the
+    /// pool: rebuilt from the untapered encoding on the same space and precision, restricted to
+    /// the same crystal momentum and point symmetry, with the sparse matrix when this problem
+    /// holds one. A tapered problem is refused.
+    pub fn with_hva(&self, options: &HvaOptions) -> Result<QuantumProblem> {
+        if self.taper.is_some() {
+            return Err(Error::Invalid(
+                "the Hamiltonian-variational ansatz is built from the untapered Hamiltonian groups and cannot be tapered".into(),
+            ));
+        }
+        let encoding = Encoding::new(
+            &self.encoding.mapping,
+            self.encoding.modes,
+            self.encoding.particles,
+        )?;
+        let h = self.hamiltonian.copy_into(&self.context)?;
+        let mut problem = QuantumProblem::new_in(
+            &self.context,
+            encoding,
+            h,
+            if self.is_register_free() {
+                Space::Pauli {
+                    number_conserving: false,
+                }
+            } else {
+                Space::Register
+            },
+            self.dense.is_some(),
+            true,
+        )?;
+        problem.precision = self.precision;
+        problem.use_hva(
+            options.layers,
+            &options.evolution,
+            options.order,
+            options.steps,
+            options.seed_angle,
+        )?;
+        if let Some(momentum) = &self.momentum {
+            problem.restrict_momentum(momentum)?;
+        }
+        if let Some(point_symmetry) = &self.point_symmetry {
+            problem.restrict_point_symmetry(point_symmetry)?;
+        }
+        if self.sparse.is_some() {
+            problem.attach_sparse()?;
+        }
+        Ok(problem)
+    }
+}
+
 pub struct HVA {
     stages: Vec<Vec<(Operator, f64)>>,
     pub seed_angle: f64,

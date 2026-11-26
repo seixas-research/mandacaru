@@ -8,7 +8,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
 
-fn raise(e: RequestError) -> PyErr {
+pub(crate) fn raise(e: RequestError) -> PyErr {
     match e {
         RequestError::Value(m) => PyValueError::new_err(m),
         RequestError::Type(m) => PyTypeError::new_err(m),
@@ -16,7 +16,9 @@ fn raise(e: RequestError) -> PyErr {
     }
 }
 
-/// A Python value as the engine reads it (`bool` before `int`: a Python bool is an int).
+/// A Python value as the engine reads it (`bool` before `int`: a Python bool is an int). An
+/// integer-like object (a NumPy integer: `__index__`, as `operator.index` reads it) is an `int`,
+/// as the stage bindings extract it.
 fn value(v: &Bound<'_, PyAny>) -> PyResult<Value> {
     Ok(if v.is_none() {
         Value::None
@@ -31,13 +33,15 @@ fn value(v: &Bound<'_, PyAny>) -> PyResult<Value> {
         Value::Float(v.extract()?)
     } else if v.is_instance_of::<PyString>() {
         Value::Str(v.extract()?)
+    } else if let Ok(i) = v.call_method0("__index__").and_then(|i| i.extract::<i64>()) {
+        Value::Int(i)
     } else {
         Value::Other(v.repr()?.to_string())
     })
 }
 
 /// A Python mapping as ordered entries (insertion order kept).
-fn entries(v: &Bound<'_, PyAny>) -> PyResult<Entries> {
+pub(crate) fn entries(v: &Bound<'_, PyAny>) -> PyResult<Entries> {
     let dict = v.cast::<PyDict>()?;
     dict.iter()
         .map(|(k, v)| Ok((k.str()?.to_string(), value(&v)?)))
@@ -520,6 +524,19 @@ impl PyRequest {
         };
         let w = request::state_weights(&n, given.as_deref()).map_err(raise)?;
         crate::arrays::array(py, &[w.len()], w)
+    }
+
+    /// Raises, before any run, when the crystal force of the HAO supercell (central differences
+    /// of full calculations) cannot be taken: an architecture search, or a Hamiltonian supplied
+    /// by an option of `supplied` (`hamiltonian`, `load_hamiltonian`, `native_model`), is
+    /// refused by name (`session::periodic_quantum::refuse_finite_difference`).
+    fn refuse_finite_difference_forces(&self, supplied: Vec<String>) -> PyResult<()> {
+        let supplied: Vec<&str> = supplied.iter().map(String::as_str).collect();
+        mandacaru_engine::session::periodic_quantum::refuse_finite_difference(
+            self.capability,
+            &supplied,
+        )
+        .map_err(raise)
     }
 
     /// Raises for a `parallelization` level (`kpts`, `bands`) the calculation does not have.

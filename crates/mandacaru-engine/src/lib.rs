@@ -1,10 +1,13 @@
 //! The calculation engine (REFACTOR P6): the facade the interface calls. A calculation's request
 //! is parsed and validated here once (`request`), against the one table of methods (`methods`),
-//! with the messages written as the user reads them (`format`).
+//! with the messages written as the user reads them (`format`); whole calculations run from one
+//! request in `session`, and the keyed lines of the run log's blocks are written in `run_log`.
 
 pub mod format;
 pub mod methods;
 pub mod request;
+pub mod run_log;
+pub mod session;
 
 /// A refused request, with the Python exception class the interface raises it as.
 #[derive(Clone, Debug, PartialEq)]

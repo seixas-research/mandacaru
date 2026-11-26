@@ -205,6 +205,8 @@ def test_adapt_vqe_molecule_spin_orbit_pool_variational_forces():
 # ============================================================================ #
 
 CRYSTAL_METHODS = [("vqe", {}), ("adapt-vqe", {}), ("vasqa", {"seed": 0}), ("valsqa", {"seed": 0})]
+#: The methods whose HAO crystal force the engine's finite differences give: a search is refused.
+FORCE_METHODS = CRYSTAL_METHODS[:2]
 
 
 def _h2_chain(method, options, basis="HAO"):
@@ -218,13 +220,13 @@ def _h2_chain(method, options, basis="HAO"):
     return atoms
 
 
-@pytest.mark.parametrize("method, options", CRYSTAL_METHODS)
+@pytest.mark.parametrize("method, options", FORCE_METHODS)
 def test_a_quantum_crystal_force_sums_to_zero(method, options):
     """The supercell energy is invariant under a rigid translation of the crystal (band-limited
     orbitals, G-space ion potential), so the finite-difference forces cancel. Measured
-    2026-11-10: net force 1e-10 eV/A; all four methods give F_x = -6.353022 eV/A on atom 0 to
-    1e-5 (each reaches the exact energy at 4 qubits). Before the band limit the forces were grid
-    artifacts summing to -15.5 eV/A."""
+    2026-11-10: net force 1e-10 eV/A; F_x = -6.353022 eV/A on atom 0 to 1e-5 (each method
+    reaches the exact energy at 4 qubits). Before the band limit the forces were grid artifacts
+    summing to -15.5 eV/A."""
     atoms = _h2_chain(method, options)
     forces = atoms.get_forces()
     assert forces.shape == (2, 3)
@@ -246,9 +248,37 @@ def test_a_quantum_crystal_force_is_the_derivative_of_the_reported_energy():
     assert forces[1, 1] == pytest.approx(-(energies[0] - energies[1]) / (2 * step), abs=1e-4)
 
 
-def test_a_search_force_on_a_crystal_needs_a_seed():
-    atoms = _h2_chain("vasqa", {})
-    with pytest.raises(ValueError, match="seed"):
+@pytest.mark.parametrize("method, options", CRYSTAL_METHODS[2:])
+def test_a_search_force_on_an_hao_crystal_is_refused_by_name_before_any_run(method, options):
+    """The displaced runs of a search would be separate searches: their difference is not a
+    derivative, so the engine refuses the force rather than difference them."""
+    atoms = _h2_chain(method, options)
+    with pytest.raises(NotImplementedError, match=f"method='{method}'.*separate search"):
+        atoms.get_forces()
+    assert atoms.calc.result is None
+
+
+def test_a_supplied_hamiltonian_has_no_hao_crystal_force_and_is_refused_before_any_run():
+    """No displacement moves a supplied Hamiltonian: the force would be of another calculation."""
+    source = _h2_chain("vqe", {})
+    source.get_potential_energy()
+    atoms = _h2_chain("vqe", {})
+    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="HAO",
+                           grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
+                           native_model=source.calc.result.hamiltonian, trace=False)
+    with pytest.raises(NotImplementedError, match="native_model= supplies the Hamiltonian"):
+        atoms.get_forces()
+    assert atoms.calc.result is None
+
+
+def test_an_unconverged_displaced_run_warns_naming_its_displacement():
+    """A displaced solve that stops short is reported, not differenced silently."""
+    atoms = _h2_chain("vqe", {})
+    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="HAO",
+                           grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
+                           optimizer={"method": "SLSQP", "maxiter": 1, "tol": 1e-12},
+                           parallelization={"threads": 1}, trace=False)
+    with pytest.warns(RuntimeWarning, match=r"displaced run \(atom 0, x\+h\)"):
         atoms.get_forces()
 
 

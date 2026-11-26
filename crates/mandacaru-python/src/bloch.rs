@@ -7,6 +7,7 @@ use crate::context::PyContext;
 use crate::geometry::PyGeometry;
 use crate::molecular::{PyIntegrals, PyMeanField, PyModel};
 use crate::quantum::PyQuantumProblem;
+use crate::request::{entries, raise};
 use mandacaru_math::storage::Precision;
 use mandacaru_molecular::bloch_path::bloch_path_spectral;
 use mandacaru_molecular::spectral::Poles;
@@ -94,6 +95,88 @@ pub fn paw_supercell_integrals(
     Ok(PyIntegrals {
         inner: Arc::new(inner),
     })
+}
+
+/// The central-difference crystal force of a quantum method on the HAO supercell, run by the
+/// engine from one request (`session::periodic_quantum`): every primitive atom of `geometry`
+/// moves by plus and minus the engine's step along each axis, and each displaced energy per cell
+/// is a full calculation (supercell integrals, Hartree-Fock reference, model, problem, ansatz,
+/// solve) with the calculator's options. `scf_options`, `problem_options`, `hva` and
+/// `solve_options` are the dictionaries the calculator passes to those stages. Returns
+/// `{"energies_plus_ha", "energies_minus_ha"}` (`(N, 3)`, Hartree per cell),
+/// `"forces_ha_per_bohr"` (`(N, 3)`), `"scheme"`, `"step_bohr"` and `"warnings"` (what the
+/// displaced solves reported that a calculation warns about, each naming its displacement).
+#[pyfunction]
+#[pyo3(signature=(context, geometry, magnetic_moments, mesh, *, method, basis_spec, spacing_bohr, cholesky_tolerance, precision, charge, n_electrons, crystal_orbitals, active_space, representation, truncation, scf_options, problem_options, hva, solve_options))]
+#[allow(clippy::too_many_arguments)]
+pub fn periodic_quantum_finite_difference_forces<'py>(
+    py: Python<'py>,
+    context: &PyContext,
+    geometry: &PyGeometry,
+    magnetic_moments: Vec<f64>,
+    mesh: [usize; 3],
+    method: &str,
+    basis_spec: String,
+    spacing_bohr: f64,
+    cholesky_tolerance: Option<f64>,
+    precision: &str,
+    charge: i32,
+    n_electrons: Option<usize>,
+    crystal_orbitals: &str,
+    active_space: Option<String>,
+    representation: &str,
+    truncation: Option<f64>,
+    scf_options: &Bound<'py, PyDict>,
+    problem_options: &Bound<'py, PyDict>,
+    hva: Option<Bound<'py, PyDict>>,
+    solve_options: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_engine::session::periodic_quantum::{
+        Electrons, PeriodicQuantum, Request, Supercell,
+    };
+    let (scf, problem, solve) = (
+        entries(scf_options.as_any())?,
+        entries(problem_options.as_any())?,
+        entries(solve_options.as_any())?,
+    );
+    let hva = hva.map(|h| entries(h.as_any())).transpose()?;
+    let request = PeriodicQuantum::parse(Request {
+        method,
+        supercell: Supercell {
+            mesh,
+            basis_spec,
+            spacing_bohr,
+            cholesky_tolerance,
+            precision: Precision::parse(precision).map_err(error)?,
+        },
+        electrons: Electrons {
+            charge,
+            n_electrons,
+        },
+        crystal_orbitals,
+        active_space,
+        representation,
+        truncation,
+        scf: &scf,
+        problem: &problem,
+        hva: hva.as_ref(),
+        solve: &solve,
+    })
+    .map_err(raise)?;
+    let geometry = geometry.inner.clone();
+    let result = py
+        .detach(|| request.finite_difference_forces(&context.inner, &geometry, &magnetic_moments))
+        .map_err(error)?;
+    let n = result.forces.len();
+    let rows = |values: Vec<[f64; 3]>| array(py, &[n, 3], values.into_iter().flatten().collect());
+    let out = PyDict::new(py);
+    out.set_item("energies_plus_ha", rows(result.energies_plus)?)?;
+    out.set_item("energies_minus_ha", rows(result.energies_minus)?)?;
+    out.set_item("forces_ha_per_bohr", rows(result.forces)?)?;
+    out.set_item("scheme", result.scheme)?;
+    out.set_item("step_bohr", result.step_bohr)?;
+    out.set_item("warnings", result.warnings)?;
+    Ok(out)
 }
 
 /// `{"mesh", "n_cells", "kpoints", "madelung_ha", "n_primitive", "orbital_cell",

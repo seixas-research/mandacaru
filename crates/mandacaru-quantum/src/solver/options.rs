@@ -88,6 +88,60 @@ pub struct SolveOptions {
     /// Set `false` to restart each growth step from the identity curvature estimate.
     pub carry_hessian: bool,
 }
+/// A ground-state solve as the interface asks for it: the growth controls, the convergence
+/// thresholds and the optimizer. [`GroundSolve::options`] fills the rest of [`SolveOptions`] with
+/// its defaults (seed 0, no continuation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundSolve {
+    pub adapt: bool,
+    pub trotter: bool,
+    pub quenching: bool,
+    pub tetris: bool,
+    pub prune: bool,
+    pub max_growth: usize,
+    pub gradient_tolerance: Option<f64>,
+    pub energy_tolerance: Option<f64>,
+    pub optimizer: optimizer::Method,
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub tolerance: Option<f64>,
+    pub track_best: bool,
+}
+
+impl GroundSolve {
+    /// The solve options, with the curvature of a carried sequence (`hessian`) and the mid-run
+    /// checkpoint writer, when there are any.
+    pub fn options(
+        &self,
+        hessian: Option<Vec<f64>>,
+        checkpoint: Option<Checkpointing>,
+    ) -> SolveOptions {
+        SolveOptions {
+            adapt: self.adapt,
+            trotter: self.trotter,
+            quenching: self.quenching,
+            tetris: self.tetris,
+            prune: self.prune,
+            checkpoint,
+            max_growth: self.max_growth,
+            gradient_tolerance: self.gradient_tolerance,
+            energy_tolerance: self.energy_tolerance,
+            optimizer: optimizer::Options {
+                method: self.optimizer,
+                max_iterations: self.max_iterations,
+                max_evaluations: self.max_evaluations,
+                tolerance: self.tolerance,
+                seed: 0,
+                track_best: self.track_best,
+                ..Default::default()
+            },
+            hessian,
+            continuation: false,
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for SolveOptions {
     fn default() -> Self {
         Self {
