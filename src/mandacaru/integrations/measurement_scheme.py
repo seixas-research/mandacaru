@@ -32,8 +32,8 @@ def validate(scheme, *, execute_circuits, hamiltonian, load_hamiltonian, mapping
     * ``taper=True`` and ``ansatz="hva"``: their registers and generators are not the untapered
       Jordan-Wigner ones the Givens networks act on.
 
-    The spinor and complex-integral refusals, and a crystal, are raised where the model is
-    known (``problem(measurement=...)``, in Rust, and the calculator's ``run``).
+    A spinor model is measured by complex Givens networks; the complex-integral refusal of a
+    spin-free model and a crystal are raised where the model is known (Rust, and ``run``).
     """
     if scheme not in SCHEMES:
         raise ValueError(f"unknown measurement_scheme {scheme!r}; choose one of {SCHEMES}")

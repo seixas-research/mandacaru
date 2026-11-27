@@ -20,7 +20,7 @@ use mandacaru_molecular::{
     MolecularIntegrals, ScfOptions,
 };
 use nalgebra::DMatrix;
-use paw_molecular_support::{integrals, H2};
+use paw_molecular_support::{copper_hydride_on, integrals, H2};
 
 type Matrix = DMatrix<C64>;
 
@@ -117,27 +117,113 @@ fn the_spinor_first_order_fock_of_a_magnetized_reference_is_the_derivative_of_th
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The excited-state force of a magnetized reference with a gradient functional is refused by
-/// name (the PBE kernel follows reconverged energies on the bent H3 to 4e-10 Ha/Bohr, but not on
-/// H2+ nor, in its first-order Fock, on H2 with three electrons: see the two tests above).
+/// The excited-state force of a magnetized PBE spinor reference: a reference with both spins
+/// occupied has it, and on the bent H3 (two up, one down) its spin-conserving state's force is the
+/// unrestricted one (the collinear twin; the spin-flip forces of H2 with three electrons followed
+/// reconverged energies to 3e-10 Ha/Bohr when the gate was lifted, 2026-11-27); H2+ (one
+/// electron, fully polarized) is refused by name, since PBE's `phi(zeta)` is not differentiable
+/// at full polarization.
 #[test]
-fn the_excited_state_force_of_a_magnetized_pbe_reference_is_refused_by_name() {
+fn a_magnetized_pbe_reference_has_its_excited_state_force_unless_fully_polarized() {
     use mandacaru_molecular::excitations::excited_state;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "dual");
-        let state = spinor_state(&base, "pbe", 3);
-        let error = excited_state(
-            &base,
-            &state,
-            &request(None, Approximation::TammDancoff, 3),
-            0,
-        )
-        .err()
-        .expect("a magnetized PBE reference must be refused");
-        let text = error.to_string();
-        eprintln!("{text}");
-        assert!(text.contains("gradient functional"), "{text}");
+        let tda = request(None, Approximation::TammDancoff, 6);
+        let ion = spinor_state(&base, "pbe", 1);
+        let text = excited_state(&base, &ion, &tda, 0)
+            .err()
+            .expect("a fully polarized PBE reference must be refused")
+            .to_string();
+        assert!(text.contains("fully polarized"), "{text}");
+        // The twin on the bent H3 (no symmetry, so its roots are single).
+        let base = integrals(&ctx, &H3, "dual");
+        let spinor = spinor_state(&base, "pbe", 3);
+        let polarized = base.kohn_sham("pbe", [2, 1], true, &options()).unwrap();
+        assert!(polarized.converged);
+        // A root single in both spectra (a multiplet has no single gradient).
+        let single = |roots: &[f64], j: usize| {
+            (0..roots.len()).all(|k| k == j || (roots[k] - roots[j]).abs() > 1e-6)
+        };
+        let unrestricted = excitations(&base, &polarized, &tda).unwrap().energies;
+        let roots = excitations(&base, &spinor, &tda).unwrap().energies;
+        let (root, twin) = (0..unrestricted.len())
+            .filter(|&j| single(&unrestricted, j))
+            .find_map(|j| {
+                roots
+                    .iter()
+                    .position(|w| (w - unrestricted[j]).abs() < 1e-7)
+                    .filter(|&t| single(&roots, t))
+                    .map(|t| (j, t))
+            })
+            .expect("a single spin-conserving state in both spectra");
+        let collinear = excited_state(&base, &polarized, &tda, root).unwrap();
+        let force = excited_state(&base, &spinor, &tda, twin).unwrap();
+        let miss = force
+            .gradient
+            .total
+            .as_slice()
+            .iter()
+            .zip(collinear.gradient.total.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        eprintln!("bent H3, PBE: spin-conserving state {twin}, |spinor - unrestricted| {miss:.2e} Ha/Bohr");
+        assert!(miss < 1e-8, "{miss:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// Spinor DFT+U: without spin-orbit coupling a closed shell's spinor states are the restricted
+/// singlets once and the triplets three times, each triplet member with the triplet's energy at
+/// every geometry (so with its gradient). On CuH with a Dudarev shell on copper's 3d (an
+/// occupation near 10; a coarse grid and s and d shells only, since the twin is an identity of
+/// the two routes) the excited-state force of a member of the lowest triplet is the restricted
+/// +U triplet's (the spinor directions are magnetizations and carry the imaginary +U term in
+/// their spin blocks), and the fixed-density contraction at the reference, the +U projections
+/// included, is the ground-state gradient. The singlet, Liechtenstein, the 0.5 Bohr grid with p
+/// shells and the state-averaged triplet matched to 6e-11 Ha/Bohr or better (2026-11-27,
+/// `dev_plan/SOC_PLAN.md` SOC-10b).
+#[test]
+fn a_spinor_hubbard_reference_has_the_restricted_excited_state_forces() {
+    use mandacaru_molecular::excitations::{excited_state, gradient::seams};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let (base, electrons) = copper_hydride_on(&ctx, Some(("dudarev", 20., 0.)), 0.7, &[0, 2]);
+        let spinor = spinor_state(&base, "lda", electrons);
+        let restricted = base
+            .kohn_sham("lda", [electrons / 2; 2], false, &options())
+            .unwrap();
+        assert!(restricted.converged);
+        let spinors =
+            excitations(&base, &spinor, &request(None, Approximation::Casida, 5)).unwrap();
+        let found = &spinors.energies;
+        let triplet = request(Some(Spin::Triplet), Approximation::Casida, 2);
+        let roots = excitations(&base, &restricted, &triplet).unwrap().energies;
+        // The lowest triplet, single in the restricted spectrum (a Pi pair has no single
+        // gradient), is the spinor's lowest state three times over.
+        assert!(roots[1] - roots[0] > 1e-6, "{roots:?}");
+        let members = found
+            .iter()
+            .filter(|w| (*w - roots[0]).abs() < 1e-7)
+            .count();
+        assert!(
+            members == 3 && (found[0] - roots[0]).abs() < 1e-7,
+            "{found:?} {roots:?}"
+        );
+        let collinear = excited_state(&base, &restricted, &triplet, 0).unwrap();
+        let (force, _, diagnostics) = seams::spinor_state(&base, &spinor, &spinors, 0).unwrap();
+        let miss = force
+            .iter()
+            .zip(collinear.gradient.total.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        eprintln!(
+            "CuH, Dudarev: triplet |spinor - restricted| {miss:.2e} Ha/Bohr, ground contraction \
+             miss {:.2e}",
+            diagnostics.ground
+        );
+        assert!(diagnostics.ground < 1e-9, "{:e}", diagnostics.ground);
+        assert!(miss < 1e-8, "{miss:e}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -485,6 +571,45 @@ fn the_generalized_hartree_fock_roots_of_a_closed_shell_are_the_restricted_multi
                 &collinear[..6]
             );
             assert!(worst < 1e-8, "{}: {worst:.3e}", approximation.name());
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The iterative Casida of a magnetized spinor reference whose spin turns `N` (of `A + B`) are
+/// not those of `A - B` (the bent H3, two up and one down: the dense path), the solver used above
+/// the dense limit: its roots are the dense solve's, the turns' partners at zero skipped.
+#[test]
+fn the_subspace_casida_of_a_magnetized_spinor_reference_has_the_dense_roots() {
+    use mandacaru_molecular::excitations::spinor::subspace_casida_roots;
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        // The bent H3 and a displaced one (where a Davidson deflating `N` from both operators
+        // stalled at 1.5e-7, 2026-11-16).
+        let mut displaced = H3;
+        displaced[2][1] += 0.05;
+        for (name, positions) in [("at rest", H3), ("displaced", displaced)] {
+            let base = integrals(&ctx, &positions, "dual");
+            let state = spinor_state(&base, "lda", 3);
+            let casida = request(None, Approximation::Casida, 6);
+            let dense = excitations(&base, &state, &casida).unwrap().energies;
+            let (roots, residuals, iterations) =
+                subspace_casida_roots(&base, &state, &casida).unwrap();
+            // Each state is the pair `k`, `i k`: the dense energies are every other root.
+            let iterative: Vec<f64> = roots.iter().step_by(2).copied().collect();
+            let gap = dense
+                .iter()
+                .zip(&iterative)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+            let worst = residuals.iter().copied().fold(0f64, f64::max);
+            eprintln!(
+                "bent H3 {name}, Casida: subspace against dense {gap:.2e} Ha over {} roots, \
+                 {iterations} iterations, residual {worst:.1e}",
+                dense.len().min(iterative.len())
+            );
+            assert!(iterative.len() >= 6, "{iterative:?}");
+            assert!(gap < 1e-8, "{name}: {gap:e}\n{dense:?}\n{iterative:?}");
         }
     }
     assert_eq!(ctx.memory_used(), 0);

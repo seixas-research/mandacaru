@@ -60,14 +60,14 @@ pub(super) fn validate_subspace_weights(weights: &[f64]) -> Result<()> {
 
 impl QuantumProblem {
     pub fn subspace_ref_rows(&self, count: usize) -> Result<Vec<usize>> {
-        if self.total_number {
-            return Err(Error::Unsupported(
-                "a subspace calculation on a spinor model is not supported: its shared ansatz stops \
-                 at least 2.7e-3 Ha above the exact excited levels (HBr, 10 qubits, the lowest \
-                 determinants as references), so its roots would be wrong; the ground state of a \
-                 spinor model runs with vqe, adapt-vqe, vasqa and valsqa"
-                    .into(),
-            ));
+        if self.total_number && self.pool_name != "spin-orbit-generalized" {
+            return Err(Error::Unsupported(format!(
+                "a subspace calculation on a spinor model needs pool='spin-orbit-generalized' \
+                 (the default of subspace-adapt-vqe): one ansatz grows over several references, \
+                 and the {} pool of the first reference's excitations stops 2.7e-3 Ha above the \
+                 exact excited levels (HBr, 10 qubits)",
+                self.pool_name
+            )));
         }
         let states = self.sector_determinants()?;
         if count == 0 || count > states.len() {
@@ -75,11 +75,40 @@ impl QuantumProblem {
                 "number of subspace states exceeds the particle sector or is zero".into(),
             ));
         }
-        Ok(states
-            .into_iter()
-            .take(count)
-            .map(|(_, _, row)| row)
-            .collect())
+        if !self.total_number {
+            return Ok(states
+                .into_iter()
+                .take(count)
+                .map(|(_, _, row)| row)
+                .collect());
+        }
+        // A spinor model: each determinant is followed by its time-reversed partner (the slots of
+        // a Kramers pair, `k` and `m + k`, swapped), so the references hold both members of a
+        // degenerate pair of levels; taken in the rank order alone, the shared ansatz skipped one
+        // member of the excited Kramers pair of HBr and returned the level above it.
+        let m = self.encoding.modes / 2;
+        let low = (1u64 << m) - 1;
+        let partner = |occupation: u64| ((occupation & low) << m) | ((occupation >> m) & low);
+        let rows: std::collections::HashMap<u64, usize> = states
+            .iter()
+            .map(|&(_, std::cmp::Reverse(occupation), row)| (occupation, row))
+            .collect();
+        let mut taken = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(count);
+        for &(_, std::cmp::Reverse(occupation), row) in &states {
+            for (occupation, row) in [(occupation, Some(row)), (partner(occupation), None)] {
+                let row = row.or_else(|| rows.get(&occupation).copied());
+                if let Some(row) = row {
+                    if out.len() < count && taken.insert(row) {
+                        out.push(row);
+                    }
+                }
+            }
+            if out.len() == count {
+                break;
+            }
+        }
+        Ok(out)
     }
     pub(super) fn subspace_evaluate<A: Amplitude>(
         &self,

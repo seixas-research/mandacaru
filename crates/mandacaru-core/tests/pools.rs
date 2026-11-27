@@ -49,6 +49,14 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
         let encoding = Encoding::new(mapping, 4, [1, 1]).unwrap();
         let pool = pools::build(&ctx, &encoding, "spin-orbit", true).unwrap();
         assert_eq!(pool.operators.len(), 10);
+        // Generalized over the four slots: six pairs of singles and the three pairings of the one
+        // quadruple, each a real and an imaginary generator.
+        let generalized = pools::build(&ctx, &encoding, "spin-orbit-generalized", true).unwrap();
+        assert_eq!(generalized.operators.len(), 2 * 6 + 2 * 3);
+        assert!(generalized
+            .operators
+            .iter()
+            .all(|g| g.operator.is_antihermitian()));
         let mut number = Operator::new(&ctx, 4, &[]).unwrap();
         for p in 0..4 {
             number = number

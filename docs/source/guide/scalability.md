@@ -14,8 +14,9 @@ Two options choose how the operators are held.
 * `sector` restricts every operator and state to the particle-number sector, the
   `C(M, n_alpha) C(M, n_beta)` states with the right electron counts, instead of
   all $2^n$. It is `True`, `False` or `None`; `None` (the default) means on
-  unless the pool is `"qubit"` (it conserves no particle number) or `"spin-orbit"`
-  (it conserves the total electron count but mixes alpha and beta), or the ansatz is
+  unless the pool is `"qubit"` (it conserves no particle number), `"spin-orbit"` or
+  `"spin-orbit-generalized"` (they conserve the total electron count but mix alpha and
+  beta), or the ansatz is
   the HVA.
 * `sparse` is `True` or `False` and holds the operators in compressed sparse
   form instead of dense matrices.

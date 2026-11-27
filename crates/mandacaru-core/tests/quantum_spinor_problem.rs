@@ -1,7 +1,7 @@
 //! The problem of a spinor (generalized-orbital) model: its spin slots are not spins, so only the
 //! total electron count is conserved, only the spin-orbit pool (and the individual Pauli one) is
-//! allowed, and a subspace calculation, whose determinant references the problem cannot choose
-//! with symmetry, is refused by name. A collinear problem keeps all of its behavior.
+//! allowed, and a subspace calculation takes its determinant references from the total-number
+//! sector on the generalized spin-orbit pool. A collinear problem keeps all of its behavior.
 
 use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{Context, Error, C64};
@@ -43,7 +43,7 @@ fn refusal(error: Error) -> String {
 }
 
 #[test]
-fn a_spinor_problem_conserves_the_total_number_and_takes_two_pools() {
+fn a_spinor_problem_conserves_the_total_number_and_takes_the_spin_orbit_pools() {
     let ctx = context();
     let mut problem = QuantumProblem::spinor_in(
         &ctx,
@@ -64,6 +64,7 @@ fn a_spinor_problem_conserves_the_total_number_and_takes_two_pools() {
         );
     }
     problem.use_pool("spin-orbit", true).unwrap();
+    problem.use_pool("spin-orbit-generalized", true).unwrap();
     let mut register = QuantumProblem::spinor_in(
         &ctx,
         encoding(),
@@ -95,10 +96,14 @@ fn a_collinear_problem_keeps_both_counts_and_every_pool() {
     }
 }
 
+/// The references of a spinor subspace calculation are determinants of the total-number sector
+/// (all six of two electrons in four slots, not the one of the per-spin split); the pool of the
+/// first reference's excitations is refused by name for a subspace, the generalized one is taken.
+/// (`quantum_spinor_files` runs the subspace to the exact levels of a generic spinor model.)
 #[test]
-fn a_subspace_calculation_on_a_spinor_problem_is_refused_by_name() {
+fn a_spinor_subspace_takes_total_number_references_and_the_generalized_pool() {
     let ctx = context();
-    let spinor = QuantumProblem::spinor_in(
+    let mut spinor = QuantumProblem::spinor_in(
         &ctx,
         encoding(),
         spin_mixing(&ctx),
@@ -108,7 +113,13 @@ fn a_subspace_calculation_on_a_spinor_problem_is_refused_by_name() {
     )
     .unwrap();
     let message = refusal(spinor.subspace_ref_rows(2).unwrap_err());
-    assert!(message.contains("spinor model"), "{message}");
+    assert!(message.contains("spin-orbit-generalized"), "{message}");
+    spinor.use_pool("spin-orbit-generalized", true).unwrap();
+    let rows = spinor.subspace_ref_rows(6).unwrap();
+    let mut distinct = rows.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 6, "{rows:?}");
     let collinear = QuantumProblem::new_in(
         &ctx,
         encoding(),

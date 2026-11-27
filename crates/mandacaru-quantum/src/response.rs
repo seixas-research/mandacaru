@@ -144,19 +144,15 @@ fn real(values: &[C64], what: &str) -> Result<Vec<f64>> {
 }
 
 /// The Hamiltonians with an analytic variational force, by [`MolecularIntegrals::kind`]: a PAW-LCAO
-/// molecule. A PAW-LCAO supercell is refused until its derivative exists (Bloch-VQE stage 6a; its
-/// crystal forces run by central finite differences), the all-electron bases have none.
+/// molecule and a PAW-LCAO supercell (with or without spin-orbit coupling); the all-electron bases
+/// have none.
 fn require_analytic_forces(integrals: &MolecularIntegrals) -> Result<()> {
     use mandacaru_molecular::periodic::paw::HamiltonianKind;
     match integrals.kind() {
         HamiltonianKind::PawMolecule if integrals.corrections.is_some() => Ok(()),
         // Bloch-VQE stage 6a: the explicit derivative through the crystal's engines at the mesh
-        // (`molecular::periodic::paw::fixed_density_gradient`).
-        HamiltonianKind::PawSupercell if integrals.has_spin_orbit() => Err(mandacaru_math::Error::Unsupported(
-            "the variational force of a spin-orbit PAW-LCAO supercell is not implemented: the \
-             derivative of the folded spin-orbit term has no engine yet"
-                .into(),
-        )),
+        // (`molecular::periodic::paw::fixed_density_gradient`; a spin-orbit supercell's through
+        // `spinor_fixed_density_gradient`, SOC-7b).
         HamiltonianKind::PawSupercell => Ok(()),
         _ => Err(mandacaru_math::Error::Unsupported(
             "variational forces are analytic and PAW-LCAO only; the all-electron (HAO) basis has none: \
@@ -422,9 +418,20 @@ fn explicit_gradient(
         Some(held) => held,
         None => integrals.prepare_fixed_density()?,
     };
-    let mut analytic = integrals.fixed_density_gradient_prepared(&grid, &relaxed.densities)?;
+    let supercell =
+        integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
+    let mut analytic = match (&relaxed.spin_orbit, supercell) {
+        // A spin-orbit supercell's one-body part (the folded term included) runs on the spinor
+        // density through the crystal's spinor engine at the mesh.
+        (Some(density), true) => mandacaru_molecular::periodic::paw::spinor_fixed_density_gradient(
+            integrals,
+            &relaxed.densities,
+            density,
+        )?,
+        _ => integrals.fixed_density_gradient_prepared(&grid, &relaxed.densities)?,
+    };
     prepared.grid = Some(grid);
-    if let Some(density) = &relaxed.spin_orbit {
+    if let Some(density) = relaxed.spin_orbit.as_ref().filter(|_| !supercell) {
         let setup = integrals
             .paw_setup
             .as_ref()
@@ -465,6 +472,62 @@ pub fn relaxed_gradient(
     Ok(analytic.total.as_slice().to_vec())
 }
 
+/// The one- and two-body densities of a k-space spinor model (over its Bloch spinors `bloch`,
+/// `n x n` in the Lowdin frame, the full space) in the reference's spinors: with
+/// `R = C_ref^+ C_bloch`, `gamma_ref = conj(R) gamma R^T` and each creation index of the two-body
+/// density turned by `conj(R)`, each annihilation index by `R` (the convention of
+/// `lift_bloch_rdms`).
+fn spinor_rdms_in_reference(
+    reference: &MeanField,
+    bloch: &Matrix,
+    one: &[C64],
+    two: &[C64],
+) -> Result<(Vec<C64>, Vec<C64>)> {
+    let n = bloch.ncols();
+    if reference.model_orbitals.shape() != (n, n)
+        || bloch.nrows() != n
+        || one.len() != n * n
+        || two.len() != n.pow(4)
+    {
+        return Err(invalid(
+            "the k-space spinor model does not span the reference's spinors",
+        ));
+    }
+    let rt = reference.model_orbitals.adjoint() * bloch;
+    let bra = rt.conjugate();
+    let gamma = &bra * Matrix::from_row_slice(n, n, one) * rt.transpose();
+    let mut y = vec![C64::default(); n.pow(4)];
+    let mut slab = Matrix::zeros(n, n);
+    for r in 0..n {
+        for u in 0..n {
+            for p in 0..n {
+                for q in 0..n {
+                    slab[(p, q)] = two[((p * n + q) * n + r) * n + u];
+                }
+            }
+            let turned = &bra * &slab * bra.transpose();
+            for a in 0..n {
+                for b in 0..n {
+                    y[((a * n + b) * n + r) * n + u] = turned[(a, b)];
+                }
+            }
+        }
+    }
+    let mut out = vec![C64::default(); n.pow(4)];
+    for ab in 0..n * n {
+        let block = Matrix::from_row_slice(n, n, &y[ab * n * n..(ab + 1) * n * n]);
+        let turned = &rt * block * rt.transpose();
+        for c in 0..n {
+            for d in 0..n {
+                out[(ab * n + c) * n + d] = turned[(c, d)];
+            }
+        }
+    }
+    // Row-major, as `one` came in.
+    let gamma = (0..n * n).map(|k| gamma[(k / n, k % n)]).collect();
+    Ok((gamma, out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_analytic_gradient(
     integrals: &MolecularIntegrals,
@@ -493,13 +556,24 @@ fn finish_analytic_gradient(
             .collect()
     };
     let mut relaxed = if model.spinor {
-        variational_gradient::relaxed_spinor_densities(
-            integrals,
-            reference,
-            model,
-            &h1,
-            &hermitian_two(),
-        )?
+        match &model.bloch_orbitals {
+            // A k-space spinor model: its densities over the Bloch spinors, rotated back to the
+            // reference's spinors (the full space, a unitary turn), on the reference's own model.
+            Some(bloch) => {
+                let (one, two) = spinor_rdms_in_reference(reference, bloch, &h1, &hermitian_two())?;
+                let canonical = reference.model(integrals)?;
+                variational_gradient::relaxed_spinor_densities(
+                    integrals, reference, &canonical, &one, &two,
+                )?
+            }
+            None => variational_gradient::relaxed_spinor_densities(
+                integrals,
+                reference,
+                model,
+                &h1,
+                &hermitian_two(),
+            )?,
+        }
     } else if let Some(c_bloch) = &model.bloch_orbitals {
         let (one, two, canonical) =
             lift_bloch_rdms(integrals, reference, model, c_bloch, m, &h1, t2)?;

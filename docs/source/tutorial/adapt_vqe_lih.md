@@ -30,8 +30,9 @@ add two operators, so the selected-operator count can exceed it.
 ## Pools
 
 `pool=` chooses the operator pool: `"ceo"` (the default of `adapt-vqe`), `"fermionic"`,
-`"qubit"`, `"qeb"`, `"ceo-ovp"` or `"spin-orbit"` (a molecule on a spin-orbit dataset has no
-spin to keep, so `"spin-orbit"` is its default and `"fermionic"`, `"qeb"`, `"ceo"` and
+`"qubit"`, `"qeb"`, `"ceo-ovp"`, `"spin-orbit"` or `"spin-orbit-generalized"` (a molecule on a
+spin-orbit dataset has no spin to keep, so `"spin-orbit-generalized"`, the spinor counterpart of
+`"ceo"`, is its default and `"fermionic"`, `"qeb"`, `"ceo"` and
 `"ceo-ovp"` raise: [quantum methods on a spin-orbit dataset](#spinor-quantum-model)). The pools differ in circuit depth and in
 how many gradients each step measures, and they are not alternate spellings of
 one another. Because the Hamiltonian is cached, comparing pools costs only the
@@ -46,9 +47,10 @@ for pool in ("fermionic", "qubit", "qeb", "ceo"):
           f"{result.num_operators} operators")
 ```
 
-The `"qubit"` pool conserves no particle number and the `"spin-orbit"` pool
-conserves the total number of electrons but mixes the two spins, so neither stays
-in the sector of fixed alpha and beta counts and both run without it. Architecture search over the same
+The `"qubit"` pool conserves no particle number and the `"spin-orbit"` and
+`"spin-orbit-generalized"` pools conserve the total number of electrons but mix the two
+spins, so none of them stays in the sector of fixed alpha and beta counts and all run
+without it. Architecture search over the same
 pools is [VASQA](vasqa.md), and its learned-proposal variant is
 [VALSQA](valsqa.md).
 

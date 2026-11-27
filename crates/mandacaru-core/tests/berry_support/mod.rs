@@ -107,6 +107,30 @@ pub fn solve_scaled_spin_orbit(cell: &Cell, size: &str, scale: f64) -> Solved {
     )
 }
 
+/// [`solve_scaled_spin_orbit`] with the atoms' initial moments (sizes from `cell.moments`) along the
+/// unit `directions`, one per atom: the noncollinear start of a spinor cell.
+pub fn solve_scaled_directed(
+    cell: &Cell,
+    size: &str,
+    scale: f64,
+    directions: Vec<[f64; 3]>,
+) -> Solved {
+    solve_set(
+        cell,
+        "raw",
+        size,
+        Context::new(Some(2), 1 << 30).unwrap(),
+        false,
+        |setup| {
+            for coupling in setup.spin_orbit_couplings.values_mut() {
+                coupling.values.iter_mut().for_each(|v| *v *= scale);
+            }
+            setup.directions = directions;
+        },
+        |_| {},
+    )
+}
+
 /// [`solve_on`] with the datasets' spin-orbit tables removed when `scalar`, and `edit` applied to
 /// the built crystal before its SCF.
 pub fn solve_edited(

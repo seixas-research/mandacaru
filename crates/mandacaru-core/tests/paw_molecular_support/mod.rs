@@ -266,6 +266,49 @@ pub fn integrals(ctx: &Context, positions: &[[f64; 3]], basis_kind: &str) -> Mol
     )
 }
 
+/// Copper hydride from the `lda-sr` library (Cu 3d shell, a real occupation near 10) with a +U
+/// shell on the copper d channel when `hubbard` is `Some((form, U, J))` (eV), and its electron
+/// count. The synthetic hydrogen d shell this replaces holds about 1e-8 electrons, so its +U
+/// kernel (about U n_d) sat below the 1e-8 guards and, in the finite-difference test, under the
+/// Hartree and xc kernels by ten orders of magnitude (2026-11-12).
+pub fn copper_hydride(
+    ctx: &Context,
+    hubbard: Option<(&str, f64, f64)>,
+) -> (MolecularIntegrals, usize) {
+    copper_hydride_on(ctx, hubbard, 0.5, &[0, 1, 2])
+}
+
+/// [`copper_hydride`] on the grid step `spacing` (Bohr) with the analytic shells `shells`.
+pub fn copper_hydride_on(
+    ctx: &Context,
+    hubbard: Option<(&str, f64, f64)>,
+    spacing: f64,
+    shells: &[usize],
+) -> (MolecularIntegrals, usize) {
+    let mut arrays = Arrays::new();
+    let copper = dataset::read(ctx, "lda-sr", "Cu");
+    let electrons = copper.valence_charge.round() as usize + 1;
+    let copper = dataset::species(ctx, &mut arrays, &copper);
+    let hydrogen = dataset::species(ctx, &mut arrays, &dataset::read(ctx, "lda-sr", "H"));
+    let mut extra = Vec::new();
+    if let Some((form, u, j)) = hubbard {
+        let request = format!(r#"{{"Cu": {{"l": "d", "U": {u}, "J": {j}, "form": "{form}"}}}}"#);
+        extra.push(("hubbard", Value::String(request)));
+    }
+    let integrals = molecule_with(
+        ctx,
+        &[29, 1],
+        &[[8.5, 8.5, 7.12], [8.5, 8.5, 9.88]],
+        17.,
+        spacing,
+        (vec![copper, hydrogen], vec![0, 1], arrays),
+        "raw",
+        &analytic_shells(shells),
+        &extra,
+    );
+    (integrals, electrons)
+}
+
 /// `(ab|cd)` of the smooth pair densities on the grid under `erfc(omega r)/r`.
 pub fn grid_pairs(ctx: &Context, base: &MolecularIntegrals, omega: f64) -> Vec<f64> {
     let (m, g) = (base.m(), base.grid.index.points());

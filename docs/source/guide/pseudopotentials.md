@@ -197,7 +197,8 @@ about the mismatch. `paw_dataset=` with a basis that reads no
 library is refused. A missing folder or an unset variable raises
 `LibraryPathError`, naming the `mandacaru-paw --set` command that fixes it. The spin-orbit sets serve two-component (spinor) calculations: Kohn–Sham on a
 crystal or molecule (`method="dft"`), as well as molecular `ghf`, the quantum
-methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) on a molecule or a crystal's supercell
+methods (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) on a molecule or a crystal's supercell,
+`subspace-adapt-vqe` on a molecule,
 and, for a crystal, one initial moment vector per atom; `rhf` and `uhf` on a
 molecule raise (above). The next section says what the quantum methods do there.
 
@@ -210,24 +211,35 @@ methods build from it conserves the electron count and not the alpha and beta co
 separately. Everything that follows is a consequence of that.
 
 ```python
-Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
+Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa", "subspace-adapt-vqe"
           basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"},
           grid_spacing=0.35)                     # HBr: 10 qubits, 8 electrons
 ```
 
-- **The pool.** Left out, `pool=` is `"spin-orbit"` for every quantum method on a spinor
-  model (`adapt-vqe` is otherwise `ceo`, `vqe` `fermionic`), and the run log's `pool:` line
-  says so. The pools that keep the spin of an excitation, `fermionic`, `qeb`, `ceo` and
-  `ceo-ovp`, raise `NotImplementedError` naming `spin-orbit`, because they cannot reach
-  the ground state: on HBr the CEO pool stops 5.0e-4 Ha above it. The sector is the total
-  electron number unless `sector=` says otherwise. `pool="qubit"` and `ansatz="hva"` on a
-  spinor model have no test.
+- **The pool.** Left out, `pool=` on a spinor model is `"spin-orbit-generalized"` for the
+  growing ADAPT methods (`adapt-vqe`, `subspace-adapt-vqe`) and `"spin-orbit"` for every
+  other quantum method, as `ceo` and `fermionic` are on a collinear model, and the run log's
+  `pool:` line says so. `spin-orbit` holds the spin-orbit-mixing excitations of the reference
+  (occupied to empty spinors); `spin-orbit-generalized` holds them over every spinor pair
+  (singles) and every set of four spinors in its three pairings (doubles), whatever the
+  reference fills. The pools that keep the spin of an excitation, `fermionic`, `qeb`, `ceo`
+  and `ceo-ovp`, raise `NotImplementedError` naming `spin-orbit`, `spin-orbit-generalized`
+  and `qubit`, because they cannot reach the ground state: on HBr the CEO pool stops 5.0e-4
+  Ha above it. The sector is the total electron number unless `sector=` says otherwise.
+  `pool="qubit"` and `ansatz="hva"` on a spinor model have no test.
 - **What reaches the exact ground state.** On that HBr model `vqe` and `adapt-vqe` match the
   exact level of the same operator to 1e-6 Ha; `vasqa` and `valsqa` to 3e-6 Ha at
   `max_steps=600` and `max_length=24` (`valsqa` with no trained proposal model is `vasqa`).
-- **What raises.** The four `subspace-*` methods, which stopped 2.7e-3 Ha above the exact
-  excited levels of that model, `mapping="parity_reduced"` (a spinor state has no fixed
-  alpha parity) and tapering with the `spin-orbit` pool.
+- **Excited states.** `subspace-adapt-vqe` runs on its default `spin-orbit-generalized`
+  pool, from references that are determinants of the total-number sector: on that HBr model
+  it reaches the exact ground level and the exact excited Kramers pair (two degenerate
+  levels) to 2.5e-11 Ha.
+- **What raises.** `subspace-vqe`, `subspace-vasqa` and `subspace-valsqa` with their default
+  pool raise `NotImplementedError` naming `spin-orbit-generalized`: one ansatz grows over
+  several references, and the excitations of the first reference stop 2.7e-3 Ha above the
+  exact excited levels; with `pool="spin-orbit-generalized"` they are allowed. Also
+  `mapping="parity_reduced"` (a spinor state has no fixed alpha parity) and tapering with
+  either spin-orbit pool.
 - **Active space and frozen core.** The unit is a Kramers pair of consecutive spinors
   ([the spinor active space](#spinor-active-space)).
 - **Two-body model.** The double-factorized `two_body` is available for the energy; its
@@ -239,8 +251,10 @@ Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
   that mixes alpha and beta spin orbitals builds a spinor problem too, and a saved one
   carries a flag (schema version 2) so that it loads as one
   ([Hamiltonian caches](hamiltonian_cache.md), [Wannier downfolding](wannier_downfolding.md)).
-  A crystal on a spin-orbit dataset runs its quantum methods on the PAW-LCAO supercell with
-  `crystal_orbitals="real-space"` ([crystals](bloch.md)).
+  A crystal on a spin-orbit dataset runs its quantum methods on the PAW-LCAO supercell, in
+  Bloch spinors (`crystal_orbitals="k-space"`, the default) or real-space spinors, with
+  analytic forces, unfolded spinor bands and the spectral function at the mesh points
+  ([crystals](bloch.md)).
 
 ### Dataset files
 

@@ -111,15 +111,6 @@ use Property::*;
 pub const REFUSALS: &[Refusal] = &[
     row(
         Rvv10,
-        System::Molecule,
-        LinearResponse,
-        Unsupported,
-        "linear response with xc='{xc}' on a spinor reference needs the nonlocal (rVV10) kernel \
-         in the two-component response, which carries none (a collinear reference has it, \
-         semilocal or meta-GGA); neglecting it would run a different calculation",
-    ),
-    row(
-        Rvv10,
         System::Crystal,
         RealTime,
         Unsupported,
@@ -293,7 +284,8 @@ mod tests {
             }
         }
         let refused = |f, s, p| matches!(capability(f, s, p), Support::No(_));
-        assert!(refused(Rvv10, System::Molecule, LinearResponse));
+        assert!(!refused(Rvv10, System::Molecule, LinearResponse));
+        assert!(refused(SpinorMeta, System::Molecule, LinearResponse));
         assert!(refused(Hybrid, System::Crystal, RealTime));
         assert!(!refused(Hybrid, System::Molecule, RealTime));
         assert!(!refused(Ts, System::Molecule, Energy));

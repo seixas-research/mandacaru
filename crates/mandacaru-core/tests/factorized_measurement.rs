@@ -202,7 +202,7 @@ fn the_plan_of_a_model_is_one_diagonal_measurement_per_leaf_and_one_for_the_one_
 }
 
 #[test]
-fn a_spinor_model_and_complex_integrals_are_refused() {
+fn complex_spin_free_integrals_and_a_tensor_without_pair_symmetry_are_refused() {
     let ctx = context();
     let mut complex = model(&ctx, "H2");
     complex.one.as_mut_slice()[0].im = 0.1;

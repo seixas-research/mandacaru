@@ -649,7 +649,15 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
 }
 
 /// The operator pools the native solver builds.
-pub const OPERATOR_POOLS: [&str; 6] = ["fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit"];
+pub const OPERATOR_POOLS: [&str; 7] = [
+    "fermionic",
+    "qubit",
+    "qeb",
+    "ceo",
+    "ceo-ovp",
+    "spin-orbit",
+    "spin-orbit-generalized",
+];
 /// The circuit templates of `method="vqe"` (`ansatz=`).
 pub const ANSATZ_NAMES: [&str; 2] = ["uccsd", "hva"];
 /// The canonical fermion-to-qubit mappings.

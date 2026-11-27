@@ -16,7 +16,7 @@ do not carry.
 | `ghf` | Generalized (complex spinor) Hartree-Fock | no | yes | no | Analytic forces on a PAW-LCAO molecule, with or without a spin-orbit dataset; an all-electron basis raises `NotImplementedError` at `get_forces()`. |
 | `dft` | Kohn-Sham density functional theory | no | yes | yes | Functionals are `lda`, `pbe`, `r2scan`, `hse06`, `pbe+rvv10` and `r2scan+rvv10`. A geometry with a periodic axis runs the crystal solver (see below); `spin=True` or `unrestricted=True` separates the spin channels at equal populations. `hubbard_u=` adds the on-site DFT+U correction to a crystal or to a molecule on a PAW-LCAO basis, energy and analytic forces ([DFT+U](../guide/dft_u.md); [molecules](#dft-u-molecules)). |
 | `vqe` | Variational quantum eigensolver with a fixed ansatz | yes | yes | yes | UCCSD by default, or `ansatz={"name": "hva", ...}`. The only method with `energy_levels()`. On a crystal, see "Periodic" below. |
-| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp` and `spin-orbit`; on a spinor model (a spin-orbit dataset) the default is `spin-orbit` and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise. |
+| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`; on a spinor model (a spin-orbit dataset) the default is `spin-orbit-generalized` and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise. |
 | `subspace-vqe` | Shared-unitary VQE for the lowest `num_states` states | yes | no | no | Levels are bare expectations, not Ritz values of the final subspace. |
 | `subspace-adapt-vqe` | ADAPT-VQE over the same shared subspace | yes | no | no | The pool gradient is the weighted sum over all references. |
 | `vasqa` | VASQA (Variational Adaptive Stochastic Quantum Algorithm): Markov-chain search over ansatz architectures | yes | yes | yes | The search controls are `max_steps` (default 200), `max_length`, `seed`, `temperature` and `move_weights`; `replicas` (with `replica_spacing`) is opt-in ([the VASQA tutorial](../tutorial/vasqa.md)). Supports local state-vector simulation, circuit execution (`execute_circuits=True`, `shots`), and chain checkpointing/resumption (`checkpoint=`, `resume=`). |
@@ -61,10 +61,13 @@ dynamics](#forces-available) owns the full list; the conditions per family:
   `r2scan` and `hse06`. A molecule on such a dataset runs `dft`, `ghf` (spinor
   Hartree-Fock, with analytic forces) and the quantum methods, which build
   a complex generalized-orbital model from the spinor reference. `vqe`,
-  `adapt-vqe`, `vasqa` and `valsqa` run with the `"spin-orbit"` pool, which is their
-  default there (the pools that keep the spin of an excitation, `fermionic`, `qeb`,
-  `ceo` and `ceo-ovp`, raise `NotImplementedError` naming it); the four
-  `subspace-*` methods raise `NotImplementedError`. A frozen core and an active space
+  `adapt-vqe`, `vasqa` and `valsqa` run there, with the `"spin-orbit-generalized"` pool
+  by default for `adapt-vqe` and the `"spin-orbit"` pool for the others (the pools that
+  keep the spin of an excitation, `fermionic`, `qeb`, `ceo` and `ceo-ovp`, raise
+  `NotImplementedError` naming `spin-orbit`, `spin-orbit-generalized` and `qubit`);
+  `subspace-adapt-vqe` runs on its default `"spin-orbit-generalized"` pool, and
+  `subspace-vqe`, `subspace-vasqa` and `subspace-valsqa` raise `NotImplementedError` with
+  their default pool, naming `spin-orbit-generalized`, which they accept. A frozen core and an active space
   select Kramers pairs of spinors ([the spinor active space](#spinor-active-space)),
   a supplied, loaded or Wannier-downfolded Hamiltonian that mixes alpha and beta
   spin orbitals builds the same spinor model, and `vqe` and `adapt-vqe` have an
@@ -99,9 +102,14 @@ is a central finite difference of the energy per cell (`vasqa` and `valsqa` need
 refused when the active space splits an exactly degenerate orbital group. A UPAW-LCAO basis, and a
 PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
 spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) is a spinor model on a generalized
-Hartree-Fock reference with the `spin-orbit` pool by default; it takes `crystal_orbitals="real-space"`
-(`"k-space"` raises `ValueError`), and its `get_forces()`, unfolded bands, spectral function and
-`finite_size_correction()` raise, as do the subspace methods. The
+Hartree-Fock reference with the `spin-orbit-generalized` pool by default for `adapt-vqe` and the
+`spin-orbit` pool for the others; its `get_forces()` is analytic, `band_structure()`, `dos()` and
+`pdos()` unfold its generalized Hartree-Fock bands (one channel of spinor bands) and
+`get_spectral_function()` resolves its spinor state at the mesh points. `crystal_orbitals="k-space"`
+(Bloch spinors) takes the full space with a dense two-body only: with an `active_space` or a
+factorized `two_body` it raises `NotImplementedError` naming `"real-space"`. Its
+`finite_size_correction()` raises, as do `subspace-vasqa` and `subspace-valsqa` with their
+default pool. The
 `get_stress()` of a quantum method raises `NotImplementedError` for every basis (see
 [the crystal guide](../guide/bloch.md)). `subspace-vqe`, `subspace-adapt-vqe`, `rhf`,
 `uhf` and `ghf` raise on a crystal. `dft` forces and stress on a crystal are supported
@@ -177,10 +185,12 @@ A few more conditions are checked against the method:
   `"fermionic"` for `vqe`, `subspace-vqe`, `vasqa` and `valsqa`
   (the fixed ansatz and the search methods are built on the fermionic excitations); on a
   spinor model (a spin-orbit dataset, a spin-mixing supplied, loaded or downfolded
-  Hamiltonian) it is `"spin-orbit"` for every quantum method, written back so the log's
+  Hamiltonian) it is `"spin-orbit-generalized"` for `adapt-vqe` and `subspace-adapt-vqe` and
+  `"spin-orbit"` for the other quantum methods, written back so the log's
   `pool:` line states the one that ran. An explicit
   `pool=` always wins, except that `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise on a
-  spinor model.
+  spinor model, and `subspace-vqe`, `subspace-vasqa` and `subspace-valsqa` there raise with their default
+  `"spin-orbit"` and are accepted with `pool="spin-orbit-generalized"`.
 - `energy_levels()` raises `ValueError` unless the calculator is `vqe`.
 - Architecture-search controls (`max_steps`, `record`, `screen_insertions`,
   `proposal_model`, `replicas`, `replica_spacing`) are accepted only by `vasqa` and `valsqa`; `proposal_model`
@@ -200,8 +210,8 @@ energy equals the untapered one to the optimizer's tolerance. What changes:
   `transfer=True` and `save_hamiltonian` raise `ValueError` too.
 - A pool generator that does not commute with the symmetries connects different sectors
   and cannot act in the reference's; it is dropped and counted on the run log's
-  `Z2 tapering` line. The `spin-orbit` and `qubit` pools need the untapered register and
-  raise at `run()`.
+  `Z2 tapering` line. The `spin-orbit`, `spin-orbit-generalized` and `qubit` pools need the
+  untapered register and raise at `run()`.
 - The `subspace-*` methods taper their reference determinants too: the excited states
   are the ones in the reference's symmetry sector.
 - Reduced density matrices (natural orbitals, volumetric fields) are read from the

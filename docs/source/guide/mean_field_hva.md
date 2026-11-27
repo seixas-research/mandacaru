@@ -50,7 +50,8 @@ selects pairs of spinors ([the spinor active space](#spinor-active-space)).
 ([Forces](forces_relaxation.md)), and `get_excitations` gives its two-component
 Hartree–Fock (TDHF) roots ([Excited states](excited_states.md)). The quantum
 methods take the same reference whenever a molecule is on a spin-orbit dataset: they
-build a spinor model from it, with the `spin-orbit` pool as the default and the
+build a spinor model from it, with the `spin-orbit-generalized` pool as the default of
+`adapt-vqe` and `subspace-adapt-vqe`, `spin-orbit` as that of the others, and the
 pools that keep the spin of an excitation refused by name, and `vqe` and `adapt-vqe`
 have an analytic force on it ([the spinor force](#forces-variational-spinor)).
 

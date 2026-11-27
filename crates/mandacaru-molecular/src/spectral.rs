@@ -54,25 +54,25 @@ pub struct Spectral {
 /// `p + sigma m`) at bit `2m - 1 - j`, the convention of [`Encoding`].
 pub type OccupationState = [(u64, C64)];
 
-/// Apply `sum_p w_p a+_{p sigma}` (`dagger`) or `sum_p conj(w_p) a_{p sigma}` to `state`,
-/// into the sector `basis`.
+/// Apply `sum_p w_p a+_{p + base}` (`dagger`) or `sum_p conj(w_p) a_{p + base}` to `state` of
+/// `n` modes, into the sector `basis` (`base = sigma m` for spin `sigma` of a collinear model,
+/// `0` for the spinors of a spinor model).
 fn ladder(
-    m: usize,
-    sigma: usize,
+    n: usize,
+    base: usize,
     w: &[C64],
     dagger: bool,
     state: &OccupationState,
     basis: &Basis,
     out: &mut [C64],
 ) -> Result<()> {
-    let n = 2 * m;
     out.fill(C64::default());
     for &(ket, amplitude) in state {
         for (p, &coefficient) in w.iter().enumerate() {
             if coefficient == C64::default() {
                 continue;
             }
-            let j = p + sigma * m;
+            let j = p + base;
             let mask = bit(n, j);
             if (ket & mask != 0) == dagger {
                 continue;
@@ -109,6 +109,126 @@ fn lanczos(ctx: &Context, h: &SparseMatrix, start: &[C64], krylov: usize) -> Res
     Ok(Poles {
         energies: ritz.energies,
         weights: ritz.weights,
+    })
+}
+
+/// `state` on the sector `basis`, normalized (its nonzero entries), and its energy under `h`.
+fn prepared(
+    ctx: &Context,
+    basis: &Basis,
+    h: &SparseMatrix,
+    state: &OccupationState,
+) -> Result<(Vec<(u64, C64)>, f64)> {
+    let mut psi = ctx.allocate::<C64>(basis.len())?;
+    for &(ket, amplitude) in state {
+        if !amplitude.re.is_finite() || !amplitude.im.is_finite() {
+            return Err(invalid("the state must be finite"));
+        }
+        let row = basis
+            .index(ket)
+            .ok_or_else(|| invalid("the state leaves its particle sector"))?;
+        psi.as_mut_slice()[row] += amplitude;
+    }
+    let norm2: f64 = psi.as_slice().iter().map(|v| v.norm_sqr()).sum();
+    if norm2 <= 1e-24 {
+        return Err(invalid("the state is zero"));
+    }
+    let scale = 1. / norm2.sqrt();
+    let normalized: Vec<(u64, C64)> = basis
+        .indices
+        .as_slice()
+        .iter()
+        .zip(psi.as_slice())
+        .filter(|(_, v)| v.norm_sqr() > 0.)
+        .map(|(&ket, v)| (ket, v * scale))
+        .collect();
+    let mut work = vec![C64::default(); basis.len()];
+    let dense: Vec<C64> = psi.as_slice().iter().map(|v| v * scale).collect();
+    h.apply_into(&dense, &mut work);
+    let ground_energy: f64 = dense
+        .iter()
+        .zip(&work)
+        .map(|(v, x)| (v.conj() * x).re)
+        .sum();
+    Ok((normalized, ground_energy))
+}
+
+/// The Lehmann spectral functions of a spinor `model` (its `2m` spinors, sectors of the total
+/// electron number only): `operators[o][sigma]` holds the `2m` coefficients over the model's
+/// spinors of the spin-`sigma` component of operator `o` (a Bloch orbital of either spin), in the
+/// state `state` of `electrons` electrons. The result has the collinear layout, `sigma` the spin
+/// of the operator; each total weight is `|w|^2` (the sum rule).
+pub fn lehmann_spinor(
+    ctx: &Context,
+    model: &Model,
+    electrons: usize,
+    state: &OccupationState,
+    operators: &[[Vec<C64>; 2]],
+    krylov: usize,
+) -> Result<Spectral> {
+    if !model.spinor {
+        return Err(invalid("lehmann_spinor needs a spinor model"));
+    }
+    let n = 2 * model.m;
+    if krylov == 0 {
+        return Err(invalid("the Krylov dimension must be positive"));
+    }
+    if operators
+        .iter()
+        .flatten()
+        .any(|w| w.len() != n || w.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()))
+    {
+        return Err(invalid(
+            "every operator needs one finite coefficient per spinor of the model",
+        ));
+    }
+    if electrons == 0 || electrons > n {
+        return Err(invalid("the state must hold between 1 and 2m electrons"));
+    }
+    let hamiltonian = model.operator(ctx, "jordan_wigner")?;
+    let sector = |count: usize| -> Result<(Basis, SparseMatrix)> {
+        let encoding = Encoding::new("jordan_wigner", n, [count - count / 2, count / 2])?;
+        let basis = Basis::total_number(ctx, &encoding)?;
+        let matrix = SparseMatrix::new(ctx, &basis, &hamiltonian)?;
+        Ok((basis, matrix))
+    };
+    let (basis, h) = sector(electrons)?;
+    let (normalized, ground_energy) = prepared(ctx, &basis, &h, state)?;
+    drop((h, basis));
+    let mut addition = vec![[Poles::default(), Poles::default()]; operators.len()];
+    let mut removal = vec![[Poles::default(), Poles::default()]; operators.len()];
+    for dagger in [true, false] {
+        let target = if dagger { electrons + 1 } else { electrons - 1 };
+        if target > n {
+            continue;
+        }
+        let (basis, h) = sector(target)?;
+        let mut start = vec![C64::default(); basis.len()];
+        for (o, components) in operators.iter().enumerate() {
+            for (sigma, w) in components.iter().enumerate() {
+                ladder(n, 0, w, dagger, &normalized, &basis, &mut start)?;
+                let mut poles = lanczos(ctx, &h, &start, krylov)?;
+                for e in &mut poles.energies {
+                    *e = if dagger {
+                        *e - ground_energy
+                    } else {
+                        ground_energy - *e
+                    };
+                }
+                if dagger {
+                    addition[o][sigma] = poles;
+                } else {
+                    poles.energies.reverse();
+                    poles.weights.reverse();
+                    removal[o][sigma] = poles;
+                }
+            }
+        }
+    }
+    Ok(Spectral {
+        ground_energy,
+        addition,
+        removal,
     })
 }
 
@@ -150,38 +270,8 @@ pub fn lehmann(
     };
     // The state on its own sector, normalized, and its energy.
     let (basis, h) = sector(particles)?;
-    let mut psi = ctx.allocate::<C64>(basis.len())?;
-    for &(ket, amplitude) in state {
-        if !amplitude.re.is_finite() || !amplitude.im.is_finite() {
-            return Err(invalid("the state must be finite"));
-        }
-        let row = basis
-            .index(ket)
-            .ok_or_else(|| invalid("the state leaves its particle sector"))?;
-        psi.as_mut_slice()[row] += amplitude;
-    }
-    let norm2: f64 = psi.as_slice().iter().map(|v| v.norm_sqr()).sum();
-    if norm2 <= 1e-24 {
-        return Err(invalid("the state is zero"));
-    }
-    let scale = 1. / norm2.sqrt();
-    let normalized: Vec<(u64, C64)> = basis
-        .indices
-        .as_slice()
-        .iter()
-        .zip(psi.as_slice())
-        .filter(|(_, v)| v.norm_sqr() > 0.)
-        .map(|(&ket, v)| (ket, v * scale))
-        .collect();
-    let mut work = vec![C64::default(); basis.len()];
-    let dense: Vec<C64> = psi.as_slice().iter().map(|v| v * scale).collect();
-    h.apply_into(&dense, &mut work);
-    let ground_energy: f64 = dense
-        .iter()
-        .zip(&work)
-        .map(|(v, x)| (v.conj() * x).re)
-        .sum();
-    drop((psi, work, dense, h, basis));
+    let (normalized, ground_energy) = prepared(ctx, &basis, &h, state)?;
+    drop((h, basis));
     let mut addition = vec![[Poles::default(), Poles::default()]; operators.len()];
     let mut removal = vec![[Poles::default(), Poles::default()]; operators.len()];
     for sigma in 0..2 {
@@ -201,7 +291,7 @@ pub fn lehmann(
             let (basis, h) = sector(target)?;
             let mut start = vec![C64::default(); basis.len()];
             for (o, w) in operators.iter().enumerate() {
-                ladder(m, sigma, w, dagger, &normalized, &basis, &mut start)?;
+                ladder(n, sigma * m, w, dagger, &normalized, &basis, &mut start)?;
                 let mut poles = lanczos(ctx, &h, &start, krylov)?;
                 for e in &mut poles.energies {
                     *e = if dagger {

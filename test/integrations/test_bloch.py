@@ -529,6 +529,22 @@ class TestThePawLcaoSupercell:
             central.append((energies[1] - energies[0]) / (2 * step))
         assert forces[1][0] == pytest.approx((4 * central[0] - central[1]) / 3, abs=2e-5)
 
+    def test_the_run_log_of_a_supercell_quantum_run_has_its_basis_block(self, tmp_path):
+        """A PAW-LCAO supercell quantum run writes its run log: the ``[BASIS]`` block comes from
+        the supercell the engine built (the molecular route's radial tables do not exist here; a
+        run with ``txt=`` once raised in the basis report)."""
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
+                      cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
+        log = tmp_path / "chain.txt"
+        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.2,
+                               mapping="jordan_wigner", kpts={"size": (2, 1, 1), "gamma": True},
+                               txt=str(log), **REAL)
+        atoms.get_potential_energy()
+        text = log.read_text()
+        basis = text[text.index("[BASIS]"):text.index("[ELECTRONS]")]
+        assert "supercell: 2 x 1 x 1" in basis
+        assert "basis_functions: 4" in basis
+
     def test_an_active_space_that_cuts_a_degenerate_pair_is_refused_for_forces(self):
         """S4-7: the split-group guard on a +-k cut of the PAW supercell (LiH, three cells)."""
         atoms = Atoms("LiH", positions=[[0.0, 0.0, 0.0], [1.6, 0.05, 0.0]],
@@ -611,36 +627,66 @@ class TestTheSpinOrbitPawSupercell:
     ``crates/mandacaru-core/tests/molecular_paw_supercell_spinor.rs``."""
 
     def test_adapt_vqe_reaches_the_exact_level_of_the_spinor_model(self):
-        """The default pool is ``spin-orbit`` and the model is a spinor one; the energy (Hartree)
-        is the lowest level of the same operator in the total-electron-number sector."""
+        """The default pool of ``adapt-vqe`` is ``spin-orbit-generalized`` and the model is a
+        spinor one; the energy (Hartree) is the lowest level of the same operator in the
+        total-electron-number sector."""
         atoms = spin_orbit_chain(convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80)
         atoms.get_potential_energy()
         calc = atoms.calc
         model = calc.result.hamiltonian
-        assert model.spinor and calc._pool == "spin-orbit"
+        assert model.spinor and calc._pool == "spin-orbit-generalized"
         exact = exact_per_cell(calc, sum(model.num_particles), 1)
         assert calc.results["energy"] == pytest.approx(exact, abs=1e-6 * HARTREE_TO_EV)
 
-    def test_the_default_k_space_orbitals_are_refused_by_name(self):
-        atoms = spin_orbit_chain(crystal_orbitals="k-space")
-        with pytest.raises(ValueError, match="real-space"):
-            atoms.get_potential_energy()
+    def test_the_k_space_orbitals_give_the_real_space_energy(self):
+        """``crystal_orbitals="k-space"`` on a spin-orbit crystal: the Bloch spinors (one crystal
+        momentum each; gated in Rust for momentum conservation and the exact state's energy and
+        force) span the same space as the real-space orbitals, so ADAPT-VQE reaches the same
+        energy."""
+        tight = dict(convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80)
+        k_space = spin_orbit_chain(crystal_orbitals="k-space", **tight)
+        real_space = spin_orbit_chain(**tight)
+        energy = k_space.get_potential_energy()
+        assert k_space.calc.result.hamiltonian.spinor
+        assert energy == pytest.approx(real_space.get_potential_energy(), abs=1e-6 * HARTREE_TO_EV)
 
-    def test_the_analytic_force_is_refused_by_name(self):
+    def test_the_force_restores_a_compressed_bond(self):
+        """The analytic force of the spinor supercell's ADAPT-VQE state (gated in Rust against
+        the generalized Hartree-Fock force, the collinear twins without the coupling and the
+        reconverged energy): with the bond compressed to 1.15 A the H atom is pushed away from
+        its Cl, and the cell's two forces cancel up to the grid's egg-box term."""
         atoms = spin_orbit_chain()
-        with pytest.raises(NotImplementedError, match="spin-orbit PAW-LCAO supercell"):
-            atoms.get_forces()
+        atoms.positions[1, 0] = 1.15
+        forces = atoms.get_forces()
+        assert forces.shape == (2, 3)
+        assert forces[1, 0] > 0.1, forces
+        assert np.abs(forces.sum(axis=0)).max() < 1e-2, forces
 
-    @pytest.mark.parametrize("view, match", [
-        (lambda calc: calc.get_spectral_function(eta=0.1), "spectral function of a spinor model"),
-        (lambda calc: calc.band_structure(path="GX", npoints=3), "no unfolded bands"),
-        (lambda calc: calc.finite_size_correction("mpc"), "spin-free density matrices"),
-    ])
-    def test_the_k_resolved_views_and_finite_size_corrections_are_refused_by_name(self, view, match):
+    def test_the_unfolded_bands_are_kramers_pairs_at_gamma(self):
+        """The generalized Hartree-Fock bands unfolded onto the primitive cell (gated in Rust
+        against the supercell's own levels): one channel of ten spinor bands per k-point, in
+        Kramers pairs at Gamma (time-reversal invariant)."""
         atoms = spin_orbit_chain()
         atoms.get_potential_energy()
-        with pytest.raises(NotImplementedError, match=match):
-            view(atoms.calc)
+        energies = atoms.calc.band_structure(path="GX", npoints=3).energies
+        assert energies.shape == (1, 3, 10)
+        gamma = np.sort(energies[0, 0])
+        assert np.abs(gamma[1::2] - gamma[::2]).max() < 1e-6
+
+    def test_the_spectral_function_of_the_spinor_state_keeps_its_sum_rule(self):
+        """The Lehmann spectral function of the spinor state at Gamma (gated in Rust against
+        the restricted twin without the coupling and the Kramers symmetry of the two spins):
+        every orbital and spin carries unit weight."""
+        atoms = spin_orbit_chain()
+        atoms.get_potential_energy()
+        spectral = atoms.calc.get_spectral_function(eta=0.1)
+        assert np.allclose(spectral.sum_rule, 1.0, atol=1e-10)
+
+    def test_the_finite_size_corrections_are_refused_by_name(self):
+        atoms = spin_orbit_chain()
+        atoms.get_potential_energy()
+        with pytest.raises(NotImplementedError, match="spin-free density matrices"):
+            atoms.calc.finite_size_correction("mpc")
 
 
 class TestCrystalSymmetryIntegration:

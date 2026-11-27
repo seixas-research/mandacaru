@@ -1,10 +1,11 @@
 //! The analytic gradient of one excited state of a spinor Kohn-Sham reference
 //! (`dev_plan/TDDFT_PLAN.md`, T8): `E = E_0 + omega` for a Kramers-unpolarized reference (a
-//! closed shell, with or without spin-orbit coupling; adiabatic LDA or PBE) or a magnetized one
-//! without spin-orbit coupling (an odd electron count or initial moments; LDA), Tamm-Dancoff or
-//! Casida. A magnetized reference with spin-orbit coupling refuses by name (a Kramers doublet's
-//! moment direction is nearly free, and the ones measured are saddles of it), as does one with
-//! PBE (measured, its gradient does not follow its energy).
+//! closed shell, with or without spin-orbit coupling; adiabatic LDA or PBE, with or without +U)
+//! or a magnetized one
+//! without spin-orbit coupling (an odd electron count or initial moments; LDA, or PBE with a
+//! minority spin), Tamm-Dancoff or Casida. A magnetized reference with spin-orbit coupling refuses
+//! by name (a Kramers doublet's moment direction is nearly free, and the ones measured are saddles
+//! of it), as does a fully polarized one with PBE (its `phi(zeta)` is not differentiable there).
 //!
 //! In the real embedding of [`Spinor`] a state `(X, Y)` has `p = X + Y` and `q = X - Y`
 //! (`Re <p, q> = 1`), and
@@ -36,7 +37,9 @@
 //!
 //! The explicit part is the spinor force contraction at a fixed density (the charge through the
 //! shared PAW contraction, the magnetization channels and the spin-orbit term) along `P` once and
-//! along each `T_j` twice, taken exactly as the collinear gradient takes its directions
+//! along each `T_j` twice (with DFT+U, the +U projections too: quadratic in the shell occupations,
+//! and the imaginary part of each direction is in its spin blocks, so the collinear route's
+//! separate imaginary +U term has no spinor counterpart), taken exactly as the collinear gradient takes its directions
 //! (`super::super::gradient`): `[G(D + P) - G(D - P)] / 2` with the potentials `v_0 +- dv[P]`,
 //! and `G(D + T) + G(D - T) - 2 G(D)` with `v_0 +- dv[T] + d^2 v[T, T] / 2`.
 //!
@@ -136,6 +139,19 @@ pub(in crate::excitations) fn transition_overlap(
     }
 }
 
+/// Whether the determinant of the occupied spinors `occupied` (`2m x o`, orthonormal frame) has
+/// no minority spin anywhere: its total moment `|tr D_sigma|` equals its electron count `tr D_0`
+/// (every occupied spinor along one direction, so `zeta = 1` at every point).
+fn fully_polarized(occupied: &Matrix, m: usize) -> bool {
+    let d = occupied * occupied.adjoint();
+    let electrons = noncollinear::component(&d, m, 0).trace().re;
+    let moment = (1..4)
+        .map(|a| noncollinear::component(&d, m, a).trace().re.powi(2))
+        .sum::<f64>()
+        .sqrt();
+    electrons > 0. && moment > electrons * (1. - 1e-8)
+}
+
 /// The real symmetric half charge `Re(x_0) / 2` of a Hermitian `2m x 2m` matrix: each spin's
 /// share in the collinear contraction.
 fn half_charge(x: &Matrix, m: usize) -> DMatrix<f64> {
@@ -174,7 +190,7 @@ fn fixed(op: &Spinor, x: &Matrix, w: Option<&Matrix>, v: &[f64]) -> Result<Vec<f
         matrices.push((w, l, 1, true));
     }
     let both = [&v[..n], &v[..n]].concat();
-    let mut out = frozen_contraction(integrals, setup, valence, &matrices, &both)?
+    let mut out = frozen_contraction(integrals, setup, valence, &matrices, &both, false)?
         .total
         .as_slice()
         .to_vec();
@@ -186,16 +202,31 @@ fn fixed(op: &Spinor, x: &Matrix, w: Option<&Matrix>, v: &[f64]) -> Result<Vec<f
     for (t, g) in out.iter_mut().zip(&magnetization) {
         *t += g;
     }
-    if op.spin_orbit {
+    let hubbard = integrals
+        .corrections
+        .as_ref()
+        .is_some_and(|c| c.hubbard.is_some());
+    if op.spin_orbit || hubbard {
         let ao = l.nrows();
         let li = l.map(|y| C64::new(y, 0.));
         let mut lift = Matrix::zeros(2 * ao, 2 * m);
         lift.view_mut((0, 0), (ao, m)).copy_from(&li);
         lift.view_mut((ao, m), (ao, m)).copy_from(&li);
         let x_ao = &lift * x * lift.transpose();
-        let so = setup.spin_orbit_gradient(ctx, integrals.geometry.positions(), &x_ao)?;
-        for (t, g) in out.iter_mut().zip(so.iter().flatten()) {
-            *t += g;
+        if op.spin_orbit {
+            let so = setup.spin_orbit_gradient(ctx, integrals.geometry.positions(), &x_ao)?;
+            for (t, g) in out.iter_mut().zip(so.iter().flatten()) {
+                *t += g;
+            }
+        }
+        // The +U projections at the fixed raw-AO density: quadratic in the shell occupations
+        // (Dudarev and Liechtenstein), so the central differences along `P` and `T_j` are exact,
+        // and `x` is the full Hermitian density, so the imaginary part the collinear route
+        // takes separately (`hubbard_imaginary_force`) is in its four spin blocks.
+        if let Some(u) = crate::paw::gradient::hubbard_spinor_force(setup, integrals, &x_ao)? {
+            for (t, g) in out.iter_mut().zip(&u) {
+                *t += g;
+            }
         }
     }
     Ok(out)
@@ -225,16 +256,7 @@ pub(in crate::excitations) fn state_gradient(
             spinors.plus.len()
         )));
     }
-    if integrals
-        .corrections
-        .as_ref()
-        .is_some_and(|c| c.hubbard.is_some())
-    {
-        return Err(mandacaru_math::Error::Unsupported(
-            "analytic excited-state forces of a spinor DFT+U reference are not yet implemented"
-                .into(),
-        ));
-    }
+    integrals.require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
         let kernel = op
@@ -250,20 +272,24 @@ pub(in crate::excitations) fn state_gradient(
                     .into(),
             ));
         }
-        if mandacaru_models::functional(name)?.semilocal.gradient() && !kernel.unpolarized() {
+        if mandacaru_models::functional(name)?.semilocal.gradient()
+            && !kernel.unpolarized()
+            && fully_polarized(&op.orbitals.columns(0, op.o).into_owned(), op.m)
+        {
             // The third derivative of the reduction layer is exact (its second change is the
             // derivative of its kernel). The bent H3 (two up, one down) follows reconverged
             // energies to 4e-10 Ha/Bohr and its first-order Fock the builder to 5e-7 of its scale;
             // H2 with three electrons, since RD3.24 NC-2c, its Fock to 5e-11 (3.6e-12 of 6.8e-2,
-            // 2026-11-25). One measured miss keeps the gate closed: the spin-flip gradient of H2+
-            // (one electron, no minority spin) misses reconverged energies by 4e-2 to 1.2e-1
-            // Ha/Bohr, because PBE's correlation scales with `phi(zeta)`, whose derivatives
-            // diverge at `zeta = 1` (the edge of the functional's domain, not of the layer).
+            // 2026-11-25). A fully polarized reference (no minority spin anywhere, `zeta = 1`
+            // everywhere) is refused: the spin-flip gradient of H2+ misses reconverged energies by
+            // 4e-2 to 1.2e-1 Ha/Bohr, because PBE's correlation scales with `phi(zeta)`, whose
+            // derivatives diverge at `zeta = 1` (the edge of the functional's domain, not of the
+            // layer).
             return Err(mandacaru_math::Error::Unsupported(
-                "excited-state forces of a magnetized spinor reference with a gradient functional \
-                 are not implemented: the PBE kernel follows reconverged energies on the bent H3 \
-                 (4e-10 Ha/Bohr) but not on H2+ (4e-2 to 1.2e-1, no minority spin: PBE's \
-                 phi(zeta) is not differentiable at full polarization); use xc='lda'"
+                "excited-state forces of a fully polarized spinor reference (no minority spin) \
+                 with a gradient functional are not implemented: PBE's phi(zeta) is not \
+                 differentiable at full polarization (H2+ misses reconverged energies by 4e-2 to \
+                 1.2e-1 Ha/Bohr); use xc='lda'"
                     .into(),
             ));
         }

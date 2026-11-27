@@ -5,7 +5,7 @@ from mandacaru import Mandacaru
 atoms = molecule("LiH")
 atoms.center(vacuum=3.0)
 
-for pool in ("fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit"):
+for pool in ("fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"):
     atoms.calc = Mandacaru(method="adapt-vqe",
                            basis={"name": "PAW-LCAO", "size": "DZ"},
                            grid_spacing=0.25,

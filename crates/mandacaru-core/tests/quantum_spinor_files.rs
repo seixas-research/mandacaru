@@ -291,3 +291,44 @@ fn adapt_vqe_on_a_loaded_spinor_model_reaches_the_exact_ground_state() {
     println!("ADAPT-VQE on the loaded spinor model: {exact:.12} Ha, miss {miss:.2e}");
     assert!(miss > -1e-9 && miss < 1e-6, "miss {miss:.3e} Ha");
 }
+
+/// Subspace ADAPT on the generalized spin-orbit pool, from references of the total-number sector
+/// (twenty determinants of three electrons in six spinors), reaches the three lowest exact levels
+/// of the spinor model.
+#[test]
+fn subspace_adapt_on_a_spinor_model_reaches_its_lowest_exact_levels() {
+    let ctx = context();
+    let mut problem = spinor_model(&ctx)
+        .problem_in(&ctx, "jordan_wigner", Space::Sector, true, true)
+        .unwrap();
+    problem.use_pool("spin-orbit-generalized", true).unwrap();
+    let dense = problem.dense.as_ref().expect("a dense problem");
+    let d = problem.basis.as_ref().unwrap().len();
+    let (mut levels, _) = eigen(DMatrix::from_row_slice(d, d, dense.as_slice())).unwrap();
+    levels.sort_by(f64::total_cmp);
+    let options = SolveOptions {
+        adapt: true,
+        max_growth: 120,
+        gradient_tolerance: Some(1e-9),
+        optimizer: optimizer::Options {
+            tolerance: Some(1e-12),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let roots = problem
+        .solve_subspace(&options, &[3., 2., 1.], None)
+        .unwrap();
+    let misses: Vec<f64> = roots
+        .energies
+        .iter()
+        .zip(&levels)
+        .map(|(root, level)| root - level)
+        .collect();
+    println!(
+        "subspace ADAPT on the spinor model: levels {:?}, misses {misses:?}, {} operators",
+        &levels[..3],
+        roots.indices.len()
+    );
+    assert!(misses.iter().all(|m| m.abs() < 1e-7), "{misses:?}");
+}

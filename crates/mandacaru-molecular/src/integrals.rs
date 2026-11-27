@@ -435,6 +435,10 @@ pub struct MolecularIntegrals {
     /// The PAW-LCAO supercell this Hamiltonian was built from (`molecular::periodic::paw`);
     /// `None` for every other kind.
     pub paw_supercell: Option<Arc<PawSupercellSource>>,
+    /// A molecule's spin-orbit term in the orthonormal frame (`spinor_dft::spin_orbit_term`), formed
+    /// on its first use: it depends on the geometry and the basis alone, which these integrals fix
+    /// (a supercell's folded term is in `paw_supercell`).
+    pub(crate) spin_orbit: std::sync::OnceLock<Option<nalgebra::DMatrix<mandacaru_math::C64>>>,
     _matrices: Reservation,
 }
 /// The pivoted Cholesky of the pair matrix of `columns`: the largest residual diagonal is taken
@@ -1447,6 +1451,7 @@ impl MolecularIntegrals {
             supercell: Some(supercell),
             madelung,
             paw_supercell: Some(Arc::new(source)),
+            spin_orbit: Default::default(),
             _matrices: matrices,
         })
     }
@@ -1794,6 +1799,7 @@ impl MolecularIntegrals {
             supercell,
             madelung,
             paw_supercell: None,
+            spin_orbit: Default::default(),
             _matrices: matrices,
         })
     }

@@ -29,9 +29,9 @@ from .bibliography import REFERENCES
 #: excitations of :cite:`Yordanov2021`, so it cites both.
 _POOL_KEYS = {
     "fermionic": ("Grimsley2019",),
-    # The fermionic pool with the S_z filter and the reality of the
-    # generators lifted; no separate source introduces it.
+    # The fermionic pool, S_z filter and reality lifted (no separate source); generalized as "ceo".
     "spin-orbit": ("Grimsley2019",),
+    "spin-orbit-generalized": ("Grimsley2019", "Yordanov2021"),
     "qubit": ("Tang2021",),
     "qeb": ("Yordanov2021",),
     "ceo": ("Yordanov2021", "Ramoa2025"),

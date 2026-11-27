@@ -339,14 +339,22 @@ pub fn relaxed_spinor_densities(
             "the analytic variational force needs a converged spinor reference and its spinor model",
         ));
     }
-    if model.factorized.is_some()
-        || model.spinor_factorized.is_some()
-        || model.orbital_rotation.is_some()
-    {
+    if model.factorized.is_some() || model.orbital_rotation.is_some() {
         return Err(mandacaru_math::Error::Unsupported(
-            "the analytic variational force of a spinor model needs a dense two-body tensor over \
-             Kramers pairs: the derivative of a double-factorized spinor model is not \
-             implemented; use two_body representation 'dense'"
+            "the analytic variational force of a spinor model needs its spinors' own frame: a \
+             spin-free factorization or an orbital rotation has no spinor derivative"
+                .into(),
+        ));
+    }
+    // An untruncated double factorization (only roundoff pairs dropped) is the dense Hamiltonian:
+    // its state takes the dense route on the reference's own model. A truncated one also needs the
+    // derivative of the dropped leaf pairs, which no spinor engine gives.
+    let factorized = model.spinor_factorized.as_deref();
+    if factorized.is_some_and(|f| f.truncation > 0.) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the analytic variational force of a truncated double-factorized spinor model is not \
+             implemented (the derivative of its dropped leaf pairs); use two_body truncation 0 or \
+             representation 'dense'"
                 .into(),
         ));
     }
@@ -359,7 +367,11 @@ pub fn relaxed_spinor_densities(
     let ctx = &integrals.context;
     // An active space with a frozen core: the state is the product of the frozen determinant and
     // the active state, embedded in the whole spinor space, whose tensors the response uses.
-    let whole = model.frozen_indices.is_empty() && model.orbital_indices.iter().copied().eq(0..n);
+    // A factorized model holds no dense tensor, so its state is always embedded in the reference's
+    // dense model.
+    let whole = factorized.is_none()
+        && model.frozen_indices.is_empty()
+        && model.orbital_indices.iter().copied().eq(0..n);
     // The densities with the relaxation added (16 bytes per amplitude), the pair matrices of the
     // spinors and their contraction with the density (a quarter of `N^4` amplitudes each), and
     // the embedded densities of an active space.

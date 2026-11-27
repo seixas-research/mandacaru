@@ -864,6 +864,227 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
 /// partners sit at round-off).
 const ZERO_SQUARE: f64 = 1e-10;
 
+/// [`dense_casida`] on a growing subspace, for a basis above [`DENSE_CASIDA`] amplitudes. The
+/// subspace `V` (orthonormal) stays in the complement of the spin turns `N`, where the problem is
+/// `K L t = omega^2 t` with `K` and `L` the restrictions of `A + B` and `A - B`: on `V` it is the
+/// dense one's small problem (`K^(1/2) L K^(1/2)` of `V^T (A + B) V` and `V^T (A - B) V`), whose
+/// roots at round-off (the turns' partners) are skipped. With `s = L t / omega` the residuals
+/// are `K s - omega t` and `L t - omega s` (both out of `N`); their diagonally preconditioned
+/// corrections grow `V`. At convergence `X - Y = t` and `X + Y = (A - B) t / omega` on the whole
+/// operator, scaled so that `(X + Y) . (X - Y) = 1`, as the dense solve returns them; the
+/// reported residual is the subspace one.
+fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, usize)> {
+    use super::Operator;
+    use nalgebra::DVector;
+    let n = op.dimension();
+    let free = n.saturating_sub(op.rotations.len());
+    let track = (request.num_states + 3).min(free);
+    if track == 0 {
+        return Err(invalid("the spinor Casida problem has no room for a root"));
+    }
+    let diagonal = op.delta();
+    let largest_gap = diagonal.iter().fold(0f64, |a, d| a.max(d.abs()));
+    let zero = ZERO_SQUARE * largest_gap * largest_gap;
+    let limit = (8 * track).max(64).min(free);
+    let out_of_turns = |x: &mut DVector<f64>| project(&op.rotations, x.as_mut_slice());
+    // Orthonormal columns appended to `basis` (twice orthogonalized, out of `N`).
+    let grow = |basis: &mut Vec<DVector<f64>>, candidates: Vec<DVector<f64>>| -> usize {
+        let before = basis.len();
+        for mut t in candidates {
+            out_of_turns(&mut t);
+            let norm = t.norm();
+            if !(norm > 0.) || !norm.is_finite() {
+                continue;
+            }
+            t /= norm;
+            for _ in 0..2 {
+                for c in basis.iter() {
+                    let overlap = c.dot(&t);
+                    t -= c * overlap;
+                }
+                out_of_turns(&mut t);
+            }
+            let remaining = t.norm();
+            if remaining > 1e-8 {
+                basis.push(t / remaining);
+            }
+        }
+        basis.len() - before
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| diagonal[a].total_cmp(&diagonal[b]).then(a.cmp(&b)));
+    let mut basis = Vec::new();
+    grow(
+        &mut basis,
+        order
+            .iter()
+            .take((2 * track).max(track + 4).min(n))
+            .map(|&i| DVector::from_fn(n, |r, _| if r == i { 1. } else { 0. }))
+            .collect(),
+    );
+    let apply = |columns: &[DVector<f64>], plus: bool| -> Result<Vec<DVector<f64>>> {
+        let block = DMatrix::from_columns(columns);
+        let out = op.bare(&block, plus, !plus)?;
+        Ok(out.column_iter().map(|c| c.into_owned()).collect())
+    };
+    let mut sums = apply(&basis, true)?;
+    let mut differences = apply(&basis, false)?;
+    let mut applications = 2 * basis.len();
+    let symmetric = |m: DMatrix<f64>| (&m + m.transpose()) * 0.5;
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        let v = DMatrix::from_columns(&basis);
+        let (sv, dv) = (
+            DMatrix::from_columns(&sums),
+            DMatrix::from_columns(&differences),
+        );
+        let (curvatures, frame) = real_eigen(symmetric(v.transpose() * &sv))?;
+        if let Some(low) = curvatures.iter().copied().find(|c| *c <= 0.) {
+            return Err(invalid(format!(
+                "the spinor Casida problem has no real root: A + B is not positive off the spin \
+                 turns (eigenvalue {low:.3e}); the reference is unstable in this symmetry; {}",
+                super::remedy(Spin::Spinor)
+            )));
+        }
+        let root = &frame
+            * DMatrix::from_diagonal(&DVector::from_iterator(
+                curvatures.len(),
+                curvatures.iter().map(|c| c.sqrt()),
+            ))
+            * frame.transpose();
+        let projected = symmetric(v.transpose() * &dv);
+        let (squares, modes) = real_eigen(symmetric(&root * &projected * &root))?;
+        if let Some(low) = squares.iter().copied().find(|w| *w < -zero) {
+            return Err(invalid(format!(
+                "the spinor Casida problem has no real root (omega^2 = {low:.3e} Ha^2); the \
+                 reference is unstable in this symmetry; {}",
+                super::remedy(Spin::Spinor)
+            )));
+        }
+        let physical: Vec<usize> = (0..squares.len())
+            .filter(|&i| squares[i] > zero)
+            .take(track)
+            .collect();
+        let mut values = vec![];
+        let mut pairs = vec![];
+        let mut residuals = vec![];
+        let mut corrections = vec![];
+        for &i in &physical {
+            let omega = squares[i].sqrt();
+            let mut ct = &root * modes.column(i);
+            let mut cs = &projected * &ct / omega;
+            let scale = ct.dot(&cs).sqrt();
+            ct /= scale;
+            cs /= scale;
+            let mut r1 = &sv * &cs - &v * &ct * omega;
+            let mut r2 = &dv * &ct - &v * &cs * omega;
+            out_of_turns(&mut r1);
+            out_of_turns(&mut r2);
+            let norm = (r1.norm_squared() + r2.norm_squared()).sqrt();
+            if norm > request.tolerance {
+                let shifted = |r: &DVector<f64>| {
+                    DVector::from_fn(n, |k, _| {
+                        let d = diagonal[k] - omega;
+                        r[k] / if d.abs() < 1e-8 {
+                            1e-8f64.copysign(d)
+                        } else {
+                            d
+                        }
+                    })
+                };
+                corrections.push(shifted(&r1));
+                corrections.push(shifted(&r2));
+            }
+            values.push(omega);
+            pairs.push((ct, cs));
+            residuals.push(norm);
+        }
+        let whole = basis.len() >= free;
+        let done = corrections.is_empty() && physical.len() == track;
+        if done || whole || iterations >= request.max_iterations {
+            if !(done || whole) {
+                let worst = residuals.iter().copied().fold(0., f64::max);
+                return Err(mandacaru_math::Error::Kernel(format!(
+                    "the spinor Casida solver did not converge in {iterations} iterations \
+                     (largest residual {worst:.2e} above the tolerance {:.1e}); raise \
+                     max_iterations or the tolerance",
+                    request.tolerance
+                )));
+            }
+            let (mut plus, mut minus) = (vec![], vec![]);
+            for ((ct, _), &omega) in pairs.iter().zip(&values) {
+                let mut t = &v * ct;
+                let mut u = &dv * ct / omega;
+                let scale = u.dot(&t).sqrt();
+                t /= scale;
+                u /= scale;
+                plus.push(u);
+                minus.push(t);
+            }
+            let roots = (request.num_states).min(values.len());
+            let mut count = roots;
+            while count < values.len()
+                && values[count] - values[count - 1] < super::DEGENERATE_ROOTS
+            {
+                count += 1;
+            }
+            let take = (count + 1).min(values.len());
+            return Ok((
+                super::Solved {
+                    values: values[..take].to_vec(),
+                    plus: DMatrix::from_columns(&plus[..take]),
+                    minus: DMatrix::from_columns(&minus[..take]),
+                    residuals: residuals[..take].to_vec(),
+                    iterations,
+                    applications,
+                },
+                count,
+            ));
+        }
+        if basis.len() + corrections.len() > limit {
+            // Collapse onto the current Ritz pairs.
+            let kept: Vec<DVector<f64>> = pairs
+                .iter()
+                .flat_map(|(ct, cs)| [&v * ct, &v * cs])
+                .collect();
+            basis.clear();
+            grow(&mut basis, kept);
+            sums = apply(&basis, true)?;
+            differences = apply(&basis, false)?;
+            applications += 2 * basis.len();
+        }
+        let start = basis.len();
+        if grow(&mut basis, corrections) == 0 {
+            return Err(mandacaru_math::Error::Kernel(
+                "the spinor Casida solver stalled: its corrections are inside the subspace before \
+                 the residuals reached the tolerance"
+                    .into(),
+            ));
+        }
+        let new = &basis[start..];
+        sums.extend(apply(new, true)?);
+        differences.extend(apply(new, false)?);
+        applications += 2 * new.len();
+    }
+}
+
+/// [`subspace_casida`] on the spinor reference `reference`, for a gate against [`dense_casida`]
+/// below [`DENSE_CASIDA`] amplitudes: the roots (Hartree; each state twice, `k` and `i k`), the
+/// subspace residuals and the iterations.
+#[doc(hidden)]
+pub fn subspace_casida_roots(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    request: &Request,
+) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+    let operator = Spinor::new(integrals, reference)?;
+    let mut doubled = request.clone();
+    doubled.num_states = 2 * request.num_states;
+    let (solved, _) = subspace_casida(&operator, &doubled)?;
+    Ok((solved.values, solved.residuals, solved.iterations))
+}
+
 /// The lowest `request.num_states` excitations of the spinor reference `reference` (Tamm-Dancoff or
 /// Casida; the adiabatic kernel of LDA, PBE, HSE06 or Hartree-Fock), completed to whole groups of
 /// equal roots.
@@ -905,7 +1126,9 @@ pub(super) fn spinor_excitations(
     // Each state is a pair of real roots, `k` and `i k`.
     let mut doubled = request.clone();
     doubled.num_states = 2 * request.num_states;
-    let (solved, count) = if dense {
+    let (solved, count) = if dense && operator.dimension() > DENSE_CASIDA {
+        subspace_casida(&operator, &doubled)?
+    } else if dense {
         dense_casida(&operator, &doubled)?
     } else {
         super::roots(&operator, &doubled)?

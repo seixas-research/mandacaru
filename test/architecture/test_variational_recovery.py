@@ -10,7 +10,9 @@ from scipy.linalg import expm
 from mandacaru import Mandacaru, _native
 
 
-@pytest.mark.parametrize("pool", ["fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit"])
+@pytest.mark.parametrize(
+    "pool", ["fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"]
+)
 def test_pool_rotations_match_independent_dense_exponentials_and_derivatives(pool):
     context = _native.Context(threads=1)
     h = context.pauli_operator(4, [("ZIII", .3, 0.), ("IXII", .17, 0.), ("IIYZ", .11, 0.)])

@@ -76,7 +76,9 @@ supercell orbitals are transformed into crystal-momentum Bloch orbitals
 (`MeanField.bloch_model`) and the momentum-violating excitations are pruned from the pools
 (`QuantumProblem.with_momentum`). Under `"k-space"` an `active_space` takes only `method="energy"`
 (with `orbitals`, `frozen` and `symmetry`), and the `transfer` hand-over is refused where the
-orbital phases are complex (the seed is not accepted). On a molecule the option is refused.
+orbital phases are complex (the seed is not accepted). On a spin-orbit crystal `"k-space"`
+takes the full space with a dense two-body only ([the spin-orbit crystal](#bloch-spin-orbit)).
+On a molecule the option is refused.
 
 ## Options
 
@@ -84,7 +86,7 @@ orbital phases are complex (the seed is not accepted). On a molecule the option 
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
 | `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
-| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell and takes `crystal_orbitals="real-space"` (below). |
+| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -149,11 +151,24 @@ PAW-LCAO basis.
 onto the supercell like the overlap (a complex Hermitian `2 N m` matrix of the supercell's real
 functions), the reference is generalized Hartree-Fock (the run log's `reference`; `rhf` and `uhf`
 cannot carry the term), and the quantum model is a spinor one: only the total electron number is
-conserved, so the default pool is `spin-orbit` and the sector is the total-number one, as for a
-spin-orbit molecule. The two-body integrals are the spin-free Coulomb ones of the scalar supercell.
-It takes `crystal_orbitals="real-space"`; the analytic force, the k-space orbitals, the unfolded
-bands, the spectral function and the finite-size corrections raise by name. The subspace
-methods raise on a spinor model, and the initial moments of the atoms are a start for
+conserved, so the default pool is `spin-orbit-generalized` for `adapt-vqe` and `spin-orbit` for the
+other methods, and the sector is the total-number one, as for a spin-orbit molecule. The two-body integrals are the spin-free Coulomb ones of the scalar supercell.
+It has the analytic force: the generalized Hartree-Fock
+force of the reference and the variational force of the quantum state run through the crystal's
+spinor force engine at the mesh points, the derivative of the folded spin-orbit term included.
+Both values of `crystal_orbitals` run. Under `"k-space"` (the default) the supercell spinors are
+transformed into Bloch spinors with one crystal momentum each: spin-orbit coupling conserves the
+crystal momentum, not the spin, so the generalized Fock matrix is block-diagonal by momentum and
+each block gives `2n` Bloch spinors (`n` primitive orbitals). This takes the full space with a
+dense two-body: an `active_space` or a factorized `two_body` raises `NotImplementedError` naming
+`crystal_orbitals='real-space'`, which runs both. The crystal point symmetry is not attached to
+the spinor model (its double group is not built for the quantum model). The unfolded bands and the
+density of states are those of the generalized Hartree-Fock reference and the spectral function at
+the mesh points is that of the correlated spinor state ([below](#bloch-spin-orbit-bands)); `finite_size_correction()` raises `NotImplementedError` (it
+reads spin-free density matrices). `subspace-vasqa` and
+`subspace-valsqa` raise on a spinor model with their default pool and need
+`pool="spin-orbit-generalized"` ([quantum methods on a spin-orbit dataset](#spinor-quantum-model)),
+and the initial moments of the atoms are a start for
 `method="dft"` ([noncollinear moments](open_shell.md)): the supercell's generalized Hartree-Fock
 does not start from them.
 
@@ -170,6 +185,9 @@ does not start from them.
 | Finite-difference forces, H2 chain, all four methods | sum 1e-10 eV/A; F_x = -6.353022 eV/A on atom 0 for each (to 1e-5) |
 | Translation symmetry of the supercell Hamiltonian | sampled orbitals 1e-13, one-body matrix 1e-12, Coulomb integrals 1e-10 |
 | Mesh (2,1,1) against the doubled cell at (1,1,1) | RHF energies equal to 1e-9 Ha |
+| Spin-orbit supercell force against finite differences of the reconverged energy, HCl chain on `lda-fr`, SZ, Gamma (one-off measurements) | generalized Hartree-Fock 8.6e-11 Ha/Bohr; the exact correlated state of the spinor model, spin-orbit on, 1.0e-10 Ha/Bohr |
+| Spin-orbit supercell force, same chain (Rust, `molecular_paw_supercell_spinor.rs`) | with the coupling zeroed, the generalized Hartree-Fock force equals the RHF force of the same chain to 7.5e-14 Ha/Bohr and the exact-state variational force equals the restricted model's to 1.4e-14 Ha/Bohr; with the coupling on, the generalized Hartree-Fock determinant as a state of its model has the mean-field force to 3.0e-15 Ha/Bohr |
+| Spin-orbit supercell bands, spectral function and k-space orbitals, same chain (Rust, `molecular_paw_supercell_spinor.rs`) | the unfolded bands at the mesh points equal the supercell's own generalized Hartree-Fock levels to 1.9e-15 Ha, and Kramers pairs agree to 3.8e-15 Ha; with the coupling zeroed the spectral function equals the restricted model's to 1.6e-12 (relative), and with it on the sum rule holds to 3.1e-15 and the two spins at Gamma give the same function to 1.9e-12 (Kramers); the k-space model conserves crystal momentum to 8.3e-16 Ha and gives the real-space exact energy to 2.1e-14 Ha and force to 5.4e-15 Ha/Bohr |
 | Madelung constant of the simple cubic lattice | -2.837297479 / L to 1e-8 |
 
 The energy per cell converges slowly with the mesh, and a metal more slowly than an insulator:
@@ -252,6 +270,17 @@ library's own Jordan-Wigner ladder operators (`crates/mandacaru-core/tests/spect
 tetrahedron density holds one state per band, is half filled at the center of a simple cubic
 tight-binding band, converges to the free-electron count at second order in the mesh step and its
 projections add up to the total (`crates/mandacaru-core/tests/tetrahedron.rs`).
+
+(bloch-spin-orbit-bands)=
+**On a spin-orbit crystal.** The bands and densities of states of a
+[spin-orbit crystal](#bloch-spin-orbit) are those of its generalized Hartree-Fock reference and
+its spectral function is that of the correlated spinor state. `band_structure()` unfolds
+the generalized Hartree-Fock bands onto the primitive cell in one channel of `2n` spinor bands
+per k-point (`n` primitive orbitals), in Kramers pairs at the time-reversal invariant points
+(where `k` and `-k` coincide, Gamma among them). The weight of a band on a primitive orbital is
+summed over its two spin components, and `dos` counts one electron per spinor band. `get_spectral_function` resolves the Lehmann sum of the
+correlated spinor state at the mesh points, per orbital and spin component, and the sum rule
+holds for every channel.
 
 ## Symmetry, the irreducible zone and band paths
 
@@ -344,11 +373,14 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 - band paths between mesh points (the correlated spectral function is resolved at the mesh points only);
 - a UPAW-LCAO supercell, and a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
   (each raises; the PAW-LCAO supercell with the other options runs);
-- on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): analytic forces, the
-  unfolded mean-field bands, the spectral function and `finite_size_correction()` (each raises
-  `NotImplementedError`), and `crystal_orbitals="k-space"` (`ValueError` naming `"real-space"`);
-  the energy and the quantum methods run with `crystal_orbitals="real-space"`, see
-  [the spin-orbit crystal](#bloch-spin-orbit) (the subspace methods raise on a spinor model);
+- on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): `finite_size_correction()`
+  (`NotImplementedError`: spin-free density matrices), `crystal_orbitals="k-space"` with an
+  `active_space` or a factorized `two_body` (`NotImplementedError` naming
+  `crystal_orbitals='real-space'`), and the crystal point symmetry of the spinor model (not
+  attached); the energy, the analytic forces, the quantum methods under either `crystal_orbitals`,
+  the unfolded bands and DOS and the spectral function at the mesh points run, see
+  [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a
+  spinor model with their default pool and need `pool="spin-orbit-generalized"`);
 - stress (`NotImplementedError` for every basis) and analytic forces on HAO/Gaussian (their forces
   are finite differences; PAW-LCAO supercell forces are analytic, but not with a
   double-factorized `two_body` that drops pairs);

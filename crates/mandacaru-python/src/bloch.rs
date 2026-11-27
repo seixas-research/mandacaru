@@ -213,8 +213,9 @@ pub fn bloch_supercell<'py>(
 }
 
 /// Mean-field bands of a supercell reference unfolded onto the primitive cell at `kpoints`
-/// (fractional, primitive reciprocal lattice): `{"eigenvalues": (spins, nk, n),
-/// "weights": (spins, nk, n bands, n orbitals)}`, Hartree.
+/// (fractional, primitive reciprocal lattice): `{"eigenvalues": (spins, nk, bands),
+/// "weights": (spins, nk, bands, n orbitals)}`, Hartree; `bands` is `n`, or `2n` in the one
+/// channel of a spinor reference (each band's weight summed over its two spin components).
 #[pyfunction]
 pub fn bloch_bands<'py>(
     py: Python<'py>,
@@ -228,10 +229,10 @@ pub fn bloch_bands<'py>(
     let bands = py
         .detach(|| mean_field_bands(integrals, &mean_field.inner, &kpoints))
         .map_err(error)?;
-    let (s, nk, n) = (bands.spins, kpoints.len(), bands.n_primitive);
+    let (s, nk, b, n) = (bands.spins, kpoints.len(), bands.bands, bands.n_primitive);
     let out = PyDict::new(py);
-    out.set_item("eigenvalues", array(py, &[s, nk, n], bands.eigenvalues)?)?;
-    out.set_item("weights", array(py, &[s, nk, n, n], bands.weights)?)?;
+    out.set_item("eigenvalues", array(py, &[s, nk, b], bands.eigenvalues)?)?;
+    out.set_item("weights", array(py, &[s, nk, b, n], bands.weights)?)?;
     Ok(out)
 }
 

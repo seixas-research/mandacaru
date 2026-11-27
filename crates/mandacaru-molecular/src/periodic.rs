@@ -85,12 +85,16 @@ pub struct OrbitalCells {
 }
 /// A mean-field band structure unfolded onto the primitive cell.
 pub struct UnfoldedBands {
-    /// `(spins, nk, n_primitive)` eigenvalues, Hartree, ascending per k.
+    /// `(spins, nk, bands)` eigenvalues, Hartree, ascending per k.
     pub eigenvalues: Vec<f64>,
-    /// `(spins, nk, n_primitive band, n_primitive orbital)` Lowdin weights of each band on the
-    /// primitive orbitals; each band's weights sum to 1.
+    /// `(spins, nk, bands, n_primitive orbital)` Lowdin weights of each band on the primitive
+    /// orbitals (a spinor band's summed over its two spin components); each band's weights sum
+    /// to 1.
     pub weights: Vec<f64>,
     pub spins: usize,
+    /// Bands per k-point and spin channel: `n_primitive`, or `2 n_primitive` for the one channel
+    /// of a spinor reference.
+    pub bands: usize,
     pub n_primitive: usize,
 }
 
@@ -349,6 +353,111 @@ impl Supercell {
         {
             return Err(invalid("unfolding needs m x m overlap and Fock matrices"));
         }
+        let (home, images) = self.pair_images(cells, centers)?;
+        let spins = fock.len();
+        let nk = kpoints.len();
+        let mut eigenvalues = Vec::with_capacity(product(&[spins, nk, np])?);
+        let mut weights = Vec::with_capacity(product(&[spins, nk, np, np])?);
+        let hermitian = |x: DMatrix<C64>| (&x + x.adjoint()) * C64::new(0.5, 0.);
+        for f in fock {
+            for k in kpoints {
+                mandacaru_math::finite(k, "k-point")?;
+                let s = hermitian(assemble(
+                    &home,
+                    &images,
+                    cells,
+                    |i, j| overlap[(i, j)].into(),
+                    k,
+                ));
+                let h = hermitian(assemble(&home, &images, cells, |i, j| f[(i, j)].into(), k));
+                let (bands, states) = orthonormal_bands(s, h)?;
+                eigenvalues.extend_from_slice(&bands);
+                for b in 0..np {
+                    for nu in 0..np {
+                        weights.push(states[(nu, b)].norm_sqr());
+                    }
+                }
+            }
+        }
+        Ok(UnfoldedBands {
+            eigenvalues,
+            weights,
+            spins,
+            bands: np,
+            n_primitive: np,
+        })
+    }
+
+    /// [`Self::unfold`] of a spinor reference: `fock` is the `2m x 2m` (spin-major, complex
+    /// Hermitian) atomic-orbital Fock matrix, each spin block unfolded the same way, `H(k)`
+    /// assembled `2n x 2n` against `I2 x S(k)`; one channel of `2n` bands per k-point, each band's
+    /// weight on a primitive orbital summed over its two spin components.
+    pub fn unfold_spinor(
+        &self,
+        cells: &OrbitalCells,
+        centers: &[[f64; 3]],
+        overlap: &DMatrix<f64>,
+        fock: &DMatrix<C64>,
+        kpoints: &[[f64; 3]],
+    ) -> Result<UnfoldedBands> {
+        let m = cells.cell.len();
+        let np = cells.n_primitive;
+        if centers.len() != m || overlap.shape() != (m, m) || fock.shape() != (2 * m, 2 * m) {
+            return Err(invalid(
+                "unfolding a spinor reference needs an m x m overlap and a 2m x 2m Fock matrix",
+            ));
+        }
+        let (home, images) = self.pair_images(cells, centers)?;
+        let nk = kpoints.len();
+        let mut eigenvalues = Vec::with_capacity(product(&[nk, 2 * np])?);
+        let mut weights = Vec::with_capacity(product(&[nk, 2 * np, np])?);
+        for k in kpoints {
+            mandacaru_math::finite(k, "k-point")?;
+            let block = assemble(&home, &images, cells, |i, j| overlap[(i, j)].into(), k);
+            let mut s = DMatrix::<C64>::zeros(2 * np, 2 * np);
+            let mut h = DMatrix::<C64>::zeros(2 * np, 2 * np);
+            for a in 0..2 {
+                s.view_mut((a * np, a * np), (np, np)).copy_from(&block);
+                for b in 0..2 {
+                    let part = assemble(
+                        &home,
+                        &images,
+                        cells,
+                        |i, j| fock[(a * m + i, b * m + j)],
+                        k,
+                    );
+                    h.view_mut((a * np, b * np), (np, np)).copy_from(&part);
+                }
+            }
+            let hermitian = |x: DMatrix<C64>| (&x + x.adjoint()) * C64::new(0.5, 0.);
+            let (bands, states) = orthonormal_bands(hermitian(s), hermitian(h))?;
+            eigenvalues.extend_from_slice(&bands);
+            for b in 0..2 * np {
+                for nu in 0..np {
+                    weights.push(states[(nu, b)].norm_sqr() + states[(np + nu, b)].norm_sqr());
+                }
+            }
+        }
+        Ok(UnfoldedBands {
+            eigenvalues,
+            weights,
+            spins: 1,
+            bands: 2 * np,
+            n_primitive: np,
+        })
+    }
+
+    /// The orbital of cell 0 for each primitive orbital, and for each pair `(nu, mu)` the
+    /// supercell images of `mu` closest to orbital `(0, nu)` as primitive translations
+    /// ([`Self::unfold`]).
+    #[allow(clippy::type_complexity)]
+    fn pair_images(
+        &self,
+        cells: &OrbitalCells,
+        centers: &[[f64; 3]],
+    ) -> Result<(Vec<usize>, Vec<Vec<[f64; 3]>>)> {
+        let m = cells.cell.len();
+        let np = cells.n_primitive;
         // The orbitals of cell 0, by primitive orbital.
         let mut home = vec![usize::MAX; np];
         for mu in 0..m {
@@ -399,66 +508,62 @@ impl Supercell {
                 images.push(chosen);
             }
         }
-        let spins = fock.len();
-        let nk = kpoints.len();
-        let mut eigenvalues = Vec::with_capacity(product(&[spins, nk, np])?);
-        let mut weights = Vec::with_capacity(product(&[spins, nk, np, np])?);
-        let assemble = |source: &DMatrix<f64>, k: &[f64; 3]| {
-            let mut out = DMatrix::<C64>::zeros(np, np);
-            for (nu, &origin) in home.iter().enumerate() {
-                for mu in 0..m {
-                    let value = source[(origin, mu)];
-                    if value == 0. {
-                        continue;
-                    }
-                    let list = &images[nu * m + mu];
-                    let share = value / list.len() as f64;
-                    for t in list {
-                        out[(nu, cells.orbital[mu])] += C64::from_polar(
-                            share,
-                            2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]),
-                        );
-                    }
-                }
+        Ok((home, images))
+    }
+}
+
+/// `sum_R exp(2 pi i k.R) X_{(0,nu),(R,nu')}` of the supercell matrix `source(i, j)` over the
+/// pair images of [`Supercell::pair_images`] (`n x n`, not symmetrized: a spinor's off-diagonal
+/// spin blocks are Hermitized as a whole by the caller). A real entry takes the same arithmetic
+/// as before the complex blocks existed.
+fn assemble(
+    home: &[usize],
+    images: &[Vec<[f64; 3]>],
+    cells: &OrbitalCells,
+    source: impl Fn(usize, usize) -> C64,
+    k: &[f64; 3],
+) -> DMatrix<C64> {
+    let (m, np) = (cells.cell.len(), cells.n_primitive);
+    let mut out = DMatrix::<C64>::zeros(np, np);
+    for (nu, &origin) in home.iter().enumerate() {
+        for mu in 0..m {
+            let value = source(origin, mu);
+            if value == C64::new(0., 0.) {
+                continue;
             }
-            // Hermitian part: equidistant images can leave a round-off asymmetry.
-            (&out + out.adjoint()) * C64::new(0.5, 0.)
-        };
-        for f in fock {
-            for k in kpoints {
-                mandacaru_math::finite(k, "k-point")?;
-                let s = assemble(overlap, k);
-                let h = assemble(f, k);
-                let (values, vectors) = eigen(s)?;
-                if values[0] <= 1e-10 {
-                    return Err(invalid(
-                        "the unfolded overlap is singular at this k-point: the basis is linearly dependent",
-                    ));
-                }
-                let inverse_root = &vectors
-                    * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
-                        np,
-                        values.iter().map(|v| C64::new(1. / v.sqrt(), 0.)),
-                    ))
-                    * vectors.adjoint();
-                let orthonormal = &inverse_root * h * &inverse_root;
-                let (bands, states) =
-                    eigen((&orthonormal + orthonormal.adjoint()) * C64::new(0.5, 0.))?;
-                eigenvalues.extend_from_slice(&bands);
-                for b in 0..np {
-                    for nu in 0..np {
-                        weights.push(states[(nu, b)].norm_sqr());
-                    }
-                }
+            let list = &images[nu * m + mu];
+            for t in list {
+                let phase = 2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]);
+                out[(nu, cells.orbital[mu])] += if value.im == 0. {
+                    C64::from_polar(value.re / list.len() as f64, phase)
+                } else {
+                    value / list.len() as f64 * C64::from_polar(1., phase)
+                };
             }
         }
-        Ok(UnfoldedBands {
-            eigenvalues,
-            weights,
-            spins,
-            n_primitive: np,
-        })
     }
+    out
+}
+
+/// The eigenvalues and eigenvectors of `h` in the Lowdin-orthonormalized frame of `s` (both
+/// Hermitian); a singular `s` raises by name.
+fn orthonormal_bands(s: DMatrix<C64>, h: DMatrix<C64>) -> Result<(Vec<f64>, DMatrix<C64>)> {
+    let n = s.nrows();
+    let (values, vectors) = eigen(s)?;
+    if values[0] <= 1e-10 {
+        return Err(invalid(
+            "the unfolded overlap is singular at this k-point: the basis is linearly dependent",
+        ));
+    }
+    let inverse_root = &vectors
+        * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            n,
+            values.iter().map(|v| C64::new(1. / v.sqrt(), 0.)),
+        ))
+        * vectors.adjoint();
+    let orthonormal = &inverse_root * h * &inverse_root;
+    let (bands, states) = eigen((&orthonormal + orthonormal.adjoint()) * C64::new(0.5, 0.))?;
+    Ok((bands.to_vec(), states))
 }
 
 /// The largest radius at which the radial factor of `orbital` exceeds `RADIAL_TOLERANCE`.
@@ -793,19 +898,37 @@ pub fn mean_field_bands(
     let supercell = integrals.supercell.as_ref().ok_or_else(|| {
         invalid("bands on the primitive cell need a periodic supercell calculation")
     })?;
-    if mean_field.method == SpinRep::Spinor {
-        return Err(mandacaru_math::Error::Unsupported(
-            "unfolded bands are defined for RHF and UHF references: the generalized (spinor) \
-             reference of a spin-orbit crystal has no unfolded bands yet"
-                .into(),
-        ));
-    }
     let m = integrals.m();
     let cells = supercell.orbital_cells(&integrals.basis)?;
     let centers: Vec<[f64; 3]> = integrals.basis.orbitals.iter().map(|o| o.center).collect();
     let overlap = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
     // S^{1/2} = S S^{-1/2}; `lowdin` is the symmetric S^{-1/2}.
     let root = &overlap * &integrals.lowdin;
+    if mean_field.method == SpinRep::Spinor {
+        // The generalized reference of a spin-orbit crystal: one 2m x 2m Fock in the Lowdin
+        // frame, each spin block taken back to the atomic orbitals.
+        let (c, e) = match (&mean_field.coefficients[..], &mean_field.energies[..]) {
+            ([c], [e]) if c.shape() == (2 * m, 2 * m) && e.len() == 2 * m => (c, e),
+            _ => {
+                return Err(invalid(
+                    "the spinor mean field does not span the supercell basis",
+                ))
+            }
+        };
+        let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            2 * m,
+            e.iter().map(|v| C64::new(*v, 0.)),
+        ));
+        let lowdin_fock = c * diagonal * c.adjoint();
+        let mut lift = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        let complex_root = root.map(|v| C64::new(v, 0.));
+        lift.view_mut((0, 0), (m, m)).copy_from(&complex_root);
+        lift.view_mut((m, m), (m, m)).copy_from(&complex_root);
+        let fock = &lift * lowdin_fock * &lift;
+        return integrals
+            .context
+            .run(|| supercell.unfold_spinor(&cells, &centers, &overlap, &fock, kpoints));
+    }
     let mut fock = Vec::with_capacity(mean_field.coefficients.len());
     for (c, e) in mean_field.coefficients.iter().zip(&mean_field.energies) {
         if c.shape() != (m, m) || e.len() != m {
@@ -853,15 +976,10 @@ pub fn bloch_spectral(
     let supercell = integrals.supercell.as_ref().ok_or_else(|| {
         invalid("a spectral function on the Brillouin zone needs a periodic supercell calculation")
     })?;
-    if model.spinor {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the spectral function of a spinor model (a spin-orbit crystal) is not implemented: \
-             its N +- 1 sectors are built over the collinear orbitals"
-                .into(),
-        ));
-    }
     let m = integrals.m();
-    let full: Vec<usize> = (0..m).collect();
+    // A spinor model lists its 2m spinors.
+    let side = if model.spinor { 2 * m } else { m };
+    let full: Vec<usize> = (0..side).collect();
     if model.m != m
         || !model.frozen_indices.is_empty()
         || model.orbital_rotation.is_some()
@@ -871,7 +989,7 @@ pub fn bloch_spectral(
             "the spectral function needs the full orbital space of the supercell: run without active_space",
         ));
     }
-    if mean_field.model_orbitals.shape() != (m, m) {
+    if mean_field.model_orbitals.shape() != (side, side) {
         return Err(invalid("the mean field does not span the supercell basis"));
     }
     for k in kpoints {
@@ -887,6 +1005,39 @@ pub fn bloch_spectral(
         }
     }
     let cells = supercell.orbital_cells(&integrals.basis)?;
+    if model.spinor {
+        // A spin-orbit crystal: the Bloch orbital `(k, nu)` of each spin is an expansion over the
+        // model's `2m` spinors, through the spin block of their Lowdin coefficients.
+        let spinors = model
+            .bloch_orbitals
+            .as_ref()
+            .unwrap_or(&mean_field.model_orbitals);
+        let blocks: Vec<Vec<DMatrix<C64>>> = (0..2)
+            .map(|s| {
+                let rows = spinors.rows(s * m, m).into_owned();
+                supercell.bloch_operators(&cells, &rows, kpoints)
+            })
+            .collect::<Result<_>>()?;
+        let mut rows = Vec::with_capacity(kpoints.len() * cells.n_primitive);
+        for k in 0..kpoints.len() {
+            for nu in 0..cells.n_primitive {
+                let row = |s: usize| {
+                    (0..2 * m)
+                        .map(|p| blocks[s][k][(nu, p)])
+                        .collect::<Vec<_>>()
+                };
+                rows.push([row(0), row(1)]);
+            }
+        }
+        let electrons = model.particles[0] + model.particles[1];
+        let parts = ctx
+            .run(|| crate::spectral::lehmann_spinor(ctx, model, electrons, state, &rows, krylov))?;
+        return Ok(BlochSpectral {
+            kpoints: kpoints.to_vec(),
+            n_primitive: cells.n_primitive,
+            parts,
+        });
+    }
     let orbitals = model
         .bloch_orbitals
         .as_ref()
@@ -1018,6 +1169,128 @@ impl BlochSpectral {
 }
 
 impl super::MeanField {
+    /// The `k`-space Bloch model of a generalized (spinor) reference of a spin-orbit crystal: the
+    /// Bloch sums of each spin block (`I2 x U`) block-diagonalize its `2m x 2m` Fock by crystal
+    /// momentum (checked; spin-orbit coupling conserves it, not the spin), each `2n x 2n` block
+    /// gives `2n` Bloch spinors of one momentum, sorted by energy, and the model is built on them
+    /// with one momentum label per spinor. The full space with a dense two-body only: an active
+    /// space and a factorized two-body are refused by name, and no crystal point symmetry is
+    /// attached (a spinor needs the double group).
+    fn spinor_bloch_model(
+        &self,
+        integrals: &MolecularIntegrals,
+        specification: Option<&str>,
+        representation: super::double_factorized::Representation,
+    ) -> Result<(
+        Arc<super::transform::Model>,
+        mandacaru_algebra::CrystalMomentum,
+    )> {
+        use super::double_factorized::Representation;
+        if specification.is_some() || !matches!(representation, Representation::Dense) {
+            return Err(mandacaru_math::Error::Unsupported(
+                "crystal_orbitals='k-space' on a spin-orbit crystal takes the full space with a \
+                 dense two-body: an active space or a factorized two-body runs with \
+                 crystal_orbitals='real-space'"
+                    .into(),
+            ));
+        }
+        integrals.require_hartree_fock_core()?;
+        self.require_frame()?;
+        let supercell = integrals.supercell.as_ref().ok_or_else(|| {
+            invalid("crystal_orbitals='k-space' needs a periodic supercell calculation")
+        })?;
+        let m = integrals.m();
+        let cells = supercell.orbital_cells(&integrals.basis)?;
+        let (np, mesh) = (cells.n_primitive, supercell.mesh);
+        let nk = supercell.n_cells();
+        if self.model_orbitals.shape() != (2 * m, 2 * m)
+            || self.energies.len() != 1
+            || self.energies[0].len() != 2 * m
+        {
+            return Err(invalid(
+                "the spinor mean field does not span the supercell basis",
+            ));
+        }
+        // `I2 x U`: column `s m + q n + b` is the Bloch sum of primitive orbital `b`, momentum `q`,
+        // spin `s`.
+        let translations = supercell.cell_translations();
+        let norm = 1. / (nk as f64).sqrt();
+        let mut u = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        let mut momenta = Vec::with_capacity(nk);
+        for q0 in 0..mesh[0] {
+            for q1 in 0..mesh[1] {
+                for q2 in 0..mesh[2] {
+                    let q = momenta.len();
+                    momenta.push([q0, q1, q2]);
+                    for mu in 0..m {
+                        let t = translations[cells.cell[mu]];
+                        let phase = 2.
+                            * PI
+                            * (q0 as f64 * t[0] / mesh[0] as f64
+                                + q1 as f64 * t[1] / mesh[1] as f64
+                                + q2 as f64 * t[2] / mesh[2] as f64);
+                        for s in 0..2 {
+                            u[(s * m + mu, s * m + q * np + cells.orbital[mu])] =
+                                C64::from_polar(norm, phase);
+                        }
+                    }
+                }
+            }
+        }
+        let levels = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            2 * m,
+            self.energies[0].iter().map(|v| C64::new(*v, 0.)),
+        ));
+        let fock = u.adjoint() * &self.model_orbitals * levels * self.model_orbitals.adjoint() * &u;
+        let momentum_of = |r: usize| (r % m) / np;
+        for r in 0..2 * m {
+            for c in 0..2 * m {
+                if momentum_of(r) != momentum_of(c) && fock[(r, c)].norm() > 1e-6 {
+                    return Err(invalid(
+                        "the spinor mean-field Fock matrix breaks crystal translation symmetry across k-blocks",
+                    ));
+                }
+            }
+        }
+        let mut orbitals = Vec::with_capacity(2 * m);
+        for (q, &k) in momenta.iter().enumerate() {
+            let slots: Vec<usize> = (0..2)
+                .flat_map(|s| (0..np).map(move |b| s * m + q * np + b))
+                .collect();
+            let block = DMatrix::from_fn(2 * np, 2 * np, |i, j| fock[(slots[i], slots[j])]);
+            let (values, vectors) = eigen((&block + block.adjoint()) * C64::new(0.5, 0.))?;
+            for b in 0..2 * np {
+                let column: Vec<C64> = (0..2 * m)
+                    .map(|row| {
+                        slots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &slot)| u[(row, slot)] * vectors[(i, b)])
+                            .sum()
+                    })
+                    .collect();
+                orbitals.push((values[b], k, b, column));
+            }
+        }
+        orbitals.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut bloch = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        let mut labels = Vec::with_capacity(2 * m);
+        for (column, (_, k, _, values)) in orbitals.into_iter().enumerate() {
+            labels.push([k[0] as i64, k[1] as i64, k[2] as i64]);
+            for (row, v) in values.into_iter().enumerate() {
+                bloch[(row, column)] = v;
+            }
+        }
+        let mut model = self.build_model_from_orbitals(integrals, &bloch)?;
+        model.bloch_orbitals = Some(bloch);
+        let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, labels)?;
+        Ok((Arc::new(model), momentum))
+    }
+
     /// Builds the `k`-space Bloch [`Model`] and [`CrystalMomentum`] supporting both `rhf` and `uhf`
     /// references as well as optional active-space JSON specifications and two-body representations.
     pub fn bloch_model(
@@ -1034,10 +1307,7 @@ impl super::MeanField {
         use serde_json::Value;
 
         if self.method == SpinRep::Spinor {
-            return Err(invalid(
-                "crystal_orbitals='k-space' requires a collinear (rhf or uhf) periodic reference: a \
-                 spin-orbit crystal (a spinor reference) takes crystal_orbitals='real-space'",
-            ));
+            return self.spinor_bloch_model(integrals, specification, representation);
         }
         integrals.require_hartree_fock_core()?;
         self.require_frame()?;

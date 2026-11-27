@@ -127,9 +127,17 @@ pub fn cells_with_basis(
             (path.to_string_lossy().into_owned(), digest)
         })
         .collect();
+    // A scalar setup of a `-fr` library holds the datasets without their spin-orbit tables (the
+    // scalar part a spinor setup of the same files holds twice); an `-sr` dataset has none.
     let datasets = species
         .iter()
-        .map(|symbol| Arc::new(crate::setup_shells_support::dataset(ctx, library, symbol)))
+        .map(|symbol| {
+            let mut record = crate::setup_shells_support::dataset(ctx, library, symbol);
+            if !spinor {
+                record.spin_orbit.clear();
+            }
+            Arc::new(record)
+        })
         .collect();
     let input = SetupInput {
         mesh: None,

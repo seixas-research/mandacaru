@@ -114,8 +114,8 @@ non-zero.
 
 ## Pool choice and conserved quantities
 
-The `pool` option selects one of six generator sets: `fermionic`, `qubit`, `qeb`,
-`ceo`, `ceo-ovp` and `spin-orbit`. [The LiH tutorial](../tutorial/adapt_vqe_lih.md)
+The `pool` option selects one of seven generator sets: `fermionic`, `qubit`, `qeb`,
+`ceo`, `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`. [The LiH tutorial](../tutorial/adapt_vqe_lih.md)
 compares them on one molecule.
 
 Left out, the pool is `ceo` for the growing methods (`adapt-vqe`, `subspace-adapt-vqe`)
@@ -126,8 +126,8 @@ the 4-cell metallic hydrogen chain it stops 0.0196 eV above it, where `qubit` an
 reach it. The price of `ceo` is a larger pool, with the same measurement cost per gradient.
 An explicit `pool=` always wins, with one exception: on a spinor model (a molecule or a
 crystal supercell on a spin-orbit dataset, or a Hamiltonian that mixes alpha and beta spin
-orbitals) the default is `spin-orbit` for every method, and `fermionic`, `qeb`, `ceo` and
-`ceo-ovp` raise, because their generators keep the spin of an excitation and a spinor
+orbitals) the default is `spin-orbit-generalized` for the growing methods and `spin-orbit`
+for the others, and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise, because their generators keep the spin of an excitation and a spinor
 model has none to keep. On HBr the CEO pool stops 5.0e-4 Ha above the exact ground state of
 the spinor model, where the `spin-orbit` pool reaches it to better than $10^{-13}$ Ha.
 
@@ -137,7 +137,7 @@ ansatz can therefore leave the intended particle-number sector. Compare the
 final state's conserved quantities when using such a pool. A low energy in a
 different sector is not a better solution of the original molecular problem. By
 default Mandacaru restricts the state to the particle-number sector for every pool
-except `qubit` and `spin-orbit`.
+except `qubit`, `spin-orbit` and `spin-orbit-generalized`.
 
 The `spin-orbit` pool contains both $T - T^\dagger$ and $i(T + T^\dagger)$ for
 spin-changing singles and doubles, so the ansatz can mix $\alpha$ and $\beta$
@@ -146,6 +146,18 @@ needs the untapered register: it refuses `mapping="parity_reduced"`. It is the p
 spinor model, whose only conserved number is the electron count: the sector is the
 total-number one, and the Kramers pairs of the reference are the units of an active space
 ([spinor active spaces](../guide/active_space.md)).
+
+The `spin-orbit` pool holds the excitations of the reference determinant (occupied to
+empty spinors). The `spin-orbit-generalized` pool holds the same real and imaginary
+generators over every spinor pair (singles) and every set of four spinors in its three
+pairings (doubles), whatever the reference fills: it is the spinor counterpart of `ceo`,
+which is generalized over every quadruple of a collinear model, and the default of the
+growing methods on a spinor model. A subspace method needs it there, because one ansatz
+grows over several references: from the excitations of the first reference alone the
+shared ansatz stops 2.7e-3 Ha above the exact excited levels of HBr, while
+`subspace-adapt-vqe` with the generalized pool reaches the exact ground level and the
+excited Kramers pair to 2.5e-11 Ha. Both spin-orbit pools change the alpha and beta
+parities and need the untapered register.
 
 The `ceo` pool follows Ramôa *et al.*, *npj Quantum Information* **11**, 86
 (2025). A set of four spin-orbitals admits more than one qubit excitation, and every

@@ -356,8 +356,25 @@ def test_a_spin_orbit_dataset_gives_the_two_component_excitations(tmp_path):
     assert np.all(spinor.oscillator_strengths[:3] < 1e-8)
     plus, minus = spinor.amplitudes(0)
     assert abs(np.vdot(plus, minus).real - 1) < 1e-8
-    with pytest.raises(NotImplementedError, match="spinor"):
-        spinor.transition_density_matrix(0)
+    # The bright root above the triplet: its two-component transition density and orbitals.
+    bright = 3
+    matrix = spinor.transition_density_matrix(bright)
+    spinors = matrix.shape[0]
+    assert np.iscomplexobj(matrix) and matrix.shape == (spinors, spinors) and spinors % 2 == 0
+    weights, holes, particles = spinor.natural_transition_orbitals(bright)
+    assert np.iscomplexobj(holes) and holes.shape[0] == spinors == particles.shape[0]
+    assert abs(sum(weights) - 1) < 1e-10 and list(weights) == sorted(weights, reverse=True)
+    # The charge transition density carries the root's complex dipole: its moment plus the PAW
+    # one-center part, real and imaginary parts alike.
+    dipole = spinor._native.data()["transition_dipoles_bohr"][bright]
+    assert np.max(np.abs(dipole)) > 1e-3
+    for part, expected in (("real", dipole.real), ("imag", dipole.imag)):
+        field = spinor._native.transition_field(bright, None, None, part)
+        moment = np.add(field["moment_bohr"], field["augmentation_dipole_bohr"])
+        assert np.allclose(moment, expected, atol=1e-9), (part, moment, expected)
+    assert spinor.transition_density(bright, component="imag").component == "imag"
+    with pytest.raises(ValueError, match="one channel"):
+        spinor.transition_density_matrix(bright, channel=1)
     log = (tmp_path / "run.log").read_text()
     assert log.count("[EXCITED STATES]") == 1 and "spinor" in log
 

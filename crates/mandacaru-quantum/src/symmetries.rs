@@ -502,7 +502,13 @@ impl QuantumProblem {
     pub(super) fn sector_determinants(&self) -> Result<Vec<(u32, std::cmp::Reverse<u64>, usize)>> {
         let ctx = &self.context;
         let basis = self.register("subspace determinants")?;
-        let sector = Basis::new(ctx, &self.encoding, true)?;
+        // A spinor problem's sector is the total-number one (the electron count is the only
+        // conserved number); a collinear problem's, its per-spin counts.
+        let sector = if self.total_number {
+            Basis::total_number(ctx, &self.encoding)?
+        } else {
+            Basis::new(ctx, &self.encoding, true)?
+        };
         let _sort = ctx.reserve(product(&[sector.len(), 32])?)?;
         let hf = self.encoding.decode(self.encoding.reference());
         let mut states = Vec::with_capacity(sector.len());

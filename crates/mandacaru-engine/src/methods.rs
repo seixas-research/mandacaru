@@ -6,8 +6,9 @@ use crate::{format::repr, RequestError};
 /// What a method can do. `default_pool` is the operator pool a quantum method uses when `pool=`
 /// is left out (`None` for a classical method, which has no pool): the growing ADAPT methods
 /// default to `"ceo"`, every other quantum method keeps `"fermionic"`, because a fixed ansatz and
-/// the search methods are built on the fermionic excitations. A spinor model takes
-/// `"spin-orbit"` instead, whatever the method (its spin slots are not spins).
+/// the search methods are built on the fermionic excitations. A spinor model (its spin slots are
+/// not spins) takes their spin-orbit counterparts: `"spin-orbit-generalized"` for the growing
+/// ADAPT methods, `"spin-orbit"` (the excitations of the reference) for the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capability {
     pub name: &'static str,

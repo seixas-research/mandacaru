@@ -1319,11 +1319,12 @@ impl PyQuantumProblem {
         };
         let out = PyDict::new(py);
         out.set_item("bases", plan.measurement_bases())?;
+        // Each Givens rotation is two strings with an `X`; a spinor plan's phase gates are `Z`.
         out.set_item(
             "rotations",
             plan.bases
                 .iter()
-                .map(|b| b.rotation.len() / 2)
+                .map(|b| b.rotation.iter().filter(|(l, _)| l.contains('X')).count() / 2)
                 .max()
                 .unwrap_or(0),
         )?;

@@ -333,13 +333,15 @@ fn check(
 /// `energy_weighted` an energy-weighted density of the overlap term), with the XC potentials `v`
 /// (`[spin][point]`, a meta-GGA's kinetic and flux parts after them) in the exchange-correlation
 /// terms. Both spins are always given: the flag gives +U its two occupations (it reaches nothing
-/// else without a hybrid's exchange).
+/// else without a hybrid's exchange). `hubbard` contracts the collinear +U projections of those
+/// two occupations; a spinor caller turns it off and adds the spinor +U term of its full density.
 pub(super) fn frozen_contraction(
     integrals: &MolecularIntegrals,
     setup: &crate::paw::Setup,
     valence: Buffer<f64>,
     matrices: &[(&DMatrix<f64>, &DMatrix<f64>, usize, bool)],
     v: &[f64],
+    hubbard: bool,
 ) -> Result<Gradient> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
@@ -393,7 +395,7 @@ pub(super) fn frozen_contraction(
         orbitals,
         stationarity: 0.,
         exact_exchange: false,
-        hubbard: true,
+        hubbard,
     };
     integrals.contract_frozen(frozen, setup)
 }
@@ -1084,7 +1086,7 @@ impl<'a> Ground<'a> {
             matrices.push((w[0], &self.channel(0).raw, 0, true));
             matrices.push((w[1], &self.channel(1).raw, 1, true));
         }
-        frozen_contraction(integrals, setup, valence, &matrices, v)
+        frozen_contraction(integrals, setup, valence, &matrices, v, true)
     }
     /// The orbitals (raw atomic basis) and couplings of a hybrid's exchange along the directions
     /// ([`MolecularIntegrals::coupled_exchange_gradient`]):

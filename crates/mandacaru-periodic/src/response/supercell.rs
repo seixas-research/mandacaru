@@ -38,6 +38,11 @@ use mandacaru_math::{fft::Fft3, storage::StoredMatrix, Error, Result, C64};
 /// spin channel): `densities[k]` and `weighted[k]` are `D(k)` and `W(k)` in the crystal's rows,
 /// `onsite` the Hartree-Fock one-center operator (`p x p`), `cells` the `N` of the supercell. The
 /// terms of the [`Breakdown`] that belong to the electron-electron energy are zero.
+///
+/// A spinor crystal (a spin-orbit dataset) takes the spinor `D(k)` and `W(k)` (`2m x 2m`,
+/// spin-major): its provider works in the doubled frame (`I2 x` the scalar operators, the
+/// one-center operator doubled here), which contracts the spin-free operators with
+/// `D_uu + D_dd`, and adds the spin-orbit projector term (`spin_orbit_rows` / `_columns`).
 pub fn one_body_gradient(
     c: &Crystal,
     densities: &[Matrix],
@@ -45,27 +50,28 @@ pub fn one_body_gradient(
     onsite: &Matrix,
     cells: usize,
 ) -> Result<Breakdown> {
-    if c.spinor || c.spins != 1 || c.hubbard.is_some() || c.hybrid.is_some() {
+    if c.spins != 1 || c.hubbard.is_some() || c.hybrid.is_some() {
         return Err(Error::Unsupported(
-            "the PAW-LCAO supercell's force takes a scalar crystal with one spin channel, \
-             without DFT+U or exact exchange"
+            "the PAW-LCAO supercell's force takes a crystal with one spin channel (scalar or \
+             spinor), without DFT+U or exact exchange"
                 .into(),
         ));
     }
     let nk = c.points.len();
     let (m, p) = (c.m, c.p);
+    let side = if c.spinor { 2 * m } else { m };
     if densities.len() != nk
         || weighted.len() != nk
         || densities
             .iter()
             .chain(weighted)
-            .any(|d| d.shape() != (m, m))
+            .any(|d| d.shape() != (side, side))
         || onsite.shape() != (p, p)
         || cells != nk
     {
         return Err(invalid(
-            "the supercell's force takes one m x m density and energy-weighted density per \
-             mesh point of the crystal, and a p x p one-center operator",
+            "the supercell's force takes one density and energy-weighted density per mesh point \
+             of the crystal (m x m, 2m x 2m for a spinor), and a p x p one-center operator",
         ));
     }
     let ctx = &c.context;
@@ -76,7 +82,12 @@ pub fn one_body_gradient(
     // matrix terms are the four of a semilocal functional.
     layout.degeneracy = 1.;
     layout.request.functional = "lda".into();
-    let provider = SetupDerivatives::new(ctx, setup.inputs(c, &cores), layout, setup.operators())?;
+    let (so_projectors, so_couplings) = setup.spin_orbit(c)?;
+    let mut provider =
+        SetupDerivatives::new(ctx, setup.inputs(c, &cores), layout, setup.operators())?;
+    if c.spinor {
+        provider = provider.with_spin_orbit(&so_projectors, &so_couplings)?;
+    }
     let stored = densities
         .iter()
         .map(|d| StoredMatrix::new(ctx, d.clone(), false))
@@ -96,7 +107,11 @@ pub fn one_body_gradient(
         weights.as_slice().to_vec(),
         moments.as_slice().to_vec(),
     );
-    let extra = [onsite.clone()];
+    let extra = [if c.spinor {
+        crate::gradient::spinor::doubled(onsite)
+    } else {
+        onsite.clone()
+    }];
     let matrix = contract_matrices(&provider, &fields, Some(&extra), |_, k| {
         (densities[k].clone(), weighted[k].clone())
     })?;
@@ -117,8 +132,8 @@ pub fn one_body_gradient(
         core: vec![[0.; 3]; atoms],
         kinetic_density: vec![[0.; 3]; atoms],
         core_kinetic: vec![[0.; 3]; atoms],
-        spin_orbit_rows: vec![[0.; 3]; atoms],
-        spin_orbit_columns: vec![[0.; 3]; atoms],
+        spin_orbit_rows: matrix.spin_orbit.rows,
+        spin_orbit_columns: matrix.spin_orbit.columns,
         exchange_phase: vec![[0.; 3]; atoms],
         exchange_functions: vec![[0.; 3]; atoms],
         exchange_rows: vec![[0.; 3]; atoms],

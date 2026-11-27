@@ -123,9 +123,13 @@ fn spin_orbit_pair(
 }
 
 /// Every pool `build` accepts and what it generates, in one table.
-const KINDS: [(&str, &str); 6] = [
+const KINDS: [(&str, &str); 7] = [
     ("fermionic", "fermionic excitations"),
-    ("spin-orbit", "spin-orbit generalized excitations"),
+    ("spin-orbit", "spin-orbit excitations of the reference"),
+    (
+        "spin-orbit-generalized",
+        "spin-orbit generalized excitations",
+    ),
     ("qubit", "individual Pauli strings"),
     ("qeb", "qubit excitations"),
     ("ceo", "coupled exchange operators"),
@@ -150,7 +154,7 @@ pub fn kind(name: &str) -> Result<&'static str> {
 pub fn untapered_register(name: &str) -> Error {
     Error::Invalid(
         match name {
-            "spin-orbit" => "the spin-orbit pool changes alpha/beta parity and requires an untapered register",
+            "spin-orbit" | "spin-orbit-generalized" => "the spin-orbit pool changes alpha/beta parity and requires an untapered register",
             _ => "the individual Pauli pool uses an untapered register; use qeb for a particle-conserving tapered pool",
         }
         .into(),
@@ -158,7 +162,13 @@ pub fn untapered_register(name: &str) -> Error {
 }
 /// Whether the pool called `name` is register-based and so needs an untapered register.
 pub fn needs_untapered_register(name: &str) -> bool {
-    matches!(name, "spin-orbit" | "qubit")
+    matches!(name, "spin-orbit" | "spin-orbit-generalized" | "qubit")
+}
+/// The spin-orbit pools: the excitations of the reference (`"spin-orbit"`, the fixed ansatz of a
+/// VQE) or, generalized, of every spinor pair and quadruple (`"spin-orbit-generalized"`, the pool
+/// a growing ansatz screens, as the coupled-exchange pool of a collinear model).
+pub fn is_spin_orbit(name: &str) -> bool {
+    matches!(name, "spin-orbit" | "spin-orbit-generalized")
 }
 
 pub fn build(ctx: &Context, encoding: &Encoding, name: &str, singles: bool) -> Result<Pool> {
@@ -226,74 +236,106 @@ pub fn build_with_crystal_symmetry(
                 append(generator, true, vec![]);
             }
         }
-        "spin-orbit" => {
+        "spin-orbit" | "spin-orbit-generalized" => {
             if encoding.mapping == "parity_reduced" {
-                return Err(untapered_register("spin-orbit"));
+                return Err(untapered_register(name));
             }
-            let occupied: Vec<_> = (0..encoding.particles[0])
-                .chain(m..m + encoding.particles[1])
-                .collect();
-            let virtuals: Vec<_> = (0..encoding.modes)
-                .filter(|i| !occupied.contains(i))
-                .collect();
-            if singles {
+            let modes = encoding.modes;
+            let (single_pairs, quadruples) = if name == "spin-orbit" {
+                // The excitations of the reference: occupied to empty spinors.
+                let occupied: Vec<_> = (0..encoding.particles[0])
+                    .chain(m..m + encoding.particles[1])
+                    .collect();
+                let virtuals: Vec<_> = (0..modes).filter(|i| !occupied.contains(i)).collect();
+                let mut pairs = Vec::new();
                 for &i in &occupied {
                     for &a in &virtuals {
-                        if !conserves(&[i], &[a]) {
-                            continue;
-                        }
-                        let [real, imaginary] =
-                            spin_orbit_pair(ctx, encoding, &[(a, true), (i, false)])?;
-                        append(
-                            Generator {
-                                label: format!("S({i}->{a})"),
-                                operator: real,
-                            },
-                            true,
-                            vec![],
-                        );
-                        append(
-                            Generator {
-                                label: format!("iS({i}->{a})"),
-                                operator: imaginary,
-                            },
-                            true,
-                            vec![],
-                        );
+                        pairs.push((i, a));
                     }
+                }
+                let mut quadruples = Vec::new();
+                for (ii, &i) in occupied.iter().enumerate() {
+                    for &j in &occupied[ii + 1..] {
+                        for (aa, &a) in virtuals.iter().enumerate() {
+                            for &b in &virtuals[aa + 1..] {
+                                quadruples.push([i, j, a, b]);
+                            }
+                        }
+                    }
+                }
+                (pairs, quadruples)
+            } else {
+                // Generalized, as the coupled-exchange pool: every pair of spinors for a single,
+                // every set of four in its three pairings for a double, whatever the reference
+                // fills (a subspace calculation grows one ansatz over several references).
+                let mut pairs = Vec::new();
+                for i in 0..modes {
+                    for a in i + 1..modes {
+                        pairs.push((i, a));
+                    }
+                }
+                let mut quadruples = Vec::new();
+                for p in 0..modes {
+                    for q in p + 1..modes {
+                        for r in q + 1..modes {
+                            for s in r + 1..modes {
+                                quadruples.extend([[p, q, r, s], [p, r, q, s], [p, s, q, r]]);
+                            }
+                        }
+                    }
+                }
+                (pairs, quadruples)
+            };
+            if singles {
+                for (i, a) in single_pairs {
+                    if !conserves(&[i], &[a]) {
+                        continue;
+                    }
+                    let [real, imaginary] =
+                        spin_orbit_pair(ctx, encoding, &[(a, true), (i, false)])?;
+                    append(
+                        Generator {
+                            label: format!("S({i}->{a})"),
+                            operator: real,
+                        },
+                        true,
+                        vec![],
+                    );
+                    append(
+                        Generator {
+                            label: format!("iS({i}->{a})"),
+                            operator: imaginary,
+                        },
+                        true,
+                        vec![],
+                    );
                 }
             }
-            for (ii, &i) in occupied.iter().enumerate() {
-                for &j in &occupied[ii + 1..] {
-                    for (aa, &a) in virtuals.iter().enumerate() {
-                        for &b in &virtuals[aa + 1..] {
-                            if !conserves(&[i, j], &[a, b]) {
-                                continue;
-                            }
-                            let [real, imaginary] = spin_orbit_pair(
-                                ctx,
-                                encoding,
-                                &[(a, true), (b, true), (j, false), (i, false)],
-                            )?;
-                            append(
-                                Generator {
-                                    label: format!("D({i},{j}->{a},{b})"),
-                                    operator: real,
-                                },
-                                true,
-                                vec![],
-                            );
-                            append(
-                                Generator {
-                                    label: format!("iD({i},{j}->{a},{b})"),
-                                    operator: imaginary,
-                                },
-                                true,
-                                vec![],
-                            );
-                        }
-                    }
+            for [i, j, a, b] in quadruples {
+                if !conserves(&[i, j], &[a, b]) {
+                    continue;
                 }
+                let [real, imaginary] = spin_orbit_pair(
+                    ctx,
+                    encoding,
+                    &[(a, true), (b, true), (j, false), (i, false)],
+                )?;
+                append(
+                    Generator {
+                        label: format!("D({i},{j}->{a},{b})"),
+                        operator: real,
+                    },
+                    true,
+                    vec![],
+                );
+                append(
+                    Generator {
+                        label: format!("iD({i},{j}->{a},{b})"),
+                        operator: imaginary,
+                    },
+                    true,
+                    vec![],
+                );
             }
         }
         "qubit" => {

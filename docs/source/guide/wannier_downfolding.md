@@ -153,7 +153,8 @@ refused cleanly). Screening is static ($\omega = 0$) and drops dielectric wings
 
 A spinor fragment's `as_quantum_problem()` is a spinor problem whenever the spin-orbit term mixes
 its spinors (the Hamiltonian conserves the electron count but not the alpha and beta counts): the
-electron count is the one conserved number, the pool is `spin-orbit` and `ADAPT-VQE` runs in the
+electron count is the one conserved number, the default pool is `spin-orbit-generalized` for
+`ADAPT-VQE` (`spin-orbit` for the non-growing methods) and `ADAPT-VQE` runs in the
 total-number sector. The natural spinors are ordered for that model: spinor `2k` of the
 most-occupied-first order sits in slot `k` and spinor `2k + 1` in slot `n/2 + k`, so the reference
 determinant (`num_particles = (ceil(N/2), floor(N/2))`) is the `N` most occupied spinors.

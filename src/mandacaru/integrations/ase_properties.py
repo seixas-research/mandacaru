@@ -423,7 +423,7 @@ class ASEProperties:
     def _molecular_occupations(self, levels):
         calculation = self._calculation_owner()
         particles = calculation.native_reference.num_particles
-        if calculation.method == "ghf":
+        if calculation.native_reference.snapshot()["method"] == "ghf":  # a spinor reference: one channel
             return (sum(particles),), 1.0
         if levels.shape[0] == 1:
             return (particles[0],), 2.0
@@ -634,7 +634,7 @@ class ASEProperties:
         degeneracy = 2.0 if levels.shape[0] == 1 else 1.0
         if calculation.result.periodic is not None and self._periodic_snapshot()["spinor"]:
             degeneracy = 1.0
-        if calculation.native_reference is not None and calculation.method == "ghf":
+        if calculation.native_reference is not None and calculation.native_reference.snapshot()["method"] == "ghf":
             degeneracy = 1.0
         return degeneracy
 

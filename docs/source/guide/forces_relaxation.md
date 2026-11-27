@@ -33,11 +33,11 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model, `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
-| `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
+| `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`, `hubbard_u` included) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
 | `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron basis raises `NotImplementedError`; stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device; a tapered register on a device | not available |
-| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust; a circuit run (shots, a device) raises, and so does the supercell of a spin-orbit dataset (`NotImplementedError`: the derivative of the folded spin-orbit term has no engine yet) |
+| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust, the supercell of a spin-orbit dataset included (its generalized Hartree-Fock reference and the quantum state, through the crystal's spinor force engine with the derivative of the folded spin-orbit term; [the spin-orbit crystal](#bloch-spin-orbit)); a circuit run (shots, a device) raises |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), HAO or Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
 | `dft` on periodic structures (crystals) | analytic Rust gradient for LDA, PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling; stress tensor via `get_stress()` for the same functionals; a DFT+U crystal takes them too, with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the whole mesh, its time-reversal half or a mesh the space group reduces ([hybrid crystals](#dft-u-hybrid-crystals)); a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` |
 
@@ -391,8 +391,8 @@ The conditions, each a `NotImplementedError` naming it:
   `vqe` on `pbe-sr` as much as for a spinor one on `pbe-fr`. On the bond stretch (steps of
   0.004, 0.002 and 0.001 angstrom, Richardson) `vqe` and `adapt-vqe` on `pbe-fr` agree with
   the force to 1.6e-9 and 1.5e-9 eV/angstrom;
-- `subspace-*` methods and a measured device force are refused on a spinor
-  model, and `transfer=True` raises at the second geometry (the handover follows
+- the force of a `subspace-*` method and a measured device force are refused on a
+  spinor model, and `transfer=True` raises at the second geometry (the handover follows
   the signs of real orbitals, and a spinor changes by a phase).
 
 The Hartree-Fock determinant of the reference gives the spinor Hartree-Fock force

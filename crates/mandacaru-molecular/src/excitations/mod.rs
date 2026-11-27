@@ -197,9 +197,9 @@ impl Excitations {
         if self.spinor.is_some() {
             return Err(mandacaru_math::Error::Unsupported(
                 "the transition density and natural transition orbitals of a spinor reference \
-                 are complex two-component matrices, which the interface does not expose yet \
-                 (the core provides them as `spinor_transition_field` and \
-                 `spinor_natural_transition_orbitals`)"
+                 are complex two-component matrices: read them through \
+                 `spinor_transition_field`, `spinor_natural_transition_orbitals` and \
+                 `Spinors::transition_density_matrix`"
                     .into(),
             ));
         }

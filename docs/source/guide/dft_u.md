@@ -78,8 +78,15 @@ raise `NotImplementedError` on a fractional spinor state. A molecule has no
 stress (`get_stress()` raises `PropertyNotImplementedError`). A converged +U molecule, collinear or
 spinor (`lda` or `pbe`), also takes `calc.get_excitations(...)`: the +U energy is quadratic in the
 shell occupations, so its response kernel is exact ([r2SCAN and DFT+U](#excited-states-meta-u)).
-The analytic forces of an excited state (`excited_state=`) of a spinor +U reference raise
-`NotImplementedError`. `calc.hubbard_response(...)` runs on a converged molecule as on a crystal
+An excited state (`excited_state=`) of a spinor +U reference has its analytic force too, in both
+forms, wherever the same spinor reference without +U has one ([the spinor
+references](#excited-states-surface)): the spinor response directions are full complex
+Hermitian densities, so the imaginary +U term that the collinear gradient adds separately is
+already inside their spin blocks. On CuH (Dudarev on the copper 3d shell, no spin-orbit
+coupling) the force of a member of the lowest triplet equals the restricted +U triplet's to
+2.7e-12 Ha/Bohr; with spin-orbit coupling it follows Richardson differences of the reconverged
+`E_0 + omega` to 1.3e-9 Ha/Bohr, and on magnetized CuH+ it equals the unrestricted +U force to
+2.1e-11 Ha/Bohr (the last two are one-off measurements). `calc.hubbard_response(...)` runs on a converged molecule as on a crystal
 ([linear response](#dft-u-response)), except that `self_consistent=True` is for crystals and
 raises `NotImplementedError` on a molecule.
 

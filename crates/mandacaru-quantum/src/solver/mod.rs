@@ -483,11 +483,12 @@ impl QuantumProblem {
         if self.taper.is_some() {
             return Err(invalid("choose the pool before tapering the register"));
         }
-        if self.total_number && !matches!(name, "spin-orbit" | "qubit") {
+        if self.total_number && !(crate::pools::is_spin_orbit(name) || name == "qubit") {
             return Err(Error::Unsupported(format!(
                 "the {name} pool keeps the spin of each excitation, and the spin slots of a \
-                 spinor model are not spins: use pool='spin-orbit' (the default for a spinor \
-                 model, which conserves the electron count and mixes the slots) or 'qubit'"
+                 spinor model are not spins: use pool='spin-orbit' or 'spin-orbit-generalized' \
+                 (the defaults for a spinor model, which conserve the electron count and mix \
+                 the slots) or 'qubit'"
             )));
         }
         let pool = crate::pools::build_with_crystal_symmetry(

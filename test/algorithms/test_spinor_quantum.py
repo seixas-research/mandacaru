@@ -53,9 +53,11 @@ def hartree(calc):
 
 
 def test_the_default_pool_of_every_quantum_method_is_spin_orbit(spinor_levels):
-    for method in ("vqe", "adapt-vqe"):
+    """The fixed ansatz takes the excitations of the reference, the growing ansatz screens the
+    generalized ones (as ``"fermionic"`` and ``"ceo"`` on a collinear model)."""
+    for method, pool in (("vqe", "spin-orbit"), ("adapt-vqe", "spin-orbit-generalized")):
         calc = solve(method, **TIGHT)
-        assert calc._pool == "spin-orbit"
+        assert calc._pool == pool
         assert hartree(calc) == pytest.approx(spinor_levels[0], abs=GROUND)
 
 
@@ -72,12 +74,24 @@ def test_architecture_search_reaches_the_spinor_ground_state(method, spinor_leve
     assert hartree(calc) == pytest.approx(spinor_levels[0], abs=SEARCH_GROUND)
 
 
-@pytest.mark.parametrize(
-    "method", ["subspace-vqe", "subspace-adapt-vqe", "subspace-vasqa", "subspace-valsqa"]
-)
-def test_a_subspace_method_is_refused_on_a_spinor_model(method):
-    """Their excited roots stop at least 2.7e-3 Ha above the exact levels (the refusal's reason)."""
-    with pytest.raises(NotImplementedError, match="subspace calculation on a spinor model"):
+def test_subspace_adapt_vqe_reaches_the_ground_state_and_the_kramers_pair_above_it(spinor_levels):
+    """On the generalized spin-orbit pool, from references of the total-number sector: the ground
+    level and the two lowest excited ones, which form a Kramers pair (degenerate by time reversal)."""
+    calc = solve("subspace-adapt-vqe", **STATES, convergence={"gradient": 1e-8, "energy": 1e-11},
+                 max_iterations=200)
+    assert calc._pool == "spin-orbit-generalized"
+    roots = calc.result.energies / 27.211386245988
+    assert roots[0] == pytest.approx(spinor_levels[0], abs=GROUND)
+    assert roots[1] == pytest.approx(spinor_levels[1], abs=1e-5)
+    assert roots[2] == pytest.approx(spinor_levels[2], abs=1e-5)
+    assert abs(roots[2] - roots[1]) < 1e-5
+
+
+@pytest.mark.parametrize("method", ["subspace-vqe", "subspace-vasqa", "subspace-valsqa"])
+def test_a_subspace_method_on_the_reference_excitations_is_refused_on_a_spinor_model(method):
+    """Their default pool holds the excitations of the first reference only, which stop at least
+    2.7e-3 Ha above the exact excited levels (the refusal's reason)."""
+    with pytest.raises(NotImplementedError, match="spin-orbit-generalized"):
         solve(method, **STATES, **TIGHT)
 
 
@@ -96,7 +110,7 @@ def test_a_frozen_kramers_pair_and_an_active_space_reach_their_exact_ground_stat
     calc = solve("adapt-vqe", active_space={"frozen": 1, "orbitals": 4}, **TIGHT)
     model = calc.result.hamiltonian
     assert model.spinor and model.operator().matrix().shape[0] == 2**8 and sum(model.num_particles) == 6
-    assert calc._pool == "spin-orbit"
+    assert calc._pool == "spin-orbit-generalized"
     assert hartree(calc) == pytest.approx(exact_ground(model), abs=GROUND)
 
 
@@ -113,11 +127,33 @@ def test_a_double_factorized_spinor_model_has_the_exact_ground_state_of_the_dens
         assert exact_ground(factorized) == pytest.approx(exact_ground(dense), abs=1e-10)
 
 
-def test_the_force_of_a_double_factorized_spinor_model_is_refused_by_name():
-    with pytest.raises(NotImplementedError, match="double-factorized"):
+def test_a_spinor_model_is_measured_by_its_complex_basis_rotations():
+    """``measurement_scheme="double-factorized"`` on a spinor model: complex Hermitian leaves, each
+    basis a complex Givens network and a diagonal observable (gated in Rust as an operator
+    identity on any state); a circuit run's energy is the commuting groups' at the same point."""
+    model = solve("ghf").result.hamiltonian
+
+    def run(parameters=None, **options):
+        calc = Mandacaru(method="vqe", native_model=model, execute_circuits=True, atomic_units=True,
+                         trace=False, optimizer={"method": "COBYLA", "maxiter": 0}, **options)
+        return calc, calc.run(initial_parameters=parameters)
+
+    probe, _ = run()
+    parameters = 0.08 * np.sin(np.arange(1, len(probe.problem.pool_terms) + 1))
+    _, qwc = run(parameters)
+    factorized, plan = run(parameters, measurement_scheme="double-factorized")
+    assert factorized.problem.factorized_measurement["bases"] > 1
+    # Qiskit's ObservablesArray drops coefficients below 1e-8 (see test_measurement_scheme.py).
+    assert abs(plan.energy_hartree - qwc.energy_hartree) < 1e-8
+
+
+def test_the_force_of_a_truncated_double_factorized_spinor_model_is_refused_by_name():
+    """Untruncated, the factorized model's force is the dense one (gated in Rust); truncated, it
+    would need the derivative of the dropped leaf pairs, which raises by name."""
+    with pytest.raises(NotImplementedError, match="truncated double-factorized"):
         atoms = hydrogen_bromide()
         atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, grid_spacing=0.35, trace=False,
-                               two_body=FACTORIZED, **TIGHT)
+                               two_body={**FACTORIZED, "truncation": 1e-3}, **TIGHT)
         atoms.get_forces()
 
 
@@ -158,7 +194,7 @@ SUPPLIED = dict(num_particles=(1, 1), n_spatial_orbitals=2, trace=False, max_ite
 def test_a_supplied_spin_mixing_hamiltonian_is_a_spinor_problem():
     calc = Mandacaru(method="adapt-vqe", hamiltonian=mixed_spinor_hamiltonian(), **SUPPLIED)
     result = calc.run()
-    assert calc._pool == "spin-orbit"
+    assert calc._pool == "spin-orbit-generalized"
     assert calc.problem.spinor
     assert result.optimal_energy == pytest.approx(EXACT * 27.211386245988, abs=1e-6)
 
@@ -175,7 +211,7 @@ def test_a_saved_spinor_hamiltonian_loads_as_a_spinor_problem(tmp_path, suffix):
     saved.run()
     loaded = Mandacaru(method="adapt-vqe", load_hamiltonian=path, trace=False, max_iterations=40)
     result = loaded.run()
-    assert loaded.problem.spinor and loaded._pool == "spin-orbit"
+    assert loaded.problem.spinor and loaded._pool == "spin-orbit-generalized"
     assert result.optimal_energy == pytest.approx(EXACT * 27.211386245988, abs=1e-6)
 
 

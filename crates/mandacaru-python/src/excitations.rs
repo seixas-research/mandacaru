@@ -19,14 +19,26 @@ use pyo3::{
 };
 use std::sync::{Arc, Mutex};
 
-fn rows<'py>(py: Python<'py>, m: &DMatrix<f64>) -> PyResult<Array<'py, f64>> {
+fn rows<'py, T: numpy::Element + nalgebra::Scalar>(
+    py: Python<'py>,
+    m: &DMatrix<T>,
+) -> PyResult<Array<'py, T>> {
     array(
         py,
         &[m.nrows(), m.ncols()],
         (0..m.nrows())
-            .flat_map(|i| (0..m.ncols()).map(move |j| m[(i, j)]))
+            .flat_map(|i| (0..m.ncols()).map(move |j| m[(i, j)].clone()))
             .collect(),
     )
+}
+/// A spinor reference has one channel (of spinors): `channel` must be 0.
+fn one_spinor_channel(channel: usize) -> PyResult<()> {
+    if channel != 0 {
+        return Err(PyValueError::new_err(
+            "a spinor reference has one channel of spinors: channel must be 0",
+        ));
+    }
+    Ok(())
 }
 fn stack<'py, T: numpy::Element + nalgebra::Scalar>(
     py: Python<'py>,
@@ -166,56 +178,112 @@ impl PyExcitations {
     }
     /// `(weights, occupied, empty)`: the natural transition orbitals of `root` in spin channel
     /// `channel` (0 for a closed shell; 0 alpha, 1 beta), columns in the nonorthogonal atomic
-    /// basis, descending weight.
+    /// basis, descending weight. On a spinor reference (one channel) the hole and particle
+    /// spinors are complex `2m`-row columns, spin-up block first
+    /// (`Excitations::spinor_natural_transition_orbitals`).
     #[pyo3(signature=(root, channel=0))]
     fn natural_transition_orbitals<'py>(
         &self,
         py: Python<'py>,
         root: usize,
         channel: usize,
-    ) -> PyResult<(Vec<f64>, Array<'py, f64>, Array<'py, f64>)> {
+    ) -> PyResult<(Vec<f64>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if self.inner.spinor.is_some() {
+            one_spinor_channel(channel)?;
+            let (weights, holes, particles) = self
+                .inner
+                .spinor_natural_transition_orbitals(root)
+                .map_err(error)?;
+            return Ok((
+                weights,
+                rows(py, &holes)?.into_any(),
+                rows(py, &particles)?.into_any(),
+            ));
+        }
         let (weights, occupied, empty) = self
             .inner
             .natural_transition_orbitals(root, channel)
             .map_err(error)?;
-        Ok((weights, rows(py, &occupied)?, rows(py, &empty)?))
+        Ok((
+            weights,
+            rows(py, &occupied)?.into_any(),
+            rows(py, &empty)?.into_any(),
+        ))
     }
     /// The symmetrized transition density matrix of `root` in spin channel `channel` in the
-    /// nonorthogonal atomic basis.
+    /// nonorthogonal atomic basis. On a spinor reference it is the complex `2m x 2m` matrix
+    /// `<0| psi+_s' psi_s |n>` over the basis, spin-up block first (`Spinors::transition_density_matrix`).
     #[pyo3(signature=(root, channel=0))]
     fn transition_density<'py>(
         &self,
         py: Python<'py>,
         root: usize,
         channel: usize,
-    ) -> PyResult<Array<'py, f64>> {
-        rows(
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(spinors) = &self.inner.spinor {
+            one_spinor_channel(channel)?;
+            let p = spinors.transition_density_matrix(root).map_err(error)?;
+            return Ok(rows(py, &p)?.into_any());
+        }
+        Ok(rows(
             py,
             &self
                 .inner
                 .transition_density(root, channel)
                 .map_err(error)?,
-        )
+        )?
+        .into_any())
     }
     /// The transition density of `root` sampled on `grid` (the integration grid by default;
     /// `Excitations::transition_field`): `channel=None` the charge transition density (a
     /// closed-shell triplet raises), a channel index its spatial factor. A dict with `data`
     /// (the grid's shape, e/Bohr^3), `integral`, `norm`, `moment_bohr` (the field's dipole),
     /// `augmentation_charge` and `augmentation_dipole_bohr` (the PAW one-center part it leaves
-    /// out), `grid`, `numbers`, `positions` and `charges`.
-    #[pyo3(signature=(root, channel=None, grid=None))]
+    /// out), `grid`, `numbers`, `positions` and `charges`. On a spinor reference the density is
+    /// complex: `channel` is its Pauli component (`None` or 0 the charge, 1 to 3 the
+    /// magnetization along x, y, z) and `component` its `"real"` or `"imag"` part
+    /// (`Excitations::spinor_transition_field`); a real reference takes `"real"` only.
+    #[pyo3(signature=(root, channel=None, grid=None, component="real"))]
     fn transition_field<'py>(
         &self,
         py: Python<'py>,
         root: usize,
         channel: Option<usize>,
         grid: Option<&PySpatialGrid>,
+        component: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         let integrals = &self.integrals;
         let grid = grid.map_or(&integrals.grid, |grid| &grid.inner);
-        let field = py
-            .detach(|| self.inner.transition_field(integrals, root, channel, grid))
-            .map_err(error)?;
+        let imaginary = match component {
+            "real" => false,
+            "imag" => true,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "component must be \"real\" or \"imag\"",
+                ))
+            }
+        };
+        let field = if self.inner.spinor.is_some() {
+            let [real, imag] = py
+                .detach(|| {
+                    self.inner
+                        .spinor_transition_field(integrals, root, channel.unwrap_or(0), grid)
+                })
+                .map_err(error)?;
+            if imaginary {
+                imag
+            } else {
+                real
+            }
+        } else {
+            if imaginary {
+                return Err(PyValueError::new_err(
+                    "the transition density of a real reference is real: component=\"real\"",
+                ));
+            }
+            py.detach(|| self.inner.transition_field(integrals, root, channel, grid))
+                .map_err(error)?
+        };
         let out = PyDict::new(py);
         out.set_item(
             "data",

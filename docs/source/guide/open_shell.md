@@ -104,7 +104,8 @@ naming the dataset.
   After the run `calc.num_particles` reports the occupations of the quantum
   problem. On a spin-orbit dataset (`lda-fr`, `pbe-fr`) the reference is the
   generalized (spinor) Hartree–Fock determinant, whose spin is not conserved: the model
-  keeps only the electron count, the default pool is `spin-orbit` and the pools
+  keeps only the electron count, the default pool is `spin-orbit-generalized` for
+  `adapt-vqe` and `subspace-adapt-vqe` and `spin-orbit` for the other methods, and the pools
   that keep the spin of an excitation raise
   ([quantum methods on a spin-orbit dataset](#spinor-quantum-model)). Moment vectors
   start spinor Kohn–Sham only, so a quantum method refuses them on a molecule.

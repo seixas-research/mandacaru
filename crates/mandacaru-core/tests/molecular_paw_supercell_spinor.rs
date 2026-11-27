@@ -304,10 +304,11 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
     assert!(energy - exact > -1e-9 && energy - exact < 1e-6);
 }
 
-/// Collinear Hartree-Fock cannot carry the spin-orbit term, and a spinor supercell has no
-/// analytic force yet: both are refused by name.
+/// Collinear Hartree-Fock cannot carry the spin-orbit term: refused by name. The generalized
+/// Hartree-Fock force of the chain is translation invariant up to the grid (the derivatives of
+/// the energy per cell nearly cancel over the cell's atoms) and carries a spin-orbit part.
 #[test]
-fn collinear_hartree_fock_and_the_analytic_force_are_refused_by_name() {
+fn collinear_hartree_fock_is_refused_and_the_spinor_force_is_translation_invariant() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
     let n = integrals.neutral_electrons();
@@ -321,9 +322,391 @@ fn collinear_hartree_fock_and_the_analytic_force_are_refused_by_name() {
             "{method}: {error}"
         );
     }
-    let error = integrals
-        .gradient(&state)
-        .err()
-        .expect("a spinor supercell has no analytic force");
-    assert!(error.to_string().contains("spin-orbit"), "{error}");
+    let gradient = integrals.gradient(&state).unwrap();
+    let g = gradient.total.as_slice();
+    let drift = (0..3).map(|x| (g[x] + g[3 + x]).abs()).fold(0f64, f64::max);
+    let spin_orbit = gradient
+        .terms
+        .iter()
+        .filter(|(name, _)| name.starts_with("spin_orbit"))
+        .flat_map(|(_, values)| values.as_slice().iter().map(|v| v.abs()))
+        .fold(0f64, f64::max);
+    eprintln!(
+        "HCl chain, GHF: dE/dx {:.6e} {:.6e} Ha/Bohr, sum over the cell {drift:.2e}, largest \
+         spin-orbit part {spin_orbit:.2e}",
+        g[0], g[3]
+    );
+    // A rigid shift moves the atoms against the fixed grid (the egg-box term), so the sum is
+    // small, not zero: 2.6e-6 Ha/Bohr on this grid, where the force follows the reconverged energy
+    // to 9e-11 (`dev_plan/SOC_PLAN.md`, SOC-7b).
+    assert!(drift < 1e-5, "{drift:e}");
+    assert!(spin_orbit > 1e-6, "{spin_orbit:e}");
+}
+
+/// With the spin-orbit coupling scaled to zero, the generalized Hartree-Fock state of the closed
+/// HCl chain at Gamma is the restricted one of the same chain without the term (the datasets'
+/// spin-orbit tables removed), and its analytic force is the restricted force: every piece but
+/// the spin-orbit term (the doubled one-body frame, the exchange of the complex spinors as real
+/// forms) against the collinear route. The `(2, 1, 1)` mesh matched to 1.8e-14 Ha/Bohr
+/// (2026-11-27, 89 s: `dev_plan/SOC_PLAN.md`, SOC-7b).
+#[test]
+fn with_the_coupling_zeroed_the_spinor_force_is_the_restricted_one() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mut zeroed = setup(&ctx, 1);
+    for coupling in zeroed.spin_orbit_couplings.values_mut() {
+        coupling.values.iter_mut().for_each(|v| *v = 0.);
+    }
+    let mesh = [1, 1, 1];
+    let (energy, integrals, state) = ghf_per_cell(&ctx, zeroed, mesh);
+    let spinor = integrals.gradient(&state).unwrap();
+    let scalar = paw_supercell_support::cells_of(
+        &ctx,
+        "lda-fr",
+        false,
+        &hydrogen_chloride_cell(),
+        1,
+        [0.; 3],
+    );
+    let scalar = MolecularIntegrals::paw_supercell(&ctx, Arc::new(scalar), mesh, None).unwrap();
+    let n = scalar.neutral_electrons();
+    let restricted = scalar
+        .mean_field("rhf", [n / 2, n / 2], &options())
+        .unwrap();
+    assert!(restricted.converged);
+    let gap = (energy - (restricted.electronic_energy + scalar.nuclear)).abs();
+    let collinear = scalar.gradient(&restricted).unwrap();
+    let miss = spinor
+        .total
+        .as_slice()
+        .iter()
+        .zip(collinear.total.as_slice())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f64, f64::max);
+    eprintln!(
+        "HCl chain at Gamma, coupling zeroed: energy gap {gap:.2e} Ha, |spinor - \
+         restricted| {miss:.2e} Ha/Bohr (dE/dx of Cl {:.6e})",
+        collinear.total.as_slice()[0]
+    );
+    assert!(gap < 1e-9, "{gap:e}");
+    assert!(miss < 1e-8, "{miss:e}");
+}
+
+/// The largest difference of two gradients.
+fn largest_gap(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f64, f64::max)
+}
+
+/// The exact ground state of `problem`'s dense sector and its energy (Hartree).
+fn exact_ground(problem: &QuantumProblem) -> (f64, Vec<C64>) {
+    let dense = problem.dense.as_ref().expect("a dense problem");
+    let d = problem.basis.as_ref().unwrap().len();
+    let (levels, vectors) = eigen(DMatrix::from_row_slice(d, d, dense.as_slice())).unwrap();
+    let lowest = (0..d)
+        .min_by(|&a, &b| levels[a].total_cmp(&levels[b]))
+        .unwrap();
+    (
+        levels[lowest],
+        vectors.column(lowest).iter().copied().collect(),
+    )
+}
+
+/// The exact state of `state`'s model on `integrals` and its analytic variational force (per
+/// cell, per primitive atom).
+fn exact_force(
+    integrals: &MolecularIntegrals,
+    state: &mandacaru_molecular::MeanField,
+) -> (f64, Vec<f64>) {
+    let model = state.model(integrals).unwrap();
+    let problem = model
+        .problem(&integrals.context, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (energy, psi) = exact_ground(&problem);
+    let gradient = mandacaru_quantum::response::gradient(
+        integrals,
+        state,
+        &model,
+        &problem,
+        &psi,
+        &mandacaru_quantum::response::Options::default(),
+    )
+    .unwrap();
+    (energy, gradient.gradient.as_slice().to_vec())
+}
+
+/// The variational force of the spin-orbit supercell's model: its reference determinant, as a
+/// state of the model, has the generalized Hartree-Fock force (orbital-stationary, so no
+/// response; the folded spin-orbit term through the spinor density).
+#[test]
+fn the_determinant_of_the_spinor_model_has_the_mean_field_force() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
+    let model = state.model(&integrals).unwrap();
+    let problem = model
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let reference = problem.prepare_state(&[], &[], true).unwrap();
+    let variational = mandacaru_quantum::response::gradient(
+        &integrals,
+        &state,
+        &model,
+        &problem,
+        reference.complex128().unwrap(),
+        &mandacaru_quantum::response::Options::default(),
+    )
+    .unwrap();
+    let mean_field = integrals.gradient(&state).unwrap();
+    let determinant = largest_gap(variational.gradient.as_slice(), mean_field.total.as_slice());
+    let size = mean_field
+        .total
+        .as_slice()
+        .iter()
+        .fold(0f64, |m, v| m.max(v.abs()));
+    eprintln!(
+        "HCl chain at Gamma: determinant, variational - mean field {determinant:.2e} Ha/Bohr \
+         (force {size:.3e})"
+    );
+    assert!(
+        (variational.energy - (state.electronic_energy + integrals.nuclear)).abs() < 1e-9,
+        "the determinant's energy"
+    );
+    assert!(size > 1e-3, "no force");
+    assert!(determinant < 1e-9, "{determinant:e}");
+}
+
+/// With the spin-orbit coupling zeroed, the exact state of the supercell's spinor model has the
+/// energy and the force of the exact state of the restricted model of the chain without the term
+/// (the correlated response, the spinor two-body density as spin-free forms).
+#[test]
+fn the_exact_state_of_the_spinor_model_without_coupling_has_the_restricted_force() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mut zeroed = setup(&ctx, 1);
+    for coupling in zeroed.spin_orbit_couplings.values_mut() {
+        coupling.values.iter_mut().for_each(|v| *v = 0.);
+    }
+    let (_, spinor_integrals, spinor_state) = ghf_per_cell(&ctx, zeroed, [1, 1, 1]);
+    let (e_spinor, f_spinor) = exact_force(&spinor_integrals, &spinor_state);
+    let scalar = cells_of(&ctx, "lda-fr", false, &hydrogen_chloride_cell(), 1, [0.; 3]);
+    let scalar =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(scalar), [1, 1, 1], None).unwrap();
+    let n = scalar.neutral_electrons();
+    let restricted = scalar
+        .mean_field("rhf", [n / 2, n / 2], &options())
+        .unwrap();
+    assert!(restricted.converged);
+    let (e_restricted, f_restricted) = exact_force(&scalar, &restricted);
+    let (energy, force) = (
+        (e_spinor - e_restricted).abs(),
+        largest_gap(&f_spinor, &f_restricted),
+    );
+    eprintln!(
+        "HCl chain at Gamma, exact states, coupling zeroed: energy {energy:.2e} Ha, force \
+         {force:.2e} Ha/Bohr (dE/dx of Cl {:.6e})",
+        f_restricted[0]
+    );
+    assert!(f_restricted[0].abs() > 1e-3, "no force");
+    assert!(energy < 1e-9, "{energy:e}");
+    assert!(force < 1e-8, "{force:e}");
+}
+
+/// The generalized Hartree-Fock bands of the `(2, 1, 1)` chain unfolded onto the primitive cell:
+/// at the mesh points they are the supercell's own levels (the Born-von Karman identity, `2n`
+/// spinor bands per point), Kramers pairs at both points (each is time-reversal invariant), and
+/// each band's weights on the primitive orbitals (summed over its spin components) add to one.
+#[test]
+fn the_unfolded_spinor_bands_are_the_supercells_levels_in_kramers_pairs() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
+    let supercell = integrals.supercell.clone().unwrap();
+    let points = supercell.kpoints();
+    let bands =
+        mandacaru_molecular::periodic::mean_field_bands(&integrals, &state, &points).unwrap();
+    let np = bands.n_primitive;
+    assert_eq!((bands.spins, bands.bands), (1, 2 * np));
+    let mut unfolded = bands.eigenvalues.clone();
+    unfolded.sort_by(f64::total_cmp);
+    let mut direct = state.energies[0].clone();
+    direct.sort_by(f64::total_cmp);
+    assert_eq!(unfolded.len(), direct.len());
+    let identity = largest_gap(&unfolded, &direct);
+    let pairs = bands
+        .eigenvalues
+        .chunks(2 * np)
+        .flat_map(|levels| levels.chunks(2).map(|pair| (pair[1] - pair[0]).abs()))
+        .fold(0f64, f64::max);
+    let split = bands
+        .eigenvalues
+        .chunks(2 * np)
+        .flat_map(|levels| levels.windows(2).skip(1).step_by(2).map(|w| w[1] - w[0]))
+        .fold(f64::INFINITY, f64::min);
+    let weight = bands
+        .weights
+        .chunks(np)
+        .map(|chunk| (chunk.iter().sum::<f64>() - 1.).abs())
+        .fold(0f64, f64::max);
+    eprintln!(
+        "HCl chain (2,1,1), unfolded GHF bands: against the supercell levels {identity:.2e} Ha, \
+         within a Kramers pair {pairs:.2e} Ha, between pairs at least {split:.2e} Ha, weights \
+         {weight:.2e}"
+    );
+    assert!(identity < 1e-8, "{identity:e}");
+    assert!(pairs < 1e-8, "{pairs:e}");
+    assert!(weight < 1e-10, "{weight:e}");
+}
+
+/// The exact state of `state`'s full model at Gamma and its Lehmann spectral function.
+fn exact_spectral(
+    integrals: &MolecularIntegrals,
+    state: &mandacaru_molecular::MeanField,
+) -> mandacaru_molecular::periodic::BlochSpectral {
+    let model = state.model(integrals).unwrap();
+    let problem = model
+        .problem(&integrals.context, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (_, psi) = exact_ground(&problem);
+    let basis = problem.register("spectral").unwrap();
+    let occupation: Vec<(u64, C64)> = basis
+        .indices
+        .as_slice()
+        .iter()
+        .zip(&psi)
+        .filter(|(_, c)| c.norm_sqr() > 0.)
+        .map(|(&ket, &c)| (problem.encoding.decode(ket), c))
+        .collect();
+    mandacaru_molecular::periodic::bloch_spectral(
+        &integrals.context,
+        integrals,
+        state,
+        &model,
+        &occupation,
+        &[[0.; 3]],
+        200,
+    )
+    .unwrap()
+}
+
+/// The Lehmann spectral function of the spinor model's exact state at Gamma: with the coupling
+/// zeroed it is the restricted model's of the chain without the term (same broadened trace, same
+/// gap); with the coupling on, every orbital and spin carries unit weight (the sum rule) and the
+/// two spins are the same function (Kramers: the state is time-reversal invariant at a
+/// time-reversal invariant point).
+#[test]
+fn the_spectral_function_of_the_spinor_model_has_its_collinear_twin_and_kramers_symmetry() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mut zeroed = setup(&ctx, 1);
+    for coupling in zeroed.spin_orbit_couplings.values_mut() {
+        coupling.values.iter_mut().for_each(|v| *v = 0.);
+    }
+    let (_, spinor_integrals, spinor_state) = ghf_per_cell(&ctx, zeroed, [1, 1, 1]);
+    let spinor = exact_spectral(&spinor_integrals, &spinor_state);
+    let scalar = cells_of(&ctx, "lda-fr", false, &hydrogen_chloride_cell(), 1, [0.; 3]);
+    let scalar =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(scalar), [1, 1, 1], None).unwrap();
+    let n = scalar.neutral_electrons();
+    let restricted = scalar
+        .mean_field("rhf", [n / 2, n / 2], &options())
+        .unwrap();
+    let collinear = exact_spectral(&scalar, &restricted);
+    let eta = 0.02;
+    let axis = collinear.default_axis(eta, 801).unwrap();
+    let (a, b) = (
+        spinor.broadened(&axis, eta).unwrap(),
+        collinear.broadened(&axis, eta).unwrap(),
+    );
+    let peak = b.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let trace = largest_gap(&a, &b) / peak;
+    let gap = (spinor.gap(1e-8) - collinear.gap(1e-8)).abs();
+    // The coupling on.
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
+    let on = exact_spectral(&integrals, &state);
+    let (_, _, totals) = on.summary();
+    let sum_rule = totals.iter().map(|t| (t - 1.).abs()).fold(0f64, f64::max);
+    // Each orbital's spectral function of either spin, broadened on a common axis (the strongest
+    // pole alone is not a function: Kramers-degenerate N +- 1 levels share their weight).
+    let axis = on.default_axis(eta, 801).unwrap();
+    let parts = &on.parts;
+    let function = |o: usize, s: usize| {
+        mandacaru_molecular::spectral::lorentzian(
+            &[&parts.addition[o][s], &parts.removal[o][s]],
+            &axis,
+            eta,
+        )
+        .unwrap()
+    };
+    let kramers = (0..parts.addition.len())
+        .map(|o| {
+            let (up, down) = (function(o, 0), function(o, 1));
+            let peak = up.iter().fold(0f64, |m, v| m.max(v.abs()));
+            largest_gap(&up, &down) / peak
+        })
+        .fold(0f64, f64::max);
+    eprintln!(
+        "HCl chain at Gamma, spectral function: coupling zeroed, trace against the restricted \
+         {trace:.2e} (relative), gap {gap:.2e} Ha (restricted gap {:.6} Ha); coupling on, sum \
+         rule {sum_rule:.2e}, up against down {kramers:.2e}",
+        collinear.gap(1e-8)
+    );
+    assert!(trace < 1e-8, "{trace:e}");
+    assert!(gap < 1e-9, "{gap:e}");
+    assert!(sum_rule < 1e-10, "{sum_rule:e}");
+    assert!(kramers < 1e-8, "{kramers:e}");
+}
+
+/// The k-space model of the spin-orbit chain: on the `(2, 1, 1)` mesh its one-body operator
+/// conserves crystal momentum (spin-orbit coupling conserves it, not the spin: one label per
+/// spinor); at Gamma the exact state's energy and force through the k-space model (whose spinors
+/// mix each Kramers pair of the reference's, the densities turned back to the reference's
+/// spinors) are the real-space ones. The `(2, 1, 1)` determinant's force through the k-space model
+/// matched the mean field to 1.3e-14 Ha/Bohr (2026-11-27, 140 s with it: `dev_plan/SOC_PLAN.md`).
+#[test]
+fn the_k_space_spinor_model_conserves_momentum_and_keeps_the_forces() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
+    let (model, momentum) = state
+        .bloch_model(&integrals, None, Representation::Dense)
+        .unwrap();
+    let n = 2 * model.m;
+    assert!(model.spinor && momentum.orbital_k.len() == n);
+    let one = model.one.as_slice();
+    let crossing = (0..n * n)
+        .filter(|k| momentum.orbital_k[k / n] != momentum.orbital_k[k % n])
+        .map(|k| one[k].norm())
+        .fold(0f64, f64::max);
+    // Gamma: the exact state through either model.
+    let (_, gamma, reference_state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
+    let (real_energy, real_force) = exact_force(&gamma, &reference_state);
+    let (bloch, _) = reference_state
+        .bloch_model(&gamma, None, Representation::Dense)
+        .unwrap();
+    let bloch_problem = bloch
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (bloch_energy, psi) = exact_ground(&bloch_problem);
+    let bloch_force = mandacaru_quantum::response::gradient(
+        &gamma,
+        &reference_state,
+        &bloch,
+        &bloch_problem,
+        &psi,
+        &mandacaru_quantum::response::Options::default(),
+    )
+    .unwrap()
+    .gradient
+    .as_slice()
+    .to_vec();
+    let (energy, force) = (
+        (real_energy - bloch_energy).abs(),
+        largest_gap(&real_force, &bloch_force),
+    );
+    eprintln!(
+        "HCl chain, k-space spinor model: (2,1,1) one-body across momenta {crossing:.2e} Ha; \
+         Gamma exact state, k-space against real space: energy {energy:.2e} Ha, force \
+         {force:.2e} Ha/Bohr"
+    );
+    assert!(crossing < 1e-10, "{crossing:e}");
+    assert!(energy < 1e-9, "{energy:e}");
+    assert!(force < 1e-8, "{force:e}");
 }

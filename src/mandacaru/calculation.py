@@ -444,10 +444,12 @@ class Mandacaru(ASEProperties, Calculator):
         ``"valsqa"`` only (``ValueError`` otherwise): record that the proposal
         model is meant to be updated between geometries. The graph model is
         carried unchanged; its training is offline.
-    pool : {"fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit"}, optional
+    pool : {"fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"}, optional
         The operator pool: fermionic excitations, qubit excitations, qubit
         excitation-based operators, coupled exchange operators (``"ceo"`` and
-        its ``"ceo-ovp"`` variant) or spin-orbit-mixing excitations.
+        its ``"ceo-ovp"`` variant) or spin-orbit-mixing excitations (of the
+        reference, ``"spin-orbit"``, or of every spinor pair and quadruple,
+        ``"spin-orbit-generalized"``).
         Anything else raises ``ValueError``. ``None`` (the default) chooses by
         method: ``"ceo"`` for the growing ADAPT methods (``"adapt-vqe"`` and
         ``"subspace-adapt-vqe"``) and ``"fermionic"``
@@ -466,11 +468,17 @@ class Mandacaru(ASEProperties, Calculator):
         ``ansatz="hva"`` requires ``"fermionic"``, which ``"vqe"`` already
         defaults to. The classical methods have no pool and refuse it
         (``ValueError``). On a spinor model (a molecule on a spin-orbit
-        dataset) the default of every quantum method is ``"spin-orbit"``: the
+        dataset) the default is ``"spin-orbit-generalized"`` for the growing
+        ADAPT methods and ``"spin-orbit"`` for the others: the
         spin slots of a spinor are not spins, so the pools that keep the spin
         of an excitation (``"fermionic"``, ``"qeb"``, ``"ceo"``, ``"ceo-ovp"``)
         raise ``NotImplementedError`` there, the ``"ceo"`` pool stopping
         5.0e-4 Ha above the exact ground state of HBr. ``"qubit"`` is allowed.
+        A subspace method on a spinor model needs ``"spin-orbit-generalized"``
+        (one ansatz grows over several references; the excitations of the
+        first reference stop 2.7e-3 Ha above the exact excited levels), so
+        ``"subspace-vqe"``, ``"subspace-vasqa"`` and ``"subspace-valsqa"``
+        raise ``NotImplementedError`` with their default pool.
     ansatz : str or dict, default "uccsd"
         ``"uccsd"`` (the pool excitations) or ``"hva"`` (a Hamiltonian
         variational ansatz). Anything else raises ``ValueError``. A dict must
@@ -834,10 +842,10 @@ class Mandacaru(ASEProperties, Calculator):
     crystal_orbitals : {"k-space", "real-space"}, default "k-space"
         The orbitals a quantum method on a crystal works in: ``"real-space"``,
         the real supercell orbitals, or ``"k-space"``, complex Bloch orbitals
-        with momentum-conserving excitations. Under ``"k-space"`` an
-        ``active_space`` takes ``method="energy"`` only
-        (``NotImplementedError``) and a ``transfer=True`` handover with complex
-        orbital phases is declined. Any other value raises
+        (Bloch spinors on a spin-orbit crystal) with momentum-conserving excitations. Under
+        ``"k-space"`` an ``active_space`` takes ``method="energy"`` only, and none, nor a factorized
+        ``two_body``, on a spin-orbit crystal (``NotImplementedError``); a ``transfer=True`` handover
+        with complex orbital phases is declined. Any other value raises
         ``ValueError``; a value other than the default on a molecule raises
         ``ValueError`` at ``run()``.
     smearing : float, tuple or dict, optional
@@ -971,10 +979,10 @@ class Mandacaru(ASEProperties, Calculator):
         ``"uhf"``: CIS for ``"tda"``, TDHF for ``"casida"``), or spinor Kohn-Sham
         (a spin-orbit dataset or noncollinear initial moments) with ``xc="lda"`` or
         ``"pbe"`` (``spin`` unset; the forces need a closed shell or a
-        magnetized reference with ``xc="lda"`` and no spin-orbit dataset: a
-        magnetized reference with ``xc="pbe"`` or a spin-orbit dataset raises
-        ``NotImplementedError`` by name; ``"casida"`` where both spins flip, a
-        reference with electrons of both spins such as H3, is solved densely); other references
+        magnetized reference with no spin-orbit dataset: a magnetized reference
+        with a spin-orbit dataset, or with ``xc="pbe"`` at full polarization (no
+        minority spin, such as H2+), raises ``NotImplementedError`` by name; ``"casida"`` where both spins flip, a
+        reference with electrons of both spins such as H3, has no size limit); other references
         raise ``NotImplementedError`` by name, a crystal included (among them a spinor
         ``xc="hse06"``, ``"r2scan"`` or rVV10 reference and two-component Hartree-Fock,
         ``method="ghf"``, whose excitation energies ``get_excitations`` gives but whose
@@ -1244,7 +1252,7 @@ class Mandacaru(ASEProperties, Calculator):
             mapping=opts["mapping"], taper=self._taper, hva=self._hva is not None,
         )
         self._sector = (
-            (self._pool not in ("qubit", "spin-orbit") and self._hva is None and not self._taper)
+            (self._pool not in ("qubit", "spin-orbit", "spin-orbit-generalized") and self._hva is None and not self._taper)
             if opts["sector"] is None
             else opts["sector"]
         )

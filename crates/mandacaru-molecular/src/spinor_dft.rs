@@ -60,6 +60,37 @@ pub fn check(integrals: &MolecularIntegrals, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `task(phi, stride, start, count)` on every block of the orthonormal orbital samples, the
+/// blocks on the context's lanes (each with its own block reader) and the results in block order.
+/// A block's arithmetic is the same whichever lane runs it, so a caller that adds the results in
+/// that order gets the same numbers as the serial loop over the blocks.
+fn sample_blocks<T: Send>(
+    integrals: &MolecularIntegrals,
+    task: impl Fn(&[f64], usize, usize, usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let (ctx, m, n) = (
+        &integrals.context,
+        integrals.m(),
+        integrals.grid.index.points(),
+    );
+    let samples = &integrals.orthonormal_samples;
+    let block = n.min(SampleBlocks::BLOCK);
+    let starts: Vec<usize> = (0..n).step_by(block).collect();
+    let lanes = ctx.lanes(mandacaru_math::Level::Threads, starts.len());
+    let mut readers = (0..lanes)
+        .map(|_| SampleBlocks::new(ctx, samples, m, n))
+        .collect::<Result<Vec<_>>>()?;
+    ctx.map_tasks(
+        mandacaru_math::Level::Threads,
+        &mut readers,
+        starts.len(),
+        |blocks, t| {
+            let count = blocks.load(starts[t])?;
+            task(blocks.values(), blocks.stride(), starts[t], count)
+        },
+    )
+}
+
 /// `n_c(x) = sum_ab M_c[a, b] phi_a(x) phi_b(x)` for real symmetric `matrices` (unclamped: a
 /// magnetization channel takes either sign), one block of the grid each.
 pub(crate) fn channel_densities(
@@ -70,10 +101,8 @@ pub(crate) fn channel_densities(
     let mut out = integrals
         .context
         .allocate::<f64>(mandacaru_math::product(&[matrices.len(), n])?)?;
-    let mut blocks = SampleBlocks::new(&integrals.context, &integrals.orthonormal_samples, m, n)?;
-    for start in (0..n).step_by(blocks.block()) {
-        let count = blocks.load(start)?;
-        let (phi, w) = (blocks.values(), blocks.stride());
+    let parts = sample_blocks(integrals, |phi, w, _, count| {
+        let mut values = vec![0.; matrices.len() * count];
         for (c, matrix) in matrices.iter().enumerate() {
             for i in 0..count {
                 let mut value = 0.;
@@ -81,8 +110,17 @@ pub(crate) fn channel_densities(
                     let row: f64 = (0..m).map(|b| matrix[(a, b)] * phi[b * w + i]).sum();
                     value += phi[a * w + i] * row;
                 }
-                out.as_mut_slice()[c * n + start + i] = value;
+                values[c * count + i] = value;
             }
+        }
+        Ok(values)
+    })?;
+    let block = n.min(SampleBlocks::BLOCK);
+    for (t, values) in parts.iter().enumerate() {
+        let (start, count) = (t * block, values.len() / matrices.len().max(1));
+        for c in 0..matrices.len() {
+            out.as_mut_slice()[c * n + start..c * n + start + count]
+                .copy_from_slice(&values[c * count..(c + 1) * count]);
         }
     }
     Ok(out)
@@ -96,15 +134,26 @@ pub(crate) fn local_matrix(integrals: &MolecularIntegrals, v: &[f64]) -> Result<
     }
     let dv = integrals.grid.index.dv();
     let mut out = DMatrix::<f64>::zeros(m, m);
-    let mut blocks = SampleBlocks::new(&integrals.context, &integrals.orthonormal_samples, m, n)?;
-    for start in (0..n).step_by(blocks.block()) {
-        let count = blocks.load(start)?;
-        let (phi, w) = (blocks.values(), blocks.stride());
+    // Each block's dots, added to the matrix in block order (the serial loop's order).
+    let parts = sample_blocks(integrals, |phi, w, start, count| {
+        let mut dots = Vec::with_capacity(m * (m + 1) / 2);
         for b in 0..m {
             for a in 0..=b {
-                let dot: f64 = (0..count)
-                    .map(|i| phi[a * w + i] * phi[b * w + i] * v[start + i])
-                    .sum();
+                dots.push(
+                    (0..count)
+                        .map(|i| phi[a * w + i] * phi[b * w + i] * v[start + i])
+                        .sum::<f64>(),
+                );
+            }
+        }
+        Ok(dots)
+    })?;
+    for dots in parts {
+        let mut k = 0;
+        for b in 0..m {
+            for a in 0..=b {
+                let dot = dots[k];
+                k += 1;
                 out[(a, b)] += dot * dv;
                 if a != b {
                     out[(b, a)] += dot * dv;
@@ -215,9 +264,20 @@ pub(crate) fn meta_matrix(
 /// integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
 /// the term it folded from its crystal ([`crate::periodic::paw::PawSupercell`]).
 pub fn spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
+    // A supercell holds its folded term already.
     if let Some(source) = integrals.paw_supercell.as_ref() {
         return Ok(source.spin_orbit.as_ref().map(|term| (**term).clone()));
     }
+    // A molecule's is formed once per integrals (the SCF, its final operator, the response and the
+    // gradients all ask for it); an error is not kept, so a failed build is retried and raises again.
+    if let Some(term) = integrals.spin_orbit.get() {
+        return Ok(term.clone());
+    }
+    let term = molecular_spin_orbit_term(integrals)?;
+    Ok(integrals.spin_orbit.get_or_init(|| term).clone())
+}
+
+fn molecular_spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
     let Some(setup) = integrals.paw_setup.as_ref() else {
         return Ok(None);
     };

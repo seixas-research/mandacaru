@@ -135,6 +135,116 @@ pub fn basis_rotation(orbitals: &[f64], m: usize) -> Result<Vec<(String, f64)>> 
     Ok(circuit)
 }
 
+/// Factor a unitary `n x n` matrix (row major, complex) into adjacent complex Givens steps, the
+/// counterpart of [`givens_decomposition`] for the spinors of a spinor model.
+///
+/// Returns `(steps, phases)`: each step `(p, phi, theta)` first multiplies row `p + 1` by
+/// `e^{i phi}` (the phase that aligns its entry with the one above) and then rotates rows
+/// `(p, p + 1)` by the real `theta`, zeroing the lower entry; `phases` is the unimodular diagonal
+/// left over. With `P_k` and `G_k` the step's phase and rotation,
+/// `G_K P_K ... G_1 P_1 U = diag(phases)`. The phases are not needed to measure occupations.
+pub fn complex_givens_decomposition(
+    unitary: &[C64],
+    n: usize,
+    tol: f64,
+) -> Result<(Vec<(usize, f64, f64)>, Vec<C64>)> {
+    if unitary.len() != n * n {
+        return Err(invalid(format!(
+            "expected a square matrix, got {} elements for {n} rows",
+            unitary.len()
+        )));
+    }
+    if unitary
+        .iter()
+        .any(|v| !v.re.is_finite() || !v.im.is_finite())
+    {
+        return Err(invalid("the Givens decomposition needs finite entries"));
+    }
+    let mut u = unitary.to_vec();
+    for i in 0..n {
+        for j in 0..n {
+            let dot: C64 = (0..n).map(|k| u[i * n + k] * u[j * n + k].conj()).sum();
+            if (dot - C64::new(f64::from(u8::from(i == j)), 0.)).norm() > 1e-8 {
+                return Err(invalid(
+                    "the complex Givens decomposition needs a unitary matrix; this one is not",
+                ));
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    for column in 0..n.saturating_sub(1) {
+        for row in (column + 1..n).rev() {
+            let below = u[row * n + column];
+            let above = u[(row - 1) * n + column];
+            if below.norm() <= tol {
+                continue;
+            }
+            let reference = if above.norm() <= tol { 0. } else { above.arg() };
+            let phi = reference - below.arg();
+            let turn = C64::from_polar(1., phi);
+            for col in 0..n {
+                u[row * n + col] *= turn;
+            }
+            let theta = below.norm().atan2(above.norm());
+            let (sin, cos) = theta.sin_cos();
+            for col in 0..n {
+                let first = u[(row - 1) * n + col];
+                let second = u[row * n + col];
+                u[(row - 1) * n + col] = first * cos + second * sin;
+                u[row * n + col] = -first * sin + second * cos;
+            }
+            steps.push((row - 1, phi, theta));
+        }
+    }
+    let phases = (0..n).map(|i| u[i * n + i]).collect();
+    Ok((steps, phases))
+}
+
+/// The circuit of one spinor basis change: `(label, angle)` Pauli rotations in circuit order, from
+/// the complex Givens decomposition of `orbitals` (`n x n`, row major, unitary). Each step is the
+/// phase `exp(i phi n_{p+1})`, written as the `Z_{p+1}` rotation of angle `-phi / 2` (a global
+/// phase apart), then the real Givens rotation of [`basis_rotation`]; the steps run in elimination
+/// order, as there.
+pub fn complex_basis_rotation(orbitals: &[C64], n: usize) -> Result<Vec<(String, f64)>> {
+    let (steps, _phases) = complex_givens_decomposition(orbitals, n, GIVENS_TOLERANCE)?;
+    let mut circuit = Vec::with_capacity(3 * steps.len());
+    for (p, phi, theta) in steps {
+        if phi.abs() > GIVENS_TOLERANCE {
+            let label: String = (0..n).map(|k| if k == p + 1 { 'Z' } else { 'I' }).collect();
+            circuit.push((label, -0.5 * phi));
+        }
+        if theta.abs() > GIVENS_TOLERANCE {
+            for (label, coefficient) in givens_generator(n, p)? {
+                circuit.push((label, theta * coefficient));
+            }
+        }
+    }
+    Ok(circuit)
+}
+
+/// The entries `(p, r, value)` of the `a`-th member of the orthonormal (Frobenius) basis of the
+/// `n x n` Hermitian matrices: `E_pp` for `a < n`, then per pair `p < r` the real
+/// `(E_pr + E_rp)/sqrt 2` and the imaginary `i (E_pr - E_rp)/sqrt 2`.
+fn hermitian_unit(n: usize, a: usize) -> Vec<(usize, usize, C64)> {
+    if a < n {
+        return vec![(a, a, C64::new(1., 0.))];
+    }
+    let (index, imaginary) = ((a - n) / 2, (a - n) % 2 == 1);
+    let mut k = index;
+    let mut p = 0;
+    while k >= n - p - 1 {
+        k -= n - p - 1;
+        p += 1;
+    }
+    let r = p + 1 + k;
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    if imaginary {
+        vec![(p, r, C64::new(0., s)), (r, p, C64::new(0., -s))]
+    } else {
+        vec![(p, r, C64::new(s, 0.)), (r, p, C64::new(s, 0.))]
+    }
+}
+
 /// `weight * (sum_k c_k n_k)` (`square = false`) or its square, as `(label, coefficient)` of
 /// `I`/`Z` strings, with `n_k = (I - Z_k) / 2`.
 ///
@@ -255,6 +365,135 @@ impl FactorizedMeasurement {
         )
         .map_err(invalid)?;
         Self::from_factorization(ctx, &factorization)
+    }
+
+    /// Measurement plan of a spinor model over its `n` spinor modes (qubit `j` is mode `j`): the
+    /// complex Hermitian one-body matrix `h` (`n x n`), the tensor `g` of
+    /// `H_2 = 1/2 sum g_pqrs a^+_p a^+_q a_s a_r` (`g_pqrs = (pr|qs)`) and the constant.
+    ///
+    /// The pair matrix, projected on the orthonormal basis of the Hermitian `n x n` matrices, is
+    /// real symmetric; its eigenvectors are Hermitian leaves `L_k` of weight `lambda_k`, so
+    /// `H_2 = 1/2 sum_k lambda_k (O_k^2 - Q_k)` with `O_k = sum L_pr a^+_p a_r` and the one-body
+    /// `Q_k` of `L_k^2` folded into the one-body basis. Each leaf and the one-body term is a
+    /// diagonal observable after the complex Givens network of its eigenvectors
+    /// ([`complex_basis_rotation`]). Refuses a tensor without the pair symmetry
+    /// `g_pqrs = g_qpsr` or the Hermiticity `g_pqrs = conj g_rspq`, and a non-Hermitian `h`.
+    pub fn from_spinor(
+        ctx: &Context,
+        n: usize,
+        h: &[C64],
+        g: &[C64],
+        constant: f64,
+    ) -> Result<Self> {
+        use mandacaru_math::linalg::{eigen, real_eigen};
+        use nalgebra::DMatrix;
+        if h.len() != n * n || g.len() != product(&[n, n, n, n])? || n == 0 {
+            return Err(invalid("the spinor integrals have the wrong size"));
+        }
+        let at = |p: usize, q: usize, r: usize, s: usize| ((p * n + q) * n + r) * n + s;
+        let scale = h.iter().chain(g).fold(1., |a: f64, v| a.max(v.norm()));
+        // The pair matrix over the Hermitian basis (`n^4` reals) and the leaves.
+        let _memory = ctx.reserve(product(&[n, n, n, n, 8 * 3])?)?;
+        for p in 0..n {
+            for q in 0..n {
+                if (h[p * n + q] - h[q * n + p].conj()).norm() > 1e-9 * scale {
+                    return Err(invalid("the spinor one-body matrix is not Hermitian"));
+                }
+                for r in 0..n {
+                    for s in 0..n {
+                        let value = g[at(p, q, r, s)];
+                        if (value - g[at(q, p, s, r)]).norm() > 1e-9 * scale
+                            || (value - g[at(r, s, p, q)].conj()).norm() > 1e-9 * scale
+                        {
+                            return Err(invalid(
+                                "the spinor two-body tensor lacks the pair symmetry or the \
+                                 Hermiticity the factorization needs",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let size = n * n;
+        let units: Vec<Vec<(usize, usize, C64)>> =
+            (0..size).map(|a| hermitian_unit(n, a)).collect();
+        let mut pairs = DMatrix::<f64>::zeros(size, size);
+        let mut imaginary = 0f64;
+        for (a, left) in units.iter().enumerate() {
+            for (b, right) in units.iter().enumerate() {
+                let mut value = C64::default();
+                for &(p, r, x) in left {
+                    for &(q, s, y) in right {
+                        value += x.conj() * y.conj() * g[at(p, q, r, s)];
+                    }
+                }
+                imaginary = imaginary.max(value.im.abs());
+                pairs[(a, b)] = value.re;
+            }
+        }
+        if imaginary > 1e-9 * scale {
+            return Err(invalid(
+                "the spinor two-body tensor is not a sum of products of Hermitian pair densities",
+            ));
+        }
+        let (weights, vectors) = real_eigen((&pairs + pairs.transpose()) * 0.5)?;
+        let largest = weights.iter().fold(0f64, |a, w| a.max(w.abs()));
+        let mut effective = DMatrix::from_row_slice(n, n, h);
+        let mut leaves = Vec::new();
+        let mut dropped = 0.;
+        for (k, &weight) in weights.iter().enumerate() {
+            if weight.abs() <= LEAF_TOLERANCE * largest {
+                dropped += weight * weight;
+                continue;
+            }
+            let mut leaf = DMatrix::<C64>::zeros(n, n);
+            for (a, unit) in units.iter().enumerate() {
+                for &(p, r, x) in unit {
+                    leaf[(p, r)] += x * vectors[(a, k)];
+                }
+            }
+            let leaf = (&leaf + leaf.adjoint()) * C64::new(0.5, 0.);
+            effective -= &leaf * &leaf * C64::new(0.5 * weight, 0.);
+            leaves.push((weight, leaf));
+        }
+        let effective = (&effective + effective.adjoint()) * C64::new(0.5, 0.);
+        let row_major = |matrix: &DMatrix<C64>| {
+            (0..n)
+                .flat_map(|r| (0..n).map(move |c| (r, c)))
+                .map(|(r, c)| matrix[(r, c)])
+                .collect::<Vec<_>>()
+        };
+        let basis = |matrix: DMatrix<C64>, weight: f64, square: bool| -> Result<FactorizedBasis> {
+            let (coefficients, orbitals) = eigen(matrix)?;
+            let coefficients: Vec<f64> = coefficients
+                .iter()
+                .map(|&c| {
+                    if c.abs() > COEFFICIENT_TOLERANCE {
+                        c
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            let terms: Vec<_> = diagonal_observable(&coefficients, weight, square)
+                .into_iter()
+                .map(|(label, c)| (label, C64::new(c, 0.)))
+                .collect();
+            Ok(FactorizedBasis {
+                rotation: complex_basis_rotation(&row_major(&orbitals), n)?,
+                observable: Operator::new(ctx, n, &terms)?,
+            })
+        };
+        let mut bases = Vec::with_capacity(leaves.len() + 1);
+        bases.push(basis(effective, 1., false)?);
+        for (weight, leaf) in leaves {
+            bases.push(basis(leaf, 0.5 * weight, true)?);
+        }
+        Ok(Self {
+            constant,
+            bases,
+            truncation_error: dropped.sqrt(),
+        })
     }
 
     /// The plan of an existing factorization (see [`Self::from_integrals`] for the conventions).

@@ -96,7 +96,7 @@ of the occupations carries no density. The lowest roots
 come from a matrix-free block Davidson solver: the Hermitian one for TDA, the paired
 (product-form) one for Casida. No dense matrix is built in production, with one exception:
 Casida on a magnetized spinor reference where the spin turns of `A + B` and `A - B` differ,
-which is solved densely ([spinor references](#excited-states-spinor)). Every
+which is solved densely up to 3000 real amplitudes ([spinor references](#excited-states-spinor)). Every
 reduction runs in a fixed order, so energies and strengths are bit-identical at
 every thread count.
 
@@ -353,7 +353,9 @@ and `(a, j)` (Dudarev form, up to the factor `U_eff`). So it enters `A - B` as w
 `A + B`, and a state with `hubbard_u` has no density-only kernel. The request follows the limits of the ground state's `hubbard_u`: `method="dft"` on a
 PAW-LCAO basis, no screened hybrid, no `float32`
 ([DFT+U on molecules](#dft-u-molecules)). The test suite exercises the response with
-`xc="lda"` on copper hydride and its cation.
+`xc="lda"` on copper hydride and its cation. A spinor +U reference (`lda` or `pbe`) responds
+too, and its excited-state force is analytic under the spinor rules
+([`excited_state=`](#excited-states-surface)).
 
 The CuH roots below come from `xc="lda"`
 with the Dudarev correction on the copper d shell, U = 4 eV, a 1.46 Angstrom bond in a 9
@@ -435,6 +437,13 @@ What is solved:
 - **Complex transition moments.** `transition_dipoles` is complex, and the phase of each
   state is a convention, so read the strengths and the moduli, not the sign. The
   length-gauge and the velocity-gauge strengths are both computed.
+- **Complex transition densities.** `transition_density_matrix(root)` is the `2m x 2m`
+  matrix `<0| psi+_s' psi_s |n>` over the atomic basis (spin-up block first), and
+  `natural_transition_orbitals(root)` gives the weights and the hole and particle spinors
+  as complex columns of `2m` rows. `transition_density(root, channel, component=...)`
+  samples one Pauli component (`channel=None` or 0 the charge, 1 to 3 the magnetization
+  along x, y, z) as its `"real"` or `"imag"` part; the charge component's dipole with the PAW
+  one-center part is the complex `transition_dipoles[root]`, real and imaginary parts alike.
 - **Equal roots come as one group.** A request that would cut a group of roots closer than
   `degenerate_tolerance` is extended to the whole group, as for a multiplet, and `added`
   says by how much. Only sums over the group are meaningful, not the moment of one
@@ -469,24 +478,28 @@ and one that is not the lowest of its symmetry (a root that is not positive) rai
 modes of `A + B` and of `A - B` are the same space only where one spin flips (a
 one-electron reference such as H2+), and there the Davidson solver runs on their
 complement. Where both spins flip (a reference with electrons of both spins, such as H3)
-or the magnetization is noncollinear, the Davidson solve on the complement of the modes
-did not converge, so `approximation="casida"` solves the problem densely instead. Each
-root has `X - Y` in the complement of the zero modes of `A + B`, which reduces it to a
-symmetric eigenproblem there; the spin rotations are not returned as roots. The solve forms
-matrices of the real embedding of the amplitudes, so it is limited to 3000 real
-amplitudes (twice the occupied times the empty spinors); a larger basis raises
-`NotImplementedError` asking for `approximation="tda"`, and `iterations` on the view is 0.
-The dense solve takes `lda` and `pbe` like the rest of the spinor response, and
+or the magnetization is noncollinear, `A - B` has zero modes of its own, so the Davidson
+solve of the other references does not apply. Each root has `X - Y` in the complement of
+the zero modes of `A + B`, which reduces it to a symmetric eigenproblem there; the spin
+rotations are not returned as roots. Up to 3000 real amplitudes (twice the occupied times
+the empty spinors) `approximation="casida"` solves it densely (`iterations` on the view is
+0); above, on a growing subspace kept out of those modes, the same small problem at each
+step (it agrees with the dense solve to 1e-14 Ha on the bent H3, at rest and displaced).
+Both take `lda` and `pbe` like the rest of the spinor response, and
 the other rules above (a reference that is not the lowest of its symmetry raises
 `ValueError`) hold. Spin-orbit coupling and a Kramers-unpolarized reference (a closed shell)
 are not affected: they keep the Davidson solver.
 
-The magnetized PBE response has one open measured defect. For H2 with three electrons the
-first-order Fock of the kernel misses the derivative of the potential by 7e-3 of its size,
-at every step, while the spin-conserving roots of that state equal the unrestricted ones to
-3e-14 Ha; the transverse (spin-flip) part is the suspect, so the spin-flip roots of a
-magnetized `pbe` reference are not gated. Such a reference therefore has its roots, but not
-its forces ([below](#excited-states-surface)).
+The first-order Fock of the magnetized PBE kernel is the derivative of its potential: for
+H2 with three electrons and for bent H3 it follows the potential to better than 1e-6 of its
+size, spin-flip part included, and the spin-conserving roots equal the unrestricted ones to
+3e-14 Ha. So a magnetized `pbe` reference without spin-orbit coupling has its forces as
+well as its roots ([below](#excited-states-surface)): for H2 with three electrons the
+spin-flip states follow reconverged excitation energies to 3e-10 Ha/Bohr, and on bent H3
+(two up, one down) the spin-conserving state's force equals the unrestricted PBE one to
+9e-11 Ha/Bohr. A fully polarized state (no minority spin: every occupied spinor along one
+direction, such as H2+ with one electron) is the exception: PBE's correlation is not
+differentiable at full polarization, so it has roots but no forces.
 
 (excited-states-surface)=
 ## One excited state as the calculation: `excited_state=`
@@ -553,20 +566,34 @@ for Kohn–Sham (LDA); larger systems were not measured.
 | the same, open shell (an odd electron count, `spin=True` or `unrestricted=True`) | unset: the spin-conserving roots of both spins |
 | `method="rhf"` (CIS with `"tda"`, TDHF with `"casida"`) | `"singlet"` or `"triplet"` |
 | `method="uhf"` | unset |
-| `method="dft"` spinor Kohn-Sham (a spin-orbit dataset or noncollinear initial moments), `xc="lda"` or `"pbe"` | unset |
+| `method="dft"` spinor Kohn-Sham (a spin-orbit dataset or noncollinear initial moments), `xc="lda"` or `"pbe"`, with or without `hubbard_u` | unset |
 
 A spinor reference has an extra rule for its forces. A spinor `hse06` reference has roots but
 no excited-state force (it raises `NotImplementedError`), and two-component Hartree-Fock has
 roots but no `excited_state=` at all (`ValueError` at construction). A
 Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit coupling) has them for `lda` and `pbe`, with `"tda"` or
-`"casida"`. A magnetized one has them only with `xc="lda"` and no spin-orbit dataset,
-which means a start from noncollinear initial moments. Its forces with `xc="pbe"`, or
-with a spin-orbit dataset, raise `NotImplementedError` by name when they are requested (the
-energy alone does not need the gradient). Where both spins flip (or the magnetization is
-noncollinear), `approximation="casida"` runs as the dense solve above, for the energy and,
-with `xc="lda"` and no spin-orbit dataset, for the forces as for the other magnetized
-references; it raises `NotImplementedError` only for a basis beyond the dense solve's 3000
-real amplitudes, even for the energy.
+`"casida"`. A magnetized one (noncollinear initial moments, or an open-shell spinor state
+of a scalar dataset) has them with `xc="lda"` or `"pbe"` and no spin-orbit dataset. Its
+forces with a spin-orbit dataset, and with `xc="pbe"` at a fully polarized reference (no
+minority spin, such as H2+ with one electron), raise `NotImplementedError` by name when
+they are requested (the energy alone does not need the gradient; the fully polarized one
+advises `xc="lda"`). Where both spins flip (or the magnetization is
+noncollinear), `approximation="casida"` runs as the solve above, for the energy and,
+without a spin-orbit dataset, for the forces as for the other magnetized
+references, whatever the size of the basis.
+
+`hubbard_u` (Dudarev or Liechtenstein) does not change these rules: a spinor +U reference has
+its excited-state force wherever the same reference without +U has one, and the refusals above
+hold for it too. The +U energy is quadratic in the shell occupations, and the spinor response
+directions are full complex Hermitian densities, so the imaginary +U term that the collinear
+gradient adds separately is already inside their spin blocks. On CuH (Dudarev on the copper 3d
+shell) without spin-orbit coupling, the spinor force of a member of the lowest triplet equals
+the restricted +U triplet's to 2.7e-12 Ha/Bohr, and the singlet, the Liechtenstein form and
+the state-averaged triplet matched to 6e-11 Ha/Bohr or better. With spin-orbit coupling
+(Dudarev) the force follows Richardson differences of the reconverged `E_0 + omega` to
+1.3e-9 Ha/Bohr, and on magnetized CuH+ without spin-orbit coupling it equals the unrestricted
++U force to 2.1e-11 Ha/Bohr. The 2.7e-12 Ha/Bohr is a test of the suite; the other numbers are
+one-off measurements.
 
 **Degenerate roots.** A root within `1e-6` Ha of another has no single gradient: on a
 closed-shell or open-shell reference the request raises `NotImplementedError` (a multiplet has
@@ -710,8 +737,8 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | `excited_state=` on `method="ghf"` | `ValueError` at construction, as for any method other than `dft`, `rhf` and `uhf`: two-component Hartree-Fock has roots (`get_excitations`) but no excited-state force |
 | A spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) with `xc="r2scan"` or an rVV10 pairing, or with `xc="hse06"` at a magnetized reference | `NotImplementedError` naming what the spinor response lacks: the noncollinear meta-GGA kernel, the nonlocal kernel, the second variation of the spheres' vector polarization. `lda`, `pbe` and `hse06` at a Kramers-unpolarized reference run ([spinor references](#excited-states-spinor)) |
 | A spinor reference with `spin="singlet"` or `"triplet"`, or with `kernel="hartree"` or `"independent"` | `ValueError`: a spinor reference mixes the spins (leave `spin` unset); the response follows the adiabatic kernel |
-| `approximation="casida"` on a magnetized spinor reference without spin-orbit coupling where both spins flip, or whose magnetization is noncollinear, with more than 3000 real amplitudes (twice the occupied times the empty spinors) | `NotImplementedError`: the dense solve is limited to 3000; use `approximation="tda"`. Below the limit it runs ([spinor references](#excited-states-spinor-casida)) |
-| A spinor reference's transition density, transition density matrix or natural transition orbitals | `NotImplementedError`: the Python interface does not expose the complex two-component transition density yet |
+| A spinor reference's `transition_density_matrix` or `natural_transition_orbitals` with `channel` other than 0 | `ValueError`: a spinor reference has one channel of spinors |
+| `transition_density(..., component="imag")` of a real (closed-shell or unrestricted) reference | `ValueError`: its transition density is real |
 | `transition_density(root)` (`channel=None`) of a closed-shell triplet | `ValueError`: a triplet has no charge transition density; pass `channel=0` for the spatial factor of each spin's change |
 | `spin="singlet"` or `"triplet"` on an unrestricted reference (an open shell, `method="uhf"`, `spin=True` or `unrestricted=True`) | `ValueError`: an unrestricted reference has spin-conserving excitations of both spins, and the spin adaptation is that of a closed shell; leave `spin` unset |
 | An unrestricted reference with no gap between the highest occupied and lowest empty orbital of one spin | `ValueError` naming the spin channel |
@@ -731,7 +758,7 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | An unstable restricted reference: a Casida root with `omega^2 < 0` | `ValueError` naming the spin and a spin-unrestricted reference; the call never returns an imaginary root or switches to `approximation="tda"` |
 | An unrestricted reference that is not the lowest of its symmetry (a non-positive Tamm-Dancoff root or an imaginary Casida root) | `ValueError` advising to converge another state, for example from other initial magnetic moments |
 | A solve that does not reach `tolerance` in `max_iterations` | `RuntimeError` |
-| `excited_state=` where the reference has none: an all-electron basis, a crystal, a functional beyond `lda`, `pbe`, `r2scan` and `hse06`, a root with a degenerate partner (not a spinor reference), the forces of a magnetized spinor reference with `pbe` or a spin-orbit dataset | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf` and `uhf` ([`excited_state=`](#excited-states-surface)) |
+| `excited_state=` where the reference has none: an all-electron basis, a crystal, a functional beyond `lda`, `pbe`, `r2scan` and `hse06`, a root with a degenerate partner (not a spinor reference), the forces of a magnetized spinor reference with a spin-orbit dataset, or with `pbe` at full polarization (no minority spin) | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf` and `uhf` ([`excited_state=`](#excited-states-surface)) |
 
 ## The run log
 

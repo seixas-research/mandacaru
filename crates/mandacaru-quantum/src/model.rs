@@ -37,12 +37,18 @@ pub trait ModelProblem {
 impl ModelProblem for Model {
     /// The `O(M)` basis-rotation measurement plan of this model's energy: its double
     /// factorization, Jordan-Wigner, with the Givens networks and the diagonal observables.
-    /// Refuses a spinor model and complex integrals (the scheme is spin-free and real).
+    /// A spinor model takes the complex plan over its `2m` spinors
+    /// ([`FactorizedMeasurement::from_spinor`]); a spin-free one must have real integrals.
     fn factorized_measurement(&self, ctx: &Context) -> Result<FactorizedMeasurement> {
         if self.spinor {
-            return Err(Error::Invalid(
-                "the factorized measurement needs a spin-free model; this one is a spinor".into(),
-            ));
+            let two = self.dense_two("measurement_scheme='double-factorized'")?;
+            return FactorizedMeasurement::from_spinor(
+                ctx,
+                2 * self.m,
+                self.one.as_slice(),
+                two,
+                self.constant,
+            );
         }
         let (one, two) = (
             self.one.as_slice(),

@@ -166,36 +166,43 @@ class Excitations:
         """``(weights, occupied, empty)`` of ``root`` in spin channel
         ``channel``: the weights of the natural transition orbital pairs within
         the channel in descending order, and the pairs as columns over the
-        atomic basis."""
+        atomic basis. On a spinor reference (one channel, ``channel=0``) the
+        hole and particle spinors are complex columns of ``2m`` rows, spin-up
+        block first."""
         weights, occupied, empty = self._native.natural_transition_orbitals(root, channel)
         return np.asarray(weights), np.asarray(occupied), np.asarray(empty)
 
     def transition_density_matrix(self, root, channel=0):
         """The symmetrized transition density matrix of ``root`` in spin
         channel ``channel`` in the atomic basis: the spatial factor of that
-        spin's first-order density change."""
+        spin's first-order density change. On a spinor reference (``channel=0``)
+        it is the complex ``2m x 2m`` matrix ``<0| psi+_s' psi_s |n>`` over the
+        basis, spin-up block first."""
         return np.asarray(self._native.transition_density(root, channel))
 
-    def transition_density(self, root, channel=None, grid=None):
+    def transition_density(self, root, channel=None, grid=None, component="real"):
         """The transition density of ``root`` sampled in Rust, as a
         :class:`~mandacaru.analysis.fields.VolumetricField` (``write`` gives a
         cube or xsf file), on ``grid`` (a native ``SpatialGrid``; default the
         integration grid). ``channel=None`` gives the charge transition density,
         whose dipole with the PAW one-center part is ``transition_dipoles[root]``
         (a closed-shell triplet has none and raises ``ValueError``); a channel
-        index gives the spatial factor of that spin's change. A one-particle
-        quantity in e/Bohr^3; the PAW one-center charge it leaves out is
-        ``augmentation_charge``."""
+        index gives the spatial factor of that spin's change. On a spinor
+        reference the density is complex: ``channel`` is its Pauli component
+        (``None`` or 0 the charge, 1 to 3 the magnetization along x, y, z) and
+        ``component`` its ``"real"`` or ``"imag"`` part (a real reference takes
+        ``"real"`` only). A one-particle quantity in e/Bohr^3; the PAW one-center
+        charge it leaves out is ``augmentation_charge``."""
         from .fields import SamplingGrid, VolumetricField
 
-        values = self._native.transition_field(root, channel, getattr(grid, "native", grid))
+        values = self._native.transition_field(root, channel, getattr(grid, "native", grid), component)
         return VolumetricField(
             quantity="transition_density", data=values["data"],
             grid=SamplingGrid(values["grid"]), numbers=np.asarray(values["numbers"]),
             positions=np.asarray(values["positions"]),
             charges=np.asarray(values["charges"], dtype=float), units="e/Bohr^3",
             integral=values["integral"], norm=values["norm"], n_electrons=0.0,
-            context=self._context, index=root,
+            context=self._context, index=root, component=component,
             augmentation_charge=values["augmentation_charge"])
 
     def spectrum(self, energies, width=0.1, shape="gaussian"):
