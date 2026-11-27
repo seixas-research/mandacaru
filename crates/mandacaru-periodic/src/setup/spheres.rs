@@ -17,7 +17,8 @@ use super::images::{Images, Region};
 use super::ions::LocalPotential;
 use super::shells::{DenseRows, Radial, Sampling, Shells};
 use mandacaru_math::{
-    kernels, kernels::ShellImages, product, Buffer, Context, Error, Reservation, Result,
+    gemm::complex_product, kernels, kernels::ShellImages, product, Buffer, Context, Error,
+    Reservation, Result,
 };
 use mandacaru_paw::{local_split::lattice_angular_rule, local_split::radial_rule_panels};
 use nalgebra::{DMatrix, DMatrixView, Matrix3};
@@ -593,8 +594,11 @@ pub fn weighted_cross(
         region,
         kpoints,
     };
-    let size = chunk_size(nk, nb + if right.is_some() { nc } else { 0 });
-    for range in sphere.chunks(size) {
+    let functions = nb + if right.is_some() { nc } else { 0 };
+    let size = chunk_size(nk, functions);
+    // One chunk's `nk` blocks `<bra_k| w |ket_k>`, its Bloch sums formed by single-threaded
+    // kernels on the lane that runs it.
+    let chunk = |range: Range<usize>| -> Result<Vec<DMatrix<Complex64>>> {
         let points = sphere.points(range.clone());
         let n = range.len();
         let mut chi_b = ctx.allocate::<Complex64>(product(&[nk, nb, n])?)?;
@@ -618,16 +622,46 @@ pub fn weighted_cross(
         }
         let ket_rows = chi_c.as_ref().unwrap_or(&chi_b);
         let w = &weights[range];
-        for k in 0..nk {
-            // Column-major `(points, functions)` views of the row-major `(function, point)`.
-            let a = DMatrixView::from_slice(&chi_b.as_slice()[k * nb * n..(k + 1) * nb * n], n, nb);
-            let source = &ket_rows.as_slice()[k * nc * n..(k + 1) * nc * n];
-            let b = DMatrix::from_fn(n, nc, |x, j| source[j * n + x] * w[x]);
-            let block = a.adjoint() * b;
-            let target = &mut values.as_mut_slice()[k * nb * nc..(k + 1) * nb * nc];
-            for i in 0..nb {
-                for j in 0..nc {
-                    target[i * nc + j] += block[(i, j)];
+        (0..nk)
+            .map(|k| {
+                // Column-major `(points, functions)` views of the row-major `(function, point)`.
+                let a =
+                    DMatrixView::from_slice(&chi_b.as_slice()[k * nb * n..(k + 1) * nb * n], n, nb);
+                let source = &ket_rows.as_slice()[k * nc * n..(k + 1) * nc * n];
+                let b = DMatrix::from_fn(n, nc, |x, j| source[j * n + x] * w[x]);
+                // The platform product of the real planes, not nalgebra's generic complex loops.
+                complex_product(a, true, b.as_view())
+            })
+            .collect()
+    };
+    // The chunks run on the context's lanes, a batch at a time, and their blocks are added in
+    // chunk order: the chunk size is a function of the sizes alone, so the sum does not depend on
+    // the thread count. A chunk's own kernels then spawn no threads of their own (one batch of
+    // threads per shell and chunk cost more than the sums on a small crystal). The lanes are
+    // capped so that the Bloch sums in flight stay within [`CHUNK_BYTES`] and within half of what
+    // the context's budget has left (the other half for each lane's smaller work buffers); one
+    // lane is the serial loop, with the memory it always had.
+    let ranges: Vec<Range<usize>> = sphere.chunks(size).collect();
+    let chunk_bytes = product(&[nk.max(1), functions.max(1), size, 16])?;
+    let room = ctx.memory_limit().saturating_sub(ctx.memory_used()) / 2;
+    let lanes = ctx
+        .lanes(mandacaru_math::Level::Threads, ranges.len())
+        .min((CHUNK_BYTES / chunk_bytes).max(1))
+        .min((room / chunk_bytes).max(1));
+    for batch in ranges.chunks(lanes) {
+        let blocks = ctx.map_tasks(
+            mandacaru_math::Level::Threads,
+            &mut vec![(); lanes.min(batch.len())],
+            batch.len(),
+            |_, i| chunk(batch[i].clone()),
+        )?;
+        for chunk_blocks in blocks {
+            for (k, block) in chunk_blocks.iter().enumerate() {
+                let target = &mut values.as_mut_slice()[k * nb * nc..(k + 1) * nb * nc];
+                for i in 0..nb {
+                    for j in 0..nc {
+                        target[i * nc + j] += block[(i, j)];
+                    }
                 }
             }
         }

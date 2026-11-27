@@ -703,6 +703,84 @@ pub unsafe fn bloch_shell_weighted(
 
     let out_ptr = out as usize;
 
+    // The blocks `b_start..b_end`; each point's image sum is formed in the same order whichever
+    // worker forms it, so the output does not depend on the thread count.
+    let work = move |b_start: usize, b_end: usize| {
+        let out_raw = out_ptr as *mut Complex64;
+        let mut hits = vec![0usize; n_images_usize.max(1)];
+        let mut inside = [0usize; BLOCK];
+        let mut buffer = vec![Complex64::default(); n_images_usize.max(1) * nm_usize * BLOCK];
+
+        for b in b_start..b_end {
+            let j0 = b * BLOCK;
+            let n = std::cmp::min(j0 + BLOCK, npts_usize) - j0;
+            let n_hits = block_hits(
+                x_slice,
+                y_slice,
+                z_slice,
+                j0,
+                n,
+                center_slice,
+                trans_slice,
+                n_images_usize,
+                support2,
+                &mut hits,
+            );
+            if n_hits == 0 {
+                continue;
+            }
+
+            for h in 0..n_hits {
+                let shift = &trans_slice[3 * hits[h]..3 * hits[h] + 3];
+                let buf_offset = h * nm_usize * BLOCK;
+                image_values(
+                    x_slice,
+                    y_slice,
+                    z_slice,
+                    j0,
+                    n,
+                    center_slice,
+                    shift,
+                    support2,
+                    derivative,
+                    weight,
+                    l,
+                    ms_slice,
+                    breaks_slice,
+                    coeffs_slice,
+                    rc,
+                    &mut buffer[buf_offset..buf_offset + nm_usize * BLOCK],
+                    &mut inside,
+                );
+            }
+
+            for k in 0..nk_usize {
+                for i in 0..nm_usize {
+                    let target_offset =
+                        (k * m_dim_usize + rows_slice[i] as usize) * npts_usize + j0;
+                    let target = unsafe { out_raw.add(target_offset) };
+                    for h in 0..n_hits {
+                        let phase = phases_slice[k * n_images_usize + hits[h]];
+                        let val_offset = (h * nm_usize + i) * BLOCK;
+                        for jj in 0..n {
+                            let v = buffer[val_offset + jj];
+                            let prod = phase.mul(v);
+                            unsafe {
+                                let curr = *target.add(jj);
+                                *target.add(jj) = curr.add(prod);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    // One worker runs on the calling thread: a lane of an outer parallel region that asks for a
+    // single kernel thread starts no thread of its own.
+    if n_threads <= 1 {
+        work(0, n_blocks);
+        return;
+    }
     std::thread::scope(|s| {
         for t in 0..n_threads {
             let b_start = t * blocks_per_thread;
@@ -710,78 +788,7 @@ pub unsafe fn bloch_shell_weighted(
             if b_start >= b_end {
                 continue;
             }
-
-            crate::runtime::spawn(s, move || {
-                let out_raw = out_ptr as *mut Complex64;
-                let mut hits = vec![0usize; n_images_usize.max(1)];
-                let mut inside = [0usize; BLOCK];
-                let mut buffer =
-                    vec![Complex64::default(); n_images_usize.max(1) * nm_usize * BLOCK];
-
-                for b in b_start..b_end {
-                    let j0 = b * BLOCK;
-                    let n = std::cmp::min(j0 + BLOCK, npts_usize) - j0;
-                    let n_hits = block_hits(
-                        x_slice,
-                        y_slice,
-                        z_slice,
-                        j0,
-                        n,
-                        center_slice,
-                        trans_slice,
-                        n_images_usize,
-                        support2,
-                        &mut hits,
-                    );
-                    if n_hits == 0 {
-                        continue;
-                    }
-
-                    for h in 0..n_hits {
-                        let shift = &trans_slice[3 * hits[h]..3 * hits[h] + 3];
-                        let buf_offset = h * nm_usize * BLOCK;
-                        image_values(
-                            x_slice,
-                            y_slice,
-                            z_slice,
-                            j0,
-                            n,
-                            center_slice,
-                            shift,
-                            support2,
-                            derivative,
-                            weight,
-                            l,
-                            ms_slice,
-                            breaks_slice,
-                            coeffs_slice,
-                            rc,
-                            &mut buffer[buf_offset..buf_offset + nm_usize * BLOCK],
-                            &mut inside,
-                        );
-                    }
-
-                    for k in 0..nk_usize {
-                        for i in 0..nm_usize {
-                            let target_offset =
-                                (k * m_dim_usize + rows_slice[i] as usize) * npts_usize + j0;
-                            let target = unsafe { out_raw.add(target_offset) };
-                            for h in 0..n_hits {
-                                let phase = phases_slice[k * n_images_usize + hits[h]];
-                                let val_offset = (h * nm_usize + i) * BLOCK;
-                                for jj in 0..n {
-                                    let v = buffer[val_offset + jj];
-                                    let prod = phase.mul(v);
-                                    unsafe {
-                                        let curr = *target.add(jj);
-                                        *target.add(jj) = curr.add(prod);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            crate::runtime::spawn(s, move || work(b_start, b_end));
         }
     });
 }

@@ -6,9 +6,10 @@ atoms = molecule("LiH")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
                        basis={"name": "PAW-LCAO", "size": "SZ"},
-                       grid_spacing=0.25,
+                       grid_spacing=0.15,
                        pool="qeb",
                        convergence={"gradient": 1e-3})
+                    #    txt="lih.txt")
 
 energy = atoms.get_potential_energy()
 result = atoms.calc.result

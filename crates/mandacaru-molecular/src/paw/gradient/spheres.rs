@@ -2,7 +2,7 @@
 //! over the grid with a field centered on an atom: the short-range local
 //! potential, the long-range ionic potential and the partial core density.
 use super::{
-    super::{distance, local_sphere, long_range, sphere_panels, Setup, LOCAL},
+    super::{distance, local_sphere, long_range, sphere_pieces, Setup, SphereNodes, LOCAL},
     radial::{core_slope, long_range_slope},
     Occupied,
 };
@@ -29,128 +29,118 @@ pub(super) fn local_force(
     let n_atoms = setup.atoms.len();
     let sigma = sigma(integrals);
 
-    let compute_atom = |a: usize| -> Result<Vec<f64>> {
+    let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<f64>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
-        let (radius, edges) = local_sphere(species, sigma);
+        let (radius, _) = local_sphere(species, sigma);
         let mut local_force = vec![0.; 3 * positions.len()];
         let mut phi = vec![0.; m];
         let mut half = vec![0.; m];
-
-        let active_orbitals: Vec<(usize, f64)> = integrals
-            .basis
-            .orbitals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, orbital)| {
-                let r_cut = match &orbital.radial {
-                    mandacaru_basis::Radial::Tabulated(table) => {
-                        *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                    }
-                    _ => f64::INFINITY,
-                };
-                let d = distance(positions[a], orbital.center);
-                if d <= radius + r_cut {
-                    Some((
-                        i,
-                        if r_cut.is_finite() {
-                            r_cut * r_cut
-                        } else {
-                            f64::INFINITY
-                        },
-                    ))
-                } else {
-                    None
+        let active_orbitals = active(integrals, positions[a], radius);
+        // `g(r)` is radial: formed once per radius, not once per direction.
+        let mut radial = (f64::NAN, 0.);
+        nodes.visit(piece, |offset, r, weight| {
+            if r != radial.0 {
+                radial = (r, species.local(r) - long_range(species.charge, sigma, r));
+            }
+            let g_r = radial.1;
+            if g_r.abs() < 1e-15 {
+                return Ok(());
+            }
+            let g = weight * g_r;
+            let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+            phi.fill(0.);
+            for &(i, support2) in &active_orbitals {
+                let orbital = &integrals.basis.orbitals[i];
+                let r2 = (point[0] - orbital.center[0]).powi(2)
+                    + (point[1] - orbital.center[1]).powi(2)
+                    + (point[2] - orbital.center[2]).powi(2);
+                if r2 <= support2 {
+                    phi[i] = orbital.evaluate(point);
                 }
-            })
-            .collect();
-
-        sphere_panels(
-            radius,
-            &edges,
-            LOCAL[0],
-            LOCAL[1],
-            LOCAL[2],
-            |offset, r, weight| {
-                let g_r = species.local(r) - long_range(species.charge, sigma, r);
-                if g_r.abs() < 1e-15 {
-                    return Ok(());
+            }
+            half.fill(0.);
+            for o in occupied {
+                let amplitude: f64 = active_orbitals.iter().map(|&(i, _)| o.ao[i] * phi[i]).sum();
+                if amplitude == 0. {
+                    continue;
                 }
-                let g = weight * g_r;
-                let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
-                phi.fill(0.);
-                for &(i, support2) in &active_orbitals {
-                    let orbital = &integrals.basis.orbitals[i];
-                    let r2 = (point[0] - orbital.center[0]).powi(2)
-                        + (point[1] - orbital.center[1]).powi(2)
-                        + (point[2] - orbital.center[2]).powi(2);
-                    if r2 <= support2 {
-                        phi[i] = orbital.evaluate(point);
-                    }
+                for &(i, _) in &active_orbitals {
+                    half[i] += o.weight * o.ao[i] * amplitude;
                 }
-                half.fill(0.);
-                for o in occupied {
-                    let amplitude: f64 =
-                        active_orbitals.iter().map(|&(i, _)| o.ao[i] * phi[i]).sum();
-                    if amplitude == 0. {
-                        continue;
-                    }
-                    for &(i, _) in &active_orbitals {
-                        half[i] += o.weight * o.ao[i] * amplitude;
-                    }
+            }
+            for &(i, support2) in &active_orbitals {
+                let h = half[i];
+                if h == 0. {
+                    continue;
                 }
-                for &(i, support2) in &active_orbitals {
-                    let h = half[i];
-                    if h == 0. {
-                        continue;
-                    }
-                    let orbital = &integrals.basis.orbitals[i];
-                    let r2 = (point[0] - orbital.center[0]).powi(2)
-                        + (point[1] - orbital.center[1]).powi(2)
-                        + (point[2] - orbital.center[2]).powi(2);
-                    if r2 > support2 {
-                        continue;
-                    }
-                    let gradient = orbital.gradient(point);
-                    for axis in 0..3 {
-                        let value = 2. * g * h * gradient[axis];
-                        local_force[3 * a + axis] += value;
-                        local_force[3 * orbital.atom + axis] -= value;
-                    }
+                let orbital = &integrals.basis.orbitals[i];
+                let r2 = (point[0] - orbital.center[0]).powi(2)
+                    + (point[1] - orbital.center[1]).powi(2)
+                    + (point[2] - orbital.center[2]).powi(2);
+                if r2 > support2 {
+                    continue;
                 }
-                Ok(())
-            },
-        )?;
+                let gradient = orbital.gradient(point);
+                for axis in 0..3 {
+                    let value = 2. * g * h * gradient[axis];
+                    local_force[3 * a + axis] += value;
+                    local_force[3 * orbital.atom + axis] -= value;
+                }
+            }
+            Ok(())
+        })?;
         Ok(local_force)
     };
 
-    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
-    if workers <= 1 {
-        let mut total = vec![0.; 3 * positions.len()];
-        for a in 0..n_atoms {
-            let part = compute_atom(a)?;
+    let mut total = vec![0.; 3 * positions.len()];
+    sphere_pieces(
+        &integrals.context,
+        n_atoms,
+        LOCAL,
+        0, // the pieces reserve nothing from the budget
+        |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
+        compute_piece,
+        |_, part| {
             for (tot, val) in total.iter_mut().zip(part) {
                 *tot += val;
             }
-        }
-        return Ok(total);
-    }
-
-    let mut total = vec![0.; 3 * positions.len()];
-    integrals.context.run(|| {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..n_atoms)
-                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(a)))
-                .collect();
-            for handle in handles {
-                let part = handle.join().unwrap().unwrap();
-                for (tot, val) in total.iter_mut().zip(part) {
-                    *tot += val;
-                }
-            }
-        });
-    });
+            Ok(())
+        },
+    )?;
     Ok(total)
+}
+
+/// The basis functions some image of which reaches the sphere of radius `radius` about `center`,
+/// each with the square of its support radius.
+fn active(integrals: &MolecularIntegrals, center: [f64; 3], radius: f64) -> Vec<(usize, f64)> {
+    integrals
+        .basis
+        .orbitals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, orbital)| {
+            let r_cut = match &orbital.radial {
+                mandacaru_basis::Radial::Tabulated(table) => {
+                    *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
+                }
+                _ => f64::INFINITY,
+            };
+            let d = distance(center, orbital.center);
+            if d <= radius + r_cut {
+                Some((
+                    i,
+                    if r_cut.is_finite() {
+                        r_cut * r_cut
+                    } else {
+                        f64::INFINITY
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The short-range local potential's pair integrals around one atom: the basis functions that reach
@@ -180,36 +170,16 @@ pub(super) fn local_pairs(
     let n_atoms = setup.atoms.len();
     let sigma = sigma(integrals);
 
-    let compute_atom = |a: usize| -> Result<LocalPairs> {
+    let active_of = |a: usize| {
         let species = &setup.species[setup.atoms[a]];
-        let (radius, edges) = local_sphere(species, sigma);
-        let active: Vec<(usize, f64)> = integrals
-            .basis
-            .orbitals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, orbital)| {
-                let r_cut = match &orbital.radial {
-                    mandacaru_basis::Radial::Tabulated(table) => {
-                        *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                    }
-                    _ => f64::INFINITY,
-                };
-                let d = distance(positions[a], orbital.center);
-                if d <= radius + r_cut {
-                    Some((
-                        i,
-                        if r_cut.is_finite() {
-                            r_cut * r_cut
-                        } else {
-                            f64::INFINITY
-                        },
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        active(integrals, positions[a], local_sphere(species, sigma).0)
+    };
+    let compute_piece = |a: usize,
+                         nodes: &SphereNodes,
+                         piece: usize|
+     -> Result<[DMatrix<f64>; 3]> {
+        let species = &setup.species[setup.atoms[a]];
+        let active = active_of(a);
         let na = active.len();
         let mut pairs = [(); 3].map(|_| DMatrix::<f64>::zeros(na, na));
         let mut values = vec![0.; na * LOCAL_BLOCK];
@@ -226,65 +196,72 @@ pub(super) fn local_pairs(
                     pair.gemm(1., &gradient, &phi.transpose(), 1.);
                 }
             };
-        sphere_panels(
-            radius,
-            &edges,
-            LOCAL[0],
-            LOCAL[1],
-            LOCAL[2],
-            |offset, r, weight| {
-                let g_r = species.local(r) - long_range(species.charge, sigma, r);
-                if g_r.abs() < 1e-15 {
-                    return Ok(());
-                }
-                let g = weight * g_r;
-                let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
-                for (t, &(i, support2)) in active.iter().enumerate() {
-                    let orbital = &integrals.basis.orbitals[i];
-                    let r2 = (point[0] - orbital.center[0]).powi(2)
-                        + (point[1] - orbital.center[1]).powi(2)
-                        + (point[2] - orbital.center[2]).powi(2);
-                    let slot = held * na + t;
-                    if r2 <= support2 {
-                        values[slot] = orbital.evaluate(point);
-                        let gradient = orbital.gradient(point);
-                        for axis in 0..3 {
-                            slopes[axis][slot] = 2. * g * gradient[axis];
-                        }
-                    } else {
-                        values[slot] = 0.;
-                        for slope in &mut slopes {
-                            slope[slot] = 0.;
-                        }
+        // `g(r)` is radial: formed once per radius, not once per direction.
+        let mut radial = (f64::NAN, 0.);
+        nodes.visit(piece, |offset, r, weight| {
+            if r != radial.0 {
+                radial = (r, species.local(r) - long_range(species.charge, sigma, r));
+            }
+            let g_r = radial.1;
+            if g_r.abs() < 1e-15 {
+                return Ok(());
+            }
+            let g = weight * g_r;
+            let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+            for (t, &(i, support2)) in active.iter().enumerate() {
+                let orbital = &integrals.basis.orbitals[i];
+                let r2 = (point[0] - orbital.center[0]).powi(2)
+                    + (point[1] - orbital.center[1]).powi(2)
+                    + (point[2] - orbital.center[2]).powi(2);
+                let slot = held * na + t;
+                if r2 <= support2 {
+                    values[slot] = orbital.evaluate(point);
+                    let gradient = orbital.gradient(point);
+                    for axis in 0..3 {
+                        slopes[axis][slot] = 2. * g * gradient[axis];
+                    }
+                } else {
+                    values[slot] = 0.;
+                    for slope in &mut slopes {
+                        slope[slot] = 0.;
                     }
                 }
-                held += 1;
-                if held == LOCAL_BLOCK {
-                    flush(held, &values, &slopes, &mut pairs);
-                    held = 0;
-                }
-                Ok(())
-            },
-        )?;
+            }
+            held += 1;
+            if held == LOCAL_BLOCK {
+                flush(held, &values, &slopes, &mut pairs);
+                held = 0;
+            }
+            Ok(())
+        })?;
         flush(held, &values, &slopes, &mut pairs);
-        Ok(LocalPairs {
-            orbitals: active.iter().map(|&(i, _)| i).collect(),
-            pairs,
-        })
+        Ok(pairs)
     };
 
-    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
-    if workers <= 1 {
-        return (0..n_atoms).map(compute_atom).collect();
-    }
-    integrals.context.run(|| {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..n_atoms)
-                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(a)))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let mut out: Vec<LocalPairs> = (0..n_atoms)
+        .map(|a| {
+            let na = active_of(a).len();
+            LocalPairs {
+                orbitals: active_of(a).iter().map(|&(i, _)| i).collect(),
+                pairs: [(); 3].map(|_| DMatrix::<f64>::zeros(na, na)),
+            }
         })
-    })
+        .collect();
+    sphere_pieces(
+        &integrals.context,
+        n_atoms,
+        LOCAL,
+        0, // the pieces reserve nothing from the budget
+        |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
+        compute_piece,
+        |a, part| {
+            for (total, piece) in out[a].pairs.iter_mut().zip(part) {
+                *total += piece;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 /// The force of [`local_force`] for the density matrix `density` (`sum_o weight_o a_o a_o^T`), from

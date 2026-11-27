@@ -132,11 +132,13 @@ pub fn short_range_cross(
         .zip(&potential)
         .map(|(w, v)| w * v)
         .collect();
+    // A plain bra over the ket's own set is the same Bloch sums twice: form them once.
+    let same = bra_axis.is_none() && std::ptr::eq(bra, ket);
     let gram = weighted_cross(
         ctx,
         bra,
         bra_axis,
-        Some(ket),
+        (!same).then_some(ket),
         lattice,
         kpoints,
         &rule,
