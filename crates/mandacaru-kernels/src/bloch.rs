@@ -959,7 +959,9 @@ pub unsafe fn bloch_project(
                 .map(|w| crate::runtime::spawn(s, move || task(w)))
                 .collect();
             for handle in handles {
-                handle.join().expect("a bloch_project worker panicked");
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
             }
         });
     }

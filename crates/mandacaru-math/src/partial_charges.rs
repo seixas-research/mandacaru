@@ -728,18 +728,29 @@ fn refine_density_cubic_spline(
 /// Partition real-space electron density `density` on `grid` among atoms at `positions`
 /// using `"bader"`, `"hirshfeld"`, or `"voronoi"`, adding per-atom PAW `augmentation`.
 /// When `interpolate` is `true`, refines the grid density via separable 3D cubic splines first.
-#[allow(clippy::too_many_arguments)]
+/// Atomic positions, valence charges, PAW augmentation charges, and optional proatomic profiles.
+#[derive(Clone, Copy)]
+pub struct AtomicChargeInputs<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub valence_charges: &'a [f64],
+    pub augmentation: &'a [f64],
+    pub proatomic: Option<&'a [ProatomicRadial]>,
+}
+
 pub fn compute_partial_charges(
     ctx: &Context,
     method: &str,
     grid: &SpatialGrid,
     density: &[f64],
-    positions: &[[f64; 3]],
-    valence_charges: &[f64],
-    augmentation: &[f64],
-    proatomic: Option<&[ProatomicRadial]>,
+    atoms: AtomicChargeInputs<'_>,
     interpolate: bool,
 ) -> Result<PartialCharges> {
+    let AtomicChargeInputs {
+        positions,
+        valence_charges,
+        augmentation,
+        proatomic,
+    } = atoms;
     let method_lc = method.to_ascii_lowercase();
     if !matches!(method_lc.as_str(), "bader" | "hirshfeld" | "voronoi") {
         return Err(invalid(format!(

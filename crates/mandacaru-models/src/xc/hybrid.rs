@@ -1,0 +1,431 @@
+use super::*;
+
+/// Where the hole model's slope has its kink in one spin channel of density `n`: the gradient
+/// contraction `s = |grad n|^2` at which the reduced gradient [`hole_parameters`] starts from,
+/// `t = sigma / (4 kf^2 rho^2)` (`rho = 2 n`, `sigma = 4 s`, `kf^3 = 3 pi^2 rho`), reaches 1 and is
+/// bent. `t` is linear in `s`, so the kink is the curve `s* = kf^2 rho^2 = (3 pi^2 rho)^(2/3)
+/// rho^2`, a power `8/3` of `n`, and the function returns `[s*, ds*/dn, d2s*/dn2]` (the point
+/// function's channel is above its kink for `s > s*`). `None` where the channel takes no part in
+/// the model (`rho` at or below the floor of 2e-12).
+pub fn hole_kink_gradient(n: f64) -> Option<[f64; 3]> {
+    let rho = 2. * n;
+    if rho <= 2e-12 {
+        return None;
+    }
+    let kink = (3. * PI * PI * rho).powf(2. / 3.) * rho * rho;
+    Some([
+        kink,
+        8. / 3. * kink / n,
+        8. / 3. * (8. / 3. - 1.) * kink / (n * n),
+    ])
+}
+
+/// The hole model's reduced-gradient parameters. Above `t = s^2 = 1` the reduced gradient is bent
+/// by a softplus cap; the bend meets `t` with a slope jump of about 5e-4, so the functional is not
+/// smooth there. The kernel at such a point is the one-sided derivative of its branch, and a finite
+/// difference of the HSE06 potential needs steps that keep tail points on one side (steps of 1e-5
+/// relative; 1e-3 can miss by tens of percent at a crossing point). Kept by the owner (TDDFT_PLAN
+/// Q17, 2026-11-12): smoothing it would move every frozen HSE06 number.
+fn hole_parameters<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> (Jet<S>, Jet<S>, Jet<S>, Jet<S>) {
+    let kf = (3. * PI * PI * rho).pow(1. / 3.);
+    let mut t = sigma / (4. * kf * kf * rho * rho);
+    if t.re() > 1. {
+        let s = t.pow(0.5);
+        let x = 8.572844 - s;
+        let softplus = if x.re() > 0. {
+            x + (-x).exp().ln1p()
+        } else {
+            x.exp().ln1p()
+        };
+        let bent = 8.572844 - softplus + (1. - 8.572844f64).exp().ln_1p();
+        t = bent * bent;
+    }
+    let t2 = t * t;
+    let h = t * (0.00979681 + 0.0410834 * t)
+        / (1. + 0.187440 * t2 + 0.00120824 * t.pow(2.5) + 0.0347188 * t * t2);
+    let hs = t * h;
+    let f = 6.4753871 * h + 0.47965830;
+    let eg = if t.re() <= 0.08 * 0.08 {
+        -0.02628417880 - 0.07117647788 * t + 0.08534541323 * t2
+    } else {
+        let p = 0.57786348 + hs;
+        let x = (9. / (4. * 1.0161144) * hs).pow(0.5);
+        let scaled_erfc = positive_erfcx(x);
+        let bracket = 0.75 * PI
+            + PI.sqrt()
+                * (15. * -0.051955731
+                    + 6. * -0.077215461 * (f * t + 1.) * p
+                    + 4. * -0.37170836 * p * p
+                    + 8. * 1.0161144 * p.pow(3.))
+                / (16. * p.pow(3.5))
+            - 0.75 * PI * 1.0161144f64.sqrt() * scaled_erfc;
+        -16. / 15. * bracket * p.pow(3.5) / (PI.sqrt() * t)
+    };
+    (t, hs, f, eg)
+}
+fn positive_erfcx<S: Scalar>(x: Jet<S>) -> Jet<S> {
+    if x.re() < 8. {
+        let value = x.v.erfcx();
+        x.unary(
+            value,
+            S::constant(2.) * x.v * value - S::constant(2. / PI.sqrt()),
+        )
+    } else {
+        let mut fraction = x;
+        for i in (1..=64).rev() {
+            fraction = x + (0.5 * i as f64) / fraction;
+        }
+        1. / (PI.sqrt() * fraction)
+    }
+}
+fn e1_plus_log<S: Scalar>(x: Jet<S>) -> Jet<S> {
+    const EULER: f64 = 0.577_215_664_901_532_9;
+    if x.re() == 0. {
+        return Jet::c(-EULER);
+    }
+    if x.re() < 3. {
+        let mut term = x;
+        let mut sum = x;
+        for k in 2..=40 {
+            term = -term * x / k as f64;
+            sum = sum + term / k as f64;
+        }
+        x.exp() * (sum - EULER) - x.expm1() * x.ln()
+    } else {
+        let mut f = x + 81.;
+        for k in (1..=40).rev() {
+            f = x + (2 * k - 1) as f64 - (k * k) as f64 / f;
+        }
+        1. / f + x.ln()
+    }
+}
+fn hole_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, omega: f64) -> Result<Jet<S>> {
+    let (t, hs, f, eg) = hole_parameters(rho, sigma);
+    let p = 0.57786348 + hs;
+    let enhancement = if omega == 0. {
+        let c = 9. / (4. * 1.0161144);
+        let long = 0.5 * 1.0161144 * (e1_plus_log(c * hs) - c.ln() - p.ln());
+        let gaussian = -4. / 9.
+            * (-0.37170836 * p * p - 0.077215461 * p * (1. + f * t) + 2. * (-0.051955731 + eg * t))
+            / p.pow(3.);
+        -8. / 9. * long + gaussian
+    } else {
+        let nu = omega / (3. * PI * PI * rho).pow(1. / 3.);
+        let integrand = |y: f64| {
+            let y2 = y * y;
+            let c = 9. / (4. * 1.0161144);
+            let bracket = -y2 / (c + y2) - (-0.57786348 * y2).exp_m1();
+            let long = -1.0161144 / y * (-hs * y2).exp() * bracket;
+            let gaussian = y
+                * (-p * y2).exp()
+                * (-0.37170836 - 0.077215461 * (1. + f * t) * y2
+                    + (-0.051955731 + eg * t) * y2 * y2);
+            (long + gaussian) * (nu * y).erfc()
+        };
+        let maximum = 8.5 / nu.re();
+        if !maximum.is_finite() {
+            return Err(invalid("screened exchange integration range overflows"));
+        }
+        let mut low = 0.;
+        let mut high = maximum.min(1.);
+        let mut sum = Jet::c(0.);
+        let mut budget = 16384;
+        while low < maximum {
+            sum = sum + integrate_hole(&integrand, low, high, 0, &mut budget)?;
+            low = high;
+            high = (2. * high).min(maximum);
+        }
+        -8. / 9. * sum
+    };
+    Ok(-0.75 * (3. / PI).cbrt() * rho.pow(4. / 3.) * enhancement)
+}
+fn gauss_nodes<const N: usize>() -> [(f64, f64); N] {
+    std::array::from_fn(|i| {
+        let mut z = (PI * (i as f64 + 0.75) / (N as f64 + 0.5)).cos();
+        let mut derivative = 0.;
+        for _ in 0..64 {
+            let (mut a, mut b) = (1., z);
+            for k in 2..=N {
+                let p = ((2 * k - 1) as f64 * z * b - (k - 1) as f64 * a) / k as f64;
+                a = b;
+                b = p;
+            }
+            derivative = N as f64 * (z * b - a) / (z * z - 1.);
+            let next = z - b / derivative;
+            if (next - z).abs() < 2e-16 {
+                z = next;
+                break;
+            }
+            z = next;
+        }
+        (z, 2. / ((1. - z * z) * derivative * derivative))
+    })
+}
+fn integrate_hole<S: Scalar>(
+    f: &impl Fn(f64) -> Jet<S>,
+    lo: f64,
+    hi: f64,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Jet<S>> {
+    static LOW: std::sync::OnceLock<[(f64, f64); 16]> = std::sync::OnceLock::new();
+    static HIGH: std::sync::OnceLock<[(f64, f64); 32]> = std::sync::OnceLock::new();
+    if *budget == 0 {
+        return Err(invalid("screened exchange quadrature budget exhausted"));
+    }
+    *budget -= 1;
+    let mid = 0.5 * (lo + hi);
+    let half = 0.5 * (hi - lo);
+    let eval = |nodes: &[(f64, f64)]| {
+        nodes.iter().fold(Jet::c(0.), |sum, &(x, w)| {
+            sum + w * half * f(mid + half * x)
+        })
+    };
+    let coarse = eval(LOW.get_or_init(gauss_nodes::<16>));
+    let fine = eval(HIGH.get_or_init(gauss_nodes::<32>));
+    // The refinement reads the values and first slopes only, so every scalar type takes the
+    // same panels as the potential.
+    let good = std::iter::once((coarse.v.re(), fine.v.re()))
+        .chain(
+            coarse
+                .d
+                .iter()
+                .map(|d| d.re())
+                .zip(fine.d.iter().map(|d| d.re())),
+        )
+        .all(|(a, b)| (a - b).abs() <= 1e-12 + 1e-10 * b.abs());
+    if good {
+        return Ok(fine);
+    }
+    if depth >= 16 {
+        return Err(invalid("screened exchange quadrature did not converge"));
+    }
+    Ok(integrate_hole(f, lo, mid, depth + 1, budget)?
+        + integrate_hole(f, mid, hi, depth + 1, budget)?)
+}
+pub(super) fn hse_partials(values: [f64; 7], relativistic: bool) -> Result<(f64, [f64; 7])> {
+    hybrid_partials(
+        values,
+        relativistic,
+        crate::HSE06_OMEGA,
+        crate::HSE06_EXACT_FRACTION,
+    )
+}
+pub(super) fn hybrid_partials(
+    values: [f64; 7],
+    relativistic: bool,
+    omega: f64,
+    fraction: f64,
+) -> Result<(f64, [f64; 7])> {
+    if [0, 1, 2, 4].iter().any(|&i| values[i] < 0.) {
+        return Err(invalid(
+            "hse06 needs nonnegative spin densities and diagonal gradients",
+        ));
+    }
+    check_semilocal(std::array::from_fn(|i| values[i]))?;
+    let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
+    let result = hybrid_eval(variables, relativistic, omega, fraction)?;
+    if !result.v.is_finite() || result.d.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("nonfinite screened hybrid evaluation"));
+    }
+    Ok((result.v, result.d))
+}
+/// The screened hybrid's semilocal energy per volume of `(up, down, uu, ud, dd)`: PBE with its
+/// exchange replaced by the hole model, less `fraction` of the hole model's short-range part
+/// (the part exact exchange takes), in any [`Scalar`].
+pub(super) fn hybrid_eval<S: Scalar>(
+    variables: [Jet<S>; 5],
+    relativistic: bool,
+    omega: f64,
+    fraction: f64,
+) -> Result<Jet<S>> {
+    let mut result = semilocal(Semilocal::Pbe, variables, relativistic);
+    for (rho, sigma) in [
+        (2. * variables[0], 4. * variables[2]),
+        (2. * variables[1], 4. * variables[4]),
+    ] {
+        if rho.re() <= 2e-12 {
+            continue;
+        }
+        let kf = (3. * PI * PI * rho).pow(1. / 3.);
+        let s2 = sigma / (4. * kf * kf * rho * rho);
+        let beta = 0.06672455060314922;
+        let pbe = -0.75
+            * (3. / PI).cbrt()
+            * rho.pow(4. / 3.)
+            * (1. + 0.804 - 0.804 / (1. + (beta * PI * PI / 3.) * s2 / 0.804));
+        result = result + 0.5 * (hole_exchange(rho, sigma, 0.)? - pbe);
+        if fraction != 0. {
+            result = result - 0.5 * fraction * hole_exchange(rho, sigma, omega)?;
+        }
+    }
+    Ok(result)
+}
+/// The full or short-range unpolarized exchange hole and its second derivatives: input
+/// `(rho, sigma)` pairs, output per pair `(e, e_rho, e_sigma, e_rho_rho, e_rho_sigma,
+/// e_sigma_sigma)`, zero at `rho <= 1e-12` as in [`exchange_hole_batch`] (forward over forward,
+/// the same expression and quadrature panels).
+pub fn exchange_hole_hessian_batch(
+    ctx: &Context,
+    values: &[f64],
+    omega: f64,
+) -> Result<Buffer<f64>> {
+    ctx.run(|| {
+        if !omega.is_finite()
+            || omega < 0.
+            || values.len() % 2 != 0
+            || values.iter().any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err(invalid(
+                "exchange hole requires nonnegative finite density, sigma and screening",
+            ));
+        }
+        let mut out = ctx.allocate::<f64>(product(&[values.len() / 2, 6])?)?;
+        for (x, y) in values
+            .chunks_exact(2)
+            .zip(out.as_mut_slice().chunks_exact_mut(6))
+        {
+            if x[0] > 1e-12 {
+                let rho = Jet::variable(Jet::<f64>::variable(x[0], 0), 0);
+                let sigma = Jet::variable(Jet::<f64>::variable(x[1], 1), 1);
+                let e = hole_exchange(rho, sigma, omega)?;
+                y.copy_from_slice(&[
+                    e.v.v,
+                    e.d[0].v,
+                    e.d[1].v,
+                    e.d[0].d[0],
+                    0.5 * (e.d[0].d[1] + e.d[1].d[0]),
+                    e.d[1].d[1],
+                ]);
+                if y.iter().any(|v| !v.is_finite()) {
+                    return Err(invalid("nonfinite exchange hole kernel"));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+/// The partials `(e_rho, e_sigma)` of the full or short-range unpolarized exchange hole along the
+/// curve `(rho(t), sigma(t))` (each `[c0, c1, c2]`, the coefficients of `1, t, t^2`), as the same
+/// coefficients: their `t^2` terms are half the third derivative of the hole energy contracted
+/// twice with the curve (the spheres' polarization in the excited-state gradient). Zero at
+/// `rho <= 1e-12`, as in [`exchange_hole_batch`]; the same expression and quadrature panels.
+pub fn exchange_hole_curve(
+    rho: [f64; 3],
+    sigma: [f64; 3],
+    omega: f64,
+) -> Result<([f64; 3], [f64; 3])> {
+    if !omega.is_finite() || omega < 0. || rho.iter().chain(&sigma).any(|v| !v.is_finite()) {
+        return Err(invalid(
+            "exchange hole requires a finite curve and screening",
+        ));
+    }
+    if rho[0] <= 1e-12 {
+        return Ok(([0.; 3], [0.; 3]));
+    }
+    let e = hole_exchange(
+        Jet::variable(Taylor2::new(rho), 0),
+        Jet::variable(Taylor2::new(sigma), 1),
+        omega,
+    )?;
+    let (a, b) = (e.d[0].c, e.d[1].c);
+    if a.iter().chain(&b).any(|v| !v.is_finite()) {
+        return Err(invalid("nonfinite exchange hole curve"));
+    }
+    Ok((a, b))
+}
+/// Full or short-range unpolarized exchange hole: input (rho,sigma),
+/// output (energy density, d/drho, d/dsigma).
+pub fn exchange_hole_batch(ctx: &Context, values: &[f64], omega: f64) -> Result<Buffer<f64>> {
+    ctx.run(|| {
+        if !omega.is_finite()
+            || omega < 0.
+            || values.len() % 2 != 0
+            || values.iter().any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err(invalid(
+                "exchange hole requires nonnegative finite density, sigma and screening",
+            ));
+        }
+        let mut out = ctx.allocate::<f64>(product(&[values.len() / 2, 3])?)?;
+        for (x, y) in values
+            .chunks_exact(2)
+            .zip(out.as_mut_slice().chunks_exact_mut(3))
+        {
+            if x[0] > 1e-12 {
+                let result = hole_exchange(Jet::variable(x[0], 0), Jet::variable(x[1], 1), omega)?;
+                y.copy_from_slice(&[result.v, result.d[0], result.d[1]]);
+                if y.iter().any(|v| !v.is_finite()) {
+                    return Err(invalid("nonfinite exchange hole result"));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+/// Hybrid semilocal intermediate with explicit range and exact-exchange fraction.
+pub fn hybrid_batch(
+    ctx: &Context,
+    values: &[f64],
+    omega: f64,
+    fraction: f64,
+) -> Result<Buffer<f64>> {
+    ctx.run(|| {
+        if !omega.is_finite()
+            || omega < 0.
+            || !fraction.is_finite()
+            || !(0. ..=1.).contains(&fraction)
+            || values.len() % 7 != 0
+            || values.iter().any(|v| !v.is_finite())
+        {
+            return Err(invalid(
+                "invalid hybrid fields, screening or exact-exchange fraction",
+            ));
+        }
+        let mut out = ctx.allocate::<f64>(product(&[values.len() / 7, 8])?)?;
+        for (x, y) in values
+            .chunks_exact(7)
+            .zip(out.as_mut_slice().chunks_exact_mut(8))
+        {
+            let (f, d) = hybrid_partials(
+                [x[0], x[1], x[2], x[3], x[4], x[5], x[6]],
+                false,
+                omega,
+                fraction,
+            )?;
+            y[0] = f;
+            y[1..].copy_from_slice(&d);
+        }
+        Ok(out)
+    })
+}
+pub fn point_batch(
+    ctx: &Context,
+    kind: Semilocal,
+    values: &[f64],
+    relativistic: bool,
+) -> Result<Buffer<f64>> {
+    ctx.run(|| {
+        if values.len() % 7 != 0 {
+            return Err(invalid(
+                "point XC input must contain seven variables per row",
+            ));
+        }
+        let mut out = ctx.allocate::<f64>(product(&[values.len() / 7, 8])?)?;
+        for (input, output) in values
+            .chunks_exact(7)
+            .zip(out.as_mut_slice().chunks_exact_mut(8))
+        {
+            let (energy, partials) = point_partials(
+                kind,
+                [
+                    input[0], input[1], input[2], input[3], input[4], input[5], input[6],
+                ],
+                relativistic,
+            )?;
+            output[0] = energy;
+            output[1..].copy_from_slice(&partials);
+        }
+        Ok(out)
+    })
+}

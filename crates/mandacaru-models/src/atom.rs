@@ -412,11 +412,22 @@ pub fn solve_model(
 
     if dirac {
         for (index, &(nn, l, _)) in occupations.iter().enumerate() {
-            let find = |kappa: i32| {
-                occupations_j
+            let mut j_indices = Vec::new();
+            for k in relativity::kappa_values(l) {
+                let pos = occupations_j
                     .iter()
-                    .position(|s| (s.0, s.1, s.2) == (nn, l, kappa))
-                    .unwrap()
+                    .position(|s| (s.0, s.1, s.2) == (nn, l, k))
+                    .ok_or_else(|| {
+                        mandacaru_math::Error::Invalid("missing Dirac spin-orbit channel".into())
+                    })?;
+                j_indices.push((k, pos));
+            }
+            let find = |kappa: i32| {
+                j_indices
+                    .iter()
+                    .find(|&&(k, _)| k == kappa)
+                    .map(|&(_, pos)| pos)
+                    .unwrap_or(0)
             };
             eigenvalues[index] = relativity::j_average(l, |k| eigenvalues_j[find(k)]);
             let total = relativity::kappa_values(l)

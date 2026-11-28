@@ -22,6 +22,9 @@ use super::invalid;
 use mandacaru_math::{finite, product, Result};
 use nalgebra::{Matrix3, Vector3};
 
+/// Total DOS, integrated DOS, and optional projected DOS on the energy axis.
+pub type SpinSummedDos = (Vec<f64>, Vec<f64>, Option<Vec<f64>>);
+
 /// A Gamma-centered k mesh split into tetrahedra.
 #[derive(Clone, Debug)]
 pub struct TetrahedronMesh {
@@ -68,7 +71,7 @@ impl TetrahedronMesh {
         let start = *starts
             .iter()
             .min_by(|a, b| length(a).total_cmp(&length(b)))
-            .expect("four diagonals");
+            .unwrap_or(&starts[0]);
         let direction = start.map(|s| 1 - 2 * s);
         let permutations = [
             [0, 1, 2],
@@ -213,7 +216,6 @@ impl TetrahedronMesh {
     /// order (they must be the whole mesh); `projections`, with its channel count, is
     /// `(spins, kpoints, bands, channels)`. Returns the density, the integrated density and, with
     /// projections, the projected density `(axis, channels)`.
-    #[allow(clippy::type_complexity)]
     pub fn spin_summed(
         &self,
         kpoints: &[[f64; 3]],
@@ -223,7 +225,7 @@ impl TetrahedronMesh {
         projections: Option<(&[f64], usize)>,
         degeneracy: f64,
         axis: &[f64],
-    ) -> Result<(Vec<f64>, Vec<f64>, Option<Vec<f64>>)> {
+    ) -> Result<SpinSummedDos> {
         if !degeneracy.is_finite() || degeneracy <= 0. {
             return Err(invalid("degeneracy must be positive and finite"));
         }

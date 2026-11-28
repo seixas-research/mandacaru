@@ -268,13 +268,13 @@ impl QuantumProblem {
             A => evolution::importances_from_row::<A>(
                 &self.context,
                 basis,
-                &self.hamiltonian,
-                self.dense.as_ref().map(|d| d.as_slice()),
-                self.sparse.as_ref(),
-                &ops,
-                parameters,
-                start_row,
-                sparse_kernels,
+                evolution::HamiltonianRef {
+                    h: &self.hamiltonian,
+                    dense: self.dense.as_ref().map(|d| d.as_slice()),
+                    sparse: self.sparse.as_ref(),
+                },
+                (&ops, parameters),
+                (start_row, sparse_kernels),
             )
         )
     }

@@ -61,10 +61,10 @@ impl PulayMixer {
     }
 
     fn restart(&mut self) {
-        let input = self.inputs.pop().unwrap();
-        let residual = self.residuals.pop().unwrap();
-        self.inputs = vec![input];
-        self.residuals = vec![residual];
+        if let (Some(input), Some(residual)) = (self.inputs.pop(), self.residuals.pop()) {
+            self.inputs = vec![input];
+            self.residuals = vec![residual];
+        }
     }
 
     /// The next input density from the current input and the density it produced.

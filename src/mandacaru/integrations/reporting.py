@@ -83,17 +83,7 @@ def write_hubbard_response(driver, resp):
     targets = _targets(driver)
     if not targets:
         return
-    unit = resp.energy_unit
-    fields = {
-        "shells": resp.shells, "channels": resp.channels,
-        "self_consistent": resp.self_consistent,
-        f"alphas_{unit}": ", ".join(f"{a:.6f}" for a in resp.alphas),
-        f"u_charge_diag_{unit}": ", ".join(f"{float(resp.u_charge[i, i]):.6f}" for i in range(resp.shells)),
-        "nonlinearity": resp.nonlinearity, "asymmetry": f"{resp.asymmetry:.3e}",
-        "condition": f"{resp.condition:.3e}", "floor": f"{resp.floor:.3e}",
-    }
-    if resp.j_response is not None:
-        fields[f"j_response_{unit}"] = ", ".join(f"{j:.6f}" for j in resp.j_response)
+    fields = _native.run_log_hubbard_response(resp)
     for target in targets:
         append_block(target, "[HUBBARD RESPONSE]", fields)
 

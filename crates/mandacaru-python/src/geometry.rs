@@ -150,14 +150,12 @@ impl PySpatialGrid {
         if step_bohr.shape() != [3, 3] {
             return Err(PyValueError::new_err("step must have shape (3,3)"));
         }
+        let step: [f64; 9] = step_bohr
+            .as_slice()?
+            .try_into()
+            .map_err(|_| PyValueError::new_err("step must have shape (3,3)"))?;
         Ok(Self {
-            inner: SpatialGrid::new(
-                shape,
-                origin_bohr,
-                step_bohr.as_slice()?.try_into().unwrap(),
-                periodic,
-            )
-            .map_err(error)?,
+            inner: SpatialGrid::new(shape, origin_bohr, step, periodic).map_err(error)?,
         })
     }
     #[staticmethod]
@@ -326,7 +324,10 @@ impl PySpatialGrid {
                     arr.shape()
                 )));
             }
-            let sl: [f64; 9] = arr.as_slice()?.try_into().expect("a (3, 3) tensor");
+            let sl: [f64; 9] = arr
+                .as_slice()?
+                .try_into()
+                .map_err(|_| PyValueError::new_err("cell must be a (3, 3) tensor"))?;
             grid::cell_center(&sl).to_vec()
         } else if let Ok(v) = center.extract::<Vec<f64>>() {
             v
@@ -507,7 +508,7 @@ impl PySpatialGrid {
         };
 
         Ok(Self {
-            inner: grid::grid_from_spec(
+            inner: grid::grid_from_spec(grid::GridSpec {
                 center_bohr,
                 h_axes,
                 h_scalar,
@@ -516,7 +517,7 @@ impl PySpatialGrid {
                 periodic,
                 skew,
                 divisors,
-            )
+            })
             .map_err(error)?,
         })
     }
@@ -528,7 +529,10 @@ pub fn grid_step_max_norm(step: PyReadonlyArray2<'_, f64>) -> PyResult<f64> {
     if step.shape() != [3, 3] {
         return Err(PyValueError::new_err("step must have shape (3,3)"));
     }
-    let s: [f64; 9] = step.as_slice()?.try_into().expect("a (3, 3) tensor");
+    let s: [f64; 9] = step
+        .as_slice()?
+        .try_into()
+        .map_err(|_| PyValueError::new_err("step must have shape (3,3)"))?;
     Ok(grid::step_max_norm(&s))
 }
 
@@ -598,30 +602,9 @@ fn repeat_cell<'py>(
     ))
 }
 
-/// For each atom, the vectors to its neighbors closer than `cutoff`, periodic images included
-/// (`geometry::neighbor_vectors`), as an `(m, 3)` array per atom.
-#[pyfunction]
-fn neighbor_vectors<'py>(
-    py: Python<'py>,
-    cell: PyReadonlyArray2<'py, f64>,
-    pbc: [bool; 3],
-    positions: PyReadonlyArray2<'py, f64>,
-    cutoff: f64,
-) -> PyResult<Vec<Array<'py, f64>>> {
-    let (cell, positions) = (rows(&cell)?, points(&positions)?);
-    let found = py
-        .detach(|| mandacaru_math::geometry::neighbor_vectors(&cell, pbc, &positions, cutoff))
-        .map_err(error)?;
-    found
-        .into_iter()
-        .map(|v| array(py, &[v.len(), 3], v.concat()))
-        .collect()
-}
-
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fractional_coordinates, m)?)?;
     m.add_function(wrap_pyfunction!(repeat_cell, m)?)?;
-    m.add_function(wrap_pyfunction!(neighbor_vectors, m)?)?;
     m.add_function(wrap_pyfunction!(grid_step_max_norm, m)?)?;
     Ok(())
 }

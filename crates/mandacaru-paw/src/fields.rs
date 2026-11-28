@@ -94,7 +94,10 @@ pub fn place_with_support(
     centers: &[[f64; 3]],
     support: f64,
 ) -> Result<Buffer<f64>> {
-    if !support.is_finite() || support < 0. || support > *radial.knots.as_slice().last().unwrap() {
+    let Some(&max_knot) = radial.knots.as_slice().last() else {
+        return Err(invalid("radial field table is empty"));
+    };
+    if !support.is_finite() || support < 0. || support > max_knot {
         return Err(invalid("radial field support is outside its table"));
     }
     place_by_support(ctx, grid, radial, centers, Some(support), &|distance, _| {

@@ -227,14 +227,15 @@ pub(super) fn relax(
             let p_bar = open_shell_mp2_lagrangian(
                 &factors,
                 &eri,
-                &v,
-                &h,
-                nocc,
-                &d_bar,
-                &r_full,
-                occupations,
-                &keep,
-                rotation.correlation_energy,
+                (&v, &h),
+                Mp2State {
+                    nocc,
+                    d_bar: &d_bar,
+                    rotation: &r_full,
+                    occupations,
+                    keep: &keep,
+                    correlation_energy: rotation.correlation_energy,
+                },
                 &mut bar,
             )?;
             // The generalized Fock of the symmetrized density: F_rp = sum_k lambda_k (J(x_k) x_k)_rp.
@@ -645,20 +646,30 @@ fn open_shell_mp2(
 /// `tbar = (dL/dt) / D` then give the Fock-block and integral coefficients, carried back to V.
 /// The selector's density and correlation energy are rebuilt here and must match (the natural
 /// orbitals diagonalize the virtual block to 1e-11, the energy to 1e-9 relative), or it refuses.
-#[allow(clippy::too_many_arguments)]
+struct Mp2State<'a> {
+    nocc: [usize; 2],
+    d_bar: &'a DMatrix<f64>,
+    rotation: &'a DMatrix<f64>,
+    occupations: &'a [f64],
+    keep: &'a [usize],
+    correlation_energy: f64,
+}
+
 fn open_shell_mp2_lagrangian(
     factors: &Factors<'_>,
     eri: &crate::integrals::Eri,
-    v_frame: &DMatrix<f64>,
-    h: &DMatrix<f64>,
-    nocc: [usize; 2],
-    d_bar: &DMatrix<f64>,
-    rotation: &DMatrix<f64>,
-    occupations: &[f64],
-    keep: &[usize],
-    correlation_energy: f64,
+    (v_frame, h): (&DMatrix<f64>, &DMatrix<f64>),
+    state: Mp2State<'_>,
     forms: &mut FormSet,
 ) -> Result<DMatrix<f64>> {
+    let Mp2State {
+        nocc,
+        d_bar,
+        rotation,
+        occupations,
+        keep,
+        correlation_energy,
+    } = state;
     let m = factors.m();
     let high = nocc[0].max(nocc[1]);
     let OpenShellMp2 {

@@ -1,5 +1,6 @@
 //! Crystallographic catalog of all 230 standard space groups.
-pub mod hexagonal_cubic;
+pub mod cubic;
+pub mod hexagonal;
 pub mod orthorhombic;
 pub mod tetragonal;
 pub mod triclinic_monoclinic;
@@ -32,8 +33,10 @@ pub fn lookup(number: usize) -> Option<&'static GroupEntry> {
         Some(&tetragonal::GROUPS[number - 75])
     } else if number <= 167 {
         Some(&trigonal::GROUPS[number - 143])
+    } else if number <= 194 {
+        Some(&hexagonal::GROUPS[number - 168])
     } else {
-        Some(&hexagonal_cubic::GROUPS[number - 168])
+        Some(&cubic::GROUPS[number - 195])
     }
 }
 
@@ -44,7 +47,8 @@ pub fn iter_groups() -> impl Iterator<Item = &'static GroupEntry> {
         .chain(orthorhombic::GROUPS.iter())
         .chain(tetragonal::GROUPS.iter())
         .chain(trigonal::GROUPS.iter())
-        .chain(hexagonal_cubic::GROUPS.iter())
+        .chain(hexagonal::GROUPS.iter())
+        .chain(cubic::GROUPS.iter())
 }
 
 /// Centering vectors for each centering type in units of 1/24.

@@ -519,10 +519,12 @@ pub fn partial_charges(
         method,
         grid,
         density.as_slice(),
-        positions,
-        &valence_charges,
-        &augmentation,
-        proatomic.as_deref(),
+        mandacaru_math::partial_charges::AtomicChargeInputs {
+            positions,
+            valence_charges: &valence_charges,
+            augmentation: &augmentation,
+            proatomic: proatomic.as_deref(),
+        },
         interpolate,
     )
 }

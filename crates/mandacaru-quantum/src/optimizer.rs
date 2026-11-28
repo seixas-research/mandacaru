@@ -241,17 +241,20 @@ impl<'p> Pending<'p> {
     }
     fn gradient(&mut self) -> Result<&[f64]> {
         if self.gradient.is_none() {
-            let probe = self
-                .probe
-                .take()
-                .expect("a pending probe holds its gradient");
+            let probe = self.probe.take().ok_or_else(|| {
+                Error::Invalid("optimizer probe has already been consumed".into())
+            })?;
             self.gradient = Some(probe.checked_gradient(self.n)?);
         }
-        Ok(self.gradient.as_deref().expect("just computed"))
+        self.gradient
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("optimizer gradient was not computed".into()))
     }
     fn into_gradient(mut self) -> Result<Vec<f64>> {
         self.gradient()?;
-        Ok(self.gradient.take().expect("just computed"))
+        self.gradient
+            .take()
+            .ok_or_else(|| Error::Invalid("optimizer gradient was not computed".into()))
     }
 }
 /// Like [`minimize`], but an objective that fails with

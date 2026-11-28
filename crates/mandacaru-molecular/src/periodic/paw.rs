@@ -616,15 +616,17 @@ pub fn two_body_energies(
 /// `d<phi_p|S|phi_q>/dtau_axis` of the functions of `frame` for the motion of the primitive
 /// atom `atom` (three `r x r` matrices, from the derivative functions' pair densities), the same
 /// from their `G = 0` charge, and the gap of the sampled Bloch sums: the gate of the derivative
+/// Metric and charge gradients along Cartesian axes plus sample count.
+pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
+
 /// functions against the overlap's own derivative.
-#[allow(clippy::type_complexity)]
 pub fn metric_gradient(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: [usize; 3],
     frame: &DMatrix<f64>,
     atom: usize,
-) -> Result<([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64)> {
+) -> Result<MetricGradient> {
     let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     let engine = SupercellEngine::new(&crystal, mesh)?;
@@ -1117,13 +1119,11 @@ fn check_frame(crystal: &Crystal, cells: usize, frame: &DMatrix<f64>) -> Result<
 }
 
 /// The crystal of the supercell's Gamma-centered mesh (one Bloch point per mesh point, in the
+/// Mesh-unfolded crystal, cell indices, fractional k-points, and real-harmonic transform.
+type MeshCrystal = (Crystal, Vec<[usize; 3]>, Vec<[f64; 3]>, DMatrix<C64>);
+
 /// mesh's order, no symmetry), the cells and points of the mesh, and the real harmonics `U`.
-#[allow(clippy::type_complexity)]
-fn mesh_crystal(
-    ctx: &Context,
-    setup: &PeriodicSetup,
-    mesh: [usize; 3],
-) -> Result<(Crystal, Vec<[usize; 3]>, Vec<[f64; 3]>, DMatrix<C64>)> {
+fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<MeshCrystal> {
     if mesh.contains(&0) {
         return Err(invalid("every mesh size must be a positive integer"));
     }
@@ -1319,16 +1319,16 @@ fn build(
     };
     MolecularIntegrals::from_paw_supercell(
         ctx,
-        geometry,
-        grid,
-        basis,
+        (geometry, grid, basis),
         (raw, orthonormal),
         (&cells.overlap, &cells.fixed, &field),
         (lowdin, overlap_min),
         (cells.ions, madelung),
-        Some(cholesky.unwrap_or(SUPERCELL_CHOLESKY_TOLERANCE)),
-        Arc::new(supercell),
-        source,
+        (
+            Some(cholesky.unwrap_or(SUPERCELL_CHOLESKY_TOLERANCE)),
+            Arc::new(supercell),
+            source,
+        ),
     )
 }
 

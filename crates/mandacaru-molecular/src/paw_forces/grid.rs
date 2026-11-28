@@ -323,7 +323,12 @@ pub(super) fn contract_combined(
                 })
                 .collect();
             for handle in handles {
-                apply(&mut total_out, &handle.join().unwrap());
+                apply(
+                    &mut total_out,
+                    &handle
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                );
             }
         });
     });
@@ -460,7 +465,12 @@ pub(super) fn contract(
                 })
                 .collect();
             for handle in handles {
-                apply(&mut total_out, &handle.join().unwrap());
+                apply(
+                    &mut total_out,
+                    &handle
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                );
             }
         });
     });

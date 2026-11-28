@@ -148,7 +148,9 @@ impl KSamples {
             )?;
             slope.push(rows);
         }
-        let slope: [Buffer<Complex64>; 3] = slope.try_into().expect("three axes");
+        let slope: [Buffer<Complex64>; 3] = slope
+            .try_into()
+            .map_err(|_| invalid("expected three Pulay slope axes"))?;
         Ok(Self {
             k,
             functions: m,

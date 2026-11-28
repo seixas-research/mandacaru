@@ -300,7 +300,10 @@ fn null_space(a: &M<f64>) -> (M<f64>, M<f64>) {
     let mut padded = M::zeros(n, n);
     padded.rows_mut(0, a.nrows()).copy_from(a);
     let svd = padded.svd(true, true);
-    let (u, vt, sigma) = (svd.u.unwrap(), svd.v_t.unwrap(), svd.singular_values);
+    let (Some(u), Some(vt)) = (svd.u, svd.v_t) else {
+        return (M::zeros(n, 0), M::zeros(n, n));
+    };
+    let sigma = svd.singular_values;
     let top = sigma.max();
     let kept = (0..n)
         .filter(|&i| sigma[i] > 1e-12 * top)

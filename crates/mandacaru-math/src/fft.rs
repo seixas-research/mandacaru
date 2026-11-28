@@ -24,7 +24,7 @@ impl Fft3 {
         if shape.contains(&0) {
             return Err(invalid("FFT dimensions must be positive"));
         }
-        let n = *shape.iter().max().unwrap();
+        let n = shape[0].max(shape[1]).max(shape[2]);
         product(&shape)?;
         // Covers rustfft's factorization, twiddle arrays and planner metadata.
         let plans = ctx.reserve(product(&[n, 4096])?)?;
@@ -36,7 +36,7 @@ impl Fft3 {
             .chain(&backward)
             .map(|p| p.get_inplace_scratch_len())
             .max()
-            .unwrap();
+            .unwrap_or(0);
         let workers = ctx.width().min(shape[0].max(shape[1] * shape[2]));
         Ok(Self {
             context: ctx.clone(),
@@ -171,7 +171,10 @@ pub fn wave_squared(
     nyquist_average: bool,
 ) -> f64 {
     let cell = step * Matrix3::from_diagonal(&Vector3::from_fn(|i, _| shape[i] as f64));
-    let reciprocal = cell.try_inverse().expect("validated grid step").transpose() * (2. * PI);
+    let Some(inverse) = cell.try_inverse() else {
+        return 0.;
+    };
+    let reciprocal = inverse.transpose() * (2. * PI);
     let q = reciprocal.transpose() * reciprocal;
     let m: Vec<_> = (0..3).map(|i| frequency(index[i], shape[i])).collect();
     let mut value = 0.;

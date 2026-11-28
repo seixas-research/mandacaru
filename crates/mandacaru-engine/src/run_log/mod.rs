@@ -1,0 +1,1136 @@
+//! The keyed lines of the run log's blocks (REFACTOR P6): what `[ELECTRONS]`, `[SCF SETUP]`,
+//! `[ACTIVE SPACE]`, `[OPTIMIZATION SETUP]` (with a search's controls and a run's lineage), the
+//! search summary and the DFT+U lines of `[SCF SUMMARY]` say, as ordered `(key, text)` pairs.
+//!
+//! Every value comes from a native result or from an option the calculator already validated;
+//! the functions here convert units (the conversions the interface's unit bindings make) and
+//! write the text the Python interface wrote, character for character (`format`). A line that a
+//! run does not have is left out, never written as `None`, unless the block always wrote it.
+
+pub mod parse;
+pub mod render;
+pub mod symmetry;
+
+pub use parse::{parse_output_file, parse_output_str, LogMap, LogValue};
+pub use render::{
+    ascii_table, geometry_rows, magmom_text, pbc_text, render_append_block, render_block,
+    render_chain_heading, render_chain_row, render_electrons_block, render_excitations,
+    render_fields_and_tables, render_forces, render_iteration_heading, render_iteration_row,
+    render_nested_otoc, render_optimization_summary, render_optimizer_setup, render_performance,
+    render_quantum_echoes, render_real_time, render_scf_heading, render_scf_row, render_summary,
+    render_system, signed_zero, ChainStepInput, EchoSample, EchoSpectrumInfo, ExcitationRoot,
+    ExcitationsBlock, ForcesBlock, IterationRowInput, Magmoms, NestedOtocBlock, OptStep,
+    OptSummaryBlock, OptimizerSetupBlock, OtocSample, OtocSpectrumInfo, PerfValue,
+    QuantumEchoesBlock, RealTimeBlock, RealTimePeriodic, SummaryBlock, SystemBlock, BANNER,
+    DETAILED_LOG_MAX_QUBITS, INDENT, ITERATION_OPERATOR_MAX_CHARS, MARKED, MARKER, UNMARKED,
+};
+pub use symmetry::{symmetry_fields, symmetry_flags, SymmetryFlags, SymmetryLogInput};
+
+use crate::format::{boolean, exponential, fixed, float, g, general};
+use mandacaru_math::{
+    derived,
+    units::{self, EnergyConversion, Quantity},
+    Error, Result,
+};
+
+/// The keyed lines of one block, in the order the log writes them.
+pub type Fields = Vec<(String, String)>;
+
+fn push(fields: &mut Fields, key: impl Into<String>, value: impl Into<String>) {
+    fields.push((key.into(), value.into()));
+}
+
+/// An energy in Hartree in `unit` (`"eV"` or `"Ha"`), as `energy_from_hartree` converts it.
+pub fn from_hartree(value: f64, unit: &str) -> Result<f64> {
+    Ok(EnergyConversion::FromHartree(units::energy_factor(unit)?).apply(value))
+}
+
+/// An energy from `from` to `to`, as `convert_energy` converts it.
+fn between(value: f64, from: &str, to: &str) -> Result<f64> {
+    Ok(EnergyConversion::between(from, to)?.apply(value))
+}
+
+/// An energy in Hartree in the unit of a result view (`CalculationResult._in_unit`).
+fn in_result_unit(value: f64, unit: &str) -> Result<f64> {
+    Ok(units::to_user(&[value], Quantity::Energy, atomic(unit)?, 1)?[0])
+}
+
+/// Whether `unit` is the atomic energy unit; any unit but `"eV"` and `"Ha"` is refused.
+fn atomic(unit: &str) -> Result<bool> {
+    match unit {
+        "Ha" => Ok(true),
+        "eV" => Ok(false),
+        _ => Err(Error::Invalid(format!(
+            "the run log writes energies in 'eV' or 'Ha', not {unit:?}"
+        ))),
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// [ELECTRONS]
+
+/// The realized real-space grid: its points per axis, whether its step vectors are orthogonal,
+/// and the length of each step vector (Bohr).
+#[derive(Clone, Debug)]
+pub struct GridShape {
+    pub shape: [usize; 3],
+    pub orthogonal: bool,
+    pub spacings_bohr: [f64; 3],
+}
+
+impl From<&mandacaru_math::SpatialGrid> for GridShape {
+    fn from(grid: &mandacaru_math::SpatialGrid) -> Self {
+        Self {
+            shape: grid.index.shape(),
+            orthogonal: grid.is_orthogonal(),
+            spacings_bohr: grid.spacings(),
+        }
+    }
+}
+
+/// `18 x 18 x 18 (spacing 0.3500 x 0.3500 x 0.3500 Angstrom)`, or the points and
+/// `(non-orthogonal step vectors)`: a skewed grid's diagonal is not its spacing.
+pub fn grid_text(grid: &GridShape) -> Result<String> {
+    let points = grid
+        .shape
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(" x ");
+    if !grid.orthogonal {
+        return Ok(format!("{points} (non-orthogonal step vectors)"));
+    }
+    let spacing = units::to_user(&grid.spacings_bohr, Quantity::Length, false, 1)?
+        .iter()
+        .map(|value| fixed(*value, 4))
+        .collect::<Vec<_>>()
+        .join(" x ");
+    Ok(format!("{points} (spacing {spacing} Angstrom)"))
+}
+
+/// `Gamma (1x1x1 Monkhorst-Pack)` or `2x2x1 Monkhorst-Pack`.
+pub fn kpoints_text(size: [usize; 3]) -> String {
+    let [n1, n2, n3] = size;
+    let mesh = format!("{n1}x{n2}x{n3} Monkhorst-Pack");
+    if size == [1, 1, 1] {
+        format!("Gamma ({mesh})")
+    } else {
+        mesh
+    }
+}
+
+/// How a fermion-to-qubit mapping is spelled in `[ELECTRONS]`: the transformation's own name,
+/// or the identifier itself for one without a listed name.
+pub fn mapping_label(mapping: &str) -> &str {
+    match mapping {
+        "jordan_wigner" => "Jordan-Wigner",
+        "parity" => "parity",
+        "parity_reduced" => "reduced parity",
+        "bravyi_kitaev" => "Bravyi-Kitaev",
+        other => other,
+    }
+}
+
+/// What Z2 tapering did to a quantum problem, as the problem records it.
+#[derive(Clone, Debug)]
+pub enum Tapering {
+    /// `taper=` was not asked for.
+    Off,
+    /// Asked for, and no Z2 symmetry beyond the identity was found.
+    NoneFound,
+    /// `removed` qubits taken off a `qubits_before`-qubit register in the sector of `signs`;
+    /// `dropped` pool generators did not commute with the symmetries.
+    Removed {
+        removed: usize,
+        qubits_before: usize,
+        signs: Vec<i8>,
+        dropped: usize,
+    },
+}
+
+/// The `Z2 tapering` line. The register width after it is the block's `qubits` line.
+pub fn tapering_text(tapering: &Tapering) -> String {
+    match tapering {
+        Tapering::Off => "none".into(),
+        Tapering::NoneFound => "none found (no Z2 symmetry beyond the identity)".into(),
+        Tapering::Removed {
+            removed,
+            qubits_before,
+            signs,
+            dropped,
+        } => {
+            let signs = signs
+                .iter()
+                .map(|&s| if s > 0 { "+" } else { "-" })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut line = format!(
+                "{removed} qubit(s) removed from a {qubits_before}-qubit register, sector signs \
+                 ({signs})"
+            );
+            if *dropped > 0 {
+                line += &format!("; {dropped} pool generator(s) dropped as symmetry-changing");
+            }
+            line
+        }
+    }
+}
+
+/// The Cholesky factors of the integrals as their report states them: the tolerance they were
+/// factored with (Hartree), their rank and largest residual diagonal (`None` while not built, the
+/// residual `None` when not computed) and the number of basis functions.
+#[derive(Clone, Debug)]
+pub struct Cholesky {
+    pub tolerance_ha: f64,
+    pub rank: Option<usize>,
+    pub residual_ha: Option<f64>,
+    pub basis_functions: usize,
+}
+
+/// What a double-factorized active-space tensor kept: eigenpairs, leaves and stored numbers, the
+/// bound on the energy change (Hartree), the smallest relative kept/dropped eigenvalue gap with
+/// its leaf, and how far (Bohr) the geometry is from that leaf's crossing.
+#[derive(Clone, Debug)]
+pub struct Factorized {
+    pub kept: usize,
+    pub eigenpairs: usize,
+    pub leaves: usize,
+    pub candidates: usize,
+    pub stored_numbers: usize,
+    pub error_bound_ha: f64,
+    pub gap: Option<(f64, usize)>,
+    pub crossing_distance_bohr: Option<f64>,
+}
+
+/// The two-body representation a run asked for: `"dense"`, or a double-factorized tensor with
+/// its truncation (eV).
+#[derive(Clone, Debug)]
+pub struct TwoBodyRequest {
+    pub representation: String,
+    pub truncation_ev: Option<f64>,
+}
+
+/// The `two-body integrals` line of a run that asked for `two_body=`: the Cholesky factors and,
+/// for a double-factorized representation, its truncation and what the model (`None` while not
+/// built) kept.
+pub fn two_body_text(
+    cholesky: &Cholesky,
+    request: &TwoBodyRequest,
+    factorized: Option<&Factorized>,
+    unit: &str,
+) -> Result<String> {
+    let atomic = atomic(unit)?;
+    let energy = |ha: f64| -> Result<String> { Ok(exponential(from_hartree(ha, unit)?, 3)) };
+    let head = format!(
+        "Cholesky factors, tolerance {} {unit}",
+        energy(cholesky.tolerance_ha)?
+    );
+    let mut text = match cholesky.rank {
+        None => format!("{head}, not built"),
+        Some(rank) => {
+            let residual = match cholesky.residual_ha {
+                None => "not computed".to_string(),
+                Some(r) => format!("{} {unit}", energy(r)?),
+            };
+            format!(
+                "{head}, rank {rank} (basis functions {}), largest residual diagonal {residual}",
+                cholesky.basis_functions
+            )
+        }
+    };
+    if request.representation == "dense" {
+        return Ok(text);
+    }
+    let truncation_ev = request.truncation_ev.ok_or_else(|| {
+        Error::Invalid("a double-factorized representation needs its truncation".into())
+    })?;
+    text += &format!(
+        "; double-factorized active-space tensor, truncation {} {unit}",
+        exponential(between(truncation_ev, "eV", unit)?, 3)
+    );
+    let Some(kept) = factorized else {
+        return Ok(format!("{text}, not built"));
+    };
+    text += &format!(
+        ", {} of {} eigenpairs in {} of {} leaves ({} numbers), energy change bound {} {unit}",
+        kept.kept,
+        kept.eigenpairs,
+        kept.leaves,
+        kept.candidates,
+        kept.stored_numbers,
+        energy(kept.error_bound_ha)?
+    );
+    if let Some((gap, leaf)) = kept.gap {
+        text += &format!(
+            "; smallest kept/dropped eigenvalue gap {} (leaf {leaf})",
+            exponential(gap, 3)
+        );
+    }
+    if let Some(distance) = kept.crossing_distance_bohr {
+        let distance = units::to_user(&[distance], Quantity::Length, atomic, 1)?[0];
+        let length = if atomic { "Bohr" } else { "Angstrom" };
+        text += &format!(
+            ", crossing of that leaf {} {length} away",
+            exponential(distance, 3)
+        );
+    }
+    Ok(text)
+}
+
+/// The double-factorized record of a loaded Hamiltonian file: its representation, the
+/// truncation it was built with and the bound it reached (eV).
+#[derive(Clone, Debug)]
+pub struct LoadedTwoBody {
+    pub representation: String,
+    pub truncation_ev: f64,
+    pub error_bound_ev: f64,
+}
+
+/// The `two-body integrals` line of a run from a Hamiltonian file.
+pub fn loaded_two_body_text(loaded: &LoadedTwoBody, unit: &str) -> Result<String> {
+    Ok(format!(
+        "{} active-space tensor (recorded in the loaded Hamiltonian), truncation {} {unit}, \
+         energy change bound {} {unit}",
+        loaded.representation,
+        exponential(between(loaded.truncation_ev, "eV", unit)?, 3),
+        exponential(between(loaded.error_bound_ev, "eV", unit)?, 3)
+    ))
+}
+
+/// How a molecule's problem was discretized: the requested grid step (Angstrom), the realized
+/// grid, the kinetic operator (its line left out when unset), the two-body line of a run that
+/// asked for one, the k mesh and the charge.
+#[derive(Clone, Debug)]
+pub struct Discretization {
+    pub grid_spacing: f64,
+    pub grid: GridShape,
+    pub kinetic: Option<String>,
+    pub two_body: Option<String>,
+    pub kpoints: [usize; 3],
+    pub charge: i64,
+}
+
+/// The qubit register of a quantum run: its tapering, mapping, Hamiltonian size and width.
+#[derive(Clone, Debug)]
+pub struct Register {
+    pub tapering: Tapering,
+    pub mapping: String,
+    pub terms: usize,
+    pub qubits: usize,
+}
+
+/// The `[ELECTRONS]` facts of a molecular (or Hamiltonian) run.
+#[derive(Clone, Debug)]
+pub struct Electrons {
+    /// `None` for a run without a geometry.
+    pub discretization: Option<Discretization>,
+    /// The two-body line of a Hamiltonian file with a double-factorized record.
+    pub loaded_two_body: Option<String>,
+    /// `(alpha, beta)` electrons.
+    pub particles: [u64; 2],
+    pub spatial_orbitals: usize,
+    /// `None` for a classical run: it built no register.
+    pub register: Option<Register>,
+}
+
+/// The `[ELECTRONS]` block of a molecule: the discretization first, then the spin state, the
+/// register of a quantum run, the orbitals and electrons. A classical run writes no mapping,
+/// reference state, Z2 line, Hamiltonian size or register.
+pub fn electrons(e: &Electrons) -> Result<Fields> {
+    let mut fields = Fields::new();
+    if let Some(d) = &e.discretization {
+        push(
+            &mut fields,
+            "grid spacing",
+            format!("{} Angstrom (requested)", g(d.grid_spacing)),
+        );
+        push(&mut fields, "grid points", grid_text(&d.grid)?);
+        if let Some(kinetic) = &d.kinetic {
+            push(&mut fields, "kinetic operator", kinetic.clone());
+        }
+        if let Some(line) = &d.two_body {
+            push(&mut fields, "two-body integrals", line.clone());
+        }
+        push(&mut fields, "k-points", kpoints_text(d.kpoints));
+        push(&mut fields, "charge", d.charge.to_string());
+    } else if let Some(line) = &e.loaded_two_body {
+        push(&mut fields, "two-body integrals", line.clone());
+    }
+    let [alpha, beta] = e.particles;
+    let (_moment, multiplicity, polarized) = derived::spin_summary(alpha, beta);
+    push(
+        &mut fields,
+        "spin-polarized",
+        format!("{} (multiplicity {multiplicity})", boolean(polarized)),
+    );
+    if let Some(r) = &e.register {
+        push(&mut fields, "reference state", "hartree-fock");
+        push(&mut fields, "Z2 tapering", tapering_text(&r.tapering));
+        push(&mut fields, "mapping", mapping_label(&r.mapping));
+        push(
+            &mut fields,
+            "Hamiltonian",
+            format!("{} Pauli terms", r.terms),
+        );
+    }
+    push(
+        &mut fields,
+        "spatial orbitals",
+        e.spatial_orbitals.to_string(),
+    );
+    push(
+        &mut fields,
+        "electrons (alpha, beta)",
+        format!("({alpha}, {beta})"),
+    );
+    if let Some(r) = &e.register {
+        push(&mut fields, "qubits", r.qubits.to_string());
+    }
+    Ok(fields)
+}
+
+/// The `[ELECTRONS]` facts of a crystal.
+#[derive(Clone, Debug)]
+pub struct CrystalElectrons {
+    pub grid_spacing: f64,
+    pub grid: GridShape,
+    pub kpoints: [usize; 3],
+    /// The k-points the calculation kept after symmetry.
+    pub kpoints_used: usize,
+    pub charge: i64,
+    pub spin_polarized: bool,
+    pub spinor: bool,
+    pub basis_functions: usize,
+    /// Valence electrons per cell.
+    pub electrons: f64,
+}
+
+/// The `[ELECTRONS]` block of a crystal: its grid, k mesh and electrons per cell. Particle counts
+/// per spin are not written: a crystal's occupations are smeared and its moment is the SCF's
+/// result, not the posing.
+pub fn crystal_electrons(c: &CrystalElectrons) -> Result<Fields> {
+    let mut fields = Fields::new();
+    push(
+        &mut fields,
+        "grid spacing",
+        format!("{} Angstrom (requested)", g(c.grid_spacing)),
+    );
+    push(&mut fields, "grid points", grid_text(&c.grid)?);
+    push(
+        &mut fields,
+        "k-points",
+        format!(
+            "{}, {} in the calculation",
+            kpoints_text(c.kpoints),
+            c.kpoints_used
+        ),
+    );
+    push(&mut fields, "charge", c.charge.to_string());
+    push(&mut fields, "spin-polarized", boolean(c.spin_polarized));
+    push(&mut fields, "spin-orbit (spinor)", boolean(c.spinor));
+    push(
+        &mut fields,
+        "basis functions per cell",
+        c.basis_functions.to_string(),
+    );
+    push(&mut fields, "electrons per cell", g(c.electrons));
+    Ok(fields)
+}
+
+// ----------------------------------------------------------------------------------------------
+// [SCF SETUP] and [SCF ITERATIONS]
+
+/// The options of a molecular SCF the user set; the rest are the engine's defaults
+/// (`ScfOptions::default`), the ones the native SCF ran with.
+#[derive(Clone, Debug, Default)]
+pub struct ScfOverrides {
+    pub max_iterations: Option<usize>,
+    pub tolerance: Option<f64>,
+    pub diis: Option<bool>,
+}
+
+/// The `[SCF SETUP]` block of a molecule: which SCF ran (`functional` for Kohn-Sham, else the
+/// Hartree-Fock `method`) and what it stops on.
+pub fn scf_setup(
+    functional: Option<&str>,
+    method: &str,
+    overrides: &ScfOverrides,
+) -> Result<Fields> {
+    let label = match functional {
+        Some(functional) => format!("Kohn-Sham DFT ({functional})"),
+        None => match method {
+            "rhf" => "restricted Hartree-Fock (closed shell)".into(),
+            "uhf" => "unrestricted Hartree-Fock".into(),
+            "ghf" => "generalized (spinor) Hartree-Fock".into(),
+            other => {
+                return Err(Error::Invalid(format!(
+                    "no SCF setup for the mean-field method {other:?}"
+                )))
+            }
+        },
+    };
+    let defaults = mandacaru_molecular::ScfOptions::default();
+    let max_iterations = overrides.max_iterations.unwrap_or(defaults.max_iterations);
+    let tolerance = overrides.tolerance.unwrap_or(defaults.tolerance);
+    let diis = overrides.diis.unwrap_or(defaults.diis);
+    let mut fields = Fields::new();
+    push(&mut fields, "scf_method", label);
+    push(
+        &mut fields,
+        "scf_max_iterations",
+        max_iterations.to_string(),
+    );
+    push(
+        &mut fields,
+        "scf_convergence_Hartree",
+        format!("{} (energy change and residual)", g(tolerance)),
+    );
+    push(
+        &mut fields,
+        "scf_acceleration",
+        if diis { "DIIS" } else { "none" },
+    );
+    push(
+        &mut fields,
+        "scf_history",
+        "iterations of the lowest-energy start",
+    );
+    Ok(fields)
+}
+
+/// The options a crystal's SCF ran with, as its result records them.
+#[derive(Clone, Debug)]
+pub struct CrystalScf {
+    pub functional: String,
+    pub max_iterations: usize,
+    pub tolerance: f64,
+    pub density_tolerance: f64,
+    pub algorithm: String,
+    pub mixing: f64,
+    pub history: usize,
+    pub smearing: String,
+    pub width_ha: f64,
+    pub eigensolver: String,
+}
+
+/// The `[SCF SETUP]` block of a crystal.
+pub fn crystal_scf_setup(c: &CrystalScf) -> Fields {
+    let mut fields = Fields::new();
+    push(
+        &mut fields,
+        "scf_method",
+        format!("periodic Kohn-Sham DFT ({}), Bloch states", c.functional),
+    );
+    push(
+        &mut fields,
+        "scf_max_iterations",
+        c.max_iterations.to_string(),
+    );
+    push(
+        &mut fields,
+        "scf_convergence_Hartree",
+        format!(
+            "{} (free-energy change), density residual {}",
+            g(c.tolerance),
+            g(c.density_tolerance)
+        ),
+    );
+    push(
+        &mut fields,
+        "scf_mixing",
+        format!(
+            "{}, mixing {}, history {}",
+            c.algorithm,
+            g(c.mixing),
+            c.history
+        ),
+    );
+    push(
+        &mut fields,
+        "scf_smearing",
+        format!("{}, width {} Ha", c.smearing, general(c.width_ha, 6)),
+    );
+    push(&mut fields, "scf_eigensolver", c.eigensolver.clone());
+    fields
+}
+
+/// One saved SCF iteration in the log's energy unit: the energy, its change (`None` on the
+/// first), the residual and, for a spin-polarized crystal, the magnetization per cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScfRow {
+    pub iteration: usize,
+    pub energy: f64,
+    pub delta: Option<f64>,
+    pub residual: f64,
+    pub moment: Option<f64>,
+}
+
+/// One saved iteration as the native SCF records it (Hartree): `iteration`, the energy, its
+/// change, the residual and the magnetization (`None` for a molecule's or an unpolarized
+/// crystal's table, which has no moment column).
+#[derive(Clone, Copy, Debug)]
+pub struct ScfRecord {
+    pub iteration: usize,
+    pub energy_ha: f64,
+    pub delta_ha: Option<f64>,
+    pub residual: f64,
+    pub moment: Option<f64>,
+}
+
+/// The saved SCF history as table rows in `unit`.
+pub fn scf_rows(history: &[ScfRecord], unit: &str) -> Result<Vec<ScfRow>> {
+    history
+        .iter()
+        .map(|r| {
+            Ok(ScfRow {
+                iteration: r.iteration,
+                energy: from_hartree(r.energy_ha, unit)?,
+                delta: r.delta_ha.map(|d| from_hartree(d, unit)).transpose()?,
+                residual: r.residual,
+                moment: r.moment,
+            })
+        })
+        .collect()
+}
+
+/// The DFT+U shell of one atom as the converged result records it (Hartree).
+#[derive(Clone, Debug)]
+pub struct HubbardShell {
+    pub symbol: String,
+    /// `"d"` or `"f"`.
+    pub l: String,
+    pub u_ha: f64,
+    pub j_ha: f64,
+    pub u_eff_ha: f64,
+    /// Where `U` came from (`"user"`, a linear-response measurement), when recorded.
+    pub source: Option<String>,
+}
+
+/// The DFT+U lines of `[SCF SUMMARY]`: `hubbard_energy_<unit>` (left out when the result has no
+/// energy) and, per element and shell, `U`, `J` and `U_eff` as the engine reports them (never
+/// recomputed). Empty for a run without the correction (`shells` is `None`).
+pub fn hubbard(
+    energy_ha: Option<f64>,
+    shells: Option<&[HubbardShell]>,
+    unit: &str,
+) -> Result<Fields> {
+    let Some(shells) = shells else {
+        return Ok(Fields::new());
+    };
+    let mut fields = Fields::new();
+    if let Some(energy) = energy_ha {
+        push(
+            &mut fields,
+            format!("hubbard_energy_{unit}"),
+            float(in_result_unit(energy, unit)?),
+        );
+    }
+    let mut seen = Vec::new();
+    for shell in shells {
+        let key = format!("hubbard_{}_{}", shell.symbol, shell.l);
+        if seen.contains(&key) {
+            continue;
+        }
+        let value = |ha: f64| -> Result<String> { Ok(fixed(in_result_unit(ha, unit)?, 6)) };
+        let mut line = format!(
+            "U {} {unit}, J {} {unit}, U_eff {} {unit}",
+            value(shell.u_ha)?,
+            value(shell.j_ha)?,
+            value(shell.u_eff_ha)?
+        );
+        if let Some(source) = &shell.source {
+            line += &format!(", source {source}");
+        }
+        seen.push(key.clone());
+        push(&mut fields, key, line);
+    }
+    Ok(fields)
+}
+
+/// The linear-response Hubbard `U` measurement facts for `[HUBBARD RESPONSE]` (energies in
+/// Hartree, scaled by `energy_scale` into `unit`).
+#[derive(Clone, Debug)]
+pub struct HubbardResponseLog<'a> {
+    pub shells: usize,
+    pub channels: usize,
+    pub self_consistent: bool,
+    pub unit: &'a str,
+    pub energy_scale: f64,
+    pub alphas_ha: &'a [f64],
+    pub u_charge_diag_ha: &'a [f64],
+    pub nonlinearity: Option<f64>,
+    pub asymmetry: f64,
+    pub condition: f64,
+    pub floor: f64,
+    pub j_response_ha: Option<&'a [f64]>,
+}
+
+/// The `[HUBBARD RESPONSE]` block's keyed lines.
+pub fn hubbard_response(r: &HubbardResponseLog<'_>) -> Fields {
+    let mut fields = Fields::new();
+    push(&mut fields, "shells", r.shells.to_string());
+    push(&mut fields, "channels", r.channels.to_string());
+    push(&mut fields, "self_consistent", boolean(r.self_consistent));
+    let alphas = r
+        .alphas_ha
+        .iter()
+        .map(|&a| fixed(a * r.energy_scale, 6))
+        .collect::<Vec<_>>()
+        .join(", ");
+    push(&mut fields, format!("alphas_{}", r.unit), alphas);
+    let u_diag = r
+        .u_charge_diag_ha
+        .iter()
+        .take(r.shells)
+        .map(|&u| fixed(u * r.energy_scale, 6))
+        .collect::<Vec<_>>()
+        .join(", ");
+    push(&mut fields, format!("u_charge_diag_{}", r.unit), u_diag);
+    if let Some(nl) = r.nonlinearity {
+        push(&mut fields, "nonlinearity", float(nl));
+    }
+    push(&mut fields, "asymmetry", exponential(r.asymmetry, 3));
+    push(&mut fields, "condition", exponential(r.condition, 3));
+    push(&mut fields, "floor", exponential(r.floor, 3));
+    if let Some(jr) = r.j_response_ha {
+        let joined = jr
+            .iter()
+            .map(|&j| fixed(j * r.energy_scale, 6))
+            .collect::<Vec<_>>()
+            .join(", ");
+        push(&mut fields, format!("j_response_{}", r.unit), joined);
+    }
+    fields
+}
+
+// ----------------------------------------------------------------------------------------------
+// [ACTIVE SPACE]
+
+/// One table of a block: its name and its rows, the first holding the column names.
+pub type Table = (String, Vec<Vec<String>>);
+
+/// The `[ACTIVE SPACE]` block: the selector, the frozen-orbital count and, when the selection
+/// splits exactly degenerate orbital groups (`split`, one description each), the warning that the
+/// energy then depends on the eigensolver; and the table of every source orbital's role.
+pub fn active_space(
+    method: &str,
+    frozen: &[usize],
+    active: &[usize],
+    orbitals: usize,
+    split: &[String],
+) -> (Fields, Vec<Table>) {
+    let mut fields = Fields::new();
+    push(&mut fields, "method", method);
+    push(&mut fields, "frozen_orbitals", frozen.len().to_string());
+    if !split.is_empty() {
+        push(
+            &mut fields,
+            "warning",
+            format!(
+                "the active space splits {} exactly degenerate orbital group{} ({}); orbitals \
+                 inside a group are the eigensolver's choice here, so this energy depends on it \
+                 and forces are refused; keep each group whole",
+                split.len(),
+                if split.len() == 1 { "" } else { "s" },
+                split.join("; ")
+            ),
+        );
+    }
+    let mut rows = vec![vec!["index".to_string(), "role".to_string()]];
+    for i in 0..orbitals {
+        let role = if frozen.contains(&i) {
+            "frozen"
+        } else if active.contains(&i) {
+            "active"
+        } else {
+            "deleted"
+        };
+        rows.push(vec![i.to_string(), role.to_string()]);
+    }
+    (fields, vec![("orbitals".to_string(), rows)])
+}
+
+// ----------------------------------------------------------------------------------------------
+// [OPTIMIZATION SETUP]: lineage, the search's controls, the backend
+
+/// What a resumed run was restored from: the checkpoint path and the state it held.
+#[derive(Clone, Debug)]
+pub struct Resumed {
+    pub path: String,
+    pub operators: usize,
+    pub parameters: usize,
+    pub energy_ha: f64,
+}
+
+/// The lineage lines of a resumed run and the restored energy in `unit`, from which its first
+/// `dE` is measured. The native resume raises on any mismatch of the Hamiltonian, so
+/// `resume_same_hamiltonian` is a checked fact.
+pub fn resumed(r: &Resumed, unit: &str) -> Result<(Fields, f64)> {
+    let energy = from_hartree(r.energy_ha, unit)?;
+    let mut fields = Fields::new();
+    push(&mut fields, "resumed_from", r.path.clone());
+    push(&mut fields, "restored_operators", r.operators.to_string());
+    push(&mut fields, "restored_parameters", r.parameters.to_string());
+    push(
+        &mut fields,
+        format!("restored_energy_{unit}"),
+        fixed(energy, 10),
+    );
+    push(&mut fields, "resume_same_hamiltonian", boolean(true));
+    Ok((fields, energy))
+}
+
+/// Operator labels a `start_operators` line names before it counts the rest.
+pub const START_OPERATORS_SHOWN: usize = 8;
+
+/// What a search with `transfer=True` carried into this geometry: whether the carried ansatz
+/// survived its relaxation and why not, the overlap confidence and the carried pool indices
+/// (`None` for the placeholder of a first geometry, which made no comparison).
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub accepted: bool,
+    pub reason: String,
+    pub confidence: f64,
+    pub indices: Option<Vec<usize>>,
+}
+
+/// The `start` lines of a search that asked for `transfer=True`. The confidence is written
+/// whenever the native comparison ran; the start energy is the relaxed energy of the carried
+/// ansatz (`relaxed_ha`), an empty start's energy being the reference the block already owns.
+pub fn transfer_start(
+    t: &Transfer,
+    relaxed_ha: Option<f64>,
+    labels: &[String],
+    unit: &str,
+) -> Result<Fields> {
+    let mut fields = Fields::new();
+    let indices = t.indices.as_deref();
+    if t.accepted {
+        let count = indices.map_or(0, <[usize]>::len);
+        push(
+            &mut fields,
+            "start",
+            format!(
+                "transferred ansatz ({count} operator{})",
+                if count == 1 { "" } else { "s" }
+            ),
+        );
+    } else {
+        let reason = t.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        push(&mut fields, "start", format!("empty ({reason})"));
+    }
+    if indices.is_some() {
+        push(&mut fields, "transfer_confidence", fixed(t.confidence, 10));
+    }
+    if t.accepted {
+        if let Some(energy) = relaxed_ha {
+            push(
+                &mut fields,
+                format!("start_energy_{unit}"),
+                fixed(from_hartree(energy, unit)?, 10),
+            );
+        }
+        let names = indices
+            .unwrap_or_default()
+            .iter()
+            .map(|&i| {
+                labels
+                    .get(i)
+                    .map(String::as_str)
+                    .ok_or(Error::Invalid(format!("no pool operator {i}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let shown = names
+            .iter()
+            .take(START_OPERATORS_SHOWN)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let more = names.len().saturating_sub(START_OPERATORS_SHOWN);
+        push(
+            &mut fields,
+            "start_operators",
+            if more > 0 {
+                format!("{shown} (+{more} more)")
+            } else {
+                shown
+            },
+        );
+    }
+    Ok(fields)
+}
+
+/// The proposal model of a learned search (`valsqa`, `subspace-valsqa`): whether it was used,
+/// why, and what happened to it between geometries.
+#[derive(Clone, Debug)]
+pub struct ProposalModel {
+    pub ready: bool,
+    pub reason: Option<String>,
+    pub update: Option<String>,
+}
+
+/// The controls of a `vasqa` or `valsqa` chain as the native search received them (energies in
+/// Hartree; the seed is the one the run drew when none was given).
+#[derive(Clone, Debug)]
+pub struct SearchSetup {
+    pub max_steps: u64,
+    pub max_length: u64,
+    /// `insert`, `delete` and `replace`.
+    pub move_weights: [f64; 3],
+    /// Initial and final.
+    pub temperatures_ha: [f64; 2],
+    pub length_penalty_ha: f64,
+    pub proposal: String,
+    pub proposal_temperature: f64,
+    /// `Some` for a learned search only.
+    pub proposal_model: Option<ProposalModel>,
+    pub warm_start: bool,
+    pub replace_start: String,
+    pub screen_insertions: u64,
+    pub record_directory: Option<String>,
+    pub seed: u64,
+    pub replicas: u64,
+    pub replica_spacing: f64,
+    /// `(transfer_threshold, transfer_steps)` of a run that asked for `transfer=True`.
+    pub transfer: Option<(f64, Option<u64>)>,
+}
+
+/// The search lines of `[OPTIMIZATION SETUP]`, energies in `unit`. What the transfer did is the
+/// lineage's; only its options are written here.
+pub fn search_setup(s: &SearchSetup, unit: &str) -> Result<Fields> {
+    let energy = |ha: f64| -> Result<String> { Ok(general(from_hartree(ha, unit)?, 10)) };
+    let weights = ["insert", "delete", "replace"]
+        .iter()
+        .zip(s.move_weights)
+        .map(|(name, weight)| format!("{name} {}", g(weight)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut fields = Fields::new();
+    push(&mut fields, "max_steps", s.max_steps.to_string());
+    push(&mut fields, "max_length", s.max_length.to_string());
+    push(&mut fields, "move_weights", weights);
+    push(
+        &mut fields,
+        format!("temperature_initial_{unit}"),
+        energy(s.temperatures_ha[0])?,
+    );
+    push(
+        &mut fields,
+        format!("temperature_final_{unit}"),
+        energy(s.temperatures_ha[1])?,
+    );
+    push(
+        &mut fields,
+        format!("length_penalty_{unit}"),
+        energy(s.length_penalty_ha)?,
+    );
+    push(&mut fields, "proposal", s.proposal.clone());
+    push(
+        &mut fields,
+        "proposal_temperature",
+        g(s.proposal_temperature),
+    );
+    if let Some(model) = &s.proposal_model {
+        push(
+            &mut fields,
+            "proposal_model",
+            format!(
+                "{} ({})",
+                if model.ready { "ready" } else { "not used" },
+                model.reason.as_deref().unwrap_or("None")
+            ),
+        );
+        if let Some(update) = &model.update {
+            push(&mut fields, "proposal_model_update", update.clone());
+        }
+    }
+    push(&mut fields, "warm_start", boolean(s.warm_start));
+    push(&mut fields, "replace_start", s.replace_start.clone());
+    push(
+        &mut fields,
+        "screen_insertions",
+        s.screen_insertions.to_string(),
+    );
+    if let Some(directory) = &s.record_directory {
+        push(&mut fields, "record_directory", directory.clone());
+    }
+    push(&mut fields, "seed", s.seed.to_string());
+    if s.replicas > 1 {
+        push(&mut fields, "replicas", s.replicas.to_string());
+        push(&mut fields, "replica_spacing", g(s.replica_spacing));
+    }
+    if let Some((threshold, steps)) = s.transfer {
+        push(&mut fields, "transfer_threshold", g(threshold));
+        if let Some(steps) = steps {
+            push(&mut fields, "transfer_steps", steps.to_string());
+        }
+    }
+    Ok(fields)
+}
+
+/// How the state vector is held, for `state_vector_backend`. `dimension` (the number of states
+/// the register holds) is asked for only when a state vector exists: a shot run keeps none.
+pub fn backend_text(
+    shots: u64,
+    sparse: bool,
+    sector: bool,
+    qubits: usize,
+    dimension: impl FnOnce() -> Result<usize>,
+) -> Result<String> {
+    if shots > 0 {
+        return Ok(
+            "none (shots > 0: every expectation value is measured on the device, no state vector)"
+                .into(),
+        );
+    }
+    let register = format!("2^{qubits}");
+    let kind = if sparse { "sparse " } else { "" };
+    let dimension = dimension()?;
+    Ok(if sector {
+        format!("{kind}particle-number sector, {dimension} states of {register}")
+    } else {
+        format!("{kind}full register, {dimension} amplitudes of {register}")
+    })
+}
+
+/// How the ansatz grows between the pool lines and the backend lines.
+#[derive(Clone, Debug)]
+pub enum Growth {
+    /// A `vasqa`/`valsqa` chain: its controls.
+    Search(Box<SearchSetup>),
+    /// A growing (or fixed) ansatz: whether every parameter is re-optimized after a step,
+    /// whether a step adds disjoint-support operators, and whether operators are pruned.
+    Adapt {
+        reoptimize_all: bool,
+        tetris: bool,
+        prune: bool,
+    },
+}
+
+/// The driver's lines of `[OPTIMIZATION SETUP]`: the pool, the float32 tolerance, the search or
+/// growth lines, the state-vector backend and the device lines.
+#[derive(Clone, Debug)]
+pub struct OptimizerSetup {
+    pub pool: String,
+    pub pool_size: usize,
+    pub precision: String,
+    /// The optimizer's `tol`, `None` when it has none.
+    pub tolerance: Option<f64>,
+    pub circuit_execution: bool,
+    pub growth: Growth,
+    /// `state_vector_backend` (`backend_text`).
+    pub backend: String,
+    pub device: Option<String>,
+    pub provider: Option<String>,
+    pub shots: u64,
+}
+
+/// The `[OPTIMIZATION SETUP]` lines of the driver, energies in `unit`.
+pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
+    let mut fields = Fields::new();
+    push(&mut fields, "pool", o.pool.clone());
+    push(
+        &mut fields,
+        "pool_class",
+        mandacaru_quantum::pools::kind(&o.pool)?,
+    );
+    push(&mut fields, "pool_size", o.pool_size.to_string());
+    if o.precision == "float32" && !o.circuit_execution {
+        if let Some(tolerance) = o.tolerance {
+            push(
+                &mut fields,
+                "optimizer_tolerance",
+                format!("{} Ha", g(tolerance)),
+            );
+        }
+    }
+    match &o.growth {
+        Growth::Search(search) => fields.extend(search_setup(search, unit)?),
+        Growth::Adapt {
+            reoptimize_all,
+            tetris,
+            prune,
+        } => {
+            push(
+                &mut fields,
+                "reoptimize_all_parameters",
+                boolean(*reoptimize_all),
+            );
+            push(
+                &mut fields,
+                "growth",
+                if *tetris {
+                    "tetris (disjoint-support operators per step)"
+                } else {
+                    "single (largest gradient)"
+                },
+            );
+            push(&mut fields, "pruning", if *prune { "on" } else { "off" });
+        }
+    }
+    push(&mut fields, "state_vector_backend", o.backend.clone());
+    push(
+        &mut fields,
+        "device",
+        o.device.clone().unwrap_or_else(|| "None".into()),
+    );
+    push(
+        &mut fields,
+        "backend_provider",
+        o.provider.clone().unwrap_or_else(|| "none".into()),
+    );
+    push(
+        &mut fields,
+        "circuit_execution",
+        boolean(o.circuit_execution),
+    );
+    push(
+        &mut fields,
+        "shots",
+        if o.shots > 0 {
+            format!("{} (sampled expectation values)", o.shots)
+        } else {
+            "0 (exact expectation values)".into()
+        },
+    );
+    Ok(fields)
+}
+
+/// What a search chain did, for the summary: the energy of the state it ended on (already in
+/// `unit`), accepted over proposed moves per kind, the architectures it evaluated and, with
+/// replicas, the accepted over attempted exchanges.
+#[derive(Clone, Debug)]
+pub struct SearchSummary {
+    pub final_energy: f64,
+    /// `(move, accepted, proposed)` in the chain's order.
+    pub acceptance: Vec<(String, u64, u64)>,
+    pub architectures: u64,
+    pub replica_swaps: Option<(u64, u64)>,
+}
+
+/// The lines a search adds to the summary. `final_energy` is not the `optimal_energy` when the
+/// best ansatz came earlier (or a length penalty made a shorter one the optimum).
+pub fn search_summary(s: &SearchSummary, unit: &str) -> Fields {
+    let moves = s
+        .acceptance
+        .iter()
+        .map(|(name, taken, tried)| format!("{name} {taken}/{tried}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut fields = Fields::new();
+    push(
+        &mut fields,
+        format!("final_energy_{unit}"),
+        fixed(s.final_energy, 10),
+    );
+    push(&mut fields, "acceptance_by_move", moves);
+    push(
+        &mut fields,
+        "num_architectures",
+        s.architectures.to_string(),
+    );
+    if let Some((taken, tried)) = s.replica_swaps {
+        push(&mut fields, "replica_swaps", format!("{taken}/{tried}"));
+    }
+    fields
+}

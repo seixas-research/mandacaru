@@ -78,6 +78,57 @@ def test_rvv10_with_a_meta_gga_takes_its_kernel():
     assert 5.0 < found.energies[0] < 25.0
 
 
+def test_spinor_rvv10_excitations_run_and_match_collinear_roots():
+    # Spinor pbe+rvv10 carries the nonlocal rVV10 kernel on the spinor total density
+    # and reproduces the closed-shell singlet/triplet spectrum on H2 (no SOC).
+    spinor = hydrogen(
+        xc="pbe+rvv10",
+        paw_dataset="pbe-fr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(4, approximation="casida")
+    assert spinor.spin == "spinor" and spinor.functional == "pbe+rvv10"
+    assert len(spinor) >= 4 and spinor.energies[0] > 0
+    singlet = hydrogen(
+        xc="pbe+rvv10",
+        paw_dataset="pbe-sr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(1, approximation="casida", spin="singlet")
+    triplet = hydrogen(
+        xc="pbe+rvv10",
+        paw_dataset="pbe-sr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(1, approximation="casida", spin="triplet")
+    # pbe-fr vs pbe-sr on H2 differs by ~2 meV from scalar- vs Dirac-relativistic H datasets
+    # (exact same-dataset spinor == collinear kernel parity to 1e-11 is gated in mandacaru-models).
+    assert abs(spinor.energies[0] - triplet.energies[0]) < 5e-3
+    assert abs(spinor.energies[3] - singlet.energies[0]) < 5e-3
+
+
+def test_spinor_r2scan_excitations_run_and_match_collinear_roots():
+    # Spinor r2scan carries the paramagnetic spin-current term of tau~ and reproduces
+    # the closed-shell singlet/triplet Casida spectrum on H2 (no SOC).
+    spinor = hydrogen(
+        xc="r2scan",
+        paw_dataset="pbe-fr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(4, approximation="casida")
+    assert spinor.spin == "spinor" and spinor.functional == "r2scan"
+    assert len(spinor) >= 4 and spinor.energies[0] > 0
+    assert np.ptp(spinor.energies[:3]) < 1e-5
+    singlet = hydrogen(
+        xc="r2scan",
+        paw_dataset="pbe-sr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(1, approximation="casida", spin="singlet")
+    triplet = hydrogen(
+        xc="r2scan",
+        paw_dataset="pbe-sr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_excitations(1, approximation="casida", spin="triplet")
+    assert abs(spinor.energies[0] - triplet.energies[0]) < 5e-3
+    assert abs(spinor.energies[3] - singlet.energies[0]) < 5e-3
+
+
 def test_each_request_writes_one_excited_states_block(tmp_path):
     atoms = hydrogen(tmp_path)
     found = atoms.calc.get_excitations(2, approximation="casida")

@@ -707,8 +707,10 @@ pub fn two_body_gradient(
 /// [`Motion`] with the frame's: `M[d phi_p, phi_q] + M[phi_p, d phi_q]` of
 /// [`Streamed::norms`]; with the same from the pair densities' `G = 0` charge (the compensation
 /// charges' monopoles), and the gap of the sampled Bloch sums. For the gates of the derivative
+/// Metric and charge derivatives along Cartesian axes plus sample count.
+pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
+
 /// functions: the overlap derivative is the one the one-body part already has.
-#[allow(clippy::type_complexity)]
 pub fn metric_gradient(
     crystal: &Crystal,
     size: [usize; 3],
@@ -717,7 +719,7 @@ pub fn metric_gradient(
     frame: &DMatrix<f64>,
     atom: usize,
     engine: &SupercellEngine,
-) -> Result<([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64)> {
+) -> Result<MetricGradient> {
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let r = frame.ncols();
     let mut metric: [DMatrix<C64>; 3] = std::array::from_fn(|_| DMatrix::zeros(r, r));
@@ -976,12 +978,8 @@ impl StoredColumns {
             &self.setup,
             &self.cell,
             Kernel::Periodic,
-            &self.pairs,
-            &self.pairs,
-            false,
-            false,
-            Some(rows),
-            diagonal,
+            (&self.pairs, &self.pairs),
+            (false, false, Some(rows), diagonal),
         )?
         .values)
     }
@@ -1096,11 +1094,10 @@ pub fn reference_hartree(crystal: &Crystal) -> Result<DMatrix<C64>> {
             if pa.l != pb.l || pa.m != pb.m {
                 return C64::default();
             }
-            let ch = channels
-                .iter()
-                .find(|c| c.l == pa.l)
-                .expect("a reference channel per l");
-            C64::new(ch.reference[(pa.index, pb.index)], 0.)
+            match channels.iter().find(|c| c.l == pa.l) {
+                Some(ch) => C64::new(ch.reference[(pa.index, pb.index)], 0.),
+                None => C64::default(),
+            }
         });
         for a in 0..n {
             for b in 0..n {

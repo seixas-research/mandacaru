@@ -317,10 +317,12 @@ pub fn partial_charges(
         method,
         &c.grid,
         &total_rho,
-        &centers,
-        &valences,
-        &augmentation,
-        proatomic.as_deref(),
+        mandacaru_math::partial_charges::AtomicChargeInputs {
+            positions: &centers,
+            valence_charges: &valences,
+            augmentation: &augmentation,
+            proatomic: proatomic.as_deref(),
+        },
         interpolate,
     )
 }

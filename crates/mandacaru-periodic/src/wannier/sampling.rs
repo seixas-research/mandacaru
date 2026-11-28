@@ -59,10 +59,10 @@ pub fn neighbor_shells(cell: Matrix3<f64>, size: [usize; 3]) -> Result<Neighbors
     type Candidate = (i64, [i32; 3], Vector3<f64>);
     let mut shells: Vec<Vec<Candidate>> = vec![];
     for candidate in candidates {
-        if shells.last().is_none_or(|s| s[0].0 != candidate.0) {
-            shells.push(vec![]);
+        match shells.last_mut() {
+            Some(last) if last[0].0 == candidate.0 => last.push(candidate),
+            _ => shells.push(vec![candidate]),
         }
-        shells.last_mut().unwrap().push(candidate);
     }
     let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
     let column = |shell: &[Candidate]| {

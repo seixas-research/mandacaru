@@ -96,9 +96,14 @@ pub fn exchange_correlation(
     relativistic: bool,
 ) -> Result<RadialXc> {
     validate(r, rho)?;
-    let kind = crate::Semilocal::parse(functional)
-        .filter(|k| matches!(k, crate::Semilocal::Lda | crate::Semilocal::Pbe));
-    if kind.is_none() || r[0] <= 0. || rho.iter().any(|v| *v < 0.) {
+    let Some(kind) = crate::Semilocal::parse(functional)
+        .filter(|k| matches!(k, crate::Semilocal::Lda | crate::Semilocal::Pbe))
+    else {
+        return Err(invalid(
+            "radial XC needs positive radii, nonnegative density and lda or pbe",
+        ));
+    };
+    if r[0] <= 0. || rho.iter().any(|v| *v < 0.) {
         return Err(invalid(
             "radial XC needs positive radii, nonnegative density and lda or pbe",
         ));
@@ -108,7 +113,6 @@ pub fn exchange_correlation(
     let mut flux = ctx.allocate::<f64>(n)?;
     let mut potential = ctx.allocate::<f64>(n)?;
     let mut per_particle = ctx.allocate::<f64>(n)?;
-    let kind = kind.unwrap();
     let gga = kind.gradient();
     let windows = if gga {
         (0..n).map(|i| window(r, i)).collect::<Vec<_>>()

@@ -429,7 +429,7 @@ pub fn solve_radial(
     let k = if treatment == Treatment::Scalar {
         SCALAR_KAPPA
     } else {
-        kappa.unwrap()
+        kappa.ok_or_else(|| mandacaru_math::Error::Invalid("Dirac solver requires kappa".into()))?
     };
     let mut vector = Vec::new();
     let mut last_change = f64::INFINITY;

@@ -26,22 +26,21 @@ class EnergyLevels:
 
     @property
     def excitation_energies(self):
-        return _native.relative_to_first([float(e) for e in self.energies])
+        return _native.energy_level_differences([float(e) for e in self.energies])[0]
 
     @property
     def gaps(self):
-        return _native.gaps([float(e) for e in self.energies])
+        return _native.energy_level_differences([float(e) for e in self.energies])[1]
 
     def in_units(self, units="eV"):
         if units not in ("Ha", "eV"):
             raise ValueError("energy units must be Ha or eV")
         if units == self.energy_unit:
             return self.energies.copy()
-        return _native.convert_energy(
-            np.ascontiguousarray(self.energies, dtype=float), self.energy_unit, units)
+        return _native.convert_energy(np.ascontiguousarray(self.energies, dtype=float), self.energy_unit, units)
 
     def excitation_energies_in_units(self, units="eV"):
-        return _native.relative_to_first([float(e) for e in self.in_units(units)])
+        return _native.energy_level_differences([float(e) for e in self.in_units(units)])[0]
 
 
 #: One dominant orbital transition of a root: ``spin`` is ``None`` for a closed shell (spin-adapted)

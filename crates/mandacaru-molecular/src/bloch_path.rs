@@ -72,20 +72,30 @@ impl BlochSpectral {
 /// `A(k, omega)` of `state` at the points of `path`; see the module documentation. `eta` is the
 /// Lorentzian half-width of the audit and of the default axis (`axis` is used when given,
 /// otherwise `n_axis` points spanning the poles).
-#[allow(clippy::too_many_arguments)]
+/// Spectral broadening and Krylov parameters for Bloch-path spectral functions.
+#[derive(Clone, Copy, Debug)]
+pub struct PathSpectralOptions<'a> {
+    pub eta: f64,
+    pub axis: Option<&'a [f64]>,
+    pub n_axis: usize,
+    pub krylov: usize,
+}
+
 pub fn bloch_path_spectral(
     ctx: &Context,
     integrals: &MolecularIntegrals,
     mean_field: &MeanField,
     model: &Model,
     state: &OccupationState,
-    path: &PathPoints,
-    zone: Option<&Zone>,
-    eta: f64,
-    axis: Option<&[f64]>,
-    n_axis: usize,
-    krylov: usize,
+    (path, zone): (&PathPoints, Option<&Zone>),
+    options: PathSpectralOptions<'_>,
 ) -> Result<PathSpectral> {
+    let PathSpectralOptions {
+        eta,
+        axis,
+        n_axis,
+        krylov,
+    } = options;
     let mut sources: Vec<[f64; 3]> = vec![];
     let mut row = Vec::with_capacity(path.kpoints.len());
     for k in &path.kpoints {
@@ -109,7 +119,13 @@ pub fn bloch_path_spectral(
     };
     let audit = match zone {
         Some(zone) => audit(
-            ctx, integrals, mean_field, model, state, zone, &axis, eta, krylov,
+            ctx,
+            integrals,
+            mean_field,
+            model,
+            state,
+            zone,
+            (&axis, eta, krylov),
         )?,
         None => None,
     };
@@ -120,7 +136,6 @@ pub fn bloch_path_spectral(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn audit(
     ctx: &Context,
     integrals: &MolecularIntegrals,
@@ -128,19 +143,19 @@ fn audit(
     model: &Model,
     state: &OccupationState,
     zone: &Zone,
-    axis: &[f64],
-    eta: f64,
-    krylov: usize,
+    (axis, eta, krylov): (&[f64], f64, usize),
 ) -> Result<Option<Audit>> {
     let mut sizes = vec![0usize; zone.mesh.points.len()];
     for &star in &zone.mesh.mapping {
         sizes[star] += 1;
     }
-    let (star, &size) = sizes
+    let Some((star, &size)) = sizes
         .iter()
         .enumerate()
         .max_by_key(|&(i, &s)| (s, std::cmp::Reverse(i)))
-        .expect("a mesh has a point");
+    else {
+        return Ok(None);
+    };
     if size < 2 {
         return Ok(None);
     }

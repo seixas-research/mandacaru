@@ -292,17 +292,13 @@ impl Propagator {
     /// `m`. An initial `M` eigenstate (`|M psi - s psi| <= tolerance`, `s = +-1`) needs one branch,
     /// `C = s <U_k psi | M U_k psi>`. Returns the sequence state `U_k psi`, the correlator, the
     /// final `<M>` and the eigenvalue.
-    #[allow(clippy::too_many_arguments)]
     pub fn nested_otoc<A: Amplitude>(
         &self,
         ctx: &Context,
-        b: &Propagator,
-        m: &Propagator,
+        (b, m): (&Propagator, &Propagator),
         psi: &[A],
-        time: f64,
-        steps: usize,
-        k: usize,
-        tolerance: f64,
+        (time, steps): (f64, usize),
+        (k, tolerance): (usize, f64),
     ) -> Result<(Buffer<A>, C64, f64, Option<i8>)> {
         if k == 0 || !(tolerance.is_finite() && tolerance >= 0.) {
             return Err(invalid(
@@ -334,18 +330,13 @@ impl Propagator {
 
     /// `C^(2k)(j dt)` for `j < samples`, every leg of sample `j` sliced into `max(1, j steps)` steps
     /// so the Trotter step stays fixed as the observation time grows.
-    #[allow(clippy::too_many_arguments)]
     pub fn nested_otoc_series<A: Amplitude>(
         &self,
         ctx: &Context,
-        b: &Propagator,
-        m: &Propagator,
+        (b, m): (&Propagator, &Propagator),
         psi: &[A],
-        dt: f64,
-        samples: usize,
-        steps: usize,
-        k: usize,
-        tolerance: f64,
+        (dt, samples, steps): (f64, usize, usize),
+        (k, tolerance): (usize, f64),
     ) -> Result<Vec<C64>> {
         if samples == 0 || steps == 0 || !(dt.is_finite() && dt > 0.) {
             return Err(invalid(
@@ -356,13 +347,10 @@ impl Propagator {
             .map(|j| {
                 self.nested_otoc(
                     ctx,
-                    b,
-                    m,
+                    (b, m),
                     psi,
-                    j as f64 * dt,
-                    (j * steps).max(1),
-                    k,
-                    tolerance,
+                    (j as f64 * dt, (j * steps).max(1)),
+                    (k, tolerance),
                 )
                 .map(|outcome| outcome.1)
             })
@@ -764,8 +752,7 @@ pub fn qpe<A: Amplitude>(
                 super::evolution::exponential(
                     ctx,
                     &basis,
-                    &[&generator],
-                    &[std::f64::consts::TAU / width],
+                    (&[&generator], &[std::f64::consts::TAU / width]),
                     &mut next[..d],
                     1,
                     &[],

@@ -154,316 +154,15 @@ pub struct PeriodicResult {
     pub options: Options,
     _memory: Reservation,
 }
-pub(super) fn sym_field(c: &Crystal, field: &[f64], out: &mut [f64]) {
-    if c.permutations.is_empty() {
-        out.copy_from_slice(field);
-        return;
-    }
-    for k in 0..field.len() {
-        out[k] =
-            c.permutations.iter().map(|p| field[p[k]]).sum::<f64>() / c.permutations.len() as f64;
-    }
-}
+mod fields;
+mod mixer;
+use fields::electrostatic;
+pub(super) use fields::{
+    electrostatic_energy, exchange_correlation, local_potential, local_potential_with,
+    magnetic_axial_rotations, reciprocal, sym_field, sym_pauli_fields, LocalPotential, Spectral,
+};
+use mixer::{pack, unpack, Mixer, MIXER_RESTART};
 
-/// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
-/// nonempty (each entry maps axial vectors `m`, `v_spin`, `tau_vec`, `d_k` from the crystal
-/// frame to its star image).
-pub(super) fn magnetic_axial_rotations(c: &Crystal) -> Result<Vec<nalgebra::Matrix3<f64>>> {
-    let description = c.description.as_ref().ok_or_else(|| {
-        invalid("symmetrizing magnetic spinor fields requires the setup description")
-    })?;
-    let group = description.point_group.as_ref().ok_or_else(|| {
-        invalid("symmetrizing magnetic spinor fields requires the point group rotations")
-    })?;
-    let flags = description
-        .operations
-        .as_ref()
-        .and_then(|o| o.anti_unitary.as_ref())
-        .ok_or_else(|| {
-            invalid("symmetrizing magnetic spinor fields requires anti_unitary operation flags")
-        })?;
-    if group.len() != c.permutations.len() || flags.len() != c.permutations.len() {
-        return Err(invalid(
-            "magnetic spinor symmetry operations do not match the crystal's permutations",
-        ));
-    }
-    Ok(group
-        .rotations()
-        .iter()
-        .zip(flags)
-        .map(|(r, &anti)| r * (r.determinant() * if anti { -1. } else { 1. }))
-        .collect())
-}
-
-/// Symmetrizes a 4-component spinor Pauli field `[n_or_v0, mx_or_vx, my_or_vy, mz_or_vz]` (`4 * n`)
-/// under the magnetic little group: channel 0 as a scalar, channels 1..4 as an axial vector
-/// transformed by `sigma_TR * det(R) R` (`sigma_TR = -1` for anti-unitary `T * g`, `+1` for unitary `g`).
-pub(super) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
-    let n = c.grid.index.points();
-    if fields.len() != 4 * n || out.len() != 4 * n {
-        return Err(invalid("spinor Pauli fields must match 4 * grid points"));
-    }
-    if c.permutations.is_empty() {
-        out.copy_from_slice(fields);
-        return Ok(());
-    }
-    sym_field(c, &fields[..n], &mut out[..n]);
-    let axial_t: Vec<nalgebra::Matrix3<f64>> = magnetic_axial_rotations(c)?
-        .into_iter()
-        .map(|m| m.transpose())
-        .collect();
-    let inv_n = 1. / c.permutations.len() as f64;
-    for k in 0..n {
-        let mut sum = nalgebra::Vector3::<f64>::zeros();
-        for (perm, m_t) in c.permutations.iter().zip(&axial_t) {
-            let p = perm[k];
-            sum +=
-                m_t * nalgebra::Vector3::new(fields[n + p], fields[2 * n + p], fields[3 * n + p]);
-        }
-        let avg = sum * inv_n;
-        out[n + k] = avg[0];
-        out[2 * n + k] = avg[1];
-        out[3 * n + k] = avg[2];
-    }
-    Ok(())
-}
-pub(super) fn reciprocal(c: &Crystal, fft: &mut Fft3, input: &[f64]) -> Result<Buffer<C64>> {
-    let mut out = c.context.allocate::<C64>(input.len())?;
-    for (a, &b) in out.as_mut_slice().iter_mut().zip(input) {
-        *a = C64::new(b, 0.);
-    }
-    fft.transform(out.as_mut_slice(), false)?;
-    for (k, v) in out.as_mut_slice().iter_mut().enumerate() {
-        *v *= c.phase.as_slice()[k] * c.grid.index.dv();
-    }
-    Ok(out)
-}
-fn inverse(c: &Crystal, fft: &mut Fft3, input: &[C64]) -> Result<Buffer<f64>> {
-    let mut out = c.context.allocate::<C64>(input.len())?;
-    for (k, value) in input.iter().enumerate() {
-        out.as_mut_slice()[k] = value * c.phase.as_slice()[k].conj() / c.grid.index.dv();
-    }
-    fft.transform(out.as_mut_slice(), true)?;
-    let mut real = c.context.allocate::<f64>(input.len())?;
-    for (r, v) in real.as_mut_slice().iter_mut().zip(out.as_slice()) {
-        *r = v.re;
-    }
-    Ok(real)
-}
-pub(super) fn derivative_into(
-    c: &Crystal,
-    fft: &mut Fft3,
-    input: &[f64],
-    axis: usize,
-    work: &mut [C64],
-    out: &mut [f64],
-) -> Result<()> {
-    let n = c.grid.index.points();
-    if input.len() != n || work.len() != n || out.len() != n {
-        return Err(invalid("derivative buffer lengths must match grid"));
-    }
-    for (k, value) in input.iter().enumerate() {
-        work[k] = C64::new(*value, 0.);
-    }
-    fft.transform(work, false)?;
-    for k in 0..n {
-        work[k] *= C64::new(0., c.xc_wave.as_slice()[axis * n + k]);
-    }
-    fft.transform(work, true)?;
-    for k in 0..n {
-        out[k] = work[k].re;
-    }
-    Ok(())
-}
-
-/// The crystal's spectral derivative as a [`GradientOperator`] (one complex work field).
-pub(super) struct Spectral<'a> {
-    c: &'a Crystal,
-    fft: &'a mut Fft3,
-    work: Buffer<C64>,
-}
-
-impl<'a> Spectral<'a> {
-    pub(super) fn new(c: &'a Crystal, fft: &'a mut Fft3) -> Result<Self> {
-        let work = c.context.allocate::<C64>(c.grid.index.points())?;
-        Ok(Self { c, fft, work })
-    }
-}
-
-impl GradientOperator for Spectral<'_> {
-    fn derivative(&mut self, field: &[f64], axis: usize, out: &mut [f64]) -> Result<()> {
-        derivative_into(self.c, self.fft, field, axis, self.work.as_mut_slice(), out)
-    }
-}
-
-struct Electro {
-    potential: Buffer<f64>,
-    moments: Buffer<C64>,
-}
-pub(super) fn electrostatic_energy(
-    c: &Crystal,
-    fft: &mut Fft3,
-    rho: &[f64],
-    q: &[C64],
-) -> Result<f64> {
-    let n = c.grid.index.points();
-    let h = c.channels;
-    let volume = n as f64 * c.grid.index.dv();
-    let rho = reciprocal(c, fft, rho)?;
-    let mut hats = c.context.allocate::<C64>(n)?;
-    let mut staged = c.context.allocate::<C64>(n)?;
-    let mut energy = c.eion + c.ion_constant;
-    for (a, &charge) in q.iter().enumerate().take(h) {
-        let table = c.hats.slice(a * n, staged.as_mut_slice())?;
-        for k in 0..n {
-            hats.as_mut_slice()[k] += charge * table[k];
-        }
-    }
-    for k in 0..n {
-        energy += c.kernel.as_slice()[k]
-            * (0.5 * rho.as_slice()[k].norm_sqr()
-                + (rho.as_slice()[k].conj() * (hats.as_slice()[k] + c.ion.as_slice()[k])).re)
-            / volume;
-    }
-    for a in 0..h {
-        let uq = (0..h)
-            .map(|b| c.u.as_slice()[a * h + b] * q[b])
-            .sum::<C64>();
-        energy += (0.5 * q[a].conj() * uq
-            + q[a].conj() * c.uion.as_slice()[a]
-            + q[a] * c.linear.as_slice()[a])
-            .re;
-    }
-    Ok(energy)
-}
-fn electrostatic(c: &Crystal, fft: &mut Fft3, rho: &[f64], q: &[C64]) -> Result<Electro> {
-    let n = c.grid.index.points();
-    let h = c.channels;
-    let volume = n as f64 * c.grid.index.dv();
-    let rho = reciprocal(c, fft, rho)?;
-    let mut hats = c.context.allocate::<C64>(n)?;
-    // One channel at a time: a stack on disk is read into this one reusable row.
-    let mut staged = c.context.allocate::<C64>(n)?;
-    let mut potential = c.context.allocate::<C64>(n)?;
-    let mut moments = c.context.allocate::<C64>(h)?;
-    for (a, &charge) in q.iter().enumerate().take(h) {
-        let table = c.hats.slice(a * n, staged.as_mut_slice())?;
-        for k in 0..n {
-            hats.as_mut_slice()[k] += charge * table[k];
-        }
-        moments.as_mut_slice()[a] = (0..n)
-            .map(|k| c.kernel.as_slice()[k] * rho.as_slice()[k].conj() * table[k])
-            .sum::<C64>()
-            / volume;
-    }
-    for k in 0..n {
-        potential.as_mut_slice()[k] =
-            c.kernel.as_slice()[k] * (rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k]);
-    }
-    for a in 0..h {
-        moments.as_mut_slice()[a] += (0..h)
-            .map(|b| q[b].conj() * c.u.as_slice()[b * h + a])
-            .sum::<C64>()
-            + c.uion.as_slice()[a].conj()
-            + c.linear.as_slice()[a];
-    }
-    Ok(Electro {
-        potential: inverse(c, fft, potential.as_slice())?,
-        moments,
-    })
-}
-pub(super) fn exchange_correlation(
-    c: &Crystal,
-    fft: &mut Fft3,
-    rho: &[f64],
-    tau: Option<&[f64]>,
-) -> Result<super::fields::Terms> {
-    if c.spinor {
-        return super::spinor::exchange_correlation(c, fft, rho, tau);
-    }
-    super::fields::evaluate(c, fft, rho, tau, c.spins)
-}
-pub(super) struct LocalPotential {
-    pub(super) local: Buffer<f64>,
-    pub(super) moments: Buffer<C64>,
-    pub(super) kinetic: Option<Buffer<f64>>,
-}
-pub(super) fn local_potential(
-    c: &Crystal,
-    fft: &mut Fft3,
-    rho: &[f64],
-    q: &[C64],
-    tau: Option<&[f64]>,
-) -> Result<LocalPotential> {
-    let terms = exchange_correlation(c, fft, rho, tau)?;
-    local_potential_with(c, fft, rho, q, terms.potential, terms.kinetic_potential)
-}
-/// [`local_potential`] with the exchange-correlation potentials `xc` (and a meta-GGA's kinetic
-/// ones) given: the electrostatics of `rho` and `q` added and the fields symmetrized. The
-/// real-time Hartree kernel passes the ground state's, masking the exchange-correlation term.
-pub(super) fn local_potential_with(
-    c: &Crystal,
-    fft: &mut Fft3,
-    rho: &[f64],
-    q: &[C64],
-    xc: Buffer<f64>,
-    kinetic: Option<Buffer<f64>>,
-) -> Result<LocalPotential> {
-    let n = c.grid.index.points();
-    let mut total = c.context.allocate::<f64>(n)?;
-    for k in 0..n {
-        total.as_mut_slice()[k] = if c.spinor {
-            rho[k]
-        } else {
-            (0..c.spins).map(|s| rho[s * n + k]).sum()
-        };
-    }
-    let electro = electrostatic(c, fft, total.as_slice(), q)?;
-    let (mut xc, mut kinetic) = (xc, kinetic);
-    if c.spinor && !c.time_reversal {
-        let mut work = c.context.allocate::<f64>(4 * n)?;
-        work.as_mut_slice().copy_from_slice(xc.as_slice());
-        for k in 0..n {
-            work.as_mut_slice()[k] += electro.potential.as_slice()[k];
-        }
-        sym_pauli_fields(c, work.as_slice(), xc.as_mut_slice())?;
-        if let Some(v) = &mut kinetic {
-            work.as_mut_slice().copy_from_slice(v.as_slice());
-            sym_pauli_fields(c, work.as_slice(), v.as_mut_slice())?;
-        }
-    } else {
-        let mut work = c.context.allocate::<f64>(n)?;
-        for s in 0..c.field_channels() {
-            for k in 0..n {
-                work.as_mut_slice()[k] = xc.as_slice()[s * n + k]
-                    + if !c.spinor || s == 0 {
-                        electro.potential.as_slice()[k]
-                    } else {
-                        0.
-                    };
-            }
-            sym_field(
-                c,
-                work.as_slice(),
-                &mut xc.as_mut_slice()[s * n..(s + 1) * n],
-            );
-            if let Some(v) = &mut kinetic {
-                work.as_mut_slice()
-                    .copy_from_slice(&v.as_slice()[s * n..(s + 1) * n]);
-                sym_field(
-                    c,
-                    work.as_slice(),
-                    &mut v.as_mut_slice()[s * n..(s + 1) * n],
-                );
-            }
-        }
-    }
-    Ok(LocalPotential {
-        local: xc,
-        moments: electro.moments,
-        kinetic,
-    })
-}
 pub fn diagonalize(
     c: &Crystal,
     data: &KPoint,
@@ -571,52 +270,48 @@ pub fn diagonalize_with_solver_ws(
     diagonalize_with_solver_ws_irreps(
         c,
         data,
-        v,
-        w,
-        kinetic_potential,
-        hubbard,
-        exchange,
-        eigensolver,
-        switch_tolerance,
-        current_residual,
-        previous_y,
-        projector_ws,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn diagonalize_with_solver_ws_irreps(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
-    eigensolver: Eigensolver,
-    switch_tolerance: f64,
-    current_residual: f64,
-    previous_y: Option<&Matrix>,
-    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
-    irrep_projectors: Option<&super::irreps::IrrepProjectors>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
-    if c.spinor {
-        return super::spinor::diagonalize_with_solver_and_irreps(
-            c,
-            data,
-            v,
-            w,
-            kinetic_potential,
+        super::spinor::SpinorPotential {
+            fields: v,
+            moments: w,
+            kinetic: kinetic_potential,
             hubbard,
             exchange,
+        },
+        super::spinor::SpinorDiagOptions {
             eigensolver,
             switch_tolerance,
             current_residual,
             previous_y,
-            irrep_projectors,
-        );
+            irrep_projectors: None,
+        },
+        projector_ws,
+    )
+}
+
+fn diagonalize_with_solver_ws_irreps(
+    c: &Crystal,
+    data: &KPoint,
+    potential: super::spinor::SpinorPotential<'_>,
+    diag: super::spinor::SpinorDiagOptions<'_>,
+    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
+) -> Result<(Vec<f64>, Matrix, Matrix)> {
+    if c.spinor {
+        return super::spinor::diagonalize_with_solver_and_irreps(c, data, potential, diag);
     }
+    let super::spinor::SpinorPotential {
+        fields: v,
+        moments: w,
+        kinetic: kinetic_potential,
+        hubbard,
+        exchange,
+    } = potential;
+    let super::spinor::SpinorDiagOptions {
+        eigensolver,
+        switch_tolerance,
+        current_residual,
+        previous_y,
+        irrep_projectors: _,
+    } = diag;
     let h = super::terms::hamiltonian(
         c,
         data,
@@ -887,236 +582,6 @@ pub(super) fn energy(
     energies.add(EnergySlot::Constant, c.constant);
     Ok(energies)
 }
-fn pack(c: &Crystal, rho: &[f64], q: &[C64], tau: Option<&[f64]>) -> Vec<C64> {
-    let n = c.grid.index.points();
-    let fields = c.field_channels() * n;
-    let end = fields + c.channels;
-    let mut x = vec![C64::default(); end + tau.map_or(0, |t| t.len())];
-    if c.spinor {
-        for (to, &from) in x[..fields].iter_mut().zip(rho) {
-            *to = C64::new(from, 0.);
-        }
-    } else {
-        for k in 0..n {
-            x[k] = C64::new(
-                if c.spins == 1 {
-                    rho[k]
-                } else {
-                    rho[k] + rho[n + k]
-                },
-                0.,
-            );
-            if c.spins == 2 {
-                x[n + k] = C64::new(rho[k] - rho[n + k], 0.);
-            }
-        }
-    }
-    x[fields..end].copy_from_slice(q);
-    if let Some(tau) = tau {
-        for (to, &from) in x[end..].iter_mut().zip(tau) {
-            *to = C64::new(from, 0.);
-        }
-    }
-    x
-}
-fn unpack(c: &Crystal, x: &[C64], rho: &mut [f64], q: &mut [C64], tau: Option<&mut [f64]>) {
-    let n = c.grid.index.points();
-    let fields = c.field_channels() * n;
-    if c.spinor {
-        for (to, from) in rho.iter_mut().zip(&x[..fields]) {
-            *to = from.re;
-        }
-    } else {
-        for k in 0..n {
-            if c.spins == 1 {
-                rho[k] = x[k].re;
-            } else {
-                rho[k] = 0.5 * (x[k] + x[n + k]).re;
-                rho[n + k] = 0.5 * (x[k] - x[n + k]).re;
-            }
-        }
-    }
-    let end = fields + c.channels;
-    q.copy_from_slice(&x[fields..end]);
-    if let Some(tau) = tau {
-        for (to, from) in tau.iter_mut().zip(&x[end..]) {
-            *to = from.re;
-        }
-    }
-}
-/// The growth of the squared residual, over the smallest one the history holds, at which a
-/// restarting mixer drops its history ([`Crystal::solve_with`]): 4 is a doubling of the norm.
-/// Measured on the flipped-moment Ni triangle with U (`periodic_magnetic_symmetry`): a doubling
-/// converges the stalled run in 116 iterations, tripling it in 189, and 1.4 times not within 200.
-const MIXER_RESTART: f64 = 4.;
-
-struct Mixer {
-    history: Vec<(StoredMatrix, StoredMatrix)>,
-    gram: Vec<Vec<f64>>,
-    spec: Option<Buffer<C64>>,
-    /// `Some(factor)`: start the history again when the residual grows past `factor` times the
-    /// smallest squared residual in it. `None` is the plain mixer.
-    restart: Option<f64>,
-}
-impl Mixer {
-    fn next(
-        &mut self,
-        c: &Crystal,
-        fft: &mut Fft3,
-        input: Vec<C64>,
-        output: Vec<C64>,
-        options: &Options,
-        warmup: bool,
-        unit_from: usize,
-    ) -> Result<Vec<C64>> {
-        let residual = output
-            .iter()
-            .zip(&input)
-            .map(|(a, b)| a - b)
-            .collect::<Vec<_>>();
-        let use_diis = options.algorithm == ScfAlgorithm::Diis && options.history > 1 && !warmup;
-        let (mut x, mut r) = if !use_diis {
-            (input, residual)
-        } else {
-            if self.history.len() >= options.history {
-                self.history.remove(0);
-                self.gram.remove(0);
-                for row in &mut self.gram {
-                    row.remove(0);
-                }
-            }
-            let archive = c
-                .context
-                .offloads(product(&[input.len(), 16, 2, options.history])?);
-            let field_limit = c.grid.index.points() * c.field_channels();
-            let channel_limit = field_limit + c.channels;
-            let dv = c.grid.index.dv();
-            let mut new_row = Vec::with_capacity(self.history.len() + 1);
-            for (i, hist) in self.history.iter().enumerate() {
-                let old_r = hist.1.matrix(&c.context)?;
-                let dot: f64 = old_r
-                    .iter()
-                    .zip(residual.iter())
-                    .enumerate()
-                    .map(|(k, (a, b))| {
-                        (a.conj() * b).re
-                            * if (k < field_limit || k >= channel_limit) && k < unit_from {
-                                dv
-                            } else {
-                                1.
-                            }
-                    })
-                    .sum();
-                self.gram[i].push(dot);
-                new_row.push(dot);
-            }
-            let self_dot: f64 = residual
-                .iter()
-                .enumerate()
-                .map(|(k, a)| {
-                    a.norm_sqr()
-                        * if (k < field_limit || k >= channel_limit) && k < unit_from {
-                            dv
-                        } else {
-                            1.
-                        }
-                })
-                .sum();
-            new_row.push(self_dot);
-            // A residual that has grown past the best one stored means the steps in the history
-            // describe a region the iteration has left (an unstable direction of the mixed
-            // state): the extrapolation from them is no longer a descent. Start the history again.
-            if let Some(factor) = self.restart {
-                let smallest = self
-                    .gram
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| row[i])
-                    .fold(f64::INFINITY, f64::min);
-                if self_dot > factor * smallest {
-                    self.history.clear();
-                    self.gram.clear();
-                    new_row = vec![self_dot];
-                }
-            }
-            self.gram.push(new_row);
-
-            self.history.push((
-                StoredMatrix::new(&c.context, Matrix::from_vec(input.len(), 1, input), archive)?,
-                StoredMatrix::new(
-                    &c.context,
-                    Matrix::from_vec(residual.len(), 1, residual),
-                    archive,
-                )?,
-            ));
-            let h = self.history.len();
-            let mut b = DMatrix::<f64>::zeros(h + 1, h + 1);
-            for i in 0..h {
-                for j in 0..h {
-                    b[(i, j)] = self.gram[i][j];
-                }
-                b[(i, h)] = -1.;
-                b[(h, i)] = -1.;
-            }
-            let mut rhs = DVector::zeros(h + 1);
-            rhs[h] = -1.;
-            let alpha = b
-                .lu()
-                .solve(&rhs)
-                .filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e12));
-            let mut x = vec![C64::default(); output.len()];
-            let mut r = x.clone();
-            for i in 0..h {
-                let a = alpha
-                    .as_ref()
-                    .map_or(if i == h - 1 { 1. } else { 0. }, |a| a[i]);
-                let input = self.history[i].0.matrix(&c.context)?;
-                let residual = self.history[i].1.matrix(&c.context)?;
-                for k in 0..x.len() {
-                    x[k] += a * input[k];
-                    r[k] += a * residual[k];
-                }
-            }
-            (x, r)
-        };
-        let n = c.grid.index.points();
-        if self.spec.as_ref().is_none_or(|b| b.as_slice().len() != n) {
-            self.spec = Some(c.context.allocate::<C64>(n)?);
-        }
-        let spec = self.spec.as_mut().unwrap();
-        spec.as_mut_slice().copy_from_slice(&r[..n]);
-        fft.transform(spec.as_mut_slice(), false)?;
-        for k in 0..n {
-            spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
-        }
-        fft.transform(spec.as_mut_slice(), true)?;
-        for (k, r) in r.iter_mut().enumerate().take(n) {
-            *r = C64::new(spec.as_slice()[k].re, 0.);
-        }
-        let spin_beta = options.spin_mixing.unwrap_or(options.mixing);
-        if c.spins == 2 && (spin_beta - options.mixing).abs() > 1e-12 {
-            for (x_val, r_val) in x[..n].iter_mut().zip(&r[..n]) {
-                *x_val += options.mixing * r_val;
-            }
-            for (x_val, r_val) in x[n..2 * n].iter_mut().zip(&r[n..2 * n]) {
-                *x_val += spin_beta * r_val;
-            }
-            for (x_val, r_val) in x[2 * n..].iter_mut().zip(&r[2 * n..]) {
-                *x_val += options.mixing * r_val;
-            }
-        } else {
-            for (x_val, r_val) in x.iter_mut().zip(&r) {
-                *x_val += options.mixing * r_val;
-            }
-        }
-        if x.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
-            return Err(mandacaru_math::Error::Kernel(
-                "nonfinite periodic density mixing".into(),
-            ));
-        }
-        Ok(x)
-    }
-}
 impl Crystal {
     pub fn solve(&self, options: &Options) -> Result<PeriodicResult> {
         self.solve_with(options, None, None)
@@ -1160,8 +625,14 @@ impl Crystal {
         shifts: Option<&[Matrix]>,
         hubbard_override: Option<&super::hubbard::Spec>,
     ) -> Result<PeriodicResult> {
-        let first =
-            self.solve_from_hubbard(options, initial, shifts, None, None, true, hubbard_override)?;
+        let first = self.solve_from_hubbard(
+            options,
+            initial,
+            shifts,
+            None,
+            (None, true),
+            hubbard_override,
+        )?;
         if first.converged {
             return Ok(first);
         }
@@ -1188,8 +659,7 @@ impl Crystal {
                     None,
                     shifts,
                     Some(&start),
-                    None,
-                    true,
+                    (None, true),
                     hubbard_override,
                 ) {
                     Ok(run) => run,
@@ -1214,8 +684,7 @@ impl Crystal {
                 initial,
                 shifts,
                 None,
-                Some(MIXER_RESTART),
-                true,
+                (Some(MIXER_RESTART), true),
                 hubbard_override,
             ) {
                 Ok(run) if run.converged => return Ok(run),
@@ -1241,21 +710,18 @@ impl Crystal {
             initial,
             shifts,
             start,
-            restart,
-            use_double_group_blocking,
+            (restart, use_double_group_blocking),
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_from_hubbard(
         &self,
         options: &Options,
         initial: Option<&PeriodicResult>,
         shifts: Option<&[Matrix]>,
         start: Option<&[Vec<C64>]>,
-        restart: Option<f64>,
-        use_double_group_blocking: bool,
+        (restart, use_double_group_blocking): (Option<f64>, bool),
         hubbard_override: Option<&super::hubbard::Spec>,
     ) -> Result<PeriodicResult> {
         let c = self;
@@ -1498,28 +964,32 @@ impl Crystal {
                     diagonalize_with_solver_ws_irreps(
                         c,
                         &c.points[k_idx],
-                        if c.spinor {
-                            v.as_slice()
-                        } else {
-                            &v.as_slice()[s * n..(s + 1) * n]
-                        },
-                        w.as_slice(),
-                        // A spinor's v_tau, like its v, is one block per Pauli channel.
-                        kinetic_potential.as_ref().map(|v| {
-                            if c.spinor {
+                        super::spinor::SpinorPotential {
+                            fields: if c.spinor {
                                 v.as_slice()
                             } else {
                                 &v.as_slice()[s * n..(s + 1) * n]
-                            }
-                        }),
-                        effective_operators.as_ref().map(|o| &o[s]),
-                        hybrid.map(|_| &exchange_in[idx]),
-                        options.eigensolver,
-                        options.switch_tolerance,
-                        current_residual,
-                        previous_y[idx].as_ref(),
+                            },
+                            moments: w.as_slice(),
+                            // A spinor's v_tau, like its v, is one block per Pauli channel.
+                            kinetic: kinetic_potential.as_ref().map(|v| {
+                                if c.spinor {
+                                    v.as_slice()
+                                } else {
+                                    &v.as_slice()[s * n..(s + 1) * n]
+                                }
+                            }),
+                            hubbard: effective_operators.as_ref().map(|o| &o[s]),
+                            exchange: hybrid.map(|_| &exchange_in[idx]),
+                        },
+                        super::spinor::SpinorDiagOptions {
+                            eigensolver: options.eigensolver,
+                            switch_tolerance: options.switch_tolerance,
+                            current_residual,
+                            previous_y: previous_y[idx].as_ref(),
+                            irrep_projectors: irrep_blocks[k_idx].as_ref(),
+                        },
                         ws.as_mut(),
-                        irrep_blocks[k_idx].as_ref(),
                     )
                 })?;
                 for (idx, (eps, coeff, y_ortho)) in solved.into_iter().enumerate() {

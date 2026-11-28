@@ -910,7 +910,7 @@ class QiskitProvider(CircuitProvider):
         import hashlib
 
         parts = [str(int(n_qubits)), repr(sorted(int(q) for q in occupied)),
-                 repr(_native.rounded(np.asarray(thetas, dtype=float).ravel().tolist(), 12)),
+                 repr(_native.round_values(np.asarray(thetas, dtype=float).ravel().tolist(), 12)),
                  repr([sorted((str(l), complex(c)) for l, c in
                               getattr(g, "terms", {}).items())
                        for g in generators]),

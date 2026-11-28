@@ -3,11 +3,14 @@
 //! with the messages written as the user reads them (`format`); whole calculations run from one
 //! request in `session`, and the keyed lines of the run log's blocks are written in `run_log`.
 
+pub mod bibliography;
+pub mod finite_size;
 pub mod format;
 pub mod methods;
 pub mod request;
 pub mod run_log;
 pub mod session;
+pub mod workflows;
 
 /// A refused request, with the Python exception class the interface raises it as.
 #[derive(Clone, Debug, PartialEq)]

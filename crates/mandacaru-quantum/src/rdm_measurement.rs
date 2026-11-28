@@ -18,6 +18,9 @@ use super::{algebra::Term, properties::SpatialRdms, Encoding, C64};
 use mandacaru_math::{product, Context, Error, Reservation, Result};
 use std::collections::HashMap;
 
+/// One measurement basis request: `(basis_rotations, labeled_observables)`.
+pub type MeasurementRequest = (Vec<(String, f64)>, Vec<(String, u32)>);
+
 /// Pauli coefficients at or below this are roundoff of the mapping and are not measured.
 const ZERO: f64 = 1e-14;
 
@@ -266,8 +269,7 @@ impl RdmMeasurement {
     /// read on the same shots, gives the covariance of two strings of the basis.
     /// `exp(i pi/4 Y)` turns `X` into `Z` and `exp(-i pi/4 X)` turns `Y` into `Z`, both with a
     /// plus sign, so the value of a rotated string is the value of the string it stands for.
-    #[allow(clippy::type_complexity)]
-    pub fn requests(&self) -> Vec<(Vec<(String, f64)>, Vec<(String, u32)>)> {
+    pub fn requests(&self) -> Vec<MeasurementRequest> {
         let n = self.n_qubits;
         let label = |x: u64, z: u64| {
             Term {

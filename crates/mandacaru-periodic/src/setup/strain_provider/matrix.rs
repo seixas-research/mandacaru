@@ -213,7 +213,7 @@ impl StrainSetup<'_> {
                                     let pair = VOIGT
                                         .iter()
                                         .position(|&(p, q)| (p, q) == (a, b) || (q, p) == (a, b))
-                                        .expect("a pair of axes is one of the six");
+                                        .ok_or_else(|| invalid("invalid Voigt axis pair"))?;
                                     symbol[at][d] -= weight * trace_re(h, &symbols[pair]);
                                 }
                             }
@@ -243,7 +243,10 @@ impl StrainSetup<'_> {
                     let h = &items[at].matrix;
                     let y = match items[at].form {
                         Form::Kinetic => {
-                            let ket = &kinetic.as_ref().expect("formed above").ket;
+                            let ket = &kinetic
+                                .as_ref()
+                                .ok_or_else(|| invalid("kinetic ket was not prepared"))?
+                                .ket;
                             complex_product(
                                 ket.view((range.start, 0), (nb, m)),
                                 false,

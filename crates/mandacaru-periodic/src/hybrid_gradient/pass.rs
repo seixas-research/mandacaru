@@ -265,10 +265,8 @@ pub(super) fn run<M: MatrixSource + Sync>(
                         sweep.source(
                             lanes,
                             &target,
-                            s * nk + source.point,
-                            source,
-                            screening,
-                            exxdiv,
+                            (s * nk + source.point, source),
+                            (screening, exxdiv),
                             &mut adds,
                         )?;
                     }
@@ -284,15 +282,12 @@ pub(super) fn run<M: MatrixSource + Sync>(
 }
 
 impl Sweep<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn source(
         &self,
         lanes: &mut [StateLane],
         t: &Target,
-        z_source: usize,
-        source: &OccupiedStates,
-        screening: Screening,
-        exxdiv: ExxDivTreatment,
+        (z_source, source): (usize, &OccupiedStates),
+        (screening, exxdiv): (Screening, ExxDivTreatment),
         adds: &mut Vec<Add>,
     ) -> Result<()> {
         let c = self.c;
@@ -325,12 +320,8 @@ impl Sweep<'_> {
                         self.state(
                             lane,
                             t,
-                            z_source,
-                            source,
-                            first + offset,
-                            kernel.as_slice(),
-                            shapes.as_slice(),
-                            &dshapes,
+                            (z_source, source, first + offset),
+                            (kernel.as_slice(), shapes.as_slice(), &dshapes),
                             du_source.as_ref(),
                         )
                     })?;
@@ -342,17 +333,12 @@ impl Sweep<'_> {
     }
 
     /// The additions of one occupied state against the target.
-    #[allow(clippy::too_many_arguments)]
     fn state(
         &self,
         lane: &mut StateLane,
         t: &Target,
-        z_source: usize,
-        source: &OccupiedStates,
-        state: usize,
-        kernel: &[f64],
-        shapes: &[C64],
-        dshapes: &[Buffer<C64>; 3],
+        (z_source, source, state): (usize, &OccupiedStates, usize),
+        (kernel, shapes, dshapes): (&[f64], &[C64], &[Buffer<C64>; 3]),
         du_source: Option<&[Buffer<C64>; 3]>,
     ) -> Result<Vec<Add>> {
         let c = self.c;
@@ -558,7 +544,9 @@ impl Sweep<'_> {
         let (c, t) = (self.c, a.t);
         let (m, n) = (c.m, c.grid.index.points());
         let owner = self.motion.map(|mo| mo.owner()).unwrap_or(&[]);
-        let du = t.du.as_ref().unwrap();
+        let du =
+            t.du.as_ref()
+                .ok_or_else(|| crate::invalid("missing orbital derivative buffers"))?;
         let coefficients = &a.source.coefficients[a.state];
         let components = components(c);
         let atoms = self.aug.sites().atoms.len();

@@ -250,7 +250,7 @@ impl<'a> Probe for MolecularProbe<'a> {
             .corrections
             .as_ref()
             .and_then(|c| c.hubbard.as_ref())
-            .expect("checked in new");
+            .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
         let s_ops = build_shift_matrices(hub, m, self.spinor, self.channels, &self.axes, shifts);
         let occ_counts: Vec<usize> = if self.spinor {
@@ -283,7 +283,7 @@ impl<'a> Probe for MolecularProbe<'a> {
             .corrections
             .as_ref()
             .and_then(|c| c.hubbard.as_ref())
-            .expect("checked in new");
+            .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
         let s_ops = build_shift_matrices(hub, m, self.spinor, self.channels, &self.axes, shifts);
         let res = if self.spinor {

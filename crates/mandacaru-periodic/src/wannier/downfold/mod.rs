@@ -238,11 +238,14 @@ impl Wannier {
         ids.dedup();
         let located: Vec<Mode> = modes
             .iter()
-            .map(|(n, r)| Mode {
-                at: ids.iter().position(|i| i == n).unwrap(),
-                cell: *r,
+            .map(|(n, r)| {
+                let at = ids
+                    .iter()
+                    .position(|i| i == n)
+                    .ok_or_else(|| invalid("missing fragment function id"))?;
+                Ok(Mode { at, cell: *r })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let cell = Cell::of(crystal, self.size)?;
         let ctx = &crystal.context;
         let spins = self.channels.len();
@@ -275,7 +278,7 @@ impl Wannier {
             .map(|p| p.norms(&setup, box_cell))
             .collect::<Result<Vec<_>>>()?;
         let screened = match request.screening {
-            Some(_) => {
+            Some(screening) => {
                 let remainders = Remainders::new(ctx, &setup)?;
                 let mut rest = Rest::new(
                     self,
@@ -283,7 +286,7 @@ impl Wannier {
                     &remainders,
                     &cell,
                     &ids,
-                    request.screening.unwrap(),
+                    screening,
                     request.cutoff,
                     request.bands,
                 )?;
@@ -388,11 +391,14 @@ impl Wannier {
         ids.dedup();
         let located: Vec<Mode> = modes
             .iter()
-            .map(|(n, r)| Mode {
-                at: ids.iter().position(|i| i == n).unwrap(),
-                cell: *r,
+            .map(|(n, r)| {
+                let at = ids
+                    .iter()
+                    .position(|i| i == n)
+                    .ok_or_else(|| invalid("missing fragment function id"))?;
+                Ok(Mode { at, cell: *r })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let cell = Cell::of(crystal, self.size)?;
         let functions = supercell_functions(crystal, channel, &cell, &ids)?;
         let pairs = Pairs::new(crystal, &setup, &cell, &functions, &located)?;

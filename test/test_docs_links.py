@@ -238,15 +238,18 @@ def test_the_methods_table_matches_the_code():
 
 
 def test_every_constructor_parameter_is_documented():
-    """The class docstring is the options reference: one entry per parameter."""
-    import inspect
-
-    cls, options = _constructor()
-    doc = inspect.getdoc(cls) or ""
+    """``reference/options.md`` is the options reference: one entry per parameter."""
+    _cls, options = _constructor()
+    path = os.path.join(DOCS, "reference", "options.md")
+    assert os.path.isfile(path), "docs/source/reference/options.md is the options reference"
+    text = open(path, encoding="utf-8").read()
+    assert "(options-reference)=" in text, (
+        "the options reference needs the '(options-reference)=' target"
+    )
     missing = sorted(name for name in options
-                     if not re.search(rf"^{re.escape(name)}\s*:", doc, re.M))
-    assert not missing, ("constructor parameter(s) with no 'name : type' entry in the "
-                         "Mandacaru docstring: " + ", ".join(missing))
+                     if not re.search(rf"^###\s+`{re.escape(name)}`\s*$", text, re.M))
+    assert not missing, ("constructor parameter(s) with no '### `name`' entry in "
+                         "docs/source/reference/options.md: " + ", ".join(missing))
 
 
 def test_example_files_named_in_the_manual_exist():

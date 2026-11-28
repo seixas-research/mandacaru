@@ -366,12 +366,14 @@ pub fn time_spectrum<'py>(
                 kind,
                 &samples,
                 columns,
-                time_step,
-                strength,
-                &frequencies,
-                damping,
-                window,
-                atomic_units,
+                spectra::UserSpectrumParams {
+                    time_step,
+                    strength,
+                    frequencies: &frequencies,
+                    damping,
+                    window,
+                    atomic: atomic_units,
+                },
             )
         })
         .map_err(error)?;

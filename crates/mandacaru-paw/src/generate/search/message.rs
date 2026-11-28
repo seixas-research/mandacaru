@@ -28,8 +28,12 @@ pub fn general(value: f64, precision: usize, plus: bool) -> String {
         return format!("{value}");
     }
     let scientific = format!("{:.*e}", precision - 1, value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').expect("scientific notation");
-    let exponent: i32 = exponent.parse().expect("an integer exponent");
+    let Some((mantissa, exponent)) = scientific
+        .split_once('e')
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+    else {
+        return format!("{sign}{scientific}");
+    };
     let trim = |text: &str| -> String {
         if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.').to_string()

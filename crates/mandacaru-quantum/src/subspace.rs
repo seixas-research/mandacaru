@@ -122,15 +122,18 @@ impl QuantumProblem {
         evolution::evaluate_from_row::<A>(
             &self.context,
             self.register("a subspace calculation")?,
-            &self.hamiltonian,
-            self.dense.as_ref().map(|x| x.as_slice()),
-            self.sparse.as_ref(),
-            &ops,
-            parameters,
-            trotter,
-            None,
-            ref_row,
-            sparse_kernels,
+            evolution::HamiltonianRef {
+                h: &self.hamiltonian,
+                dense: self.dense.as_ref().map(|x| x.as_slice()),
+                sparse: self.sparse.as_ref(),
+            },
+            (&ops, parameters),
+            evolution::EvalConfig {
+                trotter,
+                initial: None,
+                start_row: ref_row,
+                sparse_kernels,
+            },
         )
     }
     pub(super) fn subspace_probe_with<'p, A: Amplitude>(
@@ -152,15 +155,18 @@ impl QuantumProblem {
             let forward = evolution::forward_from_row::<A>(
                 &self.context,
                 basis,
-                &self.hamiltonian,
-                self.dense.as_ref().map(|x| x.as_slice()),
-                self.sparse.as_ref(),
-                &ops,
-                &theta,
-                trotter,
-                None,
-                ref_row,
-                sparse_kernels,
+                evolution::HamiltonianRef {
+                    h: &self.hamiltonian,
+                    dense: self.dense.as_ref().map(|x| x.as_slice()),
+                    sparse: self.sparse.as_ref(),
+                },
+                (&ops, &theta),
+                evolution::EvalConfig {
+                    trotter,
+                    initial: None,
+                    start_row: ref_row,
+                    sparse_kernels,
+                },
             )?;
             weighted_energy += w * forward.energy();
             forwards.push((*w, forward));
@@ -269,7 +275,9 @@ impl QuantumProblem {
         let (energies, states) = self.diagonalize_subspace(&bare_states)?;
         let ground_state = by_precision!(self.precision, A => {
             let mut single = stack::<A>(&self.context, 1, d)?;
-            let src = A::view(&states).expect("eigenstates have the problem's precision");
+            let src = A::view(&states).ok_or_else(|| {
+                mandacaru_math::Error::Invalid("eigenstates do not match problem precision".into())
+            })?;
             single.as_mut_slice().copy_from_slice(&src[..d]);
             A::wrap(single)
         });
@@ -737,8 +745,10 @@ impl QuantumProblem {
             };
             let mut states = stack::<A>(ctx, k, d)?;
             for (j, st) in final_states.iter().enumerate() {
-                states.as_mut_slice()[j * d..(j + 1) * d]
-                    .copy_from_slice(A::view(st).expect("state has the problem's precision"));
+                let src = A::view(st).ok_or_else(|| {
+                    mandacaru_math::Error::Invalid("state does not match problem precision".into())
+                })?;
+                states.as_mut_slice()[j * d..(j + 1) * d].copy_from_slice(src);
             }
             if options.adapt && (!options.reuse_evaluations || !screened_final) {
                 let mut gradients = ctx.allocate::<f64>(self.pool.len())?;

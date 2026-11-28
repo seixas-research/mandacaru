@@ -74,10 +74,9 @@ class PeriodicPoissonSolver:
             self.step = np.array([[value, 0.0, 0.0], [0.0, value, 0.0], [0.0, 0.0, value]])
         else:
             raise ValueError("give step or spacing")
-        self.dV, self.cell, self.volume = _native.grid_cell(self.step.tolist(), list(self.shape))
-        self.L = self.shape
-        self.workers = workers
-        self._kernel = _native.periodic_poisson_kernel(self.shape, self.step, self.dV)
+        setup = _native.periodic_poisson_setup(self.shape, self.step)
+        self.dV, self.cell, self.volume, self._kernel = float(setup["dv"]), setup["cell"], float(setup["volume"]), setup["kernel"]
+        self.L, self.workers = self.shape, workers
 
     def solve(self, rho_flat: np.ndarray) -> np.ndarray:
         return self.solve_stack(rho_flat[None, :])[0]
@@ -118,24 +117,21 @@ class TruncatedCoulombSolver:
         self.step = np.ascontiguousarray(step, dtype=float)
         if self.step.shape != (3, 3):
             raise ValueError(f"step must be a 3x3 matrix, got {self.step.shape}")
-        self.dV, self.cell, self.volume = _native.grid_cell(self.step.tolist(), list(self.shape))
-        self.L = self.shape
-        self.workers = workers
-        self.real_kernel = wigner_seitz_kernel(self.shape, self.step, shells)
-        self._kernel = _native.truncated_coulomb_kernel(self.real_kernel, self.shape)
-        self.even = True
+        setup = _native.truncated_coulomb_setup(self.shape, self.step, shells=int(shells))
+        self.dV, self.cell, self.volume = float(setup["dv"]), setup["cell"], float(setup["volume"])
+        self.L, self.workers, self.even = self.shape, workers, True
+        self.real_kernel, self._kernel = np.ascontiguousarray(setup["real_kernel"]), setup["kernel"]
+        self._enclosed_volume, self._minimum_image_radius = float(setup["enclosed_volume"]), float(setup["minimum_image_radius"])
 
     @property
     def enclosed_volume(self) -> float:
         """Volume the kernel covers, in Bohr^3."""
-        vol, _ = _native.wigner_seitz_metrics(self.real_kernel, self.dV)
-        return float(vol)
+        return self._enclosed_volume
 
     @property
     def minimum_image_radius(self) -> float:
         """Largest minimum-image distance on the grid, in Bohr."""
-        _, rad = _native.wigner_seitz_metrics(self.real_kernel, self.dV)
-        return float(rad)
+        return self._minimum_image_radius
 
     def solve(self, rho_flat: np.ndarray) -> np.ndarray:
         """Truncated-Coulomb potential of one density on the grid."""
@@ -164,23 +160,24 @@ class FiniteSizeCorrection:
     n_electrons: float
     volume: float
     energy_per_cell: float | None = None
+    _correction_per_cell: float = 0.0
+    _mpc_energy_per_cell: float | None = None
+    _per_electron: float = 0.0
 
     @property
     def correction_per_cell(self) -> float:
         """The correction to add to a per-primitive-cell energy, in Hartree."""
-        return _native.ratio(float(self.correction), float(self.n_cells))
+        return self._correction_per_cell
 
     @property
     def mpc_energy_per_cell(self) -> float | None:
         """The MPC energy per primitive cell, in Hartree."""
-        if self.energy_per_cell is None:
-            return None
-        return _native.total([float(self.energy_per_cell), float(self.correction_per_cell)])
+        return self._mpc_energy_per_cell
 
     @property
     def per_electron(self) -> float:
         """The correction per electron, in Hartree -- the comparable figure."""
-        return _native.ratio(float(self.correction), float(self.n_electrons)) if self.n_electrons else 0.0
+        return self._per_electron
 
     def in_units(self, units: str = "eV") -> "FiniteSizeCorrection":
         """The same record with every energy converted out of Hartree."""
@@ -190,13 +187,11 @@ class FiniteSizeCorrection:
             return None if value is None else float(from_hartree(value, units))
 
         return FiniteSizeCorrection(
-            hole_energy_periodic=convert(self.hole_energy_periodic),
-            hole_energy_truncated=convert(self.hole_energy_truncated),
-            correction=convert(self.correction),
-            n_cells=self.n_cells,
-            n_electrons=self.n_electrons,
-            volume=self.volume,
-            energy_per_cell=convert(self.energy_per_cell))
+            hole_energy_periodic=convert(self.hole_energy_periodic), hole_energy_truncated=convert(self.hole_energy_truncated),
+            correction=convert(self.correction), n_cells=self.n_cells, n_electrons=self.n_electrons,
+            volume=self.volume, energy_per_cell=convert(self.energy_per_cell),
+            _correction_per_cell=convert(self._correction_per_cell), _mpc_energy_per_cell=convert(self._mpc_energy_per_cell),
+            _per_electron=convert(self._per_electron))
 
     def summary(self) -> str:
         """One line, in eV, for a run log or a console."""
@@ -229,17 +224,13 @@ def exchange_correlation_hole_energy(eri_periodic, eri_truncated, D, Gamma,
             f"the two-body RDM {g.shape} does not match the tensors "
             f"{eri_p.shape}")
 
-    periodic, truncated, n_electrons = _native.mpc_hole_energies(eri_p, eri_t, d, g)
-    correction = _native.difference_to_user(float(truncated), float(periodic), "energy", atomic_units=True)
+    res = _native.mpc_correction(eri_p, eri_t, d, g, float(volume), int(n_cells), None if energy_per_cell is None else float(energy_per_cell))
     return FiniteSizeCorrection(
-        hole_energy_periodic=float(periodic),
-        hole_energy_truncated=float(truncated),
-        correction=float(correction),
-        n_cells=int(n_cells),
-        n_electrons=float(n_electrons),
-        volume=float(volume),
-        energy_per_cell=(None if energy_per_cell is None
-                         else float(energy_per_cell)))
+        hole_energy_periodic=float(res["hole_energy_periodic"]), hole_energy_truncated=float(res["hole_energy_truncated"]),
+        correction=float(res["correction"]), n_cells=int(res["n_cells"]), n_electrons=float(res["n_electrons"]),
+        volume=float(res["volume"]), energy_per_cell=res["energy_per_cell"],
+        _correction_per_cell=float(res["correction_per_cell"]), _mpc_energy_per_cell=res["mpc_energy_per_cell"],
+        _per_electron=float(res["per_electron"]))
 
 
 def spatial_rdms(gamma, gamma2, n_orbitals: int):

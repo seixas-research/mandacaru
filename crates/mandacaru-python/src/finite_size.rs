@@ -1,15 +1,13 @@
 //! Python bindings for finite-size corrections (KZK, MPC, CCMH).
 use crate::arrays::{array, error, layout, Array};
 use crate::context::PyContext;
+use mandacaru_engine::finite_size as engine_fs;
 use mandacaru_math::SpatialGrid;
 use mandacaru_math::{
     wigner_seitz::minimum_image_kernel,
     wigner_seitz::voxel_self_potential as core_voxel_self_potential,
 };
-use mandacaru_periodic::{
-    finite_size::ccmh_extrapolate as core_ccmh_extrapolate, finite_size::kzk as core_kzk,
-    finite_size::kzk_flexible, finite_size::CcmhShell,
-};
+use mandacaru_periodic::finite_size::kzk as core_kzk;
 use nalgebra::Matrix3;
 use numpy::{
     Complex64, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
@@ -159,7 +157,7 @@ pub fn kzk_leading_term_cancellation<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (density, dv, cell, n_cells=1, floor=1e-12, max_vacuum_fraction=None))]
+#[pyo3(signature = (density, dv, cell, n_cells=1, floor=1e-12, max_vacuum_fraction=None, energy_per_cell=None))]
 pub fn kzk_correction<'py>(
     py: Python<'py>,
     density: PyReadonlyArrayDyn<'py, f64>,
@@ -168,6 +166,7 @@ pub fn kzk_correction<'py>(
     n_cells: usize,
     floor: f64,
     max_vacuum_fraction: Option<f64>,
+    energy_per_cell: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     layout(&density)?;
     layout(&cell)?;
@@ -188,25 +187,29 @@ pub fn kzk_correction<'py>(
     ];
 
     let density_slice = density.as_slice()?;
-    let result = kzk_flexible(
+    let result = engine_fs::kzk_correction(
         density_slice,
         dv,
         &cell_matrix,
         n_cells,
         floor,
-        false,
         max_vacuum_fraction,
+        energy_per_cell,
     )
     .map_err(error)?;
 
     let dict = PyDict::new(py);
     dict.set_item("correction", result.correction)?;
-    dict.set_item("correction_per_cell", result.correction_per_cell())?;
+    dict.set_item("correction_per_cell", result.correction_per_cell)?;
+    dict.set_item(
+        "corrected_energy_per_cell",
+        result.corrected_energy_per_cell,
+    )?;
     dict.set_item("xc_infinite", result.xc_infinite)?;
     dict.set_item("xc_finite", result.xc_finite)?;
     dict.set_item("length", result.length)?;
-    dict.set_item("volume", result.scope.volume)?;
-    dict.set_item("n_cells", result.scope.n_cells)?;
+    dict.set_item("volume", result.volume)?;
+    dict.set_item("n_cells", result.n_cells)?;
     dict.set_item("n_electrons", result.n_electrons)?;
     dict.set_item("electrons_below_floor", result.electrons_below_floor)?;
     dict.set_item("electrons_beyond_gamma_l", result.electrons_beyond_gamma_l)?;
@@ -221,7 +224,7 @@ pub fn kzk_correction<'py>(
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
-#[pyo3(signature = (k_shells, s_shells, volume, n_cells=1, n_electrons=None))]
+#[pyo3(signature = (k_shells, s_shells, volume, n_cells=1, n_electrons=None, energy_per_cell=None))]
 pub fn ccmh_extrapolate<'py>(
     py: Python<'py>,
     k_shells: PyReadonlyArray1<'py, f64>,
@@ -229,6 +232,7 @@ pub fn ccmh_extrapolate<'py>(
     volume: f64,
     n_cells: usize,
     n_electrons: Option<f64>,
+    energy_per_cell: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     layout(&k_shells)?;
     layout(&s_shells)?;
@@ -244,19 +248,17 @@ pub fn ccmh_extrapolate<'py>(
     }
 
     let ne = n_electrons.unwrap_or(1.0);
-    let shells: Vec<CcmhShell> = k_slice
-        .iter()
-        .copied()
-        .zip(s_slice.iter().copied())
-        .map(|(k, s)| CcmhShell { k, s, count: 1 })
-        .collect();
-
-    let result = core_ccmh_extrapolate(&shells, volume, n_cells, ne).map_err(error)?;
+    let result = engine_fs::ccmh_correction(k_slice, s_slice, volume, n_cells, ne, energy_per_cell)
+        .map_err(error)?;
 
     let dict = PyDict::new(py);
     dict.set_item("correction", result.correction)?;
     dict.set_item("correction_per_electron", result.correction_per_electron)?;
-    dict.set_item("correction_per_cell", result.correction_per_cell())?;
+    dict.set_item("correction_per_cell", result.correction_per_cell)?;
+    dict.set_item(
+        "corrected_energy_per_cell",
+        result.corrected_energy_per_cell,
+    )?;
     dict.set_item("limit", result.limit)?;
     dict.set_item("quadratic_spread", result.quadratic_spread)?;
     dict.set_item("reliable", result.reliable)?;
@@ -265,8 +267,8 @@ pub fn ccmh_extrapolate<'py>(
     dict.set_item("plasma_frequency", result.plasma_frequency)?;
     dict.set_item("density", result.density)?;
     dict.set_item("n_electrons", result.n_electrons)?;
-    dict.set_item("n_cells", result.scope.n_cells)?;
-    dict.set_item("volume", result.scope.volume)?;
+    dict.set_item("n_cells", result.n_cells)?;
+    dict.set_item("volume", result.volume)?;
 
     Ok(dict)
 }
@@ -301,7 +303,10 @@ pub fn ccmh_reciprocal_vectors<'py>(
             "cell must be (3, 3)",
         ));
     }
-    let c: [f64; 9] = cell.as_slice()?.try_into().expect("a (3, 3) cell");
+    let c: [f64; 9] = cell
+        .as_slice()?
+        .try_into()
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("cell must be (3, 3)"))?;
     let (triples, kvectors) =
         mandacaru_periodic::finite_size::ccmh::reciprocal_triples(&c, limit).map_err(error)?;
     let n = triples.len() / 3;
@@ -375,14 +380,10 @@ pub fn compute_structure_factor<'py>(
             mandacaru_periodic::finite_size::structure_factor(
                 ctx,
                 &psi,
-                [nx, ny, nz],
-                dv,
-                &cell,
+                ([nx, ny, nz], dv, &cell),
                 limit,
-                &a,
-                a_cols,
-                &d,
-                &gamma,
+                (&a, a_cols),
+                (&d, &gamma),
             )
         })
         .map_err(error)?;
@@ -454,39 +455,75 @@ pub fn wigner_seitz_kernel<'py>(
 }
 
 #[pyfunction]
-pub fn periodic_poisson_kernel<'py>(
+pub fn cell_volume(cell: PyReadonlyArray2<'_, f64>) -> PyResult<f64> {
+    layout(&cell)?;
+    if cell.shape() != [3, 3] {
+        return Err(pyo3::exceptions::PyValueError::new_err("cell must be 3x3"));
+    }
+    let s = cell.as_slice()?;
+    engine_fs::cell_volume([[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]])
+        .map_err(error)
+}
+
+#[pyfunction]
+pub fn periodic_poisson_setup<'py>(
     py: Python<'py>,
     shape: (usize, usize, usize),
     step: PyReadonlyArray2<'py, f64>,
-    dv: f64,
-) -> PyResult<Array<'py, f64>> {
+) -> PyResult<Bound<'py, PyDict>> {
     layout(&step)?;
     if step.shape() != [3, 3] {
         return Err(pyo3::exceptions::PyValueError::new_err("step must be 3x3"));
     }
-    let s: [f64; 9] = step.as_slice()?.try_into().expect("a (3, 3) step");
+    let s = step.as_slice()?;
+    let step_matrix = [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]];
     let shape = [shape.0, shape.1, shape.2];
-    let k = mandacaru_periodic::finite_size::mpc::periodic_poisson_kernel(shape, &s, dv)
-        .map_err(error)?;
-    array(py, &shape, k)
+    let setup = engine_fs::periodic_poisson_setup(shape, step_matrix).map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("dv", setup.dv)?;
+    out.set_item(
+        "cell",
+        array(py, &[3, 3], setup.cell.iter().flatten().copied().collect())?,
+    )?;
+    out.set_item("volume", setup.volume)?;
+    out.set_item("kernel", array(py, &shape, setup.kernel)?)?;
+    Ok(out)
 }
 
 #[pyfunction]
-pub fn truncated_coulomb_kernel<'py>(
+#[pyo3(signature = (shape, step, shells=2, _context=None))]
+pub fn truncated_coulomb_setup<'py>(
     py: Python<'py>,
-    real_kernel: PyReadonlyArrayDyn<'py, f64>,
     shape: (usize, usize, usize),
-) -> PyResult<Array<'py, f64>> {
-    layout(&real_kernel)?;
+    step: PyReadonlyArray2<'py, f64>,
+    shells: usize,
+    _context: Option<&Bound<'py, PyContext>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    layout(&step)?;
+    if step.shape() != [3, 3] {
+        return Err(pyo3::exceptions::PyValueError::new_err("step must be 3x3"));
+    }
+    let s = step.as_slice()?;
+    let step_matrix = [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]];
+    let ctx = match _context {
+        Some(c) => c.borrow().inner.clone(),
+        None => mandacaru_math::Context::new(None, 64 << 20).map_err(error)?,
+    };
     let shape = [shape.0, shape.1, shape.2];
-    let ctx = mandacaru_math::Context::new(None, 64 << 20).map_err(error)?;
-    let out = mandacaru_periodic::finite_size::mpc::truncated_coulomb_kernel(
-        &ctx,
-        real_kernel.as_slice()?,
-        shape,
-    )
-    .map_err(error)?;
-    array(py, &shape, out)
+    let setup =
+        engine_fs::truncated_coulomb_setup(&ctx, shape, step_matrix, shells).map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("dv", setup.dv)?;
+    out.set_item(
+        "cell",
+        array(py, &[3, 3], setup.cell.iter().flatten().copied().collect())?,
+    )?;
+    out.set_item("volume", setup.volume)?;
+    out.set_item("real_kernel", array(py, &shape, setup.real_kernel)?)?;
+    out.set_item("kernel", array(py, &shape, setup.kernel)?)?;
+    out.set_item("enclosed_volume", setup.enclosed_volume)?;
+    out.set_item("minimum_image_radius", setup.minimum_image_radius)?;
+    Ok(out)
 }
 
 #[pyfunction]
@@ -525,24 +562,17 @@ pub fn poisson_solve_stack<'py>(
 }
 
 #[pyfunction]
-pub fn wigner_seitz_metrics<'py>(
-    kernel: PyReadonlyArrayDyn<'py, f64>,
-    dv: f64,
-) -> PyResult<(f64, f64)> {
-    layout(&kernel)?;
-    Ok(mandacaru_periodic::finite_size::mpc::wigner_seitz_metrics(
-        kernel.as_slice()?,
-        dv,
-    ))
-}
-
-#[pyfunction]
-pub fn mpc_hole_energies<'py>(
+#[pyo3(signature = (eri_periodic, eri_truncated, d, gamma, volume, n_cells=1, energy_per_cell=None))]
+pub fn mpc_correction<'py>(
+    py: Python<'py>,
     eri_periodic: PyReadonlyArrayDyn<'py, f64>,
     eri_truncated: PyReadonlyArrayDyn<'py, f64>,
     d: PyReadonlyArray2<'py, f64>,
     gamma: PyReadonlyArrayDyn<'py, f64>,
-) -> PyResult<(f64, f64, f64)> {
+    volume: f64,
+    n_cells: usize,
+    energy_per_cell: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
     layout(&eri_periodic)?;
     layout(&eri_truncated)?;
     layout(&d)?;
@@ -555,7 +585,7 @@ pub fn mpc_hole_energies<'py>(
 
     if p_shape.len() != 4 || t_shape.len() != 4 || g_shape.len() != 4 || d_shape.len() != 2 {
         return Err(pyo3::exceptions::PyValueError::new_err(
-            "invalid dimensions for mpc_hole_energies",
+            "invalid dimensions for mpc_correction",
         ));
     }
     if p_shape != t_shape || p_shape != g_shape {
@@ -570,14 +600,26 @@ pub fn mpc_hole_energies<'py>(
         ));
     }
 
-    mandacaru_periodic::finite_size::mpc::hole_energies(
-        eri_periodic.as_slice()?,
-        eri_truncated.as_slice()?,
-        d.as_slice()?,
-        gamma.as_slice()?,
+    let res = engine_fs::mpc_correction(
+        (eri_periodic.as_slice()?, eri_truncated.as_slice()?),
+        (d.as_slice()?, gamma.as_slice()?),
         m,
+        (volume, n_cells),
+        energy_per_cell,
     )
-    .map_err(error)
+    .map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("hole_energy_periodic", res.hole_energy_periodic)?;
+    out.set_item("hole_energy_truncated", res.hole_energy_truncated)?;
+    out.set_item("correction", res.correction)?;
+    out.set_item("correction_per_cell", res.correction_per_cell)?;
+    out.set_item("mpc_energy_per_cell", res.mpc_energy_per_cell)?;
+    out.set_item("per_electron", res.per_electron)?;
+    out.set_item("n_cells", res.n_cells)?;
+    out.set_item("n_electrons", res.n_electrons)?;
+    out.set_item("volume", res.volume)?;
+    out.set_item("energy_per_cell", res.energy_per_cell)?;
+    Ok(out)
 }
 
 #[pyfunction]
@@ -727,13 +769,9 @@ pub fn pair_two_body<'py>(
         .detach(|| {
             mandacaru_periodic::finite_size::two_body::pair_two_body(
                 ctx,
-                &rho,
-                &phi,
-                points,
-                dv,
-                x.as_deref(),
-                v.as_deref(),
-                m,
+                (&rho, &phi),
+                (points, dv, m),
+                (x.as_deref(), v.as_deref()),
             )
         })
         .map_err(super::error)?;
@@ -761,15 +799,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_structure_factor, m)?)?;
     m.add_function(wrap_pyfunction!(voxel_self_potential, m)?)?;
     m.add_function(wrap_pyfunction!(wigner_seitz_kernel, m)?)?;
-    m.add_function(wrap_pyfunction!(periodic_poisson_kernel, m)?)?;
-    m.add_function(wrap_pyfunction!(truncated_coulomb_kernel, m)?)?;
+    m.add_function(wrap_pyfunction!(cell_volume, m)?)?;
+    m.add_function(wrap_pyfunction!(periodic_poisson_setup, m)?)?;
+    m.add_function(wrap_pyfunction!(truncated_coulomb_setup, m)?)?;
     m.add_function(wrap_pyfunction!(poisson_solve_stack, m)?)?;
-    m.add_function(wrap_pyfunction!(wigner_seitz_metrics, m)?)?;
-    m.add_function(wrap_pyfunction!(mpc_hole_energies, m)?)?;
+    m.add_function(wrap_pyfunction!(mpc_correction, m)?)?;
     m.add_function(wrap_pyfunction!(spatial_rdms, m)?)?;
     m.add_function(wrap_pyfunction!(compute_pair_densities, m)?)?;
     m.add_function(wrap_pyfunction!(pair_two_body, m)?)?;
     m.add_function(wrap_pyfunction!(orbital_rotation, m)?)?;
-    m.add_function(wrap_pyfunction!(rotated_density, m)?)?;
     Ok(())
 }

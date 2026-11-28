@@ -466,7 +466,12 @@ pub(crate) fn coulomb(
     grid_only: bool,
 ) -> Result<Integrals> {
     coulomb_rows(
-        ctx, setup, cell, kernel_of, first, second, grid_only, true, None, false,
+        ctx,
+        setup,
+        cell,
+        kernel_of,
+        (first, second),
+        (grid_only, true, None, false),
     )
 }
 
@@ -475,29 +480,21 @@ pub(crate) fn coulomb(
 /// (`(pq|pq)`, `values[row]`; `first` and `second` the same pairs). Each integral is summed in the
 /// same order as in [`coulomb`]: a row of the pair matrix (a Cholesky column) costs one pass over
 /// the grid. Without `onsite` the one-center remainder is left out ([`onsite_factors`] holds it).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coulomb_rows(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
     kernel_of: Kernel,
-    first: &Pairs,
-    second: &Pairs,
-    grid_only: bool,
-    onsite: bool,
-    rows: Option<&[usize]>,
-    diagonal: bool,
+    (first, second): (&Pairs, &Pairs),
+    (grid_only, onsite, rows, diagonal): (bool, bool, Option<&[usize]>, bool),
 ) -> Result<Integrals> {
     let values = coulomb_engine(
         ctx,
         setup,
         cell,
         kernel_of,
-        first,
-        second,
-        grid_only,
-        onsite,
-        rows,
+        (first, second),
+        (grid_only, onsite, rows),
         Right::Pairs { diagonal },
     )?;
     Ok(Integrals {
@@ -516,17 +513,13 @@ enum Right<'a> {
     Contracted(&'a [Vec<C64>]),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn coulomb_engine(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
     kernel_of: Kernel,
-    first: &Pairs,
-    second: &Pairs,
-    grid_only: bool,
-    with_onsite: bool,
-    rows: Option<&[usize]>,
+    (first, second): (&Pairs, &Pairs),
+    (grid_only, with_onsite, rows): (bool, bool, Option<&[usize]>),
     right_side: Right<'_>,
 ) -> Result<Vec<C64>> {
     let (n1, n2) = (first.n, second.n);
@@ -889,7 +882,6 @@ pub(crate) fn onsite_tables(ctx: &Context, setup: &Setup, pairs: &Pairs) -> Resu
 
 /// The projectors (columns of the `p` of the layout) of every atom that has any, with its species,
 /// and the one-center remainder `DeltaW` of each species in the complex harmonics of the layout.
-#[allow(clippy::type_complexity)]
 fn onsite_tensors(ctx: &Context, setup: &Setup, p: usize) -> Result<OnsiteTables> {
     let owners = setup.projector_atoms();
     let labels = setup.projector_labels();

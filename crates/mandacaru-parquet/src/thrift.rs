@@ -241,7 +241,7 @@ impl<'a> Reader<'a> {
 
     pub fn double(&mut self, ty: Type) -> Result<f64> {
         Self::expect(ty, Type::Double, "a double")?;
-        let bytes: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
+        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| Self::truncated())?;
         Ok(f64::from_le_bytes(bytes))
     }
 

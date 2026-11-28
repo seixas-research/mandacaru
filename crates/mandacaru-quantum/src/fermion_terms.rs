@@ -112,32 +112,31 @@ pub fn from_spatial(
             *value += add;
         }
     }
-    let slab = |sigma: usize, tau: usize, p: usize| -> &[C64] {
-        let two = two.expect("slab of absent two-body integrals");
+    let slab_range = |sigma: usize, tau: usize, p: usize| {
         let start = if resolved {
             (((sigma * 2 + tau) * m + p) * m2) * m
         } else {
             p * m2 * m
         };
-        &two[start..start + m2 * m]
+        start..start + m2 * m
     };
     let mut count = count_above(&h, tol);
-    if two.is_some() {
+    if let Some(two) = two {
         for big_p in 0..n {
             for tau in 0..2 {
-                count += count_above(slab(big_p / m, tau, big_p % m), tol);
+                count += count_above(&two[slab_range(big_p / m, tau, big_p % m)], tol);
             }
         }
     }
     let _memory = ctx.reserve(bytes(count)?)?;
     let mut out = Vec::with_capacity(count);
     one_body(&h, n, tol, &mut out);
-    if two.is_some() {
+    if let Some(two) = two {
         for big_p in 0..n {
             let (sigma, p) = (big_p / m, big_p % m);
             for tau in 0..2 {
                 let shift = tau * m;
-                let block = slab(sigma, tau, p);
+                let block = &two[slab_range(sigma, tau, p)];
                 for q in 0..m {
                     for r in 0..m {
                         for s in 0..m {

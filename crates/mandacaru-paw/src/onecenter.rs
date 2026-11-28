@@ -370,7 +370,10 @@ pub fn one_center_tensor(
                                 radial_coulomb_weighted(r, ae_ab, ae_cd, l, &simpson_w)?
                                     - radial_coulomb_weighted(r, ps_ab, ps_cd, l, &simpson_w)?;
                             if let Some((kernels, weights)) = &long_range {
-                                let kernel = &kernels[levels.binary_search(&l).unwrap()];
+                                let level = levels
+                                    .binary_search(&l)
+                                    .map_err(|_| invalid("missing long-range multipole level"))?;
+                                let kernel = &kernels[level];
                                 let form = |left: &[f64], right: &[f64]| -> f64 {
                                     (0..points)
                                         .map(|i| {

@@ -98,7 +98,7 @@ pub fn natural_orbitals(
             }
             current=Some(next);
         }
-        let block=current.unwrap();
+        let block = current.ok_or_else(|| invalid("empty MP2 two-electron block"))?;
         let energies=denominator_levels(&energies,occupied,occupied_shift);
         from_block_inner(ctx,block.as_slice(),&energies,occupied,&canonical)
     })

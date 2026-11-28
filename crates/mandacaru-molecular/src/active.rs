@@ -12,6 +12,32 @@ use std::sync::Arc;
 /// The active-space selection methods, in one place (the bibliography sweep reads them).
 pub const METHODS: &[&str] = &["energy", "mp2", "dlpno-mp2"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActiveSpaceMethod {
+    Energy,
+    Mp2,
+    DlpnoMp2,
+}
+
+impl ActiveSpaceMethod {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "energy" => Some(Self::Energy),
+            "mp2" => Some(Self::Mp2),
+            "dlpno-mp2" => Some(Self::DlpnoMp2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Energy => "energy",
+            Self::Mp2 => "mp2",
+            Self::DlpnoMp2 => "dlpno-mp2",
+        }
+    }
+}
+
 /// The number of core orbitals (doubly occupied spatial orbitals, or Kramers pairs of a spinor
 /// reference) that `frozen: "auto"` freezes: the filled shells below the valence of each atom.
 pub(super) fn core_orbitals(integrals: &MolecularIntegrals) -> usize {
@@ -61,14 +87,14 @@ pub(super) fn indices(value: &Value, m: usize) -> Result<Vec<usize>> {
 /// The local-correlation settings of the `pno_cutoff`, `full_domains` and `amplitude_tolerance`
 /// keys of a `dlpno-mp2` specification (the defaults of [`local_correlation::Options`] for a key
 /// left out); any of them with another method raises.
-fn local_options(spec: &Value, method: &str) -> Result<local_correlation::Options> {
+fn local_options(spec: &Value, method: ActiveSpaceMethod) -> Result<local_correlation::Options> {
     let mut options = local_correlation::Options::default();
     for key in ["pno_cutoff", "full_domains", "amplitude_tolerance"] {
         let value = &spec[key];
         if value.is_null() {
             continue;
         }
-        if method != "dlpno-mp2" {
+        if method != ActiveSpaceMethod::DlpnoMp2 {
             return Err(invalid(format!(
                 "the active_space option {key:?} applies to the dlpno-mp2 method only"
             )));
@@ -215,18 +241,18 @@ impl MeanField {
                 "native symmetry-constrained selection currently requires a closed-shell reference",
             ));
         }
-        let method = if spec["method"].is_null() {
+        let method_name = if spec["method"].is_null() {
             "energy"
         } else {
             spec["method"]
                 .as_str()
                 .ok_or_else(|| invalid("active-space method must be a string"))?
         };
-        if !METHODS.contains(&method) {
+        let Some(method) = ActiveSpaceMethod::parse(method_name) else {
             return Err(invalid(format!(
-                "native active-space method {method:?} is not yet implemented"
+                "native active-space method {method_name:?} is not yet implemented"
             )));
-        }
+        };
         let local = local_options(&spec, method)?;
         if !self.converged {
             return Err(invalid(
@@ -234,12 +260,14 @@ impl MeanField {
             ));
         }
         let open_shell = self.method == SpinRep::Unrestricted;
-        if method != "energy" && (self.method == SpinRep::Spinor || self.functional.is_some()) {
+        if method != ActiveSpaceMethod::Energy
+            && (self.method == SpinRep::Spinor || self.functional.is_some())
+        {
             return Err(invalid(
                 "native MP2 orbital selection requires a Hartree-Fock reference (rhf or uhf)",
             ));
         }
-        if open_shell && method == "dlpno-mp2" {
+        if open_shell && method == ActiveSpaceMethod::DlpnoMp2 {
             return Err(invalid(
                 "the dlpno-mp2 active-space method is closed-shell only; an open-shell reference \
                  takes method 'mp2'",
@@ -270,10 +298,10 @@ impl MeanField {
                     })?,
             ),
         };
-        if threshold.is_some() && method == "energy" {
+        if threshold.is_some() && method == ActiveSpaceMethod::Energy {
             return Err(invalid("an occupation threshold requires MP2 ranking"));
         }
-        if method != "energy" && spec["orbitals"].is_array() {
+        if method != ActiveSpaceMethod::Energy && spec["orbitals"].is_array() {
             return Err(invalid("explicit orbital indices require energy ordering"));
         }
         let ctx = &integrals.context;
@@ -284,7 +312,7 @@ impl MeanField {
         let mut correlation_energy = None;
         let mut occupied_density = None;
         let mut selection = None;
-        if method != "energy" {
+        if method != ActiveSpaceMethod::Energy {
             if occupied == 0 || occupied == m {
                 return Err(invalid("MP2 selection needs occupied and virtual orbitals"));
             }
@@ -299,7 +327,7 @@ impl MeanField {
                     self.particles[0],
                     self.particles[1],
                 )?
-            } else if method == "dlpno-mp2" {
+            } else if method == ActiveSpaceMethod::DlpnoMp2 {
                 let mp2 = local_correlation::calculate(integrals, self, &frozen, &local)?.mp2;
                 selection = Some(local_correlation::Selection {
                     options: local,
@@ -405,7 +433,7 @@ impl MeanField {
         }
         if let Some(setup) = &integrals.paw_setup {
             mandacaru_basis::diffuse::refuse_energy_ranking(
-                method,
+                method.name(),
                 setup.diffuse_functions(),
                 m - occupied,
                 active.iter().filter(|&&i| i >= occupied).count(),

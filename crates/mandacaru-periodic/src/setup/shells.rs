@@ -264,17 +264,26 @@ impl Shells {
         }
         kept.sort_unstable();
         let rows: Vec<usize> = kept.iter().map(|k| k.0).collect();
-        let position = |row: usize| rows.binary_search(&row).expect("a kept row");
+        let position = |row: usize| {
+            rows.binary_search(&row)
+                .map_err(|_| crate::invalid("missing kept shell row"))
+        };
         let shells = self
             .shells
             .iter()
             .zip(&verdict)
             .filter(|(_, keep)| **keep)
-            .map(|(s, _)| Shell {
-                rows: s.rows.iter().map(|&row| position(row)).collect(),
-                ..s.clone()
+            .map(|(s, _)| {
+                Ok(Shell {
+                    rows: s
+                        .rows
+                        .iter()
+                        .map(|&row| position(row))
+                        .collect::<Result<_>>()?,
+                    ..s.clone()
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         Ok(Reached {
             shells: Shells::new(shells)?,
             rows,

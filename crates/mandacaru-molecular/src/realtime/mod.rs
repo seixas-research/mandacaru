@@ -101,13 +101,10 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
             ));
         };
         let definition = mandacaru_models::functional(name)?;
-        if definition.requires_tau
-            || definition.nonlocal_b.is_some()
-            || !definition.semilocal.noncollinear()
-        {
+        if definition.requires_tau || !definition.semilocal.noncollinear() {
             return unsupported(format!(
-                "spinor real-time propagation supports 'lda', 'pbe' and 'hse06' (the semilocal ones \
-                 with or without hubbard_u), not xc='{name}'"
+                "spinor real-time propagation supports 'lda', 'pbe', 'pbe+rvv10' and 'hse06' \
+                 (the semilocal ones with or without hubbard_u), not xc='{name}'"
             ));
         }
     }
@@ -198,7 +195,7 @@ pub fn fock_matrices(
             let name = reference
                 .functional
                 .as_deref()
-                .expect("spinor checked to carry functional");
+                .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
             fock::MolecularMap::new_spinor(integrals, name)?
         } else {
             fock::MolecularMap::new(integrals, reference.functional.as_deref())?
@@ -247,7 +244,7 @@ pub fn momentum(
             let name = reference
                 .functional
                 .as_deref()
-                .expect("spinor checked to carry functional");
+                .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
             fock::MolecularMap::new_spinor(integrals, name)?
         } else {
             fock::MolecularMap::new(integrals, reference.functional.as_deref())?
@@ -374,7 +371,7 @@ fn run(
         let name = reference
             .functional
             .as_deref()
-            .expect("spinor checked to carry functional");
+            .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
         fock::MolecularMap::new_spinor(integrals, name)?
     } else {
         fock::MolecularMap::new(integrals, reference.functional.as_deref())?

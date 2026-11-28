@@ -67,77 +67,40 @@ NumPy aliasing and writable-view support require a separate audit.
 
 ## Test-only counting allocators
 
-Five test modules install a counting `#[global_allocator]`
-(`mandacaru-core/src/parquet/codec/zstd.rs` under `#[cfg(test)]`,
-`mandacaru-core/tests/parquet_errors.rs`, `tests/parquet_memory.rs`,
-`tests/paw_onecenter_memory.rs` and `tests/periodic_load_memory.rs`). They
-exist to prove that the memory a decoder really allocates stays below the bytes
-reserved from the `Context`. They are never part of a library build. The
-contract: every `alloc`, `dealloc` and `realloc` is forwarded unchanged to
-`System`, so the `GlobalAlloc` obligations (layout fidelity, alignment, no
-unwinding) are `System`'s; the bookkeeping is atomic or thread-local counters
-that never allocate, and thread-locals are read with `try_with` so an allocation
-made during thread teardown is ignored instead of re-entering the allocator. A
-test that needs the process-wide counter serializes itself behind a mutex. An
-allocator that refuses growth (the emulated hard limit in `parquet_memory.rs`)
-returns a null pointer, as the trait allows.
+Two test targets install a counting `#[global_allocator]`:
+`mandacaru-parquet/src/codec/zstd.rs` (under `#[cfg(test)]`) and the
+consolidated integration-test binary
+`crates/mandacaru-core/tests/memory_alloc/main.rs` (which houses all twelve
+counting-allocator test modules: `archive_tile_memory`, `basis_filter`,
+`excited_gradient_memory`, `parquet_errors`, `parquet_memory`,
+`paw_onecenter_memory`, `paw_record_memory`, `periodic_bloch_force`,
+`periodic_description_memory`, `periodic_load_memory`,
+`periodic_pair_engine_memory`, and `variational_gradient_factor_memory`). They
+exist to prove that the memory a decoder, reader, or solver really allocates
+stays below the bytes reserved from the `Context`. They are never part of a
+library build.
 
-`paw_onecenter_memory.rs` measures the heap of `exact_atom` against its
-reservation with thread-local counters only, so it holds one test (a second
-test in the binary would share the harness's baseline); it is a separate file
-because a `#[global_allocator]` owns its whole test binary.
-`periodic_load_memory.rs` does the same for `Crystal::load` (the heap of a saved crystal
-against the reservation of the load), under the same one-test rule.
+The contract: every `alloc`, `alloc_zeroed`, `dealloc` and `realloc` is
+forwarded unchanged to `System`, so the `GlobalAlloc` obligations (layout
+fidelity, alignment, no unwinding) are `System`'s; the bookkeeping uses only
+process-wide atomic counters and const-initialized thread-locals that never
+allocate, and thread-locals are read with `try_with` so an allocation made
+during thread teardown is ignored instead of re-entering the allocator. Every
+test in `tests/memory_alloc/` acquires the shared `alloc_harness::gate()`
+mutex for its full body so measurements never interfere across threads. Tests
+that enforce an emulated hard limit (`parquet_memory`: 300 MiB,
+`paw_record_memory`: 700 MiB, `excited_gradient_memory`: 1700 MiB,
+`variational_gradient_factor_memory` / `periodic_bloch_force` /
+`periodic_pair_engine_memory`: 2 GiB) install it via
+`alloc_harness::gate_with_limit(limit)` (an RAII guard whose drop order
+restores `usize::MAX` before releasing the mutex); an allocation past the limit
+returns a null pointer, as the `GlobalAlloc` trait allows, so a regression
+stops the test process instead of swapping the machine.
 
-`paw_record_memory.rs` is a sixth process-wide counting allocator, under the
-same contract as `parquet_memory.rs` (it forwards to `System` unchanged, keeps
-atomic counters that never allocate, serializes its measurements behind a mutex
-and refuses growth past an emulated hard limit by returning null). It measures
-`paw::record::PawDataset::read`: the live bytes of a read of `pbe-fr/Pb`, of a
-hostile payload, of a footer declaring 2^40 rows and of byte-mutated dataset
-files never exceed `Context::memory_peak()` plus a fixed 1 MiB. Like the
-others it is a separate test binary because a `#[global_allocator]` owns its
-whole test binary, and it never ships in a library build.
-
-`archive_tile_memory.rs` is a seventh, with thread-local counters only (the same
-contract as `periodic_load_memory.rs`, one test per binary). It measures the heap
-of a scratch-array read: a tile of a Bloch orbital stack read from disk
-(`ComplexTiles::tile`) allocates nothing (live growth and total bytes both zero,
-for the float64 and the float32 archive), and the projection and the density
-accumulation over a stack on disk take no more heap than the same products over
-the stack in memory, plus the one tile of scratch they reserve from the
-`Context`. The scratch arrays themselves (`mandacaru-core/src/math/archive.rs`)
-use no `unsafe`: positional reads go through `FileExt::read_exact_at` into a
-fixed stack block, and the descriptor count is bounded by `MAX_OPEN_HANDLES`.
-
-`periodic_description_memory.rs` is an eighth, thread-local counters only (the contract of
-`periodic_load_memory.rs`, one test per binary). It measures the heap of
-`Description::parse` and `PointGroup::parse` on a reduced-mesh snapshot that carries a `setup`
-block against the bytes they reserve from the `Context`, and that a `Context` too small for them
-is refused with zero bytes of heap taken (the reservation precedes the first allocation).
-
-`variational_gradient_factor_memory.rs` is a ninth, process-wide atomic counters (the contract of
-`paw_record_memory.rs`: every call forwarded unchanged to `System`, counters that never allocate,
-measurements serialized behind a mutex, growth past 2 GB refused with a null pointer so a run that is
-too big stops the process instead of the machine swapping). It measures the live heap of
-`molecular::variational_gradient::closed_shell::relax` on synthetic Cholesky factors, above the
-factors themselves, against the 512 MB of the factor-contracted relaxation at 96 orbitals (the dense
-frame needs `32 m^4`, 2.7 GB). It never ships in a library build.
-
-`periodic_bloch_force.rs` is a tenth, under the contract of `variational_gradient_factor_memory.rs`
-(process-wide atomic counters, every call forwarded unchanged to `System`, measurements serialized
-behind a mutex, growth past 2 GB refused with a null pointer). It measures the live heap of the
-analytic force of a Bloch (`crystal_orbitals="k-space"`) model on a PAW-LCAO supercell, and of
-`closed_shell::relax` over a model that spans every orbital, against the bytes the relaxation
-reserves from the `Context`. It never ships in a library build.
-
-`periodic_pair_engine_memory.rs` is an eleventh, under the contract of `periodic_bloch_force.rs`. It
-measures the live heap of `molecular::periodic::paw::two_body_gradient`, the supercell force's pair
-engine, against the form count. It never ships in a library build.
-
-`excited_gradient_memory.rs` is a twelfth, under the same contract (atomic counters only, a refused
-growth returns null), with a hard limit of 1.7 GB. It measures the live heap of the Hartree-Fock
-excited-state gradient's Coulomb forms. It never ships in a library build.
+The scratch arrays measured by `archive_tile_memory`
+(`mandacaru-math/src/storage/archive.rs`) use no `unsafe`: positional reads go
+through `FileExt::read_exact_at` into a fixed stack block, and the descriptor
+count is bounded by `MAX_OPEN_HANDLES`.
 
 ## Returning freed heap pages
 

@@ -147,20 +147,17 @@ pub(super) fn derivative_samples(
         return Ok(out);
     }
 
-    let mut out: Vec<Option<[DMatrix<f64>; 3]>> = (0..n_atoms).map(|_| None).collect();
-    let out_slice = out.as_mut_slice();
     integrals.context.run(|| {
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..n_atoms)
-                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || (a, compute_atom(a))))
+                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(a)))
                 .collect();
-            for handle in handles {
-                let (a, res) = handle.join().unwrap();
-                out_slice[a] = Some(res.unwrap());
-            }
-        });
-    });
-    Ok(out.into_iter().map(|s| s.unwrap()).collect())
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect::<Result<Vec<_>>>()
+        })
+    })
 }
 
 /// `Pi[atom][orbital]`, the derivative of the energy with respect to the
@@ -171,7 +168,6 @@ pub(super) struct Pi {
     pub coulomb: Vec<Vec<DVector<f64>>>,
     pub exchange: Vec<Vec<DVector<f64>>>,
 }
-#[allow(clippy::too_many_arguments)]
 pub(super) fn derivatives(
     setup: &Setup,
     channels: &[Channel<'_>],

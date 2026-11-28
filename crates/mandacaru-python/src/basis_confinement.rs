@@ -285,11 +285,13 @@ fn confinement_radius(
     })
 }
 
+type ConfinementOrbitalOut<'py> = (u8, f64, f64, f64, Array<'py, f64>);
+
 /// `(status, r_c or reach, energy, free_energy, R on the table)`; status 0 is
 /// an orbital, 3 a shift too small to reach inside the table.
 #[pyfunction]
 #[pyo3(signature=(context, r, local, projectors, coupling, overlap, wave, l, r_cut, shift_ev, amplitude, inner_fraction, state=0, free_energy=None))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn confinement_orbital<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
@@ -306,7 +308,7 @@ fn confinement_orbital<'py>(
     inner_fraction: f64,
     state: usize,
     free_energy: Option<f64>,
-) -> PyResult<(u8, f64, f64, f64, Array<'py, f64>)> {
+) -> PyResult<ConfinementOrbitalOut<'py>> {
     let channel = Owned::take(
         &context,
         &r,

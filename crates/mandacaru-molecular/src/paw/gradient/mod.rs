@@ -126,11 +126,8 @@ impl Setup {
             integrals,
             &channels,
             cached,
-            occupied,
-            &projected,
-            grid.psi,
-            grid.rho,
-            pair_exchange,
+            (occupied, &projected),
+            (grid.psi, grid.rho, pair_exchange),
         )?;
         Ok(Response {
             setup: self,

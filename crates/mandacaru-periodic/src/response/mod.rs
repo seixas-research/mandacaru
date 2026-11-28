@@ -303,12 +303,23 @@ impl Response {
                 None => None,
             };
             return crystal_stress_along(
-                &c.context, inputs, layout, operators, c, &r.options, state, spin_orbit, entries,
+                &c.context,
+                inputs,
+                (layout, operators),
+                c,
+                (&r.options, state),
+                (spin_orbit, entries),
                 reuse,
             );
         }
         let mut strain = crystal_strain_reusing(
-            &c.context, inputs, layout, operators, c, &r.options, state, spin_orbit, reuse,
+            &c.context,
+            inputs,
+            (layout, operators),
+            c,
+            (&r.options, state),
+            spin_orbit,
+            reuse,
         )?;
         match entries {
             Some(entries) => strain.strain.set_directions(entries),

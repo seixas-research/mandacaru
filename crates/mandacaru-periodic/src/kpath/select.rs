@@ -76,7 +76,7 @@ pub fn select(path: &BandPath, metric: &Metric, mesh: &[[f64; 3]]) -> Result<Pat
         }
         at[i + 1] = at[i] + lengths[i];
     }
-    let total = *at.last().unwrap();
+    let total = at.last().copied().unwrap_or(0.);
     let mut found: Vec<(f64, usize, [f64; 3])> = vec![];
     for i in 0..lengths.len() {
         if path.jump[i] {
@@ -121,8 +121,9 @@ pub fn select(path: &BandPath, metric: &Metric, mesh: &[[f64; 3]]) -> Result<Pat
     let mut label_distances: Vec<f64> = vec![];
     for (i, vertex) in path.vertices.iter().enumerate() {
         if i > 0 && path.jump[i - 1] {
-            let last = labels.last_mut().unwrap();
-            *last = format!("{last}|{}", vertex.label);
+            if let Some(last) = labels.last_mut() {
+                *last = format!("{last}|{}", vertex.label);
+            }
         } else {
             labels.push(vertex.label.clone());
             label_distances.push(at[i]);

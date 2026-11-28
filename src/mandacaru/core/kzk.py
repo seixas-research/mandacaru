@@ -125,18 +125,18 @@ class KZKCorrection:
     cubic_deviation: float
     rs_range: tuple
     energy_per_cell: float | None = None
+    _correction_per_cell: float = 0.0
+    _corrected_energy_per_cell: float | None = None
 
     @property
     def correction_per_cell(self) -> float:
         """Hartree to add to a per-primitive-cell energy."""
-        return _native.ratio(self.correction, self.n_cells)
+        return self._correction_per_cell
 
     @property
     def corrected_energy_per_cell(self) -> float | None:
         """The finite-size-corrected energy per primitive cell, in Hartree."""
-        if self.energy_per_cell is None:
-            return None
-        return _native.total([self.energy_per_cell, self.correction_per_cell])
+        return self._corrected_energy_per_cell
 
     def summary(self) -> str:
         """One line, in eV."""
@@ -173,23 +173,13 @@ def kzk_correction(density, volume_element, cell, *, n_cells: int = 1,
     -------
     KZKCorrection
     """
-    res = _native.kzk_correction(
-        np.ascontiguousarray(density, dtype=float),
-        float(volume_element),
-        np.ascontiguousarray(cell, dtype=float),
-        int(n_cells),
-        float(floor),
-        None,
-    )
+    epc = None if energy_per_cell is None else float(energy_per_cell)
+    res = _native.kzk_correction(np.ascontiguousarray(density, dtype=float), float(volume_element), np.ascontiguousarray(cell, dtype=float), int(n_cells), float(floor), None, epc)
     return KZKCorrection(
-        correction=float(res["correction"]),
-        xc_infinite=float(res["xc_infinite"]),
-        xc_finite=float(res["xc_finite"]),
-        length=float(res["length"]),
-        volume=float(res["volume"]),
-        n_cells=int(res["n_cells"]),
-        n_electrons=float(res["n_electrons"]),
+        correction=float(res["correction"]), xc_infinite=float(res["xc_infinite"]),
+        xc_finite=float(res["xc_finite"]), length=float(res["length"]), volume=float(res["volume"]),
+        n_cells=int(res["n_cells"]), n_electrons=float(res["n_electrons"]),
         cubic_deviation=float(res["cubic_deviation"]),
-        rs_range=(float(res["rs_range"][0]), float(res["rs_range"][1])),
-        energy_per_cell=(None if energy_per_cell is None
-                         else float(energy_per_cell)))
+        rs_range=(float(res["rs_range"][0]), float(res["rs_range"][1])), energy_per_cell=epc,
+        _correction_per_cell=float(res["correction_per_cell"]),
+        _corrected_energy_per_cell=res["corrected_energy_per_cell"])

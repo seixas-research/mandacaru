@@ -63,9 +63,16 @@ pub fn projection_strain(
         })
         .collect();
     let mut tangents = table.strain(k, &directions)?.into_iter();
-    Ok(std::array::from_fn(|_| {
-        std::array::from_fn(|_| tangents.next().expect("nine tangents"))
-    }))
+    let mut out: [[Matrix; 3]; 3] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Matrix::zeros(0, 0)));
+    for row in &mut out {
+        for slot in row {
+            *slot = tangents
+                .next()
+                .ok_or_else(|| invalid("expected nine projector strain tangents"))?;
+        }
+    }
+    Ok(out)
 }
 
 /// `d linear[channel] / d eps_ab` of [`super::ions::linear`], `out[channel][a][b]`. Only the

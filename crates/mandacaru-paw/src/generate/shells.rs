@@ -75,8 +75,9 @@ pub fn partition(atom: &Atom, recipe: &Recipe) -> Result<Shells> {
     }
     frozen.sort_unstable();
     for &key in &frozen {
-        let at = occupancy(&valence, key).expect("checked above");
-        core.push(valence.remove(at));
+        if let Some(at) = occupancy(&valence, key) {
+            core.push(valence.remove(at));
+        }
     }
 
     let mut semicore = Vec::new();
@@ -101,8 +102,9 @@ pub fn partition(atom: &Atom, recipe: &Recipe) -> Result<Shells> {
     }
     semicore.sort_unstable();
     for &key in &semicore {
-        let at = occupancy(&core, key).expect("checked above");
-        valence.push(core.remove(at));
+        if let Some(at) = occupancy(&core, key) {
+            valence.push(core.remove(at));
+        }
     }
     if valence.is_empty() {
         return Err(invalid(format!(

@@ -25,17 +25,13 @@ pub fn log_derivative_of_u(r: &[f64], u: &[f64], r_cut: f64) -> Result<f64> {
 }
 
 /// All-electron logarithmic derivative `R'/R` at `r_cut` for each energy.
-#[allow(clippy::too_many_arguments)]
 pub fn log_derivatives_ae(
     ctx: &Context,
-    r: &[f64],
-    potential: &[f64],
+    (r, potential): (&[f64], &[f64]),
     l: usize,
     energies: &[f64],
-    r_cut: f64,
-    z: f64,
-    treatment: Treatment,
-    kappa: Option<i32>,
+    (r_cut, z): (f64, f64),
+    (treatment, kappa): (Treatment, Option<i32>),
 ) -> Result<Vec<f64>> {
     energies
         .iter()
@@ -51,7 +47,6 @@ pub fn log_derivatives_ae(
 
 /// `(nodes, sum)` of the regular all-electron solution at `energy` once values
 /// below 1e-300 are dropped: the oscillation theorem counts bound states below it.
-#[allow(clippy::too_many_arguments)]
 pub fn node_count(
     ctx: &Context,
     r: &[f64],

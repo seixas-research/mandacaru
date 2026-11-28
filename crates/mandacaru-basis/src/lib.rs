@@ -169,14 +169,18 @@ fn pattern(fits: &Value, z: u8, n: usize, l: usize, pattern: &[usize]) -> Result
         .as_array()
         .ok_or_else(|| invalid("invalid native fit data"))?
         .iter()
-        .map(|v| v.as_f64().unwrap() * zeta * zeta)
-        .collect();
+        .map(|v| {
+            v.as_f64()
+                .map(|x| x * zeta * zeta)
+                .ok_or_else(|| invalid("invalid native fit data"))
+        })
+        .collect::<Result<_>>()?;
     let coefficients: Vec<_> = fit["coefficients"]
         .as_array()
         .ok_or_else(|| invalid("invalid native fit data"))?
         .iter()
-        .map(|v| v.as_f64().unwrap())
-        .collect();
+        .map(|v| v.as_f64().ok_or_else(|| invalid("invalid native fit data")))
+        .collect::<Result<_>>()?;
     let mut start = 0;
     let mut shells = Vec::new();
     for &width in pattern {
@@ -196,7 +200,11 @@ fn pattern(fits: &Value, z: u8, n: usize, l: usize, pattern: &[usize]) -> Result
 }
 fn gaussian_shells(fits: &Value, z: u8, recipe: &Value) -> Result<Vec<Shell>> {
     let config = configuration(z);
-    let valence = config.iter().map(|a| a.0).max().unwrap();
+    let valence = config
+        .iter()
+        .map(|a| a.0)
+        .max()
+        .ok_or_else(|| invalid("empty electronic configuration"))?;
     let core = integers(&recipe["core"])?;
     let valence_pattern = integers(&recipe["valence"])?;
     let mut shells = Vec::new();
@@ -304,7 +312,7 @@ impl Basis {
         for (a, orbital) in self.orbitals.iter().enumerate() {
             for k in 0..n {
                 out.as_mut_slice()[a * n + k] =
-                    orbital.evaluate(points[k * 3..k * 3 + 3].try_into().unwrap());
+                    orbital.evaluate([points[k * 3], points[k * 3 + 1], points[k * 3 + 2]]);
             }
         }
         Ok(out)
@@ -459,7 +467,11 @@ impl Basis {
                 };
                 let split_norm = spec["split_norm"].as_f64().unwrap_or(0.15);
                 let config = configuration(z);
-                let outer = config.iter().map(|s| s.0).max().unwrap();
+                let outer = config
+                    .iter()
+                    .map(|s| s.0)
+                    .max()
+                    .ok_or_else(|| invalid("empty electronic configuration"))?;
                 let mut shells: Vec<_> = config
                     .iter()
                     .filter(|s| {
@@ -469,9 +481,11 @@ impl Basis {
                     })
                     .map(|s| (s.0, s.1, false))
                     .collect();
-                let fallback = shells.last().unwrap();
+                let fallback = shells
+                    .last()
+                    .ok_or_else(|| invalid("empty valence shell list"))?;
                 let charge = effective_charge(z, fallback.0, fallback.1)?;
-                let max_l = shells.iter().map(|s| s.1).max().unwrap();
+                let max_l = shells.iter().map(|s| s.1).max().unwrap_or(0);
                 for offset in 0..polarization {
                     let l = max_l + 1 + offset;
                     shells.push((l + 1, l, true));

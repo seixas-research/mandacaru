@@ -232,13 +232,11 @@ class QPEResult:
         """
         if self._amplitudes is None:
             raise ValueError("amplitudes were not kept")
-        if index is None:
-            index = _native.array_argmax(self.probabilities)
-        row = np.ascontiguousarray(self._amplitudes[int(index)])
-        norm = _native.state_norm(row)
-        if norm == 0:
-            raise ValueError(f"evaluation bin {index} has zero probability")
-        return _native.divide_state(row, norm)
+        return _native.qpe_collapsed_state(
+            np.ascontiguousarray(self.probabilities, dtype=float),
+            np.ascontiguousarray(self._amplitudes),
+            None if index is None else int(index),
+        )
 
     def in_units(self, units: str) -> "QPEResult":
         """A copy with every energy in ``units`` (``"eV"`` or ``"Ha"``)."""
@@ -276,9 +274,11 @@ class QPEResult:
         for e, p in self.peaks[:n_peaks]:
             lines.append(f"    E = {e:+.8f} {u}   P = {p:.4f}")
         if self.exact_energies is not None:
-            e0 = _native.array_minimum(np.asarray(self.exact_energies, dtype=float))
+            e0, reading_error = _native.qpe_exact_comparison(
+                np.ascontiguousarray(self.exact_energies, dtype=float), self.energy
+            )
             lines.append(
-                f"  exact ground state: {e0:+.8f} {u} (|<E0|Psi>|^2 = {self.ground_state_overlap:.4f}; reading error {_native.difference(self.energy, e0):+.3e} {u})"
+                f"  exact ground state: {e0:+.8f} {u} (|<E0|Psi>|^2 = {self.ground_state_overlap:.4f}; reading error {reading_error:+.3e} {u})"
             )
         return "\n".join(lines)
 

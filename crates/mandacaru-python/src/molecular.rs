@@ -15,6 +15,25 @@ use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::sync::Arc;
 
+type VariationalAnsatz = (Vec<usize>, Vec<f64>, mandacaru_math::Reservation);
+type VariationalInputs = (
+    Vec<C64>,
+    mandacaru_math::Reservation,
+    Option<VariationalAnsatz>,
+    mandacaru_quantum::lagrangian::Options,
+);
+type ShiftedDeviceDensity<'py> = (
+    usize,
+    f64,
+    PyReadonlyArray1<'py, f64>,
+    PyReadonlyArray1<'py, f64>,
+    Option<PyReadonlyArray1<'py, f64>>,
+    Option<PyReadonlyArray1<'py, f64>>,
+);
+type BlochMomentumSpec = ([usize; 3], Vec<[i64; 3]>);
+type BlochModelOut = (PyModel, [usize; 3], Vec<[i64; 3]>);
+type PointSymmetryTuple = (Vec<String>, Vec<Vec<(f64, f64)>>);
+
 fn matrix<'py>(py: Python<'py>, value: &nalgebra::DMatrix<C64>) -> PyResult<Array<'py, C64>> {
     array(
         py,
@@ -24,330 +43,11 @@ fn matrix<'py>(py: Python<'py>, value: &nalgebra::DMatrix<C64>) -> PyResult<Arra
             .collect(),
     )
 }
-#[pyclass(name = "MolecularIntegrals", module = "mandacaru._native", frozen)]
-pub struct PyIntegrals {
-    pub inner: Arc<MolecularIntegrals>,
-}
+mod integrals;
+mod model;
+pub use integrals::PyIntegrals;
+pub use model::PyModel;
 
-impl Drop for PyIntegrals {
-    fn drop(&mut self) {
-        let _ = mandacaru_math::release_freed_memory();
-    }
-}
-impl PyIntegrals {
-    /// The excited state `target` picks of a converged `reference`, with the reference: an
-    /// unconverged SCF is reported as such by the caller, not as a response error.
-    fn excited(
-        &self,
-        reference: MeanField,
-        target: Option<&PyExcitedStateTarget>,
-    ) -> mandacaru_math::Result<(MeanField, Option<Arc<Excited>>)> {
-        let excited = match target.filter(|_| reference.converged) {
-            Some(target) => Some(Arc::new(target.solve(&self.inner, &reference)?)),
-            None => None,
-        };
-        Ok((reference, excited))
-    }
-}
-#[pymethods]
-impl PyIntegrals {
-    fn at_geometry(&self, py: Python<'_>, geometry: &super::PyGeometry) -> PyResult<Self> {
-        py.detach(|| self.inner.at_geometry(geometry.inner.clone()))
-            .map(|inner| Self {
-                inner: Arc::new(inner),
-            })
-            .map_err(error)
-    }
-    #[getter]
-    fn has_eri(&self) -> bool {
-        self.inner.has_eri()
-    }
-
-    #[getter]
-    fn resolution_ratios(&self) -> Vec<f64> {
-        self.inner.resolution_ratios.clone()
-    }
-    #[pyo3(signature=(*,charge=0,magnetic_moments=Vec::new(),n_electrons=None))]
-    fn particles(
-        &self,
-        charge: i32,
-        magnetic_moments: Vec<f64>,
-        n_electrons: Option<usize>,
-    ) -> PyResult<[usize; 2]> {
-        self.inner
-            .particles_from_moments(charge, &magnetic_moments, n_electrons)
-            .map_err(error)
-    }
-    #[getter]
-    fn n_orbitals(&self) -> usize {
-        self.inner.m()
-    }
-    #[getter]
-    fn has_spin_orbit(&self) -> bool {
-        self.inner.has_spin_orbit()
-    }
-    #[getter]
-    fn grid(&self) -> PySpatialGrid {
-        PySpatialGrid {
-            inner: self.inner.grid.clone(),
-        }
-    }
-    #[pyo3(signature=(*,include_samples=false,include_hamiltonian=false))]
-    fn snapshot<'py>(
-        &self,
-        py: Python<'py>,
-        include_samples: bool,
-        include_hamiltonian: bool,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let m = self.inner.m();
-        let out = PyDict::new(py);
-        out.set_item("precision", self.inner.samples.precision().name())?;
-        for (name, buffer) in [
-            ("overlap", &self.inner.overlap),
-            ("kinetic", &self.inner.kinetic),
-            ("potential", &self.inner.potential),
-            ("one_body", &self.inner.one),
-        ] {
-            out.set_item(name, array(py, &[m, m], buffer.as_slice().to_vec())?)?;
-        }
-        let lowdin: Vec<_> = (0..m)
-            .flat_map(|i| (0..m).map(move |j| self.inner.lowdin[(i, j)]))
-            .collect();
-        out.set_item("lowdin", array(py, &[m, m], lowdin)?)?;
-        if include_hamiltonian {
-            let eri = py
-                .detach(|| self.inner.eri()?.dense(&self.inner.context))
-                .map_err(error)?;
-            out.set_item(
-                "two_body",
-                array(py, &[m, m, m, m], eri.as_slice().to_vec())?,
-            )?;
-        }
-        out.set_item("nuclear_repulsion", self.inner.nuclear)?;
-        out.set_item("overlap_min", self.inner.overlap_min)?;
-        out.set_item(
-            "atom_of_orbital",
-            self.inner
-                .basis
-                .orbitals
-                .iter()
-                .map(|o| o.atom)
-                .collect::<Vec<_>>(),
-        )?;
-        if include_samples {
-            use mandacaru_math::storage::RealSamples;
-            for (name, samples) in [
-                ("samples", &self.inner.samples),
-                ("orthonormal_samples", &self.inner.orthonormal_samples),
-            ] {
-                match samples {
-                    RealSamples::Float64(values) => out.set_item(
-                        name,
-                        array(
-                            py,
-                            &[m, self.inner.grid.index.points()],
-                            values.as_slice().to_vec(),
-                        )?,
-                    )?,
-                    RealSamples::Float32(values) => out.set_item(
-                        name,
-                        array(
-                            py,
-                            &[m, self.inner.grid.index.points()],
-                            values.as_slice().to_vec(),
-                        )?,
-                    )?,
-                }
-            }
-        }
-        out.set_item("has_eri", self.inner.has_eri())?;
-        if self.inner.has_eri() {
-            let report = self.inner.eri().map_err(error)?.report();
-            out.set_item("representation", report.representation)?;
-            if let Some(rank) = report.augmentation_rank {
-                out.set_item("augmentation_rank", rank)?;
-            }
-            if let Some((rank, residual)) = report.cholesky {
-                out.set_item("cholesky_rank", rank)?;
-                out.set_item("cholesky_residual", residual)?;
-            }
-        }
-        Ok(out)
-    }
-    /// Hartree-Fock (`"rhf"`, `"uhf"` or `"ghf"`); `excited_state` (from
-    /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
-    /// a converged collinear reference.
-    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,excited_state=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn mean_field(
-        &self,
-        py: Python<'_>,
-        method: &str,
-        num_particles: [usize; 2],
-        max_iterations: usize,
-        tolerance: f64,
-        diis: bool,
-        guesses: usize,
-        excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
-    ) -> PyResult<PyMeanField> {
-        if method == "ghf" {
-            refuse_excited_state(&excited_state)?;
-        }
-        let options = ScfOptions {
-            max_iterations,
-            tolerance,
-            diis,
-            guesses,
-        };
-        let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
-            .detach(|| -> mandacaru_math::Result<_> {
-                let inner = self.inner.mean_field(method, num_particles, &options)?;
-                self.excited(inner, target)
-            })
-            .map_err(error)?;
-        Ok(PyMeanField {
-            inner: Arc::new(inner),
-            integrals: self.inner.clone(),
-            excited,
-        })
-    }
-    /// Kohn-Sham DFT; `excited_state` (from `excited_state_options`) adds the energy and
-    /// gradient of one excited state of the converged reference.
-    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn kohn_sham(
-        &self,
-        py: Python<'_>,
-        functional: &str,
-        num_particles: [usize; 2],
-        unrestricted: bool,
-        max_iterations: usize,
-        tolerance: f64,
-        diis: bool,
-        guesses: usize,
-        smearing: &str,
-        width: f64,
-        excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
-    ) -> PyResult<PyMeanField> {
-        let options = ScfOptions {
-            max_iterations,
-            tolerance,
-            diis,
-            guesses,
-        };
-        let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
-            .detach(|| -> mandacaru_math::Result<_> {
-                let inner = self.inner.kohn_sham_smeared(
-                    functional,
-                    num_particles,
-                    unrestricted,
-                    &options,
-                    smearing,
-                    width,
-                )?;
-                self.excited(inner, target)
-            })
-            .map_err(error)?;
-        Ok(PyMeanField {
-            inner: Arc::new(inner),
-            integrals: self.inner.clone(),
-            excited,
-        })
-    }
-    /// Spinor (noncollinear) Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals, the
-    /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.
-    /// `smearing="fermi-dirac"` fills the spinors with Fermi-Dirac occupations of `width` Hartree
-    /// (the reference of `hubbard_response`); another smearing raises.
-    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn spinor_kohn_sham(
-        &self,
-        py: Python<'_>,
-        functional: &str,
-        electrons: usize,
-        max_iterations: usize,
-        tolerance: f64,
-        diis: bool,
-        guesses: usize,
-        smearing: Option<&str>,
-        width: f64,
-        excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
-    ) -> PyResult<PyMeanField> {
-        let options = ScfOptions {
-            max_iterations,
-            tolerance,
-            diis,
-            guesses,
-        };
-        let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
-            .detach(|| -> mandacaru_math::Result<_> {
-                let inner = match smearing {
-                    None => self.inner.spinor_kohn_sham(functional, electrons, &options)?,
-                    Some("fermi-dirac") => {
-                        self.inner
-                            .spinor_kohn_sham_smeared(functional, electrons, width, &options)?
-                    }
-                    Some(other) => {
-                        return Err(mandacaru_math::Error::Unsupported(format!(
-                            "a spinor molecule fills its spinors with Fermi-Dirac occupations only, not {other:?}"
-                        )))
-                    }
-                };
-                self.excited(inner, target)
-            })
-            .map_err(error)?;
-        Ok(PyMeanField {
-            inner: Arc::new(inner),
-            integrals: self.inner.clone(),
-            excited,
-        })
-    }
-    /// Spinor Kohn-Sham from a noncollinear start: one initial moment vector per atom (Bohr
-    /// magneton), the collinear state with the moments' lengths turned per atom.
-    #[pyo3(signature = (functional, moments, *, charge=0, n_electrons=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, excited_state=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn spinor_kohn_sham_noncollinear(
-        &self,
-        py: Python<'_>,
-        functional: &str,
-        moments: Vec<[f64; 3]>,
-        charge: i32,
-        n_electrons: Option<usize>,
-        max_iterations: usize,
-        tolerance: f64,
-        diis: bool,
-        guesses: usize,
-        excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
-    ) -> PyResult<PyMeanField> {
-        let options = ScfOptions {
-            max_iterations,
-            tolerance,
-            diis,
-            guesses,
-        };
-        let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
-            .detach(|| -> mandacaru_math::Result<_> {
-                let inner = self.inner.spinor_kohn_sham_noncollinear(
-                    functional,
-                    charge,
-                    &moments,
-                    n_electrons,
-                    &options,
-                )?;
-                self.excited(inner, target)
-            })
-            .map_err(error)?;
-        Ok(PyMeanField {
-            inner: Arc::new(inner),
-            integrals: self.inner.clone(),
-            excited,
-        })
-    }
-}
 #[pyclass(name = "MolecularHandover", module = "mandacaru._native", frozen)]
 pub struct PyHandover {
     inner: mandacaru_quantum::transfer::Handover,
@@ -462,7 +162,6 @@ fn quantum_gradient_dict<'py>(
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
 fn prepare_variational_inputs<'py>(
     integrals: &mandacaru_molecular::MolecularIntegrals,
     problem: &PyQuantumProblem,
@@ -470,12 +169,7 @@ fn prepare_variational_inputs<'py>(
     indices: &Option<Vec<usize>>,
     parameters: &Option<PyReadonlyArray1<'py, f64>>,
     gradient_floor: Option<f64>,
-) -> PyResult<(
-    Vec<C64>,
-    mandacaru_math::Reservation,
-    Option<(Vec<usize>, Vec<f64>, mandacaru_math::Reservation)>,
-    mandacaru_quantum::lagrangian::Options,
-)> {
+) -> PyResult<VariationalInputs> {
     // The refusal of a truncated double-factorized model is the core's, per force route
     // (`response::validate_response_setup`): the state-vector force has its derivative.
     if problem.inner.precision != mandacaru_math::storage::Precision::Float64 {
@@ -684,7 +378,7 @@ impl PyMeanField {
     /// `z_covariance`, `n x n`, on a sampled device); the statistical error is propagated
     /// exactly (`quantum::response::device_gradient`).
     #[pyo3(signature=(model,one,two,one_error=None,two_error=None,*,z=None,z_covariance=None,shifted=Vec::new(),internal=false))]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn device_gradient<'py>(
         &self,
         py: Python<'py>,
@@ -695,14 +389,7 @@ impl PyMeanField {
         two_error: Option<PyReadonlyArray1<'py, f64>>,
         z: Option<PyReadonlyArray1<'py, f64>>,
         z_covariance: Option<PyReadonlyArray2<'py, f64>>,
-        shifted: Vec<(
-            usize,
-            f64,
-            PyReadonlyArray1<'py, f64>,
-            PyReadonlyArray1<'py, f64>,
-            Option<PyReadonlyArray1<'py, f64>>,
-            Option<PyReadonlyArray1<'py, f64>>,
-        )>,
+        shifted: Vec<ShiftedDeviceDensity<'py>>,
         internal: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         use mandacaru_quantum::{
@@ -974,6 +661,31 @@ impl PyMeanField {
         self.inner.has_model()
     }
 
+    /// Highest occupied orbital energy in eV (`derived::highest_occupied`).
+    fn highest_occupied_ev(&self) -> PyResult<f64> {
+        let energies = &self.inner.energies;
+        let bands = energies.first().map_or(0, Vec::len);
+        let flat: Vec<f64> = energies.iter().flatten().copied().collect();
+        let particles: Vec<usize> = if self.inner.method == SpinRep::Spinor {
+            vec![self.inner.particles.iter().sum()]
+        } else if energies.len() == 1 {
+            vec![self.inner.particles[0]]
+        } else {
+            self.inner.particles.to_vec()
+        };
+        let highest_ha =
+            mandacaru_math::derived::highest_occupied(&flat, bands, &particles).map_err(error)?;
+        let out = mandacaru_math::units::to_user_values(
+            &[highest_ha],
+            mandacaru_math::units::Quantity::Energy,
+            false,
+            1,
+            None,
+        )
+        .map_err(error)?;
+        Ok(out[0])
+    }
+
     fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         if let Some(excited) = &self.excited {
             return excited_gradient(py, excited, &self.integrals, &self.inner);
@@ -1141,7 +853,6 @@ impl PyMeanField {
         })
     }
 
-    #[allow(clippy::type_complexity)]
     #[pyo3(signature=(spec=None, *, representation="dense", truncation=None))]
     fn bloch_model(
         &self,
@@ -1149,7 +860,7 @@ impl PyMeanField {
         spec: Option<&str>,
         representation: &str,
         truncation: Option<f64>,
-    ) -> PyResult<(PyModel, [usize; 3], Vec<[i64; 3]>)> {
+    ) -> PyResult<BlochModelOut> {
         let representation = mandacaru_molecular::double_factorized::Representation::parse(
             representation,
             truncation,
@@ -1315,290 +1026,6 @@ impl PyMeanField {
         Ok((active, frozen, rotation, gamma))
     }
 }
-/// The canonical name of a two-body representation, or `ValueError` for a name or truncation
-/// (Hartree) it does not take (`molecular::double_factorized::Representation::parse`).
-#[pyfunction]
-#[pyo3(signature=(name, truncation=None))]
-pub fn two_body_representation(name: &str, truncation: Option<f64>) -> PyResult<&'static str> {
-    use mandacaru_molecular::double_factorized::Representation;
-    Ok(
-        match Representation::parse(name, truncation).map_err(error)? {
-            Representation::Dense => "dense",
-            Representation::DoubleFactorized { .. } => "double-factorized",
-        },
-    )
-}
-#[pyclass(name = "MolecularModel", module = "mandacaru._native", frozen)]
-pub struct PyModel {
-    context: Context,
-    pub(crate) source: Arc<Model>,
-}
-impl PyModel {
-    fn inner(&self) -> &Model {
-        &self.source
-    }
-}
-#[pymethods]
-impl PyModel {
-    #[getter]
-    fn orbital_symmetry_sets(&self) -> Vec<Vec<usize>> {
-        self.inner().orbital_symmetry_sets.clone()
-    }
-    #[getter]
-    #[allow(clippy::type_complexity)]
-    fn crystal_point_symmetry(&self) -> Option<(Vec<String>, Vec<Vec<(f64, f64)>>)> {
-        self.inner().crystal_point_symmetry.as_ref().map(|s| {
-            (
-                s.labels.clone(),
-                s.characters
-                    .iter()
-                    .map(|row| row.iter().map(|c| (c.re, c.im)).collect())
-                    .collect(),
-            )
-        })
-    }
-    #[getter]
-    fn one_body<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, C64>> {
-        let n = if self.inner().spinor {
-            2 * self.inner().m
-        } else {
-            self.inner().m
-        };
-        array(py, &[n, n], self.inner().one.as_slice().to_vec())
-    }
-    #[getter]
-    fn two_body<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, C64>> {
-        let n = if self.inner().spinor {
-            2 * self.inner().m
-        } else {
-            self.inner().m
-        };
-        let two = self.inner().dense_two("two_body").map_err(error)?;
-        array(py, &[n, n, n, n], two.to_vec())
-    }
-    /// The two-body representation and, when double-factorized, its truncation and size.
-    #[getter]
-    fn two_body_report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let model = self.inner();
-        let out = PyDict::new(py);
-        out.set_item("representation", model.representation())?;
-        if let Some(f) = &model.factorized {
-            out.set_item("truncation_ha", f.truncation)?;
-            out.set_item("leaves", f.leaves.len())?;
-            out.set_item("candidates", f.candidates)?;
-            out.set_item("eigenpairs", f.eigenpairs)?;
-            out.set_item("kept", f.kept)?;
-            out.set_item("stored_numbers", f.stored_numbers())?;
-            out.set_item("error_bound_ha", f.error_bound)?;
-            if let Some(gap) = f.truncation_gap {
-                out.set_item("truncation_gap", gap.relative)?;
-                out.set_item("truncation_gap_leaf", gap.leaf)?;
-            }
-            if let Some(crossing) = f.crossing() {
-                out.set_item("crossing_leaf", crossing.leaf)?;
-                out.set_item("crossing_gap", crossing.gap)?;
-                out.set_item("crossing_rate_per_bohr", crossing.rate)?;
-                out.set_item("crossing_distance_bohr", crossing.distance)?;
-            }
-        } else if let Some(f) = &model.spinor_factorized {
-            out.set_item("truncation_ha", f.truncation)?;
-            out.set_item("leaves", f.leaves.len())?;
-            out.set_item("candidates", f.candidates)?;
-            out.set_item("eigenpairs", f.eigenpairs)?;
-            out.set_item("kept", f.kept)?;
-            out.set_item("stored_numbers", f.stored_numbers())?;
-            out.set_item("error_bound_ha", f.error_bound)?;
-        }
-        Ok(out)
-    }
-    #[getter]
-    fn orbital_rotation<'py>(&self, py: Python<'py>) -> PyResult<Option<Array<'py, C64>>> {
-        self.inner()
-            .orbital_rotation
-            .as_ref()
-            .map(|r| matrix(py, &r.matrix))
-            .transpose()
-    }
-    #[getter]
-    fn selection_occupations<'py>(&self, py: Python<'py>) -> PyResult<Option<Array<'py, f64>>> {
-        self.inner()
-            .orbital_rotation
-            .as_ref()
-            .map(|r| array(py, &[r.occupations.len()], r.occupations.clone()))
-            .transpose()
-    }
-    #[getter]
-    fn mp2_correlation_energy(&self) -> Option<f64> {
-        self.inner()
-            .orbital_rotation
-            .as_ref()
-            .map(|r| r.correlation_energy)
-    }
-    fn mp2<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let model = self.inner();
-        if model.spinor || model.particles[0] != model.particles[1] {
-            return Err(PyValueError::new_err(
-                "native MP2 requires a closed-shell spatial model",
-            ));
-        }
-        let two = model.dense_two("mp2_natural_orbitals").map_err(error)?;
-        let out = py
-            .detach(|| {
-                mandacaru_molecular::correlation::natural_orbitals(
-                    &self.context,
-                    model.m,
-                    model.one.as_slice(),
-                    two,
-                    model.particles[0],
-                    model.exchange_madelung,
-                )
-            })
-            .map_err(error)?;
-        super::advanced::mp2_result(py, out)
-    }
-    #[getter]
-    fn orbital_indices(&self) -> Vec<usize> {
-        self.inner().orbital_indices.clone()
-    }
-    #[getter]
-    fn frozen_indices(&self) -> Vec<usize> {
-        self.inner().frozen_indices.clone()
-    }
-    #[getter]
-    fn context(&self) -> super::PyContext {
-        super::PyContext {
-            inner: self.context.clone(),
-        }
-    }
-    #[pyo3(signature=(path,*,mapping="jordan_wigner"))]
-    fn save(&self, py: Python<'_>, path: String, mapping: &str) -> PyResult<()> {
-        py.detach(|| {
-            self.inner()
-                .save(&self.context, std::path::Path::new(&path), mapping)
-        })
-        .map_err(error)
-    }
-    #[pyo3(signature=(path,*,mapping="jordan_wigner",compression="zstd"))]
-    fn save_parquet(
-        &self,
-        py: Python<'_>,
-        path: String,
-        mapping: &str,
-        compression: &str,
-    ) -> PyResult<()> {
-        let codec = mandacaru_parquet::Codec::parse(compression).map_err(error)?;
-        py.detach(|| {
-            self.inner()
-                .save_parquet(&self.context, std::path::Path::new(&path), mapping, codec)
-        })
-        .map_err(error)
-    }
-    #[getter]
-    fn n_spatial_orbitals(&self) -> usize {
-        self.inner().m
-    }
-    #[getter]
-    fn num_particles(&self) -> [usize; 2] {
-        self.inner().particles
-    }
-    #[getter]
-    fn constant_energy(&self) -> f64 {
-        self.inner().constant
-    }
-    #[getter]
-    fn spinor(&self) -> bool {
-        self.inner().spinor
-    }
-    fn reduce(&self, py: Python<'_>, frozen: Vec<usize>, active: Vec<usize>) -> PyResult<Self> {
-        let model = py
-            .detach(|| self.inner().reduce(&self.context, &frozen, &active))
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            source: Arc::new(model),
-        })
-    }
-    fn fermion_terms(&self, py: Python<'_>) -> PyResult<super::quantum::FermionTerms> {
-        let n = 2 * self.inner().m;
-        let _terms = self
-            .context
-            .reserve(mandacaru_math::product(&[n, n, n, n, 128]).map_err(error)?)
-            .map_err(error)?;
-        Ok(py
-            .detach(|| self.inner().fermion_terms())
-            .map_err(error)?
-            .into_iter()
-            .map(|(l, c)| (l, c.re, c.im))
-            .collect())
-    }
-    #[pyo3(signature=(mapping="jordan_wigner"))]
-    fn operator(&self, py: Python<'_>, mapping: &str) -> PyResult<PyOperator> {
-        let inner = py
-            .detach(|| self.inner().operator(&self.context, mapping))
-            .map_err(error)?;
-        Ok(PyOperator {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    #[pyo3(signature=(*,mapping="jordan_wigner",sector=true,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false,measurement="qwc",bloch_momentum=None))]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn problem(
-        &self,
-        py: Python<'_>,
-        mapping: &str,
-        sector: bool,
-        dense: bool,
-        include_singles: bool,
-        sparse: bool,
-        pool: &str,
-        precision: &str,
-        taper: bool,
-        register_free: bool,
-        measurement: &str,
-        bloch_momentum: Option<([usize; 3], Vec<[i64; 3]>)>,
-    ) -> PyResult<PyQuantumProblem> {
-        let measurement = Measurement::parse(measurement).map_err(error)?;
-        let precision = super::quantum::parse_precision(precision)?;
-        let inner = py
-            .detach(|| {
-                let options = ProblemOptions {
-                    mapping: mapping.to_string(),
-                    sector,
-                    dense,
-                    include_singles,
-                    sparse,
-                    pool: pool.to_string(),
-                    precision,
-                    taper,
-                    register_free,
-                    measurement,
-                    bloch_momentum: bloch_momentum
-                        .map(|(mesh, orbital_k)| {
-                            mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)
-                        })
-                        .transpose()?,
-                };
-                self.inner().problem_with(&self.context, &options)
-            })
-            .map_err(error)?;
-        Ok(PyQuantumProblem { inner })
-    }
-    #[pyo3(signature=(mapping="jordan_wigner"))]
-    fn reference_state<'py>(&self, py: Python<'py>, mapping: &str) -> PyResult<Array<'py, C64>> {
-        let out = py
-            .detach(|| {
-                let encoding = Encoding::new(mapping, 2 * self.inner().m, self.inner().particles)?;
-                let basis = Basis::register(&self.context, encoding.n_qubits())?;
-                let mut state = self.context.allocate::<C64>(basis.len())?;
-                state.as_mut_slice()[encoding.reference() as usize] = C64::new(1., 0.);
-                Ok::<_, mandacaru_math::Error>(state)
-            })
-            .map_err(error)?;
-        array(py, &[out.as_slice().len()], out.as_slice().to_vec())
-    }
-}
-
 pub fn poisson<'py>(
     py: Python<'py>,
     ctx: &Context,

@@ -543,7 +543,9 @@ impl Crystal {
         let grid = SpatialGrid::new(
             shape,
             vector(&v["grid"]["origin"], "grid origin")?,
-            step.as_slice().try_into().unwrap(),
+            step.as_slice()
+                .try_into()
+                .map_err(|_| invalid("grid step needs nine entries"))?,
             true,
         )?;
         let n = grid.index.points();
@@ -634,7 +636,7 @@ impl Crystal {
         } else {
             v["permutations"]
                 .as_array()
-                .unwrap()
+                .ok_or_else(|| invalid("symmetry permutations must be supplied"))?
                 .iter()
                 .map(|perm| {
                     perm.as_array()
@@ -767,16 +769,17 @@ impl Crystal {
             Some(range) => Some(super::hybrid_setup::Hybrid::parse(
                 ctx,
                 &grid,
-                p,
-                &labels
-                    .iter()
-                    .map(|&(atom, l, order)| (atom, l, order as i32))
-                    .collect::<Vec<_>>(),
-                blocks.as_slice(),
+                (
+                    p,
+                    &labels
+                        .iter()
+                        .map(|&(atom, l, order)| (atom, l, order as i32))
+                        .collect::<Vec<_>>(),
+                    blocks.as_slice(),
+                ),
                 &v["sites"],
                 range,
-                spinor,
-                time_reversal,
+                (spinor, time_reversal),
             )?),
             None => None,
         };

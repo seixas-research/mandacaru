@@ -220,7 +220,10 @@ impl Ewald {
             return Err(invalid("invalid Ewald softening"));
         }
         let mut out = ctx.allocate::<f64>(points.len())?;
-        let inverse = self.a.try_inverse().unwrap();
+        let inverse = self
+            .a
+            .try_inverse()
+            .ok_or_else(|| invalid("singular Ewald cell"))?;
         for (i, point) in points.iter().enumerate() {
             finite(point, "Ewald points")?;
             let f = inverse * Vector3::from(*point);

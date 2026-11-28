@@ -253,7 +253,9 @@ impl Shapes {
             bytes = bytes
                 .checked_add(mandacaru_math::product(&[q.len(), 16])?)
                 .ok_or(mandacaru_math::Error::Overflow)?;
-            top = top.min(*q.last().unwrap());
+            if let Some(&last) = q.last() {
+                top = top.min(last);
+            }
             if tables
                 .insert(key(radius, l), ShapeTable::build(q, f))
                 .is_some()
@@ -414,15 +416,22 @@ impl Shapes {
         }
         let lm_of: Vec<usize> = channels
             .iter()
-            .map(|&(_, l, m)| lm.iter().position(|e| *e == (l, m)).unwrap())
-            .collect();
+            .map(|&(_, l, m)| {
+                lm.iter()
+                    .position(|e| *e == (l, m))
+                    .ok_or_else(|| invalid("missing (l, m) entry in shape table"))
+            })
+            .collect::<Result<_>>()?;
         let shape_of: Vec<usize> = channels
             .iter()
             .map(|&(atom, l, _)| {
                 let k = key(sites.atoms[atom].compensation_radius, l);
-                radial_keys.iter().position(|e| *e == k).unwrap()
+                radial_keys
+                    .iter()
+                    .position(|e| *e == k)
+                    .ok_or_else(|| invalid("missing radial shape key"))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let (mut harmonic, mut shape, mut phase) = (
             vec![Complex64::default(); lm.len()],
             vec![0.; radial.len()],

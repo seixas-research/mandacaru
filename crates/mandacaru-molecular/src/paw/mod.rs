@@ -930,7 +930,7 @@ impl Setup {
                     }
                     handles
                         .into_iter()
-                        .map(|h| h.join().unwrap())
+                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                         .collect::<Result<Vec<_>>>()
                 })
             })?
@@ -1267,7 +1267,10 @@ impl Setup {
                             mandacaru_kernels::runtime::spawn(scope, move || electrostatic_of(b))
                         })
                         .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                        .collect()
                 })
             })
         };

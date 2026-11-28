@@ -47,6 +47,14 @@ impl PyWannierResult {
         out.set_item("omega_invariant", localized.spread.invariant)?;
         out.set_item("omega_offdiagonal", localized.spread.off_diagonal)?;
         out.set_item("omega_diagonal", localized.spread.diagonal)?;
+        out.set_item(
+            "omega_total",
+            mandacaru_math::derived::total(&[
+                localized.spread.invariant,
+                localized.spread.off_diagonal,
+                localized.spread.diagonal,
+            ]),
+        )?;
         out.set_item("converged", localized.converged)?;
         out.set_item(
             "disentanglement_converged",

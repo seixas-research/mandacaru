@@ -149,7 +149,7 @@ impl PyPropagator {
             .detach(|| {
                 typed!(input, values => {
                     self.inner
-                        .nested_otoc(&self.context, b, m, values, time, steps, order, tolerance)
+                        .nested_otoc(&self.context, (b, m), values, (time, steps), (order, tolerance))
                         .map(|(state, correlator, measured, eigenvalue)| {
                             scalars = (correlator, measured, eigenvalue);
                             mandacaru_algebra::Amplitude::wrap(state)
@@ -187,11 +187,176 @@ impl PyPropagator {
         let values = py
             .detach(|| {
                 typed!(input, values => {
-                    self.inner.nested_otoc_series(&self.context, b, m, values, dt, samples, steps, order, tolerance)
+                    self.inner.nested_otoc_series(&self.context, (b, m), values, (dt, samples, steps), (order, tolerance))
                 })
             })
             .map_err(error)?;
         Ok(numpy::PyArray1::from_vec(py, values))
+    }
+
+    /// Execute one dipole-kicked quantum echo (`mandacaru_engine::workflows::run_quantum_echo`).
+    #[allow(clippy::too_many_arguments)]
+    fn quantum_echo<'py>(
+        &self,
+        py: Python<'py>,
+        kick: PyRef<'_, PyPropagator>,
+        state: &Bound<'py, PyAny>,
+        time: f64,
+        tau_p: f64,
+        steps: usize,
+        kick_steps: usize,
+        max_perturbation: f64,
+        kick_norm_bound: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.same_precision(&[&kick])?;
+        let input = input_state(&self.context, self.precision, state)?;
+        let length = input.len();
+        let kick_op: &mandacaru_quantum::dynamics::Propagator = &kick.inner;
+        let mut meta = (C64::new(0.0, 0.0), 0.0, 0.0, C64::new(0.0, 0.0), 0.0);
+        let echo_state = py
+            .detach(|| {
+                typed!(input, values => {
+                    mandacaru_engine::workflows::run_quantum_echo(
+                        &self.context,
+                        &self.inner,
+                        kick_op,
+                        values,
+                        mandacaru_engine::workflows::EchoParams {
+                            time,
+                            tau_p,
+                            steps,
+                            kick_steps,
+                            max_perturbation,
+                            kick_norm_bound,
+                        },
+                    )
+                    .map(|res| {
+                        meta = (
+                            res.amplitude,
+                            res.fidelity,
+                            res.response,
+                            res.correlation,
+                            res.perturbation_bound,
+                        );
+                        mandacaru_algebra::Amplitude::wrap(res.state)
+                    })
+                })
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        out.set_item("state", state_array(py, &[length], echo_state)?)?;
+        out.set_item("amplitude", (meta.0.re, meta.0.im))?;
+        out.set_item("fidelity", meta.1)?;
+        out.set_item("response", meta.2)?;
+        out.set_item("correlation", (meta.3.re, meta.3.im))?;
+        out.set_item("perturbation_bound", meta.4)?;
+        Ok(out)
+    }
+
+    /// Sample the echo correlation and compute its Fourier spectrum view in one call.
+    #[allow(clippy::too_many_arguments)]
+    fn echo_spectrum<'py>(
+        &self,
+        py: Python<'py>,
+        kick: PyRef<'_, PyPropagator>,
+        state: &Bound<'py, PyAny>,
+        dt: f64,
+        samples: usize,
+        steps: usize,
+        remove_elastic: bool,
+        window: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let hann = match window {
+            "hann" => true,
+            "none" => false,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "window must be 'hann' or 'none'",
+                ))
+            }
+        };
+        self.same_precision(&[&kick])?;
+        let input = input_state(&self.context, self.precision, state)?;
+        let kick_op: &mandacaru_quantum::dynamics::Propagator = &kick.inner;
+        let (correlation, elastic, view) = py
+            .detach(|| {
+                typed!(input, values => {
+                    mandacaru_engine::workflows::run_echo_spectrum(
+                        &self.context,
+                        &self.inner,
+                        kick_op,
+                        values,
+                        mandacaru_engine::workflows::EchoSpectrumParams {
+                            dt,
+                            samples,
+                            steps,
+                            remove_elastic,
+                            hann,
+                        },
+                    )
+                })
+            })
+            .map_err(error)?;
+        let out = super::workflows::spectrum_view_dict(py, view)?;
+        out.set_item("correlation", numpy::PyArray1::from_vec(py, correlation))?;
+        out.set_item("elastic", elastic)?;
+        Ok(out)
+    }
+
+    /// Sample the nested OTOC correlator series and compute its Fourier spectrum view.
+    #[allow(clippy::too_many_arguments)]
+    fn nested_otoc_spectrum<'py>(
+        &self,
+        py: Python<'py>,
+        butterfly: PyRef<'_, PyPropagator>,
+        measurement: PyRef<'_, PyPropagator>,
+        state: &Bound<'py, PyAny>,
+        dt: f64,
+        samples: usize,
+        steps: usize,
+        order: usize,
+        tolerance: f64,
+        window: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let hann = match window {
+            "hann" => true,
+            "none" => false,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "window must be 'hann' or 'none'",
+                ))
+            }
+        };
+        self.same_precision(&[&butterfly, &measurement])?;
+        let input = input_state(&self.context, self.precision, state)?;
+        let (b, m): (
+            &mandacaru_quantum::dynamics::Propagator,
+            &mandacaru_quantum::dynamics::Propagator,
+        ) = (&butterfly.inner, &measurement.inner);
+        let (correlation, view) = py
+            .detach(|| {
+                typed!(input, values => {
+                    mandacaru_engine::workflows::run_nested_otoc_spectrum(
+                        &self.context,
+                        &self.inner,
+                        b,
+                        m,
+                        values,
+                        mandacaru_engine::workflows::OtocSpectrumParams {
+                            dt,
+                            samples,
+                            steps,
+                            order,
+                            tolerance,
+                            hann,
+                        },
+                    )
+                })
+            })
+            .map_err(error)?;
+        let out = super::workflows::spectrum_view_dict(py, view)?;
+        out.set_item("correlation", numpy::PyArray1::from_vec(py, correlation))?;
+        Ok(out)
     }
 }
 pub fn qpe<'py>(
@@ -280,37 +445,4 @@ pub fn mp2<'py>(
         })
         .map_err(error)?;
     mp2_result(py, out)
-}
-
-/// `(energies, amplitudes)` of a sampled correlation (`dynamics::fourier_spectrum`).
-#[pyfunction]
-#[pyo3(signature = (signal, dt, *, elastic = 0.0, window = "hann"))]
-pub fn fourier_spectrum<'py>(
-    py: Python<'py>,
-    signal: numpy::PyReadonlyArray1<'py, numpy::Complex64>,
-    dt: f64,
-    elastic: f64,
-    window: &str,
-) -> PyResult<(
-    Bound<'py, numpy::PyArray1<f64>>,
-    Bound<'py, numpy::PyArray1<num_complex::Complex64>>,
-)> {
-    let hann = match window {
-        "hann" => true,
-        "none" => false,
-        _ => {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "window must be 'hann' or 'none'",
-            ))
-        }
-    };
-    let signal = signal.as_slice()?.to_vec();
-    let ctx = mandacaru_math::Context::new(Some(1), 1 << 28).map_err(error)?;
-    let (energies, amplitudes) = py
-        .detach(|| mandacaru_quantum::dynamics::fourier_spectrum(&ctx, &signal, dt, elastic, hann))
-        .map_err(error)?;
-    Ok((
-        numpy::PyArray1::from_vec(py, energies),
-        numpy::PyArray1::from_vec(py, amplitudes),
-    ))
 }

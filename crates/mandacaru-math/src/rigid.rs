@@ -75,12 +75,14 @@ pub fn internal(context: &Context, positions: &[[f64; 3]]) -> Result<InternalDir
         for vector in &mut candidates {
             project(vector, &rigid);
         }
-        let (at, norm) = candidates
+        let Some((at, norm)) = candidates
             .iter()
             .enumerate()
             .map(|(i, v)| (i, v.iter().map(|x| x * x).sum::<f64>().sqrt()))
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
+        else {
+            break;
+        };
         if norm <= 1e-11 {
             break;
         }

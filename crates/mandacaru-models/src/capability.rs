@@ -2,8 +2,8 @@
 //! that the engine refuses, and the error it raises. Each refusal site raises through
 //! [`check`] or [`Refusal::error`], so this table is the one owner of the message, and the
 //! generated sections of `docs/source/reference/not_yet_available.md` are read from
-//! [`REFUSALS`]. A combination absent from the table is supported (or refused by a site not yet
-//! migrated here; `dev_plan/REFACTOR.md` lists those).
+//! [`REFUSALS`]. A combination absent from the table is supported (or handled by its owning
+//! driver).
 use mandacaru_math::{Error, Result};
 
 /// The part of a method a refusal is about.
@@ -131,16 +131,6 @@ pub const REFUSALS: &[Refusal] = &[
         Unsupported,
         "real-time propagation of a spinor meta-GGA crystal is not offered (noncollinear \
          current tau is not implemented)",
-    ),
-    row(
-        SpinorMeta,
-        System::Molecule,
-        LinearResponse,
-        Unsupported,
-        "the spinor response of a meta-GGA (r2SCAN) needs the paramagnetic spin-current term of \
-         the gauge-invariant kinetic density, which the spinor functional does not carry (the \
-         unrestricted response does: without it the roots of H2 with three electrons differ by \
-         1.8e-2 Ha)",
     ),
     row(
         TsWithRvv10,
@@ -285,7 +275,8 @@ mod tests {
         }
         let refused = |f, s, p| matches!(capability(f, s, p), Support::No(_));
         assert!(!refused(Rvv10, System::Molecule, LinearResponse));
-        assert!(refused(SpinorMeta, System::Molecule, LinearResponse));
+        assert!(!refused(SpinorMeta, System::Molecule, LinearResponse));
+        assert!(refused(SpinorMeta, System::Crystal, RealTime));
         assert!(refused(Hybrid, System::Crystal, RealTime));
         assert!(!refused(Hybrid, System::Molecule, RealTime));
         assert!(!refused(Ts, System::Molecule, Energy));
@@ -293,12 +284,12 @@ mod tests {
         assert!(refused(TsWithRvv10, System::Crystal, Options));
         assert!(!refused(Rvv10, System::Molecule, RealTime));
         assert!(refused(Rvv10, System::Crystal, RealTime));
-        let error = check(Rvv10, System::Molecule, LinearResponse, "r2scan+rvv10").unwrap_err();
+        let error = check(SpinorMeta, System::Crystal, RealTime, "r2scan").unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)));
         assert!(
             error
                 .to_string()
-                .starts_with("linear response with xc='r2scan+rvv10' on a spinor reference"),
+                .starts_with("real-time propagation of a spinor meta-GGA crystal"),
             "{error}"
         );
         let quoted = check(TsUnparametrized, System::Any, Energy, "hse06").unwrap_err();

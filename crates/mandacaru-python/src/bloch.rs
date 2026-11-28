@@ -233,6 +233,14 @@ pub fn bloch_bands<'py>(
     let out = PyDict::new(py);
     out.set_item("eigenvalues", array(py, &[s, nk, b], bands.eigenvalues)?)?;
     out.set_item("weights", array(py, &[s, nk, b, n], bands.weights)?)?;
+    out.set_item(
+        "uniform_weights",
+        array(
+            py,
+            &[nk],
+            mandacaru_math::derived::uniform_weights(nk).map_err(error)?,
+        )?,
+    )?;
     Ok(out)
 }
 
@@ -404,12 +412,13 @@ pub fn bloch_path_spectral_function<'py>(
                 &mean_field.inner,
                 &model.source,
                 &occupations,
-                &selected,
-                zone.as_ref(),
-                eta_ha,
-                given.as_ref().map(|(a, _)| a.as_slice()),
-                points,
-                krylov,
+                (&selected, zone.as_ref()),
+                mandacaru_molecular::bloch_path::PathSpectralOptions {
+                    eta: eta_ha,
+                    axis: given.as_ref().map(|(a, _)| a.as_slice()),
+                    n_axis: points,
+                    krylov,
+                },
             )?;
             let values = result.spectral.broadened(&result.axis, eta_ha)?;
             Ok((selected, result.spectral, result.axis, values, result.audit))
@@ -516,7 +525,10 @@ pub fn tetrahedron_dos<'py>(
             "cell must be 3 x 3 (lattice vectors as rows)",
         ));
     }
-    let [spins, nk, bands]: [usize; 3] = eigenvalues.shape().try_into().unwrap();
+    let [spins, nk, bands]: [usize; 3] = eigenvalues
+        .shape()
+        .try_into()
+        .map_err(|_| PyValueError::new_err("eigenvalues must be 3-dimensional"))?;
     let ctx = &context.inner;
     let (rows, _rows) = copy(ctx, &cell)?;
     let (levels, _levels) = copy(ctx, &eigenvalues)?;
@@ -533,7 +545,9 @@ pub fn tetrahedron_dos<'py>(
         }
         None => None,
     };
-    let rows: [f64; 9] = rows[..].try_into().expect("a (3, 3) cell");
+    let rows: [f64; 9] = rows[..]
+        .try_into()
+        .map_err(|_| PyValueError::new_err("cell must be 3 x 3 (lattice vectors as rows)"))?;
     let result = py
         .detach(|| {
             TetrahedronMesh::from_cell_rows(shape, &rows)?.spin_summed(

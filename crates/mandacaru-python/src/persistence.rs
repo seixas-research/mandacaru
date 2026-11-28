@@ -96,16 +96,31 @@ pub struct PyLedger {
 #[pymethods]
 impl PyLedger {
     fn reserve(&self, py: Python<'_>, jobs: u64, shots: u64) -> PyResult<Vec<u64>> {
-        py.detach(|| self.inner.lock().unwrap().reserve(jobs, shots))
-            .map_err(error)
+        py.detach(|| {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserve(jobs, shots)
+        })
+        .map_err(error)
     }
     fn finish(&self, py: Python<'_>, ticket: u64, success: bool) -> PyResult<()> {
-        py.detach(|| self.inner.lock().unwrap().finish(ticket, success))
-            .map_err(error)
+        py.detach(|| {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(ticket, success)
+        })
+        .map_err(error)
     }
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let usage = self.inner.lock().unwrap().usage.clone();
+        let usage = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usage
+            .clone();
         let out = PyDict::new(py);
         out.set_item("attempted_jobs", usage.attempted_jobs)?;
         out.set_item("completed_jobs", usage.completed_jobs)?;

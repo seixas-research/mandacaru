@@ -136,17 +136,29 @@ pub enum GridBox {
 /// `center_bohr` for a scalar spacing and box, a periodic grid of `round(|a_m| / h_m)` nodes per
 /// lattice vector (raised to a multiple of `divisors[m]`, centered on `center_bohr`), a skew
 /// grid spanning a nonperiodic cell, or an orthogonal grid over the cell's extent or the box.
-#[allow(clippy::too_many_arguments)]
-pub fn grid_from_spec(
-    center_bohr: [f64; 3],
-    h_axes: [f64; 3],
-    h_scalar: bool,
-    box_spec: GridBox,
-    cell_matrix: Option<[[f64; 3]; 3]>,
-    periodic: bool,
-    skew: bool,
-    divisors: Option<[usize; 3]>,
-) -> Result<SpatialGrid> {
+/// Specification for constructing a [`SpatialGrid`] from box/cell parameters.
+pub struct GridSpec {
+    pub center_bohr: [f64; 3],
+    pub h_axes: [f64; 3],
+    pub h_scalar: bool,
+    pub box_spec: GridBox,
+    pub cell_matrix: Option<[[f64; 3]; 3]>,
+    pub periodic: bool,
+    pub skew: bool,
+    pub divisors: Option<[usize; 3]>,
+}
+
+pub fn grid_from_spec(spec: GridSpec) -> Result<SpatialGrid> {
+    let GridSpec {
+        center_bohr,
+        h_axes,
+        h_scalar,
+        box_spec,
+        cell_matrix,
+        periodic,
+        skew,
+        divisors,
+    } = spec;
     let is_cubic_path =
         cell_matrix.is_none() && matches!(box_spec, GridBox::Scalar(_)) && h_scalar && !periodic;
 

@@ -25,7 +25,14 @@ fn paw_log_derivatives_ae<'py>(
     let ctx = &context.inner;
     let out = py
         .detach(|| {
-            checks::log_derivatives_ae(ctx, &r, &v, l, &energies, r_cut, z_eff, treatment, kappa)
+            checks::log_derivatives_ae(
+                ctx,
+                (&r, &v),
+                l,
+                &energies,
+                (r_cut, z_eff),
+                (treatment, kappa),
+            )
         })
         .map_err(error)?;
     array(py, &[out.len()], out)

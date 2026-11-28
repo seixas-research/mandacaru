@@ -180,9 +180,7 @@ class CalculationResult:
 
     @property
     def correlation_energy(self):
-        return _native.difference_to_user(
-            self.energy_hartree, self._reference_hartree, "energy",
-            atomic_units=self.energy_unit == "Ha")
+        return _native.to_user_units(_native.difference(self.energy_hartree, self._reference_hartree), "energy", atomic_units=self.energy_unit == "Ha")
 
     @property
     def scf(self):
@@ -369,14 +367,12 @@ class CalculationResult:
 
     @property
     def excitation_energies(self):
-        return _native.relative_to_first([float(e) for e in self.energies])
+        return _native.energy_level_differences([float(e) for e in self.energies])[0]
 
     @property
     def num_particles(self):
         if self._crystal is not None:
-            return _native.electron_counts(
-                np.ascontiguousarray(self._raw["occupations"], dtype=float),
-                [float(w) for w in self._raw["weights"]])
+            return self.periodic.electron_counts
         return (
             tuple(self._raw["num_particles"])
             if self._problem is None

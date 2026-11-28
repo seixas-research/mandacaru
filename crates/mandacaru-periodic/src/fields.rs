@@ -366,9 +366,9 @@ pub(super) fn partials(
         }
         local.as_mut_slice()[k] = partial[0];
         local.as_mut_slice()[n + k] = partial[1];
-        if let Some(v) = &mut vtau {
+        if let (Some(v), Some(tau)) = (&mut vtau, tau) {
             for s in 0..spins {
-                v.as_mut_slice()[s * n + k] = if tau.unwrap()[s * n + k] < 0. {
+                v.as_mut_slice()[s * n + k] = if tau[s * n + k] < 0. {
                     0.
                 } else {
                     partial[5 + s]

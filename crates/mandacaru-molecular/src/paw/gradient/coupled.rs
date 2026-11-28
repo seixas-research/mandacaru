@@ -122,11 +122,8 @@ impl Setup {
             integrals,
             &channels,
             None,
-            pseudo,
-            &projected,
-            psi,
-            nothing.as_slice(),
-            false,
+            (pseudo, &projected),
+            (psi, nothing.as_slice(), false),
         )?;
         let usym = &moments.usym;
         let pair = |a: usize, i: usize, j: usize| (a * count + i) * count + j;

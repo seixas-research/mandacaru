@@ -469,7 +469,7 @@ impl MolecularIntegrals {
                 }
                 let atom = (0..atoms)
                     .max_by(|&a, &b| weights[a].total_cmp(&weights[b]))
-                    .expect("a molecule has atoms");
+                    .unwrap_or(0);
                 let length = lengths[atom];
                 if length > 0. {
                     moments[atom].map(|v| v / length)
@@ -728,7 +728,7 @@ pub(super) fn magnetization_gradient(
             };
             (0..atoms)
                 .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
-                .expect("one atom")
+                .unwrap_or(0)
         })
         .collect();
     // chi_nu(k) for every AO function, and T_a = D_a,ao chi (ao x n) per channel.

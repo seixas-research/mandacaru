@@ -74,9 +74,10 @@ pub(crate) fn shells_from_description(
         .enumerate()
     {
         if keys.last() == Some(&(atom, table)) {
-            let last = shells.last_mut().expect("a shell per key");
-            last.ms.push(m);
-            last.rows.push(row);
+            if let Some(last) = shells.last_mut() {
+                last.ms.push(m);
+                last.rows.push(row);
+            }
         } else {
             keys.push((atom, table));
             shells.push(Shell {

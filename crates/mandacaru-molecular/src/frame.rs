@@ -428,9 +428,10 @@ pub(super) fn frame_response(
                 let mut parts: Vec<Vec<usize>> = vec![vec![order[0]]];
                 for w in order.windows(2) {
                     if q[(w[1], w[1])] - q[(w[0], w[0])] >= gap {
-                        parts.push(Vec::new());
+                        parts.push(vec![w[1]]);
+                    } else if let Some(last) = parts.last_mut() {
+                        last.push(w[1]);
                     }
-                    parts.last_mut().expect("a part").push(w[1]);
                 }
                 for (pa, a) in parts.iter().enumerate() {
                     for c in &parts[pa + 1..] {

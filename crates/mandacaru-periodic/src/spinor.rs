@@ -77,12 +77,9 @@ fn meta_exchange_correlation(
         &c.context,
         &c.grid,
         &mut solver::Spectral::new(c, fft)?,
-        pauli.as_slice(),
-        kinetic.as_slice(),
-        None,
+        (pauli.as_slice(), kinetic.as_slice(), None),
         &c.functional,
-        false,
-        true,
+        (false, true),
     )?;
     Ok(super::fields::Terms {
         energy: lifted.energy,
@@ -154,6 +151,24 @@ pub fn diagonalize_with_exchange(
     )
 }
 
+/// Potential slices and optional Hubbard/exchange operators for spinor diagonalization.
+pub(super) struct SpinorPotential<'a> {
+    pub fields: &'a [f64],
+    pub moments: &'a [C64],
+    pub kinetic: Option<&'a [f64]>,
+    pub hubbard: Option<&'a Matrix>,
+    pub exchange: Option<&'a Matrix>,
+}
+
+/// Eigensolver configuration for spinor diagonalization.
+pub(super) struct SpinorDiagOptions<'a> {
+    pub eigensolver: solver::Eigensolver,
+    pub switch_tolerance: f64,
+    pub current_residual: f64,
+    pub previous_y: Option<&'a Matrix>,
+    pub irrep_projectors: Option<&'a super::irreps::IrrepProjectors>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diagonalize_with_solver(
     c: &Crystal,
@@ -171,34 +186,43 @@ pub fn diagonalize_with_solver(
     diagonalize_with_solver_and_irreps(
         c,
         point,
+        SpinorPotential {
+            fields,
+            moments,
+            kinetic,
+            hubbard,
+            exchange,
+        },
+        SpinorDiagOptions {
+            eigensolver,
+            switch_tolerance,
+            current_residual,
+            previous_y,
+            irrep_projectors: None,
+        },
+    )
+}
+
+pub(super) fn diagonalize_with_solver_and_irreps(
+    c: &Crystal,
+    point: &KPoint,
+    potential: SpinorPotential<'_>,
+    diag: SpinorDiagOptions<'_>,
+) -> Result<(Vec<f64>, Matrix, Matrix)> {
+    let SpinorPotential {
         fields,
         moments,
         kinetic,
         hubbard,
         exchange,
+    } = potential;
+    let SpinorDiagOptions {
         eigensolver,
         switch_tolerance,
         current_residual,
         previous_y,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn diagonalize_with_solver_and_irreps(
-    c: &Crystal,
-    point: &KPoint,
-    fields: &[f64],
-    moments: &[C64],
-    kinetic: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
-    eigensolver: solver::Eigensolver,
-    switch_tolerance: f64,
-    current_residual: f64,
-    previous_y: Option<&Matrix>,
-    irrep_projectors: Option<&super::irreps::IrrepProjectors>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+        irrep_projectors,
+    } = diag;
     let m = c.m;
     let h = super::terms::spinor_hamiltonian(
         c,

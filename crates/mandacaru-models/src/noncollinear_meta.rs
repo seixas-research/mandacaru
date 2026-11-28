@@ -73,14 +73,20 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// A collinear meta-GGA point function of `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)` with
 /// the swap symmetry of the spins.
-#[allow(clippy::type_complexity)]
+/// Value and first partials of a 7-variable meta-GGA point function.
+pub type MetaPointPartials<T = f64> = (T, [T; 7]);
+/// Value, first partials, and symmetric Hessian of a 7-variable meta-GGA point function.
+pub type MetaPointHessian<T = f64> = (T, [T; 7], [[T; 7]; 7]);
+/// Value, first, second, and third partials of a 7-variable meta-GGA point function.
+pub type MetaPointThird = (f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7]);
+
 pub trait MetaPoint {
     /// The value and the seven partials.
-    fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])>;
+    fn partials(&self, x: [f64; 7]) -> Result<MetaPointPartials>;
     /// The value, the partials and the symmetric matrix of second partials.
-    fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])>;
+    fn hessian(&self, x: [f64; 7]) -> Result<MetaPointHessian>;
     /// [`Self::hessian`] with the third partials `T[i][j][k]`.
-    fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])>;
+    fn third(&self, x: [f64; 7]) -> Result<MetaPointThird>;
 }
 
 /// The engine's r2SCAN.
@@ -183,8 +189,7 @@ trait Num:
     /// The point function's value and partials at `x`.
     fn partials<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])>;
     /// The point function's value, partials and second partials at `x`.
-    #[allow(clippy::type_complexity)]
-    fn hessian<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7], [[Self; 7]; 7])>;
+    fn hessian<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<Self>>;
 }
 
 impl Num for f64 {
@@ -780,6 +785,40 @@ fn lift_with<P: MetaPoint, S: Num>(
 
 /// The energy density and its partials of the point function `f` lifted to the Pauli fields.
 pub fn evaluate<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<MetaPartials> {
+    if fields.m == [0.; 3] && fields.grad_m == [[0.; 3]; 3] && fields.t == [0.; 3] {
+        if !fields.n.is_finite()
+            || !fields.tau.is_finite()
+            || fields.grad_n.iter().any(|v| !v.is_finite())
+        {
+            return Err(invalid("the noncollinear meta-GGA needs finite fields"));
+        }
+        let total = fields.n.max(0.);
+        if total <= WEIGHT_CUTOFF {
+            return Ok(MetaPartials::default());
+        }
+        let gn = fields.grad_n;
+        let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
+        let tau_half = (0.5 * fields.tau).max(0.);
+        let (energy, p) = f.partials([
+            0.5 * total,
+            0.5 * total,
+            0.25 * g,
+            0.25 * g,
+            0.25 * g,
+            tau_half,
+            tau_half,
+        ])?;
+        let slope = 0.5 * (p[2] + p[3] + p[4]);
+        return Ok(MetaPartials {
+            energy,
+            n: 0.5 * (p[0] + p[1]),
+            m: [0.; 3],
+            flux_n: [slope * gn[0], slope * gn[1], slope * gn[2]],
+            flux_m: [[0.; 3]; 3],
+            tau: 0.5 * (p[5] + p[6]),
+            t: [0.; 3],
+        });
+    }
     let (out, _) = lift(f, fields.to_array(), None)?;
     let d = out.d;
     Ok(MetaPartials {
@@ -826,8 +865,9 @@ fn unpolarized(fields: &MetaFields) -> bool {
         .map(|v| v * v)
         .sum::<f64>()
         .sqrt();
+    let g_scale = g.max(GRADIENT_NOISE * fields.n.max(0.).powf(4. / 3.));
     d(fields.m, fields.m).sqrt() <= UNPOLARIZED * fields.n.abs()
-        && c <= UNPOLARIZED * g
+        && c <= UNPOLARIZED * g_scale
         && d(fields.t, fields.t).sqrt() <= UNPOLARIZED * fields.tau.abs()
 }
 
@@ -849,14 +889,15 @@ fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64
     if total <= WEIGHT_CUTOFF {
         return Ok(out);
     }
+    let tau_half = (0.5 * fields.tau).max(0.);
     let x0 = [
-        0.5 * n,
-        0.5 * n,
+        0.5 * total,
+        0.5 * total,
         0.25 * g,
         0.25 * g,
         0.25 * g,
-        0.5 * fields.tau,
-        0.5 * fields.tau,
+        tau_half,
+        tau_half,
     ];
     let (_, p, h) = f.hessian(x0)?;
     // The charge block: the arguments' slopes in (n, grad n, tau_0) and their second partials.
@@ -975,507 +1016,4 @@ pub fn hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `f = n_up tau_up + n_dn tau_dn`: `f~ = (n tau_0 + m . T) / 2` (the quotient `q2`).
-    struct DensityKinetic;
-    /// `f = s_uu tau_up + s_dd tau_dn`: `f~ = (g + C) tau_0 / 4 + w . T / 2` (`q3`).
-    struct GradientKinetic;
-    /// `f = n_up s_uu + n_dn s_dd`: `f~ = n (g + C) / 4 + m . w / 2` (`q1`).
-    struct DensityGradient;
-
-    fn bilinear(
-        x: [f64; 7],
-        i: usize,
-        j: usize,
-        k: usize,
-        l: usize,
-    ) -> (f64, [f64; 7], [[f64; 7]; 7]) {
-        let mut p = [0.; 7];
-        let mut h = [[0.; 7]; 7];
-        p[i] += x[j];
-        p[j] += x[i];
-        p[k] += x[l];
-        p[l] += x[k];
-        h[i][j] = 1.;
-        h[j][i] = 1.;
-        h[k][l] = 1.;
-        h[l][k] = 1.;
-        (x[i] * x[j] + x[k] * x[l], p, h)
-    }
-    impl MetaPoint for DensityKinetic {
-        fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
-            let (f, p, h) = self.hessian(x)?;
-            Ok((f, p, h, [[[0.; 7]; 7]; 7]))
-        }
-        fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
-            let (f, p, _) = bilinear(x, 0, 5, 1, 6);
-            Ok((f, p))
-        }
-        fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-            Ok(bilinear(x, 0, 5, 1, 6))
-        }
-    }
-    impl MetaPoint for GradientKinetic {
-        fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
-            let (f, p, h) = self.hessian(x)?;
-            Ok((f, p, h, [[[0.; 7]; 7]; 7]))
-        }
-        fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
-            let (f, p, _) = bilinear(x, 2, 5, 4, 6);
-            Ok((f, p))
-        }
-        fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-            Ok(bilinear(x, 2, 5, 4, 6))
-        }
-    }
-    impl MetaPoint for DensityGradient {
-        fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
-            let (f, p, h) = self.hessian(x)?;
-            Ok((f, p, h, [[[0.; 7]; 7]; 7]))
-        }
-        fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
-            let (f, p, _) = bilinear(x, 0, 2, 1, 4);
-            Ok((f, p))
-        }
-        fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-            Ok(bilinear(x, 0, 2, 1, 4))
-        }
-    }
-
-    fn d3(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
-
-    /// A noncollinear state whose magnetization, gradient split and kinetic split scale with
-    /// `em`, `ew` and `et` (each from 1 down to 1e-9).
-    fn state(em: f64, ew: f64, et: f64) -> MetaFields {
-        MetaFields {
-            n: 0.3,
-            m: [0.05 * em, -0.03 * em, 0.07 * em],
-            grad_n: [0.11, -0.07, 0.05],
-            grad_m: [
-                [0.02 * ew, 0.01 * ew, -0.03 * ew],
-                [-0.01 * ew, 0.04 * ew, 0.02 * ew],
-                [0.03 * ew, -0.02 * ew, 0.01 * ew],
-            ],
-            tau: 0.42,
-            t: [-0.04 * et, 0.06 * et, 0.02 * et],
-        }
-    }
-
-    fn worst(got: &MetaPartials, want: &MetaPartials) -> f64 {
-        let flat = |p: &MetaPartials| -> Vec<f64> {
-            let mut v = vec![p.energy, p.n, p.tau];
-            v.extend(p.m);
-            v.extend(p.flux_n);
-            v.extend(p.flux_m.iter().flatten());
-            v.extend(p.t);
-            v
-        };
-        let (a, b) = (flat(got), flat(want));
-        let scale = b.iter().fold(0f64, |s, x| s.max(x.abs()));
-        a.iter()
-            .zip(&b)
-            .fold(0f64, |s, (x, y)| s.max((x - y).abs()))
-            / scale
-    }
-
-    #[test]
-    fn the_polynomial_models_reduce_to_their_closed_forms_at_every_decade() {
-        let decades = [1., 1e-1, 1e-3, 1e-5, 1e-7, 1e-9, 0.];
-        let mut largest: f64 = 0.;
-        for &em in &decades {
-            for &ew in &decades {
-                for &et in &decades {
-                    let s = state(em, ew, et);
-                    let g = d3(s.grad_n, s.grad_n);
-                    let c: f64 = s.grad_m.iter().flatten().map(|v| v * v).sum();
-                    let w: [f64; 3] =
-                        std::array::from_fn(|a| (0..3).map(|i| s.grad_n[i] * s.grad_m[i][a]).sum());
-                    // n_up tau_up + n_dn tau_dn
-                    let want = MetaPartials {
-                        energy: 0.5 * (s.n * s.tau + d3(s.m, s.t)),
-                        n: 0.5 * s.tau,
-                        m: s.t.map(|v| 0.5 * v),
-                        tau: 0.5 * s.n,
-                        t: s.m.map(|v| 0.5 * v),
-                        ..Default::default()
-                    };
-                    largest = largest.max(worst(&evaluate(&DensityKinetic, &s).unwrap(), &want));
-                    // s_uu tau_up + s_dd tau_dn
-                    let want = MetaPartials {
-                        energy: 0.25 * (g + c) * s.tau + 0.5 * d3(w, s.t),
-                        flux_n: std::array::from_fn(|i| {
-                            0.5 * s.grad_n[i] * s.tau + 0.5 * d3(s.grad_m[i], s.t)
-                        }),
-                        flux_m: std::array::from_fn(|i| {
-                            std::array::from_fn(|a| {
-                                0.5 * s.grad_m[i][a] * s.tau + 0.5 * s.grad_n[i] * s.t[a]
-                            })
-                        }),
-                        tau: 0.25 * (g + c),
-                        t: w.map(|v| 0.5 * v),
-                        ..Default::default()
-                    };
-                    largest = largest.max(worst(&evaluate(&GradientKinetic, &s).unwrap(), &want));
-                    // n_up s_uu + n_dn s_dd
-                    let want = MetaPartials {
-                        energy: 0.25 * s.n * (g + c) + 0.5 * d3(s.m, w),
-                        n: 0.25 * (g + c),
-                        m: w.map(|v| 0.5 * v),
-                        flux_n: std::array::from_fn(|i| {
-                            0.5 * s.n * s.grad_n[i] + 0.5 * d3(s.m, s.grad_m[i])
-                        }),
-                        flux_m: std::array::from_fn(|i| {
-                            std::array::from_fn(|a| {
-                                0.5 * s.n * s.grad_m[i][a] + 0.5 * s.m[a] * s.grad_n[i]
-                            })
-                        }),
-                        ..Default::default()
-                    };
-                    largest = largest.max(worst(&evaluate(&DensityGradient, &s).unwrap(), &want));
-                }
-            }
-        }
-        // The quotients' round-off is about 1e-16 / ratio, ratio down to `SERIES_META` (1e-4).
-        assert!(largest < 1e-12, "{largest:e}");
-    }
-
-    /// `m = s e`, `grad m_a = e_a grad s`, `T = t e`: the unrestricted r2SCAN and its partials,
-    /// the transverse ones zero, for every relative sign of `s`, `grad s` and `t`.
-    #[test]
-    fn a_collinear_state_is_the_unrestricted_r2scan_with_its_partials() {
-        let e = {
-            let v = [0.3, -0.5, 0.81];
-            let l = d3(v, v).sqrt();
-            v.map(|x| x / l)
-        };
-        let (n, gn, tau) = (0.3, [0.11, -0.07, 0.05], 0.42);
-        let mut largest: f64 = 0.;
-        for &s in &[0.08, -0.08, 1e-4, -1e-4] {
-            for &gsign in &[1., -1.] {
-                for &t in &[0.05, -0.05, 1e-5] {
-                    let gs = [0.04 * gsign, 0.02, -0.03 * gsign];
-                    let up: [f64; 3] = std::array::from_fn(|i| 0.5 * (gn[i] + gs[i]));
-                    let dn: [f64; 3] = std::array::from_fn(|i| 0.5 * (gn[i] - gs[i]));
-                    let x = [
-                        0.5 * (n + s),
-                        0.5 * (n - s),
-                        d3(up, up),
-                        d3(up, dn),
-                        d3(dn, dn),
-                        0.5 * (tau + t),
-                        0.5 * (tau - t),
-                    ];
-                    let (f, p) = R2scan.partials(x).unwrap();
-                    let flux_n: [f64; 3] = std::array::from_fn(|i| {
-                        p[2] * up[i] + 0.5 * p[3] * (up[i] + dn[i]) + p[4] * dn[i]
-                    });
-                    let flux_s: [f64; 3] = std::array::from_fn(|i| {
-                        p[2] * up[i] + 0.5 * p[3] * (dn[i] - up[i]) - p[4] * dn[i]
-                    });
-                    let want = MetaPartials {
-                        energy: f,
-                        n: 0.5 * (p[0] + p[1]),
-                        m: e.map(|v| v * 0.5 * (p[0] - p[1])),
-                        flux_n,
-                        flux_m: std::array::from_fn(|i| e.map(|v| v * flux_s[i])),
-                        tau: 0.5 * (p[5] + p[6]),
-                        t: e.map(|v| v * 0.5 * (p[5] - p[6])),
-                    };
-                    let fields = MetaFields {
-                        n,
-                        m: e.map(|v| v * s),
-                        grad_n: gn,
-                        grad_m: std::array::from_fn(|i| e.map(|v| v * gs[i])),
-                        tau,
-                        t: e.map(|v| v * t),
-                    };
-                    largest = largest.max(worst(&evaluate(&R2scan, &fields).unwrap(), &want));
-                }
-            }
-        }
-        assert!(largest < 1e-12, "{largest:e}");
-    }
-
-    fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    }
-
-    /// A global rotation of the spin vectors leaves the energy unchanged, so the torque of the
-    /// partials vanishes: `m x df/dm + sum_i d_i m x df/d(d_i m) + T x df/dT = 0`.
-    #[test]
-    fn the_torque_of_the_partials_vanishes_on_noncollinear_states() {
-        let mut largest: f64 = 0.;
-        for &(em, ew, et) in &[
-            (1., 1., 1.),
-            (1e-3, 1., 1.),
-            (1., 1e-4, 1e-2),
-            (1e-6, 1e-6, 1e-6),
-            (0.5, 2., 0.3),
-        ] {
-            let s = state(em, ew, et);
-            let p = evaluate(&R2scan, &s).unwrap();
-            let mut torque = cross(s.m, p.m);
-            for i in 0..3 {
-                let c = cross(s.grad_m[i], p.flux_m[i]);
-                for a in 0..3 {
-                    torque[a] += c[a];
-                }
-            }
-            let c = cross(s.t, p.t);
-            let scale =
-                p.m.iter()
-                    .chain(p.t.iter())
-                    .chain(p.flux_m.iter().flatten())
-                    .fold(0f64, |x, v| x.max(v.abs()));
-            for a in 0..3 {
-                torque[a] += c[a];
-            }
-            largest =
-                largest.max(torque.iter().fold(0f64, |x, v| x.max(v.abs())) / scale.max(1e-300));
-        }
-        assert!(largest < 1e-12, "{largest:e}");
-    }
-
-    /// The closed-form second partials of the three models (cubic polynomials of the fields).
-    fn closed_hessians(s: &MetaFields) -> [[[f64; K]; K]; 3] {
-        let x = s.to_array();
-        let (n, gn, gm, tau, m, t) = (0, 4, 7, 16, 1, 17);
-        let mut h = [[[0.; K]; K]; 3];
-        let mut set = |which: usize, i: usize, j: usize, v: f64| {
-            h[which][i][j] += v;
-            if i != j {
-                h[which][j][i] += v;
-            }
-        };
-        // (n tau_0 + m . T) / 2
-        set(0, n, tau, 0.5);
-        for a in 0..3 {
-            set(0, m + a, t + a, 0.5);
-        }
-        // (g + C) tau_0 / 4 + w . T / 2,  w_a = sum_i d_i n d_i m_a
-        for i in 0..3 {
-            set(1, gn + i, gn + i, 0.5 * x[tau]);
-            set(1, gn + i, tau, 0.5 * x[gn + i]);
-            for a in 0..3 {
-                let gma = gm + 3 * i + a;
-                set(1, gma, gma, 0.5 * x[tau]);
-                set(1, gma, tau, 0.5 * x[gma]);
-                set(1, gn + i, gma, 0.5 * x[t + a]);
-                set(1, gn + i, t + a, 0.5 * x[gma]);
-                set(1, gma, t + a, 0.5 * x[gn + i]);
-            }
-        }
-        // n (g + C) / 4 + m . w / 2
-        for i in 0..3 {
-            set(2, n, gn + i, 0.5 * x[gn + i]);
-            set(2, gn + i, gn + i, 0.5 * x[n]);
-            for a in 0..3 {
-                let gma = gm + 3 * i + a;
-                set(2, n, gma, 0.5 * x[gma]);
-                set(2, gma, gma, 0.5 * x[n]);
-                set(2, m + a, gn + i, 0.5 * x[gma]);
-                set(2, m + a, gma, 0.5 * x[gn + i]);
-                set(2, gn + i, gma, 0.5 * x[m + a]);
-            }
-        }
-        h
-    }
-
-    /// The kernel of the models is their closed-form Hessian at every decade of `mu`, `omega`,
-    /// `|T|`, an unpolarized point (the shifted mean) included.
-    #[test]
-    fn the_kernel_of_the_models_is_their_closed_form_hessian() {
-        let decades = [1., 1e-3, 1e-7, 1e-9, 0.];
-        let mut largest: f64 = 0.;
-        for &em in &decades {
-            for &ew in &decades {
-                for &et in &decades {
-                    let s = state(em, ew, et);
-                    let want = closed_hessians(&s);
-                    let got = [
-                        hessian(&DensityKinetic, &s).unwrap(),
-                        hessian(&GradientKinetic, &s).unwrap(),
-                        hessian(&DensityGradient, &s).unwrap(),
-                    ];
-                    for which in 0..3 {
-                        let scale = want[which]
-                            .iter()
-                            .flatten()
-                            .fold(0f64, |a, v| a.max(v.abs()));
-                        for i in 0..K {
-                            for j in 0..K {
-                                largest = largest
-                                    .max((got[which][i][j] - want[which][i][j]).abs() / scale);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // The second partials that carry `1 / omega` (the slopes of `w^`, `A_omega / omega`) come
-        // from branch values good to round-off: about `1e-16 / omega~` (3.5e-9 at `omega~` 1e-7),
-        // the band the gradient layer's kernel has as well.
-        assert!(largest < 1e-8, "{largest:e}");
-    }
-
-    /// A global rotation of the spin vectors only rotates the partials, so the kernel applied to
-    /// the change of an infinitesimal rotation about `a` is `a x` the spin partials (and leaves the
-    /// scalar partials): an exact identity of the second partials, on noncollinear r2SCAN states.
-    #[test]
-    fn the_kernel_turns_the_partials_with_a_rotation_of_the_spins() {
-        let axis = [0.3, -0.7, 0.5];
-        let mut largest: f64 = 0.;
-        for &(em, ew, et) in &[(1., 1., 1.), (0.5, 2., 0.3), (1e-2, 1., 1.)] {
-            let s = state(em, ew, et);
-            let p = evaluate(&R2scan, &s).unwrap();
-            let h = hessian(&R2scan, &s).unwrap();
-            let turned = MetaFields {
-                n: 0.,
-                m: cross(axis, s.m),
-                grad_n: [0.; 3],
-                grad_m: std::array::from_fn(|i| cross(axis, s.grad_m[i])),
-                tau: 0.,
-                t: cross(axis, s.t),
-            }
-            .to_array();
-            let got: [f64; K] = std::array::from_fn(|i| (0..K).map(|j| h[i][j] * turned[j]).sum());
-            let want = MetaPartials {
-                energy: 0.,
-                n: 0.,
-                m: cross(axis, p.m),
-                flux_n: [0.; 3],
-                flux_m: std::array::from_fn(|i| cross(axis, p.flux_m[i])),
-                tau: 0.,
-                t: cross(axis, p.t),
-            }
-            .to_array();
-            let scale = want.iter().fold(0f64, |a, v| a.max(v.abs()));
-            for i in 0..K {
-                largest = largest.max((got[i] - want[i]).abs() / scale);
-            }
-        }
-        assert!(largest < 1e-10, "{largest:e}");
-    }
-
-    /// The kernel on the collinear directions of a collinear state (`m = s e`, `grad m = e grad s`,
-    /// `T = t e`) is the unrestricted r2SCAN's Hessian in `(n, s, grad n, grad s, tau_0, t)` by the
-    /// chain rule, for every relative sign of `s`, `grad s` and `t`, an iso-orbital minority included.
-    #[test]
-    fn the_kernel_of_a_collinear_state_is_the_unrestricted_hessian() {
-        let e = {
-            let v = [0.3, -0.5, 0.81];
-            let l = d3(v, v).sqrt();
-            v.map(|x| x / l)
-        };
-        // The collinear variables in the twenty quantities, and in the point function's arguments.
-        let lift_dir = |v: usize| -> [f64; K] {
-            let mut d = [0.; K];
-            match v {
-                0 => d[0] = 1.,
-                1 => (0..3).for_each(|a| d[1 + a] = e[a]),
-                2..=4 => d[4 + v - 2] = 1.,
-                5..=7 => (0..3).for_each(|a| d[7 + 3 * (v - 5) + a] = e[a]),
-                8 => d[16] = 1.,
-                _ => (0..3).for_each(|a| d[17 + a] = e[a]),
-            }
-            d
-        };
-        let mut largest: f64 = 0.;
-        for &(s, gsign, t, tau) in &[
-            (0.08, 1., 0.05, 0.42),
-            (-0.08, -1., 0.05, 0.42),
-            (0.08, 1., -0.05, 0.42),
-            (0.1, 1., 0.0, 0.0),
-        ] {
-            let (n, gn) = (0.3, [0.11, -0.07, 0.05]);
-            let gs = [0.04 * gsign, 0.02, -0.03 * gsign];
-            let up: [f64; 3] = std::array::from_fn(|i| 0.5 * (gn[i] + gs[i]));
-            let dn: [f64; 3] = std::array::from_fn(|i| 0.5 * (gn[i] - gs[i]));
-            // tau = 0: an iso-orbital minority is replaced by its von Weizsaecker value.
-            let (tau, t) = if tau == 0. {
-                let (nu, nd) = (0.5 * (n + s), 0.5 * (n - s));
-                let (tu, td) = (d3(up, up) / (8. * nu) + 0.05, d3(dn, dn) / (8. * nd));
-                (tu + td, tu - td)
-            } else {
-                (tau, t)
-            };
-            let x = [
-                0.5 * (n + s),
-                0.5 * (n - s),
-                d3(up, up),
-                d3(up, dn),
-                d3(dn, dn),
-                0.5 * (tau + t),
-                0.5 * (tau - t),
-            ];
-            let (_, p, h) = R2scan.hessian(x).unwrap();
-            // d x / d (n, s, gn, gs, tau, t) and the second partials of the contractions.
-            let mut jac = [[0.; 7]; 10];
-            jac[0][0] = 0.5;
-            jac[0][1] = 0.5;
-            jac[1][0] = 0.5;
-            jac[1][1] = -0.5;
-            for i in 0..3 {
-                jac[2 + i][2] = up[i];
-                jac[2 + i][3] = 0.5 * (up[i] + dn[i]);
-                jac[2 + i][4] = dn[i];
-                jac[5 + i][2] = up[i];
-                jac[5 + i][3] = 0.5 * (dn[i] - up[i]);
-                jac[5 + i][4] = -dn[i];
-            }
-            jac[8][5] = 0.5;
-            jac[8][6] = 0.5;
-            jac[9][5] = 0.5;
-            jac[9][6] = -0.5;
-            let mut want = [[0.; 10]; 10];
-            for u in 0..10 {
-                for v in 0..10 {
-                    for j in 0..7 {
-                        for k in 0..7 {
-                            want[u][v] += h[j][k] * jac[u][j] * jac[v][k];
-                        }
-                    }
-                }
-            }
-            // s_uu = |gn + gs|^2 / 4, s_ud = (|gn|^2 - |gs|^2) / 4, s_dd = |gn - gs|^2 / 4.
-            for i in 0..3 {
-                let (gn_i, gs_i) = (2 + i, 5 + i);
-                want[gn_i][gn_i] += 0.5 * (p[2] + p[3] + p[4]);
-                want[gs_i][gs_i] += 0.5 * (p[2] - p[3] + p[4]);
-                want[gn_i][gs_i] += 0.5 * (p[2] - p[4]);
-                want[gs_i][gn_i] += 0.5 * (p[2] - p[4]);
-            }
-            let fields = MetaFields {
-                n,
-                m: e.map(|v| v * s),
-                grad_n: gn,
-                grad_m: std::array::from_fn(|i| e.map(|v| v * gs[i])),
-                tau,
-                t: e.map(|v| v * t),
-            };
-            let got = hessian(&R2scan, &fields).unwrap();
-            let scale = want.iter().flatten().fold(0f64, |a, v| a.max(v.abs()));
-            for u in 0..10 {
-                for v in 0..10 {
-                    let (du, dv) = (lift_dir(u), lift_dir(v));
-                    let mut value = 0.;
-                    for i in 0..K {
-                        for j in 0..K {
-                            value += du[i] * got[i][j] * dv[j];
-                        }
-                    }
-                    largest = largest.max((value - want[u][v]).abs() / scale);
-                }
-            }
-        }
-        assert!(largest < 1e-10, "{largest:e}");
-    }
-}
+mod tests;

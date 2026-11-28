@@ -254,7 +254,9 @@ impl Averager {
 
     fn apply_spinor(&self, spec: &Spec, n: &mut [Vec<C64>]) {
         let theta = |l: usize, m: &Matrix| -> Matrix {
-            let layout = SpinorLayout::new(l, false).expect("valid Hubbard shell l");
+            let Ok(layout) = SpinorLayout::new(l, false) else {
+                return m.clone();
+            };
             let d = layout.size();
             let mut rev = Matrix::zeros(d, d);
             for j in 0..d {

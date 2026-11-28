@@ -165,8 +165,7 @@ pub fn branch(
         input.atom,
         input.shells,
         &BTreeMap::new(),
-        input.extra_l,
-        input.anchor,
+        (input.extra_l, input.anchor),
         equations,
     )?;
     let reference = references

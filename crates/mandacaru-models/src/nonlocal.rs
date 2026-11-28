@@ -963,9 +963,11 @@ mod tests {
     }
 
     /// A periodic 8^3 grid of 0.45 Bohr, a smooth density with a floor (no point is cut), an
+    type FieldPerturbation = (Vec<f64>, Vec<f64>);
+    type TestFields = (SpatialGrid, Vec<f64>, Vec<f64>, [FieldPerturbation; 2]);
+
     /// independent `sigma` field, and two changes of both.
-    #[allow(clippy::type_complexity)]
-    fn fields() -> (SpatialGrid, Vec<f64>, Vec<f64>, [(Vec<f64>, Vec<f64>); 2]) {
+    fn fields() -> TestFields {
         let shape = [8, 8, 8];
         let h = 0.45;
         let grid =

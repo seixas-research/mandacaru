@@ -78,7 +78,8 @@ fn rvv10_block<G: grid_xc::GradientOperator>(
             .map(|a| fields[a * n + k].powi(2))
             .sum::<f64>()
             .sqrt();
-        let (raw_p, raw_m) = (0.5 * (fields[k] + mu), 0.5 * (fields[k] - mu));
+        let rho = fields[k].max(0.);
+        let (raw_p, raw_m) = (0.5 * (rho + mu), 0.5 * (rho - mu));
         total.as_mut_slice()[k] = raw_p.max(0.) + raw_m.max(0.);
         let (ind_p, ind_m) = (f64::from(raw_p >= 0.), f64::from(raw_m >= 0.));
         share.as_mut_slice()[k] = 0.5 * (ind_p + ind_m);
@@ -150,19 +151,24 @@ fn rvv10_block<G: grid_xc::GradientOperator>(
 }
 
 /// The gradients and fluxes a caller keeps (four Pauli channels, the rVV10 total density a fifth)
+/// First-order spinor meta-GGA kernel response `(potentials, tau_potentials, flux)`.
+pub type SpinorMetaResponse = (Buffer<f64>, Buffer<f64>, Buffer<f64>);
+
+/// Optional cached GGA slopes, flux, and nonlocal rVV10 source.
+type PackagedFields = (
+    Option<Buffer<f64>>,
+    Option<Buffer<f64>>,
+    Option<nonlocal::Source>,
+);
+
 /// and the rVV10 source.
-#[allow(clippy::type_complexity)]
 fn package(
     ctx: &Context,
     keep: bool,
     slopes: Buffer<f64>,
     flux: Buffer<f64>,
     nonlocal: Option<Rvv10Fields>,
-) -> Result<(
-    Option<Buffer<f64>>,
-    Option<Buffer<f64>>,
-    Option<nonlocal::Source>,
-)> {
+) -> Result<PackagedFields> {
     Ok(match (keep, nonlocal) {
         (false, _) => (None, None, None),
         (true, None) => (Some(slopes), Some(flux), None),
@@ -388,17 +394,13 @@ pub struct MetaLifted {
 /// derivative). With `divergence` the potentials take `- div flux` by `op`; without it the caller
 /// contracts the returned flux (the molecule's orbital-product gradients). The rVV10 part is the
 /// GGA lift's: the total density, its gradient and divergence by `op`.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
     ctx: &Context,
     grid: &SpatialGrid,
     op: &mut G,
-    fields: &[f64],
-    tau: &[f64],
-    supplied: Option<&[f64]>,
+    (fields, tau, supplied): (&[f64], &[f64], Option<&[f64]>),
     name: &str,
-    relativistic: bool,
-    divergence: bool,
+    (relativistic, divergence): (bool, bool),
 ) -> Result<MetaLifted> {
     let n = check(grid, fields)?;
     let definition = functional(name)?;
@@ -483,12 +485,17 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
         )?;
     }
     let (gradients, flux, nonlocal_source) = package(ctx, true, slopes, flux, nonlocal)?;
+    let (Some(gradients), Some(flux)) = (gradients, flux) else {
+        return Err(mandacaru_math::Error::Invalid(
+            "missing meta-GGA gradient buffers".into(),
+        ));
+    };
     Ok(MetaLifted {
         energy,
         potentials,
         kinetic,
-        gradients: gradients.expect("kept"),
-        flux: flux.expect("kept"),
+        gradients,
+        flux,
         nonlocal_source,
     })
 }
@@ -503,6 +510,8 @@ pub struct SpinorMetaKernel {
     points: usize,
     /// `[point][210]`: the upper triangle of each point's matrix, row-major.
     packed: Buffer<f64>,
+    /// The rVV10 nonlocal correlation kernel (`r2scan+rvv10`).
+    nonlocal: Option<Rvv10Kernel>,
 }
 
 /// The entries of the upper triangle of a symmetric 20 x 20 matrix.
@@ -516,13 +525,14 @@ fn meta_index(i: usize, j: usize) -> usize {
 impl SpinorMetaKernel {
     /// The kernel at the reference `fields` (`[n | m]`, the core in the charge), `tau`
     /// (`[tau_0 | T]`, the core's in `tau_0`) and the Pauli gradients `slopes`
-    /// (`[channel][axis][n]`).
+    /// (`[channel][axis][n]`), with `nonlocal_b` for `r2scan+rvv10`.
     pub fn new(
         ctx: &Context,
         grid: &SpatialGrid,
         fields: &[f64],
         tau: &[f64],
         slopes: &[f64],
+        nonlocal_b: Option<f64>,
     ) -> Result<Self> {
         let n = check(grid, fields)?;
         if tau.len() != 4 * n || slopes.len() != 12 * n {
@@ -550,7 +560,14 @@ impl SpinorMetaKernel {
                 packed.as_mut_slice()[k * META_PACKED..(k + 1) * META_PACKED].copy_from_slice(row);
             }
         }
-        Ok(Self { points: n, packed })
+        let nonlocal = nonlocal_b
+            .map(|b| Rvv10Kernel::new(ctx, grid, fields, n, b))
+            .transpose()?;
+        Ok(Self {
+            points: n,
+            packed,
+            nonlocal,
+        })
     }
 
     pub fn points(&self) -> usize {
@@ -560,14 +577,14 @@ impl SpinorMetaKernel {
     /// The changes of the potentials (`[v_0 | v_m]`), kinetic potentials (`[v_tau0 | v_T]`) and
     /// Pauli fluxes (`[channel][axis][n]`) along the change of the fields `dfields`, kinetic
     /// channels `dtau` and Pauli gradients `dslopes` (the same layouts).
-    #[allow(clippy::type_complexity)]
     pub fn apply(
         &self,
         ctx: &Context,
+        grid: &SpatialGrid,
         dfields: &[f64],
         dtau: &[f64],
         dslopes: &[f64],
-    ) -> Result<(Buffer<f64>, Buffer<f64>, Buffer<f64>)> {
+    ) -> Result<SpinorMetaResponse> {
         let n = self.points;
         if dfields.len() != 4 * n || dtau.len() != 4 * n || dslopes.len() != 12 * n {
             return Err(invalid(
@@ -596,6 +613,9 @@ impl SpinorMetaKernel {
                 }
             }
         }
+        if let Some(nl) = &self.nonlocal {
+            nl.apply(ctx, grid, n, dfields, potentials.as_mut_slice())?;
+        }
         Ok((potentials, kinetic, flux))
     }
 }
@@ -619,11 +639,153 @@ fn meta_point(
     }
 }
 
+/// The rVV10 nonlocal part of [`Kernel`] and [`SpinorMetaKernel`]: the reference on the ground
+/// state's clamped total density `T(n, |m|)`, its chain-rule shares `[share_n | share_m]`, and
+/// (when any point has `share_m != 0`) the ground-state potential `v_total` and magnetization
+/// `magnetization` for the transverse curvature term.
+struct Rvv10Kernel {
+    reference: nonlocal::Reference,
+    share: Buffer<f64>,
+    v_total: Buffer<f64>,
+    magnetization: Buffer<f64>,
+}
+
+impl Rvv10Kernel {
+    fn new(ctx: &Context, grid: &SpatialGrid, fields: &[f64], n: usize, b: f64) -> Result<Self> {
+        let mut total = ctx.allocate::<f64>(n)?;
+        let mut share = ctx.allocate::<f64>(2 * n)?;
+        let mut any_clamped = false;
+        for k in 0..n {
+            let mu = (1..4)
+                .map(|a| fields[a * n + k].powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let rho = fields[k].max(0.);
+            let (raw_p, raw_m) = (0.5 * (rho + mu), 0.5 * (rho - mu));
+            total.as_mut_slice()[k] = raw_p.max(0.) + raw_m.max(0.);
+            let (ind_p, ind_m) = (f64::from(raw_p >= 0.), f64::from(raw_m >= 0.));
+            share.as_mut_slice()[k] = 0.5 * (ind_p + ind_m);
+            let sm = 0.5 * (ind_p - ind_m);
+            share.as_mut_slice()[n + k] = sm;
+            if sm != 0. {
+                any_clamped = true;
+            }
+        }
+        let opts = nonlocal::Options {
+            b,
+            ..Default::default()
+        };
+        let nl_ref =
+            nonlocal::Reference::new(ctx, grid, &mut Stencil(grid), total.as_slice(), opts)?;
+        let (v_total, magnetization) = if any_clamped {
+            let terms = nonlocal::evaluate(
+                ctx,
+                grid,
+                nl_ref.total.as_slice(),
+                nl_ref.sigma.as_slice(),
+                opts,
+            )?;
+            let mut vt = ctx.copy_slice(terms.density.as_slice())?;
+            let mut total_flux = ctx.allocate::<f64>(product(&[3, n])?)?;
+            for axis in 0..3 {
+                for k in 0..n {
+                    if nl_ref.total.as_slice()[k] > noncollinear_gga::WEIGHT_CUTOFF {
+                        total_flux.as_mut_slice()[axis * n + k] = 2.
+                            * terms.sigma.as_slice()[k]
+                            * nl_ref.gradient.as_slice()[axis * n + k];
+                    }
+                }
+            }
+            let mut work = ctx.allocate::<f64>(n)?;
+            grid_xc::subtract_divergence(
+                &mut Stencil(grid),
+                total_flux.as_slice(),
+                1,
+                n,
+                vt.as_mut_slice(),
+                work.as_mut_slice(),
+            )?;
+            (vt, ctx.copy_slice(&fields[n..4 * n])?)
+        } else {
+            (ctx.allocate::<f64>(0)?, ctx.allocate::<f64>(0)?)
+        };
+        Ok(Self {
+            reference: nl_ref,
+            share,
+            v_total,
+            magnetization,
+        })
+    }
+
+    fn apply(
+        &self,
+        ctx: &Context,
+        grid: &SpatialGrid,
+        n: usize,
+        delta: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let mut d_total = ctx.allocate::<f64>(n)?;
+        let share = self.share.as_slice();
+        let mag = self.magnetization.as_slice();
+        for k in 0..n {
+            let mut dt = share[k] * delta[k];
+            let sm = share[n + k];
+            if sm != 0. {
+                let m = [mag[k], mag[n + k], mag[2 * n + k]];
+                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+                if mu > 0. {
+                    dt += sm
+                        * (m[0] * delta[n + k] + m[1] * delta[2 * n + k] + m[2] * delta[3 * n + k])
+                        / mu;
+                }
+            }
+            d_total.as_mut_slice()[k] = dt;
+        }
+        let any_nonzero = d_total.as_slice().iter().any(|&v| v != 0.);
+        if !any_nonzero && self.v_total.as_slice().is_empty() {
+            return Ok(());
+        }
+        let dv_buf = if any_nonzero {
+            Some(self.reference.potential_change(
+                ctx,
+                grid,
+                &mut Stencil(grid),
+                d_total.as_slice(),
+            )?)
+        } else {
+            None
+        };
+        let dv = dv_buf.as_ref().map(|b| b.as_slice());
+        let vt = self.v_total.as_slice();
+        for k in 0..n {
+            let dvk = dv.map_or(0., |s| s[k]);
+            out[k] += dvk * share[k];
+            let sm = share[n + k];
+            if sm != 0. {
+                let m = [mag[k], mag[n + k], mag[2 * n + k]];
+                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+                if mu > 0. {
+                    let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
+                    let dm = [delta[n + k], delta[2 * n + k], delta[3 * n + k]];
+                    let m_dot_dm = m_hat[0] * dm[0] + m_hat[1] * dm[1] + m_hat[2] * dm[2];
+                    let v0 = vt[k];
+                    for a in 0..3 {
+                        out[(a + 1) * n + k] +=
+                            dvk * sm * m_hat[a] + v0 * sm * (dm[a] - m_hat[a] * m_dot_dm) / mu;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The kernel of the noncollinear semilocal potential of [`evaluate`] at one reference: the
 /// derivative of the four Pauli-channel potentials along a change of the four channels, and the
-/// second change (the `t^2` coefficient of the potentials at `fields + t change`). LDA, PBE and
-/// the semilocal part of HSE06 (the spheres' polarization and the exact exchange of the hybrid
-/// are not part of it).
+/// second change (the `t^2` coefficient of the potentials at `fields + t change`). LDA, PBE,
+/// PBE+rVV10 and the semilocal part of HSE06 (the spheres' polarization and the exact exchange of
+/// the hybrid are not part of it).
 pub struct Kernel {
     point: Semilocal,
     gradient: bool,
@@ -635,6 +797,8 @@ pub struct Kernel {
     tape: Buffer<f64>,
     /// The start of each point's calls in `tape` (`points + 1` entries).
     starts: Vec<usize>,
+    /// The rVV10 nonlocal correlation kernel (`pbe+rvv10`).
+    nonlocal: Option<Rvv10Kernel>,
 }
 
 impl Kernel {
@@ -649,9 +813,9 @@ impl Kernel {
     ) -> Result<Self> {
         let n = check(grid, fields)?;
         let definition = functional(name)?;
-        if definition.nonlocal_b.is_some() || !definition.semilocal.noncollinear() {
+        if !definition.semilocal.noncollinear() {
             return Err(invalid(
-                "the noncollinear kernel is defined for lda, pbe and the semilocal part of hse06",
+                "the noncollinear kernel is defined for lda, pbe, pbe+rvv10 and the semilocal part of hse06",
             ));
         }
         let point = Semilocal::new(name, relativistic)?;
@@ -662,13 +826,29 @@ impl Kernel {
             ctx.allocate::<f64>(0)?
         };
         let mut reference = ctx.allocate::<f64>(product(&[n, 16])?)?;
-        let (mut recorded, mut starts) = (Vec::new(), vec![0]);
-        for k in 0..n {
-            let at = point_fields(fields, slopes.as_slice(), n, k);
-            reference.as_mut_slice()[k * 16..(k + 1) * 16].copy_from_slice(&at.to_array());
-            recorded.extend(noncollinear_gga::record(&point, &at)?);
-            starts.push(recorded.len());
+        let mut recorded = Vec::new();
+        let mut starts = Vec::with_capacity(n + 1);
+        starts.push(0);
+        let slopes_slice = slopes.as_slice();
+        for first in (0..n).step_by(BLOCK) {
+            let last = (first + BLOCK).min(n);
+            let chunk = ctx.map_independent(last - first, |j| {
+                let k = first + j;
+                let at = point_fields(fields, slopes_slice, n, k);
+                let tape = noncollinear_gga::record(&point, &at)?;
+                Ok((at.to_array(), tape))
+            })?;
+            for (j, (arr, tape)) in chunk.into_iter().enumerate() {
+                let k = first + j;
+                reference.as_mut_slice()[k * 16..(k + 1) * 16].copy_from_slice(&arr);
+                recorded.extend(tape);
+                starts.push(recorded.len());
+            }
         }
+        let nonlocal = definition
+            .nonlocal_b
+            .map(|b| Rvv10Kernel::new(ctx, grid, fields, n, b))
+            .transpose()?;
         Ok(Self {
             point,
             gradient,
@@ -676,22 +856,12 @@ impl Kernel {
             reference,
             tape: ctx.copy_slice(&recorded)?,
             starts,
+            nonlocal,
         })
     }
 
     pub fn points(&self) -> usize {
         self.points
-    }
-
-    /// The reference's fields at point `k` and the change `delta` (`[4][n]`, its slopes in
-    /// `slopes`).
-    fn at(&self, delta: &[f64], slopes: &[f64], k: usize) -> (Fields, Fields) {
-        let n = self.points;
-        let r = &self.reference.as_slice()[k * 16..(k + 1) * 16];
-        (
-            Fields::from_array(std::array::from_fn(|j| r[j])),
-            point_fields(delta, slopes, n, k),
-        )
     }
 
     /// The change of the four potentials `out` (`4 x points`) along `delta` (`4 x points`).
@@ -710,15 +880,29 @@ impl Kernel {
         }
         let slopes = self.slopes_of(ctx, grid, delta)?;
         let mut flux = ctx.allocate::<f64>(if self.gradient { product(&[12, n])? } else { 0 })?;
-        for k in 0..n {
-            let (at, change) = self.at(delta, slopes.as_slice(), k);
-            let tape = &self.tape.as_slice()[self.starts[k]..self.starts[k + 1]];
-            let (_, slope) =
-                noncollinear_gga::directional_replayed(&self.point, tape, &at, &change)?;
-            store(&slope, out, flux.as_mut_slice(), n, k);
+        let slopes_slice = slopes.as_slice();
+        let point = &self.point;
+        let refs = self.reference.as_slice();
+        let starts = self.starts.as_slice();
+        let tape_all = self.tape.as_slice();
+        for first in (0..n).step_by(BLOCK) {
+            let last = (first + BLOCK).min(n);
+            let chunk = ctx.map_independent(last - first, |j| {
+                let k = first + j;
+                let (at, change) = ref_and_change(refs, delta, slopes_slice, n, k);
+                let tape = &tape_all[starts[k]..starts[k + 1]];
+                let (_, slope) = noncollinear_gga::directional_replayed(point, tape, &at, &change)?;
+                Ok(slope)
+            })?;
+            for (j, slope) in chunk.iter().enumerate() {
+                store(slope, out, flux.as_mut_slice(), n, first + j);
+            }
         }
         if self.gradient {
             subtract_divergence(ctx, grid, out, flux.as_slice())?;
+        }
+        if let Some(nl) = &self.nonlocal {
+            nl.apply(ctx, grid, n, delta, out)?;
         }
         Ok(())
     }
@@ -736,10 +920,25 @@ impl Kernel {
         let slopes = self.slopes_of(ctx, grid, delta)?;
         let mut out = ctx.allocate::<f64>(product(&[4, n])?)?;
         let mut flux = ctx.allocate::<f64>(if self.gradient { product(&[12, n])? } else { 0 })?;
-        for k in 0..n {
-            let (at, change) = self.at(delta, slopes.as_slice(), k);
-            let second = noncollinear_gga::second_change(&self.point, &at, &change)?;
-            store(&second, out.as_mut_slice(), flux.as_mut_slice(), n, k);
+        let slopes_slice = slopes.as_slice();
+        let point = &self.point;
+        let refs = self.reference.as_slice();
+        for first in (0..n).step_by(BLOCK) {
+            let last = (first + BLOCK).min(n);
+            let chunk = ctx.map_independent(last - first, |j| {
+                let k = first + j;
+                let (at, change) = ref_and_change(refs, delta, slopes_slice, n, k);
+                noncollinear_gga::second_change(point, &at, &change)
+            })?;
+            for (j, second) in chunk.iter().enumerate() {
+                store(
+                    second,
+                    out.as_mut_slice(),
+                    flux.as_mut_slice(),
+                    n,
+                    first + j,
+                );
+            }
         }
         if self.gradient {
             subtract_divergence(ctx, grid, out.as_mut_slice(), flux.as_slice())?;
@@ -756,6 +955,20 @@ impl Kernel {
     }
 }
 
+fn ref_and_change(
+    refs: &[f64],
+    delta: &[f64],
+    slopes: &[f64],
+    n: usize,
+    k: usize,
+) -> (Fields, Fields) {
+    let r = &refs[k * 16..(k + 1) * 16];
+    (
+        Fields::from_array(std::array::from_fn(|j| r[j])),
+        point_fields(delta, slopes, n, k),
+    )
+}
+
 fn check_change(grid: &SpatialGrid, points: usize, delta: &[f64]) -> Result<usize> {
     let n = grid.index.points();
     if n != points || delta.len() != 4 * n || delta.iter().any(|v| !v.is_finite()) {
@@ -764,4 +977,208 @@ fn check_change(grid: &SpatialGrid, points: usize, delta: &[f64]) -> Result<usiz
         ));
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandacaru_math::SpatialGrid;
+
+    fn test_grid() -> SpatialGrid {
+        SpatialGrid::new(
+            [8, 8, 8],
+            [-2., -2., -2.],
+            [0.5, 0., 0., 0., 0.5, 0., 0., 0., 0.5],
+            false,
+        )
+        .unwrap()
+    }
+
+    fn smooth_fields(grid: &SpatialGrid, seed: f64) -> Vec<f64> {
+        let n = grid.index.points();
+        let mut fields = vec![0.; 4 * n];
+        for k in 0..n {
+            let [x, y, z] = grid.point(k);
+            let r2 = x * x + y * y + z * z;
+            let env = (-0.8 * r2).exp();
+            fields[k] = 0.25 * env + 0.05 * (-0.5 * ((x - 0.3).powi(2) + y * y + z * z)).exp();
+            fields[n + k] = 0.08 * env * (0.4 * x + seed).sin();
+            fields[2 * n + k] = 0.07 * env * (0.3 * y - seed).cos();
+            fields[3 * n + k] = 0.09 * env * (0.5 * z + 0.2 * seed).cos();
+        }
+        fields
+    }
+
+    #[test]
+    fn spinor_rvv10_kernel_is_symmetric_and_differs_from_pbe() {
+        let ctx = Context::new(Some(2), 1 << 29).unwrap();
+        let grid = test_grid();
+        let n = grid.index.points();
+        let fields = smooth_fields(&grid, 0.2);
+        let d1 = smooth_fields(&grid, 0.9);
+        let d2 = smooth_fields(&grid, -0.7);
+        let k_rvv10 = Kernel::new(&ctx, &grid, &fields, "pbe+rvv10", false).unwrap();
+        let k_pbe = Kernel::new(&ctx, &grid, &fields, "pbe", false).unwrap();
+        let (mut o1, mut o2, mut o1_pbe) = (vec![0.; 4 * n], vec![0.; 4 * n], vec![0.; 4 * n]);
+        k_rvv10.apply(&ctx, &grid, &d1, &mut o1).unwrap();
+        k_rvv10.apply(&ctx, &grid, &d2, &mut o2).unwrap();
+        k_pbe.apply(&ctx, &grid, &d1, &mut o1_pbe).unwrap();
+        let lhs: f64 = d2.iter().zip(&o1).map(|(a, b)| a * b).sum();
+        let rhs: f64 = d1.iter().zip(&o2).map(|(a, b)| a * b).sum();
+        assert!(
+            (lhs - rhs).abs() <= 1e-10 * lhs.abs().max(1.),
+            "asymmetry: lhs={lhs:.12e} rhs={rhs:.12e}"
+        );
+        let nl_diff: f64 = o1
+            .iter()
+            .zip(&o1_pbe)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max);
+        assert!(
+            nl_diff > 1e-5,
+            "rVV10 kernel had no effect: max diff {nl_diff:.3e}"
+        );
+    }
+
+    #[test]
+    fn spinor_rvv10_kernel_matches_collinear_twin() {
+        let ctx = Context::new(Some(2), 1 << 29).unwrap();
+        let grid = test_grid();
+        let n = grid.index.points();
+        let mut fields = vec![0.; 4 * n];
+        let mut delta = vec![0.; 4 * n];
+        let (mut up, mut dn, mut dup, mut ddn) =
+            (vec![0.; n], vec![0.; n], vec![0.; n], vec![0.; n]);
+        for k in 0..n {
+            let [x, y, z] = grid.point(k);
+            let env = (-0.8 * (x * x + y * y + z * z)).exp();
+            let rho = 0.25 * env;
+            let mz = 0.08 * env * (0.4 * x).sin();
+            let drho = 0.04 * env * (0.5 * y).cos();
+            let dmz = 0.02 * env * (0.3 * z).sin();
+            fields[k] = rho;
+            fields[3 * n + k] = mz;
+            delta[k] = drho;
+            delta[3 * n + k] = dmz;
+            up[k] = 0.5 * (rho + mz);
+            dn[k] = 0.5 * (rho - mz);
+            dup[k] = 0.5 * (drho + dmz);
+            ddn[k] = 0.5 * (drho - dmz);
+        }
+        let k_spinor = Kernel::new(&ctx, &grid, &fields, "pbe+rvv10", false).unwrap();
+        let mut out_spinor = vec![0.; 4 * n];
+        k_spinor
+            .apply(&ctx, &grid, &delta, &mut out_spinor)
+            .unwrap();
+
+        let mut col_fields = vec![0.; 2 * n];
+        let mut col_delta = vec![0.; 2 * n];
+        col_fields[..n].copy_from_slice(&up);
+        col_fields[n..].copy_from_slice(&dn);
+        col_delta[..n].copy_from_slice(&dup);
+        col_delta[n..].copy_from_slice(&ddn);
+        let k_col =
+            crate::xc_kernel::Kernel::new(&ctx, &grid, &col_fields, crate::Semilocal::Pbe, false)
+                .unwrap();
+        let mut col_out = vec![0.; 2 * n];
+        let mut scratch = k_col.scratch(&ctx).unwrap();
+        k_col
+            .apply(&grid, &col_delta, &mut col_out, &mut scratch)
+            .unwrap();
+        let (col_up, col_dn) = (&col_out[..n], &col_out[n..]);
+        let b = functional("pbe+rvv10").unwrap().nonlocal_b.unwrap();
+        let nl_ref = nonlocal::Reference::new(
+            &ctx,
+            &grid,
+            &mut Stencil(&grid),
+            &fields[..n],
+            nonlocal::Options {
+                b,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dv_nl = nl_ref
+            .potential_change(&ctx, &grid, &mut Stencil(&grid), &delta[..n])
+            .unwrap();
+        let mut worst = 0f64;
+        for k in 0..n {
+            let v0_ref = 0.5 * (col_up[k] + col_dn[k]) + dv_nl.as_slice()[k];
+            let vz_ref = 0.5 * (col_up[k] - col_dn[k]);
+            worst = worst
+                .max((out_spinor[k] - v0_ref).abs())
+                .max((out_spinor[3 * n + k] - vz_ref).abs())
+                .max(out_spinor[n + k].abs())
+                .max(out_spinor[2 * n + k].abs());
+        }
+        assert!(
+            worst < 1e-11,
+            "spinor vs collinear pbe+rvv10 kernel mismatch: {worst:.3e}"
+        );
+    }
+
+    #[test]
+    fn kernel_new_and_apply_are_bit_identical_across_worker_counts() {
+        let grid = SpatialGrid::new(
+            [16, 12, 11],
+            [-4., -3., -2.75],
+            [0.5, 0., 0., 0., 0.5, 0., 0., 0., 0.5],
+            false,
+        )
+        .unwrap();
+        let n = grid.index.points();
+        assert!(n > BLOCK, "grid must span multiple blocks");
+        let fields = smooth_fields(&grid, 0.2);
+        let delta = smooth_fields(&grid, 0.9);
+        let ctx1 = Context::new(Some(1), 1 << 29).unwrap();
+        let ctx3 = Context::new(Some(3), 1 << 29).unwrap();
+
+        for name in ["pbe", "pbe+rvv10"] {
+            let k1 = Kernel::new(&ctx1, &grid, &fields, name, false).unwrap();
+            let k3 = Kernel::new(&ctx3, &grid, &fields, name, false).unwrap();
+            assert_eq!(k1.starts, k3.starts, "{name}: tape starts differ");
+            assert_eq!(
+                k1.tape.as_slice().len(),
+                k3.tape.as_slice().len(),
+                "{name}: tape lengths differ"
+            );
+            for (i, (&a, &b)) in k1
+                .tape
+                .as_slice()
+                .iter()
+                .zip(k3.tape.as_slice())
+                .enumerate()
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{name}: tape differs at index {i}: {a} vs {b}"
+                );
+            }
+
+            let mut out1 = vec![0.; 4 * n];
+            let mut out3 = vec![0.; 4 * n];
+            k1.apply(&ctx1, &grid, &delta, &mut out1).unwrap();
+            k3.apply(&ctx3, &grid, &delta, &mut out3).unwrap();
+            for (i, (&a, &b)) in out1.iter().zip(&out3).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{name}: apply output differs at index {i}: {a} vs {b}"
+                );
+            }
+
+            if name == "pbe" {
+                let sec1 = k1.second_change(&ctx1, &grid, &delta).unwrap();
+                let sec3 = k3.second_change(&ctx3, &grid, &delta).unwrap();
+                for (i, (&a, &b)) in sec1.as_slice().iter().zip(sec3.as_slice()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{name}: second_change differs at index {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
 }

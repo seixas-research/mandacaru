@@ -426,16 +426,10 @@ impl MetaKernel {
 /// gauge-invariant kinetic density along an imaginary density change, or zero). The ground fields
 /// are those of [`MetaKernel::new`]; the curve's `t` coefficients reproduce [`MetaKernel::apply`],
 /// so this is the third-order term of the excited-state gradient (`dev_plan/TDDFT_PLAN.md`, T7).
-#[allow(clippy::too_many_arguments)]
 pub fn second_change_meta(
     ctx: &Context,
-    densities: &[f64],
-    kinetic: &[f64],
-    gradients: &[f64],
-    density: &[f64],
-    gradient: &[f64],
-    tau: &[f64],
-    tau2: &[f64],
+    (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),
+    (density, gradient, tau, tau2): (&[f64], &[f64], &[f64], &[f64]),
 ) -> Result<Buffer<f64>> {
     use xc::Taylor2;
     let n = densities.len() / 2;

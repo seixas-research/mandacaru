@@ -395,8 +395,10 @@ class ASEProperties:
         if _bloch.is_supercell(calculation):
             # The supercell mean field unfolded onto the mesh points, per primitive cell.
             points = _bloch.supercell(calculation)["kpoints"]
-            levels, _ = _bloch.bands_at(calculation, points)
-            return levels, _native.uniform_weights(len(points))
+            raw = _native.bloch_bands(
+                calculation.native_reference, [list(map(float, k)) for k in points]
+            )
+            return np.asarray(raw["eigenvalues"]), np.asarray(raw["uniform_weights"])
         if calculation.result.periodic is not None:
             state = self._periodic_snapshot()
             return np.asarray(state["eigenvalues"]), np.asarray(state["weights"])
@@ -407,18 +409,13 @@ class ASEProperties:
 
     def get_fermi_level(self):
         calculation = self._calculation_owner()
-        if calculation.result is not None and calculation.result.periodic is not None:
+        if calculation.result is None:
+            raise RuntimeError("run a calculation before requesting electronic levels")
+        if calculation.result.periodic is not None:
             return _native.to_user_units(float(self._periodic_snapshot()["fermi_level"]), "energy")
-        if _bloch.is_supercell(calculation):
-            # The highest occupied level of the supercell mean field.
-            levels = np.asarray(calculation.native_reference.snapshot()["energies"])[:, None, :]
-        else:
-            levels, _ = self._spectrum()
-        particles, _ = self._molecular_occupations(levels)
-        highest = _native.highest_occupied(
-            np.ascontiguousarray(np.asarray(levels)[:, 0, :], dtype=float),
-            [int(p) for p in particles])
-        return _native.to_user_units(highest, "energy")
+        if calculation.native_reference is None:
+            raise RuntimeError("a cached quantum Hamiltonian has no molecular orbital spectrum")
+        return calculation.native_reference.highest_occupied_ev()
 
     def _molecular_occupations(self, levels):
         calculation = self._calculation_owner()
@@ -609,12 +606,12 @@ class ASEProperties:
             )
             fractional = mesh["full"]
             levels = self._bands_at(fractional)
-            weights = _native.uniform_weights(len(fractional))
+            weights = None
         axis = self._energy_axis(levels, npoints, energies, width, 8.0)
         degeneracy = self._degeneracy(levels)
         values = calculation.context.density_of_states(
             np.ascontiguousarray(levels, dtype=np.float64),
-            np.ascontiguousarray(weights, dtype=np.float64),
+            None if weights is None else np.ascontiguousarray(weights, dtype=np.float64),
             _native.energy_to_hartree(np.ascontiguousarray(axis, dtype=float), "eV"),
             width_ha=_native.energy_to_hartree(float(width), "eV"),
             degeneracy=degeneracy,
@@ -622,12 +619,12 @@ class ASEProperties:
         # States per Hartree to states per eV: the same division by the factor.
         return axis, _native.energy_to_hartree(np.ascontiguousarray(values, dtype=float), "eV")
 
-    @staticmethod
-    def _energy_axis(levels, npoints, energies, margin, scale=1.0):
+    def _energy_axis(self, levels, npoints, energies, margin, scale=1.0):
         if energies is not None:
             return np.asarray(energies, dtype=float)
-        return _native.energy_axis(np.ascontiguousarray(levels, dtype=float), int(npoints),
-                                   float(margin), scale=float(scale))
+        return self._calculation_owner().context.energy_axis(
+            np.ascontiguousarray(levels, dtype=float), int(npoints),
+            float(margin), scale=float(scale))
 
     def _degeneracy(self, levels):
         calculation = self._calculation_owner()
@@ -718,6 +715,6 @@ class ASEProperties:
                 "the projection channels do not match the atom-to-orbital labels of this basis"
             )
         names = {repr(shell): shell for shell in labels}
-        keys, sums = _native.column_groups(
+        keys, sums = calculation.context.group_columns(
             np.ascontiguousarray(values, dtype=float), [repr(shell) for shell in labels])
         return axis, {names[key]: total for key, total in zip(keys, sums)}

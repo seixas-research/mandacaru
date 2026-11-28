@@ -200,7 +200,10 @@ impl<'a> Rest<'a> {
     /// `rho_ab(Q = 0)` of every pair of states of mesh point `k` of a spin channel.
     pub(crate) fn norms(&self, spin: usize, k: usize) -> Result<DMatrix<C64>> {
         let ctx = self.medium.ctx;
-        let paw = self.medium.paw.expect("the rest carries its PAW data");
+        let paw = self
+            .medium
+            .paw
+            .ok_or_else(|| invalid("screened downfold requires PAW data"))?;
         let state = &self.states[spin][k];
         let engine = Engine::new(ctx, self.medium.grid, [0.; 3], &[[0, 0, 0]])?;
         let mut scratch = engine.scratch(ctx)?;
@@ -348,7 +351,7 @@ impl<'a> Rest<'a> {
             self.cutoff,
             self.bands,
         )?;
-        let (at, g0) = origin.expect("the mesh has q = 0");
+        let (at, g0) = origin.ok_or_else(|| invalid("screened mesh is missing q = 0"))?;
         blocks[at].delta[(g0, g0)] = C64::new((head - 1.) * truncated(0., radius), 0.);
         Ok(Screened { blocks, head })
     }

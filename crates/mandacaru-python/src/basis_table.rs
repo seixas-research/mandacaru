@@ -101,6 +101,12 @@ fn nao_ae_wall_radii(onset: f64, width: f64) -> (f64, f64, f64) {
     nao_ae::wall_radii(onset, width)
 }
 
+/// The confinement radius (Bohr) of an energy shift in eV (`derived::energy_shift_radius`).
+#[pyfunction]
+fn energy_shift_radius(shift_ev: f64) -> PyResult<f64> {
+    mandacaru_math::derived::energy_shift_radius(shift_ev).map_err(error)
+}
+
 /// The shell ladder of `cc-pVXZ` (`cc-pCVXZ` with `core_correlating`) for `zeta = X`:
 /// `{"core", "valence", "polarization", "polarization_h", "tight"}` (`ladders::dunning`).
 #[pyfunction]
@@ -164,6 +170,7 @@ fn karlsruhe_ladder<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyDi
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nao_ae_wall_radii, m)?)?;
+    m.add_function(wrap_pyfunction!(energy_shift_radius, m)?)?;
     m.add_function(wrap_pyfunction!(dunning_ladder, m)?)?;
     m.add_function(wrap_pyfunction!(pople_ladder, m)?)?;
     m.add_function(wrap_pyfunction!(karlsruhe_ladder, m)?)?;

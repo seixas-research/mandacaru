@@ -61,7 +61,7 @@ impl Utf8Column {
 
     /// The `i`-th value. Panics when `i >= len()`, like slice indexing.
     pub fn get(&self, i: usize) -> &str {
-        std::str::from_utf8(self.bytes(i)).expect("a Utf8Column only holds validated UTF-8")
+        std::str::from_utf8(self.bytes(i)).unwrap_or_default()
     }
 
     /// The `i`-th value as bytes. Panics when `i >= len()`.

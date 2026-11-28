@@ -374,7 +374,7 @@ pub fn spatial_transition_rdms(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().expect("an RDM worker panicked"))
+                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                         .collect()
                 })
             })

@@ -201,17 +201,28 @@ impl MetaGround {
 /// `-2 sum_r w(r) j^{ia}(r) . J(r) dv` with `J = sum_jb y_jb j^{jb}` and `j^{ia} = (phi_i grad
 /// phi_a - phi_a grad phi_i) / 2`: the current-density part of `(A - B) y` of one spin, with the
 /// weights `w = v_tau / n` of [`current_weights`] (`n` points).
-#[allow(clippy::too_many_arguments)]
+/// Sampled orbitals, their Cartesian gradients, grid point count `n`, and orbital count `m`.
+#[derive(Clone, Copy)]
+pub(super) struct MetaBasis<'a> {
+    pub samples: &'a [f64],
+    pub gradients: &'a [f64],
+    pub n: usize,
+    pub m: usize,
+}
+
 pub(super) fn current_elements(
-    samples: &[f64],
-    gradients: &[f64],
-    n: usize,
-    m: usize,
+    basis: MetaBasis<'_>,
     o: usize,
     y: &DMatrix<f64>,
     weights: &[f64],
     dv: f64,
 ) -> Result<DMatrix<f64>> {
+    let MetaBasis {
+        samples,
+        gradients,
+        n,
+        m,
+    } = basis;
     let v = m - o;
     if y.shape() != (o, v) || weights.len() != n {
         return Err(invalid("a current-density kernel does not match the grid"));
@@ -247,18 +258,20 @@ pub(super) fn current_elements(
 /// The changes `(dn, dg, dtau)` of one spin for the trial block `y` (occupied x empty), from the
 /// orbital values `samples` (`[orbital][point]`) and gradients `gradients` (`[axis][orbital][point]`)
 /// of `n` points and `m` orbitals: `density` (`n`), `gradient` (`3 n`, axis-major), `tau` (`n`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn changes(
-    samples: &[f64],
-    gradients: &[f64],
-    n: usize,
-    m: usize,
+    basis: MetaBasis<'_>,
     o: usize,
     y: &DMatrix<f64>,
     density: &mut [f64],
     gradient: &mut [f64],
     tau: &mut [f64],
 ) -> Result<()> {
+    let MetaBasis {
+        samples,
+        gradients,
+        n,
+        m,
+    } = basis;
     let v = m - o;
     if y.shape() != (o, v) || density.len() != n || gradient.len() != 3 * n || tau.len() != n {
         return Err(invalid("a meta-GGA change does not match the grid"));
@@ -294,18 +307,20 @@ pub(super) fn changes(
 
 /// `sum_r [phi_i phi_a local + 1/2 tau grad phi_i . grad phi_a + flux . (phi_i grad phi_a + grad
 /// phi_i phi_a)] dv`: the occupied-empty block of the meta-GGA potential changes of one spin.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn elements(
-    samples: &[f64],
-    gradients: &[f64],
-    n: usize,
-    m: usize,
+    basis: MetaBasis<'_>,
     o: usize,
     local: &[f64],
     tau: &[f64],
     flux: &[f64],
     dv: f64,
 ) -> Result<DMatrix<f64>> {
+    let MetaBasis {
+        samples,
+        gradients,
+        n,
+        m,
+    } = basis;
     let v = m - o;
     if local.len() != n || tau.len() != n || flux.len() != 3 * n {
         return Err(invalid("meta-GGA potential changes do not match the grid"));
@@ -333,17 +348,19 @@ pub(super) fn elements(
 /// The changes `(dn, dg, dtau)` of one spin for a general symmetric orbital matrix `x` (`m x m`):
 /// `dn = sum_pq x_pq phi_p phi_q`, `dg = 2 sum_pq x_pq phi_p grad phi_q`,
 /// `dtau = 1/2 sum_pq x_pq grad phi_p . grad phi_q` ([`changes`] for every block).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn general_changes(
-    samples: &[f64],
-    gradients: &[f64],
-    n: usize,
-    m: usize,
+    basis: MetaBasis<'_>,
     x: &DMatrix<f64>,
     density: &mut [f64],
     gradient: &mut [f64],
     tau: &mut [f64],
 ) -> Result<()> {
+    let MetaBasis {
+        samples,
+        gradients,
+        n,
+        m,
+    } = basis;
     if x.shape() != (m, m) || density.len() != n || gradient.len() != 3 * n || tau.len() != n {
         return Err(invalid("a meta-GGA change does not match the grid"));
     }
@@ -375,17 +392,19 @@ pub(super) fn general_changes(
 /// `sum_r [phi_p phi_q local + 1/2 tau grad phi_p . grad phi_q + flux . (phi_p grad phi_q + grad
 /// phi_p phi_q)] dv`: every block of the meta-GGA potential parts of one spin ([`elements`] for
 /// every block).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn general_elements(
-    samples: &[f64],
-    gradients: &[f64],
-    n: usize,
-    m: usize,
+    basis: MetaBasis<'_>,
     local: &[f64],
     tau: &[f64],
     flux: &[f64],
     dv: f64,
 ) -> Result<DMatrix<f64>> {
+    let MetaBasis {
+        samples,
+        gradients,
+        n,
+        m,
+    } = basis;
     if local.len() != n || tau.len() != n || flux.len() != 3 * n {
         return Err(invalid("meta-GGA potential parts do not match the grid"));
     }
@@ -466,7 +485,6 @@ pub(super) fn current_fock(
 /// phi_q`, whose contraction `sum_p int A_p dphi_p` with the basis derivative of the orbitals is
 /// the explicit derivative of `int u . j` at fixed `x` (`j` of [`current`], the grid derivative
 /// antisymmetric): the force of a current-density term.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn current_actions(
     integrals: &MolecularIntegrals,
     samples: &[f64],

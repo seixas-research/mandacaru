@@ -100,19 +100,31 @@ fn corep_summary(dg: &DoubleGroup) -> String {
 }
 
 /// Ordered key-value fields for the `[SYMMETRY]` log block of a periodic crystal calculation.
-#[allow(clippy::too_many_arguments)]
+/// Symmetry/magnetism flags for crystal symmetry reporting.
+#[derive(Clone, Copy, Debug)]
+pub struct SymmetryReportFlags {
+    pub magnetic: bool,
+    pub spinor: bool,
+    pub time_reversal: bool,
+    pub kmesh_reduced: bool,
+    pub kept_operations: Option<usize>,
+}
+
 pub fn crystal_symmetry_fields(
     ctx: &Context,
     lattice_rows: [[f64; 3]; 3],
     positions_bohr: &[[f64; 3]],
     labels: &[u32],
     moments: Option<&[[f64; 3]]>,
-    magnetic: bool,
-    spinor: bool,
-    time_reversal: bool,
-    kmesh_reduced: bool,
-    kept_operations: Option<usize>,
+    flags: SymmetryReportFlags,
 ) -> Result<Vec<(String, String)>> {
+    let SymmetryReportFlags {
+        magnetic,
+        spinor,
+        time_reversal,
+        kmesh_reduced,
+        kept_operations,
+    } = flags;
     let lattice = Matrix3::from_columns(&[
         Vector3::from(lattice_rows[0]),
         Vector3::from(lattice_rows[1]),

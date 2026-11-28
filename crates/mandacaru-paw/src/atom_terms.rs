@@ -54,7 +54,7 @@ pub fn build(ctx: &Context, species: &Species) -> Result<AtomTerms> {
     if p == 0 {
         return Err(invalid("PAW species has no projectors"));
     }
-    let lmax = projectors.iter().map(|p| p.l).max().unwrap() * 2;
+    let lmax = projectors.iter().map(|p| p.l).max().unwrap_or(0) * 2;
     let memory = ctx.reserve(
         product(&[pp, pp, 8, 6])?
             .checked_add(product(&[pp, POINTS, 16, lmax + 1])?)

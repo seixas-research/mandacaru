@@ -119,10 +119,12 @@ class AtomicResult:
     orbitals_j: dict = field(default_factory=dict)
     eigenvalues_j: dict = field(default_factory=dict)
     occupations_j: dict = field(default_factory=dict)
+    _radials: dict = field(default_factory=dict, repr=False)
+    _n_electrons: int | None = field(default=None, repr=False)
 
     def radial(self, n: int, l: int) -> np.ndarray:
         """``R_nl(r) = u_nl / r``."""
-        return _native.quotients(*(np.ascontiguousarray(a, dtype=float) for a in (self.orbitals[(n, l)], self.r)))
+        return self._radials[(n, l)]
 
     @property
     def relativity(self) -> str:
@@ -136,12 +138,10 @@ class AtomicResult:
 
     @property
     def n_electrons(self) -> int:
-        return int(_native.rounded_total(list(self.occupations.values())))
+        return int(self._n_electrons)
 
     def __repr__(self) -> str:
-        return (f"AtomicResult(Z={self.atomic_number}, "
-                f"{len(self.orbitals)} subshells, "
-                f"E={self.total_energy:.6f} Ha, converged={self.converged})")
+        return f"AtomicResult(Z={self.atomic_number}, {len(self.orbitals)} subshells, E={self.total_energy:.6f} Ha, converged={self.converged})"
 
 
 # --------------------------------------------------------------------------- #
@@ -210,8 +210,8 @@ def solve_atom(atomic_number: int, *, points: int = DEFAULT_POINTS,
         confinement=None if confinement is None else np.ascontiguousarray(confinement, dtype=float),
         functional=xc, relativity=str(relativity), polish=int(polish))
     name, functional = raw.pop("relativity"), raw.pop("functional")
-    return AtomicResult(**raw, details={
+    radials, n_electrons = raw.pop("radials"), int(raw.pop("n_electrons"))
+    return AtomicResult(**raw, _radials=radials, _n_electrons=n_electrons, details={
         "engine": "rust", "points": points, "r_max": r_max, "mixing": mixing,
-        "confined": confinement is not None, "xc": functional,
-        "relativity": name, "relativistic_exchange": name != "none",
-        "memory_peak_bytes": context.memory_peak_bytes})
+        "confined": confinement is not None, "xc": functional, "relativity": name,
+        "relativistic_exchange": name != "none", "memory_peak_bytes": context.memory_peak_bytes})

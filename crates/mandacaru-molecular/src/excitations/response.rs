@@ -256,19 +256,6 @@ pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField
         );
     }
     if let Some(name) = reference.functional.as_deref() {
-        let definition = mandacaru_models::functional(name)?;
-        // The rVV10 kernel (`models::nonlocal::response`) is in the collinear responses, beside
-        // the semilocal and the meta-GGA kernel (closed shell and unrestricted); the spinor
-        // response carries none, so a spinor reference is refused.
-        if definition.nonlocal_b.is_some() && reference.method == SpinRep::Spinor {
-            use mandacaru_models::capability::{check, Feature, Property, System};
-            check(
-                Feature::Rvv10,
-                System::Molecule,
-                Property::LinearResponse,
-                name,
-            )?;
-        }
         integrals
             .require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
     }
@@ -610,10 +597,12 @@ impl<'a> Response<'a> {
             for c in 0..block.ncols() {
                 let y = self.matrix(block.column(c).as_slice());
                 let k = super::meta::current_elements(
-                    samples.as_slice(),
-                    gradients.as_slice(),
-                    n,
-                    self.o + self.v,
+                    super::meta::MetaBasis {
+                        samples: samples.as_slice(),
+                        gradients: gradients.as_slice(),
+                        n,
+                        m: self.o + self.v,
+                    },
                     self.o,
                     &y,
                     &weights.as_slice()[..n],
@@ -713,10 +702,12 @@ impl<'a> Response<'a> {
             // One spin's changes; the other spin's are equal (singlet) or opposite (triplet).
             let (up, down) = lane.densities.as_mut_slice().split_at_mut(n);
             super::meta::changes(
-                samples.as_slice(),
-                gradients.as_slice(),
-                n,
-                m,
+                super::meta::MetaBasis {
+                    samples: samples.as_slice(),
+                    gradients: gradients.as_slice(),
+                    n,
+                    m,
+                },
                 self.o,
                 y,
                 up,
@@ -742,10 +733,12 @@ impl<'a> Response<'a> {
             .as_ref()
             .ok_or_else(|| invalid("a meta-GGA lane has no work arrays"))?;
         super::meta::elements(
-            samples.as_slice(),
-            gradients.as_slice(),
-            n,
-            m,
+            super::meta::MetaBasis {
+                samples: samples.as_slice(),
+                gradients: gradients.as_slice(),
+                n,
+                m,
+            },
             self.o,
             &lane.potentials.as_slice()[..n],
             &tau_out.as_slice()[..n],

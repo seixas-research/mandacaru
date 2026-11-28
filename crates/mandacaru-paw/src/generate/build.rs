@@ -127,7 +127,9 @@ fn levels(ctx: &Context, dataset: &PawDataset) -> mandacaru_math::Result<Vec<(us
         .angular_momenta()
         .into_iter()
         .map(|l| {
-            let channel = smooth.channel(l).expect("listed channel");
+            let channel = smooth
+                .channel(l)
+                .ok_or_else(|| mandacaru_math::Error::Invalid("missing listed channel".into()))?;
             Ok((l, ghost_levels(ctx, &smooth, channel)?))
         })
         .collect()
@@ -225,7 +227,11 @@ pub fn build_at_library_stride(
             done => return done,
         }
     }
-    Err(refused.expect("at least one stride is tried"))
+    Err(refused.unwrap_or_else(|| {
+        Error::Failed(mandacaru_math::Error::Invalid(
+            "no library stride was configured".into(),
+        ))
+    }))
 }
 
 /// The record as the file will hold it (written at `how.stride`, read back) and its engine

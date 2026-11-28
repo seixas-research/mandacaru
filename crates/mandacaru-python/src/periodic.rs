@@ -476,6 +476,19 @@ impl Drop for PyPeriodicResult {
 }
 #[pymethods]
 impl PyPeriodicResult {
+    /// The electrons of each spin of this crystal from its `(spins, kpoints, bands)` occupations
+    /// and k-point weights (`derived::electron_counts`).
+    #[getter]
+    fn electron_counts(&self) -> PyResult<(f64, f64)> {
+        let s = self.crystal.spins;
+        let nk = self.crystal.points.len();
+        let m = self.crystal.bands();
+        let data: Vec<f64> = self.inner.occupations.iter().flatten().copied().collect();
+        let weights: Vec<f64> = self.crystal.points.iter().map(|p| p.weight).collect();
+        let [a, b] =
+            mandacaru_math::derived::electron_counts(&data, s, nk, m, &weights).map_err(error)?;
+        Ok((a, b))
+    }
     /// A crystal has no dipole moment (`MeanField.dipole_moment` is a molecule's): raises
     /// `NotImplementedError` naming `get_polarization`.
     #[pyo3(signature=(*, atomic_units=false))]

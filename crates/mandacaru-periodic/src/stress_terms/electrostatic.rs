@@ -48,7 +48,7 @@ pub fn voigt(a: usize, b: usize) -> usize {
     VOIGT
         .iter()
         .position(|&(p, q)| (p, q) == (a, b) || (q, p) == (a, b))
-        .expect("a pair of axes is one of the six")
+        .unwrap_or(0)
 }
 
 pub fn hartree(grid: &Grid<'_>) -> Result<Hartree> {

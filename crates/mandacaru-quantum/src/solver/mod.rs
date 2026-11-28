@@ -182,6 +182,13 @@ pub(crate) struct CapturedPoint {
 /// Shared capture slot filled whenever an optimizer requests the deferred gradient of a trial.
 pub(crate) type CapturedScreen = std::rc::Rc<std::cell::RefCell<Option<CapturedPoint>>>;
 
+struct PoolBuild<'a> {
+    pool_name: &'a str,
+    total_number: bool,
+    dense: bool,
+    singles: bool,
+}
+
 impl QuantumProblem {
     pub fn new(
         ctx: &Context,
@@ -245,10 +252,12 @@ impl QuantumProblem {
             hamiltonian,
             basis,
             conserved,
-            "fermionic",
-            false,
-            dense,
-            singles,
+            PoolBuild {
+                pool_name: "fermionic",
+                total_number: false,
+                dense,
+                singles,
+            },
         )
     }
 
@@ -323,25 +332,29 @@ impl QuantumProblem {
             hamiltonian,
             basis,
             conserved,
-            "spin-orbit",
-            true,
-            dense,
-            singles,
+            PoolBuild {
+                pool_name: "spin-orbit",
+                total_number: true,
+                dense,
+                singles,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_with_pool(
         ctx: &Context,
         encoding: Encoding,
         hamiltonian: Operator,
         basis: Option<Basis>,
         conserved: Vec<Operator>,
-        pool_name: &str,
-        total_number: bool,
-        dense: bool,
-        singles: bool,
+        spec: PoolBuild<'_>,
     ) -> Result<Self> {
+        let PoolBuild {
+            pool_name,
+            total_number,
+            dense,
+            singles,
+        } = spec;
         check_invariant(basis.as_ref(), &conserved, ctx, &hamiltonian)?;
         let built = crate::pools::build(ctx, &encoding, pool_name, singles)?;
         let pool = built.operators;

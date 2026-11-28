@@ -32,16 +32,15 @@ pub fn bound_level(ctx: &Context, data: ChannelData, r_max: f64) -> Result<f64> 
 /// dataset's own operator, zero past the box it was solved in; with its level.
 pub fn bound_radial(ctx: &Context, data: ChannelData, r_max: f64) -> Result<(Vec<f64>, f64)> {
     let prepared = Prepared::new(ctx, data)?;
-    let mut solved = Vec::with_capacity(2);
-    for stride in STRIDES {
+    let solve_stride = |stride| -> Result<(Vec<f64>, mandacaru_math::Buffer<f64>, f64, f64)> {
         let r = uniform(r_max, stride)?;
         let (energy, u) = prepared.solve_on(ctx, &r, None, 0, true)?;
-        let u = u.expect("vectors requested");
+        let u = u.ok_or_else(|| super::invalid("bound-state eigenvector was not computed"))?;
         let sign = prepared.sign_of(&r, u.as_slice());
-        solved.push((r, u, sign, energy));
-    }
-    let (r_c, u_c, sign_c, e_c) = solved.pop().expect("two grids");
-    let (r_f, u_f, sign_f, e_f) = solved.pop().expect("two grids");
+        Ok((r, u, sign, energy))
+    };
+    let (r_f, u_f, sign_f, e_f) = solve_stride(STRIDES[0])?;
+    let (r_c, u_c, sign_c, e_c) = solve_stride(STRIDES[1])?;
     if r_f.len() < 2 * r_c.len() {
         return Err(super::invalid("the two bound-state grids do not nest"));
     }
@@ -55,7 +54,9 @@ pub fn bound_radial(ctx: &Context, data: ChannelData, r_max: f64) -> Result<(Vec
             .map(|i| (4. * sign_f * u_f.as_slice()[2 * i + 1] - sign_c * u_c.as_slice()[i]) / 3.),
     );
     let curve = Cubic::new(ctx, ctx.copy_slice(&knots)?, ctx.copy_slice(&values)?)?;
-    let end = *r_c.last().expect("nodes");
+    let end = *r_c
+        .last()
+        .ok_or_else(|| super::invalid("empty bound-state radial grid"))?;
     let radial = data
         .table
         .iter()

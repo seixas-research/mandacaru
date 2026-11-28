@@ -358,6 +358,30 @@ impl PyHubbardResponse {
             unit_name,
         }
     }
+
+    pub(crate) fn log_fields(&self) -> mandacaru_engine::run_log::Fields {
+        let diag: Vec<f64> = (0..self.response.shells)
+            .map(|i| self.u_charge[(i, i)])
+            .collect();
+        let input = mandacaru_engine::run_log::HubbardResponseLog {
+            shells: self.response.shells,
+            channels: self.response.channels,
+            self_consistent: self.self_consistent,
+            unit: &self.unit_name,
+            energy_scale: self.energy_scale,
+            alphas_ha: &self.alphas,
+            u_charge_diag_ha: &diag,
+            nonlinearity: self.response.nonlinearity,
+            asymmetry: self.response.asymmetry,
+            condition: self
+                .response
+                .condition_chi0
+                .max(self.response.condition_chi),
+            floor: self.response.sum_rule,
+            j_response_ha: self.j_response.as_deref(),
+        };
+        mandacaru_engine::run_log::hubbard_response(&input)
+    }
 }
 
 #[pymethods]

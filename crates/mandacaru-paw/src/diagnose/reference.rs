@@ -124,14 +124,11 @@ impl AeLogs {
             let (treatment, kappa) = ae.equation(key);
             let fresh = log_derivatives_ae(
                 ctx,
-                ae.atom.r.as_slice(),
-                ae.atom.effective.as_slice(),
+                (ae.atom.r.as_slice(), ae.atom.effective.as_slice()),
                 key.l,
                 &missing,
-                r_match,
-                ae.z,
-                treatment,
-                kappa,
+                (r_match, ae.z),
+                (treatment, kappa),
             )?;
             for (&e, v) in missing.iter().zip(fresh) {
                 self.values.insert(id(e), v);

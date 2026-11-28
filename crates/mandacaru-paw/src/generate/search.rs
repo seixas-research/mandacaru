@@ -341,21 +341,25 @@ pub fn search_reviewed_logged(
     // An infeasible first construction (a j-branch whose overlap operator is not positive
     // definite: pbe-fr Hf, Hg and Ra) is a failed attempt like any other, and the remedies are
     // planned from the radii it would have had. `keep` builds one construction and reports it.
-    let (first, first_failure) = match generate_with_atom(ctx, recipe, atom) {
-        Ok(made) => (Some(made), None),
+    let first = match generate_with_atom(ctx, recipe, atom) {
+        Ok(made) => Ok(made),
         Err(error) if is_attempt_failure(&error) && options.mode != Mode::Keep => {
-            (None, Some(error.to_string()))
+            Err(error.to_string())
         }
         Err(error) => return Err(Error::Failed(error)),
     };
-    let mut built = usize::from(first.is_some());
+    let mut built = usize::from(first.is_ok());
     if options.mode == Mode::Keep {
-        let first = first.expect("keep returns the error of its only construction");
+        let Ok(first) = first else {
+            return Err(Error::Failed(mandacaru_math::Error::Invalid(
+                "keep construction failed".into(),
+            )));
+        };
         return Ok(selected(first, 0, FIRST.into(), None, Vec::new(), built));
     }
     let radii = match &first {
-        Some(made) => radii_of(&made.dataset),
-        None => channel_radii(ctx, recipe, atom).map_err(Error::Failed)?,
+        Ok(made) => radii_of(&made.dataset),
+        Err(_) => channel_radii(ctx, recipe, atom).map_err(Error::Failed)?,
     };
     let attempts = review.remedies(plan(recipe, &radii));
     let mut tried = Vec::new();
@@ -369,8 +373,8 @@ pub fn search_reviewed_logged(
     };
 
     let problem = match first {
-        None => Why::NotBuilt(first_failure.expect("a failed first construction has its error")),
-        Some(first) => match judged(&first, &mut *cache) {
+        Err(failure) => Why::NotBuilt(failure),
+        Ok(first) => match judged(&first, &mut *cache) {
             Ok(diagnosis) => match Why::of(&diagnosis) {
                 None => {
                     return Ok(selected(

@@ -139,6 +139,13 @@ fn paw_local_value<'py>(
     ))
 }
 
+/// `|q[0, 0]|` (zero if empty) of a channel's overlap-correction matrix `q`.
+#[pyfunction]
+fn paw_norm_error(q: numpy::PyReadonlyArray2<'_, f64>) -> f64 {
+    let arr = q.as_array();
+    arr.get((0, 0)).copied().map_or(0.0, f64::abs)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "RELOAD_LEVEL_TOLERANCE",
@@ -148,5 +155,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(paw_content_sha256, m)?)?;
     m.add_function(wrap_pyfunction!(paw_record_write, m)?)?;
     m.add_function(wrap_pyfunction!(paw_local_value, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_norm_error, m)?)?;
     Ok(())
 }

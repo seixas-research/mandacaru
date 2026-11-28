@@ -346,7 +346,7 @@ class ConfinedOrbital:
     def achieved_shift(self) -> float:
         """The realized shift (eV); equals :attr:`energy_shift` to the root
         search's tolerance."""
-        return _native.difference_to_user(float(self.energy), float(self.free_energy), "energy")
+        return _native.to_user_units(_native.difference(float(self.energy), float(self.free_energy)), "energy")
 
 
 def confined_orbital(pp, l: int, energy_shift: float,

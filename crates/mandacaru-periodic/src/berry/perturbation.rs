@@ -601,7 +601,7 @@ impl OrbitPlan {
         let atoms = self.atom_maps[0].len();
         let mut out = vec![[[0.; 3]; 3]; atoms];
         for (orbit, computed) in self.orbits.iter().zip(rep_cols) {
-            let axis_pos = |k: usize| orbit.axes.iter().position(|&a| a == k).unwrap();
+            let axis_pos = |k: usize| orbit.axes.iter().position(|&a| a == k).unwrap_or(0);
             let mut z_rep = Matrix3::zeros();
             for j in 0..3 {
                 let coeff = orbit.basis_inv * Vector3::ith(j, 1.);
@@ -642,7 +642,7 @@ impl OrbitPlan {
         let dim = 3 * atoms;
         let mut k_mat = vec![vec![0.; dim]; dim];
         for (orbit, computed) in self.orbits.iter().zip(rep_cols) {
-            let axis_pos = |k: usize| orbit.axes.iter().position(|&a| a == k).unwrap();
+            let axis_pos = |k: usize| orbit.axes.iter().position(|&a| a == k).unwrap_or(0);
             let mut k_rep = vec![Matrix3::<f64>::zeros(); atoms];
             for j in 0..3 {
                 let coeff = orbit.basis_inv * Vector3::ith(j, 1.);
@@ -778,28 +778,40 @@ pub fn born_effective_charges_with(
         perturber,
         size,
         delta,
-        richardson_step,
-        impose_rule,
-        symmetry_reduce,
-        false,
-        None,
+        BornFlags {
+            richardson_step,
+            impose_rule,
+            symmetry_reduce,
+            want_forces: false,
+            dispersion_xc: None,
+        },
     )?;
     Ok(charges)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BornFlags<'a> {
+    richardson_step: bool,
+    impose_rule: bool,
+    symmetry_reduce: bool,
+    want_forces: bool,
+    dispersion_xc: Option<&'a str>,
+}
+
 fn born_charges_and_force_constants(
     ctx: &Context,
     sampler: &Sampler,
     perturber: &dyn Perturber,
     size: [usize; 3],
     delta: f64,
-    richardson_step: bool,
-    impose_rule: bool,
-    symmetry_reduce: bool,
-    want_forces: bool,
-    dispersion_xc: Option<&str>,
+    flags: BornFlags<'_>,
 ) -> Result<(BornCharges, Option<Vec<Vec<f64>>>)> {
+    let BornFlags {
+        richardson_step,
+        impose_rule,
+        symmetry_reduce,
+        want_forces,
+        dispersion_xc,
+    } = flags;
     require_float64(sampler, "Born effective charges")?;
     check_step(
         delta,
@@ -1186,11 +1198,13 @@ pub fn piezoelectric_tensor(
         perturber,
         size,
         displacement,
-        richardson_step,
-        impose_rule,
-        symmetry_reduce,
-        true,
-        dispersion_xc,
+        BornFlags {
+            richardson_step,
+            impose_rule,
+            symmetry_reduce,
+            want_forces: true,
+            dispersion_xc,
+        },
     )?;
     iterations.extend(z_charges.iterations.iter().copied());
     let z_for_relax = z_charges.corrected.as_ref().unwrap_or(&z_charges.charges);

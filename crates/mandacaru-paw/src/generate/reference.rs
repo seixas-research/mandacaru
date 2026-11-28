@@ -239,8 +239,7 @@ pub fn reference_waves(
         atom,
         shells,
         table,
-        extra_l,
-        extra_energy,
+        (extra_l, extra_energy),
         &|_| eq,
     )
 }
@@ -262,15 +261,13 @@ fn bound_guess(atom: &Atom, at: usize, n: usize, l: usize, eq: &Equation) -> f64
 
 /// [`reference_waves`] with the radial equation of each channel chosen by `equations(l)`: the
 /// scalar one for the channels of the dataset, a Dirac branch for the spin-orbit construction.
-#[allow(clippy::too_many_arguments)]
 pub fn reference_waves_with(
     ctx: &Context,
     recipe: &Recipe,
     atom: &Atom,
     shells: &Shells,
     table: &BTreeMap<usize, f64>,
-    extra_l: usize,
-    extra_energy: Option<f64>,
+    (extra_l, extra_energy): (usize, Option<f64>),
     equations: &dyn Fn(usize) -> Equation,
 ) -> Result<(BTreeMap<usize, ChannelReference>, Vec<String>)> {
     let r = atom.r.as_slice();
@@ -370,7 +367,7 @@ pub fn reference_waves_with(
         let highest = *channels
             .keys()
             .next_back()
-            .expect("a valence channel exists");
+            .ok_or_else(|| invalid("no valence channel exists"))?;
         let anchor = extra_energy.unwrap_or_else(|| {
             channels
                 .values()

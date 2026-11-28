@@ -704,10 +704,8 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
                             &engine,
                             &augmentation,
                             &mut scratch,
-                            left,
-                            right,
-                            a,
-                            b,
+                            (left, right),
+                            (a, b),
                             &mut row,
                         )?;
                         m.column_mut(a * bands + b).copy_from_slice(&row);
@@ -790,8 +788,10 @@ fn paw_parts<'a>(setup: &'a Setup, remainders: &'a Remainders) -> PawParts<'a> {
 /// The unscaled direct blocks `sum M_v^* W M_c` (rows `(v, c)`, columns `(v', c')`), for every
 /// pair `(k, k')` grouped by `k`: one task per mesh vector `p`, every `k` with `k' = k + p`.
 /// With `coupling`, beside each its block of `B`: `sum M_{vc'}^* W M_{cv'}` on the same rows and
+type DirectBlockEntry = (usize, DMatrix<C64>, Option<DMatrix<C64>>);
+type DirectPairContribution = (usize, usize, DMatrix<C64>, Option<DMatrix<C64>>);
+
 /// columns.
-#[allow(clippy::type_complexity)]
 fn direct(
     sampler: &Sampler<'_>,
     frames: &[Frame],
@@ -800,13 +800,12 @@ fn direct(
     window: &Window,
     paw: &PawParts<'_>,
     coupling: bool,
-) -> Result<Vec<Vec<(usize, DMatrix<C64>, Option<DMatrix<C64>>)>>> {
+) -> Result<Vec<Vec<DirectBlockEntry>>> {
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
     let nk = mesh.points();
     let (nv, nc) = (window.valence, window.conduction);
-    #[allow(clippy::type_complexity)]
-    let one = |t: usize| -> Result<Vec<(usize, usize, DMatrix<C64>, Option<DMatrix<C64>>)>> {
+    let one = |t: usize| -> Result<Vec<DirectPairContribution>> {
         let block = &blocks[t];
         let engine = Engine::new(ctx, &crystal.grid, block.q, &block.g)?;
         let augmentation = Augmentation::new(crystal, paw.setup, paw.remainders, &engine.vectors)?;
@@ -822,10 +821,8 @@ fn direct(
                     &engine,
                     &augmentation,
                     scratch,
-                    (left, &l[..]),
-                    (right, &r[..]),
-                    a,
-                    b,
+                    ((left, &l[..]), (right, &r[..])),
+                    (a, b),
                     out,
                 )
             };
@@ -915,15 +912,12 @@ fn values<'a>(ctx: &mandacaru_math::Context, frame: &'a Frame) -> Result<Complex
 /// The pair density `M_{ak, bk'}(q + G)` of band `a` of `left` and band `b` of `right` (their
 /// grid values `l` and `r`, a frame's layout) on the engine's vectors, with the complete PAW
 /// augmentation. A spinor frame's rows are `(component, band)`; its density sums the components.
-#[allow(clippy::too_many_arguments)]
 fn pair_density(
     engine: &Engine,
     augmentation: &Augmentation<'_>,
     scratch: &mut Scratch,
-    (left, l): (&Frame, &[C64]),
-    (right, r): (&Frame, &[C64]),
-    a: usize,
-    b: usize,
+    ((left, l), (right, r)): ((&Frame, &[C64]), (&Frame, &[C64])),
+    (a, b): (usize, usize),
     out: &mut [C64],
 ) -> Result<()> {
     let components = left.components;

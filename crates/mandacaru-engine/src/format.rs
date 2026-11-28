@@ -74,10 +74,12 @@ pub fn general(x: f64, precision: usize) -> String {
     }
     // The exponent after rounding to p significant digits.
     let scientific = format!("{:.*e}", (p - 1) as usize, x);
-    let (mantissa, exponent) = scientific
+    let Some((mantissa, exponent)) = scientific
         .split_once('e')
-        .expect("Rust's exponent form has an `e`");
-    let exponent: i32 = exponent.parse().expect("an integer exponent");
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+    else {
+        return scientific;
+    };
     if (-4..p).contains(&exponent) {
         let decimals = (p - 1 - exponent).max(0) as usize;
         strip(&format!("{x:.decimals$}"))
@@ -99,13 +101,13 @@ pub fn exponential(x: f64, decimals: usize) -> String {
         return text;
     }
     let text = format!("{x:.decimals$e}");
-    let (mantissa, exponent) = text
+    let Some((mantissa, exponent)) = text
         .split_once('e')
-        .expect("Rust's exponent form has an `e`");
-    format!(
-        "{mantissa}{}",
-        exponent_text(exponent.parse().expect("an integer exponent"))
-    )
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+    else {
+        return text;
+    };
+    format!("{mantissa}{}", exponent_text(exponent))
 }
 
 /// `str(x)` (and `repr(x)`) of a Python float: the shortest digits that read back as `x`, in
@@ -117,10 +119,12 @@ pub fn float(x: f64) -> String {
     }
     // Rust's exponent form without a precision is the shortest round-trip representation.
     let text = format!("{x:e}");
-    let (mantissa, exponent) = text
+    let Some((mantissa, exponent)) = text
         .split_once('e')
-        .expect("Rust's exponent form has an `e`");
-    let exponent: i32 = exponent.parse().expect("an integer exponent");
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+    else {
+        return text;
+    };
     let (sign, mantissa) = match mantissa.strip_prefix('-') {
         Some(rest) => ("-", rest),
         None => ("", mantissa),

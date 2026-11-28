@@ -68,10 +68,14 @@ fn python_float(x: f64) -> String {
     if magnitude != 0. && !(1e-4..1e16).contains(&magnitude) {
         // Python switches to the exponent form outside [1e-4, 1e16).
         let e = format!("{x:e}");
-        let (mantissa, exponent) = e.split_once('e').expect("an exponent form");
-        let exponent: i32 = exponent.parse().expect("an integer exponent");
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{mantissa}e{sign}{:02}", exponent.abs());
+        if let Some((mantissa, exponent)) = e
+            .split_once('e')
+            .and_then(|(m, ex)| ex.parse::<i32>().ok().map(|ex| (m, ex)))
+        {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            return format!("{mantissa}e{sign}{:02}", exponent.abs());
+        }
+        return e;
     }
     text
 }
@@ -91,11 +95,11 @@ fn set(entries: &mut Entries, key: &str, value: Value) {
 }
 
 fn to_hartree(ev: f64) -> f64 {
-    EnergyConversion::ToHartree(energy_factor("eV").expect("eV is a unit")).apply(ev)
+    EnergyConversion::ToHartree(energy_factor("eV").unwrap_or(1.0)).apply(ev)
 }
 
 fn from_hartree(ha: f64) -> f64 {
-    EnergyConversion::FromHartree(energy_factor("eV").expect("eV is a unit")).apply(ha)
+    EnergyConversion::FromHartree(energy_factor("eV").unwrap_or(1.0)).apply(ha)
 }
 
 /// The divergence treatments of a periodic exact exchange.
@@ -278,8 +282,9 @@ pub fn refuse_unavailable_levels(
     method: &str,
     xc: Option<&str>,
 ) -> Result<(), RequestError> {
+    let is_periodic_dft = crate::methods::resolve(method).is_ok_and(|c| c.periodic && !c.quantum);
     for (level, count) in [("kpts", kpts), ("bands", bands)] {
-        if count > 1 && method != "dft" {
+        if count > 1 && !is_periodic_dft {
             return Err(RequestError::Value(format!(
                 "parallelization {level}={count} applies to method='dft' on a crystal; method={} \
                  takes parallelization={{'threads': N}}",
@@ -345,14 +350,17 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
         set(&mut config, k, v.clone());
     }
     let names = mandacaru_quantum::optimizer::Method::NAMES;
-    let method = get(&config, "method").cloned().unwrap_or(Value::None);
-    if !method.as_str().is_some_and(|m| names.contains(&m)) {
+    let method_value = get(&config, "method").cloned().unwrap_or(Value::None);
+    let Some(optimizer_method) = method_value
+        .as_str()
+        .and_then(|s| mandacaru_quantum::optimizer::Method::parse(s).ok())
+    else {
         return Err(RequestError::Value(format!(
             "expected a native optimizer in ({})",
             names.iter().map(|n| repr(n)).collect::<Vec<_>>().join(", ")
         )));
-    }
-    let method = method.as_str().expect("checked above").to_string();
+    };
+    let method = optimizer_method.name();
     let mut unknown: Vec<&str> = config
         .iter()
         .map(|(k, _)| k.as_str())
@@ -370,11 +378,11 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
                 .join(", ")
         )));
     }
-    if request.shots > 0. && NOISE_INTOLERANT.contains(&method.as_str()) {
+    if request.shots > 0. && NOISE_INTOLERANT.contains(&method) {
         return Err(RequestError::Value(format!(
             "optimizer {} differences the energy at tiny steps, which turns shot noise into \
              gradient noise; with shots > 0 use 'SPSA' (the default) or 'COBYLA'",
-            repr(&method)
+            repr(method)
         )));
     }
     if request
@@ -388,7 +396,7 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
     }
     if float32_state {
         float32_floors(
-            &method,
+            optimizer_method,
             get(&config, "tol").unwrap_or(&Value::None),
             request.convergence,
             request.capability.name.ends_with("adapt-vqe"),
@@ -401,14 +409,14 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
 /// them again as defense in depth). `convergence["energy"]` is in eV like every convergence
 /// energy of the calculator; the optimizer `tol` is in Hartree.
 fn float32_floors(
-    method: &str,
+    method: mandacaru_quantum::optimizer::Method,
     tolerance: &Value,
     convergence: &Entries,
     adapt: bool,
 ) -> Result<(), RequestError> {
     let floors = mandacaru_algebra::amplitude::FLOAT32_FLOORS;
     let (energy_floor, gradient_floor) = (floors.energy, floors.gradient);
-    if *tolerance == Value::None && method != "SPSA" {
+    if *tolerance == Value::None && method != mandacaru_quantum::optimizer::Method::Spsa {
         return Err(RequestError::Value(format!(
             "optimizer tol=None resolves to the solver default, which is below the float32 \
              energy floor {} Ha of the complex64 state; give a tol at or above the floor or use \

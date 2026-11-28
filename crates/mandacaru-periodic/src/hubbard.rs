@@ -216,16 +216,15 @@ impl Shell {
         let mut out = json!({"atom": self.atom, "symbol": self.symbol, "l": self.l, "u": self.u, "j": self.j,
                "projectors": self.projectors, "weights": self.weights, "projector_basis": self.basis,
                "seed": seed});
-        if let Some(source) = &self.source {
-            out.as_object_mut()
-                .expect("shell JSON is an object")
-                .insert("U_source".into(), json!(source));
-        }
-        if Ratios::default_for(self.l).is_ok_and(|d| self.ratios != d) {
-            let map = out.as_object_mut().expect("shell JSON is an object");
-            map.insert("f4_f2".into(), json!(self.ratios.f4_f2));
-            if let Some(f6) = self.ratios.f6_f2 {
-                map.insert("f6_f2".into(), json!(f6));
+        if let Some(map) = out.as_object_mut() {
+            if let Some(source) = &self.source {
+                map.insert("U_source".into(), json!(source));
+            }
+            if Ratios::default_for(self.l).is_ok_and(|d| self.ratios != d) {
+                map.insert("f4_f2".into(), json!(self.ratios.f4_f2));
+                if let Some(f6) = self.ratios.f6_f2 {
+                    map.insert("f6_f2".into(), json!(f6));
+                }
             }
         }
         out

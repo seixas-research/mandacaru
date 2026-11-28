@@ -130,9 +130,9 @@ pub fn dense_compensation_gradient(
     shift: [f64; 3],
     kernel: &dyn Fn(f64) -> f64,
 ) -> Result<[Vec<Complex64>; 3]> {
-    let mut parts = sum(ctx, shapes, sites, cutoff, shift, kernel, true)?;
-    let z = parts.pop().unwrap();
-    let y = parts.pop().unwrap();
-    let x = parts.pop().unwrap();
+    let parts = sum(ctx, shapes, sites, cutoff, shift, kernel, true)?;
+    let [x, y, z]: [Vec<Complex64>; 3] = parts
+        .try_into()
+        .map_err(|_| invalid("expected three compensation gradient components"))?;
     Ok([x, y, z])
 }

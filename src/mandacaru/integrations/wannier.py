@@ -240,9 +240,7 @@ class WannierResult:
 
     @property
     def total_spread(self):
-        parts = [float(self._snapshot[name]) for name in
-                 ("omega_invariant", "omega_offdiagonal", "omega_diagonal")]
-        return _native.to_user_units(_native.total(parts), "area")
+        return _native.to_user_units(float(self._snapshot["omega_total"]), "area")
 
     @property
     def converged(self):

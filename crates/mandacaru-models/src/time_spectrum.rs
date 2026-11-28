@@ -234,18 +234,31 @@ pub fn check_source(kind: Kind, current: bool) -> Result<()> {
 /// after a kick of `strength`), on `frequencies` with `damping` given in the user's energy unit
 /// (eV, or Hartree when `atomic`), returned in the user's units: `S` in 1/eV (real part),
 /// `alpha` in Angstrom^3, `epsilon` dimensionless; and the window's tail.
-#[allow(clippy::too_many_arguments)]
+/// Parameters for converting a real-time response trace into a frequency spectrum in user units.
+#[derive(Clone, Copy, Debug)]
+pub struct UserSpectrumParams<'a> {
+    pub time_step: f64,
+    pub strength: f64,
+    pub frequencies: &'a [f64],
+    pub damping: f64,
+    pub window: Window,
+    pub atomic: bool,
+}
+
 pub fn spectrum_in_user_units(
     ctx: &Context,
     kind: Kind,
     samples: &[f64],
-    time_step: f64,
-    strength: f64,
-    frequencies: &[f64],
-    damping: f64,
-    window: Window,
-    atomic: bool,
+    params: UserSpectrumParams<'_>,
 ) -> Result<(Vec<C64>, f64)> {
+    let UserSpectrumParams {
+        time_step,
+        strength,
+        frequencies,
+        damping,
+        window,
+        atomic,
+    } = params;
     use mandacaru_math::{units::from_user, units::Quantity};
     let omega: Vec<f64> = frequencies
         .iter()
@@ -279,19 +292,14 @@ pub fn spectrum_in_user_units(
 /// major), returned row major `(frequencies, columns)` with the largest tail. A dielectric trace
 /// of nine columns is the tensor `j_a` of the kick along `b` at `3 a + b` (`direction="all"`):
 /// `epsilon_ab = delta_ab - 4 pi i j_ab / (z A_0)`, so the off-diagonal elements carry no `1`.
-#[allow(clippy::too_many_arguments)]
 pub fn columns_in_user_units(
     ctx: &Context,
     kind: Kind,
     samples: &[f64],
     columns: usize,
-    time_step: f64,
-    strength: f64,
-    frequencies: &[f64],
-    damping: f64,
-    window: Window,
-    atomic: bool,
+    params: UserSpectrumParams<'_>,
 ) -> Result<(Vec<C64>, f64)> {
+    let UserSpectrumParams { frequencies, .. } = params;
     if columns == 0 || samples.len() % columns != 0 {
         return Err(invalid("the trace's columns do not divide its samples"));
     }
@@ -311,17 +319,7 @@ pub fn columns_in_user_units(
             .step_by(columns)
             .copied()
             .collect();
-        let (values, t) = spectrum_in_user_units(
-            ctx,
-            kind,
-            &trace,
-            time_step,
-            strength,
-            frequencies,
-            damping,
-            window,
-            atomic,
-        )?;
+        let (values, t) = spectrum_in_user_units(ctx, kind, &trace, params)?;
         tail = tail.max(t);
         let unit = if kind == Kind::Dielectric && columns == 9 && column % 4 != 0 {
             1.

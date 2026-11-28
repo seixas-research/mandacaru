@@ -231,17 +231,13 @@ pub(super) fn coupling(
 /// the bare channels may pass the calculation's cached matrices, while screened channels
 /// (`screened_channels`) pass `None`, because a cached matrix holds the bare `1/r` coupling,
 /// not the `erfc(omega r)/r` one.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn moments(
     setup: &Setup,
     integrals: &MolecularIntegrals,
     channels: &[Channel<'_>],
     electrostatics: Option<(&DMatrix<f64>, &[f64])>,
-    occupied: &[Occupied],
-    projected: &[Vec<DVector<f64>>],
-    psi: &[f64],
-    rho: &[f64],
-    hf: bool,
+    (occupied, projected): (&[Occupied], &[Vec<DVector<f64>>]),
+    (psi, rho, hf): (&[f64], &[f64], bool),
 ) -> Result<Moments> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
@@ -430,19 +426,22 @@ pub(super) fn electrostatic_force(
             }
         }
     } else {
-        integrals.context.run(|| {
+        let parts = integrals.context.run(|| {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..n_atoms)
                     .map(|b| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(b)))
                     .collect();
-                for handle in handles {
-                    let part = handle.join().unwrap().unwrap();
-                    for (tot, val) in total_force.iter_mut().zip(part) {
-                        *tot += val;
-                    }
-                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect::<Result<Vec<_>>>()
             })
-        });
+        })?;
+        for part in parts {
+            for (tot, val) in total_force.iter_mut().zip(part) {
+                *tot += val;
+            }
+        }
     }
     Ok(total_force)
 }
@@ -543,7 +542,10 @@ pub(super) fn field_force(
                 let handles: Vec<_> = (0..nch)
                     .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_channel(a)))
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect()
             })
         });
         for (a, channel) in channels.iter().enumerate() {
@@ -658,7 +660,7 @@ pub(super) fn electrostatic_pairs(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().unwrap())
+                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                         .collect::<Result<Vec<_>>>()
                 })
             })?

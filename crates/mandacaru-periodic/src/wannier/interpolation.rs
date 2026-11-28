@@ -249,7 +249,6 @@ fn hermitize_positions(vectors: &[[i32; 3]], raw: [Vec<Matrix>; 3]) -> (f64, [Ve
 impl Model {
     /// Construct from Wannier-gauge mesh links `M_tilde(q, b) = U_q^+ M(q, b) U_{q+b}` using one
     /// shared [`ReplicaTable`].
-    #[allow(clippy::too_many_arguments)]
     pub fn from_rotated_links(
         ctx: &Context,
         replica: &ReplicaTable,
@@ -510,18 +509,30 @@ pub struct PointOperators {
 
 /// Compute Wannier-interpolated anomalous Hall conductivity over one or two spin channels, returning
 /// Berry's `Hall` result struct for unified conversion/presentation (`B2`/`W4`).
-#[allow(clippy::too_many_arguments)]
+/// Electronic occupation and smearing settings for Wannier anomalous Hall conductivity.
+#[derive(Clone, Copy, Debug)]
+pub struct HallOccupation {
+    pub target_electrons: f64,
+    pub fermi_scf: f64,
+    pub smearing: Smearing,
+    pub width: f64,
+    pub degeneracy: f64,
+}
+
 pub fn anomalous_hall(
     ctx: &Context,
     channels: &[&Model],
     size: [usize; 3],
-    target_electrons: f64,
-    fermi_scf: f64,
-    smearing: Smearing,
-    width: f64,
-    degeneracy: f64,
+    occupation: HallOccupation,
     refine: bool,
 ) -> Result<Hall> {
+    let HallOccupation {
+        target_electrons,
+        fermi_scf,
+        smearing,
+        width,
+        degeneracy,
+    } = occupation;
     if channels.is_empty() {
         return Err(invalid("Wannier anomalous Hall needs at least one channel"));
     }

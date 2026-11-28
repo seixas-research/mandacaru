@@ -12,6 +12,15 @@ use pyo3::{
     types::PyDict,
 };
 
+type MomentumTuple = ([usize; 3], Vec<[i64; 3]>);
+type PointSymmetryTuple = (Vec<String>, Vec<Vec<(f64, f64)>>);
+type RdmAssembleOut<'py> = (
+    Array<'py, f64>,
+    Array<'py, f64>,
+    Option<Array<'py, f64>>,
+    Option<Array<'py, f64>>,
+);
+
 /// One executor call: hand `requests` to the Python executor and copy its answer (states,
 /// expectations or a stop) into Rust. The executor holds the GIL only for the call.
 fn call_executor(
@@ -201,353 +210,21 @@ pub fn require_normalized_state(state: &Bound<'_, PyAny>) -> PyResult<()> {
     }
 }
 
-/// `sum conj(a) b` of two states of the same dtype, summed in float64.
-/// Returns `(real, imaginary)`.
-#[pyfunction]
-pub fn state_inner(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
-    let mismatch = || {
-        PyTypeError::new_err("both states must be one-dimensional arrays of the same complex dtype")
-    };
-    if let (Ok(x), Ok(y)) = (
-        a.extract::<PyReadonlyArray1<'_, C64>>(),
-        b.extract::<PyReadonlyArray1<'_, C64>>(),
-    ) {
-        let (x, y) = (
-            x.as_slice()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-            y.as_slice()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-        );
-        if x.len() != y.len() {
-            return Err(PyValueError::new_err("states must have the same length"));
-        }
-        let v = mandacaru_algebra::amplitude::inner(x, y);
-        Ok((v.re, v.im))
-    } else if let (Ok(x), Ok(y)) = (
-        a.extract::<PyReadonlyArray1<'_, Complex32>>(),
-        b.extract::<PyReadonlyArray1<'_, Complex32>>(),
-    ) {
-        let (x, y) = (
-            x.as_slice()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-            y.as_slice()
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-        );
-        if x.len() != y.len() {
-            return Err(PyValueError::new_err("states must have the same length"));
-        }
-        let v = mandacaru_algebra::amplitude::inner(x, y);
-        Ok((v.re, v.im))
-    } else {
-        Err(mismatch())
-    }
-}
-
-#[pyclass(name = "PauliOperator", module = "mandacaru._native", frozen)]
-pub struct PyOperator {
-    pub context: Context,
-    pub inner: Operator,
-}
-#[pymethods]
-impl PyOperator {
-    #[pyo3(signature=(state,evaluation_qubits,window,*,keep_amplitudes=true,precision="float64"))]
-    fn qpe<'py>(
-        &self,
-        py: Python<'py>,
-        state: &Bound<'py, PyAny>,
-        evaluation_qubits: usize,
-        window: [f64; 2],
-        keep_amplitudes: bool,
-        precision: &str,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        super::advanced::qpe(
-            py,
-            self,
-            state,
-            evaluation_qubits,
-            window,
-            keep_amplitudes,
-            parse_precision(precision)?,
-        )
-    }
-    /// `(lo, hi)`: `window`, or the Gershgorin bound widened by `1 + 2/2^t` (`dynamics::qpe_window`).
-    #[pyo3(signature=(evaluation_qubits, window=None))]
-    fn qpe_window(
-        &self,
-        evaluation_qubits: usize,
-        window: Option<[f64; 2]>,
-    ) -> PyResult<(f64, f64)> {
-        let [lo, hi] =
-            mandacaru_quantum::dynamics::qpe_window(&self.inner, evaluation_qubits, window)
-                .map_err(error)?;
-        Ok((lo, hi))
-    }
-    #[getter]
-    fn num_qubits(&self) -> usize {
-        self.inner.n
-    }
-    #[getter]
-    fn terms(&self) -> Vec<(String, f64, f64)> {
-        self.inner
-            .labels()
-            .into_iter()
-            .map(|(l, c)| (l, c.re, c.im))
-            .collect()
-    }
-    fn dagger(&self, py: Python<'_>) -> PyResult<Self> {
-        let inner = py
-            .detach(|| self.inner.dagger(&self.context))
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    #[pyo3(signature=(other,real=1.0,imaginary=0.0))]
-    fn add(&self, py: Python<'_>, other: &Self, real: f64, imaginary: f64) -> PyResult<Self> {
-        let inner = py
-            .detach(|| {
-                self.inner
-                    .add(&self.context, &other.inner, C64::new(real, imaginary))
-            })
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    fn compose(&self, py: Python<'_>, other: &Self) -> PyResult<Self> {
-        let inner = py
-            .detach(|| self.inner.compose(&self.context, &other.inner))
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    fn commutator(&self, py: Python<'_>, other: &Self) -> PyResult<Self> {
-        let inner = py
-            .detach(|| self.inner.commutator(&self.context, &other.inner))
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    fn map_to(&self, py: Python<'_>, mapping: &str, num_particles: [usize; 2]) -> PyResult<Self> {
-        let inner = py
-            .detach(|| {
-                Encoding::new(mapping, self.inner.n, num_particles)?
-                    .map_operator(&self.context, &self.inner)
-            })
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    /// `(A + A^dagger) / 2`: the real parts of the coefficients.
-    fn hermitian_part(&self, py: Python<'_>) -> PyResult<Self> {
-        let inner = py
-            .detach(|| self.inner.hermitian_part(&self.context))
-            .map_err(error)?;
-        Ok(Self {
-            context: self.context.clone(),
-            inner,
-        })
-    }
-    /// The matrix on the whole register as a compressed-row sparse matrix.
-    fn sparse_matrix(&self, py: Python<'_>) -> PyResult<crate::sparse::PyCSRMatrix> {
-        let (d, csr) = py
-            .detach(|| {
-                let basis = Basis::register(&self.context, self.inner.n)?;
-                let csr = self.inner.csr(&self.context, &basis)?;
-                Ok::<_, mandacaru_math::Error>((basis.len(), csr))
-            })
-            .map_err(error)?;
-        let nnz = csr.nnz;
-        Ok(crate::sparse::PyCSRMatrix {
-            inner: mandacaru_math::csr::ComplexCsr {
-                rows: d,
-                cols: d,
-                offsets: csr.offsets.as_slice().to_vec(),
-                columns: csr.columns.as_slice()[..nnz].to_vec(),
-                values: csr.values.as_slice()[..nnz].to_vec(),
-            },
-        })
-    }
-    fn matrix<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, C64>> {
-        let (d, out) = py
-            .detach(|| {
-                let basis = Basis::register(&self.context, self.inner.n)?;
-                let out = self.inner.dense(&self.context, &basis)?;
-                Ok::<_, mandacaru_math::Error>((basis.len(), out))
-            })
-            .map_err(error)?;
-        array(py, &[d, d], out.as_slice().to_vec())
-    }
-    fn apply<'py>(
-        &self,
-        py: Python<'py>,
-        state: PyReadonlyArray1<'py, C64>,
-    ) -> PyResult<Array<'py, C64>> {
-        let (input, _memory) = copy(&self.context, &state)?;
-        let out = py
-            .detach(|| {
-                let basis = Basis::register(&self.context, self.inner.n)?;
-                self.inner.apply(&self.context, &basis, &input)
-            })
-            .map_err(error)?;
-        array(py, &[input.len()], out.as_slice().to_vec())
-    }
-}
-
-/// Most energy evaluations the named optimizer can request, or `None` when
-/// an objective call is not one energy evaluation (the gradient methods).
-#[pyfunction]
-#[pyo3(signature=(method,max_iterations,max_evaluations,track_best=true))]
-pub fn optimizer_evaluation_bound(
-    method: &str,
-    max_iterations: usize,
-    max_evaluations: usize,
-    track_best: bool,
-) -> PyResult<Option<usize>> {
-    Ok(optimizer::Options {
-        method: optimizer::Method::parse(method).map_err(error)?,
-        max_iterations,
-        max_evaluations,
-        track_best,
-        ..Default::default()
-    }
-    .evaluation_bound())
-}
+mod helpers;
+mod operator;
+use helpers::solution_dict;
+pub use helpers::{
+    fermion, fermion_integral_terms, fermion_spatial_terms, operator, FermionTerms,
+    PyRdmMeasurement,
+};
+pub use operator::{optimizer_evaluation_bound, PyOperator};
 
 #[pyclass(name = "QuantumProblem", module = "mandacaru._native", frozen)]
 pub struct PyQuantumProblem {
     pub inner: QuantumProblem,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_search_options(
-    max_steps: usize,
-    transfer_steps: Option<usize>,
-    max_length: usize,
-    move_weights: [f64; 3],
-    temperatures: [f64; 2],
-    length_penalty: f64,
-    proposal_temperature: f64,
-    proposal: &str,
-    warm_start: bool,
-    replace_start: &str,
-    screen_insertions: usize,
-    record: bool,
-    seed: u64,
-    optimizer: &str,
-    max_iterations: usize,
-    max_evaluations: usize,
-    tolerance: Option<f64>,
-    track_best: bool,
-    replicas: usize,
-    replica_spacing: f64,
-    carry_hessian: bool,
-    memoize_warm: bool,
-    early_reject: bool,
-    strip_zero_operators: bool,
-    seeded_temperatures: Option<[f64; 2]>,
-    sparse_kernels: bool,
-    screen_hamiltonian_terms: Option<usize>,
-) -> PyResult<mandacaru_quantum::search::vasqa::SearchOptions> {
-    if !["gradient", "uniform"].contains(&proposal) || !["zero", "inherit"].contains(&replace_start)
-    {
-        return Err(PyValueError::new_err(
-            "search proposals are gradient or uniform; replacement starts are zero or inherit",
-        ));
-    }
-    Ok(mandacaru_quantum::search::vasqa::SearchOptions {
-        max_steps,
-        transfer_steps,
-        max_length,
-        move_weights,
-        temperatures,
-        length_penalty,
-        proposal_temperature,
-        uniform: proposal == "uniform",
-        warm_start,
-        replace_inherit: replace_start == "inherit",
-        screen_insertions,
-        record,
-        seed,
-        optimizer: optimizer::Options {
-            method: optimizer::Method::parse(optimizer).map_err(error)?,
-            max_iterations,
-            max_evaluations,
-            tolerance,
-            seed,
-            track_best,
-            ..Default::default()
-        },
-        replicas,
-        replica_spacing,
-        carry_hessian,
-        memoize_warm,
-        sparse_kernels,
-        early_reject,
-        strip_zero_operators,
-        seeded_temperatures,
-        screen_hamiltonian_terms,
-        record_curvatures: false,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_details_json(
-    acceptance: [(usize, usize); 3],
-    optimal_cost: f64,
-    best_energy: f64,
-    best_energy_indices: &[usize],
-    best_energy_parameters: &[f64],
-    final_energy: f64,
-    final_indices: &[usize],
-    final_parameters: &[f64],
-    num_architectures: usize,
-    num_screenings: usize,
-    failures: &[(usize, String)],
-    seed: u64,
-    num_importance_evaluations: usize,
-    num_gradient_evaluations: usize,
-    replicas: usize,
-    swap_acceptance: (usize, usize),
-    swaps: Vec<serde_json::Value>,
-    steps: Vec<serde_json::Value>,
-    records: Vec<serde_json::Value>,
-    checkpoint: &mandacaru_quantum::search::vasqa::SearchCheckpoint,
-) -> PyResult<String> {
-    let mut details = serde_json::json!({
-        "acceptance_by_move": acceptance,
-        "optimal_cost_ha": optimal_cost,
-        "best_energy_ha": best_energy,
-        "best_energy_indices": best_energy_indices,
-        "best_energy_parameters": best_energy_parameters,
-        "final_energy_ha": final_energy,
-        "final_indices": final_indices,
-        "final_parameters": final_parameters,
-        "num_architectures": num_architectures,
-        "num_screenings": num_screenings,
-        "optimizer_failures": failures,
-        "seed": seed,
-        "completed": true,
-        "num_importance_evaluations": num_importance_evaluations,
-        "num_gradient_evaluations": num_gradient_evaluations,
-        "search_chain": checkpoint.to_json(),
-    });
-    if replicas > 1 {
-        details["swap_acceptance"] = serde_json::json!(swap_acceptance);
-        details["swaps"] = serde_json::Value::Array(swaps);
-    }
-    details["steps"] = serde_json::Value::Array(steps);
-    details["records"] = serde_json::Value::Array(records);
-    serde_json::to_string(&details).map_err(|e| PyValueError::new_err(e.to_string()))
-}
+mod search;
 
 #[pymethods]
 impl PyQuantumProblem {
@@ -590,14 +267,9 @@ impl PyQuantumProblem {
         shots: u64,
         resume_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.inner.taper.is_some() {
-            return Err(PyValueError::new_err(
-                "architecture search builds its reference from the untapered register and cannot run on a tapered one",
-            ));
-        }
-        let options = build_search_options(
+        self.search_impl(
+            py,
             max_steps,
-            transfer_steps,
             max_length,
             move_weights,
             temperatures,
@@ -614,6 +286,10 @@ impl PyQuantumProblem {
             max_evaluations,
             tolerance,
             track_best,
+            initial_indices,
+            initial_parameters,
+            proposal_model,
+            transfer_steps,
             replicas,
             replica_spacing,
             carry_hessian,
@@ -623,89 +299,10 @@ impl PyQuantumProblem {
             seeded_temperatures,
             sparse_kernels,
             screen_hamiltonian_terms,
-        )?;
-        let resume_ckpt = resume_json
-            .map(|raw| {
-                let v: serde_json::Value =
-                    serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
-                mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
-                    &v,
-                    self.inner.pool.len(),
-                    options.max_length,
-                )
-                .map_err(error)
-            })
-            .transpose()?;
-        let mut execution_error = None;
-        let result_or_err = py.detach(|| {
-            let model = proposal_model
-                .map(|s| {
-                    mandacaru_quantum::search::learning::training::Model::from_json(
-                        &self.inner.context,
-                        s,
-                    )
-                })
-                .transpose()?;
-            let init_idx = initial_indices.unwrap_or_default();
-            let init_params = initial_parameters.unwrap_or_default();
-            if let Some(executor) = executor.as_ref() {
-                use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
-                let mut invoke = |requests: &[Request]| {
-                    call_executor(&self.inner.context, executor, requests).map_err(|error| {
-                        execution_error = Some(error);
-                        mandacaru_math::Error::Kernel("circuit execution failed".into())
-                    })
-                };
-                let mut exec = CircuitExecution::new(&mut invoke).with_shots(shots);
-                if let Some(ckpt) = resume_ckpt.as_ref() {
-                    self.inner
-                        .resume_search(&options, ckpt, model.as_ref(), Some(&mut exec))
-                } else {
-                    self.inner.search_with_execution(
-                        &options,
-                        &init_idx,
-                        &init_params,
-                        model.as_ref(),
-                        Some(&mut exec),
-                    )
-                }
-            } else if let Some(ckpt) = resume_ckpt.as_ref() {
-                self.inner
-                    .resume_search(&options, ckpt, model.as_ref(), None)
-            } else {
-                self.inner
-                    .search_with_model(&options, &init_idx, &init_params, model.as_ref())
-            }
-        });
-        if let Some(err) = execution_error {
-            return Err(err);
-        }
-        let mut result = result_or_err.map_err(error)?;
-        let details = search_details_json(
-            result.acceptance,
-            result.optimal_cost,
-            result.best_energy,
-            &result.best_energy_indices,
-            &result.best_energy_parameters,
-            result.final_energy,
-            &result.final_indices,
-            &result.final_parameters,
-            result.num_architectures,
-            result.num_screenings,
-            &result.failures,
-            seed,
-            result.num_importance_evaluations,
-            result.num_gradient_evaluations,
-            replicas,
-            result.swap_acceptance,
-            std::mem::take(&mut result.swaps),
-            std::mem::take(&mut result.steps),
-            std::mem::take(&mut result.records),
-            &result.checkpoint,
-        )?;
-        let out = solution_dict(py, result.solution)?;
-        out.set_item("search_json", details)?;
-        Ok(out)
+            executor,
+            shots,
+            resume_json,
+        )
     }
     #[pyo3(signature=(weights,*,max_steps=200,max_length=20,move_weights=[1.0;3],temperatures=[0.003674932217565499,0.00003674932217565499],length_penalty=0.0,proposal_temperature=0.1,proposal="gradient",warm_start=true,replace_start="zero",screen_insertions=0,record=false,seed=0,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,initial_indices=None,initial_parameters=None,proposal_model=None,transfer_steps=None,replicas=1,replica_spacing=2.0,carry_hessian=false,memoize_warm=true,early_reject=false,strip_zero_operators=false,seeded_temperatures=None,sparse_kernels=true,screen_hamiltonian_terms=None,resume_json=None))]
     #[allow(clippy::too_many_arguments)]
@@ -745,14 +342,10 @@ impl PyQuantumProblem {
         screen_hamiltonian_terms: Option<usize>,
         resume_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.inner.taper.is_some() {
-            return Err(PyValueError::new_err(
-                "architecture search builds its reference from the untapered register and cannot run on a tapered one",
-            ));
-        }
-        let options = build_search_options(
+        self.search_subspace_impl(
+            py,
+            weights,
             max_steps,
-            transfer_steps,
             max_length,
             move_weights,
             temperatures,
@@ -769,6 +362,10 @@ impl PyQuantumProblem {
             max_evaluations,
             tolerance,
             track_best,
+            initial_indices,
+            initial_parameters,
+            proposal_model,
+            transfer_steps,
             replicas,
             replica_spacing,
             carry_hessian,
@@ -778,77 +375,8 @@ impl PyQuantumProblem {
             seeded_temperatures,
             sparse_kernels,
             screen_hamiltonian_terms,
-        )?;
-        let resume_ckpt = resume_json
-            .map(|raw| {
-                let v: serde_json::Value =
-                    serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
-                mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
-                    &v,
-                    self.inner.pool.len(),
-                    options.max_length,
-                )
-                .map_err(error)
-            })
-            .transpose()?;
-        let dimension = self.dimension()?;
-        let mut result = py
-            .detach(|| {
-                let model = proposal_model
-                    .map(|s| {
-                        mandacaru_quantum::search::learning::training::Model::from_json(
-                            &self.inner.context,
-                            s,
-                        )
-                    })
-                    .transpose()?;
-                if let Some(ckpt) = resume_ckpt.as_ref() {
-                    self.inner
-                        .resume_search_subspace(&options, &weights, ckpt, model.as_ref())
-                } else {
-                    self.inner.search_subspace_with_model(
-                        &options,
-                        &weights,
-                        &initial_indices.unwrap_or_default(),
-                        &initial_parameters.unwrap_or_default(),
-                        model.as_ref(),
-                    )
-                }
-            })
-            .map_err(error)?;
-        let details = search_details_json(
-            result.acceptance,
-            result.optimal_cost,
-            result.best_energy,
-            &result.best_energy_indices,
-            &result.best_energy_parameters,
-            result.final_energy,
-            &result.final_indices,
-            &result.final_parameters,
-            result.num_architectures,
-            result.num_screenings,
-            &result.failures,
-            seed,
-            result.num_importance_evaluations,
-            result.num_gradient_evaluations,
-            replicas,
-            result.swap_acceptance,
-            std::mem::take(&mut result.swaps),
-            std::mem::take(&mut result.steps),
-            std::mem::take(&mut result.records),
-            &result.checkpoint,
-        )?;
-        let out = solution_dict(py, result.solution)?;
-        out.set_item("energies_ha", result.energies)?;
-        out.set_item("ensemble_energies_ha", result.ensemble_energies)?;
-        out.set_item(
-            "states",
-            state_array(py, &[weights.len(), dimension], result.states)?,
-        )?;
-        out.set_item("weights", weights)?;
-        out.set_item("reference_indices", result.reference_indices)?;
-        out.set_item("search_json", details)?;
-        Ok(out)
+            resume_json,
+        )
     }
     #[pyo3(signature=(indices,*,pairs=3000,seed=0,product_form=true))]
     fn sample_fidelities<'py>(
@@ -1133,89 +661,24 @@ impl PyQuantumProblem {
         sparse_kernels: bool,
         reuse_evaluations: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let method = optimizer::Method::parse(optimizer).map_err(error)?;
-        if resume.is_some() && initial_parameters.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "choose initial parameters or a resume checkpoint",
-            ));
-        }
-        // The subspace methods always re-optimize every parameter and grow one operator per
-        // step (`quenching=False`, `tetris` and `prune` are refused by the calculator).
-        let options = SolveOptions {
+        self.solve_subspace_impl(
+            py,
+            weights,
             adapt,
             trotter,
-            quenching: true,
-            tetris: false,
-            prune: false,
-            checkpoint: None,
+            optimizer,
+            max_iterations,
+            max_evaluations,
+            tolerance,
+            track_best,
             max_growth,
             gradient_tolerance,
             energy_tolerance,
+            initial_parameters,
+            resume,
             sparse_kernels,
             reuse_evaluations,
-            optimizer: optimizer::Options {
-                method,
-                max_iterations,
-                max_evaluations,
-                tolerance,
-                seed: 0,
-                track_best,
-                ..Default::default()
-            },
-            hessian: None,
-            continuation: false,
-            ..Default::default()
-        };
-        let dimension = self.dimension()?;
-        let result = py
-            .detach(|| match resume {
-                Some(snapshot) => snapshot
-                    .inner
-                    .resume_subspace(&self.inner, &options, &weights),
-                None => {
-                    self.inner
-                        .solve_subspace(&options, &weights, initial_parameters.as_deref())
-                }
-            })
-            .map_err(error)?;
-        let out = PyDict::new(py);
-        out.set_item("energies_ha", result.energies)?;
-        out.set_item(
-            "parameters",
-            array(py, &[result.parameters.len()], result.parameters)?,
-        )?;
-        out.set_item(
-            "states",
-            state_array(py, &[weights.len(), dimension], result.states)?,
-        )?;
-        out.set_item("weights", weights)?;
-        out.set_item("reference_ha", result.reference)?;
-        out.set_item(
-            "operators",
-            result
-                .indices
-                .iter()
-                .map(|&i| self.inner.pool[i].label.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        let operators = result.indices.len();
-        out.set_item("indices", result.indices)?;
-        out.set_item(
-            "hessian",
-            match result.hessian {
-                Some(h) => Some(array(py, &[operators, operators], h)?),
-                None => None,
-            },
-        )?;
-        out.set_item("notes", result.notes)?;
-        out.set_item("reference_indices", result.reference_indices)?;
-        out.set_item("history_ha", result.history)?;
-        out.set_item("optimizer_failures", result.optimizer_failures)?;
-        out.set_item("success", result.success)?;
-        out.set_item("message", result.message)?;
-        out.set_item("final_max_gradient", result.final_gradient)?;
-        out.set_item("elapsed_seconds", result.elapsed_seconds)?;
-        Ok(out)
+        )
     }
     /// Filter the operator pool to Bloch crystal-momentum conserving excitations modulo `mesh`.
     fn with_momentum(
@@ -1357,16 +820,14 @@ impl PyQuantumProblem {
         self.inner.encoding.mapping.clone()
     }
     #[getter]
-    #[allow(clippy::type_complexity)]
-    fn momentum(&self) -> Option<([usize; 3], Vec<[i64; 3]>)> {
+    fn momentum(&self) -> Option<MomentumTuple> {
         self.inner
             .momentum
             .as_ref()
             .map(|m| (m.mesh, m.orbital_k.clone()))
     }
     #[getter]
-    #[allow(clippy::type_complexity)]
-    fn point_symmetry(&self) -> Option<(Vec<String>, Vec<Vec<(f64, f64)>>)> {
+    fn point_symmetry(&self) -> Option<PointSymmetryTuple> {
         self.inner.point_symmetry.as_ref().map(|s| {
             (
                 s.labels.clone(),
@@ -1534,83 +995,7 @@ impl PyQuantumProblem {
         executor: Py<PyAny>,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
-        let mut execution_error = None;
-        let mut options = mandacaru_quantum::lagrangian::Options::default();
-        if let Some(floor) = gradient_floor {
-            options.floor = floor;
-        }
-        // The executor's shots per basis (0 for an exact device): read, never assumed, so an
-        // executor without them refuses instead of measuring an exact-device Hessian.
-        let shots: u64 = executor.bind(py).getattr("shots")?.extract()?;
-        let (measured, solved) = py
-            .detach(|| {
-                let mut invoke = |requests: &[Request]| {
-                    call_executor(&self.inner.context, &executor, requests).map_err(|error| {
-                        execution_error = Some(error);
-                        mandacaru_math::Error::Kernel("circuit execution failed".into())
-                    })
-                };
-                let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
-                let measured =
-                    execution.gradient_and_hessian(&self.inner, &indices, &parameters)?;
-                let solved = mandacaru_quantum::lagrangian::measured_z(
-                    &measured.gradient,
-                    &measured.hessian,
-                    &measured.energies,
-                    &options,
-                )?;
-                Ok((measured, solved))
-            })
-            .map_err(|e| execution_error.take().unwrap_or_else(|| error(e)))?;
-        let out = PyDict::new(py);
-        let n = measured.gradient.len();
-        out.set_item("energy", measured.energy)?;
-        out.set_item("gradient", array(py, &[n], measured.gradient.clone())?)?;
-        out.set_item(
-            "hessian",
-            array(
-                py,
-                &[n, n],
-                measured.hessian.transpose().iter().copied().collect(),
-            )?,
-        )?;
-        out.set_item("rotations", measured.rotations)?;
-        out.set_item("energy_evaluations", measured.energy_evaluations)?;
-        out.set_item("circuits", measured.circuits)?;
-        out.set_item(
-            "hessian_error_unavailable",
-            measured.error_unavailable.clone(),
-        )?;
-        out.set_item("gradient_norm", solved.gradient_norm)?;
-        match solved.solution {
-            None => out.set_item("z", py.None())?,
-            Some(solution) => {
-                out.set_item("z", array(py, &[n], solution.x.clone())?)?;
-                out.set_item("z_vector_norm", solved.z_norm)?;
-                out.set_item("hessian_cutoff", solution.cutoff)?;
-                out.set_item("hessian_lowest_curvature", solution.eigenvalues[0])?;
-                out.set_item("hessian_highest_curvature", solution.eigenvalues[n - 1])?;
-                out.set_item("z_vector_dropped", solution.dropped)?;
-                out.set_item("z_vector_dropped_gradient_norm", solution.dropped_rhs)?;
-                out.set_item(
-                    "hessian_lowest_curvature_error",
-                    solved.lowest_curvature_error,
-                )?;
-                out.set_item(
-                    "hessian_curvature_significance",
-                    solved.curvature_significance,
-                )?;
-                match &solved.z_covariance {
-                    None => out.set_item("z_covariance", py.None())?,
-                    Some(cov) => out.set_item(
-                        "z_covariance",
-                        array(py, &[n, n], cov.transpose().iter().copied().collect())?,
-                    )?,
-                }
-            }
-        }
-        Ok(out)
+        self.device_hessian_impl(py, indices, parameters, executor, gradient_floor)
     }
     /// The `2 R` shifted circuits `(labels, angles, parameter, coefficient)` whose energies give
     /// `z . g = sum z_parameter coefficient E`.
@@ -1741,23 +1126,8 @@ impl PyQuantumProblem {
         checkpoint_path: Option<String>,
         checkpoint_every: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let method = optimizer::Method::parse(optimizer).map_err(error)?;
-        if checkpoint_path.is_some() != (checkpoint_every > 0) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "a mid-run checkpoint needs both a path and a positive cadence",
-            ));
-        }
-        let checkpoint = checkpoint_path
-            .map(|path| {
-                mandacaru_core::persistence::checkpointing(
-                    path,
-                    checkpoint_every,
-                    if adapt { "adapt-vqe" } else { "vqe" },
-                )
-            })
-            .transpose()
-            .map_err(error)?;
-        let options = GroundSolve {
+        self.solve_impl(
+            py,
             adapt,
             trotter,
             quenching,
@@ -1766,367 +1136,21 @@ impl PyQuantumProblem {
             max_growth,
             gradient_tolerance,
             energy_tolerance,
-            optimizer: method,
             max_iterations,
             max_evaluations,
             tolerance,
             track_best,
-        }
-        .options(
-            initial_hessian.map(|h| h.as_array().iter().copied().collect()),
-            checkpoint,
-        );
-        if resume.is_some() && (initial_parameters.is_some() || initial_indices.is_some()) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "choose initial parameters or a resume checkpoint",
-            ));
-        }
-        if executor.is_some() && initial_indices.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "transferred sequences currently require local native execution",
-            ));
-        }
-        let mut callback_error = None;
-        let mut execution_error = None;
-        let mut energy_errors: Option<(Option<f64>, Vec<Option<f64>>)> = None;
-        let mut energy_error_reason: Option<String> = None;
-        // Shots per basis of the executor's device (0 for an exact one), for the energy errors.
-        let shots: u64 = match executor.as_ref() {
-            Some(executor) => executor
-                .bind(py)
-                .getattr("shots")
-                .and_then(|s| s.extract())
-                .unwrap_or(0),
-            None => 0,
-        };
-        if executor.is_some() && (resume.is_some() || (!adapt && !trotter)) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "circuit execution requires a product ansatz and a fresh solve",
-            ));
-        }
-        let result = py
-            .detach(|| {
-                let mut observer = |indices: &[usize], parameters: &[f64], energy: f64| {
-                    Python::attach(|py| {
-                        let invoke = || -> PyResult<()> {
-                            let info = PyDict::new(py);
-                            info.set_item("indices", indices.to_vec())?;
-                            info.set_item("parameters", parameters.to_vec())?;
-                            info.set_item("energy_ha", energy)?;
-                            info.set_item("num_operators", indices.len())?;
-                            if let Some(callback) = callback.as_ref() {
-                                callback.bind(py).call1((info,))?;
-                            }
-                            Ok(())
-                        };
-                        invoke().map_err(|error| {
-                            callback_error = Some(error);
-                            mandacaru_math::Error::Kernel("growth observer failed".into())
-                        })
-                    })
-                };
-                if let Some(executor) = executor.as_ref() {
-                    use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
-                    let mut invoke = |requests: &[Request]| {
-                        call_executor(&self.inner.context, executor, requests).map_err(|error| {
-                            execution_error = Some(error);
-                            mandacaru_math::Error::Kernel("circuit execution failed".into())
-                        })
-                    };
-                    let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
-                    let solved = self.inner.solve_executed(
-                        &options,
-                        initial_parameters.as_deref(),
-                        if callback.is_some() {
-                            Some(&mut observer)
-                        } else {
-                            None
-                        },
-                        &mut execution,
-                    );
-                    if let Ok(result) = &solved {
-                        energy_error_reason = execution.energy_error_reason().map(str::to_owned);
-                        energy_errors = Some((
-                            execution.energy_error(result.energy),
-                            result
-                                .iterations
-                                .iter()
-                                .map(|it| execution.energy_error(it.energy))
-                                .collect::<Vec<_>>(),
-                        ));
-                    }
-                    return solved;
-                }
-                if callback.is_some() {
-                    return if let Some(resume) = resume {
-                        resume
-                            .inner
-                            .resume_observed(&self.inner, &options, Some(&mut observer))
-                    } else {
-                        self.inner.solve_observed(
-                            &options,
-                            initial_parameters.as_deref(),
-                            initial_indices.as_deref(),
-                            &mut observer,
-                        )
-                    };
-                }
-                if let Some(resume) = resume {
-                    resume.inner.resume(&self.inner, &options)
-                } else {
-                    self.inner.solve_sequence(
-                        &options,
-                        initial_parameters.as_deref(),
-                        initial_indices.as_deref(),
-                    )
-                }
-            })
-            .map_err(|e| {
-                callback_error
-                    .or(execution_error)
-                    .unwrap_or_else(|| error(e))
-            })?;
-        let out = solution_dict(py, result)?;
-        // A sampled run's standard errors (Hartree): of the final energy and of each iteration's.
-        if let Some((energy, iterations)) = energy_errors {
-            out.set_item("energy_error_ha", energy)?;
-            out.set_item("iteration_energy_errors_ha", iterations)?;
-            out.set_item("energy_error_reason", energy_error_reason)?;
-        }
-        Ok(out)
+            initial_parameters,
+            initial_indices,
+            initial_hessian,
+            optimizer,
+            resume,
+            callback,
+            executor,
+            checkpoint_path,
+            checkpoint_every,
+        )
     }
-}
-
-fn solution_dict<'py>(
-    py: Python<'py>,
-    result: mandacaru_quantum::SolveResult,
-) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("energy_ha", result.energy)?;
-    out.set_item("reference_ha", result.reference)?;
-    out.set_item(
-        "parameters",
-        array(py, &[result.parameters.len()], result.parameters)?,
-    )?;
-    // A register-free (shot-based) result carries no state vector, so the key is absent.
-    let length = result.state.len();
-    if length > 0 {
-        out.set_item("state", state_array(py, &[length], result.state)?)?;
-    }
-    out.set_item("success", result.success)?;
-    out.set_item("message", result.message)?;
-    out.set_item("budget_stopped", result.budget_stopped)?;
-    out.set_item("pruned", result.pruned.clone())?;
-    out.set_item("operators", result.labels)?;
-    let operators = result.indices.len();
-    out.set_item("indices", result.indices)?;
-    // The final ansatz's Hessian approximation, `(n, n)`, for the next growth, resume or handover.
-    out.set_item(
-        "hessian",
-        match result.hessian {
-            Some(h) => Some(array(py, &[operators, operators], h)?),
-            None => None,
-        },
-    )?;
-    out.set_item("notes", result.notes)?;
-    out.set_item("history_ha", result.history)?;
-    out.set_item("optimizer_steps", result.optimizer_steps)?;
-    out.set_item("final_max_gradient", result.final_gradient)?;
-    out.set_item("elapsed_seconds", result.elapsed_seconds)?;
-    if let Some(seed) = result.seed {
-        let details = PyDict::new(py);
-        details.set_item("kept", seed.kept)?;
-        details.set_item("energy_ha", seed.energy)?;
-        details.set_item("success", seed.success)?;
-        details.set_item("message", seed.message)?;
-        details.set_item("num_evaluations", seed.evaluations)?;
-        details.set_item("optimizer_steps", seed.steps)?;
-        details.set_item("warm_hessian", seed.warm)?;
-        out.set_item("seed_relaxation", details)?;
-    }
-    let iterations: Vec<_> = result
-        .iterations
-        .into_iter()
-        .map(|it| {
-            (
-                it.pool_index,
-                it.energy,
-                it.max_gradient,
-                it.optimizer_steps,
-                it.num_evaluations,
-                it.success,
-                it.message,
-                it.num_parameters,
-            )
-        })
-        .collect();
-    out.set_item("iterations", iterations)?;
-    Ok(out)
-}
-
-pub fn operator(
-    context: &Context,
-    n: usize,
-    terms: Vec<(String, f64, f64)>,
-) -> PyResult<PyOperator> {
-    let terms: Vec<_> = terms
-        .into_iter()
-        .map(|(s, re, im)| (s, C64::new(re, im)))
-        .collect();
-    Ok(PyOperator {
-        context: context.clone(),
-        inner: Operator::new(context, n, &terms).map_err(error)?,
-    })
-}
-pub type FermionTerms = Vec<(Vec<(usize, bool)>, f64, f64)>;
-/// A fermionic operator mapped to qubits. `particles` fixes the spin-blocked sector (required by
-/// `parity_reduced`); without it any mode count is taken and the reduced mapping is refused.
-pub fn fermion(
-    context: &Context,
-    modes: usize,
-    particles: Option<[usize; 2]>,
-    mapping: &str,
-    terms: FermionTerms,
-) -> PyResult<PyOperator> {
-    let encoding = match particles {
-        Some(particles) => Encoding::new(mapping, modes, particles),
-        None => Encoding::plain(mapping, modes),
-    }
-    .map_err(error)?;
-    let terms: Vec<_> = terms
-        .into_iter()
-        .map(|(ladders, re, im)| (ladders, C64::new(re, im)))
-        .collect();
-    Ok(PyOperator {
-        context: context.clone(),
-        inner: encoding.map_fermion(context, &terms).map_err(error)?,
-    })
-}
-/// A real or complex array as complex values, with its shape; the reservation keeps the copy
-/// charged to the budget.
-fn complex_values(
-    context: &Context,
-    values: &Bound<'_, PyAny>,
-) -> PyResult<(Vec<usize>, Vec<C64>, Reservation)> {
-    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'_, C64>>() {
-        let (data, reservation) = copy(context, &array)?;
-        return Ok((array.shape().to_vec(), data, reservation));
-    }
-    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'_, f64>>() {
-        let (data, reservation) = copy(context, &array)?;
-        let data = data.into_iter().map(|v| C64::new(v, 0.)).collect();
-        return Ok((array.shape().to_vec(), data, reservation));
-    }
-    Err(PyTypeError::new_err(
-        "integrals must be float64 or complex128 arrays",
-    ))
-}
-fn fermion_term_list(terms: Vec<mandacaru_quantum::fermion_terms::FermionTerm>) -> FermionTerms {
-    terms
-        .into_iter()
-        .map(|(ladders, c)| (ladders, c.re, c.im))
-        .collect()
-}
-/// The terms of `H = sum h_pq a+_p a_q + 1/2 sum <pq|rs> a+_p a+_q a_s a_r` from spin-orbital
-/// integrals, entries at or below `tol` skipped.
-pub fn fermion_integral_terms(
-    py: Python<'_>,
-    context: &Context,
-    one: &Bound<'_, PyAny>,
-    two: Option<&Bound<'_, PyAny>>,
-    tol: f64,
-) -> PyResult<FermionTerms> {
-    let (shape, one, _one) = complex_values(context, one)?;
-    if shape.len() != 2 || shape[0] != shape[1] {
-        return Err(PyValueError::new_err(format!(
-            "one-body integrals must be square, got {shape:?}"
-        )));
-    }
-    let n = shape[0];
-    let two = two.map(|g| complex_values(context, g)).transpose()?;
-    if let Some((shape, _, _)) = &two {
-        if shape != &[n; 4] {
-            return Err(PyValueError::new_err(format!(
-                "two-body integrals must be ({n}, {n}, {n}, {n}), got {shape:?}"
-            )));
-        }
-    }
-    let terms = py
-        .detach(|| {
-            mandacaru_quantum::fermion_terms::from_spin_orbital(
-                context,
-                n,
-                &one,
-                two.as_ref().map(|(_, g, _)| g.as_slice()),
-                tol,
-            )
-        })
-        .map_err(error)?;
-    Ok(fermion_term_list(terms))
-}
-/// The terms of spatial integrals over `M` orbitals in the spin-orbital order `P = p + sigma M`,
-/// the `(2M)^4` tensor never formed; `(2, M, M)` and `(2, 2, M, M, M, M)` are spin-resolved.
-pub fn fermion_spatial_terms(
-    py: Python<'_>,
-    context: &Context,
-    one: &Bound<'_, PyAny>,
-    two: Option<&Bound<'_, PyAny>>,
-    spin: Option<&Bound<'_, PyAny>>,
-    tol: f64,
-) -> PyResult<(usize, FermionTerms)> {
-    let (shape, one, _one) = complex_values(context, one)?;
-    let resolved = shape.len() == 3;
-    if resolved && shape[0] != 2 {
-        return Err(PyValueError::new_err(format!(
-            "spin-resolved one-body integrals are (2, M, M), got {shape:?}"
-        )));
-    }
-    if !(shape.len() == 2 || resolved) || shape[shape.len() - 1] != shape[shape.len() - 2] {
-        return Err(PyValueError::new_err(format!(
-            "one-body integrals are (M, M) or (2, M, M), got {shape:?}"
-        )));
-    }
-    let m = shape[shape.len() - 1];
-    let n = 2 * m;
-    let spin = spin.map(|h| complex_values(context, h)).transpose()?;
-    if let Some((shape, _, _)) = &spin {
-        if shape != &[n, n] {
-            return Err(PyValueError::new_err(format!(
-                "h_spin must be ({n}, {n}) for {m} spatial orbitals, got {shape:?}"
-            )));
-        }
-    }
-    let two = two.map(|g| complex_values(context, g)).transpose()?;
-    if let Some((shape, _, _)) = &two {
-        let expected: Vec<usize> = if resolved {
-            vec![2, 2, m, m, m, m]
-        } else {
-            vec![m; 4]
-        };
-        if shape != &expected {
-            return Err(PyValueError::new_err(if resolved {
-                format!(
-                    "spin-resolved two-body integrals are (2, 2, {m}, {m}, {m}, {m}), got {shape:?}"
-                )
-            } else {
-                format!("two-body integrals are ({m}, {m}, {m}, {m}), got {shape:?}")
-            }));
-        }
-    }
-    let terms = py
-        .detach(|| {
-            mandacaru_quantum::fermion_terms::from_spatial(
-                context,
-                m,
-                resolved,
-                &one,
-                spin.as_ref().map(|(_, h, _)| h.as_slice()),
-                two.as_ref().map(|(_, g, _)| g.as_slice()),
-                tol,
-            )
-        })
-        .map_err(error)?;
-    Ok((n, fermion_term_list(terms)))
 }
 
 impl PyQuantumProblem {
@@ -2150,75 +1174,6 @@ impl PyQuantumProblem {
             out.as_mut_slice()[row * n..(row + 1) * n].copy_from_slice(expanded.as_slice());
         }
         Ok(A::wrap(out))
-    }
-}
-/// The Pauli strings of the spatial RDMs and their assembly (`quantum::rdm_measurement`).
-#[pyclass(name = "RdmMeasurement", module = "mandacaru._native", frozen)]
-pub struct PyRdmMeasurement {
-    context: mandacaru_math::Context,
-    inner: mandacaru_quantum::rdm_measurement::RdmMeasurement,
-}
-#[pymethods]
-impl PyRdmMeasurement {
-    #[getter]
-    fn n_spatial_orbitals(&self) -> usize {
-        self.inner.m
-    }
-    #[getter]
-    fn observables(&self) -> Vec<String> {
-        self.inner.observables()
-    }
-    #[getter]
-    fn bases(&self) -> usize {
-        self.inner.bases()
-    }
-    /// The number of values `assemble` takes (the strings, then the covariance products).
-    #[getter]
-    fn measured(&self) -> usize {
-        self.inner.measured()
-    }
-    /// One `(rotations, observables)` per measurement basis (`RdmMeasurement::requests`).
-    #[allow(clippy::type_complexity)]
-    fn requests(&self, py: Python<'_>) -> Vec<(Vec<(String, f64)>, Vec<(String, u32)>)> {
-        py.detach(|| self.inner.requests())
-    }
-    /// `(one, two, one_error, two_error)`: real `(m, m)` and `(m, m, m, m)` arrays, the errors
-    /// `None` without `errors`.
-    #[pyo3(signature=(values, errors=None, shots=None))]
-    #[allow(clippy::type_complexity)]
-    fn assemble<'py>(
-        &self,
-        py: Python<'py>,
-        values: Vec<f64>,
-        errors: Option<Vec<f64>>,
-        shots: Option<u64>,
-    ) -> PyResult<(
-        Array<'py, f64>,
-        Array<'py, f64>,
-        Option<Array<'py, f64>>,
-        Option<Array<'py, f64>>,
-    )> {
-        let (rdms, spread) = py
-            .detach(|| {
-                self.inner
-                    .assemble(&self.context, &values, errors.as_deref(), shots)
-            })
-            .map_err(error)?;
-        let m = rdms.m;
-        let real = |v: &[mandacaru_math::C64]| v.iter().map(|c| c.re).collect::<Vec<_>>();
-        let (one_error, two_error) = match spread {
-            Some((a, b)) => (
-                Some(array(py, &[m, m], a)?),
-                Some(array(py, &[m, m, m, m], b)?),
-            ),
-            None => (None, None),
-        };
-        Ok((
-            array(py, &[m, m], real(rdms.one.as_slice()))?,
-            array(py, &[m, m, m, m], real(rdms.two.as_slice()))?,
-            one_error,
-            two_error,
-        ))
     }
 }
 impl PyQuantumProblem {

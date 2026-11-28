@@ -423,8 +423,7 @@ impl QuantumProblem {
             exponential(
                 ctx,
                 basis,
-                &[*g],
-                &[angle],
+                (&[*g], &[angle]),
                 rows.as_mut_slice(),
                 2,
                 &[None],
@@ -461,8 +460,7 @@ impl QuantumProblem {
             exponential(
                 ctx,
                 basis,
-                &[*g],
-                &[angle],
+                (&[*g], &[angle]),
                 row.as_mut_slice(),
                 1,
                 &[],
@@ -486,8 +484,7 @@ impl QuantumProblem {
                 exponential(
                     ctx,
                     basis,
-                    &[product.ops[k]],
-                    &[-product.angles[k]],
+                    (&[product.ops[k]], &[-product.angles[k]]),
                     lambda.as_mut_slice(),
                     1,
                     &[],
@@ -509,8 +506,7 @@ impl QuantumProblem {
                 exponential(
                     ctx,
                     basis,
-                    &[product.ops[k]],
-                    &[product.angles[k]],
+                    (&[product.ops[k]], &[product.angles[k]]),
                     row.as_mut_slice(),
                     1,
                     &[],

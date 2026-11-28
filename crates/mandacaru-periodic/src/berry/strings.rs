@@ -108,7 +108,7 @@ pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result
                 }
                 let links = links_of[(i * size[t1] + j) * channels + s]
                     .take()
-                    .expect("every string's links are formed once");
+                    .ok_or_else(|| invalid("missing Berry string links"))?;
                 let (phase, smallest) = links::string_phase(&links, LINK_TOLERANCE)?;
                 let centers = links::wannier_centers(&links, LINK_TOLERANCE)?;
                 out.minimum = out.minimum.min(smallest);

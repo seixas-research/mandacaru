@@ -529,46 +529,59 @@ impl<'a> SetupDerivatives<'a> {
         if fields.weights.len() != self.mesh.len() {
             return Err(invalid("crystal gradient: one reciprocal weight per node"));
         }
-        if fields.hats.get().is_none() {
-            let value = hat_overlaps(
-                self.ctx,
-                self.inputs.grid,
-                self.inputs.shapes,
-                &self.inputs.sites,
-                &fields.weights,
-            )?;
-            let _ = fields.hats.set(value);
+        if let Some(v) = fields.hats.get() {
+            return Ok(v);
         }
-        Ok(fields.hats.get().expect("set above"))
+        let value = hat_overlaps(
+            self.ctx,
+            self.inputs.grid,
+            self.inputs.shapes,
+            &self.inputs.sites,
+            &fields.weights,
+        )?;
+        let _ = fields.hats.set(value);
+        fields
+            .hats
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid("crystal gradient: hats cache uninitialized"))
     }
 
     fn ions<'f>(&self, fields: &'f Fields) -> Result<&'f [[C64; 3]]> {
         if fields.weights.len() != self.mesh.len() {
             return Err(invalid("crystal gradient: one reciprocal weight per node"));
         }
-        if fields.ions.get().is_none() {
-            let value = ion_overlaps(
-                self.ctx,
-                self.inputs.grid,
-                &self.inputs.sites,
-                &fields.weights,
-            )?;
-            let _ = fields.ions.set(value);
+        if let Some(v) = fields.ions.get() {
+            return Ok(v);
         }
-        Ok(fields.ions.get().expect("set above"))
+        let value = ion_overlaps(
+            self.ctx,
+            self.inputs.grid,
+            &self.inputs.sites,
+            &fields.weights,
+        )?;
+        let _ = fields.ions.set(value);
+        fields
+            .ions
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid("crystal gradient: ions cache uninitialized"))
     }
 
     fn dense_gradients(&self) -> Result<&DenseGradients> {
-        if self.dense.get().is_none() {
-            let value = dense_gradients(
-                self.ctx,
-                self.inputs.shapes,
-                &self.inputs.sites,
-                self.inputs.dense_cutoff,
-            )?;
-            let _ = self.dense.set(value);
+        if let Some(v) = self.dense.get() {
+            return Ok(v);
         }
-        Ok(self.dense.get().expect("set above"))
+        let value = dense_gradients(
+            self.ctx,
+            self.inputs.shapes,
+            &self.inputs.sites,
+            self.inputs.dense_cutoff,
+        )?;
+        let _ = self.dense.set(value);
+        self.dense
+            .get()
+            .ok_or_else(|| invalid("crystal gradient: dense cache uninitialized"))
     }
 }
 
@@ -799,15 +812,19 @@ impl Derivatives for SetupDerivatives<'_> {
         }
         let channels = self.inputs.sites.channels.len();
         let item = self.dense_gradients()?.get(atom, axis);
-        if self.linear.get().is_none() {
+        let linear = if let Some(v) = self.linear.get() {
+            v
+        } else {
             let value = short_range_ion_compensation_gradient(
                 self.ctx,
                 &self.inputs.sites,
                 self.inputs.potentials,
             )?;
             let _ = self.linear.set(value);
-        }
-        let linear = self.linear.get().expect("set above");
+            self.linear
+                .get()
+                .ok_or_else(|| invalid("crystal gradient: linear cache uninitialized"))?
+        };
         Ok(Dense {
             u: Matrix::from_row_slice(channels, channels, &item.u),
             uion: item.u_ion.clone(),
@@ -816,13 +833,16 @@ impl Derivatives for SetupDerivatives<'_> {
     }
     fn constant(&self, atom: usize, axis: usize) -> Result<f64> {
         let axis = axis_of(axis)?;
-        if self.constants.get().is_none() {
+        let constants = if let Some(v) = self.constants.get() {
+            v
+        } else {
             let value = ion_constants_gradient(&self.inputs.sites)?;
             let _ = self.constants.set(value);
-        }
-        self.constants
-            .get()
-            .expect("set above")
+            self.constants
+                .get()
+                .ok_or_else(|| invalid("crystal gradient: constants cache uninitialized"))?
+        };
+        constants
             .get(atom)
             .map(|d| d[axis])
             .ok_or_else(|| invalid("crystal gradient: atom out of range"))

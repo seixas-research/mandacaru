@@ -243,11 +243,13 @@ impl<'a> MolecularMap<'a> {
                     densities,
                     name,
                     poisson,
-                    gradients.as_ref(),
-                    screening.as_ref(),
+                    dft::EvalExtras {
+                        orbital_gradients: gradients.as_ref(),
+                        screened: screening.as_ref(),
+                        field,
+                        frozen_xc,
+                    },
                     (scratch.0.as_mut_slice(), scratch.1.as_mut_slice()),
-                    field,
-                    frozen_xc,
                 )?;
                 self.xc_current = current;
                 Ok((focks, energy))

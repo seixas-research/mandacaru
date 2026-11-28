@@ -194,12 +194,13 @@ impl QuantumProblem {
                 let v = probe_of(
                     self,
                     execution.as_deref_mut(),
-                    &indices,
-                    t,
-                    options.trotter,
-                    derivatives,
+                    (&indices, t),
                     capture.as_ref().cloned(),
-                    options.sparse_kernels,
+                    ProbeFlags {
+                        trotter: options.trotter,
+                        gradients: derivatives,
+                        sparse_kernels: options.sparse_kernels,
+                    },
                 )?;
                 if let Some(plan) = &options.checkpoint {
                     evaluations += 1;
@@ -207,19 +208,20 @@ impl QuantumProblem {
                         best = Some((t.to_vec(), v.energy));
                     }
                     if evaluations % plan.every == 0 {
-                        let (x, e) = best.as_ref().expect("an evaluation was made");
-                        write_checkpoint(
-                            self,
-                            plan,
-                            &indices,
-                            x,
-                            options.trotter,
-                            *e,
-                            false,
-                            evaluations,
-                            options.optimizer.method.name(),
-                            None,
-                        )?;
+                        if let Some((x, e)) = best.as_ref() {
+                            write_checkpoint(
+                                self,
+                                plan,
+                                &indices,
+                                x,
+                                options.trotter,
+                                *e,
+                                false,
+                                evaluations,
+                                options.optimizer.method.name(),
+                                None,
+                            )?;
+                        }
                     }
                 }
                 Ok(v)
@@ -261,12 +263,13 @@ impl QuantumProblem {
                     let measured_gradient = probe_of(
                         self,
                         execution.as_deref_mut(),
-                        &indices,
-                        &parameters,
-                        options.trotter,
-                        true,
+                        (&indices, &parameters),
                         post_capture.as_ref().cloned(),
-                        options.sparse_kernels,
+                        ProbeFlags {
+                            trotter: options.trotter,
+                            gradients: true,
+                            sparse_kernels: options.sparse_kernels,
+                        },
                     )
                     .and_then(optimizer::Probe::into_gradient);
                     match measured_gradient {
@@ -307,12 +310,13 @@ impl QuantumProblem {
                             probe_of(
                                 self,
                                 execution.as_deref_mut(),
-                                &indices,
-                                t,
-                                true,
-                                derivatives,
+                                (&indices, t),
                                 seed_capture.as_ref().cloned(),
-                                options.sparse_kernels,
+                                ProbeFlags {
+                                    trotter: true,
+                                    gradients: derivatives,
+                                    sparse_kernels: options.sparse_kernels,
+                                },
                             )
                         },
                     )?;
@@ -387,7 +391,7 @@ impl QuantumProblem {
                     } else {
                         let state = reused_state
                             .as_ref()
-                            .expect("native screening holds a prepared state");
+                            .ok_or_else(|| invalid("native screening requires a prepared state"))?;
                         match reused_hpsi.as_ref() {
                             Some(hpsi) => {
                                 self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
@@ -503,12 +507,13 @@ impl QuantumProblem {
                     probe_of(
                         self,
                         execution.as_deref_mut(),
-                        &indices,
-                        t,
-                        true,
-                        derivatives,
+                        (&indices, t),
                         step_capture.as_ref().cloned(),
-                        options.sparse_kernels,
+                        ProbeFlags {
+                            trotter: true,
+                            gradients: derivatives,
+                            sparse_kernels: options.sparse_kernels,
+                        },
                     )
                 };
                 let start_curvature = curvature
@@ -673,7 +678,7 @@ impl QuantumProblem {
         let (energy, state, final_hpsi) = match final_evaluation {
             Some(evaluation) => evaluation,
             None => (
-                measured.expect("a stop keeps a measured point"),
+                measured.ok_or_else(|| invalid("ADAPT stop without a measured energy"))?,
                 self.result_state(&indices, &parameters, trotter)?,
                 None,
             ),
@@ -809,17 +814,24 @@ pub fn prune_candidate(parameters: &[f64]) -> Option<usize> {
 /// One objective evaluation of a solve: a circuit executor's measurement when there is one (its
 /// gradient is measured with the energy, as the executor decides, so it is ready), else the
 /// native evaluation with its gradient deferred ([`QuantumProblem::probe_with_mode`]).
-#[allow(clippy::too_many_arguments)]
+struct ProbeFlags {
+    trotter: bool,
+    gradients: bool,
+    sparse_kernels: bool,
+}
+
 fn probe_of<'p>(
     problem: &'p QuantumProblem,
     execution: Option<&mut (dyn Execution + '_)>,
-    indices: &[usize],
-    parameters: &[f64],
-    trotter: bool,
-    gradients: bool,
+    (indices, parameters): (&[usize], &[f64]),
     capture: Option<CapturedScreen>,
-    sparse_kernels: bool,
+    flags: ProbeFlags,
 ) -> Result<optimizer::Probe<'p>> {
+    let ProbeFlags {
+        trotter,
+        gradients,
+        sparse_kernels,
+    } = flags;
     match execution {
         Some(device) => {
             let value = device.evaluate(problem, indices, parameters, gradients)?;

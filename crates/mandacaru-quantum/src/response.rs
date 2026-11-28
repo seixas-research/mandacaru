@@ -528,20 +528,33 @@ fn spinor_rdms_in_reference(
     Ok((gamma, out))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_analytic_gradient(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    model: &Model,
+struct AnalyticDensity<'a> {
     supercell: bool,
     internal: bool,
     energy: f64,
     expected: f64,
     m: usize,
-    t1: &[C64],
-    t2: &[C64],
+    t1: &'a [C64],
+    t2: &'a [C64],
     stationarity: Stationarity,
+}
+
+fn finish_analytic_gradient(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    density: AnalyticDensity<'_>,
 ) -> Result<Gradient> {
+    let AnalyticDensity {
+        supercell,
+        internal,
+        energy,
+        expected,
+        m,
+        t1,
+        t2,
+        stationarity,
+    } = density;
     let ctx = &integrals.context;
     let h1: Vec<C64> = (0..m * m)
         .map(|k| 0.5 * (t1[k] + t1[(k % m) * m + k / m].conj()))
@@ -732,14 +745,16 @@ pub fn gradient(
             integrals,
             reference,
             model,
-            supercell,
-            options.internal,
-            energy,
-            expected,
-            rdm_modes,
-            rdm_one.as_slice(),
-            rdm_two.as_slice(),
-            stationarity,
+            AnalyticDensity {
+                supercell,
+                internal: options.internal,
+                energy,
+                expected,
+                m: rdm_modes,
+                t1: rdm_one.as_slice(),
+                t2: rdm_two.as_slice(),
+                stationarity,
+            },
         )?;
         out.polish = polished.map(|p| p.report);
         out.polish_skipped = skipped;
@@ -883,14 +898,16 @@ pub fn subspace_gradient(
             integrals,
             reference,
             model,
-            supercell,
-            options.internal,
-            energy,
-            expected,
-            m,
-            &t1,
-            &t2,
-            stationarity,
+            AnalyticDensity {
+                supercell,
+                internal: options.internal,
+                energy,
+                expected,
+                m,
+                t1: &t1,
+                t2: &t2,
+                stationarity,
+            },
         )?;
         out.polish = polished.map(|p| p.report);
         out.polish_skipped = skipped;

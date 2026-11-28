@@ -46,7 +46,7 @@ def _channel(tables: dict, l: int, entry: dict, view, v_local, v_screened):
         pseudo_radial=waves["pseudo"][0], v_screened=v_screened, v_ionic=v_local,
         occupation=float(entry["occupation"]),
         occupations=[float(o) for o in entry["occupations"]],
-        norm_error=_native.max_abs(q[:1, :1]),
+        norm_error=_native.paw_norm_error(np.ascontiguousarray(q[:1, :1], dtype=float)),
         reference_energies=[float(e) for e in entry["reference_energies"]],
         wavevectors=[np.asarray(v, float) for v in entry["wavevectors"]],
         wave_coefficients=[np.asarray(c, float) for c in entry["wave_coefficients"]],

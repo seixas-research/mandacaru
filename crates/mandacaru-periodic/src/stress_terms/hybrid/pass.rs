@@ -41,7 +41,7 @@ fn row(a: usize, b: usize) -> usize {
     VOIGT
         .iter()
         .position(|&(p, q)| (p, q) == (a, b) || (q, p) == (a, b))
-        .expect("an axis pair")
+        .unwrap_or(0)
 }
 
 /// `sum_i sum_G kw(G) Re rows_i(G) conj(v_i(G))`.

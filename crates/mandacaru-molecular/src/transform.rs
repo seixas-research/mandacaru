@@ -8,7 +8,7 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
     let m = eri.m();
     let sizes = coefficients.map(DMatrix::ncols);
     let [np, nq, nr, ns] = sizes;
-    let n = *sizes.iter().max().unwrap();
+    let n = np.max(nq).max(nr).max(ns);
     if coefficients.iter().any(|c| c.nrows() != m) {
         return Err(invalid("MO transformation dimensions disagree"));
     }

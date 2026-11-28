@@ -41,12 +41,12 @@ def excitations(calculation, num_states=5, *, approximation="tda", spin=None,
 
     reference = _reference(calculation)
     if calculation.result.periodic is not None:
-        view = CrystalExcitations(_native.crystal_excitations(
+        view = CrystalExcitations(_native.Session.crystal_excitations(
             reference, num_states=num_states, approximation=approximation, spin=spin, kernel=kernel,
             tolerance=tolerance, max_iterations=max_iterations, atomic_units=calculation._atomic_units, **crystal))
         write_record(calculation, "[EXCITED STATES]", view)
         return view
-    native = _native.molecular_excitations(
+    native = _native.Session.molecular_excitations(
         reference, num_states=num_states, approximation=approximation, spin=spin,
         kernel=kernel or "adiabatic", tolerance=tolerance, max_iterations=max_iterations, **crystal,
     )

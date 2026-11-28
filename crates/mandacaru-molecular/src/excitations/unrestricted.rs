@@ -406,10 +406,12 @@ impl<'a> Unrestricted<'a> {
                     (channel.samples.as_ref(), channel.gradients.as_ref())
                 {
                     super::meta::changes(
-                        samples.as_slice(),
-                        gradients.as_slice(),
-                        n,
-                        channel.o + channel.v,
+                        super::meta::MetaBasis {
+                            samples: samples.as_slice(),
+                            gradients: gradients.as_slice(),
+                            n,
+                            m: channel.o + channel.v,
+                        },
                         channel.o,
                         &y[s],
                         &mut densities[s * n..(s + 1) * n],
@@ -430,10 +432,12 @@ impl<'a> Unrestricted<'a> {
         for (s, channel) in self.channels.iter().enumerate() {
             out[s] = match (channel.samples.as_ref(), channel.gradients.as_ref()) {
                 (Some(samples), Some(gradients)) => super::meta::elements(
-                    samples.as_slice(),
-                    gradients.as_slice(),
-                    n,
-                    channel.o + channel.v,
+                    super::meta::MetaBasis {
+                        samples: samples.as_slice(),
+                        gradients: gradients.as_slice(),
+                        n,
+                        m: channel.o + channel.v,
+                    },
                     channel.o,
                     &potential[s * n..(s + 1) * n],
                     &tau_out.as_slice()[s * n..(s + 1) * n],
@@ -577,10 +581,12 @@ impl<'a> Unrestricted<'a> {
                     if let (Some(samples), Some(gradients)) = (&channel.samples, &channel.gradients)
                     {
                         k[s] += super::meta::current_elements(
-                            samples.as_slice(),
-                            gradients.as_slice(),
-                            n,
-                            channel.o + channel.v,
+                            super::meta::MetaBasis {
+                                samples: samples.as_slice(),
+                                gradients: gradients.as_slice(),
+                                n,
+                                m: channel.o + channel.v,
+                            },
                             channel.o,
                             &y[s],
                             &weights.as_slice()[s * n..(s + 1) * n],

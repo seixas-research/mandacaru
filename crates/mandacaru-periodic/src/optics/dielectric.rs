@@ -1013,9 +1013,8 @@ fn macroscopic(
                     .sum::<C64>();
             }
         }
-    } else if mu > 0 {
+    } else if let Some(hk) = hubbard.filter(|_| mu > 0) {
         let rest = nb + mu;
-        let hk = hubbard.expect("checked mu > 0");
         let chi_rest = chi.view((3, 3), (rest, rest));
         let chi_rb = chi.view((3, 0), (rest, 3));
         let mut kernel = DMatrix::<C64>::zeros(rest, rest);

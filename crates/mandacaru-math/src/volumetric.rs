@@ -117,9 +117,14 @@ impl Field<'_> {
                 for v in line {
                     // Rust omits the '+' and zero-padded exponent used by CUBE.
                     let text = format!("{v:.5E}");
-                    let (mantissa, exponent) = text.split_once('E').unwrap();
-                    let exponent: i32 = exponent.parse().unwrap();
-                    write!(out, "{:>13}", format!("{mantissa}E{exponent:+03}")).map_err(io)?;
+                    let formatted = match text
+                        .split_once('E')
+                        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+                    {
+                        Some((mantissa, exponent)) => format!("{mantissa}E{exponent:+03}"),
+                        None => text,
+                    };
+                    write!(out, "{formatted:>13}").map_err(io)?;
                 }
                 writeln!(out).map_err(io)?;
             }
@@ -150,8 +155,8 @@ impl Field<'_> {
         let shape = self.shape.map(|v| if periodic { v + 1 } else { v });
         writeln!(out,"BEGIN_BLOCK_DATAGRID_3D\n data\n BEGIN_DATAGRID_3Dgrid#1\n  {} {} {}\n  {:.6} {:.6} {:.6}",shape[0],shape[1],shape[2],self.origin[0]*b,self.origin[1]*b,self.origin[2]*b).map_err(io)?;
         for a in 0..3 {
-            let span = if periodic {
-                cell.unwrap()[a]
+            let span = if let (true, Some(cell)) = (periodic, cell) {
+                cell[a]
             } else {
                 std::array::from_fn(|r| self.step[r][a] * (self.shape[a] - 1) as f64)
             };

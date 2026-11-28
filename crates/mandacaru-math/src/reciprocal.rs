@@ -35,7 +35,10 @@ fn allowed(
     if !isometry(w, cell, inverse) {
         return false;
     }
-    let v = w.try_inverse().unwrap().transpose();
+    let Some(inverse) = w.try_inverse() else {
+        return false;
+    };
+    let v = inverse.transpose();
     for i in 0..3 {
         for j in 0..3 {
             let nodes = w[(i, j)] * shape[i] as f64 / shape[j] as f64;
@@ -103,8 +106,12 @@ fn lattice(ctx: &Context, grid: &SpatialGrid) -> Result<Lattice> {
     let group = closure(&|w| allowed(w, &cell, &inverse, shape))?;
     let operations: Vec<_> = group
         .iter()
-        .map(|w| w.try_inverse().unwrap().transpose())
-        .collect();
+        .map(|w| {
+            w.try_inverse()
+                .map(|inv| inv.transpose())
+                .ok_or_else(|| invalid("singular reciprocal symmetry operation"))
+        })
+        .collect::<Result<_>>()?;
     Ok(Lattice {
         reciprocal,
         group,
@@ -489,12 +496,16 @@ impl AliasTable {
         let (mut last, mut base) = (usize::MAX, None);
         for (k, entry) in range.enumerate() {
             let at = self.index[entry];
-            if at != last {
-                last = at;
-                base = Some(row[at]);
-            }
-            let base = base.expect("set on the first entry");
-            row[at] = row[at] + (alias_values[k] - base) * self.weights[entry];
+            let current = match base {
+                Some(b) if at == last => b,
+                _ => {
+                    last = at;
+                    let b = row[at];
+                    base = Some(b);
+                    b
+                }
+            };
+            row[at] = row[at] + (alias_values[k] - current) * self.weights[entry];
         }
     }
 }

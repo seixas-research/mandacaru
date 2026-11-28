@@ -225,37 +225,41 @@ pub fn embed(
 }
 /// Evaluates canonical 12-feature GNN candidate scores (`[base(9), overlap, curvature, pos]`)
 /// for `move_kind` (`Insert`, `Delete`, `Replace`).
-#[allow(clippy::too_many_arguments)]
+/// Normalization and edit-context features for scoring candidate moves.
+#[derive(Clone, Copy)]
+pub struct ScoreFeatures<'a> {
+    pub mean: &'a [f64; 9],
+    pub std: &'a [f64; 9],
+    pub curvatures: Option<&'a [f64]>,
+    pub positions: Option<&'a [usize]>,
+    pub move_kind: EditKind,
+}
+
 pub fn scores(
     tape: &mut Tape,
     p: &BTreeMap<String, Id>,
     graph: &BipartiteGraph,
     rows: &Candidates,
-    mean: &[f64; 9],
-    std: &[f64; 9],
-    curvatures: Option<&[f64]>,
-    positions: Option<&[usize]>,
-    move_kind: EditKind,
+    features: ScoreFeatures<'_>,
 ) -> Result<Id> {
     let (zh, za) = embed(tape, p, graph)?;
-    head(
-        tape, p, zh, za, rows, mean, std, curvatures, positions, move_kind,
-    )
+    head(tape, p, (zh, za), rows, features)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn head(
     tape: &mut Tape,
     p: &BTreeMap<String, Id>,
-    zh: Id,
-    za: Id,
+    (zh, za): (Id, Id),
     rows: &Candidates,
-    mean: &[f64; 9],
-    std: &[f64; 9],
-    curvatures: Option<&[f64]>,
-    positions: Option<&[usize]>,
-    move_kind: EditKind,
+    features: ScoreFeatures<'_>,
 ) -> Result<Id> {
+    let ScoreFeatures {
+        mean,
+        std,
+        curvatures,
+        positions,
+        move_kind,
+    } = features;
     if std.iter().any(|v| !v.is_finite() || *v <= 0.) || mean.iter().any(|v| !v.is_finite()) {
         return Err(invalid(
             "descriptor normalization requires finite means and positive scales",

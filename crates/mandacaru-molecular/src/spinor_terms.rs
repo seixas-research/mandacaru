@@ -65,10 +65,18 @@ impl SpinorFields {
         let ctx = &integrals.context;
         let charge = noncollinear::component(d, m, 0);
         let half = &charge * C64::new(0.5, 0.);
+        let mut channels: Vec<DMatrix<f64>> = (0..4)
+            .map(|a| noncollinear::component(d, m, a).map(|v| v.re))
+            .collect();
+        // Scrub pure eigensolver round-off (~1e-15) on Kramers-unpolarized densities so tail
+        // points with tiny n do not see spurious |m|/n >> 0 in meta-GGA branch quotients.
+        if channels[1..4].iter().all(|c| c.amax() < 1e-11) {
+            for c in &mut channels[1..4] {
+                c.fill(0.);
+            }
+        }
         Ok(Self {
-            channels: (0..4)
-                .map(|a| noncollinear::component(d, m, a).map(|v| v.re))
-                .collect(),
+            channels,
             charge,
             valence: grid_densities(integrals, std::slice::from_ref(&half))?,
             total: ctx.allocate::<C64>(n)?,
@@ -265,12 +273,9 @@ impl EnergyTerm<Spinor<'_>> for PauliXcTerm {
                     ctx,
                     &integrals.grid,
                     &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
-                    grid.as_slice(),
-                    tau.as_slice(),
-                    Some(slopes.as_slice()),
+                    (grid.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
                     name,
-                    relativistic,
-                    false,
+                    (relativistic, false),
                 )?;
                 // The four Pauli channels' fluxes (an rVV10 total density's is in the potentials).
                 let flux = ctx.copy_slice(&lifted.flux.as_slice()[..12 * n])?;

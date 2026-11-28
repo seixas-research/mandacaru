@@ -240,8 +240,11 @@ pub fn parallel_each<T: Send>(
             *slot = Some(task(first + offset, row.as_mut_slice()));
         }
     });
-    Ok(out
-        .into_iter()
-        .map(|slot| slot.expect("every application ran"))
-        .collect())
+    out.into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| {
+                mandacaru_math::Error::Kernel("parallel application did not run".into())
+            })
+        })
+        .collect()
 }

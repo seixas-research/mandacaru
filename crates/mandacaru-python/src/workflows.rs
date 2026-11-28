@@ -1,11 +1,12 @@
-//! Bindings of the values the workflow result views derive (`mandacaru_math::derived`,
-//! `quantum::dynamics`, `quantum::term_lists` and the NumPy rounding rules of `math::numpy_rules`):
-//! the magnitudes of a spectrum, its peaks, the readout of a QPE register, the normalization of a
-//! state and the real terms of a propagator. Validated copies in, owned arrays out.
+//! Bindings of workflow orchestration (`mandacaru_engine::workflows`, `quantum::dynamics`,
+//! `quantum::term_lists`, and `math::numpy_rules`): Fourier spectrum views, echo peaks, QPE
+//! readout / collapsed state / exact comparison, energy-level differences, state scaling, and
+//! real Pauli terms. Validated copies in, owned arrays out.
 use crate::arrays::{array, error, layout};
+use mandacaru_engine::workflows as engine_workflows;
 use mandacaru_math::{derived, numpy_rules, C64};
 use mandacaru_quantum::{dynamics, term_lists};
-use numpy::{Complex32, IntoPyArray, PyReadonlyArray1};
+use numpy::{Complex32, IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyTypeError, prelude::*, types::PyDict};
 
 fn floats(input: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
@@ -13,19 +14,48 @@ fn floats(input: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
     Ok(input.as_slice()?.to_vec())
 }
 
-/// `np.abs` of a complex128 vector (`derived::magnitudes`).
-#[pyfunction]
-pub fn spectrum_magnitudes<'py>(
+/// Convert an engine `SpectrumView` into a Python dict with owned NumPy arrays.
+pub(crate) fn spectrum_view_dict<'py>(
     py: Python<'py>,
-    amplitudes: PyReadonlyArray1<'py, numpy::Complex64>,
-) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
-    layout(&amplitudes)?;
-    let values: Vec<C64> = amplitudes
-        .as_slice()?
-        .iter()
-        .map(|v| C64::new(v.re, v.im))
-        .collect();
-    Ok(derived::magnitudes(&values).into_pyarray(py))
+    view: engine_workflows::SpectrumView,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("energies", view.energies.into_pyarray(py))?;
+    out.set_item("amplitudes", numpy::PyArray1::from_vec(py, view.amplitudes))?;
+    out.set_item("intensities", view.intensities.into_pyarray(py))?;
+    out.set_item("times", view.times.into_pyarray(py))?;
+    out.set_item("resolution", view.resolution)?;
+    out.set_item("nyquist", view.nyquist)?;
+    Ok(out)
+}
+
+/// Complete Fourier spectrum view (`energies`, `amplitudes`, `intensities`, `times`,
+/// `resolution`, `nyquist`) of a uniformly sampled correlation series.
+#[pyfunction]
+#[pyo3(signature = (signal, dt, *, elastic = 0.0, window = "hann"))]
+pub fn fourier_spectrum<'py>(
+    py: Python<'py>,
+    signal: PyReadonlyArray1<'py, numpy::Complex64>,
+    dt: f64,
+    elastic: f64,
+    window: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let hann = match window {
+        "hann" => true,
+        "none" => false,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "window must be 'hann' or 'none'",
+            ))
+        }
+    };
+    layout(&signal)?;
+    let signal = signal.as_slice()?.to_vec();
+    let ctx = mandacaru_math::Context::new(Some(1), 1 << 28).map_err(error)?;
+    let view = py
+        .detach(|| engine_workflows::fourier_spectrum_view(&ctx, &signal, dt, elastic, hann))
+        .map_err(error)?;
+    spectrum_view_dict(py, view)
 }
 
 /// The positive-energy peak indices of an echo spectrum (`dynamics::echo_peaks`).
@@ -69,6 +99,107 @@ pub fn qpe_ground_overlap(
     hartree: bool,
 ) -> PyResult<f64> {
     dynamics::qpe_ground_overlap(&floats(&exact)?, &floats(&overlaps)?, hartree).map_err(error)
+}
+
+/// Collapsed normalized system-register state for QPE evaluation bin `index` (or the most
+/// probable bin when `index` is `None`), preserving the complex64/complex128 dtype.
+#[pyfunction]
+#[pyo3(signature = (probabilities, amplitudes, index = None))]
+pub fn qpe_collapsed_state<'py>(
+    py: Python<'py>,
+    probabilities: PyReadonlyArray1<'py, f64>,
+    amplitudes: &Bound<'py, PyAny>,
+    index: Option<usize>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let probs = floats(&probabilities)?;
+    let bin = engine_workflows::qpe_select_bin(&probs, index).map_err(error)?;
+    if let Ok(arr) = amplitudes.extract::<PyReadonlyArray2<'py, numpy::Complex64>>() {
+        layout(&arr)?;
+        let rows = arr.shape()[0];
+        let cols = arr.shape()[1];
+        if bin >= rows {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "index {bin} is out of bounds for axis 0 with size {rows}"
+            )));
+        }
+        let slice = &arr.as_slice()?[bin * cols..(bin + 1) * cols];
+        let norm = slice
+            .iter()
+            .map(|v| v.re * v.re + v.im * v.im)
+            .sum::<f64>()
+            .sqrt();
+        if norm == 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "evaluation bin {bin} has zero probability"
+            )));
+        }
+        let out: Vec<numpy::Complex64> = slice
+            .iter()
+            .map(|v| numpy_rules::divide_by_real(C64::new(v.re, v.im), norm))
+            .map(|z| numpy::Complex64::new(z.re, z.im))
+            .collect();
+        Ok(out.into_pyarray(py).into_any())
+    } else if let Ok(arr) = amplitudes.extract::<PyReadonlyArray2<'py, Complex32>>() {
+        layout(&arr)?;
+        let rows = arr.shape()[0];
+        let cols = arr.shape()[1];
+        if bin >= rows {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "index {bin} is out of bounds for axis 0 with size {rows}"
+            )));
+        }
+        let slice = &arr.as_slice()?[bin * cols..(bin + 1) * cols];
+        let norm = slice
+            .iter()
+            .map(|v| {
+                let re = f64::from(v.re);
+                let im = f64::from(v.im);
+                re * re + im * im
+            })
+            .sum::<f64>()
+            .sqrt();
+        if norm == 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "evaluation bin {bin} has zero probability"
+            )));
+        }
+        let out: Vec<Complex32> = slice
+            .iter()
+            .map(|&v| numpy_rules::divide_by_real_single(v, norm))
+            .collect();
+        Ok(out.into_pyarray(py).into_any())
+    } else {
+        Err(PyTypeError::new_err(
+            "amplitudes must be a two-dimensional complex64 or complex128 array",
+        ))
+    }
+}
+
+/// `(exact_ground_energy, reading_error)` for QPE summary reporting.
+#[pyfunction]
+pub fn qpe_exact_comparison(
+    exact_energies: PyReadonlyArray1<'_, f64>,
+    energy: f64,
+) -> PyResult<(f64, f64)> {
+    engine_workflows::qpe_exact_comparison(&floats(&exact_energies)?, energy).map_err(error)
+}
+
+/// `(excitation_energies, gaps)` from a sequence of energy levels, optionally converted
+/// from `from_unit` to `to_unit`.
+#[pyfunction]
+#[pyo3(signature = (energies, from_unit = None, to_unit = None))]
+pub fn energy_level_differences<'py>(
+    py: Python<'py>,
+    energies: Vec<f64>,
+    from_unit: Option<&str>,
+    to_unit: Option<&str>,
+) -> PyResult<(
+    Bound<'py, numpy::PyArray1<f64>>,
+    Bound<'py, numpy::PyArray1<f64>>,
+)> {
+    let (rel, gaps) =
+        engine_workflows::energy_level_differences(&energies, from_unit, to_unit).map_err(error)?;
+    Ok((rel.into_pyarray(py), gaps.into_pyarray(py)))
 }
 
 /// `state / divisor` of a complex64 or complex128 state by a Python float, by NumPy's complex
@@ -174,23 +305,32 @@ fn state_qubits(amplitudes: usize) -> PyResult<usize> {
     dynamics::state_qubits(amplitudes).map_err(error)
 }
 
-/// The global phase of a Pauli string with real sign `sign` (`dynamics::sign_phase`).
+/// The global phase of a Pauli string with real sign `sign`, optionally added to `current`
+/// (`dynamics::sign_phase`).
 #[pyfunction]
-fn sign_phase(sign: f64) -> f64 {
-    dynamics::sign_phase(sign)
+#[pyo3(signature = (sign, current = 0.0))]
+fn sign_phase(sign: f64, current: f64) -> f64 {
+    let phase = dynamics::sign_phase(sign);
+    if current == 0.0 {
+        phase
+    } else {
+        derived::total(&[current, phase])
+    }
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(fourier_spectrum, m)?)?;
     m.add_function(wrap_pyfunction!(qpe_memory_report, m)?)?;
     m.add_function(wrap_pyfunction!(qpe_unitary, m)?)?;
     m.add_function(wrap_pyfunction!(qpe_layout, m)?)?;
     m.add_function(wrap_pyfunction!(state_qubits, m)?)?;
     m.add_function(wrap_pyfunction!(sign_phase, m)?)?;
-
-    m.add_function(wrap_pyfunction!(spectrum_magnitudes, m)?)?;
     m.add_function(wrap_pyfunction!(echo_peaks, m)?)?;
     m.add_function(wrap_pyfunction!(qpe_readout, m)?)?;
     m.add_function(wrap_pyfunction!(qpe_ground_overlap, m)?)?;
+    m.add_function(wrap_pyfunction!(qpe_collapsed_state, m)?)?;
+    m.add_function(wrap_pyfunction!(qpe_exact_comparison, m)?)?;
+    m.add_function(wrap_pyfunction!(energy_level_differences, m)?)?;
     m.add_function(wrap_pyfunction!(divide_state, m)?)?;
     m.add_function(wrap_pyfunction!(real_pauli_terms, m)?)?;
     Ok(())

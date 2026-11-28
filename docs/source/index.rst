@@ -86,6 +86,7 @@ construction; their names do not promise published exponent tables.
    :caption: Reference
 
    api
+   reference/options
    reference/methods
    reference/cli
    reference/run_log

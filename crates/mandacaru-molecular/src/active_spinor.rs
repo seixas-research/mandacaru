@@ -41,9 +41,13 @@ impl MeanField {
                  and 'orbitals' only"
             ))
         };
-        let method = spec["method"].as_str().unwrap_or("energy");
-        if method != "energy" {
-            return Err(unsupported(&format!("the selection method {method:?}")));
+        let method_name = spec["method"].as_str().unwrap_or("energy");
+        if super::active::ActiveSpaceMethod::parse(method_name)
+            != Some(super::active::ActiveSpaceMethod::Energy)
+        {
+            return Err(unsupported(&format!(
+                "the selection method {method_name:?}"
+            )));
         }
         for key in [
             "threshold",

@@ -206,7 +206,9 @@ impl Tape {
         for (output, seed) in outputs {
             self.nodes[*output].gradient += seed;
         }
-        let output = outputs.iter().map(|(id, _)| *id).max().unwrap();
+        let Some(output) = outputs.iter().map(|(id, _)| *id).max() else {
+            return Ok(());
+        };
         for id in (0..=output).rev() {
             if !self.nodes[id].requires_gradient {
                 continue;

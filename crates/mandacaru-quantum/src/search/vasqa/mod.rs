@@ -61,8 +61,7 @@ impl QuantumProblem {
     ) -> Result<SearchResult> {
         let (result, _) = self.search_inner(
             options,
-            initial_indices,
-            initial_parameters,
+            (initial_indices, initial_parameters),
             learned,
             None,
             execution,
@@ -80,8 +79,7 @@ impl QuantumProblem {
     ) -> Result<SearchResult> {
         let (result, _) = self.search_inner(
             options,
-            &[],
-            &[],
+            (&[], &[]),
             learned,
             None,
             execution,
@@ -145,8 +143,7 @@ impl QuantumProblem {
         };
         let (core, diag) = self.search_inner(
             options,
-            initial_indices,
-            initial_parameters,
+            (initial_indices, initial_parameters),
             learned,
             Some(ensemble),
             None,
@@ -208,12 +205,10 @@ impl QuantumProblem {
             _memory,
         })
     }
-    #[allow(clippy::too_many_arguments)]
     fn search_inner(
         &self,
         options: &SearchOptions,
-        initial_indices: &[usize],
-        initial_parameters: &[f64],
+        (initial_indices, initial_parameters): (&[usize], &[f64]),
         learned: Option<&Model>,
         ensemble: Option<Ensemble<'_>>,
         execution: Option<&mut dyn Execution>,

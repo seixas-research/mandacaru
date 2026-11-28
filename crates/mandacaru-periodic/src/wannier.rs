@@ -457,8 +457,7 @@ pub fn localize_with_populations(
         let (mut gauge, mut current, mut converged) = descend(
             ctx,
             objective,
-            initial.to_vec(),
-            start,
+            (initial.to_vec(), start),
             options,
             first_step,
             &mut steps,
@@ -477,8 +476,7 @@ pub fn localize_with_populations(
                 let (trial_gauge, trial_value, trial_converged) = descend(
                     ctx,
                     objective,
-                    kicked,
-                    kicked_value,
+                    (kicked, kicked_value),
                     options,
                     first_step,
                     &mut steps,
@@ -568,12 +566,10 @@ fn rotated_gauge(gauge: &[Matrix], seed: u64, size: f64) -> Result<Vec<Matrix>> 
 
 /// One conjugate-gradient descent from `gauge`, counting its steps in `steps` against
 /// `options.max_iterations` and recording each in `history`.
-#[allow(clippy::too_many_arguments)]
 fn descend(
     ctx: &Context,
     objective: &dyn GaugeObjective,
-    mut gauge: Vec<Matrix>,
-    mut current: ObjectiveSample,
+    (mut gauge, mut current): (Vec<Matrix>, ObjectiveSample),
     options: &Options,
     first_step: f64,
     steps: &mut usize,

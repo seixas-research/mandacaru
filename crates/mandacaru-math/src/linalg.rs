@@ -472,9 +472,11 @@ pub fn real_eigen(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>)> {
     let mut vectors =
         DMatrix::from_fn(order.len(), order.len(), |i, j| eigenvectors[(i, order[j])]);
     for j in 0..vectors.ncols() {
-        let pivot = (0..vectors.nrows())
+        let Some(pivot) = (0..vectors.nrows())
             .max_by(|&a, &b| vectors[(a, j)].abs().total_cmp(&vectors[(b, j)].abs()))
-            .unwrap();
+        else {
+            continue;
+        };
         if vectors[(pivot, j)] < 0. {
             for i in 0..vectors.nrows() {
                 vectors[(i, j)] *= -1.;

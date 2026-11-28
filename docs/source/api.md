@@ -6,13 +6,12 @@ Attach it with `atoms.calc = Mandacaru(...)`, or call `run` with a standalone
 `Geometry`, `CalculationResources`, `Viewer3D`, `Camera` and `__version__`. The
 result class `CalculationResult` is what `run` returns.
 
-(options-reference)=
 ## Mandacaru and its options
 
-The class docstring below is the options reference: one entry per constructor
-parameter, with its default. The methods the calculator builds, and what each can
-do, are in [the methods table](#methods-table); what is not implemented is in
-[the not-yet-available table](#not-yet-available).
+Every constructor parameter and its default is documented in
+[the options reference](#options-reference). The methods the calculator builds,
+and what each can do, are in [the methods table](#methods-table); what is not
+implemented is in [the not-yet-available table](#not-yet-available).
 
 ```{eval-rst}
 .. autoclass:: mandacaru.calculation.Mandacaru

@@ -97,6 +97,18 @@ def test_rvv10_propagates_with_the_ground_states_fock_builder():
     assert np.all(np.isfinite(rt.dipole))
 
 
+def test_spinor_rvv10_propagates_with_norm_and_energy():
+    """A spinor ``pbe+rvv10`` molecule propagates on the spinor Fock builder (which carries
+    the nonlocal rVV10 correlation) and conserves norm and energy."""
+    rt = hydrogen(
+        xc="pbe+rvv10",
+        paw_dataset="pbe-fr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_real_time(duration=0.2, time_step=0.01, direction="z")
+    assert rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    assert np.all(np.isfinite(rt.dipole))
+
+
 def test_the_hartree_kernel_refuses_what_it_cannot_freeze():
     with pytest.raises(NotImplementedError, match="meta-GGA"):
         hydrogen(xc="r2scan").calc.get_real_time(duration=0.1, kernel="hartree")

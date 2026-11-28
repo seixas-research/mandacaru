@@ -11,6 +11,7 @@ description = "The calculation engine facade: the request a calculation is asked
 mandacaru-math.workspace = true
 mandacaru-algebra.workspace = true
 mandacaru-models.workspace = true
+mandacaru-periodic.workspace = true
 mandacaru-molecular.workspace = true
 mandacaru-quantum.workspace = true
 mandacaru-core.workspace = true

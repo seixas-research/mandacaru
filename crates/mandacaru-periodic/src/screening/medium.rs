@@ -186,7 +186,10 @@ impl<'a> Medium<'a> {
 /// The integer cell coordinates `g` with `|q + B g| <= cutoff`, `B` the cell's reciprocal
 /// vectors (columns of `2 pi A^-T`), `G = 0` first among equals by lexicographic order.
 pub fn within(lattice: &Matrix3<f64>, q: [f64; 3], cutoff: f64) -> Vec<[i64; 3]> {
-    let reciprocal = 2. * PI * lattice.try_inverse().expect("a lattice").transpose();
+    let Some(inverse) = lattice.try_inverse() else {
+        return Vec::new();
+    };
+    let reciprocal = 2. * PI * inverse.transpose();
     let q = Vector3::from(q);
     let reach: [i64; 3] =
         std::array::from_fn(|a| (cutoff * lattice.column(a).norm() / (2. * PI)).ceil() as i64 + 1);

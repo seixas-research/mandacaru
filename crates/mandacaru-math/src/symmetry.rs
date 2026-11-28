@@ -42,7 +42,7 @@ fn finite(points: &[Vector3<f64>], labels: &[u8], tolerance: f64) -> Result<Vec<
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.norm_squared().total_cmp(&b.norm_squared()))
-        .unwrap();
+        .ok_or_else(|| Error::Invalid("symmetry requires at least one point".into()))?;
     let b = points
         .iter()
         .enumerate()
@@ -112,7 +112,9 @@ pub fn operations(
     let outer = points
         .iter()
         .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
-        .unwrap();
+        .ok_or_else(|| {
+            Error::Invalid("symmetry needs finite labelled points and a positive tolerance".into())
+        })?;
     let mut result = if outer.norm() < tolerance {
         let phi = 0.5 * (1. + 5_f64.sqrt());
         let mut vertices = vec![];
@@ -133,7 +135,7 @@ pub fn operations(
         let axis = outer.normalize();
         let coordinate = (0..3)
             .min_by(|&a, &b| axis[a].abs().total_cmp(&axis[b].abs()))
-            .unwrap();
+            .unwrap_or(0);
         let mut trial = Vector3::zeros();
         trial[coordinate] = 1.;
         let normal = axis.cross(&trial).normalize();

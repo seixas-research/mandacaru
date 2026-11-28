@@ -54,15 +54,18 @@ pub(crate) fn describe<'py>(
         out.set_item(name, array(py, &[points], values.as_slice().to_vec())?)?;
     }
     let orbitals = PyDict::new(py);
+    let radials = PyDict::new(py);
     let eigenvalues = PyDict::new(py);
     let occupations = PyDict::new(py);
+    let mut occ_values = Vec::with_capacity(atom.occupations.len());
     for (i, &(n, l, q)) in atom.occupations.iter().enumerate() {
-        orbitals.set_item(
-            (n, l),
-            array(py, &[points], atom.orbitals[i].as_slice().to_vec())?,
-        )?;
+        let u = atom.orbitals[i].as_slice();
+        orbitals.set_item((n, l), array(py, &[points], u.to_vec())?)?;
+        let radial = mandacaru_math::derived::quotients(u, atom.r.as_slice()).map_err(error)?;
+        radials.set_item((n, l), array(py, &[points], radial)?)?;
         eigenvalues.set_item((n, l), atom.eigenvalues[i])?;
         occupations.set_item((n, l), q)?;
+        occ_values.push(q);
     }
     let orbitals_j = PyDict::new(py);
     let eigenvalues_j = PyDict::new(py);
@@ -77,8 +80,13 @@ pub(crate) fn describe<'py>(
         occupations_j.set_item(key, level.occupation)?;
     }
     out.set_item("orbitals", orbitals)?;
+    out.set_item("radials", radials)?;
     out.set_item("eigenvalues", eigenvalues)?;
     out.set_item("occupations", occupations)?;
+    out.set_item(
+        "n_electrons",
+        mandacaru_math::derived::rounded_total(&occ_values),
+    )?;
     out.set_item("orbitals_j", orbitals_j)?;
     out.set_item("eigenvalues_j", eigenvalues_j)?;
     out.set_item("occupations_j", occupations_j)?;

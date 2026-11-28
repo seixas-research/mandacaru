@@ -264,8 +264,17 @@ impl Model {
             let mut tape = Tape::new(context);
             let variables = parameters.variables(&mut tape)?;
             let scores = network::scores(
-                &mut tape, &variables, graph, rows, &self.mean, &self.std, curvatures, positions,
-                move_kind,
+                &mut tape,
+                &variables,
+                graph,
+                rows,
+                network::ScoreFeatures {
+                    mean: &self.mean,
+                    std: &self.std,
+                    curvatures,
+                    positions,
+                    move_kind,
+                },
             )?;
             tape.value(scores).as_slice().to_vec()
         } else if self.edit.is_some() {
@@ -324,7 +333,7 @@ impl Model {
                 .edit
                 .as_ref()
                 .and_then(|e| e.delete.as_ref())
-                .expect("checked");
+                .ok_or_else(|| invalid("delete head was not initialized"))?;
             rows.edit_features(curvatures, Some(&positions))
                 .iter()
                 .map(|row| delete_head.score(row))
@@ -617,14 +626,15 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
                 let output = network::head(
                     &mut tape,
                     &variables,
-                    zh,
-                    za,
+                    (zh, za),
                     &state.rows,
-                    &mean,
-                    &std,
-                    None,
-                    None,
-                    EditKind::Insert,
+                    network::ScoreFeatures {
+                        mean: &mean,
+                        std: &std,
+                        curvatures: None,
+                        positions: None,
+                        move_kind: EditKind::Insert,
+                    },
                 )?;
                 let weight =
                     teacher_weight(options.mixing, options.mixing_fraction, step - 1, steps);
@@ -765,7 +775,10 @@ fn trained(context: &Context, states: &[&State], options: &Options) -> Result<Mo
     if options.kinds.contains(&Kind::Ranker) {
         model.ranker = ranker(states, options.l2)?;
     }
-    model.kind = *options.kinds.last().expect("validated: at least one kind");
+    model.kind = *options
+        .kinds
+        .last()
+        .ok_or_else(|| invalid("at least one proposal model kind is required"))?;
     Ok(model)
 }
 
@@ -873,11 +886,10 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
                     .is_some_and(|v| v > *baseline)
             })
             .count();
-        if valid_groups >= 3
-            && wins * 2 > valid_groups
-            && value.zip(gradient).is_some_and(|(v, b)| v >= b + 0.05)
-        {
-            passed.push((value.expect("checked"), kind, wins));
+        if let Some((v, b)) = value.zip(gradient) {
+            if valid_groups >= 3 && wins * 2 > valid_groups && v >= b + 0.05 {
+                passed.push((v, kind, wins));
+            }
         }
         verdicts.push(format!(
             "{} {} ({wins} of {valid_groups} groups)",
@@ -975,14 +987,15 @@ fn train_edit_gnn(
             let output = network::head(
                 &mut tape,
                 &variables,
-                zh,
-                za,
+                (zh, za),
                 &state.rows,
-                mean,
-                std,
-                state.curvatures.as_deref(),
-                Some(&state.positions),
-                state.kind,
+                network::ScoreFeatures {
+                    mean,
+                    std,
+                    curvatures: state.curvatures.as_deref(),
+                    positions: Some(&state.positions),
+                    move_kind: state.kind,
+                },
             )?;
             let scale = options.label_temperature.max(1e-3);
             let (_, adjoint) = first_choice(tape.value(output).as_slice(), &state.targets, scale)?;

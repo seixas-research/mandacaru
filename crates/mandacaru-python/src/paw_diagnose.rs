@@ -127,7 +127,9 @@ fn ghost_levels_and_errors<'py>(
                 .angular_momenta()
                 .into_iter()
                 .map(|l| {
-                    let channel = smooth.channel(l).expect("listed channel");
+                    let channel = smooth.channel(l).ok_or_else(|| {
+                        mandacaru_math::Error::Invalid("missing listed channel".into())
+                    })?;
                     let levels = diagnose::spectrum::ghost_levels(ctx, &smooth, channel)?;
                     let error = levels[0] - channel.energies[0];
                     Ok((l, levels, error))

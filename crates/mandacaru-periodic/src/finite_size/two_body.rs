@@ -8,16 +8,11 @@ use crate::invalid;
 use mandacaru_math::{product, Context, Result};
 
 /// The `(M, M, M, M)` tensor of `m` orbitals from `rho` and `phi`, each `(M^2, points)` row-major.
-#[allow(clippy::too_many_arguments)]
 pub fn pair_two_body(
     ctx: &Context,
-    rho: &[f64],
-    phi: &[f64],
-    points: usize,
-    dv: f64,
-    x: Option<&[f64]>,
-    v: Option<&[f64]>,
-    m: usize,
+    (rho, phi): (&[f64], &[f64]),
+    (points, dv, m): (usize, f64, usize),
+    (x, v): (Option<&[f64]>, Option<&[f64]>),
 ) -> Result<Vec<f64>> {
     let m2 = product(&[m, m])?;
     if rho.len() != product(&[m2, points])? || phi.len() != rho.len() || !dv.is_finite() {

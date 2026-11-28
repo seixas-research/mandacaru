@@ -108,7 +108,7 @@ impl StructureFactor {
             .zip(self.values.iter().copied())
             .filter(|(k, _)| *k > 1e-10) // omit k = 0 if present
             .collect();
-        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut shells = Vec::new();
         let tol = 1e-5;
@@ -298,18 +298,13 @@ pub struct StructureFactorGrid {
 /// (`(n_ao, points)` row-major on the `shape` grid of volume element `dv`, lattice rows `cell`):
 /// `M_ab(k) = FFT(psi_a psi_b)(k) dv`, `M' = A^dagger M A`, and
 /// `N S(k) = sum M'_pq conj(M'_rs) Gamma_prsq + sum M'_pq conj(M'_qs) D_ps`.
-#[allow(clippy::too_many_arguments)]
 pub fn structure_factor(
     ctx: &mandacaru_math::Context,
     psi: &[f64],
-    shape: [usize; 3],
-    dv: f64,
-    cell: &[f64],
+    (shape, dv, cell): ([usize; 3], f64, &[f64]),
     limit: i64,
-    a_matrix: &[C64],
-    a_cols: usize,
-    d_slice: &[f64],
-    gamma_slice: &[f64],
+    (a_matrix, a_cols): (&[C64], usize),
+    (d_slice, gamma_slice): (&[f64], &[f64]),
 ) -> Result<StructureFactorGrid> {
     use mandacaru_math::fft::Fft3;
     use nalgebra::{Matrix3, Vector3};
@@ -537,7 +532,7 @@ pub fn shell_means(magnitudes: &[f64], values: &[f64], count: usize) -> (Vec<f64
         .copied()
         .zip(values.iter().copied())
         .collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let max_k = pairs.last().map(|p| p.0).unwrap_or(1.0);
     let tol = 1e-8 * max_k.max(1.0);
     let mut k_means = Vec::new();

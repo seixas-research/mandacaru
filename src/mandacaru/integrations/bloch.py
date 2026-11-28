@@ -45,7 +45,7 @@ def check_geometry(calculation, geometry):
             "method='dft' only: the supercell of a quantum method takes its electron counts from "
             "one moment per atom and its reference has no directed start; pass numbers or no moments"
         )
-    return tuple(_native.Request.supercell_mesh(
+    return tuple(_native.Session.supercell_mesh(
         calculation._kpts_spec, [bool(p) for p in geometry.pbc]))
 
 
@@ -111,7 +111,7 @@ def hao_forces(calculation, geometry, result):
     active = calculation._active_spec
     raw = _native.periodic_quantum_finite_difference_forces(
         calculation.context, geometry.native(), [float(m) for m in geometry.magnetic_moments],
-        _native.Request.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]),
+        _native.Session.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]),
         method=calculation.method, **hao_supercell_options(calculation),
         charge=calculation._charge, n_electrons=calculation._n_electrons,
         crystal_orbitals=calculation._crystal_orbitals, active_space=None if active is None else json.dumps(active),
@@ -158,7 +158,7 @@ def check_derivatives(calculation, properties):
         if calculation._basis_spec is not None:
             supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model),
                         ("load_hamiltonian", calculation._load_hamiltonian))
-            calculation._request.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
+            calculation._session.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
 
 
 def supercell(calculation):

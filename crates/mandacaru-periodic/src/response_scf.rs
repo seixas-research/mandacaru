@@ -152,8 +152,8 @@ pub fn converge_hubbard_u(
         }
     }
 
-    let response = last_response.expect("max_iterations >= 1 ran at least one iteration");
-    let state = owned_state.expect("at least one iteration solved");
+    let response = last_response.ok_or_else(|| invalid("LR-12 ran zero iterations"))?;
+    let state = owned_state.ok_or_else(|| invalid("LR-12 solved zero iterations"))?;
     let elements = history.last().cloned().unwrap_or_default();
     Ok(SelfConsistentResponse {
         iterations: history.len(),

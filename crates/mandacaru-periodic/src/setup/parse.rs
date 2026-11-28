@@ -299,7 +299,9 @@ pub fn create_setup_directed(
         let ds = &datasets[species_idx];
         let center = centers[atom_idx];
 
-        if species_shells[species_idx].is_none() {
+        let cached = if let Some(ref cached) = species_shells[species_idx] {
+            cached
+        } else {
             let (shells, _report) = basis_recipe::species(ctx, ds, &recipe_of(&ds.symbol)?)?;
             let mut cached = Vec::with_capacity(shells.len());
             for shell in shells {
@@ -313,9 +315,9 @@ pub fn create_setup_directed(
                 });
                 cached.push((shell.l, table_idx, radial));
             }
-            species_shells[species_idx] = Some(cached);
-        }
-        for &(l_usize, table_idx, ref radial) in species_shells[species_idx].as_ref().unwrap() {
+            species_shells[species_idx].insert(cached)
+        };
+        for &(l_usize, table_idx, ref radial) in cached {
             let ms: Vec<i32> = (-(l_usize as i32)..=l_usize as i32).collect();
             let n_m = ms.len();
             let rows: Vec<usize> = (row_idx..row_idx + n_m).collect();
@@ -397,7 +399,9 @@ pub fn create_setup_directed(
     for (atom_idx, &species_idx) in atoms_species.iter().enumerate() {
         let ds = &datasets[species_idx];
         let center = centers[atom_idx];
-        if species_projectors[species_idx].is_none() {
+        let cached = if let Some(ref cached) = species_projectors[species_idx] {
+            cached
+        } else {
             let mut cached = Vec::new();
             for (&l, channel) in &ds.channels {
                 if channel.raw_projectors.len() != channel.projectors.len() {
@@ -414,9 +418,9 @@ pub fn create_setup_directed(
                     .collect::<Result<Vec<_>>>()?;
                 cached.push((l as usize, radials));
             }
-            species_projectors[species_idx] = Some(cached);
-        }
-        for (l_usize, radials) in species_projectors[species_idx].as_ref().unwrap() {
+            species_projectors[species_idx].insert(cached)
+        };
+        for (l_usize, radials) in cached {
             let channel = &ds.channels[&(*l_usize as u32)];
 
             for m in -(*l_usize as i32)..=*l_usize as i32 {
@@ -442,10 +446,12 @@ pub fn create_setup_directed(
         (0..datasets.len()).map(|_| None).collect();
     for &species_idx in atoms_species.iter() {
         let ds = &datasets[species_idx];
-        if species_potentials[species_idx].is_none() {
-            species_potentials[species_idx] = Some(LocalPotential::from_dataset(ctx, ds)?);
-        }
-        potentials.push(species_potentials[species_idx].as_ref().unwrap().clone());
+        let pot = if let Some(ref pot) = species_potentials[species_idx] {
+            pot
+        } else {
+            species_potentials[species_idx].insert(LocalPotential::from_dataset(ctx, ds)?)
+        };
+        potentials.push(pot.clone());
     }
 
     // Symmetry operations

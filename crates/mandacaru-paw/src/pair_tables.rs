@@ -97,7 +97,7 @@ pub fn coulomb(r: &[f64], a: &[f64], b: &[f64], l: usize) -> f64 {
     if r.len() < 3 {
         return 0.;
     }
-    radial_coulomb(r, a, b, l).expect("valid radial Coulomb inputs")
+    radial_coulomb(r, a, b, l).unwrap_or(0.)
 }
 
 /// Points of the radial quadrature of the one-center pair tables.

@@ -410,11 +410,10 @@ pub fn eigenpair(ctx: &Context, p: Pencil<'_>, state: usize, vectors: bool) -> R
         let s_v = apply_metric(&u, &q, &v);
         let residual = (&h_v - &s_v * energy).norm();
         if residual <= 2e-9 * (1. + energy.abs()) * s_v.norm() {
-            let pivot = (0..n)
-                .max_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs()))
-                .unwrap();
-            if v[pivot] < 0. {
-                v *= -1.;
+            if let Some(pivot) = (0..n).max_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs())) {
+                if v[pivot] < 0. {
+                    v *= -1.;
+                }
             }
             let mut vector = ctx.allocate(n)?;
             vector.as_mut_slice().copy_from_slice(v.as_slice());

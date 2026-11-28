@@ -1,0 +1,2039 @@
+[
+  {
+    "category": "algorithms",
+    "key": "Roothaan1951",
+    "entry": "@article{Roothaan1951,\n  author  = {Roothaan, C. C. J.},\n  title   = {New developments in molecular orbital theory},\n  journal = {Rev. Mod. Phys.},\n  volume  = {23},\n  pages   = {69--89},\n  year    = {1951},\n  doi     = {10.1103/RevModPhys.23.69}\n}",
+    "note": "restricted Hartree-Fock molecular orbitals",
+    "verified": true,
+    "topics": [
+      "rhf",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "PopleNesbet1954",
+    "entry": "@article{PopleNesbet1954,\n  author  = {Pople, J. A. and Nesbet, R. K.},\n  title   = {Self-consistent orbitals for radicals},\n  journal = {J. Chem. Phys.},\n  volume  = {22},\n  pages   = {571--572},\n  year    = {1954},\n  doi     = {10.1063/1.1740120}\n}",
+    "note": "unrestricted Hartree-Fock for open shells",
+    "verified": true,
+    "topics": [
+      "uhf",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "JimenezHoyos2011",
+    "entry": "@article{JimenezHoyos2011,\n  author  = {Jim{\\'e}nez-Hoyos, Carlos A. and Henderson, Thomas M. and\n             Scuseria, Gustavo E.},\n  title   = {Generalized {Hartree-Fock} description of molecular dissociation},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {7},\n  pages   = {2667--2674},\n  year    = {2011},\n  doi     = {10.1021/ct200345a}\n}",
+    "note": "generalized (spinor) Hartree-Fock",
+    "verified": true,
+    "topics": [
+      "ghf",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "HohenbergKohn1964",
+    "entry": "@article{HohenbergKohn1964,\n  author  = {Hohenberg, P. and Kohn, W.},\n  title   = {Inhomogeneous Electron Gas},\n  journal = {Phys. Rev.},\n  volume  = {136},\n  pages   = {B864--B871},\n  year    = {1964},\n  doi     = {10.1103/PhysRev.136.B864}\n}",
+    "note": "density functional theory",
+    "verified": true,
+    "topics": [
+      "dft",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "KohnSham1965",
+    "entry": "@article{KohnSham1965,\n  author  = {Kohn, W. and Sham, L. J.},\n  title   = {Self-Consistent Equations Including Exchange and Correlation\n             Effects},\n  journal = {Phys. Rev.},\n  volume  = {140},\n  pages   = {A1133--A1138},\n  year    = {1965},\n  doi     = {10.1103/PhysRev.140.A1133}\n}",
+    "note": "the Kohn-Sham self-consistent equations",
+    "verified": true,
+    "topics": [
+      "dft",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "vonBarthHedin1972",
+    "entry": "@article{vonBarthHedin1972,\n  author  = {von Barth, U. and Hedin, L.},\n  title   = {A local exchange-correlation potential for the spin polarized\n             case: {I}},\n  journal = {J. Phys. C: Solid State Phys.},\n  volume  = {5},\n  pages   = {1629--1642},\n  year    = {1972},\n  doi     = {10.1088/0022-3719/5/13/012}\n}",
+    "note": "the spin interpolation of the local spin-density correlation",
+    "verified": true,
+    "topics": [
+      "xc",
+      "spin"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kubler1988",
+    "entry": "@article{Kubler1988,\n  author  = {K{\\\"u}bler, J. and H{\\\"o}ck, K.-H. and Sticht, J. and\n             Williams, A. R.},\n  title   = {Density functional theory of non-collinear magnetism},\n  journal = {J. Phys. F: Met. Phys.},\n  volume  = {18},\n  pages   = {469--483},\n  year    = {1988},\n  doi     = {10.1088/0305-4608/18/3/018}\n}",
+    "note": "noncollinear spin density functional theory: the local spin axis of two-component (spinor) Kohn-Sham",
+    "verified": true,
+    "topics": [
+      "xc",
+      "spin",
+      "dft"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hobbs2000",
+    "entry": "@article{Hobbs2000,\n  author  = {Hobbs, D. and Kresse, G. and Hafner, J.},\n  title   = {Fully unconstrained noncollinear magnetism within the projector\n             augmented-wave method},\n  journal = {Phys. Rev. B},\n  volume  = {62},\n  pages   = {11556--11570},\n  year    = {2000},\n  doi     = {10.1103/PhysRevB.62.11556}\n}",
+    "note": "the gradient-corrected (PBE) noncollinear functional in the local spin axis: the gradient of the magnetization projected on that axis",
+    "verified": true,
+    "topics": [
+      "xc",
+      "spin",
+      "dft"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vurgaftman2001",
+    "entry": "@article{Vurgaftman2001,\n  author  = {Vurgaftman, I. and Meyer, J. R. and Ram-Mohan, L. R.},\n  title   = {Band parameters for {III-V} compound semiconductors and their\n             alloys},\n  journal = {J. Appl. Phys.},\n  volume  = {89},\n  pages   = {5815--5875},\n  year    = {2001},\n  doi     = {10.1063/1.1368156}\n}",
+    "note": "the measured split-off gaps of III-V semiconductors (GaAs 0.341, AlAs 0.28, AlSb 0.676 eV) a two-component crystal's spin-orbit splitting at Gamma is compared with",
+    "verified": true,
+    "topics": [
+      "spin",
+      "dft",
+      "reference data"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "PerdewZunger1981",
+    "entry": "@article{PerdewZunger1981,\n  author  = {Perdew, J. P. and Zunger, Alex},\n  title   = {Self-interaction correction to density-functional approximations\n             for many-electron systems},\n  journal = {Phys. Rev. B},\n  volume  = {23},\n  pages   = {5048--5079},\n  year    = {1981},\n  doi     = {10.1103/PhysRevB.23.5048}\n}",
+    "note": "the LDA correlation (xc='lda')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "lda"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Furness2020",
+    "entry": "@article{Furness2020,\n  author  = {Furness, James W. and Kaplan, Aaron D. and Ning, Jinliang and\n             Perdew, John P. and Sun, Jianwei},\n  title   = {Accurate and Numerically Efficient {r$^2$SCAN} Meta-Generalized\n             Gradient Approximation},\n  journal = {J. Phys. Chem. Lett.},\n  volume  = {11},\n  pages   = {8208--8215},\n  year    = {2020},\n  doi     = {10.1021/acs.jpclett.0c02405}\n}",
+    "note": "the r2SCAN meta-GGA (xc='r2scan')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "meta-gga"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vydrov2010",
+    "entry": "@article{Vydrov2010,\n  author  = {Vydrov, Oleg A. and Van Voorhis, Troy},\n  title   = {Nonlocal van der {W}aals density functional: The simpler the\n             better},\n  journal = {J. Chem. Phys.},\n  volume  = {133},\n  pages   = {244103},\n  year    = {2010},\n  doi     = {10.1063/1.3521275}\n}",
+    "note": "VV10 nonlocal correlation (xc='pbe+rvv10' / 'r2scan+rvv10')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Sabatini2013",
+    "entry": "@article{Sabatini2013,\n  author  = {Sabatini, Riccardo and Gorni, Tommaso and de Gironcoli,\n             Stefano},\n  title   = {Nonlocal van der {W}aals density functional made simple and\n             efficient},\n  journal = {Phys. Rev. B},\n  volume  = {87},\n  pages   = {041108},\n  year    = {2013},\n  doi     = {10.1103/PhysRevB.87.041108}\n}",
+    "note": "the rVV10 kernel (xc='pbe+rvv10' / 'r2scan+rvv10')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "RomanPerez2009",
+    "entry": "@article{RomanPerez2009,\n  author  = {Rom{'a}n-P{'e}rez, Guillermo and Soler, Jos{'e} M.},\n  title   = {Efficient Implementation of a van der {W}aals Density Functional:\n             Application to Double-Wall Carbon Nanotubes},\n  journal = {Phys. Rev. Lett.},\n  volume  = {103},\n  pages   = {096102},\n  year    = {2009},\n  doi     = {10.1103/PhysRevLett.103.096102}\n}",
+    "note": "the q interpolation of the nonlocal kernel (xc='pbe+rvv10' / 'r2scan+rvv10')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "KingSmith1993",
+    "entry": "@article{KingSmith1993,\n  author  = {King-Smith, R. D. and Vanderbilt, David},\n  title   = {Theory of polarization of crystalline solids},\n  journal = {Phys. Rev. B},\n  volume  = {47},\n  pages   = {1651--1654},\n  year    = {1993},\n  doi     = {10.1103/PhysRevB.47.1651}\n}",
+    "note": "the Berry-phase polarization (get_polarization)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "berry phase"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Resta1994",
+    "entry": "@article{Resta1994,\n  author  = {Resta, Raffaele},\n  title   = {Macroscopic polarization in crystalline dielectrics: the\n             geometric phase approach},\n  journal = {Rev. Mod. Phys.},\n  volume  = {66},\n  pages   = {899--915},\n  year    = {1994},\n  doi     = {10.1103/RevModPhys.66.899}\n}",
+    "note": "the polarization as a geometric phase (get_polarization)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "berry phase"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Berry1984",
+    "entry": "@article{Berry1984,\n  author  = {Berry, Michael Victor},\n  title   = {Quantal phase factors accompanying adiabatic changes},\n  journal = {Proc. R. Soc. Lond. A},\n  volume  = {392},\n  pages   = {45--57},\n  year    = {1984},\n  doi     = {10.1098/rspa.1984.0023}\n}",
+    "note": "the geometric phase (get_berry_phase)",
+    "verified": true,
+    "topics": [
+      "berry phase"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Yu2011",
+    "entry": "@article{Yu2011,\n  author  = {Yu, Rui and Qi, Xiao Liang and Bernevig, Andrei and Fang, Zhong and\n             Dai, Xi},\n  title   = {Equivalent expression of {$\\mathbb{Z}_2$} topological invariant for\n             band insulators using the non-{A}belian {B}erry connection},\n  journal = {Phys. Rev. B},\n  volume  = {84},\n  pages   = {075119},\n  year    = {2011},\n  doi     = {10.1103/PhysRevB.84.075119}\n}",
+    "note": "the Wilson-loop Wannier charge centers (get_berry_phase) and their Z2 counting (get_z2_invariant)",
+    "verified": true,
+    "topics": [
+      "berry phase",
+      "wilson loop",
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Soluyanov2011a",
+    "entry": "@article{Soluyanov2011a,\n  author  = {Soluyanov, Alexey A. and Vanderbilt, David},\n  title   = {Computing topological invariants without inversion symmetry},\n  journal = {Phys. Rev. B},\n  volume  = {83},\n  pages   = {235401},\n  year    = {2011},\n  doi     = {10.1103/PhysRevB.83.235401}\n}",
+    "note": "the Z2 index as the parity of the crossings of the Wannier-center flow (get_wannier_charge_center_flow, get_z2_invariant)",
+    "verified": true,
+    "topics": [
+      "berry phase",
+      "wilson loop",
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Soluyanov2011b",
+    "entry": "@article{Soluyanov2011b,\n  author  = {Soluyanov, Alexey A. and Vanderbilt, David},\n  title   = {Wannier representation of {$\\mathbb{Z}_2$} topological insulators},\n  journal = {Phys. Rev. B},\n  volume  = {83},\n  pages   = {035108},\n  year    = {2011},\n  doi     = {10.1103/PhysRevB.83.035108}\n}",
+    "note": "why the Z2 index comes from the hybrid Wannier centers and not from maximally localized functions (get_z2_invariant)",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Fu2007",
+    "entry": "@article{Fu2007,\n  author  = {Fu, Liang and Kane, C. L.},\n  title   = {Topological insulators with inversion symmetry},\n  journal = {Phys. Rev. B},\n  volume  = {76},\n  pages   = {045302},\n  year    = {2007},\n  doi     = {10.1103/PhysRevB.76.045302}\n}",
+    "note": "the parity criterion for the Z2 index (get_z2_invariant(method='parity'))",
+    "verified": true,
+    "topics": [
+      "z2",
+      "parity"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kane2005",
+    "entry": "@article{Kane2005,\n  author  = {Kane, C. L. and Mele, E. J.},\n  title   = {{$Z_2$} Topological Order and the Quantum Spin {H}all Effect},\n  journal = {Phys. Rev. Lett.},\n  volume  = {95},\n  pages   = {146802},\n  year    = {2005},\n  doi     = {10.1103/PhysRevLett.95.146802}\n}",
+    "note": "the Z2 invariant and the lattice model the Z2 gates are built on",
+    "verified": true,
+    "topics": [
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Bernevig2006",
+    "entry": "@article{Bernevig2006,\n  author  = {Bernevig, B. Andrei and Hughes, Taylor L. and Zhang, Shou-Cheng},\n  title   = {Quantum Spin {H}all Effect and Topological Phase Transition in {HgTe}\n             Quantum Wells},\n  journal = {Science},\n  volume  = {314},\n  pages   = {1757--1761},\n  year    = {2006},\n  doi     = {10.1126/science.1133734}\n}",
+    "note": "the four-band model the Z2 gates are built on",
+    "verified": true,
+    "topics": [
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Zhang2009",
+    "entry": "@article{Zhang2009,\n  author  = {Zhang, Haijun and Liu, Chao-Xing and Qi, Xiao-Liang and Dai, Xi and\n             Fang, Zhong and Zhang, Shou-Cheng},\n  title   = {Topological insulators in {Bi$_2$Se$_3$}, {Bi$_2$Te$_3$} and\n             {Sb$_2$Te$_3$} with a single {D}irac cone on the surface},\n  journal = {Nat. Phys.},\n  volume  = {5},\n  pages   = {438--442},\n  year    = {2009},\n  doi     = {10.1038/nphys1270}\n}",
+    "note": "bulk Bi2Se3 as the Z2 = 1 test crystal of the spin-orbit datasets",
+    "verified": true,
+    "topics": [
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Nakajima1963",
+    "entry": "@article{Nakajima1963,\n  author  = {Nakajima, S.},\n  title   = {The crystal structure of {Bi$_2$Te$_{3-x}$Se$_x$}},\n  journal = {J. Phys. Chem. Solids},\n  volume  = {24},\n  pages   = {479--485},\n  year    = {1963},\n  doi     = {10.1016/0022-3697(63)90207-5}\n}",
+    "note": "the experimental R-3m structure of bulk Bi2Se3 (the companion cell of the Z2 test)",
+    "verified": true,
+    "topics": [
+      "z2"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Fukui2005",
+    "entry": "@article{Fukui2005,\n  author  = {Fukui, Takahiro and Hatsugai, Yasuhiro and Suzuki, Hiroshi},\n  title   = {Chern Numbers in Discretized {B}rillouin Zone: Efficient Method of\n             Computing (Spin) {H}all Conductances},\n  journal = {J. Phys. Soc. Jpn.},\n  volume  = {74},\n  pages   = {1674--1677},\n  year    = {2005},\n  doi     = {10.1143/JPSJ.74.1674}\n}",
+    "note": "the lattice Berry curvature and Chern number (get_berry_curvature, get_chern_number)",
+    "verified": true,
+    "topics": [
+      "berry phase",
+      "chern number"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Thouless1982",
+    "entry": "@article{Thouless1982,\n  author  = {Thouless, D. J. and Kohmoto, M. and Nightingale, M. P. and\n             den Nijs, M.},\n  title   = {Quantized {H}all Conductance in a Two-Dimensional Periodic Potential},\n  journal = {Phys. Rev. Lett.},\n  volume  = {49},\n  pages   = {405--408},\n  year    = {1982},\n  doi     = {10.1103/PhysRevLett.49.405}\n}",
+    "note": "the quantized Hall conductivity of an insulator (get_anomalous_hall_conductivity)",
+    "verified": true,
+    "topics": [
+      "berry phase",
+      "anomalous hall"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Xiao2010",
+    "entry": "@article{Xiao2010,\n  author  = {Xiao, Di and Chang, Ming-Che and Niu, Qian},\n  title   = {Berry phase effects on electronic properties},\n  journal = {Rev. Mod. Phys.},\n  volume  = {82},\n  pages   = {1959--2007},\n  year    = {2010},\n  doi     = {10.1103/RevModPhys.82.1959}\n}",
+    "note": "the Berry curvature and its Hall conductivity, the sign convention (get_berry_curvature, get_anomalous_hall_conductivity)",
+    "verified": true,
+    "topics": [
+      "berry phase",
+      "anomalous hall"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vanderbilt2000",
+    "entry": "@article{Vanderbilt2000,\n  author  = {Vanderbilt, D.},\n  title   = {Berry-phase theory of proper piezoelectric response},\n  journal = {J. Phys. Chem. Solids},\n  volume  = {61},\n  pages   = {147--151},\n  year    = {2000},\n  doi     = {10.1016/S0022-3697(99)00273-5}\n}",
+    "note": "the proper piezoelectric tensor (get_piezoelectric_tensor)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "piezoelectric"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Gonze1997",
+    "entry": "@article{Gonze1997,\n  author  = {Gonze, Xavier and Lee, Changyol},\n  title   = {Dynamical matrices, Born effective charges, dielectric permittivity tensors, and interatomic force constants from density-functional perturbation theory},\n  journal = {Phys. Rev. B},\n  volume  = {55},\n  pages   = {10355--10368},\n  year    = {1997},\n  doi     = {10.1103/PhysRevB.55.10355}\n}",
+    "note": "Born effective charges, force constants and relaxed-ion internal-strain response (get_born_effective_charges, get_piezoelectric_tensor)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "born charges"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Souza2002",
+    "entry": "@article{Souza2002,\n  author  = {Souza, Ivo and {\\'I}{\\~n}iguez, Jorge and Vanderbilt, David},\n  title   = {First-Principles Approach to Insulators in Finite Electric\n             Fields},\n  journal = {Phys. Rev. Lett.},\n  volume  = {89},\n  pages   = {117602},\n  year    = {2002},\n  doi     = {10.1103/PhysRevLett.89.117602}\n}",
+    "note": "the Berry-phase finite electric field (electric_field on a crystal)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "electric field"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Umari2002",
+    "entry": "@article{Umari2002,\n  author  = {Umari, Paolo and Pasquarello, Alfredo},\n  title   = {Ab initio Molecular Dynamics in a Finite Homogeneous Electric\n             Field},\n  journal = {Phys. Rev. Lett.},\n  volume  = {89},\n  pages   = {157602},\n  year    = {2002},\n  doi     = {10.1103/PhysRevLett.89.157602}\n}",
+    "note": "the Berry-phase finite electric field (electric_field on a crystal)",
+    "verified": true,
+    "topics": [
+      "polarization",
+      "electric field"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Marzari1997",
+    "entry": "@article{Marzari1997,\n  author  = {Marzari, Nicola and Vanderbilt, David},\n  title   = {Maximally localized generalized {W}annier functions for composite\n             energy bands},\n  journal = {Phys. Rev. B},\n  volume  = {56},\n  pages   = {12847--12865},\n  year    = {1997},\n  doi     = {10.1103/PhysRevB.56.12847}\n}",
+    "note": "maximally localized Wannier functions (wannier)",
+    "verified": true,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Marzari2012",
+    "entry": "@article{Marzari2012,\n  author  = {Marzari, Nicola and Mostofi, Arash A. and Yates, Jonathan R. and\n             Souza, Ivo and Vanderbilt, David},\n  title   = {Maximally localized {W}annier functions: {T}heory and\n             applications},\n  journal = {Rev. Mod. Phys.},\n  volume  = {84},\n  pages   = {1419--1475},\n  year    = {2012},\n  doi     = {10.1103/RevModPhys.84.1419}\n}",
+    "note": "the review of maximally localized Wannier functions (wannier)",
+    "verified": true,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Souza2001",
+    "entry": "@article{Souza2001,\n  author  = {Souza, Ivo and Marzari, Nicola and Vanderbilt, David},\n  title   = {Maximally localized {W}annier functions for entangled energy\n             bands},\n  journal = {Phys. Rev. B},\n  volume  = {65},\n  pages   = {035109},\n  year    = {2001},\n  doi     = {10.1103/PhysRevB.65.035109}\n}",
+    "note": "the disentanglement of entangled bands (wannier with windows)",
+    "verified": true,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Pipek1989",
+    "entry": "@article{Pipek1989,\n  author  = {Pipek, J{\\'a}nos and Mezey, Paul G.},\n  title   = {A fast intrinsic localization procedure applicable for {\\it ab initio}\n             and semiempirical linear combination of atomic orbital wave functions},\n  journal = {J. Chem. Phys.},\n  volume  = {90},\n  pages   = {4916--4926},\n  year    = {1989},\n  doi     = {10.1063/1.456588}\n}",
+    "note": "intrinsic atomic-population localization (Pipek-Mezey)",
+    "verified": false,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Jonsson2017",
+    "entry": "@article{Jonsson2017,\n  author  = {J{\\'o}nsson, Elvar {\\\"O}. and Lehtola, Susi and Puska, Martti and\n             J{\\'o}nsson, Hannes},\n  title   = {Theory and application of generalized {P}ipek--{M}ezey {W}annier\n             functions},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {13},\n  pages   = {460--474},\n  year    = {2017},\n  doi     = {10.1021/acs.jctc.6b00809}\n}",
+    "note": "periodic generalized Pipek-Mezey Wannier functions (wannier localization='populations')",
+    "verified": false,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Wang2006",
+    "entry": "@article{Wang2006,\n  author  = {Wang, Xinjie and Yates, Jonathan R. and Souza, Ivo and\n             Vanderbilt, David},\n  title   = {{{\\it Ab initio}} calculation of the anomalous {H}all\n             conductivity by {W}annier interpolation},\n  journal = {Phys. Rev. B},\n  volume  = {74},\n  pages   = {195118},\n  year    = {2006},\n  doi     = {10.1103/PhysRevB.74.195118}\n}",
+    "note": "Wannier-interpolated anomalous Hall conductivity and band-sum Berry curvature",
+    "verified": false,
+    "topics": [
+      "wannier",
+      "topology"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Thouless1984",
+    "entry": "@article{Thouless1984,\n  author  = {Thouless, D. J.},\n  title   = {{W}annier functions for magnetic sub-bands},\n  journal = {J. Phys. C: Solid State Phys.},\n  volume  = {17},\n  pages   = {L325--L327},\n  year    = {1984},\n  doi     = {10.1088/0022-3719/17/12/003}\n}",
+    "note": "topological obstruction to exponentially localized Wannier functions in Chern bands",
+    "verified": false,
+    "topics": [
+      "wannier",
+      "topology"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Brouder2007",
+    "entry": "@article{Brouder2007,\n  author  = {Brouder, Christian and Panati, Gianluca and Calandra, Matteo and\n             Mourougane, Christophe and Marzari, Nicola},\n  title   = {Exponential localization of {W}annier functions in insulators},\n  journal = {Phys. Rev. Lett.},\n  volume  = {98},\n  pages   = {046402},\n  year    = {2007},\n  doi     = {10.1103/PhysRevLett.98.046402}\n}",
+    "note": "Chern obstruction for exponentially localized Wannier functions in 2D and 3D",
+    "verified": false,
+    "topics": [
+      "wannier",
+      "topology"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Aryasetiawan2004",
+    "entry": "@article{Aryasetiawan2004,\n  author  = {Aryasetiawan, F. and Imada, M. and Georges, A. and Kotliar, G.\n             and Biermann, S. and Lichtenstein, A. I.},\n  title   = {Frequency-dependent local interactions and low-energy effective\n             models from electronic structure calculations},\n  journal = {Phys. Rev. B},\n  volume  = {70},\n  pages   = {195104},\n  year    = {2004},\n  doi     = {10.1103/PhysRevB.70.195104}\n}",
+    "note": "the constrained random-phase approximation (downfold screening)",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "screening"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Sasioglu2011",
+    "entry": "@article{Sasioglu2011,\n  author  = {{\\c{S}}a{\\c{s}}{\\i}o{\\u{g}}lu, E. and Friedrich, C. and\n             Bl{\\\"u}gel, S.},\n  title   = {Effective {C}oulomb interaction in transition metals from\n             constrained random-phase approximation},\n  journal = {Phys. Rev. B},\n  volume  = {83},\n  pages   = {121101},\n  year    = {2011},\n  doi     = {10.1103/PhysRevB.83.121101}\n}",
+    "note": "the projector-weighted constrained RPA for entangled bands (downfold screening)",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "screening"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Spencer2008",
+    "entry": "@article{Spencer2008,\n  author  = {Spencer, James and Alavi, Ali},\n  title   = {Efficient calculation of the exact exchange energy in periodic\n             systems using a truncated {C}oulomb potential},\n  journal = {Phys. Rev. B},\n  volume  = {77},\n  pages   = {193110},\n  year    = {2008},\n  doi     = {10.1103/PhysRevB.77.193110}\n}",
+    "note": "the truncated Coulomb interaction of the downfolded fragment",
+    "verified": true,
+    "topics": [
+      "wannier"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Sayfutyarova2017",
+    "entry": "@article{Sayfutyarova2017,\n  author  = {Sayfutyarova, Elvira R. and Sun, Qiming and Chan, Garnet\n             Kin-Lic and Knizia, Gerald},\n  title   = {Automated Construction of Molecular Active Spaces from Atomic\n             Valence Orbitals},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {13},\n  pages   = {4063--4078},\n  year    = {2017},\n  doi     = {10.1021/acs.jctc.7b00128}\n}",
+    "note": "the projection onto target atomic orbitals (projectability windows, wannier windows='auto')",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Qiao2023",
+    "entry": "@article{Qiao2023,\n  author  = {Qiao, Junfeng and Pizzi, Giovanni and Marzari, Nicola},\n  title   = {Projectability disentanglement for accurate and automated\n             electronic-structure {H}amiltonians},\n  journal = {npj Comput. Mater.},\n  volume  = {9},\n  pages   = {208},\n  year    = {2023},\n  doi     = {10.1038/s41524-023-01146-w}\n}",
+    "note": "states chosen by projectability for the disentanglement (wannier windows='auto' or 'rpa')",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Damle2017",
+    "entry": "@article{Damle2017,\n  author  = {Damle, Anil and Lin, Lin and Ying, Lexing},\n  title   = {{SCDM-k}: Localized orbitals for solids via selected columns of\n             the density matrix},\n  journal = {J. Comput. Phys.},\n  volume  = {334},\n  pages   = {1--15},\n  year    = {2017},\n  doi     = {10.1016/j.jcp.2016.12.053}\n}",
+    "note": "selected columns of the density matrix for crystals (wannier windows='scdm')",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Damle2018",
+    "entry": "@article{Damle2018,\n  author  = {Damle, Anil and Lin, Lin},\n  title   = {Disentanglement via Entanglement: A Unified Method for {W}annier\n             Localization},\n  journal = {Multiscale Model. Simul.},\n  volume  = {16},\n  pages   = {1392--1410},\n  year    = {2018},\n  doi     = {10.1137/17M1129696}\n}",
+    "note": "the erfc-weighted quasi-density matrix for entangled bands (wannier windows='scdm')",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vitale2020",
+    "entry": "@article{Vitale2020,\n  author  = {Vitale, Valerio and Pizzi, Giovanni and Marrazzo, Antimo and\n             Yates, Jonathan R. and Marzari, Nicola and Mostofi, Arash A.},\n  title   = {Automated high-throughput {W}annierisation},\n  journal = {npj Comput. Mater.},\n  volume  = {6},\n  pages   = {66},\n  year    = {2020},\n  doi     = {10.1038/s41524-020-0312-y}\n}",
+    "note": "the SCDM erfc parameters fitted to the projectability (wannier windows='scdm' without mu and sigma)",
+    "verified": true,
+    "topics": [
+      "wannier",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Scuseria2008",
+    "entry": "@article{Scuseria2008,\n  author  = {Scuseria, Gustavo E. and Henderson, Thomas M. and Sorensen,\n             Danny C.},\n  title   = {The ground state correlation energy of the random phase\n             approximation from a ring coupled cluster doubles approach},\n  journal = {J. Chem. Phys.},\n  volume  = {129},\n  pages   = {231101},\n  year    = {2008},\n  doi     = {10.1063/1.3043729}\n}",
+    "note": "direct RPA as ring coupled-cluster doubles (the amplitudes of natural_orbitals(method='rpa'))",
+    "verified": true,
+    "topics": [
+      "rpa",
+      "selection"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Furche2008",
+    "entry": "@article{Furche2008,\n  author  = {Furche, Filipp},\n  title   = {Developing the random phase approximation into a practical\n             post-{K}ohn-{S}ham correlation model},\n  journal = {J. Chem. Phys.},\n  volume  = {129},\n  pages   = {114105},\n  year    = {2008},\n  doi     = {10.1063/1.2977789}\n}",
+    "note": "the RPA correlation energy from the excitation energies and the imaginary-frequency polarizability (natural_orbitals checks)",
+    "verified": true,
+    "topics": [
+      "rpa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Ning2022",
+    "entry": "@article{Ning2022,\n  author  = {Ning, Jinliang and Kothakonda, Manish and Furness, James W. and\n             Kaplan, Aaron D. and Ehlert, Sebastian and Brandenburg, Jan Gerit\n             and Perdew, John P. and Sun, Jianwei},\n  title   = {Workhorse minimally empirical dispersion-corrected density\n             functional with tests for weakly bound systems: {r$^2$SCAN+rVV10}},\n  journal = {Phys. Rev. B},\n  volume  = {106},\n  pages   = {075422},\n  year    = {2022},\n  doi     = {10.1103/PhysRevB.106.075422}\n}",
+    "note": "r2SCAN+rVV10, b = 11.95 (xc='r2scan+rvv10')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Heyd2003",
+    "entry": "@article{Heyd2003,\n  author  = {Heyd, Jochen and Scuseria, Gustavo E. and Ernzerhof, Matthias},\n  title   = {Hybrid functionals based on a screened {Coulomb} potential},\n  journal = {J. Chem. Phys.},\n  volume  = {118},\n  pages   = {8207--8215},\n  year    = {2003},\n  note    = {Erratum: J. Chem. Phys. 124, 219906 (2006)},\n  doi     = {10.1063/1.1564060}\n}",
+    "note": "the screened hybrid and its short-range exchange hole (xc='hse06')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "hybrid"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Krukau2006",
+    "entry": "@article{Krukau2006,\n  author  = {Krukau, Aliaksandr V. and Vydrov, Oleg A. and Izmaylov, Artur F.\n             and Scuseria, Gustavo E.},\n  title   = {Influence of the exchange screening parameter on the performance\n             of screened hybrid functionals},\n  journal = {J. Chem. Phys.},\n  volume  = {125},\n  pages   = {224106},\n  year    = {2006},\n  doi     = {10.1063/1.2404663}\n}",
+    "note": "the HSE06 screening parameter omega = 0.11 (xc='hse06')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "hybrid"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Paier2005",
+    "entry": "@article{Paier2005,\n  author  = {Paier, Joachim and Hirschl, Robin and Marsman, Martijn\n             and Kresse, Georg},\n  title   = {The {Perdew-Burke-Ernzerhof} exchange-correlation functional\n             applied to the {G2-1} test set using a plane-wave basis set},\n  journal = {J. Chem. Phys.},\n  volume  = {122},\n  pages   = {234102},\n  year    = {2005},\n  doi     = {10.1063/1.1926272}\n}",
+    "note": "exact exchange in the projector augmented-wave method: the one-center correction of a PAW-LCAO hybrid",
+    "verified": true,
+    "topics": [
+      "xc",
+      "hybrid",
+      "paw"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Tkatchenko2009",
+    "entry": "@article{Tkatchenko2009,\n  author  = {Tkatchenko, Alexandre and Scheffler, Matthias},\n  title   = {Accurate Molecular Van Der Waals Interactions from Ground-State\n             Electron Density and Free-Atom Reference Data},\n  journal = {Phys. Rev. Lett.},\n  volume  = {102},\n  pages   = {073005},\n  year    = {2009},\n  doi     = {10.1103/PhysRevLett.102.073005}\n}",
+    "note": "the Tkatchenko-Scheffler dispersion method (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Mermin1965",
+    "entry": "@article{Mermin1965,\n  author  = {Mermin, N. David},\n  title   = {Thermal Properties of the Inhomogeneous Electron Gas},\n  journal = {Phys. Rev.},\n  volume  = {137},\n  pages   = {A1441--A1443},\n  year    = {1965},\n  doi     = {10.1103/PhysRev.137.A1441}\n}",
+    "note": "finite-temperature (smeared) Kohn-Sham occupations",
+    "verified": true,
+    "topics": [
+      "dft",
+      "smearing"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "MethfesselPaxton1989",
+    "entry": "@article{MethfesselPaxton1989,\n  author  = {Methfessel, M. and Paxton, A. T.},\n  title   = {High-precision sampling for {Brillouin}-zone integration in\n             metals},\n  journal = {Phys. Rev. B},\n  volume  = {40},\n  pages   = {3616--3621},\n  year    = {1989},\n  doi     = {10.1103/PhysRevB.40.3616}\n}",
+    "note": "Methfessel-Paxton smearing (smearing='methfessel-paxton')",
+    "verified": true,
+    "topics": [
+      "dft",
+      "smearing"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kerker1981",
+    "entry": "@article{Kerker1981,\n  author  = {Kerker, G. P.},\n  title   = {Efficient iteration scheme for self-consistent pseudopotential\n             calculations},\n  journal = {Phys. Rev. B},\n  volume  = {23},\n  pages   = {3082--3084},\n  year    = {1981},\n  doi     = {10.1103/PhysRevB.23.3082}\n}",
+    "note": "the Kerker preconditioner of the periodic density mixing",
+    "verified": true,
+    "topics": [
+      "dft",
+      "mixing"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Wecker2015",
+    "entry": "@article{Wecker2015,\n  author  = {Wecker, Dave and Hastings, Matthew B. and Troyer, Matthias},\n  title   = {Progress towards practical quantum variational algorithms},\n  journal = {Phys. Rev. A},\n  volume  = {92},\n  pages   = {042303},\n  year    = {2015},\n  doi     = {10.1103/PhysRevA.92.042303}\n}",
+    "note": "Hamiltonian variational ansatz",
+    "verified": true,
+    "topics": [
+      "hva",
+      "vqe"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Grimsley2019",
+    "entry": "@article{Grimsley2019,\n  author  = {Grimsley, Harper R. and Economou, Sophia E. and Barnes, Edwin and\n             Mayhall, Nicholas J.},\n  title   = {An adaptive variational algorithm for exact molecular simulations\n             on a quantum computer},\n  journal = {Nat. Commun.},\n  volume  = {10},\n  pages   = {3007},\n  year    = {2019},\n  doi     = {10.1038/s41467-019-10988-2}\n}",
+    "note": "ADAPT-VQE; also the fermionic operator pool",
+    "verified": true,
+    "topics": [
+      "adapt",
+      "pool"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Peruzzo2014",
+    "entry": "@article{Peruzzo2014,\n  author  = {Peruzzo, Alberto and McClean, Jarrod and Shadbolt, Peter and\n             Yung, Man-Hong and Zhou, Xiao-Qi and Love, Peter J. and\n             Aspuru-Guzik, Al{\\'a}n and O'Brien, Jeremy L.},\n  title   = {A variational eigenvalue solver on a photonic quantum processor},\n  journal = {Nat. Commun.},\n  volume  = {5},\n  pages   = {4213},\n  year    = {2014},\n  doi     = {10.1038/ncomms5213}\n}",
+    "note": "the variational quantum eigensolver",
+    "verified": true,
+    "topics": [
+      "vqe"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Romero2019",
+    "entry": "@article{Romero2019,\n  author  = {Romero, Jonathan and Babbush, Ryan and McClean, Jarrod R. and\n             Hempel, Cornelius and Love, Peter J. and Aspuru-Guzik, Al{\\'a}n},\n  title   = {Strategies for quantum computing molecular energies using the\n             unitary coupled cluster ansatz},\n  journal = {Quantum Sci. Technol.},\n  volume  = {4},\n  pages   = {014008},\n  year    = {2019},\n  doi     = {10.1088/2058-9565/aad3e4}\n}",
+    "note": "the UCCSD ansatz",
+    "verified": true,
+    "topics": [
+      "uccsd"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Higgott2019",
+    "entry": "@article{Higgott2019,\n  author  = {Higgott, Oscar and Wang, Daochen and Brierley, Stephen},\n  title   = {Variational quantum computation of excited states},\n  journal = {Quantum},\n  volume  = {3},\n  pages   = {156},\n  year    = {2019},\n  doi     = {10.22331/q-2019-07-01-156}\n}",
+    "note": "excited states by variational quantum deflation (energy_levels)",
+    "verified": true,
+    "topics": [
+      "deflation"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Nakanishi2019",
+    "entry": "@article{Nakanishi2019,\n  author  = {Nakanishi, Ken M. and Mitarai, Kosuke and Fujii, Keisuke},\n  title   = {Subspace-search variational quantum eigensolver for excited states},\n  journal = {Phys. Rev. Res.},\n  volume  = {1},\n  pages   = {033062},\n  year    = {2019},\n  doi     = {10.1103/PhysRevResearch.1.033062}\n}",
+    "note": "the subspace-search solvers",
+    "verified": true,
+    "topics": [
+      "subspace"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Metropolis1953",
+    "entry": "@article{Metropolis1953,\n  author  = {Metropolis, Nicholas and Rosenbluth, Arianna W. and\n             Rosenbluth, Marshall N. and Teller, Augusta H. and Teller, Edward},\n  title   = {Equation of state calculations by fast computing machines},\n  journal = {J. Chem. Phys.},\n  volume  = {21},\n  pages   = {1087},\n  year    = {1953},\n  doi     = {10.1063/1.1699114}\n}",
+    "note": "the Metropolis acceptance of the VASQA architecture chain",
+    "verified": true,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hastings1970",
+    "entry": "@article{Hastings1970,\n  author  = {Hastings, W. K.},\n  title   = {Monte {C}arlo sampling methods using {M}arkov chains and their\n             applications},\n  journal = {Biometrika},\n  volume  = {57},\n  pages   = {97},\n  year    = {1970},\n  doi     = {10.1093/biomet/57.1.97}\n}",
+    "note": "the proposal-ratio correction of the VASQA architecture chain",
+    "verified": true,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kirkpatrick1983",
+    "entry": "@article{Kirkpatrick1983,\n  author  = {Kirkpatrick, S. and Gelatt, C. D. and Vecchi, M. P.},\n  title   = {Optimization by simulated annealing},\n  journal = {Science},\n  volume  = {220},\n  pages   = {671},\n  year    = {1983},\n  doi     = {10.1126/science.220.4598.671}\n}",
+    "note": "the annealed architecture temperature of VASQA",
+    "verified": true,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hukushima1996",
+    "entry": "@article{Hukushima1996,\n  author  = {Hukushima, Koji and Nemoto, Koji},\n  title   = {Exchange {M}onte {C}arlo method and application to spin glass\n             simulations},\n  journal = {J. Phys. Soc. Jpn.},\n  volume  = {65},\n  pages   = {1604},\n  year    = {1996},\n  doi     = {10.1143/JPSJ.65.1604}\n}",
+    "note": "the replica exchange of the VASQA architecture chain (replicas > 1)",
+    "verified": false,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Gilmer2017",
+    "entry": "@inproceedings{Gilmer2017,\n  author    = {Gilmer, Justin and Schoenholz, Samuel S. and Riley, Patrick F.\n               and Vinyals, Oriol and Dahl, George E.},\n  title     = {Neural message passing for quantum chemistry},\n  booktitle = {Proceedings of the 34th International Conference on Machine\n               Learning},\n  series    = {Proceedings of Machine Learning Research},\n  volume    = {70},\n  pages     = {1263--1272},\n  year      = {2017}\n}",
+    "note": "the Hamiltonian message-passing network of VALSQA's proposal",
+    "verified": false,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kitaev1995",
+    "entry": "@misc{Kitaev1995,\n  author        = {Kitaev, A. Yu.},\n  title         = {Quantum measurements and the {A}belian stabilizer problem},\n  year          = {1995},\n  eprint        = {quant-ph/9511026},\n  archivePrefix = {arXiv},\n  doi           = {10.48550/arXiv.quant-ph/9511026}\n}",
+    "note": "quantum phase estimation",
+    "verified": true,
+    "topics": [
+      "qpe"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "AspuruGuzik2005",
+    "entry": "@article{AspuruGuzik2005,\n  author  = {Aspuru-Guzik, Al{\\'a}n and Dutoi, Anthony D. and Love, Peter J.\n             and Head-Gordon, Martin},\n  title   = {Simulated quantum computation of molecular energies},\n  journal = {Science},\n  volume  = {309},\n  pages   = {1704--1707},\n  year    = {2005},\n  doi     = {10.1126/science.1113479}\n}",
+    "note": "phase estimation applied to molecular energies",
+    "verified": true,
+    "topics": [
+      "qpe"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Sim2019",
+    "entry": "@article{Sim2019,\n  author  = {Sim, Sukin and Johnson, Peter D. and Aspuru-Guzik, Al{\\'a}n},\n  title   = {Expressibility and entangling capability of parameterized quantum\n             circuits for hybrid quantum-classical algorithms},\n  journal = {Adv. Quantum Technol.},\n  volume  = {2},\n  pages   = {1900070},\n  year    = {2019},\n  doi     = {10.1002/qute.201900070}\n}",
+    "note": "the expressibility diagnostic",
+    "verified": true,
+    "topics": [
+      "expressivity"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "BeebeLinderberg1977",
+    "entry": "@article{BeebeLinderberg1977,\n  author  = {Beebe, Nelson H. F. and Linderberg, Jan},\n  title   = {Simplifications in the generation and transformation of\n             two-electron integrals in molecular calculations},\n  journal = {Int. J. Quantum Chem.},\n  volume  = {12},\n  pages   = {683--705},\n  year    = {1977},\n  doi     = {10.1002/qua.560120408}\n}",
+    "note": "Cholesky-factored two-electron integrals (two_body cholesky)",
+    "verified": true,
+    "topics": [
+      "cholesky",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Koch2003",
+    "entry": "@article{Koch2003,\n  author  = {Koch, Henrik and S{\\'a}nchez de Mer{\\'a}s, Alfredo and\n             Pedersen, Thomas Bondo},\n  title   = {Reduced scaling in electronic structure calculations using\n             {C}holesky decompositions},\n  journal = {J. Chem. Phys.},\n  volume  = {118},\n  pages   = {9481--9484},\n  year    = {2003},\n  doi     = {10.1063/1.1578621}\n}",
+    "note": "Cholesky-factored two-electron integrals (two_body cholesky)",
+    "verified": true,
+    "topics": [
+      "cholesky",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Folkestad2019",
+    "entry": "@article{Folkestad2019,\n  author  = {Folkestad, Sarai D. and Kj{\\o}nstad, Eirik F. and Koch, Henrik},\n  title   = {An efficient algorithm for {C}holesky decomposition of electron\n             repulsion integrals},\n  journal = {J. Chem. Phys.},\n  volume  = {150},\n  pages   = {194112},\n  year    = {2019},\n  doi     = {10.1063/1.5083802}\n}",
+    "note": "the batched two-step pivots of the Cholesky integrals (two_body cholesky)",
+    "verified": true,
+    "topics": [
+      "cholesky",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Aquilante2008",
+    "entry": "@article{Aquilante2008,\n  author  = {Aquilante, Francesco and Lindh, Roland and Pedersen, Thomas\n             Bondo},\n  title   = {Analytic derivatives for the {C}holesky representation of the\n             two-electron integrals},\n  journal = {J. Chem. Phys.},\n  volume  = {129},\n  pages   = {034106},\n  year    = {2008},\n  doi     = {10.1063/1.2955755}\n}",
+    "note": "fixed Cholesky pivots as a Coulomb-metric fitting basis, smooth in the nuclear positions (two_body cholesky forces)",
+    "verified": true,
+    "topics": [
+      "cholesky",
+      "integrals",
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "HandySchaefer1984",
+    "entry": "@article{HandySchaefer1984,\n  author  = {Handy, Nicholas C. and Schaefer, III, Henry F.},\n  title   = {On the evaluation of analytic energy derivatives for correlated\n             wave functions},\n  journal = {J. Chem. Phys.},\n  volume  = {81},\n  pages   = {5031--5033},\n  year    = {1984},\n  doi     = {10.1063/1.447489}\n}",
+    "note": "the z-vector: one linear solve replaces a response equation per nuclear coordinate (the orbital response of active-space forces, and the parameter z-vector of the variational force's Lagrangian correction)",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Helgaker1989",
+    "entry": "@article{Helgaker1989,\n  author  = {Helgaker, Trygve and J{\\o}rgensen, Poul},\n  title   = {Configuration-interaction energy derivatives in a fully\n             variational formulation},\n  journal = {Theor. Chim. Acta},\n  volume  = {75},\n  pages   = {111--127},\n  year    = {1989},\n  doi     = {10.1007/BF00527713}\n}",
+    "note": "the Lagrangian formulation of energy derivatives: the stationarity conditions added with multipliers make the energy variational in every parameter (the residual-gradient correction of variational forces)",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Mitarai2020",
+    "entry": "@article{Mitarai2020,\n  author  = {Mitarai, Kosuke and Nakagawa, Yuya O. and Mizukami, Wataru},\n  title   = {Theory of analytical energy derivatives for the variational\n             quantum eigensolver},\n  journal = {Phys. Rev. Res.},\n  volume  = {2},\n  pages   = {013129},\n  year    = {2020},\n  doi     = {10.1103/PhysRevResearch.2.013129}\n}",
+    "note": "analytic energy derivatives of a variational quantum state, with the response of its parameters and orbitals (variational forces)",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Pople1979",
+    "entry": "@article{Pople1979,\n  author  = {Pople, J. A. and Krishnan, R. and Schlegel, H. B. and Binkley, J. S.},\n  title   = {Derivative studies in Hartree-Fock and M{\\o}ller-Plesset theories},\n  journal = {Int. J. Quantum Chem.},\n  volume  = {16},\n  number  = {S13},\n  pages   = {225--241},\n  year    = {1979},\n  doi     = {10.1002/qua.560160825}\n}",
+    "note": "the coupled-perturbed Hartree-Fock response and the MP2 gradient theory of the orbital response in the analytic variational forces",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "GerrattMills1968",
+    "entry": "@article{GerrattMills1968,\n  author  = {Gerratt, J. and Mills, I. M.},\n  title   = {Force constants and dipole-moment derivatives of molecules from\n             perturbed {Hartree}-{Fock} calculations. {I}},\n  journal = {J. Chem. Phys.},\n  volume  = {49},\n  number  = {4},\n  pages   = {1719--1729},\n  year    = {1968},\n  doi     = {10.1063/1.1670299}\n}",
+    "note": "the coupled-perturbed Hartree-Fock equations of the orbital response in the analytic variational forces",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Pulay1969",
+    "entry": "@article{Pulay1969,\n  author  = {Pulay, P.},\n  title   = {Ab initio calculation of force constants and equilibrium\n             geometries in polyatomic molecules. {I}. {T}heory},\n  journal = {Mol. Phys.},\n  volume  = {17},\n  pages   = {197--204},\n  year    = {1969},\n  doi     = {10.1080/00268976900100941}\n}",
+    "note": "the basis-function (Pulay) term of the nuclear gradient with atom-centered orbitals",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Dudarev1998",
+    "entry": "@article{Dudarev1998,\n  author  = {Dudarev, S. L. and Botton, G. A. and Savrasov, S. Y. and\n             Humphreys, C. J. and Sutton, A. P.},\n  title   = {Electron-energy-loss spectra and the structural stability of\n             nickel oxide: an {LSDA+U} study},\n  journal = {Phys. Rev. B},\n  volume  = {57},\n  pages   = {1505--1509},\n  year    = {1998},\n  doi     = {10.1103/PhysRevB.57.1505}\n}",
+    "note": "the on-site Hubbard correction (hubbard_u) of a Kohn-Sham calculation",
+    "verified": true,
+    "topics": [
+      "dft",
+      "hubbard"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Liechtenstein1995",
+    "entry": "@article{Liechtenstein1995,\n  author  = {Liechtenstein, A. I. and Anisimov, V. I. and Zaanen, J.},\n  title   = {Density-functional theory and strong interactions: Orbital ordering in {Mott-Hubbard} insulators},\n  journal = {Phys. Rev. B},\n  volume  = {52},\n  pages   = {R5467--R5470},\n  year    = {1995},\n  doi     = {10.1103/PhysRevB.52.R5467}\n}",
+    "note": "the rotationally invariant DFT+U method with Slater integrals (Liechtenstein form)",
+    "verified": true,
+    "topics": [
+      "dft",
+      "hubbard"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Cococcioni2005",
+    "entry": "@article{Cococcioni2005,\n  author  = {Cococcioni, M. and de Gironcoli, S.},\n  title   = {Linear response approach to the calculation of the effective interaction parameters in the {LDA+U} method},\n  journal = {Phys. Rev. B},\n  volume  = {71},\n  pages   = {035105},\n  year    = {2005},\n  doi     = {10.1103/PhysRevB.71.035105}\n}",
+    "note": "the linear response determination of Hubbard parameters",
+    "verified": true,
+    "topics": [
+      "dft",
+      "hubbard",
+      "response"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Motta2021",
+    "entry": "@article{Motta2021,\n  author  = {Motta, Mario and Ye, Erika and McClean, Jarrod R. and Li, Zhendong\n             and Minnich, Austin J. and Babbush, Ryan and Chan, Garnet Kin-Lic},\n  title   = {Low rank representations for quantum simulation of electronic\n             structure},\n  journal = {npj Quantum Inf.},\n  volume  = {7},\n  pages   = {83},\n  year    = {2021},\n  doi     = {10.1038/s41534-021-00416-z}\n}",
+    "note": "the double factorization of the two-body operator behind measurement_scheme='double-factorized'",
+    "verified": true,
+    "topics": [
+      "measurement",
+      "double_factorization"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Peng2017",
+    "entry": "@article{Peng2017,\n  author  = {Peng, Bo and Kowalski, Karol},\n  title   = {Highly efficient and scalable compound decomposition of two-electron\n             integral tensor and its application in coupled cluster calculations},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {13},\n  pages   = {4179--4192},\n  year    = {2017},\n  doi     = {10.1021/acs.jctc.7b00605}\n}",
+    "note": "the second (eigen) factorization of each Cholesky vector behind two_body representation 'double-factorized'",
+    "verified": false,
+    "topics": [
+      "double_factorization"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "vonBurg2021",
+    "entry": "@article{vonBurg2021,\n  author  = {von Burg, Vera and Low, Guang Hao and H{\"a}ner, Thomas and\n             Steiger, Damian S. and Reiher, Markus and Roetteler, Martin and\n             Troyer, Matthias},\n  title   = {Quantum computing enhanced computational catalysis},\n  journal = {Phys. Rev. Res.},\n  volume  = {3},\n  pages   = {033055},\n  year    = {2021},\n  doi     = {10.1103/PhysRevResearch.3.033055}\n}",
+    "note": "the truncated double-factorized Hamiltonian behind two_body representation 'double-factorized'",
+    "verified": false,
+    "topics": [
+      "double_factorization"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Huggins2021",
+    "entry": "@article{Huggins2021,\n  author  = {Huggins, William J. and McClean, Jarrod R. and Rubin, Nicholas C.\n             and Jiang, Zhang and Wiebe, Nathan and Whaley, K. Birgitta and\n             Babbush, Ryan},\n  title   = {Efficient and noise resilient measurements for quantum chemistry\n             on near-term quantum computers},\n  journal = {npj Quantum Inf.},\n  volume  = {7},\n  pages   = {23},\n  year    = {2021},\n  doi     = {10.1038/s41534-020-00341-7}\n}",
+    "note": "measuring an energy in the bases of a factorized Hamiltonian (measurement_scheme='double-factorized')",
+    "verified": true,
+    "topics": [
+      "measurement",
+      "double_factorization"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kivlichan2018",
+    "entry": "@article{Kivlichan2018,\n  author  = {Kivlichan, Ian D. and McClean, Jarrod and Wiebe, Nathan and\n             Gidney, Craig and Aspuru-Guzik, Al{\\'a}n and Chan, Garnet Kin-Lic\n             and Babbush, Ryan},\n  title   = {Quantum simulation of electronic structure with linear depth and\n             connectivity},\n  journal = {Phys. Rev. Lett.},\n  volume  = {120},\n  pages   = {110501},\n  year    = {2018},\n  doi     = {10.1103/PhysRevLett.120.110501}\n}",
+    "note": "the Givens rotations on neighboring modes that change the measurement basis of measurement_scheme='double-factorized'",
+    "verified": true,
+    "topics": [
+      "measurement",
+      "double_factorization",
+      "givens"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Lanczos1950",
+    "entry": "@article{Lanczos1950,\n  author  = {Lanczos, Cornelius},\n  title   = {An iteration method for the solution of the eigenvalue problem of\n             linear differential and integral operators},\n  journal = {J. Res. Natl. Bur. Stand.},\n  volume  = {45},\n  pages   = {255--282},\n  year    = {1950},\n  doi     = {10.6028/jres.045.026}\n}",
+    "note": "the Lanczos tridiagonalization whose Ritz values and weights are the poles of the spectral function (molecular::spectral)",
+    "verified": true,
+    "topics": [
+      "spectral",
+      "krylov"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "BradleyTerry1952",
+    "entry": "@article{BradleyTerry1952,\n  author  = {Bradley, Ralph Allan and Terry, Milton E.},\n  title   = {Rank analysis of incomplete block designs: {I}. {T}he method of\n             paired comparisons},\n  journal = {Biometrika},\n  volume  = {39},\n  pages   = {324--345},\n  year    = {1952},\n  doi     = {10.2307/2334029}\n}",
+    "note": "the pairwise Bradley-Terry ranker of VALSQA's proposal (quantum::search::learning::ranker)",
+    "verified": true,
+    "topics": [
+      "vasqa",
+      "ranker"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kuhn1955",
+    "entry": "@article{Kuhn1955,\n  author  = {Kuhn, Harold W.},\n  title   = {The {H}ungarian method for the assignment problem},\n  journal = {Naval Res. Logist. Q.},\n  volume  = {2},\n  pages   = {83--97},\n  year    = {1955},\n  doi     = {10.1002/nav.3800020109}\n}",
+    "note": "the minimum-cost assignment (dual potentials, augmenting paths) that follows orbitals between displaced geometries (math::assignment)",
+    "verified": true,
+    "topics": [
+      "assignment",
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Munkres1957",
+    "entry": "@article{Munkres1957,\n  author  = {Munkres, James},\n  title   = {Algorithms for the assignment and transportation problems},\n  journal = {J. Soc. Ind. Appl. Math.},\n  volume  = {5},\n  pages   = {32--38},\n  year    = {1957},\n  doi     = {10.1137/0105003}\n}",
+    "note": "the O(n^3) form of the Hungarian assignment algorithm (math::assignment)",
+    "verified": true,
+    "topics": [
+      "assignment",
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Schoenemann1966",
+    "entry": "@article{Schoenemann1966,\n  author  = {Sch{\\\"o}nemann, Peter H.},\n  title   = {A generalized solution of the orthogonal {P}rocrustes problem},\n  journal = {Psychometrika},\n  volume  = {31},\n  pages   = {1--10},\n  year    = {1966},\n  doi     = {10.1007/BF02289451}\n}",
+    "note": "the Procrustes (polar-factor) rotation that aligns degenerate orbitals between displaced geometries and orients the spin of a spinor crystal",
+    "verified": true,
+    "topics": [
+      "forces",
+      "spin-orbit"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Richardson1911",
+    "entry": "@article{Richardson1911,\n  author  = {Richardson, Lewis Fry},\n  title   = {The approximate arithmetical solution by finite differences of\n             physical problems involving differential equations, with an\n             application to the stresses in a masonry dam},\n  journal = {Philos. Trans. R. Soc. London, Ser. A},\n  volume  = {210},\n  pages   = {307--357},\n  year    = {1911},\n  doi     = {10.1098/rsta.1911.0009}\n}",
+    "note": "the Richardson extrapolation of the finite-difference force response (quantum::response), of the Hubbard response and of the confined orbitals",
+    "verified": true,
+    "topics": [
+      "forces",
+      "extrapolation"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "SaundersHillier1973",
+    "entry": "@article{SaundersHillier1973,\n  author  = {Saunders, V. R. and Hillier, I. H.},\n  title   = {A ``level-shifting'' method for converging closed shell\n             {H}artree--{F}ock wave functions},\n  journal = {Int. J. Quantum Chem.},\n  volume  = {7},\n  pages   = {699--705},\n  year    = {1973},\n  doi     = {10.1002/qua.560070407}\n}",
+    "note": "the level shift that holds a Hartree-Fock or Kohn-Sham SCF that turned uphill on the aufbau side (molecular::scf, molecular::dft)",
+    "verified": true,
+    "topics": [
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Davidson1975",
+    "entry": "@article{Davidson1975,\n  author  = {Davidson, Ernest R.},\n  title   = {The iterative calculation of a few of the lowest eigenvalues and\n             corresponding eigenvectors of large real-symmetric matrices},\n  journal = {J. Comput. Phys.},\n  volume  = {17},\n  pages   = {87--94},\n  year    = {1975},\n  doi     = {10.1016/0021-9991(75)90065-0}\n}",
+    "note": "the block Davidson eigensolver of the crystal SCF (eigensolver='davidson')",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "WoodZunger1985",
+    "entry": "@article{WoodZunger1985,\n  author  = {Wood, D. M. and Zunger, A.},\n  title   = {A new method for diagonalising large matrices},\n  journal = {J. Phys. A: Math. Gen.},\n  volume  = {18},\n  pages   = {1343--1359},\n  year    = {1985},\n  doi     = {10.1088/0305-4470/18/9/018}\n}",
+    "note": "the residual-minimization (RMM-DIIS) eigensolver of the crystal SCF (eigensolver='rmm-diis' and 'mixed')",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "FuHo1983",
+    "entry": "@article{FuHo1983,\n  author  = {Fu, C.-L. and Ho, K.-M.},\n  title   = {First-principles calculation of the equilibrium ground-state\n             properties of transition metals: {A}pplications to {N}b and {M}o},\n  journal = {Phys. Rev. B},\n  volume  = {28},\n  pages   = {5480--5486},\n  year    = {1983},\n  doi     = {10.1103/PhysRevB.28.5480}\n}",
+    "note": "Gaussian smearing of the occupations (smearing='gaussian')",
+    "verified": true,
+    "topics": [
+      "dft",
+      "smearing"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Trotter1959",
+    "entry": "@article{Trotter1959,\n  author  = {Trotter, H. F.},\n  title   = {On the product of semi-groups of operators},\n  journal = {Proc. Am. Math. Soc.},\n  volume  = {10},\n  pages   = {545--551},\n  year    = {1959},\n  doi     = {10.1090/S0002-9939-1959-0108732-6}\n}",
+    "note": "the product of exponentials that is a Trotterized ansatz (trotter=True) and the first-order product formula of time_evolution",
+    "verified": true,
+    "topics": [
+      "trotter",
+      "dynamics"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Strang1968",
+    "entry": "@article{Strang1968,\n  author  = {Strang, Gilbert},\n  title   = {On the construction and comparison of difference schemes},\n  journal = {SIAM J. Numer. Anal.},\n  volume  = {5},\n  pages   = {506--517},\n  year    = {1968},\n  doi     = {10.1137/0705041}\n}",
+    "note": "the symmetric second-order splitting that is the default order of workflows.time_evolution",
+    "verified": true,
+    "topics": [
+      "trotter",
+      "dynamics"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Suzuki1991",
+    "entry": "@article{Suzuki1991,\n  author  = {Suzuki, Masuo},\n  title   = {General theory of fractal path integrals with applications to\n             many-body theories and statistical physics},\n  journal = {J. Math. Phys.},\n  volume  = {32},\n  pages   = {400--407},\n  year    = {1991},\n  doi     = {10.1063/1.529425}\n}",
+    "note": "the recursive higher-order product formulas of workflows.time_evolution (order 4 and above)",
+    "verified": true,
+    "topics": [
+      "trotter",
+      "dynamics"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "GoogleQuantumAI2025",
+    "entry": "@article{GoogleQuantumAI2025,\n  author  = {{Google Quantum AI and Collaborators}},\n  title   = {Observation of constructive interference at the edge of quantum\n             ergodicity},\n  journal = {Nature},\n  volume  = {646},\n  pages   = {825--830},\n  year    = {2025},\n  doi     = {10.1038/s41586-025-09526-6}\n}",
+    "note": "the nested Pauli echoes (workflows.nested_otoc) and the dipole-kicked echo (workflows.quantum_echoes)",
+    "verified": true,
+    "topics": [
+      "dynamics",
+      "echoes"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Mitarai2018",
+    "entry": "@article{Mitarai2018,\n  author  = {Mitarai, K. and Negoro, M. and Kitagawa, M. and Fujii, K.},\n  title   = {Quantum circuit learning},\n  journal = {Phys. Rev. A},\n  volume  = {98},\n  pages   = {032309},\n  year    = {2018},\n  doi     = {10.1103/PhysRevA.98.032309}\n}",
+    "note": "the parameter-shift gradient of a circuit-executed energy (quantum::execution)",
+    "verified": true,
+    "topics": [
+      "gradient",
+      "circuits"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Schuld2019",
+    "entry": "@article{Schuld2019,\n  author  = {Schuld, Maria and Bergholm, Ville and Gogolin, Christian and\n             Izaac, Josh and Killoran, Nathan},\n  title   = {Evaluating analytic gradients on quantum hardware},\n  journal = {Phys. Rev. A},\n  volume  = {99},\n  pages   = {032331},\n  year    = {2019},\n  doi     = {10.1103/PhysRevA.99.032331}\n}",
+    "note": "the parameter-shift rule for generators with two eigenvalues (quantum::execution)",
+    "verified": true,
+    "topics": [
+      "gradient",
+      "circuits"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Feynman1939",
+    "entry": "@article{Feynman1939,\n  author  = {Feynman, R. P.},\n  title   = {Forces in molecules},\n  journal = {Phys. Rev.},\n  volume  = {56},\n  pages   = {340--343},\n  year    = {1939},\n  doi     = {10.1103/PhysRev.56.340}\n}",
+    "note": "the Hellmann-Feynman term of the analytic forces and stresses",
+    "verified": true,
+    "topics": [
+      "forces"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "ChuDalgarno2004",
+    "entry": "@article{ChuDalgarno2004,\n  author  = {Chu, Xi and Dalgarno, A.},\n  title   = {Linear response time-dependent density functional theory for van\n             der {W}aals coefficients},\n  journal = {J. Chem. Phys.},\n  volume  = {121},\n  pages   = {4083--4088},\n  year    = {2004},\n  doi     = {10.1063/1.1779576}\n}",
+    "note": "the free-atom polarizabilities and C6 coefficients of the Tkatchenko-Scheffler correction (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Ruiz2012",
+    "entry": "@article{Ruiz2012,\n  author  = {Ruiz, Victor G. and Liu, Wei and Zojer, Egbert and Scheffler,\n             Matthias and Tkatchenko, Alexandre},\n  title   = {Density-functional theory with screened van der {W}aals\n             interactions for the modeling of hybrid inorganic-organic\n             systems},\n  journal = {Phys. Rev. Lett.},\n  volume  = {108},\n  pages   = {146103},\n  year    = {2012},\n  doi     = {10.1103/PhysRevLett.108.146103}\n}",
+    "note": "the free-atom reference data of the Tkatchenko-Scheffler correction (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Grimme2006",
+    "entry": "@article{Grimme2006,\n  author  = {Grimme, Stefan},\n  title   = {Semiempirical {GGA}-type density functional constructed with a\n             long-range dispersion correction},\n  journal = {J. Comput. Chem.},\n  volume  = {27},\n  pages   = {1787--1799},\n  year    = {2006},\n  doi     = {10.1002/jcc.20495}\n}",
+    "note": "the van der Waals radii of the Tkatchenko-Scheffler correction (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hirshfeld1977",
+    "entry": "@article{Hirshfeld1977,\n  author  = {Hirshfeld, F. L.},\n  title   = {Bonded-atom fragments for describing molecular charge densities},\n  journal = {Theor. Chim. Acta},\n  volume  = {44},\n  pages   = {129--138},\n  year    = {1977},\n  doi     = {10.1007/BF00549096}\n}",
+    "note": "the Hirshfeld partition of the density behind the effective atomic volumes of the Tkatchenko-Scheffler correction (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Cordero2008",
+    "entry": "@article{Cordero2008,\n  author  = {Cordero, Beatriz and G{\\'o}mez, Ver{\\'o}nica and\n             Platero-Prats, Ana E. and Rev{\\'e}s, Marc and\n             Echeverr{\\'i}a, Jorge and Cremades, Eduard and\n             Barrag{\\'a}n, Flavia and Alvarez, Santiago},\n  title   = {Covalent radii revisited},\n  journal = {Dalton Trans.},\n  pages   = {2832--2838},\n  year    = {2008},\n  doi     = {10.1039/b801115j}\n}",
+    "note": "the covalent radii of the PAW dataset quality diagnostics (paw::diagnose::quality)",
+    "verified": true,
+    "topics": [
+      "paw",
+      "diagnostics"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "SlaterKoster1954",
+    "entry": "@article{SlaterKoster1954,\n  author  = {Slater, J. C. and Koster, G. F.},\n  title   = {Simplified {LCAO} method for the periodic potential problem},\n  journal = {Phys. Rev.},\n  volume  = {94},\n  pages   = {1498--1524},\n  year    = {1954},\n  doi     = {10.1103/PhysRev.94.1498}\n}",
+    "note": "the Bloch sum of a localized-orbital Hamiltonian, H(k) = sum_R exp(ik.R) H_R, that unfolds the supercell mean field onto the primitive cell and interpolates its bands (molecular::periodic)",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "bands"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Kuhn1960",
+    "entry": "@article{Kuhn1960,\n  author  = {Kuhn, Harold W.},\n  title   = {Some combinatorial lemmas in topology},\n  journal = {IBM J. Res. Dev.},\n  volume  = {4},\n  pages   = {518--524},\n  year    = {1960},\n  doi     = {10.1147/rd.45.0518}\n}",
+    "note": "the split of a grid cell into six tetrahedra along its main diagonal (math::isosurface, Viewer3D)",
+    "verified": true,
+    "topics": [
+      "isosurface",
+      "viewer"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Doi1991",
+    "entry": "@article{Doi1991,\n  author  = {Doi, Akio and Koide, Akio},\n  title   = {An efficient method of triangulating equi-valued surfaces by\n             using tetrahedral cells},\n  journal = {IEICE Trans. Inf. Syst.},\n  volume  = {E74},\n  year    = {1991}\n}",
+    "note": "marching tetrahedra, the isosurface extraction of Viewer3D (math::isosurface)",
+    "verified": false,
+    "topics": [
+      "isosurface",
+      "viewer"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "RungeGross1984",
+    "entry": "@article{RungeGross1984,\n  author  = {Runge, Erich and Gross, E. K. U.},\n  title   = {Density-functional theory for time-dependent systems},\n  journal = {Phys. Rev. Lett.},\n  volume  = {52},\n  pages   = {997--1000},\n  year    = {1984},\n  doi     = {10.1103/PhysRevLett.52.997}\n}",
+    "note": "the foundation of time-dependent DFT, behind get_excitations",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Casida1995",
+    "entry": "@incollection{Casida1995,\n  author    = {Casida, Mark E.},\n  title     = {Time-dependent density functional response theory for molecules},\n  booktitle = {Recent Advances in Density Functional Methods, Part I},\n  editor    = {Chong, Delano P.},\n  publisher = {World Scientific},\n  pages     = {155--192},\n  year      = {1995}\n}",
+    "note": "the Casida equations of linear-response TDDFT (get_excitations, approximation='casida'; molecular::excitations)",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "CastroMarquesRubio2004",
+    "entry": "@article{CastroMarquesRubio2004,\n  author  = {Castro, Alberto and Marques, Miguel A. L. and Rubio, Angel},\n  title   = {Propagators for the time-dependent {Kohn-Sham} equations},\n  journal = {J. Chem. Phys.},\n  volume  = {121},\n  pages   = {3425--3433},\n  year    = {2004},\n  doi     = {10.1063/1.1774980}\n}",
+    "note": "the enforced time-reversal symmetry (ETRS) propagator and its approximation AETRS (get_real_time, propagator='etrs'; math::propagator)",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "YabanaBertsch1996",
+    "entry": "@article{YabanaBertsch1996,\n  author  = {Yabana, K. and Bertsch, G. F.},\n  title   = {Time-dependent local-density approximation in real time},\n  journal = {Phys. Rev. B},\n  volume  = {54},\n  pages   = {4484--4487},\n  year    = {1996},\n  doi     = {10.1103/PhysRevB.54.4484}\n}",
+    "note": "real-time TDDFT after a delta kick and the dipole strength function (get_real_time; molecular::realtime, models::time_spectrum)",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "HirataHeadGordon1999",
+    "entry": "@article{HirataHeadGordon1999,\n  author  = {Hirata, So and Head-Gordon, Martin},\n  title   = {Time-dependent density functional theory within the\n             {Tamm-Dancoff} approximation},\n  journal = {Chem. Phys. Lett.},\n  volume  = {314},\n  pages   = {291--299},\n  year    = {1999},\n  doi     = {10.1016/S0009-2614(99)01149-5}\n}",
+    "note": "the Tamm-Dancoff approximation of linear-response TDDFT (get_excitations, approximation='tda')",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "StratmannScuseriaFrisch1998",
+    "entry": "@article{StratmannScuseriaFrisch1998,\n  author  = {Stratmann, R. Eric and Scuseria, Gustavo E. and Frisch, Michael J.},\n  title   = {An efficient implementation of time-dependent density-functional\n             theory for the calculation of excitation energies of large molecules},\n  journal = {J. Chem. Phys.},\n  volume  = {109},\n  pages   = {8218--8224},\n  year    = {1998},\n  doi     = {10.1063/1.477483}\n}",
+    "note": "the paired Davidson solver of the Casida equations (math::davidson::lowest_paired)",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Martin2003",
+    "entry": "@article{Martin2003,\n  author  = {Martin, Richard L.},\n  title   = {Natural transition orbitals},\n  journal = {J. Chem. Phys.},\n  volume  = {118},\n  pages   = {4775--4777},\n  year    = {2003},\n  doi     = {10.1063/1.1558471}\n}",
+    "note": "natural transition orbitals of an excitation (Excitations.natural_transition_orbitals)",
+    "verified": false,
+    "topics": [
+      "excited states"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "Tang2021",
+    "entry": "@article{Tang2021,\n  author  = {Tang, Ho Lun and Shkolnikov, V. O. and Barron, George S. and\n             Grimsley, Harper R. and Mayhall, Nicholas J. and Barnes, Edwin\n             and Economou, Sophia E.},\n  title   = {Qubit-{ADAPT}-{VQE}: An adaptive algorithm for constructing\n             hardware-efficient ans{\\\"a}tze on a quantum processor},\n  journal = {PRX Quantum},\n  volume  = {2},\n  pages   = {020310},\n  year    = {2021},\n  doi     = {10.1103/PRXQuantum.2.020310}\n}",
+    "note": "the qubit operator pool",
+    "verified": true,
+    "topics": [
+      "pool",
+      "qubit"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "Yordanov2021",
+    "entry": "@article{Yordanov2021,\n  author  = {Yordanov, Yordan S. and Armaos, V. and Barnes, Crispin H. W. and\n             Arvidsson-Shukur, David R. M.},\n  title   = {Qubit-excitation-based adaptive variational quantum eigensolver},\n  journal = {Commun. Phys.},\n  volume  = {4},\n  pages   = {228},\n  year    = {2021},\n  doi     = {10.1038/s42005-021-00730-0}\n}",
+    "note": "the qubit-excitation (QEB) pool",
+    "verified": true,
+    "topics": [
+      "pool",
+      "qeb"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "Ramoa2025",
+    "entry": "@article{Ramoa2025,\n  author  = {Ram{\\^o}a, Mafalda and Anastasiou, Panagiotis G. and\n             Santos, Luis Paulo and Mayhall, Nicholas J. and Barnes, Edwin and\n             Economou, Sophia E.},\n  title   = {Reducing the resources required by {ADAPT}-{VQE} using coupled\n             exchange operators and improved subroutines},\n  journal = {npj Quantum Inf.},\n  volume  = {11},\n  pages   = {86},\n  year    = {2025},\n  doi     = {10.1038/s41534-025-01039-4}\n}",
+    "note": "the coupled-exchange-operator (CEO) pool",
+    "verified": true,
+    "topics": [
+      "pool",
+      "ceo"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "Anastasiou2024",
+    "entry": "@article{Anastasiou2024,\n  author  = {Anastasiou, Panagiotis G. and Chen, Yanzhu and\n             Mayhall, Nicholas J. and Barnes, Edwin and Economou, Sophia E.},\n  title   = {{TETRIS}-{ADAPT}-{VQE}: An adaptive algorithm that yields\n             shallower, denser circuit ans{\\\"a}tze},\n  journal = {Phys. Rev. Res.},\n  volume  = {6},\n  pages   = {013254},\n  year    = {2024},\n  doi     = {10.1103/PhysRevResearch.6.013254}\n}",
+    "note": "the TETRIS growth strategy (tetris=True)",
+    "verified": true,
+    "topics": [
+      "tetris"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "VaqueroSabater2025",
+    "entry": "@article{VaqueroSabater2025,\n  author  = {Vaquero-Sabater, Nonia and Carreras, Abel and Casanova, David},\n  title   = {Pruned-{ADAPT}-{VQE}: Compacting molecular ans{\\\"a}tze by\n             removing irrelevant operators},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {21},\n  pages   = {8720--8728},\n  year    = {2025},\n  doi     = {10.1021/acs.jctc.5c00535}\n}",
+    "note": "ansatz pruning (prune=True)",
+    "verified": true,
+    "topics": [
+      "prune"
+    ]
+  },
+  {
+    "category": "mappings",
+    "key": "Jordan1928",
+    "entry": "@article{Jordan1928,\n  author  = {Jordan, P. and Wigner, E.},\n  title   = {{\\\"U}ber das {P}aulische {\\\"A}quivalenzverbot},\n  journal = {Z. Phys.},\n  volume  = {47},\n  pages   = {631--651},\n  year    = {1928},\n  doi     = {10.1007/BF01331938}\n}",
+    "note": "the Jordan-Wigner transformation",
+    "verified": true,
+    "topics": [
+      "mapping",
+      "jordan_wigner"
+    ]
+  },
+  {
+    "category": "mappings",
+    "key": "BravyiKitaev2002",
+    "entry": "@article{BravyiKitaev2002,\n  author  = {Bravyi, Sergey B. and Kitaev, Alexei Yu.},\n  title   = {Fermionic quantum computation},\n  journal = {Ann. Phys.},\n  volume  = {298},\n  pages   = {210--226},\n  year    = {2002},\n  doi     = {10.1006/aphy.2002.6254}\n}",
+    "note": "the Bravyi-Kitaev transformation",
+    "verified": true,
+    "topics": [
+      "mapping",
+      "bravyi_kitaev"
+    ]
+  },
+  {
+    "category": "mappings",
+    "key": "Seeley2012",
+    "entry": "@article{Seeley2012,\n  author  = {Seeley, Jacob T. and Richard, Martin J. and Love, Peter J.},\n  title   = {The {B}ravyi-{K}itaev transformation for quantum computation of\n             electronic structure},\n  journal = {J. Chem. Phys.},\n  volume  = {137},\n  pages   = {224109},\n  year    = {2012},\n  doi     = {10.1063/1.4768229}\n}",
+    "note": "the parity and Bravyi-Kitaev encodings of electronic structure",
+    "verified": true,
+    "topics": [
+      "mapping",
+      "parity",
+      "bravyi_kitaev"
+    ]
+  },
+  {
+    "category": "mappings",
+    "key": "Bravyi2017",
+    "entry": "@misc{Bravyi2017,\n  author        = {Bravyi, Sergey and Gambetta, Jay M. and\n                   Mezzacapo, Antonio and Temme, Kristan},\n  title         = {Tapering off qubits to simulate fermionic {H}amiltonians},\n  year          = {2017},\n  eprint        = {1701.08213},\n  archivePrefix = {arXiv},\n  primaryClass  = {quant-ph},\n  doi           = {10.48550/arXiv.1701.08213}\n}",
+    "note": "the two-qubit reduction of the parity mapping (parity_reduced) and Z2 symmetry tapering (the taper option)",
+    "verified": true,
+    "topics": [
+      "mapping",
+      "parity_reduced",
+      "tapering",
+      "symmetry"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Bloechl1994",
+    "entry": "@article{Bloechl1994,\n  author  = {Bl{\\\"o}chl, P. E.},\n  title   = {Projector augmented-wave method},\n  journal = {Phys. Rev. B},\n  volume  = {50},\n  pages   = {17953--17979},\n  year    = {1994},\n  doi     = {10.1103/PhysRevB.50.17953}\n}",
+    "note": "the PAW-LCAO / UPAW-LCAO basis",
+    "verified": true,
+    "topics": [
+      "paw-lcao",
+      "upaw-lcao"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Ivanov2025",
+    "entry": "@article{Ivanov2025,\n  author  = {Ivanov, Aleksei V. and Patterson, Andrew and Bothe, Marius and\n             S{\\\"u}nderhauf, Christoph and Berntson, Bjorn K. and\n             Mortensen, Jens J{\\o}rgen and Kuisma, Mikael and\n             Campbell, Earl and Izs{\\'a}k, R{\\'o}bert},\n  title   = {Quantum computation of electronic structure with projector\n             augmented-wave method and plane wave basis set},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {21},\n  pages   = {7360--7377},\n  year    = {2025},\n  doi     = {10.1021/acs.jctc.5c00551}\n}",
+    "note": "unitary PAW-LCAO (basis='UPAW-LCAO')",
+    "verified": true,
+    "topics": [
+      "upaw-lcao"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Hamann2013",
+    "entry": "@article{Hamann2013,\n  author  = {Hamann, D. R.},\n  title   = {Optimized norm-conserving {V}anderbilt pseudopotentials},\n  journal = {Phys. Rev. B},\n  volume  = {88},\n  pages   = {085117},\n  year    = {2013},\n  doi     = {10.1103/PhysRevB.88.085117}\n}",
+    "note": "the optimized smooth partial waves of PAW-LCAO and UPAW-LCAO",
+    "verified": true,
+    "topics": [
+      "paw-lcao",
+      "upaw-lcao"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Sankey1989",
+    "entry": "@article{Sankey1989,\n  author  = {Sankey, Otto F. and Niklewski, David J.},\n  title   = {Ab initio multicenter tight-binding model for molecular-dynamics\n             simulations and other applications in covalent systems},\n  journal = {Phys. Rev. B},\n  volume  = {40},\n  pages   = {3979--3995},\n  year    = {1989},\n  doi     = {10.1103/PhysRevB.40.3979}\n}",
+    "note": "confined numerical atomic orbitals",
+    "verified": true,
+    "topics": [
+      "nao",
+      "energy_shift"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Larsen2009",
+    "entry": "@article{Larsen2009,\n  author  = {Larsen, Ask Hjorth and Vanin, Marco and Mortensen, Jens\n             J{\\o}rgen and Thygesen, Kristian S. and Jacobsen, Karsten W.},\n  title   = {Localized atomic basis set in the projector augmented wave\n             method},\n  journal = {Phys. Rev. B},\n  volume  = {80},\n  pages   = {195112},\n  year    = {2009},\n  doi     = {10.1103/PhysRevB.80.195112}\n}",
+    "note": "analytic two-center integrals of atom-centered radial functions",
+    "verified": true,
+    "topics": [
+      "two_center",
+      "paw-lcao"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Junquera2001",
+    "entry": "@article{Junquera2001,\n  author  = {Junquera, Javier and Paz, {\\'O}scar and S{\\'a}nchez-Portal,\n             Daniel and Artacho, Emilio},\n  title   = {Numerical atomic orbitals for linear-scaling calculations},\n  journal = {Phys. Rev. B},\n  volume  = {64},\n  pages   = {235111},\n  year    = {2001},\n  doi     = {10.1103/PhysRevB.64.235111}\n}",
+    "note": "the smooth confining potential behind energy_shift",
+    "verified": true,
+    "topics": [
+      "nao",
+      "energy_shift"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Artacho1999",
+    "entry": "@article{Artacho1999,\n  author  = {Artacho, Emilio and S{\\'a}nchez-Portal, Daniel and Ordej{\\'o}n,\n             Pablo and Garc{\\'i}a, Alberto and Soler, Jos{\\'e} M.},\n  title   = {Linear-scaling ab-initio calculations for large and complex\n             systems},\n  journal = {Phys. Status Solidi B},\n  volume  = {215},\n  pages   = {809--817},\n  year    = {1999},\n  doi     = {10.1002/(SICI)1521-3951(199909)215:1<809::AID-PSSB809>3.0.CO;2-0}\n}",
+    "note": "the split-valence multiple-zeta construction",
+    "verified": true,
+    "topics": [
+      "multizeta",
+      "zeta_split"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Kendall1992",
+    "entry": "@article{Kendall1992,\n  author  = {Kendall, Rick A. and Dunning, Jr., Thom H. and Harrison,\n             Robert J.},\n  title   = {Electron affinities of the first-row atoms revisited.\n             {S}ystematic basis sets and wave functions},\n  journal = {J. Chem. Phys.},\n  volume  = {96},\n  pages   = {6796--6806},\n  year    = {1992},\n  doi     = {10.1063/1.462569}\n}",
+    "note": "diffuse augmentation of the basis (diffuse=)",
+    "verified": true,
+    "topics": [
+      "diffuse"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Anglada2006",
+    "entry": "@article{Anglada2006,\n  author  = {Anglada, Emilio and Soler, Jos{\\'e} M.},\n  title   = {Filtering a distribution simultaneously in real and {F}ourier\n             space},\n  journal = {Phys. Rev. B},\n  volume  = {73},\n  pages   = {115122},\n  year    = {2006},\n  doi     = {10.1103/PhysRevB.73.115122}\n}",
+    "note": "Fourier filtering of the radial basis (filter_cutoff=)",
+    "verified": true,
+    "topics": [
+      "filter"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Slater1930",
+    "entry": "@article{Slater1930,\n  author  = {Slater, J. C.},\n  title   = {Atomic shielding constants},\n  journal = {Phys. Rev.},\n  volume  = {36},\n  pages   = {57--64},\n  year    = {1930},\n  doi     = {10.1103/PhysRev.36.57}\n}",
+    "note": "Slater-type orbitals and the shielding rules behind their exponents",
+    "verified": true,
+    "topics": [
+      "slater"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Hehre1969",
+    "entry": "@article{Hehre1969,\n  author  = {Hehre, W. J. and Stewart, R. F. and Pople, J. A.},\n  title   = {Self-consistent molecular-orbital methods. {I}. {U}se of {G}aussian\n             expansions of {S}later-type atomic orbitals},\n  journal = {J. Chem. Phys.},\n  volume  = {51},\n  pages   = {2657--2664},\n  year    = {1969},\n  doi     = {10.1063/1.1672392}\n}",
+    "note": "the STO-nG contraction scheme",
+    "verified": true,
+    "topics": [
+      "gto"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Hehre1972",
+    "entry": "@article{Hehre1972,\n  author  = {Hehre, W. J. and Ditchfield, R. and Pople, J. A.},\n  title   = {Self-consistent molecular orbital methods. {XII}. {F}urther\n             extensions of {G}aussian-type basis sets},\n  journal = {J. Chem. Phys.},\n  volume  = {56},\n  pages   = {2257--2261},\n  year    = {1972},\n  doi     = {10.1063/1.1677527}\n}",
+    "note": "the Pople split-valence scheme (6-31G)",
+    "verified": true,
+    "topics": [
+      "pople"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Dunning1989",
+    "entry": "@article{Dunning1989,\n  author  = {Dunning, Thom H.},\n  title   = {Gaussian basis sets for use in correlated molecular calculations.\n             {I}. {T}he atoms boron through neon and hydrogen},\n  journal = {J. Chem. Phys.},\n  volume  = {90},\n  pages   = {1007--1023},\n  year    = {1989},\n  doi     = {10.1063/1.456153}\n}",
+    "note": "the correlation-consistent (cc-pVXZ) shell structure",
+    "verified": true,
+    "topics": [
+      "dunning"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Weigend2005",
+    "entry": "@article{Weigend2005,\n  author  = {Weigend, Florian and Ahlrichs, Reinhart},\n  title   = {Balanced basis sets of split valence, triple zeta valence and\n             quadruple zeta valence quality for {H} to {R}n},\n  journal = {Phys. Chem. Chem. Phys.},\n  volume  = {7},\n  pages   = {3297--3305},\n  year    = {2005},\n  doi     = {10.1039/B508541A}\n}",
+    "note": "the def2 shell structure",
+    "verified": true,
+    "topics": [
+      "def2"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "PBE1996",
+    "entry": "@article{PBE1996,\n  author  = {Perdew, John P. and Burke, Kieron and Ernzerhof, Matthias},\n  title   = {Generalized Gradient Approximation Made Simple},\n  journal = {Phys. Rev. Lett.},\n  volume  = {77},\n  pages   = {3865--3868},\n  year    = {1996},\n  doi     = {10.1103/PhysRevLett.77.3865}\n}",
+    "note": "the GGA reference atom (xc='pbe')",
+    "verified": true,
+    "topics": [
+      "xc",
+      "gga",
+      "pseudopotential"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "PerdewWang1992",
+    "entry": "@article{PerdewWang1992,\n  author  = {Perdew, John P. and Wang, Yue},\n  title   = {Accurate and simple analytic representation of the\n             electron-gas correlation energy},\n  journal = {Phys. Rev. B},\n  volume  = {45},\n  pages   = {13244--13249},\n  year    = {1992},\n  doi     = {10.1103/PhysRevB.45.13244}\n}",
+    "note": "the uniform-gas correlation PBE is built on",
+    "verified": true,
+    "topics": [
+      "xc",
+      "gga"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "KoellingHarmon1977",
+    "entry": "@article{KoellingHarmon1977,\n  author  = {Koelling, D. D. and Harmon, B. N.},\n  title   = {A technique for relativistic spin-polarised calculations},\n  journal = {J. Phys. C},\n  volume  = {10},\n  pages   = {3107--3114},\n  year    = {1977},\n  doi     = {10.1088/0022-3719/10/16/019}\n}",
+    "note": "the scalar-relativistic radial equation (relativity='scalar')",
+    "verified": true,
+    "topics": [
+      "relativity",
+      "pseudopotential"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "MacDonaldVosko1979",
+    "entry": "@article{MacDonaldVosko1979,\n  author  = {MacDonald, A. H. and Vosko, S. H.},\n  title   = {A relativistic density functional formalism},\n  journal = {J. Phys. C},\n  volume  = {12},\n  pages   = {2977--2990},\n  year    = {1979},\n  doi     = {10.1088/0022-3719/12/15/007}\n}",
+    "note": "the relativistic correction to LDA exchange of a relativistic reference atom",
+    "verified": true,
+    "topics": [
+      "relativity",
+      "xc",
+      "pseudopotential"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Louie1982",
+    "entry": "@article{Louie1982,\n  author  = {Louie, Steven G. and Froyen, Sverre and Cohen, Marvin L.},\n  title   = {Nonlinear ionic pseudopotentials in spin-density-functional\n             calculations},\n  journal = {Phys. Rev. B},\n  volume  = {26},\n  pages   = {1738--1742},\n  year    = {1982},\n  doi     = {10.1103/PhysRevB.26.1738}\n}",
+    "note": "the nonlinear core correction and its partial core density",
+    "verified": true,
+    "topics": [
+      "pseudopotential",
+      "nlcc"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Kleinman1980",
+    "entry": "@article{Kleinman1980,\n  author  = {Kleinman, Leonard},\n  title   = {Relativistic norm-conserving pseudopotential},\n  journal = {Phys. Rev. B},\n  volume  = {21},\n  pages   = {2630--2631},\n  year    = {1980},\n  doi     = {10.1103/PhysRevB.21.2630}\n}",
+    "note": "splitting a j-resolved pseudopotential into an average and an L.S term",
+    "verified": true,
+    "topics": [
+      "relativity",
+      "spin-orbit"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Kwee2008",
+    "entry": "@article{Kwee2008,\n  author  = {Kwee, Hendra and Zhang, Shiwei and Krakauer, Henry},\n  title   = {Finite-Size Correction in Many-Body Electronic Structure\n             Calculations},\n  journal = {Phys. Rev. Lett.},\n  volume  = {100},\n  pages   = {126404},\n  year    = {2008},\n  doi     = {10.1103/PhysRevLett.100.126404}\n}",
+    "note": "the size-dependent LDA of the KZK finite-size correction",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "finite-size"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Fraser1996",
+    "entry": "@article{Fraser1996,\n  author  = {Fraser, Louisa M. and Foulkes, W. M. C. and Rajagopal, G. and\n             Needs, R. J. and Kenny, S. D. and Williamson, A. J.},\n  title   = {Finite-size effects and {C}oulomb interactions in quantum {M}onte\n             {C}arlo calculations for homogeneous systems with periodic\n             boundary conditions},\n  journal = {Phys. Rev. B},\n  volume  = {53},\n  pages   = {1814--1832},\n  year    = {1996},\n  doi     = {10.1103/PhysRevB.53.1814}\n}",
+    "note": "the model periodic Coulomb interaction",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "finite-size"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Williamson1997",
+    "entry": "@article{Williamson1997,\n  author  = {Williamson, A. J. and Rajagopal, G. and Needs, R. J. and\n             Fraser, L. M. and Foulkes, W. M. C. and Wang, Y. and\n             Chou, M.-Y.},\n  title   = {Elimination of {C}oulomb finite-size effects in quantum many-body\n             simulations},\n  journal = {Phys. Rev. B},\n  volume  = {55},\n  pages   = {R4851--R4854},\n  year    = {1997},\n  doi     = {10.1103/PhysRevB.55.R4851}\n}",
+    "note": "the MPC separation of Hartree and exchange-correlation kernels",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "finite-size"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Chiesa2006",
+    "entry": "@article{Chiesa2006,\n  author  = {Chiesa, Simone and Ceperley, David M. and Martin, Richard M. and\n             Holzmann, Markus},\n  title   = {Finite-Size Error in Many-Body Simulations with Long-Range\n             Interactions},\n  journal = {Phys. Rev. Lett.},\n  volume  = {97},\n  pages   = {076404},\n  year    = {2006},\n  doi     = {10.1103/PhysRevLett.97.076404}\n}",
+    "note": "the structure-factor finite-size correction",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "finite-size"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "BornKarman1912",
+    "entry": "@article{BornKarman1912,\n  author  = {Born, Max and von K{\\'a}rm{\\'a}n, Theodore},\n  title   = {{\\\"U}ber {S}chwingungen in {R}aumgittern},\n  journal = {Phys. Z.},\n  volume  = {13},\n  pages   = {297--309},\n  year    = {1912}\n}",
+    "note": "the periodic boundary conditions a k-point mesh realizes as a supercell",
+    "verified": false,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "MonkhorstPack1976",
+    "entry": "@article{MonkhorstPack1976,\n  author  = {Monkhorst, Hendrik J. and Pack, James D.},\n  title   = {Special points for {B}rillouin-zone integrations},\n  journal = {Phys. Rev. B},\n  volume  = {13},\n  pages   = {5188--5192},\n  year    = {1976},\n  doi     = {10.1103/PhysRevB.13.5188}\n}",
+    "note": "the Brillouin-zone sampling `kpts` resolves",
+    "verified": true,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "SetyawanCurtarolo2010",
+    "entry": "@article{SetyawanCurtarolo2010,\n  author  = {Setyawan, Wahyu and Curtarolo, Stefano},\n  title   = {High-throughput electronic band structure calculations:\n             {C}hallenges and tools},\n  journal = {Comput. Mater. Sci.},\n  volume  = {49},\n  pages   = {299--312},\n  year    = {2010},\n  doi     = {10.1016/j.commatsci.2010.05.010}\n}",
+    "note": "the high-symmetry points and default band paths of the cubic, fcc, bcc, tetragonal, orthorhombic and hexagonal lattices (`band_path`)",
+    "verified": true,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "JepsenAndersen1971",
+    "entry": "@article{JepsenAndersen1971,\n  author  = {Jepsen, O. and Andersen, O. K.},\n  title   = {The electronic structure of h.c.p. ytterbium},\n  journal = {Solid State Commun.},\n  volume  = {9},\n  pages   = {1763--1767},\n  year    = {1971},\n  doi     = {10.1016/0038-1098(71)90313-9}\n}",
+    "note": "the linear tetrahedron method of the density of states (integration='tetrahedron')",
+    "verified": false,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "LehmannTaut1972",
+    "entry": "@article{LehmannTaut1972,\n  author  = {Lehmann, G. and Taut, M.},\n  title   = {On the numerical calculation of the density of states and\n             related properties},\n  journal = {Phys. Status Solidi B},\n  volume  = {54},\n  pages   = {469--477},\n  year    = {1972},\n  doi     = {10.1002/pssb.2220540211}\n}",
+    "note": "the closed forms of the linear tetrahedron density of states",
+    "verified": true,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "BloechlJepsenAndersen1994",
+    "entry": "@article{BloechlJepsenAndersen1994,\n  author  = {Bl{\\\"o}chl, Peter E. and Jepsen, O. and Andersen, O. K.},\n  title   = {Improved tetrahedron method for {B}rillouin-zone integrations},\n  journal = {Phys. Rev. B},\n  volume  = {49},\n  pages   = {16223--16233},\n  year    = {1994},\n  doi     = {10.1103/PhysRevB.49.16223}\n}",
+    "note": "the tetrahedron decomposition along the shortest diagonal, the corner integration weights and their curvature correction",
+    "verified": true,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Lehmann1954",
+    "entry": "@article{Lehmann1954,\n  author  = {Lehmann, Harry},\n  title   = {{\\\"U}ber {E}igenschaften von {A}usbreitungsfunktionen und\n             {R}enormierungskonstanten quantisierter {F}elder},\n  journal = {Nuovo Cimento},\n  volume  = {11},\n  pages   = {342--357},\n  year    = {1954},\n  doi     = {10.1007/BF02783624}\n}",
+    "note": "the spectral representation `get_spectral_function` evaluates",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "spectral"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "GaglianoBalseiro1987",
+    "entry": "@article{GaglianoBalseiro1987,\n  author  = {Gagliano, E. R. and Balseiro, C. A.},\n  title   = {Dynamical properties of quantum many-body systems at zero\n             temperature},\n  journal = {Phys. Rev. Lett.},\n  volume  = {59},\n  pages   = {2999--3002},\n  year    = {1987},\n  doi     = {10.1103/PhysRevLett.59.2999}\n}",
+    "note": "the Lanczos recursion that resolves each part of the Lehmann sum of `get_spectral_function`",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "spectral"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Ewald1921",
+    "entry": "@article{Ewald1921,\n  author  = {Ewald, P. P.},\n  title   = {Die {B}erechnung optischer und elektrostatischer {G}itterpotentiale},\n  journal = {Ann. Phys.},\n  volume  = {369},\n  pages   = {253--287},\n  year    = {1921},\n  doi     = {10.1002/andp.19213690304}\n}",
+    "note": "the Ewald sum for periodic ion-ion energies",
+    "verified": true,
+    "topics": [
+      "periodic"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "GygiBaldereschi1986",
+    "entry": "@article{GygiBaldereschi1986,\n  author  = {Gygi, Fran{\\c{c}}ois and Baldereschi, Alfonso},\n  title   = {Self-consistent {H}artree-{F}ock and screened-exchange\n             calculations in solids: {A}pplication to silicon},\n  journal = {Phys. Rev. B},\n  volume  = {34},\n  pages   = {4405--4408},\n  year    = {1986},\n  doi     = {10.1103/PhysRevB.34.4405}\n}",
+    "note": "the treatment of the divergence of the exact-exchange kernel at q = 0 (exxdiv_treatment='gygi-baldereschi')",
+    "verified": true,
+    "topics": [
+      "periodic",
+      "hybrid"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Moller1934",
+    "entry": "@article{Moller1934,\n  author  = {M{\\o}ller, Chr. and Plesset, Milton S.},\n  title   = {Note on an Approximation Treatment for Many-Electron Systems},\n  journal = {Phys. Rev.},\n  volume  = {46},\n  pages   = {618--622},\n  year    = {1934},\n  doi     = {10.1103/PhysRev.46.618}\n}",
+    "note": "second-order perturbation theory (the MP2 active-space selector)",
+    "verified": true,
+    "topics": [
+      "mp2",
+      "active-space"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Loewdin1955",
+    "entry": "@article{Loewdin1955,\n  author  = {L{\\\"o}wdin, Per-Olov},\n  title   = {Quantum Theory of Many-Particle Systems. I. Physical\n             Interpretations by Means of Density Matrices, Natural Spin-Orbitals,\n             and Convergence Problems in the Method of Configurational\n             Interaction},\n  journal = {Phys. Rev.},\n  volume  = {97},\n  pages   = {1474--1489},\n  year    = {1955},\n  doi     = {10.1103/PhysRev.97.1474}\n}",
+    "note": "natural orbitals and their occupation numbers",
+    "verified": true,
+    "topics": [
+      "natural-orbitals",
+      "active-space"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Sosa1989",
+    "entry": "@article{Sosa1989,\n  author  = {Sosa, Carlos and Geertsen, Jan and Trucks, Gary W. and\n             Bartlett, Rodney J. and Franz, Judy A.},\n  title   = {Selection of the reduced virtual space for correlated\n             calculations. An application to the energy and dipole moment of\n             H2O},\n  journal = {Chem. Phys. Lett.},\n  volume  = {159},\n  pages   = {148--154},\n  year    = {1989},\n  doi     = {10.1016/0009-2614(89)87399-3}\n}",
+    "note": "the frozen natural orbital truncation of the virtual space",
+    "verified": true,
+    "topics": [
+      "fno",
+      "active-space",
+      "mp2"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "TaubeBartlett2005",
+    "entry": "@article{TaubeBartlett2005,\n  author  = {Taube, Andrew G. and Bartlett, Rodney J.},\n  title   = {Frozen natural orbitals: Systematic basis set truncation for\n             coupled-cluster theory},\n  journal = {Collect. Czech. Chem. Commun.},\n  volume  = {70},\n  pages   = {837--850},\n  year    = {2005},\n  doi     = {10.1135/cccc20050837}\n}",
+    "note": "frozen natural orbitals as a systematic basis truncation",
+    "verified": true,
+    "topics": [
+      "fno",
+      "active-space"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Pinski2015",
+    "entry": "@article{Pinski2015,\n  author  = {Pinski, Peter and Riplinger, Christoph and Valeev, Edward F. and\n             Neese, Frank},\n  title   = {Sparse maps---{A} systematic infrastructure for reduced-scaling\n             electronic structure methods. {I}. {A}n efficient and simple\n             linear scaling local {MP2} method that uses an intermediate basis\n             of pair natural orbitals},\n  journal = {J. Chem. Phys.},\n  volume  = {143},\n  pages   = {034108},\n  year    = {2015},\n  doi     = {10.1063/1.4926879}\n}",
+    "note": "DLPNO-MP2, the local pair natural orbital MP2 active-space selector",
+    "verified": true,
+    "topics": [
+      "mp2",
+      "active-space",
+      "local-correlation"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "FosterBoys1960",
+    "entry": "@article{FosterBoys1960,\n  author  = {Foster, J. M. and Boys, S. F.},\n  title   = {Canonical Configurational Interaction Procedure},\n  journal = {Rev. Mod. Phys.},\n  volume  = {32},\n  pages   = {300--302},\n  year    = {1960},\n  doi     = {10.1103/RevModPhys.32.300}\n}",
+    "note": "Foster-Boys localized orbitals (DLPNO-MP2's occupied space)",
+    "verified": true,
+    "topics": [
+      "localization",
+      "local-correlation"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Pulay1983",
+    "entry": "@article{Pulay1983,\n  author  = {Pulay, Peter},\n  title   = {Localizability of dynamic electron correlation},\n  journal = {Chem. Phys. Lett.},\n  volume  = {100},\n  pages   = {151--154},\n  year    = {1983},\n  doi     = {10.1016/0009-2614(83)80703-9}\n}",
+    "note": "projected atomic orbitals and local correlation domains",
+    "verified": true,
+    "topics": [
+      "local-correlation"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Rozzi2006",
+    "entry": "@article{Rozzi2006,\n  author  = {Rozzi, Carlo A. and Varsano, Daniele and Marini, Andrea and\n             Gross, Eberhard K. U. and Rubio, Angel},\n  title   = {Exact {C}oulomb cutoff technique for supercell calculations},\n  journal = {Phys. Rev. B},\n  volume  = {73},\n  pages   = {205119},\n  year    = {2006},\n  doi     = {10.1103/PhysRevB.73.205119}\n}",
+    "note": "the two-dimensionally truncated Coulomb kernel for slabs",
+    "verified": true,
+    "topics": [
+      "slab",
+      "periodic",
+      "coulomb-cutoff"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Loewdin1950",
+    "entry": "@article{Loewdin1950,\n  author  = {L{\\\"o}wdin, Per-Olov},\n  title   = {On the non-orthogonality problem connected with the use of atomic\n             wave functions in the theory of molecules and crystals},\n  journal = {J. Chem. Phys.},\n  volume  = {18},\n  pages   = {365--375},\n  year    = {1950},\n  doi     = {10.1063/1.1747632}\n}",
+    "note": "symmetric orthonormalization of the basis",
+    "verified": true,
+    "topics": [
+      "lowdin"
+    ]
+  },
+  {
+    "category": "bases",
+    "key": "Pulay1980",
+    "entry": "@article{Pulay1980,\n  author  = {Pulay, P{\\'e}ter},\n  title   = {Convergence acceleration of iterative sequences. {T}he case of\n             {SCF} iteration},\n  journal = {Chem. Phys. Lett.},\n  volume  = {73},\n  pages   = {393--398},\n  year    = {1980},\n  doi     = {10.1016/0009-2614(80)80396-4}\n}",
+    "note": "DIIS convergence acceleration in the SCF",
+    "verified": true,
+    "topics": [
+      "scf"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Spall1992",
+    "entry": "@article{Spall1992,\n  author  = {Spall, James C.},\n  title   = {Multivariate stochastic approximation using a simultaneous\n             perturbation gradient approximation},\n  journal = {IEEE Trans. Autom. Control},\n  volume  = {37},\n  pages   = {332--341},\n  year    = {1992},\n  doi     = {10.1109/9.119632}\n}",
+    "note": "the SPSA optimizer",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "spsa"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Powell1994",
+    "entry": "@incollection{Powell1994,\n  author    = {Powell, M. J. D.},\n  title     = {A direct search optimization method that models the objective\n               and constraint functions by linear interpolation},\n  booktitle = {Advances in Optimization and Numerical Analysis},\n  pages     = {51--67},\n  publisher = {Springer},\n  year      = {1994},\n  doi       = {10.1007/978-94-015-8330-5_4}\n}",
+    "note": "the COBYLA optimizer",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "cobyla"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Nelder1965",
+    "entry": "@article{Nelder1965,\n  author  = {Nelder, J. A. and Mead, R.},\n  title   = {A simplex method for function minimization},\n  journal = {Comput. J.},\n  volume  = {7},\n  pages   = {308--313},\n  year    = {1965},\n  doi     = {10.1093/comjnl/7.4.308}\n}",
+    "note": "the Nelder-Mead optimizer",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "nelder-mead"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Byrd1995",
+    "entry": "@article{Byrd1995,\n  author  = {Byrd, Richard H. and Lu, Peihuang and Nocedal, Jorge and\n             Zhu, Ciyou},\n  title   = {A limited memory algorithm for bound constrained optimization},\n  journal = {SIAM J. Sci. Comput.},\n  volume  = {16},\n  pages   = {1190--1208},\n  year    = {1995},\n  doi     = {10.1137/0916069}\n}",
+    "note": "the limited-memory BFGS implementation behind L-BFGS",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "l-bfgs"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Kraft1988",
+    "entry": "@techreport{Kraft1988,\n  author      = {Kraft, Dieter},\n  title       = {A software package for sequential quadratic programming},\n  institution = {DFVLR, Oberpfaffenhofen},\n  number      = {DFVLR-FB 88-28},\n  year        = {1988}\n}",
+    "note": "the SLSQP optimizer",
+    "verified": false,
+    "topics": [
+      "optimizer",
+      "slsqp"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Fletcher1970",
+    "entry": "@article{Fletcher1970,\n  author  = {Fletcher, R.},\n  title   = {A new approach to variable metric algorithms},\n  journal = {Comput. J.},\n  volume  = {13},\n  pages   = {317--322},\n  year    = {1970},\n  doi     = {10.1093/comjnl/13.3.317}\n}",
+    "note": "the BFGS optimizer",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "bfgs"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Liu1989",
+    "entry": "@article{Liu1989,\n  author  = {Liu, Dong C. and Nocedal, Jorge},\n  title   = {On the limited memory {BFGS} method for large scale optimization},\n  journal = {Math. Program.},\n  volume  = {45},\n  pages   = {503--528},\n  year    = {1989},\n  doi     = {10.1007/BF01589116}\n}",
+    "note": "the L-BFGS optimizer",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "l-bfgs"
+    ]
+  },
+  {
+    "category": "optimizers",
+    "key": "Polak1969",
+    "entry": "@article{Polak1969,\n  author  = {Polak, E. and Ribi{\\`e}re, G.},\n  title   = {Note sur la convergence de m{\\'e}thodes de directions\n             conjugu{\\'e}es},\n  journal = {Rev. Fr. Inform. Rech. Oper.},\n  volume  = {3},\n  pages   = {35--43},\n  year    = {1969},\n  doi     = {10.1051/m2an/196903R100351}\n}",
+    "note": "the Polak-Ribiere nonlinear conjugate gradient",
+    "verified": true,
+    "topics": [
+      "optimizer",
+      "cg"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Mandacaru",
+    "entry": "@software{Mandacaru,\n  author  = {Seixas, Leandro},\n  title   = {Mandacaru: fermionic quantum simulation with variational quantum algorithms},\n  url     = {https://github.com/seixas-research/mandacaru},\n  year    = {2026}\n}",
+    "note": "this code",
+    "verified": true,
+    "topics": [
+      "code"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Larsen2017",
+    "entry": "@article{Larsen2017,\n  author  = {Larsen, Ask Hjorth and Mortensen, Jens J{\\o}rgen and Blomqvist,\n             Jakob and others},\n  title   = {The atomic simulation environment---a {P}ython library for working\n             with atoms},\n  journal = {J. Phys.: Condens. Matter},\n  volume  = {29},\n  pages   = {273002},\n  year    = {2017},\n  doi     = {10.1088/1361-648X/aa680e}\n}",
+    "note": "the ASE calculator interface",
+    "verified": false,
+    "topics": [
+      "code"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Harris2020",
+    "entry": "@article{Harris2020,\n  author  = {Harris, Charles R. and Millman, K. Jarrod and van der Walt,\n             St{\\'e}fan J. and others},\n  title   = {Array programming with {N}um{P}y},\n  journal = {Nature},\n  volume  = {585},\n  pages   = {357--362},\n  year    = {2020},\n  doi     = {10.1038/s41586-020-2649-2}\n}",
+    "note": "NumPy",
+    "verified": false,
+    "topics": [
+      "code"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Virtanen2020",
+    "entry": "@article{Virtanen2020,\n  author  = {Virtanen, Pauli and Gommers, Ralf and Oliphant, Travis E. and\n             others},\n  title   = {{S}ci{P}y 1.0: fundamental algorithms for scientific computing in\n             {P}ython},\n  journal = {Nat. Methods},\n  volume  = {17},\n  pages   = {261--272},\n  year    = {2020},\n  doi     = {10.1038/s41592-019-0686-2}\n}",
+    "note": "SciPy",
+    "verified": false,
+    "topics": [
+      "code"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Qiskit2024",
+    "entry": "@misc{Qiskit2024,\n  author        = {Javadi-Abhari, Ali and Treinish, Matthew and\n                   Krsulich, Kevin and others},\n  title         = {Quantum computing with {Q}iskit},\n  year          = {2024},\n  eprint        = {2405.08810},\n  archivePrefix = {arXiv},\n  primaryClass  = {quant-ph},\n  doi           = {10.48550/arXiv.2405.08810}\n}",
+    "note": "circuit construction, transpilation and the Estimator primitive",
+    "verified": false,
+    "topics": [
+      "code",
+      "qiskit"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Vidal2003",
+    "entry": "@article{Vidal2003,\n  author  = {Vidal, Guifr{\\'e}},\n  title   = {Efficient classical simulation of slightly entangled quantum\n             computations},\n  journal = {Phys. Rev. Lett.},\n  volume  = {91},\n  pages   = {147902},\n  year    = {2003},\n  doi     = {10.1103/PhysRevLett.91.147902}\n}",
+    "note": "the matrix-product-state simulation of a circuit on the 'AER_mps' device (bond dimension truncation)",
+    "verified": true,
+    "topics": [
+      "code",
+      "mps"
+    ]
+  },
+  {
+    "category": "codes",
+    "key": "Schollwoeck2011",
+    "entry": "@article{Schollwoeck2011,\n  author  = {Schollw{\\\"o}ck, Ulrich},\n  title   = {The density-matrix renormalization group in the age of matrix\n             product states},\n  journal = {Ann. Phys.},\n  volume  = {326},\n  pages   = {96--192},\n  year    = {2011},\n  doi     = {10.1016/j.aop.2010.09.012}\n}",
+    "note": "the matrix-product-state representation and its truncation on the 'AER_mps' device (max_bond_dimension)",
+    "verified": true,
+    "topics": [
+      "code",
+      "mps"
+    ]
+  }
+]

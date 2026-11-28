@@ -41,9 +41,7 @@ class SamplingGrid:
     @cached_property
     def _coordinates(self):
         # Coordinate layout for plotting; field values are sampled in Rust.
-        return _native.grid_coordinates(
-            [float(v) for v in self.native.origin_bohr],
-            np.asarray(self.step, dtype=float).tolist(), [int(n) for n in self.shape])
+        return self.native.coordinates()
 
     @property
     def X(self):

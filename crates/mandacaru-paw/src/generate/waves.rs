@@ -131,7 +131,7 @@ pub fn pseudize_channels(
             break;
         }
     }
-    Ok(last.expect("the anchor list is never empty"))
+    last.ok_or_else(|| crate::invalid("the anchor list is empty"))
 }
 
 /// The screened local potential: the even-polynomial continuation of the all-electron potential

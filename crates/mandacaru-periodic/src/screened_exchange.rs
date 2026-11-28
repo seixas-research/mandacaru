@@ -546,16 +546,12 @@ fn band_lane_bytes(c: &Crystal, workers: usize) -> Result<usize> {
 
 /// The lower triangle `G_ij = sum_Q W_i(Q) W_j(Q)^*` (`j <= i`, row by row) of one occupied
 /// state `psi_j` at a source point against the target basis: the work one band lane does.
-#[allow(clippy::too_many_arguments)]
 fn state_gram(
     c: &Crystal,
     lane: &mut BandLane,
-    target_point: &KPoint,
-    u_k: &[C64],
-    occ_q: &OccupiedStates,
-    state: usize,
-    kernel: &[f64],
-    shapes: Option<&[C64]>,
+    (target_point, u_k): (&KPoint, &[C64]),
+    (occ_q, state): (&OccupiedStates, usize),
+    (kernel, shapes): (&[f64], Option<&[C64]>),
     stage: Stage,
 ) -> Result<Vec<C64>> {
     let n = c.grid.index.points();
@@ -651,12 +647,12 @@ fn target_matrix(
                     state_gram(
                         c,
                         band,
-                        target_point,
-                        u_k.as_slice(),
-                        occ_q,
-                        first + offset,
-                        sqrt_kernel_weight.as_slice(),
-                        shapes.as_ref().map(|s| s.as_slice()),
+                        (target_point, u_k.as_slice()),
+                        (occ_q, first + offset),
+                        (
+                            sqrt_kernel_weight.as_slice(),
+                            shapes.as_ref().map(|s| s.as_slice()),
+                        ),
                         stage,
                     )
                 },
@@ -666,7 +662,9 @@ fn target_matrix(
                 let mut dots = gram.into_iter();
                 for i in 0..n_basis {
                     for j in 0..=i {
-                        let dot = dots.next().expect("a Gram matrix of the target basis");
+                        let dot = dots
+                            .next()
+                            .ok_or_else(|| invalid("short Gram matrix in screened exchange"))?;
                         k_mat[(i, j)] += dot;
                         if j != i {
                             k_mat[(j, i)] += dot.conj();

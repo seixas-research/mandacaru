@@ -46,11 +46,8 @@ impl<'a> Response<'a> {
             integrals,
             &channels,
             None,
-            self.occupied,
-            &self.projected,
-            self.grid.psi,
-            self.grid.rho,
-            true,
+            (self.occupied, &self.projected),
+            (self.grid.psi, self.grid.rho, true),
         )?;
         Ok(HybridResponse {
             parent: self,

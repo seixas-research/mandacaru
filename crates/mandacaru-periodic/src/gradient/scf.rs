@@ -374,24 +374,25 @@ pub fn rediagonalize(
         c.degeneracy(),
     )?;
     let mut flat = eigenvalues.into_iter().zip(coefficients);
-    Ok((0..c.spins)
+    (0..c.spins)
         .map(|_| {
             (0..c.points.len())
                 .map(|_| {
-                    let (eps, coefficients): (Vec<f64>, Matrix) =
-                        flat.next().expect("one per (s, k)");
-                    Bands {
+                    let (eps, coefficients): (Vec<f64>, Matrix) = flat
+                        .next()
+                        .ok_or_else(|| invalid("missing eigensystem entry for (s, k)"))?;
+                    Ok(Bands {
                         occupations: eps
                             .iter()
                             .map(|e| options.smearing.occupation((e - mu) / options.width))
                             .collect(),
                         eigenvalues: eps.iter().map(|e| e + c.reference).collect(),
                         coefficients,
-                    }
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()
         })
-        .collect())
+        .collect()
 }
 
 /// The density matrices `C (deg f) C^+` of engine bands, in the solver's layout and

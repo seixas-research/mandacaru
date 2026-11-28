@@ -33,7 +33,7 @@ use super::super::{
     setup::{
         blocks::to_raw_basis,
         pulay::{periodic_parts, Mesh},
-        spheres::{moment_projections, projections},
+        spheres::{moment_projections, projections, second_moment_projections},
         spin_orbit, PeriodicSetup,
     },
     wannier::sampling::Frame,
@@ -260,6 +260,127 @@ pub fn hubbard_velocity(
         }
     }
     Ok(out)
+}
+
+/// The one-center Hubbard second-moment commutator `-[r_a, [r_b, V_U]] = d^2 / (dA_a dA_b)
+/// (exp(-i A.r) V_U exp(i A.r))|_{A=0}` at Cartesian `k` in the Bloch LCAO basis: a symmetric
+/// 3x3 array of Hermitian `m x m` (collinear) or `2m x 2m` (spinor) matrices.
+///
+/// Since `V_U = sum_{i,j} |p_i> O_{ij} <p_j|` is strictly intra-atomic, atomic center shifts
+/// `R_I` cancel identically, yielding
+/// `M^a O (M^b)^+ + M^b O (M^a)^+ - Q^{ab} O P0^+ - P0 O (Q^{ab})^+`,
+/// where `M^a = <chi | (r - R)_a p>` and `Q^{ab} = <chi | (r - R)_a (r - R)_b p>`.
+pub fn hubbard_second_moment(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    k: [f64; 3],
+    operator: &Matrix,
+    spinor: bool,
+) -> Result<[[Matrix; 3]; 3]> {
+    let m = setup.shells.functions();
+    let p = setup.projectors.len();
+    let expected = if spinor { 2 * p } else { p };
+    if operator.shape() != (expected, expected) {
+        return Err(invalid(
+            "Hubbard operator shape does not match crystal projectors",
+        ));
+    }
+    let dim = if spinor { 2 * m } else { m };
+    let p0_buf = projections(ctx, &setup.shells, &setup.lattice, &[k], &setup.projectors)?;
+    let p0 = Matrix::from_row_slice(m, p, p0_buf.as_slice());
+    let p0_adj = p0.adjoint();
+    let mut mc = Vec::with_capacity(3);
+    let mut mc_adj = Vec::with_capacity(3);
+    for axis in 0..3 {
+        let buf = moment_projections(
+            ctx,
+            &setup.shells,
+            &setup.lattice,
+            &[k],
+            &setup.projectors,
+            axis,
+        )?;
+        let mat = Matrix::from_row_slice(m, p, buf.as_slice());
+        mc_adj.push(mat.adjoint());
+        mc.push(mat);
+    }
+    let mut out: [[Matrix; 3]; 3] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Matrix::zeros(dim, dim)));
+    for a in 0..3 {
+        for b in a..3 {
+            let q_buf = second_moment_projections(
+                ctx,
+                &setup.shells,
+                &setup.lattice,
+                &[k],
+                &setup.projectors,
+                a,
+                b,
+            )?;
+            let q = Matrix::from_row_slice(m, p, q_buf.as_slice());
+            let q_adj = q.adjoint();
+            let mut mat = Matrix::zeros(dim, dim);
+            if !spinor {
+                let m_term = &mc[a] * operator * &mc_adj[b] + &mc[b] * operator * &mc_adj[a];
+                let q_term = &q * operator * &p0_adj;
+                mat = m_term - &q_term - q_term.adjoint();
+            } else {
+                for s in 0..2 {
+                    for t in 0..2 {
+                        let op_st = operator.view((s * p, t * p), (p, p));
+                        let block = &mc[a] * op_st * &mc_adj[b] + &mc[b] * op_st * &mc_adj[a]
+                            - &q * op_st * &p0_adj
+                            - &p0 * op_st * &q_adj;
+                        mat.view_mut((s * m, t * m), (m, m)).copy_from(&block);
+                    }
+                }
+            }
+            if a != b {
+                out[b][a] = mat.clone();
+            }
+            out[a][b] = mat;
+        }
+    }
+    Ok(out)
+}
+
+/// The Hubbard second-moment contribution to the Thomas-Reiche-Kuhn diamagnetic sum rule on
+/// `mesh`: `Delta N_U^{ab} = (g / N_k) sum_{s, k, v occ} <v k | -[r_a, [r_b, V_U]] | v k>`.
+/// Returns zeros when the crystal has no active DFT+U operator.
+pub fn hubbard_diamagnetic_correction(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+) -> Result<[[f64; 3]; 3]> {
+    check_inversion_closed(mesh)?;
+    let crystal = sampler.crystal;
+    if hubbard_operator(crystal, sampler.state, 0).is_none() {
+        return Ok([[0.; 3]; 3]);
+    }
+    let ctx = &crystal.context;
+    let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined)?;
+    let all: Vec<Vec<usize>> = (0..sampler.channels())
+        .map(|s| (manifold.ranges[s].0..manifold.ranges[s].1).collect())
+        .collect();
+    let weight = sampler.degeneracy() / mesh.points() as f64;
+    let mut point = vec![0usize; sampler.channels()];
+    let mut total = [[0f64; 3]; 3];
+    sampler.visit(mesh, &all, |s, frame| {
+        let fractional = mesh.point(point[s]);
+        point[s] += 1;
+        let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
+        if let Some((op, spinor)) = hubbard_operator(crystal, sampler.state, s) {
+            let second = hubbard_second_moment(ctx, sampler.setup, k, op, spinor)?;
+            let c = &frame.coefficients;
+            for a in 0..3 {
+                for b in 0..3 {
+                    let expect = (c.adjoint() * &second[a][b] * c).trace().re;
+                    total[a][b] += weight * expect;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(total)
 }
 
 /// [`BandMomenta`] of `frame` (every band it holds) at the Cartesian `k`; a spinor frame's

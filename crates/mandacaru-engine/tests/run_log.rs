@@ -929,3 +929,378 @@ fn a_search_setup_replaces_the_growth_lines_and_an_unknown_pool_is_refused() {
     unknown.pool = "no-such-pool".into();
     assert!(optimizer_setup(&unknown, "eV").is_err());
 }
+
+// ---- P6 Slice 2: symmetry flags/fields, hubbard_response, renderers and parse_output
+
+fn log_map_get<'a>(map: &'a LogMap, key: &str) -> &'a LogValue {
+    map.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("missing key {key:?} in {map:?}"))
+}
+
+#[test]
+fn symmetry_flags_decide_magnetic_spin_orbit_and_time_reversal() {
+    let base = SymmetryLogInput {
+        lattice_rows: [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        positions_bohr: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]],
+        numbers: &[1, 1],
+        pbc: [false, false, false],
+        method: "rhf",
+        spins: 1,
+        num_particles: Some([1, 1]),
+        magnetization: Some(0.0),
+        moments: None,
+        has_noncollinear: false,
+        unrestricted: false,
+        spin_orbit: false,
+        periodic_symmetry: false,
+        kept_operations: None,
+    };
+    let closed = symmetry_flags(&base);
+    assert_eq!(
+        closed,
+        SymmetryFlags {
+            magnetic: false,
+            spin_orbit: false,
+            time_reversal: true,
+            kmesh_reduced: false,
+        }
+    );
+
+    let mut ghf_mag = base.clone();
+    ghf_mag.method = "GHF";
+    ghf_mag.magnetization = Some(1.0);
+    let flags = symmetry_flags(&ghf_mag);
+    assert!(flags.magnetic);
+    assert!(flags.spin_orbit);
+    assert!(!flags.time_reversal);
+
+    let mut noncol = base.clone();
+    let vecs = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]];
+    noncol.moments = Some(&vecs);
+    noncol.has_noncollinear = true;
+    noncol.kept_operations = Some(4);
+    let flags = symmetry_flags(&noncol);
+    assert!(flags.magnetic);
+    assert!(flags.spin_orbit);
+    assert!(!flags.time_reversal);
+    assert!(flags.kmesh_reduced);
+
+    let ctx = mandacaru_math::Context::new(Some(1), 1024 * 1024 * 1024).unwrap();
+    let mol_fields = symmetry_fields(&ctx, &base).unwrap();
+    assert!(!mol_fields.is_empty());
+    assert!(keys(&mol_fields).contains(&"point_group"));
+}
+
+#[test]
+fn hubbard_response_formats_scaled_diagonals_and_optional_fields() {
+    let input = HubbardResponseLog {
+        shells: 2,
+        channels: 2,
+        self_consistent: true,
+        unit: "eV",
+        energy_scale: HARTREE_TO_EV,
+        alphas_ha: &[0.05 / HARTREE_TO_EV, -0.05 / HARTREE_TO_EV],
+        u_charge_diag_ha: &[4.25 / HARTREE_TO_EV, 3.75 / HARTREE_TO_EV],
+        nonlinearity: Some(0.0125),
+        asymmetry: 1.5e-4,
+        condition: 12.34,
+        floor: 2.0e-6,
+        j_response_ha: Some(&[0.5 / HARTREE_TO_EV, 0.4 / HARTREE_TO_EV]),
+    };
+    let fields = hubbard_response(&input);
+    assert_eq!(value(&fields, "shells"), "2");
+    assert_eq!(value(&fields, "channels"), "2");
+    assert_eq!(value(&fields, "self_consistent"), "True");
+    assert_eq!(value(&fields, "alphas_eV"), "0.050000, -0.050000");
+    assert_eq!(value(&fields, "u_charge_diag_eV"), "4.250000, 3.750000");
+    assert_eq!(value(&fields, "nonlinearity"), "0.0125");
+    assert_eq!(value(&fields, "asymmetry"), "1.500e-04");
+    assert_eq!(value(&fields, "condition"), "1.234e+01");
+    assert_eq!(value(&fields, "floor"), "2.000e-06");
+    assert_eq!(value(&fields, "j_response_eV"), "0.500000, 0.400000");
+
+    let mut without_opt = input.clone();
+    without_opt.nonlinearity = None;
+    without_opt.j_response_ha = None;
+    let fields2 = hubbard_response(&without_opt);
+    assert!(!keys(&fields2).contains(&"nonlinearity"));
+    assert!(!keys(&fields2).contains(&"j_response_eV"));
+}
+
+#[test]
+fn pbc_magmom_and_signed_zero_helpers_match_protocol() {
+    assert_eq!(pbc_text(None), "(not provided)");
+    assert_eq!(
+        pbc_text(Some(&[false, false, false])),
+        "a=False b=False c=False (non-periodic)"
+    );
+    assert_eq!(
+        pbc_text(Some(&[true])),
+        "a=True b=True c=True (3-D, periodic along a, b, c)"
+    );
+    assert_eq!(
+        pbc_text(Some(&[true, false, true])),
+        "a=True b=False c=True (2-D, periodic along a, c)"
+    );
+    assert_eq!(magmom_text(None), "(not provided)");
+    assert_eq!(
+        magmom_text(Some(&Magmoms::Collinear(vec![0.0, -0.25, 1.0]))),
+        "[0.0, -0.25, 1.0]"
+    );
+    assert_eq!(
+        magmom_text(Some(&Magmoms::Vectors(vec![[0.0, 0.0, 1.0]]))),
+        "[[0.0, 0.0, 1.0]]"
+    );
+    assert_eq!(signed_zero("  -0.0000000000"), "  +0.0000000000");
+    assert_eq!(signed_zero("  -0.0000000001"), "  -0.0000000001");
+}
+
+#[test]
+fn render_and_parse_output_round_trip_full_multi_block_log() {
+    let mut lines = Vec::new();
+    let syms = vec!["H".to_string(), "H".to_string()];
+    let pos = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]];
+    let cell = [[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 6.0]];
+    let mag = Magmoms::Collinear(vec![0.0, 0.0]);
+    lines.extend(
+        render_system(&SystemBlock {
+            step: 1,
+            title: "Mandacaru run",
+            units: "Angstrom",
+            symbols: Some(&syms),
+            positions: Some(&pos),
+            cell: Some(cell),
+            pbc: Some(&[false, false, false]),
+            magmoms: Some(&mag),
+            extra: &[],
+        })
+        .unwrap(),
+    );
+
+    let basis_fields = vec![("name".into(), "HAO".into())];
+    let basis_tables = vec![(
+        "orbitals".to_string(),
+        vec![
+            vec!["index".into(), "atom".into(), "energy".into()],
+            vec!["0".into(), "H".into(), "-0.50".into()],
+        ],
+    )];
+    lines.extend(render_fields_and_tables(
+        "BASIS",
+        &basis_fields,
+        &basis_tables,
+    ));
+
+    let elec_fields = vec![("qubits".into(), "4".into())];
+    lines.extend(render_electrons_block(&elec_fields, Some(4), true));
+
+    let (setup_lines, grad_th, de_th) = render_optimizer_setup(&OptimizerSetupBlock {
+        optimizer_method: "BFGS",
+        reference_energy: -30.0,
+        energy_unit: "eV",
+        has_convergence: true,
+        convergence_gradient: Some(1e-3),
+        convergence_energy_ev: Some(1e-4),
+        max_iterations: Some(5),
+        extra: &[],
+        gradient_method: Some("analytic"),
+        gradient_formula: None,
+        gradient_units: Some("Ha/rad"),
+        lineage: &[],
+    })
+    .unwrap();
+    lines.extend(setup_lines);
+
+    lines.extend(render_iteration_heading("eV", false, false, grad_th, de_th));
+    lines.extend(
+        render_iteration_row(&IterationRowInput {
+            iteration: 1,
+            clock_time: "12:00:00",
+            energy: -30.5,
+            previous_energy: Some(-30.0),
+            selected_gradient_ha: 5e-4,
+            grad_threshold: grad_th,
+            de_threshold: de_th,
+            energy_unit: "eV",
+            has_expr: false,
+            has_sigma: false,
+            expressivity: None,
+            energy_error: None,
+            optimizer_steps: Some(4),
+            cnot_count: Some(6),
+            depth: Some(10),
+            num_1q_gates: Some(12),
+            operator_label: "custom op with spaces",
+            detailed: true,
+            fallback_pool_index: 0,
+            log_pool: false,
+            pool_entries: &[],
+            selected_index: 0,
+        })
+        .unwrap(),
+    );
+
+    let (scf_head, scf_widths) = render_scf_heading("eV", true, "free_energy", false);
+    lines.extend(scf_head);
+    lines.extend(render_scf_row(
+        &scf_widths,
+        1,
+        None,
+        -30.0,
+        None,
+        1e-2,
+        Some(0.0),
+    ));
+    lines.extend(render_scf_row(
+        &scf_widths,
+        2,
+        None,
+        -30.5,
+        Some(-0.5),
+        1e-7,
+        Some(0.5),
+    ));
+    lines.push(String::new());
+
+    lines.extend(render_summary(&SummaryBlock {
+        converged: Some(true),
+        optimal_energy: -30.5,
+        num_operators: Some(1),
+        energy_unit: "eV",
+        correlation_energy: Some(-0.5),
+        num_parameters: Some(1),
+        final_max_gradient: Some(5e-4),
+        grad_threshold: grad_th,
+        expressivity: None,
+        num_evaluations: Some(10),
+        optimizer_steps: Some(4),
+        cnot_count: Some(6),
+        circuit_depth: Some(10),
+        one_qubit_gates: Some(12),
+        total_gates: Some(18),
+        extra: &[],
+        energy_error: None,
+        energy_error_reason: None,
+    }));
+
+    lines.extend(
+        render_forces(&ForcesBlock {
+            symbols: &syms,
+            forces: &[[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]],
+            hellmann_feynman: None,
+            pulay: None,
+            unprojected: None,
+            units: "eV/Angstrom",
+            extra: &[],
+            step: Some(1),
+            convention: None,
+        })
+        .unwrap(),
+    );
+
+    lines.extend(render_performance(
+        &[("scf".into(), 0.1234), ("solve".into(), 0.2345)],
+        Some(0.5),
+        &[("cpu_count".into(), PerfValue::Text("8".into()))],
+        Some(1),
+        &[("solver_wall_time_s".into(), PerfValue::Float(0.2345))],
+    ));
+
+    let opt_history = vec![
+        OptStep {
+            energy: -30.0,
+            max_force: 0.2,
+            net_force: 0.0,
+            wall_time_s: Some(0.5),
+            com: Some(vec![0.0, 0.0, 0.37]),
+        },
+        OptStep {
+            energy: -30.5,
+            max_force: 0.01,
+            net_force: 0.0,
+            wall_time_s: Some(0.5),
+            com: Some(vec![0.0, 0.0, 0.37]),
+        },
+    ];
+    lines.extend(
+        render_optimization_summary(&OptSummaryBlock {
+            history: &opt_history,
+            symbols: Some(&syms),
+            positions: Some(&pos),
+            units: "Angstrom",
+            energy_unit: "eV",
+            fmax: Some(0.05),
+            converged: None,
+            status: None,
+            extra: &[],
+        })
+        .unwrap(),
+    );
+
+    let text = lines.join("\n");
+    let parsed = parse_output_str(&text).unwrap();
+
+    // Check [SYSTEM]
+    let LogValue::Map(sys) = log_map_get(&parsed, "system") else {
+        panic!("expected system map");
+    };
+    assert_eq!(log_map_get(sys, "step"), &LogValue::Str("1".into()));
+    let LogValue::List(geom) = log_map_get(sys, "geometry") else {
+        panic!("expected geometry list");
+    };
+    assert_eq!(geom.len(), 2);
+
+    // Check [ITERATIONS]
+    let LogValue::List(iters) = log_map_get(&parsed, "iterations") else {
+        panic!("expected iterations list");
+    };
+    assert_eq!(iters.len(), 1);
+    let LogValue::Map(row0) = &iters[0] else {
+        panic!("expected iteration map");
+    };
+    assert_eq!(
+        log_map_get(row0, "selected_operator"),
+        &LogValue::Str("custom op with spaces".into())
+    );
+    assert_eq!(log_map_get(row0, "gradient_met"), &LogValue::Bool(true));
+    assert_eq!(log_map_get(row0, "energy_met"), &LogValue::Bool(false));
+
+    // Check [SCF ITERATIONS]
+    let LogValue::List(scf) = log_map_get(&parsed, "scf_iterations") else {
+        panic!("expected scf_iterations");
+    };
+    assert_eq!(scf.len(), 2);
+
+    // Check [VARIATIONAL QUANTUM SUMMARY]
+    let LogValue::Map(sum) = log_map_get(&parsed, "summary") else {
+        panic!("expected summary map");
+    };
+    assert_eq!(log_map_get(sum, "gradient_met"), &LogValue::Bool(true));
+
+    // Check [FORCES]
+    let LogValue::Map(forces) = log_map_get(&parsed, "forces") else {
+        panic!("expected forces map");
+    };
+    assert_eq!(log_map_get(forces, "step"), &LogValue::Int(1));
+
+    // Check [PERFORMANCE]
+    let LogValue::Map(perf) = log_map_get(&parsed, "performance") else {
+        panic!("expected performance map");
+    };
+    assert_eq!(log_map_get(perf, "cpu_count"), &LogValue::Int(8));
+
+    // Check [GEOMETRY OPTIMIZATION SUMMARY] and [RELAXATION COMPLETE]
+    let LogValue::Map(opt) = log_map_get(&parsed, "optimization") else {
+        panic!("expected optimization map");
+    };
+    assert_eq!(log_map_get(opt, "geometry_steps"), &LogValue::Int(2));
+    let LogValue::Map(comp) = log_map_get(&parsed, "completion") else {
+        panic!("expected completion map");
+    };
+    let LogValue::Str(status) = log_map_get(comp, "status") else {
+        panic!("expected status string");
+    };
+    assert!(status.starts_with("converged after 2 geometry steps"));
+}

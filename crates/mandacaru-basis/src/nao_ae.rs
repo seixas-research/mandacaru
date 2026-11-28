@@ -59,16 +59,11 @@ fn radial_state(
     }
     Ok((full, energy))
 }
-#[allow(clippy::too_many_arguments)]
 fn hydrogenic(
     ctx: &Context,
     r: &[f64],
-    n: usize,
-    l: usize,
-    z: f64,
-    onset: f64,
-    width: f64,
-    scale: f64,
+    (n, l, z): (usize, usize, f64),
+    (onset, width, scale): (f64, f64, f64),
     tail: Option<f64>,
 ) -> Result<Function> {
     if !z.is_finite() || z <= 0. {
@@ -88,7 +83,7 @@ fn hydrogenic(
     if let Some(tail) = tail.filter(|t| *t > 0.) {
         let norm = trap(u.as_slice().iter().map(|v| v * v), r.len(), h);
         let mut inner = 0.;
-        let mut tail_radius = *r.last().unwrap();
+        let mut tail_radius = *r.last().ok_or_else(|| invalid("empty radial grid"))?;
         for (i, &radius) in r.iter().enumerate() {
             if i > 0 {
                 inner += 0.5 * (u.as_slice()[i - 1].powi(2) + u.as_slice()[i].powi(2)) * h;
@@ -194,7 +189,12 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
             minimal: true,
         });
     }
-    let outer = atom.occupations.iter().map(|s| s.0).max().unwrap();
+    let outer = atom
+        .occupations
+        .iter()
+        .map(|s| s.0)
+        .max()
+        .ok_or_else(|| invalid("empty atomic occupations"))?;
     let mut valence = BTreeMap::new();
     for (i, &(n, l, _)) in atom.occupations.iter().enumerate() {
         if n == outer || (l == 2 && n + 1 == outer) || (l == 3 && n + 2 == outer) {
@@ -204,7 +204,10 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
             valence.insert(l, (n, radius));
         }
     }
-    let l_max = *valence.keys().last().unwrap();
+    let l_max = *valence
+        .keys()
+        .last()
+        .ok_or_else(|| invalid("empty valence shells"))?;
     let outer_radius = valence.values().map(|s| s.1).fold(0f64, f64::max);
     let mut extras = vec![];
     if tier >= 1 {
@@ -222,7 +225,13 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
     }
     for (n, l, radius) in extras {
         let charge = (3. * (n * n) as f64 - (l * (l + 1)) as f64) / (2. * radius);
-        functions.push(hydrogenic(ctx, r, n, l, charge, onset, width, scale, tail)?);
+        functions.push(hydrogenic(
+            ctx,
+            r,
+            (n, l, charge),
+            (onset, width, scale),
+            tail,
+        )?);
     }
     if let Some(extra) = spec.get("extra").filter(|v| !v.is_null()) {
         for item in extra
@@ -244,7 +253,13 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
             let charge = values[2]
                 .as_f64()
                 .ok_or_else(|| invalid("invalid extra charge"))?;
-            functions.push(hydrogenic(ctx, r, n, l, charge, onset, width, scale, tail)?);
+            functions.push(hydrogenic(
+                ctx,
+                r,
+                (n, l, charge),
+                (onset, width, scale),
+                tail,
+            )?);
         }
     }
     functions.sort_by_key(|f| {
@@ -293,16 +308,16 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
             }
         }
         if !dropped {
-            let pivot =
+            if let Some((pivot, _)) =
                 f.u.as_slice()
                     .iter()
                     .enumerate()
                     .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-                    .unwrap()
-                    .0;
-            if f.u.as_slice()[pivot] < 0. {
-                for value in f.u.as_mut_slice() {
-                    *value = -*value;
+            {
+                if f.u.as_slice()[pivot] < 0. {
+                    for value in f.u.as_mut_slice() {
+                        *value = -*value;
+                    }
                 }
             }
             accepted.push(f);

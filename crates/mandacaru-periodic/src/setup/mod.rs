@@ -328,21 +328,26 @@ impl PeriodicSetup {
         let mut constants = vec![None; self.datasets.len()];
         let mut total_constant = 0.;
         for &species in &self.atoms_species {
-            if constants[species].is_none() {
-                let ds = &self.datasets[species];
-                let table = &species_tables[species];
-                let xc = if ds.xc.is_empty() { "lda" } else { &ds.xc };
-                constants[species] = Some(fields::species_constant(
-                    ctx,
-                    ds.one_center_energy,
-                    table.radius,
-                    table.valence_density,
-                    table.core,
-                    xc,
-                    ds.relativistic_exchange,
-                )?);
-            }
-            total_constant += constants[species].unwrap();
+            let value = match constants[species] {
+                Some(c) => c,
+                None => {
+                    let ds = &self.datasets[species];
+                    let table = &species_tables[species];
+                    let xc = if ds.xc.is_empty() { "lda" } else { &ds.xc };
+                    let c = fields::species_constant(
+                        ctx,
+                        ds.one_center_energy,
+                        table.radius,
+                        table.valence_density,
+                        table.core,
+                        xc,
+                        ds.relativistic_exchange,
+                    )?;
+                    constants[species] = Some(c);
+                    c
+                }
+            };
+            total_constant += value;
         }
 
         // 8. Symmetry
@@ -386,13 +391,10 @@ impl PeriodicSetup {
                 Some(crate::hybrid_setup::Hybrid::parse(
                     ctx,
                     &self.grid,
-                    p,
-                    &self.channels,
-                    blocks.as_slice(),
+                    (p, &self.channels, blocks.as_slice()),
                     &sites,
                     range,
-                    self.spinor,
-                    self.time_reversal,
+                    (self.spinor, self.time_reversal),
                 )?)
             }
             None => None,

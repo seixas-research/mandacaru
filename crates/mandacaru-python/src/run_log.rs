@@ -743,12 +743,6 @@ fn round_total(values: Vec<f64>, digits: usize) -> f64 {
     derived::round_total(&values, digits)
 }
 
-/// `(moment, multiplicity, polarized)` of `alpha` and `beta` electrons (`derived::spin_summary`).
-#[pyfunction]
-fn spin_summary(alpha: u64, beta: u64) -> (f64, u64, bool) {
-    derived::spin_summary(alpha, beta)
-}
-
 /// The spin-orbitals of `n_spatial` spatial orbitals, `2 n_spatial`.
 #[pyfunction]
 fn spin_orbital_count(n_spatial: usize) -> PyResult<usize> {
@@ -769,15 +763,42 @@ fn human_bytes(bytes: u128) -> String {
     derived::human_bytes(bytes)
 }
 
+/// `{"norms", "max", "rms", "net"}` of `(atoms, 3)` forces (`derived::force_summary`).
+#[pyfunction]
+fn force_summary<'py>(
+    py: Python<'py>,
+    forces: numpy::PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use numpy::IntoPyArray;
+    let array = forces.as_array();
+    if array.ncols() != 3 {
+        return Err(error(mandacaru_math::Error::Invalid(
+            "forces must be (atoms, 3)".into(),
+        )));
+    }
+    let rows: Vec<[f64; 3]> = array
+        .rows()
+        .into_iter()
+        .map(|r| [r[0], r[1], r[2]])
+        .collect();
+    let summary = derived::force_summary(&rows).map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("norms", summary.norms.into_pyarray(py))?;
+    out.set_item("max", summary.max)?;
+    out.set_item("rms", summary.rms)?;
+    out.set_item("net", summary.net)?;
+    Ok(out)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(difference, m)?)?;
     m.add_function(wrap_pyfunction!(percent, m)?)?;
     m.add_function(wrap_pyfunction!(at_most, m)?)?;
     m.add_function(wrap_pyfunction!(round_total, m)?)?;
-    m.add_function(wrap_pyfunction!(spin_summary, m)?)?;
     m.add_function(wrap_pyfunction!(spin_orbital_count, m)?)?;
     m.add_function(wrap_pyfunction!(register_qubits, m)?)?;
     m.add_function(wrap_pyfunction!(human_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(force_summary, m)?)?;
     m.add_function(wrap_pyfunction!(paw_diffuse_box, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_electrons, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_scf_setup, m)?)?;
@@ -785,6 +806,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_rows, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_hubbard, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        crate::run_log_render::run_log_hubbard_response,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(crate::run_log_render::run_log_parse, m)?)?;
+    m.add_class::<crate::run_log_render::PyRunLogRenderer>()?;
     m.add_function(wrap_pyfunction!(run_log_active_space, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_optimizer_setup, m)?)?;

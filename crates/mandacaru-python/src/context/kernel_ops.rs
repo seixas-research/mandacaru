@@ -1,0 +1,488 @@
+use super::*;
+
+impl PyContext {
+    pub(super) fn solve_atom_impl<'py>(
+        &self,
+        py: Python<'py>,
+        atomic_number: u8,
+        points: usize,
+        r_max: f64,
+        max_iterations: usize,
+        tolerance: f64,
+        mixing: f64,
+        configuration: Option<Vec<(usize, usize, f64)>>,
+        confinement: Option<PyReadonlyArray1<'py, f64>>,
+        functional: &str,
+        relativity: &str,
+        polish: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let model = mandacaru_models::atom::AtomModel {
+            functional: functional.to_string(),
+            relativity: mandacaru_models::relativity::Treatment::parse(relativity)
+                .map_err(error)?,
+            polish,
+            j_shares: mandacaru_models::configuration::JShares::LowerFirst,
+        };
+        let options = mandacaru_models::atom::AtomOptions {
+            points,
+            r_max,
+            max_iterations,
+            tolerance,
+            mixing,
+        };
+        atom::solve(
+            self,
+            py,
+            atomic_number,
+            options,
+            model,
+            configuration,
+            confinement,
+        )
+    }
+
+    pub(super) fn solve_radial_impl<'py>(
+        &self,
+        py: Python<'py>,
+        r: PyReadonlyArray1<'py, f64>,
+        potential: PyReadonlyArray1<'py, f64>,
+        l: usize,
+        n_nodes: usize,
+        relativity: &str,
+        kappa: Option<i32>,
+        atomic_number: f64,
+        energy_guess: Option<f64>,
+    ) -> PyResult<(Array<'py, f64>, f64)> {
+        atom::solve_radial(
+            self,
+            py,
+            r,
+            potential,
+            l,
+            n_nodes,
+            relativity,
+            kappa,
+            atomic_number,
+            energy_guess,
+        )
+    }
+
+    pub(super) fn confined_radial_impl<'py>(
+        &self,
+        py: Python<'py>,
+        n: usize,
+        l: usize,
+        charge: f64,
+        radius_bohr: f64,
+        intervals: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let table = py
+            .detach(|| {
+                mandacaru_basis::radial::confined(&self.inner, n, l, charge, radius_bohr, intervals)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        let size = table.values.as_slice().len();
+        out.set_item(
+            "r",
+            array(
+                py,
+                &[size],
+                (0..size).map(|i| i as f64 * table.step).collect::<Vec<_>>(),
+            )?,
+        )?;
+        out.set_item(
+            "radial",
+            array(py, &[size], table.values.as_slice().to_vec())?,
+        )?;
+        out.set_item("energy", table.energy)?;
+        Ok(out)
+    }
+
+    pub(super) fn exchange_correlation_impl<'py>(
+        &self,
+        py: Python<'py>,
+        grid: &PySpatialGrid,
+        densities: PyReadonlyArray2<'py, f64>,
+        functional: &str,
+        kinetic_densities: Option<PyReadonlyArray2<'py, f64>>,
+        gradient_densities: Option<PyReadonlyArray2<'py, f64>>,
+        relativistic: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if densities.shape() != [2, grid.inner.index.points()] {
+            return Err(PyValueError::new_err("densities must have shape (2,ngrid)"));
+        }
+        let (rho, _memory) = copy(&self.inner, &densities)?;
+        if kinetic_densities
+            .as_ref()
+            .is_some_and(|v| v.shape() != densities.shape())
+        {
+            return Err(PyValueError::new_err(
+                "kinetic densities must match spin densities",
+            ));
+        }
+        let kinetic = kinetic_densities
+            .as_ref()
+            .map(|v| copy(&self.inner, v))
+            .transpose()?;
+        if gradient_densities
+            .as_ref()
+            .is_some_and(|v| v.shape() != [6, grid.inner.index.points()])
+        {
+            return Err(PyValueError::new_err(
+                "gradient densities must have shape (6,ngrid)",
+            ));
+        }
+        let grad = gradient_densities
+            .as_ref()
+            .map(|v| copy(&self.inner, v))
+            .transpose()?;
+        let value = py
+            .detach(|| {
+                mandacaru_models::xc::evaluate_fields_relativistic(
+                    &self.inner,
+                    &grid.inner,
+                    &rho,
+                    kinetic.as_ref().map(|v| v.0.as_slice()),
+                    grad.as_ref().map(|v| v.0.as_slice()),
+                    functional,
+                    relativistic,
+                )
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        out.set_item("energy", value.energy)?;
+        if let Some(tau) = value.tau_potentials {
+            out.set_item(
+                "tau_potentials",
+                array(py, &[2, grid.inner.index.points()], tau.as_slice().to_vec())?,
+            )?;
+        }
+        if let Some(gp) = value.gradient_potentials {
+            out.set_item(
+                "gradient_potentials",
+                array(py, &[6, grid.inner.index.points()], gp.as_slice().to_vec())?,
+            )?;
+        }
+        out.set_item(
+            "potentials",
+            array(
+                py,
+                &[2, grid.inner.index.points()],
+                value.potentials.as_slice().to_vec(),
+            )?,
+        )?;
+        Ok(out)
+    }
+
+    pub(super) fn sample_basis_impl<'py>(
+        &self,
+        py: Python<'py>,
+        geometry: &PyGeometry,
+        coordinates: PyReadonlyArray2<'py, f64>,
+        basis_spec: &str,
+    ) -> PyResult<Array<'py, f64>> {
+        if coordinates.shape()[1] != 3 {
+            return Err(PyValueError::new_err(
+                "coordinates must have shape (N,3) in Bohr",
+            ));
+        }
+        let (points, _memory) = copy(&self.inner, &coordinates)?;
+        let (m, out) = py
+            .detach(|| {
+                mandacaru_math::finite(&points, "basis coordinates")?;
+                let basis =
+                    mandacaru_basis::Basis::build(&self.inner, &geometry.inner, basis_spec)?;
+                let out = basis.evaluate_points(&self.inner, &points)?;
+                Ok::<_, Error>((basis.orbitals.len(), out))
+            })
+            .map_err(error)?;
+        array(py, &[m, points.len() / 3], out.as_slice().to_vec())
+    }
+
+    pub(super) fn molecular_integrals_impl(
+        &self,
+        py: Python<'_>,
+        geometry: &PyGeometry,
+        basis_spec: &str,
+        spacing_bohr: f64,
+        grid: Option<&PySpatialGrid>,
+        kinetic: &str,
+        cholesky_tolerance: Option<f64>,
+        precision: &str,
+    ) -> PyResult<molecular::PyIntegrals> {
+        let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
+        let geometry = geometry.inner.clone();
+        let grid = match grid {
+            Some(grid) => grid.inner.clone(),
+            None => mandacaru_math::SpatialGrid::from_geometry(
+                &geometry,
+                [spacing_bohr; 3],
+                false,
+                false,
+            )
+            .map_err(error)?,
+        };
+        let inner = py
+            .detach(|| {
+                mandacaru_molecular::MolecularIntegrals::new(
+                    &self.inner,
+                    geometry,
+                    grid,
+                    basis_spec,
+                    kinetic,
+                    cholesky_tolerance,
+                    precision,
+                )
+            })
+            .map_err(error)?;
+        Ok(molecular::PyIntegrals {
+            inner: std::sync::Arc::new(inner),
+        })
+    }
+
+    pub(super) fn paw_molecular_integrals_impl(
+        &self,
+        py: Python<'_>,
+        geometry: &PyGeometry,
+        grid: &PySpatialGrid,
+        metadata: &str,
+        arrays: &Bound<'_, PyDict>,
+        kinetic: &str,
+        cholesky_tolerance: f64,
+        precision: &str,
+        consume: bool,
+    ) -> PyResult<molecular::PyIntegrals> {
+        let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
+        let mut tables = mandacaru_molecular::paw::Arrays::new();
+        for py_key in arrays.keys().iter() {
+            let key: String = py_key.extract()?;
+            let value = arrays.get_item(&py_key)?.ok_or_else(|| {
+                pyo3::exceptions::PyKeyError::new_err("molecular array disappeared during transfer")
+            })?;
+            let values: PyReadonlyArrayDyn<'_, f64> = value.extract()?;
+            crate::layout(&values)?;
+            tables.insert(
+                key,
+                self.inner.copy_slice(values.as_slice()?).map_err(error)?,
+            );
+            if consume {
+                arrays.del_item(&py_key)?;
+            }
+        }
+        let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
+        let inner = py
+            .detach(|| {
+                mandacaru_molecular::paw::build(
+                    &self.inner,
+                    geometry.inner.clone(),
+                    grid.inner.clone(),
+                    metadata,
+                    tables,
+                    kinetic,
+                    cholesky_tolerance,
+                    precision,
+                )
+            })
+            .map_err(error)?;
+        Ok(molecular::PyIntegrals {
+            inner: Arc::new(inner),
+        })
+    }
+
+    pub(super) fn mp2_from_block_impl<'py>(
+        &self,
+        py: Python<'py>,
+        oovv: &Bound<'py, PyAny>,
+        energies: &Bound<'py, PyAny>,
+        occupied: usize,
+        canonical: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        fn real_vec(input: &Bound<'_, PyAny>, what: &str) -> PyResult<(Vec<usize>, Vec<f64>)> {
+            const IMAGINARY_TOLERANCE: f64 = 1e-8;
+            if let Ok(arr) = input.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+                let shape = arr.shape().to_vec();
+                let data: Vec<f64> = arr.as_array().iter().copied().collect();
+                return Ok((shape, data));
+            }
+            let arr = input.extract::<PyReadonlyArrayDyn<'_, Complex64>>()?;
+            let shape = arr.shape().to_vec();
+            let mut real = Vec::with_capacity(arr.len());
+            let mut max_imag = 0.0_f64;
+            for &z in arr.as_array().iter() {
+                let im = z.im.abs();
+                if im > max_imag {
+                    max_imag = im;
+                }
+                real.push(z.re);
+            }
+            if max_imag > IMAGINARY_TOLERANCE {
+                return Err(PyValueError::new_err(format!(
+                    "the {what} has an imaginary part of {max_imag:.2e} Ha: the orbitals are genuinely complex, and the MP2 natural orbitals are built as a real rotation.  Use the 'energy' active_space method for a complex basis."
+                )));
+            }
+            Ok((shape, real))
+        }
+        let (oovv_shape, oovv) = real_vec(oovv, "MP2 block")?;
+        let (energies_shape, energies) = real_vec(energies, "orbital energies")?;
+        let (canonical_shape, canonical) = real_vec(canonical, "canonical rotation")?;
+        let m = energies.len();
+        if energies_shape.len() != 1
+            || occupied == 0
+            || occupied >= m
+            || canonical_shape != [m, m]
+            || oovv_shape != [occupied, occupied, m - occupied, m - occupied]
+        {
+            return Err(PyValueError::new_err("MP2 block dimensions disagree"));
+        }
+        let out = py
+            .detach(|| {
+                mandacaru_molecular::correlation::from_block(
+                    &self.inner,
+                    &oovv,
+                    &energies,
+                    occupied,
+                    &canonical,
+                )
+            })
+            .map_err(error)?;
+        advanced::mp2_result(py, out)
+    }
+
+    pub(super) fn paw_eigenpair_impl<'py>(
+        &self,
+        py: Python<'py>,
+        radii: PyReadonlyArray1<'py, f64>,
+        potential: PyReadonlyArray1<'py, f64>,
+        projectors: PyReadonlyArray2<'py, f64>,
+        coupling: PyReadonlyArray2<'py, f64>,
+        overlap: PyReadonlyArray2<'py, f64>,
+        state: usize,
+        vectors: bool,
+    ) -> PyResult<(f64, Option<Array<'py, f64>>)> {
+        let n = radii.len();
+        let rank = projectors.shape()[0];
+        if projectors.shape()[1] != n
+            || coupling.shape() != [rank, rank]
+            || overlap.shape() != [rank, rank]
+        {
+            return Err(PyValueError::new_err(
+                "PAW projectors must be (rank,nodes) and coupling/overlap (rank,rank)",
+            ));
+        }
+        let (radii, _r) = copy(&self.inner, &radii)?;
+        let (potential, _v) = copy(&self.inner, &potential)?;
+        let (projectors, _p) = copy(&self.inner, &projectors)?;
+        let (coupling, _d) = copy(&self.inner, &coupling)?;
+        let (overlap, _q) = copy(&self.inner, &overlap)?;
+        let result = py
+            .detach(|| {
+                mandacaru_paw::spectrum::eigenpair(
+                    &self.inner,
+                    mandacaru_paw::spectrum::Channel {
+                        radii: &radii,
+                        potential: &potential,
+                        projectors: &projectors,
+                        coupling: &coupling,
+                        overlap: &overlap,
+                        rank,
+                    },
+                    state,
+                    vectors,
+                )
+            })
+            .map_err(error)?;
+        let vector = result
+            .vector
+            .as_ref()
+            .map(|v| array(py, &[n], v.as_slice().to_vec()))
+            .transpose()?;
+        Ok((result.energy, vector))
+    }
+
+    pub(super) fn real_shell_impl<'py>(
+        &self,
+        py: Python<'py>,
+        coordinates: PyReadonlyArray2<'py, f64>,
+        center: [f64; 3],
+        support: f64,
+        knots: PyReadonlyArray1<'py, f64>,
+        coefficients: PyReadonlyArray1<'py, f64>,
+        cutoff: f64,
+        l: i32,
+        ms: PyReadonlyArray1<'py, i32>,
+        derivative: i32,
+    ) -> PyResult<Array<'py, f64>> {
+        if coordinates.shape()[0] != 3 {
+            return Err(PyValueError::new_err("coordinates must have shape (3,G)"));
+        }
+        let points = coordinates.shape()[1];
+        let (xyz, _xyz) = copy(&self.inner, &coordinates)?;
+        let (b, _b) = copy(&self.inner, &knots)?;
+        let (c, _c) = copy(&self.inner, &coefficients)?;
+        let (ms, _ms) = copy(&self.inner, &ms)?;
+        let spline = kernels::Spline::new(&b, &c, cutoff, l).map_err(error)?;
+        let result = py
+            .detach(|| {
+                kernels::real_shell(
+                    &self.inner,
+                    [&xyz[..points], &xyz[points..2 * points], &xyz[2 * points..]],
+                    center,
+                    support,
+                    &spline,
+                    &ms,
+                    derivative,
+                )
+            })
+            .map_err(error)?;
+        array(py, &[ms.len(), points], result.as_slice().to_vec())
+    }
+
+    pub(super) fn tkatchenko_scheffler_impl<'py>(
+        &self,
+        py: Python<'py>,
+        geometry: &PyGeometry,
+        functional: &str,
+        volume_ratios: Option<PyReadonlyArray1<'py, f64>>,
+        s_r: Option<f64>,
+        r_max_angstrom: Option<f64>,
+        l_decay_angstrom: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ratios = match volume_ratios {
+            Some(ref v) => Some(copy(&self.inner, v)?),
+            None => None,
+        };
+        let ratios_slice = ratios.as_ref().map(|(vec, _res)| vec.as_slice());
+        let out = py
+            .detach(|| {
+                mandacaru_models::ts::tkatchenko_scheffler(
+                    &geometry.inner,
+                    functional,
+                    ratios_slice,
+                    s_r,
+                    r_max_angstrom,
+                    l_decay_angstrom,
+                )
+            })
+            .map_err(error)?;
+        let n = geometry.inner.numbers().len();
+        let dict = PyDict::new(py);
+        dict.set_item("energy_ha", out.energy_ha)?;
+        dict.set_item("energy_ev", out.energy_ev)?;
+        let mut forces_ha_flat = Vec::with_capacity(n * 3);
+        let mut forces_ev_flat = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            for a in 0..3 {
+                forces_ha_flat.push(out.forces_ha_bohr[i][a]);
+                forces_ev_flat.push(out.forces_ev_angstrom[i][a]);
+            }
+        }
+        dict.set_item("forces_ha_bohr", array(py, &[n, 3], forces_ha_flat)?)?;
+        dict.set_item("forces_ev_angstrom", array(py, &[n, 3], forces_ev_flat)?)?;
+        if let Some(stress) = out.stress_ha_bohr3 {
+            let flat: Vec<f64> = stress.iter().flatten().copied().collect();
+            dict.set_item("stress_ha_bohr3", array(py, &[3, 3], flat)?)?;
+        }
+        Ok(dict)
+    }
+}

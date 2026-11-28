@@ -18,7 +18,6 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .. import _native
-from .._native import state_inner
 from ..core.mapping import PauliSum
 from ..units import from_hartree
 from .time_evolution import (PreparedState, SuzukiTrotter, _finite_real,
@@ -69,12 +68,14 @@ class EchoSpectrum:
     time_step: float
     window: str
     elastic: float
+    _intensities: NDArray[np.float64]
+    _resolution: float
+    _nyquist_energy: float
 
     @property
     def intensities(self) -> NDArray[np.float64]:
         """Magnitude of the Fourier transform in Hartree."""
-        return _native.spectrum_magnitudes(
-            np.ascontiguousarray(self.amplitudes, dtype=complex))
+        return self._intensities
 
     @property
     def energies_ev(self) -> NDArray[np.float64]:
@@ -84,12 +85,12 @@ class EchoSpectrum:
     @property
     def resolution(self) -> float:
         """Fourier-bin spacing in Hartree (before window broadening)."""
-        return _native.fourier_bin_spacing(self.times.size, self.time_step)
+        return self._resolution
 
     @property
     def nyquist_energy(self) -> float:
         """Nyquist energy pi/dt in Hartree; larger gaps alias."""
-        return _native.nyquist_frequency(self.time_step)
+        return self._nyquist_energy
 
     def peaks(self, relative_threshold: float = 0.05) -> NDArray[np.int64]:
         """Indices of positive-energy local maxima in increasing energy order.
@@ -139,10 +140,11 @@ def fourier_spectrum(correlation: ArrayLike, time_step: float, *,
         raise ValueError("correlation must be a finite vector of at least four samples")
     if window not in ("hann", "none"):
         raise ValueError("window must be 'hann' or 'none'")
-    energies, transformed = _native.fourier_spectrum(signal, dt, elastic=elastic, window=window)
-    return EchoSpectrum(energies=energies, amplitudes=transformed,
-                        correlation=signal, times=_native.sample_times(signal.size, dt),
-                        time_step=dt, window=window, elastic=elastic)
+    raw = _native.fourier_spectrum(signal, dt, elastic=elastic, window=window)
+    return EchoSpectrum(
+        energies=raw["energies"], amplitudes=raw["amplitudes"], correlation=signal, times=raw["times"],
+        time_step=dt, window=window, elastic=elastic, _intensities=raw["intensities"],
+        _resolution=float(raw["resolution"]), _nyquist_energy=float(raw["nyquist"]))
 
 
 class QuantumEchoes:
@@ -222,12 +224,13 @@ class QuantumEchoes:
             raise ValueError("window must be 'hann' or 'none'")
         state = _state_vector(initial_state, self._evolution.n_qubits,
                               precision=self.precision)
-        perturbed = self._kick._apply_operator(state)
-        elastic = _native.squared(state_inner(state, perturbed)[0]) if remove_elastic else 0.0
-        correlation = self._evolution._native.echo_correlation(
+        raw = self._evolution._native.echo_spectrum(
             self._kick._native, np.ascontiguousarray(state, dtype=self._evolution._dtype),
-            dt, n, steps)
-        return fourier_spectrum(correlation, dt, elastic=elastic, window=window)
+            dt, n, steps, bool(remove_elastic), window)
+        return EchoSpectrum(
+            energies=raw["energies"], amplitudes=raw["amplitudes"], correlation=raw["correlation"], times=raw["times"],
+            time_step=dt, window=window, elastic=float(raw["elastic"]), _intensities=raw["intensities"],
+            _resolution=float(raw["resolution"]), _nyquist_energy=float(raw["nyquist"]))
 
     def run(self, initial_state: PreparedState, time: float, *,
             tau_p: float = 1e-3, steps: int = 1,
@@ -245,26 +248,19 @@ class QuantumEchoes:
         tau_p = _finite_real(tau_p, "tau_p")
         steps = _positive_integer(steps, "steps")
         kick_steps = _positive_integer(kick_steps, "kick_steps")
-        bound = _native.pulse_bound(tau_p, self._kick.norm_bound)
-        if bound > self.max_perturbation:
-            allowed = _native.ratio(self.max_perturbation, self._kick.norm_bound)
-            raise ValueError(f"pulse is not small: |tau_p| sum|v_P| = {bound:g} "
-                             f"> {self.max_perturbation:g}; use |tau_p| <= {allowed:g}")
         psi = _state_vector(initial_state, self._evolution.n_qubits,
                             precision=self.precision)
-        forward = self._evolution._evolve(psi, time, steps)
-        kicked = self._kick._evolve(forward, tau_p, kick_steps)
-        echo = self._evolution._evolve(kicked, time, steps, inverse=True)
-        v_psi = self._kick._apply_operator(psi)
-        vt_psi = self._evolution._evolve(
-            self._kick._apply_operator(forward), time, steps, inverse=True)
-        amplitude = complex(*state_inner(psi, echo))
-        response = _native.difference(
-            state_inner(echo, self._kick._apply_operator(echo))[0], state_inner(psi, v_psi)[0])
+        raw = self._evolution._native.quantum_echo(
+            self._kick._native, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
+            time, tau_p, steps, kick_steps, self.max_perturbation, self._kick.norm_bound)
         return QuantumEchoesResult(
-            state=echo, amplitude=amplitude, fidelity=_native.modulus_squared(amplitude.real, amplitude.imag),
-            response=response, correlation=complex(*state_inner(v_psi, vt_psi)),
-            time=time, tau_p=tau_p, perturbation_bound=bound)
+            state=raw["state"],
+            amplitude=complex(*raw["amplitude"]),
+            fidelity=float(raw["fidelity"]),
+            response=float(raw["response"]),
+            correlation=complex(*raw["correlation"]),
+            time=time, tau_p=tau_p,
+            perturbation_bound=float(raw["perturbation_bound"]))
 
 
 def quantum_echoes(initial_state: PreparedState, hamiltonian: PauliSum,

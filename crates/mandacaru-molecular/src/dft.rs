@@ -171,351 +171,30 @@ pub(super) fn response_with_shared(
         d,
         name,
         &mut poisson,
-        gradients,
-        screened,
-        true,
-        None,
-        false,
-        None,
-        None,
+        EvalExtras {
+            orbital_gradients: gradients,
+            screened,
+            field: None,
+            frozen_xc: None,
+        },
+        EvalMode {
+            retain: true,
+            scratch: None,
+            complex_density: false,
+        },
     )?;
     let fields = evaluation
         .fields
         .ok_or_else(|| invalid("the evaluation retained no grid fields"))?;
     Ok((evaluation.f, fields, evaluation.energy, evaluation.hartree))
 }
-/// Orbital gradients `[axis][orbital][point]`, stored in the calculation's
-/// precision. Each row is differentiated in float64 from the widened stored
-/// orbital and rounded once.
-pub(super) fn orbital_gradients(integrals: &MolecularIntegrals) -> Result<RealSamples> {
-    let m = integrals.m();
-    let n = integrals.grid.index.points();
-    let ctx = &integrals.context;
-    let mut gradients = RealSamples::zeros(ctx, integrals.precision(), product(&[3, m, n])?)?;
-    let mut phi = ctx.allocate::<f64>(n)?;
-    let mut row = ctx.allocate::<f64>(n)?;
-    for a in 0..m {
-        integrals
-            .orthonormal_samples
-            .widen_range(a * n, phi.as_mut_slice())?;
-        for axis in 0..3 {
-            xc::derivative(&integrals.grid, phi.as_slice(), axis, row.as_mut_slice())?;
-            gradients.fill_row(axis * m + a, n, row.as_slice())?;
-        }
-    }
-    Ok(gradients)
-}
-/// The real parts of `d`, column-major, one `m x m` block each.
-fn column_major(ctx: &mandacaru_math::Context, d: &[Matrix], m: usize) -> Result<Buffer<f64>> {
-    let mut out = ctx.allocate::<f64>(product(&[m, m, d.len()])?)?;
-    for (c, matrix) in d.iter().enumerate() {
-        for b in 0..m {
-            for a in 0..m {
-                out.as_mut_slice()[c * m * m + a + b * m] = matrix[(a, b)].re;
-            }
-        }
-    }
-    Ok(out)
-}
-/// `out(i, b) = sum_a left(i, a) matrix(a, b)` for the `width` points of a tile: `left` holds
-/// `m` sample rows of stride `w`, `matrix` is column-major and `out` has the leading stride `tile`.
-fn tile_product(
-    left: &[f64],
-    w: usize,
-    width: usize,
-    m: usize,
-    matrix: &[f64],
-    tile: usize,
-    out: &mut [f64],
-) -> Result<()> {
-    gemm::multiply(
-        MatrixRef {
-            values: left,
-            rows: width,
-            columns: m,
-            leading: w,
-        },
-        MatrixRef {
-            values: matrix,
-            rows: m,
-            columns: m,
-            leading: m,
-        },
-        MatrixMut {
-            values: out,
-            rows: width,
-            columns: m,
-            leading: tile,
-        },
-        1.,
-        0.,
-    )
-}
-pub(super) fn grid_kinetic(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
-    gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
-    let spins = [&d[0], &d[if d.len() == 1 { 0 } else { 1 }]].map(|m| m.clone());
-    let mut tau = kinetic_channels(integrals, &spins, gradients)?;
-    for value in tau.as_mut_slice() {
-        *value = value.max(0.);
-    }
-    Ok(tau)
-}
-/// `tau_c = 1/2 sum_ab Re M_c[a, b] grad phi_a . grad phi_b` of each matrix of `d`, one block of the
-/// grid each, unclamped (a spinor's magnetization channels take either sign).
-pub(super) fn kinetic_channels(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
-    gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
-    let m = integrals.m();
-    let n = integrals.grid.index.points();
-    if gradients.len() != product(&[3, m, n])? {
-        return Err(invalid("orbital gradients have inconsistent dimensions"));
-    }
-    let ctx = &integrals.context;
-    let mut tau = ctx.allocate::<f64>(product(&[d.len(), n])?)?;
-    let mut blocks = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
-    let tile = 256.min(blocks.block());
-    let mut contracted = ctx.allocate::<f64>(product(&[tile, m])?)?;
-    let matrices = column_major(ctx, d, m)?;
-    for start in (0..n).step_by(blocks.block()) {
-        let count = blocks.load(start)?;
-        let (gradients, w) = (blocks.values(), blocks.stride());
-        for c in 0..d.len() {
-            let matrix = &matrices.as_slice()[c * m * m..(c + 1) * m * m];
-            for offset in (0..count).step_by(tile) {
-                let width = tile.min(count - offset);
-                let out =
-                    &mut tau.as_mut_slice()[c * n + start + offset..c * n + start + offset + width];
-                out.fill(0.);
-                for axis in 0..3 {
-                    let slope = &gradients[axis * m * w + offset..];
-                    // `(G D)(i, b)` for the tile, then `1/2 sum_b G(i, b) (G D)(i, b)`.
-                    tile_product(slope, w, width, m, matrix, tile, contracted.as_mut_slice())?;
-                    for (i, out) in out.iter_mut().enumerate() {
-                        *out += 0.5
-                            * (0..m)
-                                .map(|b| slope[b * w + i] * contracted.as_slice()[b * tile + i])
-                                .sum::<f64>();
-                    }
-                }
-            }
-        }
-    }
-    Ok(tau)
-}
-/// Valence density gradient `2 sum_ab D_ab phi_a grad phi_b` of both spin
-/// channels (`[spin][axis][point]`) from the orbitals' own gradients: the
-/// product rule that makes `|grad rho|^2 / 8 rho` of one orbital equal the
-/// `tau` of `grid_kinetic`. The grid derivative of the sampled density does not
-/// obey the product rule where the density is not resolved, and the mismatch
-/// drives the iso-orbital indicator of a meta-GGA negative.
-pub(super) fn grid_density_gradients(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
-    gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
-    let m = integrals.m();
-    let n = integrals.grid.index.points();
-    if gradients.len() != product(&[3, m, n])? {
-        return Err(invalid("orbital gradients have inconsistent dimensions"));
-    }
-    let ctx = &integrals.context;
-    let mut field = ctx.allocate::<f64>(product(&[6, n])?)?;
-    let mut orbitals = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
-    let mut slopes = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
-    let tile = 256.min(orbitals.block());
-    let mut contracted = ctx.allocate::<f64>(product(&[tile, m])?)?;
-    let matrices = column_major(ctx, d, m)?;
-    for start in (0..n).step_by(orbitals.block()) {
-        let count = orbitals.load(start)?;
-        slopes.load(start)?;
-        let (phi, gradients, w) = (orbitals.values(), slopes.values(), orbitals.stride());
-        for offset in (0..count).step_by(tile) {
-            let width = tile.min(count - offset);
-            for spin in 0..2 {
-                let c = if d.len() == 1 { 0 } else { spin };
-                let matrix = &matrices.as_slice()[c * m * m..(c + 1) * m * m];
-                // `(phi D)(i, b)` for the tile, then `2 sum_b (phi D)(i, b) grad phi_b(i)`.
-                tile_product(
-                    &phi[offset..],
-                    w,
-                    width,
-                    m,
-                    matrix,
-                    tile,
-                    contracted.as_mut_slice(),
-                )?;
-                for axis in 0..3 {
-                    let slope = &gradients[axis * m * w + offset..];
-                    let at = (spin * 3 + axis) * n + start + offset;
-                    for (i, out) in field.as_mut_slice()[at..at + width].iter_mut().enumerate() {
-                        *out = 2.
-                            * (0..m)
-                                .map(|b| slope[b * w + i] * contracted.as_slice()[b * tile + i])
-                                .sum::<f64>();
-                    }
-                }
-            }
-        }
-    }
-    Ok(field)
-}
-/// Half the smooth partial core per spin added to the spin densities `rho` and, for a meta-GGA,
-/// to the kinetic densities `tau` (`[spin][point]`): what the functional reads besides the
-/// valence. Shared by the builder and [`kinetic_fields`], so the diagnostic reads the builder's
-/// `n_s` in `tau~`.
-pub(crate) fn add_partial_core(
-    paw: &crate::integrals::PawKohnSham,
-    rho: &mut [f64],
-    mut tau: Option<&mut [f64]>,
-    n: usize,
-) {
-    for s in 0..2 {
-        for k in 0..n {
-            rho[s * n + k] += 0.5 * paw.core.as_slice()[k];
-            if let Some(tau) = tau.as_mut() {
-                tau[s * n + k] += 0.5 * paw.core_tau.as_slice()[k];
-            }
-        }
-    }
-}
-/// `tau_s - |j_s|^2 / (2 n_s)` in place of `tau` (`[spin][point]`, clamped at zero after) where
-/// `n_s` (`density`, the partial core included) is positive; `current` is `[spin][axis][point]`.
-pub(crate) fn subtract_current(density: &[f64], current: &[f64], tau: &mut [f64], n: usize) {
-    for s in 0..2 {
-        for k in 0..n {
-            let rho = density[s * n + k];
-            if rho > 0. {
-                let j2: f64 = (0..3)
-                    .map(|axis| current[(s * 3 + axis) * n + k].powi(2))
-                    .sum();
-                let value = &mut tau[s * n + k];
-                *value = (*value - 0.5 * j2 / rho).max(0.);
-            }
-        }
-    }
-}
-/// The kinetic `tau` and current of the valence orbitals in the uniform vector potential `field`
-/// (the velocity gauge, `H = (p + A)^2 / 2`), in place of the paramagnetic ones
-/// (`[spin][point]` and `[spin][axis][point]`): `tau_s + A . j_s + n_v,s A^2 / 2` and
-/// `j_s + n_v,s A`, `n_v,s` the valence density `valence`. The frozen core carries no current, as
-/// after a length kick; so with a partial core `tau~` keeps the core's share
-/// `(1 - n_v / n) (A . j + n_v A^2 / 2)`, which the paramagnetic fields would miss.
-pub(crate) fn add_vector_potential(
-    valence: &[f64],
-    field: [f64; 3],
-    tau: &mut [f64],
-    current: &mut [f64],
-    n: usize,
-) {
-    let square: f64 = field.iter().map(|a| a * a).sum();
-    for s in 0..2 {
-        for k in 0..n {
-            let rho = valence[s * n + k];
-            let mut dot = 0.;
-            for (axis, a) in field.iter().enumerate() {
-                let j = &mut current[(s * 3 + axis) * n + k];
-                dot += a * *j;
-                *j += rho * a;
-            }
-            tau[s * n + k] += dot + 0.5 * rho * square;
-        }
-    }
-}
-/// The grid fields behind a meta-GGA's gauge-invariant kinetic density at the orthonormal-frame
-/// densities `d` (one per-spin matrix of a restricted state, or both spins), formed as the
-/// real-time builder forms them (`evaluate_with` at complex densities, TDDFT_PLAN.md 13.6.1),
-/// each `[spin][point]`. The diagnostic of R16(b): after a length kick only the valence carries
-/// the current, so `tau~` shifts by the partial core's share.
-pub struct KineticFields {
-    /// The valence density `n_v,s`.
-    pub valence: Buffer<f64>,
-    /// `n_s`, with half the smooth partial core.
-    pub density: Buffer<f64>,
-    /// The plain `tau_s` with half the core's, clamped at zero as the SCF's.
-    pub plain: Buffer<f64>,
-    /// `tau~_s = tau_s - |j_s|^2 / (2 n_s)`, clamped after.
-    pub gauge_invariant: Buffer<f64>,
-    /// The paramagnetic current `j_s`, `[spin][axis][point]` (the core carries none).
-    pub current: Buffer<f64>,
-}
-/// [`KineticFields`] of `d`, in the uniform vector potential `field` (Bohr^-1, the velocity
-/// gauge; `None` for none): then `plain` and `current` are the kinetic ones
-/// ([`add_vector_potential`]), as the builder forms them.
-pub fn kinetic_fields(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
-    field: Option<[f64; 3]>,
-) -> Result<KineticFields> {
-    let m = integrals.m();
-    if d.is_empty() || d.len() > 2 || d.iter().any(|x| x.shape() != (m, m)) {
-        return Err(invalid(
-            "kinetic_fields needs one or two m x m density matrices",
-        ));
-    }
-    // A restricted state's per-spin matrix holds for both spins.
-    let d: Vec<Matrix> = if d.len() == 1 {
-        vec![d[0].clone(), d[0].clone()]
-    } else {
-        d.to_vec()
-    };
-    let d = d.as_slice();
-    let ctx = &integrals.context;
-    let n = integrals.grid.index.points();
-    let gradients = orbital_gradients(integrals)?;
-    let valence = grid_densities(integrals, d)?;
-    let mut density = ctx.copy_slice(valence.as_slice())?;
-    let mut plain = grid_kinetic(integrals, d, &gradients)?;
-    if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
-        add_partial_core(paw, density.as_mut_slice(), Some(plain.as_mut_slice()), n);
-    }
-    let mut current = grid_currents(integrals, d, &gradients)?;
-    if let Some(field) = field {
-        add_vector_potential(
-            valence.as_slice(),
-            field,
-            plain.as_mut_slice(),
-            current.as_mut_slice(),
-            n,
-        );
-    }
-    let mut gauge_invariant = ctx.copy_slice(plain.as_slice())?;
-    subtract_current(
-        density.as_slice(),
-        current.as_slice(),
-        gauge_invariant.as_mut_slice(),
-        n,
-    );
-    Ok(KineticFields {
-        valence,
-        density,
-        plain,
-        gauge_invariant,
-        current,
-    })
-}
-/// The paramagnetic current `j_s = sum_ab Im(D_ba) phi_a grad phi_b` of both spin channels
-/// (`[spin][axis][point]`), from the orbitals' own gradients: half the product-rule gradient of
-/// [`grid_density_gradients`] of the real matrices `Im(D)^T`, so the two share one contraction.
-pub(super) fn grid_currents(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
-    gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
-    let flipped: Vec<Matrix> = d
-        .iter()
-        .map(|matrix| matrix.transpose().map(|z| C64::new(z.im, 0.)))
-        .collect();
-    let mut current = grid_density_gradients(integrals, &flipped, gradients)?;
-    for value in current.as_mut_slice() {
-        *value *= 0.5;
-    }
-    Ok(current)
-}
+mod fields;
+pub(crate) use fields::{add_partial_core, add_vector_potential, subtract_current};
+pub(super) use fields::{
+    grid_currents, grid_density_gradients, grid_kinetic, kinetic_channels, orbital_gradients,
+};
+pub use fields::{kinetic_fields, KineticFields};
+
 fn evaluate(
     integrals: &MolecularIntegrals,
     h: &Matrix,
@@ -531,13 +210,17 @@ fn evaluate(
         d,
         name,
         poisson,
-        orbital_gradients,
-        screened,
-        false,
-        None,
-        false,
-        None,
-        None,
+        EvalExtras {
+            orbital_gradients,
+            screened,
+            field: None,
+            frozen_xc: None,
+        },
+        EvalMode {
+            retain: false,
+            scratch: None,
+            complex_density: false,
+        },
     )
 }
 fn evaluate_scratch(
@@ -556,13 +239,17 @@ fn evaluate_scratch(
         d,
         name,
         poisson,
-        orbital_gradients,
-        screened,
-        false,
-        scratch,
-        false,
-        None,
-        None,
+        EvalExtras {
+            orbital_gradients,
+            screened,
+            field: None,
+            frozen_xc: None,
+        },
+        EvalMode {
+            retain: false,
+            scratch,
+            complex_density: false,
+        },
     )
 }
 /// The Fock matrices and the energy of orthonormal-frame densities that may be complex, with the
@@ -573,18 +260,28 @@ fn evaluate_scratch(
 /// current ([`add_vector_potential`]); the field's own one-body terms are the caller's. Also
 /// returns `dE_xc / dA` at fixed `D` per spin (`[spin][axis]`), which a meta-GGA's `tau~` has with a
 /// partial core: `int v_tau,s (1 - n_v,s / n_s) j_s` with the kinetic `j_s` (zero otherwise).
-#[allow(clippy::too_many_arguments)]
+/// Optional auxiliary inputs for Kohn-Sham Fock evaluation.
+pub(super) struct EvalExtras<'a> {
+    pub orbital_gradients: Option<&'a RealSamples>,
+    pub screened: Option<&'a Screening>,
+    pub field: Option<[f64; 3]>,
+    pub frozen_xc: Option<&'a FrozenXc>,
+}
+
+struct EvalMode<'a> {
+    retain: bool,
+    scratch: Option<(&'a mut [C64], &'a mut [C64])>,
+    complex_density: bool,
+}
+
 pub(super) fn fock_and_energy(
     integrals: &MolecularIntegrals,
     h: &Matrix,
     d: &[Matrix],
     name: &str,
     poisson: &mut Poisson,
-    orbital_gradients: Option<&RealSamples>,
-    screened: Option<&Screening>,
+    extras: EvalExtras<'_>,
     scratch: (&mut [C64], &mut [C64]),
-    field: Option<[f64; 3]>,
-    frozen_xc: Option<&FrozenXc>,
 ) -> Result<(Vec<Matrix>, f64, [[f64; 3]; 2])> {
     let evaluation = evaluate_with(
         integrals,
@@ -592,36 +289,35 @@ pub(super) fn fock_and_energy(
         d,
         name,
         poisson,
-        orbital_gradients,
-        screened,
-        false,
-        Some(scratch),
-        true,
-        field,
-        frozen_xc,
+        extras,
+        EvalMode {
+            retain: false,
+            scratch: Some(scratch),
+            complex_density: true,
+        },
     )?;
     Ok((evaluation.f, evaluation.energy, evaluation.xc_current))
 }
-#[allow(clippy::too_many_arguments)]
 fn evaluate_with(
     integrals: &MolecularIntegrals,
     h: &Matrix,
     d: &[Matrix],
     name: &str,
     poisson: &mut Poisson,
-    orbital_gradients: Option<&RealSamples>,
-    screened: Option<&Screening>,
-    retain: bool,
-    scratch: Option<(&mut [C64], &mut [C64])>,
-    // The real-time path reads Im D: +U on the complex occupations and, for a meta-GGA, the
-    // paramagnetic current of the gauge-invariant kinetic density; the SCF and the response keep
-    // the real path bit for bit.
-    complex_density: bool,
-    // The velocity gauge's uniform vector potential, which a meta-GGA's kinetic fields carry.
-    field: Option<[f64; 3]>,
-    // The real-time Hartree kernel: the exchange-correlation term frozen about the reference.
-    frozen_xc: Option<&FrozenXc>,
+    extras: EvalExtras<'_>,
+    mode: EvalMode<'_>,
 ) -> Result<Evaluation> {
+    let EvalExtras {
+        orbital_gradients,
+        screened,
+        field,
+        frozen_xc,
+    } = extras;
+    let EvalMode {
+        retain,
+        scratch,
+        complex_density,
+    } = mode;
     use crate::terms::{
         ConstantTerm, ExchangeTerm, FrozenXcTerm, HartreeTerm, HubbardTerm, LocalTerm,
         MolecularFields, Molecule, OneBodyTerm, XcTerm,
@@ -1102,10 +798,8 @@ impl MolecularIntegrals {
             particles,
             unrestricted,
             options,
-            smearing,
-            width,
-            None,
-            None,
+            (smearing, width),
+            (None, None),
         )
     }
 
@@ -1182,27 +876,25 @@ impl MolecularIntegrals {
             ground_state.particles,
             unrestricted,
             options,
-            "fermi-dirac",
-            w,
-            Some((
-                ground_state.coefficients.clone(),
-                ground_state.energies.clone(),
-            )),
-            shifts,
+            ("fermi-dirac", w),
+            (
+                Some((
+                    ground_state.coefficients.clone(),
+                    ground_state.energies.clone(),
+                )),
+                shifts,
+            ),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collinear_kohn_sham_solve(
         &self,
         functional: &str,
         particles: [usize; 2],
         unrestricted: bool,
         options: &ScfOptions,
-        smearing: &str,
-        width: f64,
-        warm_start: Option<(Vec<Matrix>, Vec<Vec<f64>>)>,
-        shifts: Option<&[Matrix]>,
+        (smearing, width): (&str, f64),
+        (warm_start, shifts): (Option<(Vec<Matrix>, Vec<Vec<f64>>)>, Option<&[Matrix]>),
     ) -> Result<MeanField> {
         let scheme = mandacaru_math::smearing::Smearing::parse(smearing)?;
         if scheme != mandacaru_math::smearing::Smearing::FermiDirac {
@@ -1455,7 +1147,7 @@ impl MolecularIntegrals {
                         break;
                     }
                 }
-                Ok(best.expect("at least one start"))
+                best.ok_or_else(|| invalid("DFT solver requires at least one start"))
             };
             // The occupations at the target width, from every start. A stiff frontier (a
             // degenerate or nearly degenerate shell: the occupations respond to its splitting
@@ -1498,282 +1190,4 @@ impl MolecularIntegrals {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
-    #[test]
-    fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
-        use crate::{integrals::MolecularCorrections, integrals::PawKohnSham};
-        use mandacaru_paw::pair_leaves::PairCorrection;
-        use std::sync::Arc;
-        let ctx = Context::new(Some(1), 64 << 20).unwrap();
-        {
-            let geometry = Geometry::new(
-                vec![1, 1],
-                vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
-                [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
-                [false; 3],
-                LengthUnit::Angstrom,
-            )
-            .unwrap();
-            let grid = SpatialGrid::from_geometry(&geometry, [1.; 3], false, false).unwrap();
-            let n = grid.index.points();
-            let mut integrals = MolecularIntegrals::new(
-                &ctx,
-                geometry,
-                grid,
-                r#"{"name":"HAO"}"#,
-                "spectral",
-                None,
-                Default::default(),
-            )
-            .unwrap();
-            let m = integrals.m();
-            let mut core = ctx.allocate::<f64>(n).unwrap();
-            let mut tau = ctx.allocate::<f64>(n).unwrap();
-            for k in 0..n {
-                let point = integrals.grid.point(k);
-                let center = integrals.geometry.positions()[0];
-                let r2 = (0..3).map(|a| (point[a] - center[a]).powi(2)).sum::<f64>();
-                core.as_mut_slice()[k] = 0.2 * (-r2).exp();
-                tau.as_mut_slice()[k] = 0.5 * r2 * core.as_slice()[k];
-            }
-            let one = DMatrix::from_row_slice(m, m, &[0.1, 0.03, 0.03, -0.2]);
-            integrals.corrections = Some(MolecularCorrections {
-                external: ctx.allocate(n).unwrap(),
-                overlap: DMatrix::zeros(m, m),
-                potential: DMatrix::zeros(m, m),
-                charges: vec![1., 1.],
-                electrons: 2,
-                core_refusal: None,
-                hybrid_core_supported: true,
-                hubbard: None,
-                projections: None,
-                electrostatic: None,
-                ionic: None,
-                pairs: Arc::new(PairCorrection::dense_only(vec![], ctx.reserve(0).unwrap())),
-                dft: Some(PawKohnSham {
-                    one: one.clone(),
-                    pairs: PairCorrection::dense_only(
-                        vec![(-0.4, DMatrix::from_row_slice(m, m, &[0.2, 0.1, 0.1, -0.3]))],
-                        ctx.reserve(32).unwrap(),
-                    ),
-                    core,
-                    core_tau: tau,
-                    constant: 0.17,
-                    relativistic_exchange: true,
-                    memory: ctx.reserve(32).unwrap(),
-                }),
-            });
-            let h = Matrix::from_fn(m, m, |a, b| {
-                C64::new(integrals.one.as_slice()[a * m + b] + one[(a, b)], 0.)
-            });
-            let density = Matrix::from_row_slice(
-                m,
-                m,
-                &[
-                    C64::new(0.45, 0.),
-                    C64::new(0.05, 0.01),
-                    C64::new(0.05, -0.01),
-                    C64::new(0.55, 0.),
-                ],
-            );
-            let direction = Matrix::from_row_slice(
-                m,
-                m,
-                &[
-                    C64::new(0.3, 0.),
-                    C64::new(0.2, 0.1),
-                    C64::new(0.2, -0.1),
-                    C64::new(-0.3, 0.),
-                ],
-            );
-            let gradients = orbital_gradients(&integrals).unwrap();
-            let mut poisson = Poisson::isolated(&ctx, &integrals.grid).unwrap();
-            for functional in ["lda", "pbe", "r2scan"] {
-                for unrestricted in [false, true] {
-                    let densities = if unrestricted {
-                        vec![density.clone(), &density * C64::new(0.7, 0.)]
-                    } else {
-                        vec![density.clone()]
-                    };
-                    let evaluated = evaluate(
-                        &integrals,
-                        &h,
-                        &densities,
-                        functional,
-                        &mut poisson,
-                        Some(&gradients),
-                        None,
-                    )
-                    .unwrap();
-                    let expected = (&evaluated.f[0] * &direction).trace().re
-                        * if unrestricted { 1. } else { 2. };
-                    let step = 1e-6;
-                    let mut plus = densities.clone();
-                    let mut minus = densities;
-                    plus[0] += &direction * C64::new(step, 0.);
-                    minus[0] -= &direction * C64::new(step, 0.);
-                    let ep = evaluate(
-                        &integrals,
-                        &h,
-                        &plus,
-                        functional,
-                        &mut poisson,
-                        Some(&gradients),
-                        None,
-                    )
-                    .unwrap()
-                    .energy;
-                    let em = evaluate(
-                        &integrals,
-                        &h,
-                        &minus,
-                        functional,
-                        &mut poisson,
-                        Some(&gradients),
-                        None,
-                    )
-                    .unwrap()
-                    .energy;
-                    assert!(
-                        ((ep - em) / (2. * step) - expected).abs() < 2e-8,
-                        "{functional} unrestricted={unrestricted}"
-                    );
-                }
-            }
-        }
-        assert_eq!(ctx.memory_used(), 0);
-    }
-    #[test]
-    fn meta_gga_fock_is_the_derivative_of_its_discrete_density_energy() {
-        let ctx = Context::new(Some(1), 64 << 20).unwrap();
-        let geometry = Geometry::new(
-            vec![1, 1],
-            vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
-            [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
-            [false; 3],
-            LengthUnit::Angstrom,
-        )
-        .unwrap();
-        let grid = super::super::SpatialGrid::from_geometry(
-            &geometry,
-            [0.5 / 0.529177210903; 3],
-            false,
-            false,
-        )
-        .unwrap();
-        let integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let m = integrals.m();
-        let gradients = orbital_gradients(&integrals).unwrap();
-        let h = Matrix::from_fn(m, m, |a, b| {
-            C64::new(integrals.one.as_slice()[a * m + b], 0.)
-        });
-        let density = Matrix::from_diagonal(&nalgebra::DVector::from_vec(vec![
-            C64::new(0.45, 0.),
-            C64::new(0.55, 0.),
-        ]));
-        let direction = Matrix::from_row_slice(
-            2,
-            2,
-            &[
-                C64::new(0.3, 0.),
-                C64::new(0.2, 0.),
-                C64::new(0.2, 0.),
-                C64::new(-0.3, 0.),
-            ],
-        );
-        let mut poisson = Poisson::isolated(&ctx, &integrals.grid).unwrap();
-        let evaluate_density = |d: Matrix, p: &mut Poisson| {
-            evaluate(&integrals, &h, &[d], "r2scan", p, Some(&gradients), None).unwrap()
-        };
-        let base = evaluate_density(density.clone(), &mut poisson);
-        let step = 1e-5;
-        let plus = evaluate_density(&density + &direction * C64::new(step, 0.), &mut poisson);
-        let minus = evaluate_density(&density - &direction * C64::new(step, 0.), &mut poisson);
-        let finite = (plus.energy - minus.energy) / (2. * step);
-        let analytic = 2. * (&direction * &base.f[0]).trace().re;
-        assert!((finite - analytic).abs() < 2e-7, "{finite} vs {analytic}");
-    }
-    #[test]
-    fn a_one_orbital_density_is_iso_orbital_with_the_orbital_product_rule_gradient() {
-        let ctx = Context::new(Some(1), 64 << 20).unwrap();
-        let geometry = Geometry::new(
-            vec![1, 1],
-            vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
-            [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
-            [false; 3],
-            LengthUnit::Angstrom,
-        )
-        .unwrap();
-        let grid = super::super::SpatialGrid::from_geometry(
-            &geometry,
-            [0.5 / 0.529177210903; 3],
-            false,
-            false,
-        )
-        .unwrap();
-        let integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let n = integrals.grid.index.points();
-        // One orbital per spin: rho = psi^2, so tau = |grad psi|^2 / 2 and the
-        // Weizsaecker kinetic density |grad rho|^2 / 8 rho must equal it.
-        let orbital = [0.6, 0.8];
-        let density = Matrix::from_fn(2, 2, |a, b| C64::new(orbital[a] * orbital[b], 0.));
-        let d = [density];
-        let gradients = orbital_gradients(&integrals).unwrap();
-        let tau = grid_kinetic(&integrals, &d, &gradients).unwrap();
-        let product_rule = grid_density_gradients(&integrals, &d, &gradients).unwrap();
-        let rho = grid_densities(&integrals, &d).unwrap();
-        let mut stencil = vec![0.; 3 * n];
-        for axis in 0..3 {
-            xc::derivative(
-                &integrals.grid,
-                &rho.as_slice()[..n],
-                axis,
-                &mut stencil[axis * n..(axis + 1) * n],
-            )
-            .unwrap();
-        }
-        let weizsaecker = |gradient: &dyn Fn(usize) -> f64, k: usize| {
-            (0..3)
-                .map(|axis| gradient(axis * n + k).powi(2))
-                .sum::<f64>()
-                / (8. * rho.as_slice()[k])
-        };
-        let (mut worst, mut violated, mut counted) = (0f64, 0, 0);
-        for k in 0..n {
-            if rho.as_slice()[k] < 1e-12 {
-                continue;
-            }
-            counted += 1;
-            let t = tau.as_slice()[k];
-            worst = worst.max((weizsaecker(&|i| product_rule.as_slice()[i], k) - t).abs() / t);
-            if t - weizsaecker(&|i| stencil[i], k) < -1e-3 * t {
-                violated += 1;
-            }
-        }
-        assert!(counted > 1000);
-        assert!(worst < 1e-9, "product rule: |tau_W - tau| / tau = {worst}");
-        // The grid derivative of the sampled density breaks that identity
-        // where the density is not resolved: the indicator would be negative.
-        assert!(violated > 0, "the stencil should violate tau_W <= tau");
-    }
-}
+mod tests;

@@ -80,17 +80,13 @@ fn time_reversal_map(
 impl Hybrid {
     /// Builds the spheres. `labels` are the snapshot's moment channels `(atom, L, M)` and
     /// `blocks` its moment matrices (`channels x p x p`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse(
         ctx: &Context,
         grid: &SpatialGrid,
-        p: usize,
-        labels: &[Channel],
-        blocks: &[C64],
+        (p, labels, blocks): (usize, &[Channel], &[C64]),
         sites: &Value,
         (omega, fraction): (f64, f64),
-        spinor: bool,
-        time_reversal: bool,
+        (spinor, time_reversal): (bool, bool),
     ) -> Result<Self> {
         if sites.is_null() {
             return Err(invalid(

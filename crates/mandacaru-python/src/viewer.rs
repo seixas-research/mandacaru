@@ -130,8 +130,12 @@ fn field_isovalue(
 }
 
 /// `(triangles, signs)` of the lobes `f = level` and, when `signed`, `-f = level` (`viewer::signed_surface`).
+type SignedIsosurfaceOut<'py> = (
+    Bound<'py, numpy::PyArrayDyn<f64>>,
+    Bound<'py, numpy::PyArrayDyn<i64>>,
+);
+
 #[pyfunction]
-#[allow(clippy::type_complexity)]
 fn signed_isosurface<'py>(
     py: Python<'py>,
     shape: (usize, usize, usize),
@@ -141,10 +145,7 @@ fn signed_isosurface<'py>(
     z: PyReadonlyArray1<'_, f64>,
     level: f64,
     signed: bool,
-) -> PyResult<(
-    Bound<'py, numpy::PyArrayDyn<f64>>,
-    Bound<'py, numpy::PyArrayDyn<i64>>,
-)> {
+) -> PyResult<SignedIsosurfaceOut<'py>> {
     let (values, x, y, z) = (owned(&values)?, owned(&x)?, owned(&y)?, owned(&z)?);
     let (triangles, signs) = py
         .detach(|| {

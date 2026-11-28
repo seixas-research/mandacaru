@@ -13,7 +13,6 @@ mod basis_zetas;
 mod berry;
 mod bloch;
 mod context;
-mod derived;
 mod dipole;
 mod downfold;
 mod excitations;
@@ -38,15 +37,23 @@ mod quantum;
 mod real_time;
 mod request;
 mod run_log;
+mod run_log_render;
 mod sparse;
 mod symmetry;
 mod term_lists;
+mod units;
 mod viewer;
 mod wannier;
 mod workflows;
 use arrays::{array, complex, complex_array, copy, error, layout, Array};
 use context::PyContext;
 use geometry::{PyGeometry, PyGrid, PySpatialGrid, Workspace};
+
+/// Embedded bibliography database as a JSON array (`mandacaru_engine::bibliography::records_json`).
+#[pyfunction]
+fn bibliography_records() -> &'static str {
+    mandacaru_engine::bibliography::records_json()
+}
 // Importing this module into a free-threaded interpreter re-enables the GIL.
 // NumPy input snapshots are taken while attached; only Rust-owned data is used
 // in detached work. Free-threaded support needs a separate NumPy alias audit.
@@ -56,10 +63,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HARTREE_TO_EV", mandacaru_math::units::HARTREE_TO_EV)?;
     m.add("ANGSTROM_TO_BOHR", mandacaru_math::units::ANGSTROM_TO_BOHR)?;
     m.add("EV_TO_HARTREE", mandacaru_math::units::EV_TO_HARTREE)?;
-    m.add(
-        "DEFAULT_CHOLESKY_TOLERANCE_EV",
-        mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_EV,
-    )?;
     // The defaults of the basis options, one definition, in Rust.
     m.add(
         "DEFAULT_ENERGY_SHIFT",
@@ -110,10 +113,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mandacaru_molecular::active::METHODS.to_vec(),
     )?;
     m.add(
-        "OPTIMIZERS",
-        mandacaru_quantum::optimizer::Method::NAMES.to_vec(),
-    )?;
-    m.add(
         "OPERATOR_POOLS",
         mandacaru_engine::request::OPERATOR_POOLS.to_vec(),
     )?;
@@ -140,67 +139,21 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mandacaru_algebra::amplitude::FLOAT32_FLOORS.gradient,
     )?;
     m.add_function(wrap_pyfunction!(context::num_threads, m)?)?;
-    m.add_function(wrap_pyfunction!(models::parse_method, m)?)?;
     m.add_function(wrap_pyfunction!(request::method_table, m)?)?;
-    m.add_class::<request::PyRequest>()?;
+    m.add_class::<request::PySession>()?;
     m.add_function(wrap_pyfunction!(models::capability_table, m)?)?;
     m.add_function(wrap_pyfunction!(models::functional_table, m)?)?;
     m.add_function(wrap_pyfunction!(models::dispersion_total, m)?)?;
-    m.add_function(wrap_pyfunction!(molecular::two_body_representation, m)?)?;
-    m.add_function(wrap_pyfunction!(excitations::molecular_excitations, m)?)?;
-    m.add_function(wrap_pyfunction!(excitations::excited_state_options, m)?)?;
+    m.add_function(wrap_pyfunction!(bibliography_records, m)?)?;
     m.add_class::<excitations::PyExcitedStateTarget>()?;
     m.add_function(wrap_pyfunction!(excitations::line_spectrum, m)?)?;
     m.add_class::<excitations::PyExcitations>()?;
-    m.add_function(wrap_pyfunction!(real_time::molecular_real_time, m)?)?;
-    m.add_function(wrap_pyfunction!(real_time::crystal_real_time, m)?)?;
-    m.add_function(wrap_pyfunction!(real_time::crystal_dielectric_function, m)?)?;
-    m.add_function(wrap_pyfunction!(real_time::crystal_excitations, m)?)?;
     m.add_function(wrap_pyfunction!(real_time::time_spectrum, m)?)?;
     m.add_function(wrap_pyfunction!(context::grid_blas_threads, m)?)?;
     m.add_function(wrap_pyfunction!(context::worker_threads, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::quotients, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::rounded_total, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::optimizer_evaluation_bound, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::shot_noise, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::to_user_units, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::free_wavevector, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::free_energy_ev, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::energy_shift_radius, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::nyquist_wavevector, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::force_summary, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::iteration_values, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::cell_parameters, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::relative_to_first, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::difference_to_user, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::electron_counts, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::energy_from_hartree, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::energy_to_hartree, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::convert_energy, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::length_to_bohr, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::energy_unit_factor, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::total, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::vector_norm, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::distance, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::gaps, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::uniform_weights, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::highest_occupied, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::energy_axis, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::column_groups, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::ratio, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::grid_cell, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::grid_coordinates, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::rounded, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::descending_weights, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::max_abs, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::array_minimum, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::array_argmax, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::sample_times, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::fourier_bin_spacing, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::nyquist_frequency, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::squared, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::modulus_squared, m)?)?;
-    m.add_function(wrap_pyfunction!(derived::pulse_bound, m)?)?;
+    units::register(m)?;
     m.add_function(wrap_pyfunction!(term_lists::pauli_term_sum, m)?)?;
     m.add_function(wrap_pyfunction!(term_lists::pauli_term_scale, m)?)?;
     m.add_function(wrap_pyfunction!(term_lists::pauli_term_drop, m)?)?;
@@ -218,7 +171,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_norm, m)?)?;
-    m.add_function(wrap_pyfunction!(quantum::state_inner, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::require_normalized_state, m)?)?;
     m.add_function(wrap_pyfunction!(
         bloch::periodic_quantum_finite_difference_forces,
@@ -263,7 +215,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Workspace>()?;
     m.add_class::<quantum::PyOperator>()?;
     m.add_class::<advanced::PyPropagator>()?;
-    m.add_function(wrap_pyfunction!(advanced::fourier_spectrum, m)?)?;
     m.add_class::<quantum::PyQuantumProblem>()?;
     m.add_class::<quantum::PyRdmMeasurement>()?;
     m.add_class::<PySpatialGrid>()?;

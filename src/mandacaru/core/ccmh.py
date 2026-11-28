@@ -100,18 +100,18 @@ class CCMHCorrection:
     quadratic_spread: float = 0.0
     energy_per_cell: float | None = None
     structure: StructureFactor | None = field(default=None, repr=False)
+    _correction_per_cell: float = 0.0
+    _corrected_energy_per_cell: float | None = None
 
     @property
     def correction_per_cell(self) -> float:
         """Hartree to add to a per-primitive-cell energy."""
-        return _native.ratio(self.correction, self.n_cells)
+        return self._correction_per_cell
 
     @property
     def corrected_energy_per_cell(self) -> float | None:
         """The finite-size-corrected energy per primitive cell, in Hartree."""
-        if self.energy_per_cell is None:
-            return None
-        return _native.total([self.energy_per_cell, self.correction_per_cell])
+        return self._corrected_energy_per_cell
 
     def summary(self) -> str:
         """One line, in eV."""
@@ -174,37 +174,19 @@ def ccmh_correction(structure: StructureFactor, *, volume, n_cells: int = 1,
     k, s = structure.shells(shells)
     if len(k) == 0:
         raise ValueError("no reciprocal-lattice shells to extrapolate from")
-    raw = _native.ccmh_extrapolate(
-        np.ascontiguousarray(k, dtype=float),
-        np.ascontiguousarray(s, dtype=float),
-        float(volume),
-        int(n_cells),
-        structure.n_electrons,
-    )
+    epc = None if energy_per_cell is None else float(energy_per_cell)
+    raw = _native.ccmh_extrapolate(np.ascontiguousarray(k, dtype=float), np.ascontiguousarray(s, dtype=float), float(volume), int(n_cells), structure.n_electrons, epc)
     spread = raw["quadratic_spread"]
     if not raw["reliable"]:
         import warnings
-
         warnings.warn(
-            f"the CCMH extrapolation is outside the quadratic regime: "
-            f"S(k)/k^2 varies by {spread:.0%} across the {len(k)} fitted "
-            f"shells, so S(k) has not reached its small-k form where the "
-            f"smallest reciprocal-lattice vector sits.  Use a larger supercell, "
-            f"or treat this number as a diagnostic only.",
+            f"the CCMH extrapolation is outside the quadratic regime: S(k)/k^2 varies by {spread:.0%} across the {len(k)} fitted shells, so S(k) has not reached its small-k form where the smallest reciprocal-lattice vector sits.  Use a larger supercell, or treat this number as a diagnostic only.",
             RuntimeWarning, stacklevel=2)
 
     return CCMHCorrection(
-        correction=raw["correction_per_electron"],
-        limit=raw["limit"],
-        quadratic_spread=spread,
-        rpa_limit=raw["rpa_limit"],
-        rpa_correction=raw["rpa_correction"],
-        reliable=raw["reliable"],
-        plasma_frequency=raw["plasma_frequency"],
-        density=raw["density"],
-        volume=raw["volume"],
-        n_cells=raw["n_cells"],
-        n_electrons=structure.n_electrons,
-        energy_per_cell=(None if energy_per_cell is None
-                         else float(energy_per_cell)),
-        structure=structure)
+        correction=raw["correction_per_electron"], limit=raw["limit"], quadratic_spread=spread,
+        rpa_limit=raw["rpa_limit"], rpa_correction=raw["rpa_correction"], reliable=raw["reliable"],
+        plasma_frequency=raw["plasma_frequency"], density=raw["density"], volume=raw["volume"],
+        n_cells=raw["n_cells"], n_electrons=structure.n_electrons, energy_per_cell=epc,
+        structure=structure, _correction_per_cell=float(raw["correction_per_cell"]),
+        _corrected_energy_per_cell=raw["corrected_energy_per_cell"])

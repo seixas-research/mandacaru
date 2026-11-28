@@ -232,7 +232,7 @@ pub fn calculate(
                 .collect();
             let largest = (0..atoms)
                 .max_by(|&a, &b| population[a].total_cmp(&population[b]))
-                .unwrap();
+                .unwrap_or(0);
             (0..atoms)
                 .filter(|&atom| {
                     atom == largest

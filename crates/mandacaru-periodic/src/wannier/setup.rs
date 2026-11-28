@@ -631,11 +631,13 @@ impl Wannier {
             &self.crystal.context,
             &models,
             size,
-            target_electrons,
-            self.state.fermi,
-            self.state.options.smearing,
-            self.state.options.width,
-            self.crystal.degeneracy(),
+            interpolation::HallOccupation {
+                target_electrons,
+                fermi_scf: self.state.fermi,
+                smearing: self.state.options.smearing,
+                width: self.state.options.width,
+                degeneracy: self.crystal.degeneracy(),
+            },
             refine,
         )
     }

@@ -1,0 +1,359 @@
+use std::f64::consts::PI;
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// The arithmetic a [`Jet`] carries its value and slopes in: `f64` for the potential, and a
+/// `Jet<f64>` itself for the second derivatives of the kernel (forward over forward), so the
+/// functionals below are written once for both.
+pub(crate) trait Scalar:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    fn constant(v: f64) -> Self;
+    /// The plain value, for branches and floors.
+    fn re(self) -> f64;
+    fn powf(self, p: f64) -> Self;
+    fn ln(self) -> Self;
+    fn ln_1p(self) -> Self;
+    fn exp_m1(self) -> Self;
+    fn exp(self) -> Self;
+    fn recip(self) -> Self;
+    fn sqrt(self) -> Self;
+    fn asinh(self) -> Self;
+    fn erfc(self) -> Self;
+    fn tanh(self) -> Self;
+    /// `exp(x^2) erfc(x)`.
+    fn erfcx(self) -> Self;
+}
+impl Scalar for f64 {
+    fn constant(v: f64) -> Self {
+        v
+    }
+    fn re(self) -> f64 {
+        self
+    }
+    fn powf(self, p: f64) -> Self {
+        f64::powf(self, p)
+    }
+    fn ln(self) -> Self {
+        f64::ln(self)
+    }
+    fn ln_1p(self) -> Self {
+        f64::ln_1p(self)
+    }
+    fn exp_m1(self) -> Self {
+        f64::exp_m1(self)
+    }
+    fn exp(self) -> Self {
+        f64::exp(self)
+    }
+    fn recip(self) -> Self {
+        f64::recip(self)
+    }
+    fn sqrt(self) -> Self {
+        f64::sqrt(self)
+    }
+    fn asinh(self) -> Self {
+        f64::asinh(self)
+    }
+    fn erfc(self) -> Self {
+        libm::erfc(self)
+    }
+    fn tanh(self) -> Self {
+        f64::tanh(self)
+    }
+    fn erfcx(self) -> Self {
+        (self * self).exp() * libm::erfc(self)
+    }
+}
+impl<S: Scalar> Scalar for Jet<S> {
+    fn constant(v: f64) -> Self {
+        Self::c(v)
+    }
+    fn re(self) -> f64 {
+        self.v.re()
+    }
+    fn powf(self, p: f64) -> Self {
+        self.pow(p)
+    }
+    fn ln(self) -> Self {
+        Jet::ln(self)
+    }
+    fn ln_1p(self) -> Self {
+        self.ln1p()
+    }
+    fn exp_m1(self) -> Self {
+        self.expm1()
+    }
+    fn exp(self) -> Self {
+        Jet::exp(self)
+    }
+    fn recip(self) -> Self {
+        Self::c(1.) / self
+    }
+    fn sqrt(self) -> Self {
+        self.pow(0.5)
+    }
+    fn asinh(self) -> Self {
+        self.unary(
+            self.v.asinh(),
+            (S::constant(1.) + self.v * self.v).sqrt().recip(),
+        )
+    }
+    fn erfc(self) -> Self {
+        Jet::erfc(self)
+    }
+    fn tanh(self) -> Self {
+        Jet::tanh(self)
+    }
+    fn erfcx(self) -> Self {
+        let value = self.v.erfcx();
+        self.unary(
+            value,
+            S::constant(2.) * self.v * value - S::constant(2. / PI.sqrt()),
+        )
+    }
+}
+
+/// A value along a curve `x(t)` to second order: `c[0] + c[1] t + c[2] t^2`. Evaluating a
+/// functional's [`Jet`] on it gives its partials along the curve, so the `t^2` coefficient of the
+/// potential at `n + t dn` is half the third derivative of the energy contracted twice with `dn`
+/// (the excited-state gradient's third-order term), from the same expression as the potential.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Taylor2 {
+    pub(crate) c: [f64; 3],
+}
+impl Taylor2 {
+    pub(crate) fn new(c: [f64; 3]) -> Self {
+        Self { c }
+    }
+    /// `g(a(t))` from `g`, `g'` and `g''` at `a(0)`. A coefficient of `a` that is zero takes
+    /// no part, whatever the derivative it multiplies, as in a nested forward derivative: `t^p`
+    /// at `t = 0` along a curve that does not move has no change, not `0 * inf`.
+    pub(super) fn unary(self, g0: f64, g1: f64, g2: f64) -> Self {
+        let [_, a1, a2] = self.c;
+        let times = |g: f64, a: f64| if a == 0. { 0. } else { g * a };
+        Self {
+            c: [g0, times(g1, a1), times(g1, a2) + times(0.5 * g2 * a1, a1)],
+        }
+    }
+}
+impl Add for Taylor2 {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self {
+            c: std::array::from_fn(|i| self.c[i] + b.c[i]),
+        }
+    }
+}
+impl Sub for Taylor2 {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        Self {
+            c: std::array::from_fn(|i| self.c[i] - b.c[i]),
+        }
+    }
+}
+impl Neg for Taylor2 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self {
+            c: self.c.map(|v| -v),
+        }
+    }
+}
+impl Mul for Taylor2 {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        let (a, b) = (self.c, b.c);
+        Self {
+            c: [
+                a[0] * b[0],
+                a[0] * b[1] + a[1] * b[0],
+                a[0] * b[2] + a[1] * b[1] + a[2] * b[0],
+            ],
+        }
+    }
+}
+impl Div for Taylor2 {
+    type Output = Self;
+    fn div(self, b: Self) -> Self {
+        let (a, b) = (self.c, b.c);
+        let q0 = a[0] / b[0];
+        let q1 = (a[1] - q0 * b[1]) / b[0];
+        let q2 = (a[2] - q0 * b[2] - q1 * b[1]) / b[0];
+        Self { c: [q0, q1, q2] }
+    }
+}
+impl Scalar for Taylor2 {
+    fn constant(v: f64) -> Self {
+        Self { c: [v, 0., 0.] }
+    }
+    fn re(self) -> f64 {
+        self.c[0]
+    }
+    fn powf(self, p: f64) -> Self {
+        let a = self.c[0];
+        self.unary(a.powf(p), p * a.powf(p - 1.), p * (p - 1.) * a.powf(p - 2.))
+    }
+    fn ln(self) -> Self {
+        let a = self.c[0];
+        self.unary(a.ln(), 1. / a, -1. / (a * a))
+    }
+    fn ln_1p(self) -> Self {
+        let a = self.c[0];
+        let b = 1. + a;
+        self.unary(a.ln_1p(), 1. / b, -1. / (b * b))
+    }
+    fn exp_m1(self) -> Self {
+        let a = self.c[0];
+        let e = a.exp();
+        self.unary(a.exp_m1(), e, e)
+    }
+    fn exp(self) -> Self {
+        let e = self.c[0].exp();
+        self.unary(e, e, e)
+    }
+    fn recip(self) -> Self {
+        let a = self.c[0];
+        self.unary(1. / a, -1. / (a * a), 2. / (a * a * a))
+    }
+    fn sqrt(self) -> Self {
+        let a = self.c[0];
+        let r = a.sqrt();
+        self.unary(r, 0.5 / r, -0.25 / (r * a))
+    }
+    fn asinh(self) -> Self {
+        let a = self.c[0];
+        let q = 1. + a * a;
+        self.unary(a.asinh(), 1. / q.sqrt(), -a / (q * q.sqrt()))
+    }
+    fn erfc(self) -> Self {
+        let a = self.c[0];
+        let g = (-a * a).exp() * 2. / PI.sqrt();
+        self.unary(libm::erfc(a), -g, 2. * a * g)
+    }
+    fn tanh(self) -> Self {
+        let t = self.c[0].tanh();
+        let d = 1. - t * t;
+        self.unary(t, d, -2. * t * d)
+    }
+    fn erfcx(self) -> Self {
+        let a = self.c[0];
+        let e = Scalar::erfcx(a);
+        let first = 2. * a * e - 2. / PI.sqrt();
+        self.unary(e, first, 2. * e + 2. * a * first)
+    }
+}
+
+/// A value and its first derivatives along the seven XC variables
+/// `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)`.
+#[derive(Clone, Copy)]
+pub(crate) struct Jet<S = f64> {
+    pub(super) v: S,
+    pub(super) d: [S; 7],
+}
+impl<S: Scalar> Jet<S> {
+    pub(super) fn c(v: f64) -> Self {
+        Self {
+            v: S::constant(v),
+            d: [S::constant(0.); 7],
+        }
+    }
+    pub(super) fn variable(v: S, axis: usize) -> Self {
+        let mut out = Self {
+            v,
+            d: [S::constant(0.); 7],
+        };
+        out.d[axis] = S::constant(1.);
+        out
+    }
+    pub(super) fn re(self) -> f64 {
+        self.v.re()
+    }
+    pub(super) fn unary(self, v: S, derivative: S) -> Self {
+        Self {
+            v,
+            d: self.d.map(|d| d * derivative),
+        }
+    }
+    pub(super) fn pow(self, p: f64) -> Self {
+        self.unary(self.v.powf(p), S::constant(p) * self.v.powf(p - 1.))
+    }
+    pub(super) fn ln(self) -> Self {
+        self.unary(self.v.ln(), self.v.recip())
+    }
+    pub(super) fn ln1p(self) -> Self {
+        self.unary(self.v.ln_1p(), (S::constant(1.) + self.v).recip())
+    }
+    pub(super) fn expm1(self) -> Self {
+        self.unary(self.v.exp_m1(), self.v.exp())
+    }
+    pub(super) fn exp(self) -> Self {
+        self.unary(self.v.exp(), self.v.exp())
+    }
+    pub(super) fn erfc(self) -> Self {
+        self.unary(
+            self.v.erfc(),
+            S::constant(-2. / PI.sqrt()) * (-self.v * self.v).exp(),
+        )
+    }
+    pub(super) fn tanh(self) -> Self {
+        let v = self.v.tanh();
+        self.unary(v, S::constant(1.) - v * v)
+    }
+}
+
+impl<S: Scalar> Add for Jet<S> {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self {
+            v: self.v + b.v,
+            d: std::array::from_fn(|i| self.d[i] + b.d[i]),
+        }
+    }
+}
+impl<S: Scalar> Neg for Jet<S> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        self.unary(-self.v, S::constant(-1.))
+    }
+}
+impl<S: Scalar> Sub for Jet<S> {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        self + -b
+    }
+}
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl<S: Scalar> Mul for Jet<S> {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        Self {
+            v: self.v * b.v,
+            d: std::array::from_fn(|i| self.d[i] * b.v + self.v * b.d[i]),
+        }
+    }
+}
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl<S: Scalar> Div for Jet<S> {
+    type Output = Self;
+    fn div(self, b: Self) -> Self {
+        let v = self.v / b.v;
+        Self {
+            v,
+            d: std::array::from_fn(|i| (self.d[i] - v * b.d[i]) / b.v),
+        }
+    }
+}
+macro_rules! scalar_ops {($trait:ident,$method:ident,$op:tt) => {
+    impl<S: Scalar> $trait<f64> for Jet<S> {type Output=Self;fn $method(self,b:f64)->Self {self $op Self::c(b)}}
+    impl<S: Scalar> $trait<Jet<S>> for f64 {type Output=Jet<S>;fn $method(self,b:Jet<S>)->Jet<S> {Jet::c(self) $op b}}
+};}
+scalar_ops!(Add,add,+);
+scalar_ops!(Sub,sub,-);
+scalar_ops!(Mul,mul,*);
+scalar_ops!(Div,div,/);

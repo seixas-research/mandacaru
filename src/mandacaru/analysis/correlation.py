@@ -2,28 +2,8 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
-from .. import _native
 from ..resources import native_context
 IMAGINARY_TOLERANCE=1e-8
-def _real(array, what: str) -> np.ndarray:
-    """``array`` as a real array, refusing a non-negligible imaginary part.
-
-    Casting has to happen *before* an eigendecomposition, not after it: a
-    Hermitian matrix with a degenerate pair (the two pi orbitals of a linear
-    molecule) lets LAPACK return eigenvectors with any complex phase, e.g.
-    ``1j * v``, and the real part of that is zero rather than ``v``.
-    """
-    array = np.asarray(array)
-    if not np.iscomplexobj(array):
-        return array
-    imaginary = _native.max_abs(np.asarray(array.imag, dtype=float))
-    if imaginary > IMAGINARY_TOLERANCE:
-        raise ValueError(
-            f"the {what} has an imaginary part of {imaginary:.2e} Ha: the "
-            f"orbitals are genuinely complex, and the MP2 natural orbitals are "
-            f"built as a real rotation.  Use the 'energy' active_space method for "
-            f"a complex basis.")
-    return np.ascontiguousarray(array.real)
 
 @dataclass
 class MP2Result:
@@ -104,4 +84,9 @@ def mp2_natural_orbitals_from_block(oovv: np.ndarray, energies: np.ndarray, n_oc
     integral-direct build forms without the :math:`M^4` tensor (the native
     ``active_space={"method": "mp2"}`` selection does so); the arithmetic is :func:`mp2_energy` and :func:`mp2_density` on it.
     """
-    return MP2Result(**native_context(resources).mp2_from_block(np.ascontiguousarray(_real(oovv, 'MP2 block')), np.ascontiguousarray(_real(energies, 'orbital energies')), n_occ, np.ascontiguousarray(_real(canonical, 'canonical rotation'))))
+    return MP2Result(**native_context(resources).mp2_from_block(
+        np.ascontiguousarray(oovv),
+        np.ascontiguousarray(energies),
+        n_occ,
+        np.ascontiguousarray(canonical),
+    ))

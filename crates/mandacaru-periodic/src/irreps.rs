@@ -500,7 +500,7 @@ pub fn paw_ao_actions_from_layout(
                     "symmetry operation does not map crystal atomic centers onto themselves",
                 ));
             }
-            atom_map.push(best.expect("nonempty centers"));
+            atom_map.push(best.ok_or_else(|| invalid("crystal has no atomic centers"))?);
             let dot = dg_k.k_frac[0] * best_shift[0]
                 + dg_k.k_frac[1] * best_shift[1]
                 + dg_k.k_frac[2] * best_shift[2];

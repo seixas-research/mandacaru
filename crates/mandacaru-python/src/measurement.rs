@@ -26,16 +26,17 @@ pub fn twirled_instances(
 
 /// `((jobs, total_shots) after, [(name, total, limit), ...] exceeded)` of `times` submissions
 /// of `per = (jobs, shots)` after `used` (`measurement::budget_check`). Nothing is recorded.
+type BudgetCheckOut = ((u64, u64), Vec<(String, u64, u64)>);
+
 #[pyfunction]
 #[pyo3(signature=(used, per, times=1, job_limit=None, shot_limit=None))]
-#[allow(clippy::type_complexity)]
 pub fn budget_check(
     used: (u64, u64),
     per: (u64, u64),
     times: u64,
     job_limit: Option<u64>,
     shot_limit: Option<u64>,
-) -> PyResult<((u64, u64), Vec<(String, u64, u64)>)> {
+) -> PyResult<BudgetCheckOut> {
     let (after, exceeded) =
         measurement::budget_check(used, per, times, (job_limit, shot_limit)).map_err(error)?;
     Ok((
@@ -104,11 +105,18 @@ fn equal_chunks(total: usize, parts: usize) -> Vec<(usize, usize)> {
     measurement::equal_chunks(total, parts)
 }
 
+/// `values` rounded to `decimals` places, ties to even (`derived::rounded`).
+#[pyfunction]
+fn round_values(values: Vec<f64>, decimals: i32) -> Vec<f64> {
+    mandacaru_math::derived::rounded(&values, decimals)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reversed_wire, m)?)?;
     m.add_function(wrap_pyfunction!(equal_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(device_force_cost, m)?)?;
     m.add_function(wrap_pyfunction!(pack_jobs, m)?)?;
     m.add_function(wrap_pyfunction!(gate_tally, m)?)?;
+    m.add_function(wrap_pyfunction!(round_values, m)?)?;
     Ok(())
 }

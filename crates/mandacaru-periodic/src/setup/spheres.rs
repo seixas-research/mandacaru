@@ -421,12 +421,40 @@ pub fn phased_projections(
     )
 }
 
+/// `<chi_{mu k} | (r - R_p)_a (r - R_p)_b p_p>`, the second moment of each projector about its
+/// atom's center (`axis_a`, `axis_b` in `0..3`), for the Hubbard second-moment commutator
+/// `-[r_a, [r_b, V_U]]`.
+pub fn second_moment_projections(
+    ctx: &Context,
+    shells: &Shells,
+    lattice: &Matrix3<f64>,
+    kpoints: &[[f64; 3]],
+    projectors: &[Projector],
+    axis_a: usize,
+    axis_b: usize,
+) -> Result<Buffer<Complex64>> {
+    if axis_a >= 3 || axis_b >= 3 {
+        return Err(Error::Invalid("Cartesian axes are 0, 1 or 2".into()));
+    }
+    weighted_projections(
+        ctx,
+        shells,
+        lattice,
+        kpoints,
+        projectors,
+        None,
+        Weight::SecondMoment(axis_a, axis_b),
+    )
+}
+
 /// What multiplies each projector on its sphere.
 #[derive(Clone, Copy)]
 enum Weight {
     Plain,
     /// `(r - R)_axis`.
     Moment(usize),
+    /// `(r - R)_a * (r - R)_b`.
+    SecondMoment(usize, usize),
     /// `exp(-i A.(r - R))`.
     Phase([f64; 3]),
 }
@@ -489,6 +517,11 @@ fn weighted_projections(
                     Weight::Moment(a) => {
                         for (value, x) in row.iter_mut().zip(points[a]) {
                             *value *= x - center[a];
+                        }
+                    }
+                    Weight::SecondMoment(a, b) => {
+                        for (i, value) in row.iter_mut().enumerate() {
+                            *value *= (points[a][i] - center[a]) * (points[b][i] - center[b]);
                         }
                     }
                     Weight::Phase(field) => {

@@ -39,8 +39,9 @@ dependency graph acyclic (`python scripts/check_architecture.py` checks the orde
 | `mandacaru-periodic` | Crystal setup, SCF and spinors, forces and stress, Ewald sums, spectra, optics, Wannier functions, cRPA. |
 | `mandacaru-molecular` | Molecular integrals, RHF/UHF/GHF and Kohn-Sham, forces and geometry response, excitations and real time, orbital selection and MP2, molecular PAW-LCAO, the second-quantized model (`transform::Model`) and the supercell models built on the crystal engine. |
 | `mandacaru-quantum` | Pools, states, evolution, the optimizers, VQE, ADAPT, subspace and deflation solvers, architecture search, measurement planning, the problem of a molecular model (`ModelProblem`) and the variational response gradient. |
-| `mandacaru-core` | The top of the engine: Hamiltonian and checkpoint snapshots (`persistence`), Slater-type fits; it holds the integration tests of every layer. |
-| `mandacaru-python` | The PyO3 boundary: array transfer, context dispatch, and the molecular, periodic, quantum and PAW bindings. It contains no numerics. |
+| `mandacaru-core` | Hamiltonian and checkpoint snapshots (`persistence`), Slater-type fits, and the consolidated integration test harnesses of the layers below it (8 domain harnesses in `crates/mandacaru-core/tests/`). |
+| `mandacaru-engine` | The engine facade above `mandacaru-core`: option and request parsing (`request`), method registry (`methods`), run-log rendering, parsing and symmetry-field decisions (`run_log`, `format`), embedded citation records (`bibliography`), and periodic quantum finite-difference forces (`session::periodic_quantum`), with 2 integration test binaries in `crates/mandacaru-engine/tests/` (10 workspace-wide). |
+| `mandacaru-python` | The PyO3 boundary: array transfer, context dispatch, and the molecular, periodic, quantum, PAW and engine bindings. It contains no numerics. |
 
 No crate but `mandacaru-python` depends on Python or NumPy, and each dependency
 version is declared once, in the workspace `Cargo.toml`. The default workspace
@@ -120,8 +121,9 @@ calculator never affects another.
 A method is not finished until all of the steps below are done; the last two are
 checked by tests.
 
-1. **Rust.** Implement it in the crate of its layer, with tests in
-   `crates/mandacaru-core/tests/` (one file per topic), including a simple physical
+1. **Rust.** Implement it in the crate of its layer, with tests in the matching domain
+   harness under `crates/mandacaru-core/tests/` (8 harnesses) or
+   `crates/mandacaru-engine/tests/` (2 harnesses), including a simple physical
    check. It must reproduce an independent number, or the one it replaces.
 2. **Binding.** Expose it in the matching `mandacaru-python` module and update
    `_native.pyi` in the same change. Rebuild the extension (`pip install -e '.[dev]'`);

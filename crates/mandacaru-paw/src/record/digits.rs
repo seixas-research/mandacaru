@@ -28,12 +28,14 @@ pub fn round_digits(value: f64) -> f64 {
     }
     let mut text = [0u8; 40];
     let mut cursor = &mut text[..];
-    write!(cursor, "{:.*e}", DIGITS - 1, value).expect("a ten-digit float fits in 40 bytes");
+    if write!(cursor, "{:.*e}", DIGITS - 1, value).is_err() {
+        return value;
+    }
     let used = 40 - cursor.len();
     std::str::from_utf8(&text[..used])
-        .expect("float formatting is ASCII")
-        .parse()
-        .expect("float formatting is a valid float")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(value)
 }
 
 /// `round_digits` of `values[stride - 1::stride]`.

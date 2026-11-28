@@ -157,7 +157,10 @@ pub fn enclosing_level(weights: &[f64], fraction: f64) -> Result<f64> {
             return Ok(sorted[i]);
         }
     }
-    Ok(*sorted.last().expect("a positive total has a weight"))
+    sorted
+        .last()
+        .copied()
+        .ok_or_else(|| invalid("the field is zero everywhere; there is nothing to draw"))
 }
 
 /// `count` points drawn with probability proportional to the non-negative node `weights`: the

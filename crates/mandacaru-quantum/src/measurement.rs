@@ -508,14 +508,16 @@ pub fn batch_size(ctx: &Context, requests: &[Vec<String>]) -> Result<(u64, u64)>
 /// The run-budget check of `times` submissions of `per = (jobs, shots)` each after `used`:
 /// `(after, exceeded)`, `after` the totals once they are queued and `exceeded` every limit they
 /// pass as `(name, total, limit)` with the names `"jobs"` and `"total_shots"`. Nothing is
+/// Updated `(jobs, shots)` counts and any `(label, total, limit)` entries exceeding limits.
+pub type BudgetCheckResult = ((u64, u64), Vec<(&'static str, u64, u64)>);
+
 /// recorded; a caller queues them only when `exceeded` is empty.
-#[allow(clippy::type_complexity)]
 pub fn budget_check(
     used: (u64, u64),
     per: (u64, u64),
     times: u64,
     limits: (Option<u64>, Option<u64>),
-) -> Result<((u64, u64), Vec<(&'static str, u64, u64)>)> {
+) -> Result<BudgetCheckResult> {
     let add = |base: u64, each: u64| {
         each.checked_mul(times)
             .and_then(|v| v.checked_add(base))

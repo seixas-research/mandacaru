@@ -67,7 +67,7 @@ impl<'a> Prepared<'a> {
     }
     /// Last point of the dataset grid.
     pub fn table_end(&self) -> f64 {
-        *self.data.table.last().expect("validated table")
+        self.data.table.last().copied().unwrap_or(0.)
     }
     /// The potential (with the centrifugal term) and the `u`-form projectors
     /// `p(r) r` on the nodes `r`.
@@ -156,15 +156,14 @@ fn solve(
 ) -> Result<[Solved; 2]> {
     options.check()?;
     check_wall(prepared, r_c)?;
-    let mut out = Vec::with_capacity(2);
-    for doubling in 0..2 {
+    let solve_grid = |doubling| -> Result<Solved> {
         let r = grid(r_c, doubling);
         let wall = potential(&r, r_c, options.amplitude, options.inner_fraction);
         let (energy, u) = prepared.solve_on(ctx, &r, Some(&wall), state, vectors)?;
-        out.push(Solved { r, u, energy });
-    }
-    let coarse = out.pop().expect("two grids");
-    let fine = out.pop().expect("two grids");
+        Ok(Solved { r, u, energy })
+    };
+    let fine = solve_grid(0)?;
+    let coarse = solve_grid(1)?;
     Ok([fine, coarse])
 }
 
@@ -192,12 +191,15 @@ pub fn eigenstate(
     state: usize,
 ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
     let [fine, coarse] = solve(ctx, prepared, r_c, options, state, true)?;
-    let signed = |s: &Solved| {
-        let u = s.u.as_ref().expect("vectors requested").as_slice();
+    let signed = |s: &Solved| -> Result<Vec<f64>> {
+        let u =
+            s.u.as_ref()
+                .ok_or_else(|| invalid("confined eigenvector was not computed"))?
+                .as_slice();
         let sign = prepared.sign_of(&s.r, u);
-        u.iter().map(|v| sign * v).collect::<Vec<_>>()
+        Ok(u.iter().map(|v| sign * v).collect::<Vec<_>>())
     };
-    let (u_f, u_c) = (signed(&fine), signed(&coarse));
+    let (u_f, u_c) = (signed(&fine)?, signed(&coarse)?);
     let u = (0..u_c.len())
         .map(|i| (4. * u_f[2 * i + 1] - u_c[i]) / 3.)
         .collect();

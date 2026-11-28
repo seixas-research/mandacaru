@@ -62,6 +62,9 @@ class OTOCSpectrum:
     time_step: float
     window: str
     otoc_order: int
+    _intensities: NDArray[np.float64]
+    _resolution: float
+    _nyquist_frequency: float
 
     @property
     def frequencies_ev(self) -> NDArray[np.float64]:
@@ -71,18 +74,17 @@ class OTOCSpectrum:
     @property
     def intensities(self) -> NDArray[np.float64]:
         """Fourier magnitudes in atomic-time units, not absorption strengths."""
-        return _native.spectrum_magnitudes(
-            np.ascontiguousarray(self.amplitudes, dtype=complex))
+        return self._intensities
 
     @property
     def resolution(self) -> float:
         """Angular-frequency bin spacing, in atomic units."""
-        return _native.fourier_bin_spacing(self.times.size, self.time_step)
+        return self._resolution
 
     @property
     def nyquist_frequency(self) -> float:
         """Nyquist angular frequency, in atomic units."""
-        return _native.nyquist_frequency(self.time_step)
+        return self._nyquist_frequency
 
     def to_csv(self, path: str | PathLike[str] = "otoc_spectrum.csv") -> Path:
         """Write every signed frequency bin, overwriting an existing file.
@@ -204,13 +206,10 @@ class NestedOTOC:
             raise ValueError("window must be 'hann' or 'none'")
         psi = _state_vector(initial_state, self._evolution.n_qubits,
                             precision=self.precision)
-        times = _native.sample_times(n, dt)
-        correlation = self._evolution._native.nested_otoc_series(
-            self._b._native, self._m._native,
-            np.ascontiguousarray(psi, dtype=self._evolution._dtype), dt, n, steps, k,
-            _EIGENSTATE_TOLERANCE[self.precision])
-        frequencies, amplitudes = _native.fourier_spectrum(correlation, dt, window=window)
-        return OTOCSpectrum(frequencies, amplitudes, correlation, times, dt, window, k)
+        raw = self._evolution._native.nested_otoc_spectrum(
+            self._b._native, self._m._native, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
+            dt, n, steps, k, _EIGENSTATE_TOLERANCE[self.precision], window)
+        return OTOCSpectrum(raw["energies"], raw["amplitudes"], raw["correlation"], raw["times"], dt, window, k, raw["intensities"], float(raw["resolution"]), float(raw["nyquist"]))
 
     def circuit(self, time: float, *, otoc_order: int = 2,
                 steps: int = 1) -> QuantumCircuit:
@@ -233,8 +232,7 @@ class NestedOTOC:
         def insert(operator: SuzukiTrotter) -> None:
             label, sign = operator._terms[0]
             circuit.append(PauliGate(label), range(circuit.num_qubits))
-            circuit.global_phase = _native.total(
-                [circuit.global_phase, _native.sign_phase(sign)])
+            circuit.global_phase = _native.sign_phase(sign, float(circuit.global_phase))
 
         for index in range(k):
             if index:

@@ -140,25 +140,20 @@ pub struct Reuse<'s> {
 }
 
 /// [`crystal_strain_reusing`] with nothing reused.
-#[allow(clippy::too_many_arguments)]
 pub fn crystal_strain<'a>(
     ctx: &'a Context,
     inputs: Inputs<'a>,
-    layout: Layout,
-    operators: Operators,
+    (layout, operators): (Layout, Operators),
     crystal: &'a Crystal,
-    options: &Options,
-    state: &State,
+    (options, state): (&Options, &State),
     spin_orbit: Option<SpinOrbitInputs<'a>>,
 ) -> Result<CrystalStrain<'a>> {
     crystal_strain_reusing(
         ctx,
         inputs,
-        layout,
-        operators,
+        (layout, operators),
         crystal,
-        options,
-        state,
+        (options, state),
         spin_orbit,
         Reuse::default(),
     )
@@ -168,15 +163,12 @@ pub fn crystal_strain<'a>(
 /// the strain data beyond the force fields. Raises when the setup is not the crystal's, and for
 /// everything [`check_request`] and [`refuse`] name. `spin_orbit` is required for a spinor crystal
 /// and refused for a scalar one.
-#[allow(clippy::too_many_arguments)]
 pub fn crystal_strain_reusing<'a>(
     ctx: &'a Context,
     inputs: Inputs<'a>,
-    layout: Layout,
-    operators: Operators,
+    (layout, operators): (Layout, Operators),
     crystal: &'a Crystal,
-    options: &Options,
-    state: &State,
+    (options, state): (&Options, &State),
     spin_orbit: Option<SpinOrbitInputs<'a>>,
     reuse: Reuse<'_>,
 ) -> Result<CrystalStrain<'a>> {
@@ -265,27 +257,21 @@ pub fn crystal_strain_reusing<'a>(
 /// `inputs`, `layout` and `operators` (the Rust setup of the same structure): [`stress`] of
 /// [`crystal_strain`], contracted along the strain directions invariant under the crystal's
 /// symmetry operations.
-#[allow(clippy::too_many_arguments)]
 pub fn crystal_stress<'a>(
     ctx: &'a Context,
     inputs: Inputs<'a>,
-    layout: Layout,
-    operators: Operators,
+    (layout, operators): (Layout, Operators),
     crystal: &'a Crystal,
-    options: &Options,
-    state: &State,
+    (options, state): (&Options, &State),
     spin_orbit: Option<SpinOrbitInputs<'a>>,
 ) -> Result<Stress> {
     crystal_stress_along(
         ctx,
         inputs,
-        layout,
-        operators,
+        (layout, operators),
         crystal,
-        options,
-        state,
-        spin_orbit,
-        None,
+        (options, state),
+        (spin_orbit, None),
         Reuse::default(),
     )
 }
@@ -305,22 +291,24 @@ pub fn all_entries(crystal: &Crystal) -> Directions {
 /// [`crystal_stress`] along `directions` instead of the invariant ones: the nine entries of
 /// `g_ab` ([`Directions::all_entries`]) for the finite-difference tests. Not a production entry.
 #[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
 pub fn crystal_stress_along<'a>(
     ctx: &'a Context,
     inputs: Inputs<'a>,
-    layout: Layout,
-    operators: Operators,
+    (layout, operators): (Layout, Operators),
     crystal: &'a Crystal,
-    options: &Options,
-    state: &State,
-    spin_orbit: Option<SpinOrbitInputs<'a>>,
-    directions: Option<Directions>,
+    (options, state): (&Options, &State),
+    (spin_orbit, directions): (Option<SpinOrbitInputs<'a>>, Option<Directions>),
     reuse: Reuse<'_>,
 ) -> Result<Stress> {
     let hybrid = hybrid::is_hybrid(&layout)?;
     let mut c = crystal_strain_reusing(
-        ctx, inputs, layout, operators, crystal, options, state, spin_orbit, reuse,
+        ctx,
+        inputs,
+        (layout, operators),
+        crystal,
+        (options, state),
+        spin_orbit,
+        reuse,
     )?;
     if let Some(directions) = directions {
         c.strain.set_directions(directions);

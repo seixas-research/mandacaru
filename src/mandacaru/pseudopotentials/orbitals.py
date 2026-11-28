@@ -143,7 +143,7 @@ class PseudoAtomicOrbital(_RadialTabulated):
                          channel.pseudo_waves[index] if radial is None
                          else radial, l, m, center, units, real=real)
         self.symbol = pseudopotential.symbol
-        self.n = int(_native.total([channel.n, index]))
+        self.n = int(_native.round_total([channel.n, index], 0))
         self.eigenvalue = float(channel.reference_energies[index]
                                 if eigenvalue is None else eigenvalue)
 
@@ -319,4 +319,4 @@ def basis_states(pp) -> list[OccupiedState]:
 
 def valence_electrons(symbols, potentials) -> float:
     """Total valence charge -- the electron count a PP calculation carries."""
-    return float(_native.total([potentials[symbol].valence_charge for symbol in symbols]))
+    return float(_native.to_user_units(np.asarray([potentials[symbol].valence_charge for symbol in symbols], dtype=float), "energy", atomic_units=True, total=True))

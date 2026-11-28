@@ -319,9 +319,7 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
         ctx,
         ds,
         recipe,
-        &valence,
-        &cutoffs,
-        &first_radials,
+        (&valence, &cutoffs, &first_radials),
         &band_limit,
         &mut shells,
         &mut report,
@@ -340,14 +338,15 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
     Ok((shells, report))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn polarize(
     ctx: &Context,
     ds: &PawDataset,
     recipe: &Recipe,
-    valence: &std::collections::BTreeMap<u32, usize>,
-    cutoffs: &std::collections::BTreeMap<(u32, usize), f64>,
-    first_radials: &std::collections::BTreeMap<u32, Vec<f64>>,
+    (valence, cutoffs, first_radials): (
+        &std::collections::BTreeMap<u32, usize>,
+        &std::collections::BTreeMap<(u32, usize), f64>,
+        &std::collections::BTreeMap<u32, Vec<f64>>,
+    ),
     band_limit: &dyn Fn(&[f64], usize) -> Result<Vec<f64>>,
     shells: &mut Vec<Shell>,
     report: &mut Report,

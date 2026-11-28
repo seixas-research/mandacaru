@@ -42,7 +42,7 @@ def real_time(calculation, duration=40.0, time_step=0.005, *, direction="x", str
               max_energy_drift=0.05, kernel="adiabatic", kpts=None):
     reference, periodic = _reference(calculation)
     started = time.perf_counter()
-    run = _native.crystal_real_time if periodic else _native.molecular_real_time
+    run = _native.Session.crystal_real_time if periodic else _native.Session.molecular_real_time
     data = run(reference, direction=direction, strength=strength, time_step=time_step,
                duration=duration, atomic_units=calculation._atomic_units, kick=kick, gauge=gauge,
                kernel=kernel, propagator=propagator, corrector_tolerance=corrector_tolerance,
@@ -60,7 +60,7 @@ def dielectric_function(calculation, energies=None, damping=0.1, **options):
     reference, periodic = _reference(calculation)
     if not periodic:
         raise ValueError("get_dielectric_function needs a crystal; a molecule has get_excitations")
-    view = DielectricFunction(_native.crystal_dielectric_function(
+    view = DielectricFunction(_native.Session.crystal_dielectric_function(
         reference, energies=energies, damping=damping, atomic_units=calculation._atomic_units,
         **options))
     from .reporting import write_record

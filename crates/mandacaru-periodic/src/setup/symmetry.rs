@@ -54,7 +54,7 @@ pub struct Symmetry {
     /// Grid matrix of each distinct rotation, `None` when the grid does not carry it.
     scales: Vec<Option<[[i64; 3]; 3]>>,
     /// `T^L` of each distinct rotation that has a kept operation, `L = 0..=max_l`.
-    harmonics: Vec<Option<Vec<DMatrix<Complex64>>>>,
+    harmonics: Vec<Vec<DMatrix<Complex64>>>,
 }
 
 /// Classifies an operation `r = L W L^-1` against the initial axial moment vectors `moments` (one
@@ -175,16 +175,16 @@ impl Symmetry {
             kept.push(s);
             shifts.push(shift);
         }
-        let mut harmonics: Vec<Option<Vec<DMatrix<Complex64>>>> = vec![None; scales.len()];
+        let mut harmonics: Vec<Vec<DMatrix<Complex64>>> = vec![Vec::new(); scales.len()];
         let shortest = (0..3)
             .map(|c| geometry.lattice.column(c).norm())
             .fold(f64::INFINITY, f64::min);
         for &s in &kept {
             let r = ops.op_factors[s].0;
-            if harmonics[r].is_none() {
+            if harmonics[r].is_empty() {
                 let cartesian = cartesian_of(&rep_rotation[r]);
                 let bound = 10. * geometry.symprec / shortest + 1e-12;
-                harmonics[r] = Some(rotation_tables(&cartesian, geometry.max_l, bound)?);
+                harmonics[r] = rotation_tables(&cartesian, geometry.max_l, bound)?;
             }
         }
         Ok(Self {
@@ -228,12 +228,10 @@ impl Symmetry {
     }
     /// `T^L` of operation `k`: `Y_LM(R u) = sum_M' Y_LM'(u) T[(M' + L, M + L)]`.
     pub fn harmonic(&self, k: usize, l: usize) -> &DMatrix<Complex64> {
-        &self.harmonics[self.ops.op_factors[self.kept[k]].0]
-            .as_ref()
-            .expect("a kept operation has its rotation table")[l]
+        &self.harmonics[self.ops.op_factors[self.kept[k]].0][l]
     }
     pub fn node_map(&self, k: usize) -> NodeMap {
-        let scale = self.scales[self.ops.op_factors[self.kept[k]].0].expect("kept");
+        let scale = self.scales[self.ops.op_factors[self.kept[k]].0].unwrap_or_default();
         NodeMap {
             matrix: scale,
             shift: self.shifts[k],
@@ -375,8 +373,7 @@ impl Symmetry {
     fn harmonic_degrees(&self) -> usize {
         self.harmonics
             .iter()
-            .flatten()
-            .next()
+            .find(|h| !h.is_empty())
             .map_or(usize::MAX, Vec::len)
     }
 

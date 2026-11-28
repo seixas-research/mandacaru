@@ -3,4 +3,5 @@
 //! on a crystal (`periodic_quantum`): the supercell energy at a geometry and the
 //! finite-difference force of the hydrogen-like (HAO) supercell.
 
+pub mod lifecycle;
 pub mod periodic_quantum;

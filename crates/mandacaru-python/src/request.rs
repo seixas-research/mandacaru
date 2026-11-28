@@ -3,6 +3,7 @@
 use crate::arrays::error;
 use mandacaru_engine::methods::{self, Capability};
 use mandacaru_engine::request::{self, Entries, OptimizerRequest, Value};
+use mandacaru_engine::session::lifecycle::{self, MeanFieldRoute, RunValidation};
 use mandacaru_engine::RequestError;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -88,16 +89,16 @@ pub fn method_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
         .collect()
 }
 
-/// The request of one `Mandacaru` calculation: built from the constructor's options, it resolves
-/// the method and refuses the options the method would ignore; its methods check the rest at the
-/// points of the constructor where they apply.
-#[pyclass(name = "Request", module = "mandacaru._native", frozen)]
-pub struct PyRequest {
+/// The session of one `Mandacaru` calculation: built from the constructor's options, it resolves
+/// the method and refuses the options the method would ignore; its methods check options and
+/// orchestrate lifecycle routes (`mandacaru_engine::request`, `mandacaru_engine::session`).
+#[pyclass(name = "Session", module = "mandacaru._native", frozen)]
+pub struct PySession {
     capability: Capability,
 }
 
 #[pymethods]
-impl PyRequest {
+impl PySession {
     /// `options`: every constructor option by name; `defaults`: their defaults. An option the
     /// method would ignore given another value than its default raises.
     #[new]
@@ -146,15 +147,14 @@ impl PyRequest {
     /// The method's capability as `method_table` writes it.
     #[getter]
     fn capability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        Ok(method_table(py)?
+        let index = methods::METHODS
+            .iter()
+            .position(|m| m.name == self.capability.name)
+            .ok_or_else(|| PyValueError::new_err("resolved method is not in method table"))?;
+        method_table(py)?
             .into_iter()
-            .nth(
-                methods::METHODS
-                    .iter()
-                    .position(|m| m.name == self.capability.name)
-                    .expect("a resolved method is in the table"),
-            )
-            .expect("one row per method"))
+            .nth(index)
+            .ok_or_else(|| PyValueError::new_err("method table row missing"))
     }
 
     /// `two_body=` parsed: `(representation, truncation_ev, truncation_ha, tolerance_ev,
@@ -542,5 +542,455 @@ impl PyRequest {
     /// Raises for a `parallelization` level (`kpts`, `bands`) the calculation does not have.
     fn unavailable_levels(&self, kpts: usize, bands: usize, xc: Option<&str>) -> PyResult<()> {
         request::refuse_unavailable_levels(kpts, bands, self.capability.name, xc).map_err(raise)
+    }
+
+    /// Validates mutual exclusion and completeness of supplied models, Hamiltonians, and caches.
+    fn validate_supplied_sources(
+        &self,
+        has_native_model: bool,
+        has_resources: bool,
+        has_parallelization: bool,
+        has_load_hamiltonian: bool,
+        has_load_crystal: bool,
+        has_hamiltonian: bool,
+        has_hamiltonian_orbitals: bool,
+        has_hamiltonian_particles: bool,
+    ) -> PyResult<()> {
+        lifecycle::validate_supplied_sources(lifecycle::SuppliedSources {
+            quantum: self.capability.quantum,
+            has_native_model,
+            has_resources,
+            has_parallelization,
+            has_load_hamiltonian,
+            has_load_crystal,
+            has_hamiltonian,
+            has_hamiltonian_orbitals,
+            has_hamiltonian_particles,
+        })
+        .map_err(raise)
+    }
+
+    /// Returns the ASE `implemented_properties` list for this calculator configuration.
+    fn implemented_properties(&self, taper: bool, kinetic: &str) -> Vec<&'static str> {
+        lifecycle::implemented_properties(self.capability, taper, kinetic)
+    }
+
+    /// Validates `run()` preconditions and returns the resolved route name.
+    #[pyo3(signature = (*, log_expressivity, shots, taper, has_geometry, is_periodic, has_load_crystal, has_supplied_quantum, crystal_orbitals, kpts_workers, bands_workers, exxdiv_treatment, xc))]
+    fn validate_run(
+        &self,
+        log_expressivity: &Bound<'_, PyAny>,
+        shots: f64,
+        taper: bool,
+        has_geometry: bool,
+        is_periodic: bool,
+        has_load_crystal: bool,
+        has_supplied_quantum: bool,
+        crystal_orbitals: &str,
+        kpts_workers: usize,
+        bands_workers: usize,
+        exxdiv_treatment: &str,
+        xc: &str,
+    ) -> PyResult<&'static str> {
+        if !log_expressivity.is_exact_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "log_expressivity must be True or False, got {}",
+                log_expressivity.repr()?
+            )));
+        }
+        let log_expr: bool = log_expressivity.extract()?;
+        let route = lifecycle::validate_run(&RunValidation {
+            capability: self.capability,
+            log_expressivity: log_expr,
+            shots,
+            taper,
+            has_geometry,
+            is_periodic,
+            has_load_crystal,
+            has_supplied_quantum,
+            crystal_orbitals,
+            kpts_workers,
+            bands_workers,
+            exxdiv_treatment,
+            xc,
+        })
+        .map_err(raise)?;
+        Ok(route.as_str())
+    }
+
+    /// Resolves the molecular mean-field SCF route; returns `(route, flag_or_kind)`.
+    fn resolve_mean_field_route(
+        &self,
+        has_moment_vectors: bool,
+        has_molecular_smearing: bool,
+        has_spin_orbit: bool,
+        particles: (usize, usize),
+        unrestricted: bool,
+    ) -> PyResult<(&'static str, Option<String>)> {
+        match lifecycle::resolve_mean_field_route(
+            self.capability.name,
+            has_moment_vectors,
+            has_molecular_smearing,
+            has_spin_orbit,
+            particles,
+            unrestricted,
+        )
+        .map_err(raise)?
+        {
+            MeanFieldRoute::SpinorNoncollinear => Ok(("spinor_noncollinear", None)),
+            MeanFieldRoute::SpinorKohnSham => Ok(("spinor_ks", None)),
+            MeanFieldRoute::KohnSham { unrestricted } => Ok((
+                "kohn_sham",
+                Some(if unrestricted { "true" } else { "false" }.into()),
+            )),
+            MeanFieldRoute::HartreeFock(kind) => Ok(("hartree_fock", Some(kind.into()))),
+        }
+    }
+
+    /// Validates `calculate()` derivative preconditions and returns a plan dict.
+    #[pyo3(signature = (properties, *, is_periodic, precision, taper, kinetic, project_translation_false, n_atoms, is_paw_basis))]
+    fn validate_calculate<'py>(
+        &self,
+        py: Python<'py>,
+        properties: Vec<String>,
+        is_periodic: bool,
+        precision: &str,
+        taper: bool,
+        kinetic: &str,
+        project_translation_false: bool,
+        n_atoms: usize,
+        is_paw_basis: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let plan = lifecycle::validate_calculate(lifecycle::CalculateSpec {
+            capability: self.capability,
+            properties: &properties,
+            is_periodic,
+            precision,
+            taper,
+            kinetic,
+            project_translation_false,
+            n_atoms,
+            is_paw_basis,
+        })
+        .map_err(raise)?;
+        let out = PyDict::new(py);
+        out.set_item("want_forces", plan.want_forces)?;
+        out.set_item("want_stress", plan.want_stress)?;
+        out.set_item("stress_nonperiodic", plan.stress_nonperiodic)?;
+        out.set_item("need_force_grid", plan.need_force_grid)?;
+        out.set_item("project_translation", plan.project_translation)?;
+        out.set_item("internal_forces", plan.internal_forces)?;
+        Ok(out)
+    }
+
+    /// Validates periodic DFT entry preconditions.
+    fn validate_periodic_entry(&self, has_excited_state: bool, xc: &str) -> PyResult<()> {
+        lifecycle::validate_periodic_entry(self.capability.name, has_excited_state, xc)
+            .map_err(raise)
+    }
+
+    /// Validates a loaded/configured crystal's precision, functional, and exchange divergence.
+    #[pyo3(signature = (*, requested_xc, xc, precision, loaded_crystal_path, loaded_precision, crystal_functional, exxdiv_treatment))]
+    fn validate_periodic_post_load(
+        &self,
+        requested_xc: Option<&str>,
+        xc: &str,
+        precision: &str,
+        loaded_crystal_path: Option<&str>,
+        loaded_precision: Option<&str>,
+        crystal_functional: &str,
+        exxdiv_treatment: &str,
+    ) -> PyResult<()> {
+        lifecycle::validate_periodic_post_load(
+            requested_xc,
+            xc,
+            precision,
+            loaded_crystal_path,
+            loaded_precision,
+            crystal_functional,
+            exxdiv_treatment,
+        )
+        .map_err(raise)
+    }
+
+    /// Validates finite-size correction inputs and returns the canonical scheme name.
+    fn validate_finite_size(
+        &self,
+        scheme: &str,
+        is_periodic: bool,
+        has_spin_orbit: bool,
+    ) -> PyResult<&'static str> {
+        lifecycle::validate_finite_size(scheme, self.capability.name, is_periodic, has_spin_orbit)
+            .map_err(raise)
+    }
+
+    /// Converts Hubbard linear-response shift amplitudes and tolerances to Hartree.
+    #[staticmethod]
+    #[pyo3(signature = (alphas, *, tolerance=None, spread_tolerance=None, atomic_units=false))]
+    fn hubbard_response_units(
+        alphas: Vec<f64>,
+        tolerance: Option<f64>,
+        spread_tolerance: Option<f64>,
+        atomic_units: bool,
+    ) -> (&'static str, f64, Vec<f64>, Option<f64>, Option<f64>) {
+        let u =
+            lifecycle::hubbard_response_units(&alphas, tolerance, spread_tolerance, atomic_units);
+        (
+            u.unit,
+            u.energy_scale,
+            u.alphas_ha,
+            u.tolerance_ha,
+            u.spread_tolerance_ha,
+        )
+    }
+
+    /// Builds the ASE `results` dict (`energy`, `free_energy`, optional `magmom`).
+    #[pyo3(signature = (energy_ha, free_energy_ha, *, cells=1, periodic_magmom=None, particles=None))]
+    fn run_results<'py>(
+        &self,
+        py: Python<'py>,
+        energy_ha: f64,
+        free_energy_ha: f64,
+        cells: usize,
+        periodic_magmom: Option<f64>,
+        particles: Option<(usize, usize)>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (energy, free_energy, magmom) = lifecycle::run_results(
+            energy_ha,
+            free_energy_ha,
+            cells,
+            self.capability.name == "dft",
+            periodic_magmom,
+            particles,
+        )
+        .map_err(raise)?;
+        let out = PyDict::new(py);
+        out.set_item("energy", energy)?;
+        out.set_item("free_energy", free_energy)?;
+        if let Some(m) = magmom {
+            out.set_item("magmom", m)?;
+        }
+        Ok(out)
+    }
+
+    /// Returns the checkpoint method label for this quantum calculation.
+    fn checkpoint_method_name(&self) -> &'static str {
+        lifecycle::checkpoint_method_name(self.capability)
+    }
+
+    /// Parses `(xc, vdw)` into `(canonical_xc, canonical_vdw)`.
+    #[staticmethod]
+    #[pyo3(signature = (xc=None, vdw=None))]
+    fn parse_method(
+        xc: Option<&Bound<'_, PyAny>>,
+        vdw: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Option<String>, Option<&'static str>)> {
+        crate::models::parse_method(xc, vdw)
+    }
+
+    /// Parses `excited_state=` into SCF keyword arguments.
+    #[staticmethod]
+    #[pyo3(signature = (value))]
+    fn excited_state_options<'py>(
+        py: Python<'py>,
+        value: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::excitations::excited_state_options(py, value)
+    }
+
+    /// Evaluates the rotated orbital density for KZK finite-size corrections.
+    #[staticmethod]
+    #[pyo3(signature = (context, psi, x, v, d))]
+    fn rotated_density<'py>(
+        context: PyRef<'_, crate::PyContext>,
+        py: Python<'py>,
+        psi: numpy::PyReadonlyArray2<'py, f64>,
+        x: Option<numpy::PyReadonlyArray2<'py, f64>>,
+        v: Option<numpy::PyReadonlyArray2<'py, num_complex::Complex64>>,
+        d: numpy::PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<crate::arrays::Array<'py, f64>> {
+        crate::finite_size::rotated_density(context, py, psi, x, v, d)
+    }
+
+    /// Linear-response excitations of a converged molecular reference.
+    #[staticmethod]
+    #[pyo3(signature=(mean_field, *, num_states, approximation="tda", spin=None, kernel="adiabatic", tolerance=1e-5, max_iterations=200))]
+    fn molecular_excitations(
+        py: Python<'_>,
+        mean_field: &crate::molecular::PyMeanField,
+        num_states: usize,
+        approximation: &str,
+        spin: Option<&str>,
+        kernel: &str,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> PyResult<crate::excitations::PyExcitations> {
+        crate::excitations::molecular_excitations(
+            py,
+            mean_field,
+            num_states,
+            approximation,
+            spin,
+            kernel,
+            tolerance,
+            max_iterations,
+        )
+    }
+
+    /// Bethe-Salpeter excitations of a converged insulating crystal.
+    #[staticmethod]
+    #[pyo3(signature=(result, *, num_states=5, approximation="tda", spin=None, kernel=None,
+                      tolerance=1e-5, max_iterations=200, atomic_units=false, bands=None,
+                      scissor=0.0, cutoff=None, kpts=None))]
+    fn crystal_excitations<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        num_states: usize,
+        approximation: &str,
+        spin: Option<&str>,
+        kernel: Option<&str>,
+        tolerance: f64,
+        max_iterations: usize,
+        atomic_units: bool,
+        bands: Option<(usize, usize)>,
+        scissor: f64,
+        cutoff: Option<f64>,
+        kpts: Option<[usize; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_excitations(
+            py,
+            result,
+            num_states,
+            approximation,
+            spin,
+            kernel,
+            tolerance,
+            max_iterations,
+            atomic_units,
+            bands,
+            scissor,
+            cutoff,
+            kpts,
+        )
+    }
+
+    /// Real-time TD-DFT propagation of a converged molecular reference.
+    #[staticmethod]
+    #[pyo3(signature=(mean_field, *, direction, strength, time_step, duration, atomic_units=false,
+                      kick="density", gauge=None, propagator="etrs", corrector_tolerance=1e-6,
+                      max_corrector_iterations=8, max_energy_drift=Some(0.05),
+                      kernel="adiabatic", kpts=None))]
+    fn molecular_real_time<'py>(
+        py: Python<'py>,
+        mean_field: &crate::molecular::PyMeanField,
+        direction: &Bound<'py, PyAny>,
+        strength: f64,
+        time_step: f64,
+        duration: f64,
+        atomic_units: bool,
+        kick: &str,
+        gauge: Option<&str>,
+        propagator: &str,
+        corrector_tolerance: f64,
+        max_corrector_iterations: usize,
+        max_energy_drift: Option<f64>,
+        kernel: &str,
+        kpts: Option<[usize; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::molecular_real_time(
+            py,
+            mean_field,
+            direction,
+            strength,
+            time_step,
+            duration,
+            atomic_units,
+            kick,
+            gauge,
+            propagator,
+            corrector_tolerance,
+            max_corrector_iterations,
+            max_energy_drift,
+            kernel,
+            kpts,
+        )
+    }
+
+    /// Real-time TD-DFT propagation of a converged crystal.
+    #[staticmethod]
+    #[pyo3(signature=(result, *, direction, strength, time_step, duration, atomic_units=false,
+                      kick="density", gauge=None, kernel="adiabatic", propagator="etrs",
+                      corrector_tolerance=1e-6, max_corrector_iterations=8,
+                      max_energy_drift=Some(0.05), kpts=None, formulation="fixed"))]
+    fn crystal_real_time<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        direction: &Bound<'py, PyAny>,
+        strength: f64,
+        time_step: f64,
+        duration: f64,
+        atomic_units: bool,
+        kick: &str,
+        gauge: Option<&str>,
+        kernel: &str,
+        propagator: &str,
+        corrector_tolerance: f64,
+        max_corrector_iterations: usize,
+        max_energy_drift: Option<f64>,
+        kpts: Option<[usize; 3]>,
+        formulation: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_real_time(
+            py,
+            result,
+            direction,
+            strength,
+            time_step,
+            duration,
+            atomic_units,
+            kick,
+            gauge,
+            kernel,
+            propagator,
+            corrector_tolerance,
+            max_corrector_iterations,
+            max_energy_drift,
+            kpts,
+            formulation,
+        )
+    }
+
+    /// Macroscopic dielectric function of a converged crystal.
+    #[staticmethod]
+    #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",
+                      bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None))]
+    fn crystal_dielectric_function<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        energies: Option<Vec<f64>>,
+        damping: f64,
+        atomic_units: bool,
+        kernel: &str,
+        bands: Option<(usize, usize)>,
+        scissor: f64,
+        cutoff: Option<f64>,
+        direction: Option<&Bound<'py, PyAny>>,
+        kpts: Option<[usize; 3]>,
+        alpha: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_dielectric_function(
+            py,
+            result,
+            energies,
+            damping,
+            atomic_units,
+            kernel,
+            bands,
+            scissor,
+            cutoff,
+            direction,
+            kpts,
+            alpha,
+        )
     }
 }
