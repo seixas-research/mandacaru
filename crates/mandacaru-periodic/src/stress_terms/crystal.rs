@@ -229,6 +229,7 @@ pub fn crystal_strain_reusing<'a>(
         fields,
         q: frozen.q.clone(),
         hubbard: frozen.hubbard.clone(),
+        hubbard_orthonormal: frozen.hubbard_orthonormal.clone(),
     };
     let sum_z: f64 = inputs.sites.atoms.iter().map(|a| a.charge).sum();
     let net_charge = sum_z - crystal.electrons;

@@ -1211,18 +1211,29 @@ A non-boolean raises `TypeError`. Ignored for molecules.
 
 *dict, optional*
 
-The on-site DFT+U correction (fully localized double counting) of a
+The on-site DFT+U correction of a
 `method="dft"` calculation: `{"Ni": {"l": "d", "U": 6.0, "J": 0.0}}`
-names, per element, the correlated shell (`"d"` or `"f"`) and its
+names, per element, the correlated shell (`"s"`, `"p"`, `"d"`, or `"f"`) and its
 `U` and `J` in eV (`J` defaults to 0; `U_eff = U - J`) and, optionally, the
 functional `"form"`: `"dudarev"` (the default, simplified rotationally
-invariant form of Dudarev et al.) or `"liechtenstein"` (separate `U` and
-`J` through Slater integrals, with optional `"f4_f2"` and `"f6_f2"` ratios). The
-occupation matrix of the shell is the PAW partial-wave projection, so a
-filled shell has an occupation below 1 (Ni 3d 0.95). Refused with
+invariant form of Dudarev et al. with FLL double counting), `"liechtenstein"`
+(separate `U` and `J` through Slater integrals with FLL double counting), or
+`"amf"` (same rotationally invariant Slater-Condon interaction with Around Mean
+Field double counting of Czyżyk & Sawatzky). Both `"liechtenstein"` and `"amf"`
+accept optional `"f4_f2"` and `"f6_f2"` ratios, or explicit Slater integrals
+`"F0"`, `"F2"`, `"F4"`, `"F6"` in eV mutually exclusive with
+`"U"`/`"J"`/`"f4_f2"`/`"f6_f2"`. Optional `"projector"` selects `"raw"` (the
+default sphere-truncated PAW partial-wave projection, where a filled shell has
+an occupation below 1, e.g. Ni 3d 0.95, and active shells with
+`sphere_fraction < 0.70` emit a `RuntimeWarning`) or `"orthonormal"` (Löwdin
+$S^{-1/2}$-orthonormalized shell projectors with $0 \le n \le 1$, filled-shell
+$n \to 1$, and exact analytic forces and crystal stress); each shell report
+carries `"sphere_fraction"` and `"projector"`. Refused with
 `ValueError`: a malformed mapping, an unknown element, a shell other
-than `d` or `f`, a negative or non-finite energy, `J` above
-`U`, `precision="float32"`, a molecule with a method other than
+than `s`, `p`, `d`, or `f`, a negative or non-finite energy, `J` above
+`U` for `form="dudarev"` (`J > U >= 0` is admitted for `form="liechtenstein"`
+and `form="amf"`),
+`precision="float32"`, a molecule with a method other than
 `"dft"`, a basis that is not PAW-LCAO or UPAW-LCAO (the shell is a projection on a
 PAW partial wave), an element missing from the geometry, and a dataset
 without the shell or whose reference atom holds no electron in it

@@ -96,7 +96,7 @@ use mandacaru_models as models;
 use nalgebra::DMatrix;
 
 pub use spin_orbit::SpinOrbit;
-pub use state::{freeze, Bands, Frozen, State};
+pub use state::{freeze, Bands, Frozen, OrthonormalHubbard, State};
 
 pub type Matrix = DMatrix<C64>;
 
@@ -313,6 +313,16 @@ fn no_spin_orbit() -> Error {
 /// `V = V_Hub - V_dc`) of the density of `state`.
 pub trait Hubbard {
     fn operators(&self, state: &State) -> Result<Vec<Matrix>>;
+    /// Per-(spin, k) orthonormal-projector +U derivative terms, when `projector == Orthonormal`.
+    /// `input` provides the frozen potentials `V(n_out)`; `bands_state` provides the re-diagonalized
+    /// bands `D_k`.
+    fn orthonormal(
+        &self,
+        _input: &State,
+        _bands_state: &State,
+    ) -> Result<Option<OrthonormalHubbard>> {
+        Ok(None)
+    }
 }
 
 /// `dE/dtau` per atom, term by term, so a caller can report, gate or damage one term.

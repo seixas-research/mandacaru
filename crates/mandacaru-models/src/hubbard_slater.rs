@@ -68,6 +68,10 @@ impl Ratios {
     /// The defaults of the shell with angular momentum `l` (HL-D2).
     pub fn default_for(l: usize) -> Result<Self> {
         match check_shell(l)? {
+            0 | 1 => Ok(Self {
+                f4_f2: 0.,
+                f6_f2: None,
+            }),
             2 => Ok(Self {
                 f4_f2: D_F4_F2,
                 f6_f2: None,
@@ -79,9 +83,24 @@ impl Ratios {
         }
     }
     /// The ratios of shell `l`, an override replacing its default; raises for a ratio out of
-    /// range or an `F^6/F^2` given to a `d` shell (it has no `F^6`).
+    /// range or a ratio that does not exist for shell `l` (`s`/`p` have no `F^4`/`F^6`, `d` has no `F^6`).
     pub fn new(l: usize, f4_f2: Option<f64>, f6_f2: Option<f64>) -> Result<Self> {
         let default = Self::default_for(l)?;
+        if l <= 1 {
+            if f4_f2.is_some() {
+                return Err(invalid(format!(
+                    "f4_f2 is not defined for an {} shell",
+                    shell_letter(l).unwrap_or('?')
+                )));
+            }
+            if f6_f2.is_some() {
+                return Err(invalid(format!(
+                    "f6_f2 is not defined for an {} shell",
+                    shell_letter(l).unwrap_or('?')
+                )));
+            }
+            return Ok(default);
+        }
         let out = Self {
             f4_f2: f4_f2.unwrap_or(default.f4_f2),
             f6_f2: if l == 2 {
@@ -93,9 +112,18 @@ impl Ratios {
         out.validate(l)?;
         Ok(out)
     }
-    /// Raises unless the ratios fit shell `l` and lie in `(0, RATIO_MAX]`.
+    /// Raises unless the ratios fit shell `l` and lie in `(0, RATIO_MAX]` (for `d`/`f`).
     pub fn validate(&self, l: usize) -> Result<()> {
         check_shell(l)?;
+        if l <= 1 {
+            if self.f4_f2 != 0. || self.f6_f2.is_some() {
+                return Err(invalid(format!(
+                    "Slater ratios f4_f2 and f6_f2 are not defined for an {} shell",
+                    shell_letter(l).unwrap_or('?')
+                )));
+            }
+            return Ok(());
+        }
         match (l, self.f6_f2) {
             (2, Some(_)) => {
                 return Err(invalid(
@@ -121,7 +149,7 @@ impl Ratios {
 fn check_shell(l: usize) -> Result<usize> {
     shell_letter(l).map(|_| l).ok_or_else(|| {
         invalid(format!(
-            "Slater coupling needs a d or f shell (l = 2 or 3), got l = {l}"
+            "Slater coupling needs an s, p, d, or f shell (l = 0..=3), got l = {l}"
         ))
     })
 }
@@ -305,8 +333,12 @@ impl Coupling {
         self.trace(k, |a, b| [a, b, b, a])
     }
     /// The weights `w_k` of `J = sum_k w_k F^k`, per [`Self::orders`], derived from the tensor:
-    /// `w_k = (S_k - p [k = 0]) / (p (p - 1))` (the filled-shell identity; `w_0 = 0`).
+    /// `w_k = (S_k - p [k = 0]) / (p (p - 1))` (the filled-shell identity; `w_0 = 0`, and for
+    /// `l = 0` where `p = 1`, `[0.0]` because only `F^0` exists).
     pub fn j_weights(&self) -> Result<Vec<f64>> {
+        if self.l == 0 {
+            return Ok(vec![0.]);
+        }
         let p = self.p() as f64;
         self.orders
             .iter()
@@ -333,14 +365,16 @@ impl Coupling {
                 "U and J must be finite and non-negative for a Slater shell, got U = {u}, J = {j}"
             )));
         }
-        let weights = self.j_weights()?;
-        let scale = [1., ratios.f4_f2, ratios.f6_f2.unwrap_or(0.)];
-        let denominator: f64 = (1..self.orders.len())
-            .map(|i| weights[i] * scale[i - 1])
-            .sum();
-        let f2 = j / denominator;
         let mut out = vec![u];
-        out.extend((1..self.orders.len()).map(|i| f2 * scale[i - 1]));
+        if self.orders.len() > 1 {
+            let weights = self.j_weights()?;
+            let scale = [1., ratios.f4_f2, ratios.f6_f2.unwrap_or(0.)];
+            let denominator: f64 = (1..self.orders.len())
+                .map(|i| weights[i] * scale[i - 1])
+                .sum();
+            let f2 = j / denominator;
+            out.extend((1..self.orders.len()).map(|i| f2 * scale[i - 1]));
+        }
         Ok(out)
     }
 }

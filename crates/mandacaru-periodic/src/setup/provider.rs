@@ -696,8 +696,8 @@ impl Derivatives for SetupDerivatives<'_> {
         let densities = scf::densities(crystal, &state.bands)?;
         let output = scf::output_fields(crystal, &densities, q)?;
         let exchange = scf::exchange_operators(crystal, &densities, options.exxdiv_treatment)?;
-        let hubbard = scf::hubbard_operators(crystal, &densities)?;
-        let bands = scf::rediagonalize(crystal, &output, options, &exchange, &hubbard)?;
+        let hubbard = scf::hubbard_operators_per_k(crystal, &densities)?;
+        let bands = scf::rediagonalize_per_k(crystal, &output, options, &exchange, &hubbard)?;
         let OutputFields {
             local,
             moments,

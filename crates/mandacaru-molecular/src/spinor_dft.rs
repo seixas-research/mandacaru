@@ -51,6 +51,9 @@ pub struct SpinorEvaluation {
     pub hubbard_report: Option<Vec<super::hubbard::MolecularHubbardReport>>,
     /// The energy of each term, by slot (`models::term`).
     pub terms: mandacaru_models::term::Energies,
+    /// `dE_xc / dA` at fixed `D` (nonzero for a spinor meta-GGA with a partial core on the
+    /// real-time path; zero otherwise).
+    pub xc_current: [f64; 3],
 }
 
 /// Checks whether the spinor Kohn-Sham calculation stays within the supported scope.
@@ -260,7 +263,48 @@ pub(crate) fn meta_matrix(
     Ok(out)
 }
 
-/// The PAW spin-orbit term in the orthonormal frame, `(I_2 x L)^T h^SO (I_2 x L)` with `L` the
+/// The imaginary-antisymmetric current matrix of a meta-GGA channel:
+/// `F^j_ab = i dv sum_x weight . (phi_a grad phi_b - phi_b grad phi_a)` (returned as the real
+/// antisymmetric matrix `C_ab` so `i C` is Hermitian; `weight` is `[axis][point]`, carrying the
+/// `1/2` factor from `current_tau_derivatives`).
+pub(crate) fn current_matrix(
+    integrals: &MolecularIntegrals,
+    gradients: &mandacaru_math::storage::RealSamples,
+    weights: &[f64],
+) -> Result<DMatrix<f64>> {
+    let (m, n) = (integrals.m(), integrals.grid.index.points());
+    if weights.len() != 3 * n {
+        return Err(invalid(
+            "a meta-GGA current channel has three weights per point",
+        ));
+    }
+    let ctx = &integrals.context;
+    let dv = integrals.grid.index.dv();
+    let mut out = DMatrix::<f64>::zeros(m, m);
+    let mut orbitals = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
+    let mut slopes = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
+    for start in (0..n).step_by(orbitals.block()) {
+        let count = orbitals.load(start)?;
+        slopes.load(start)?;
+        let (phi, g, w) = (orbitals.values(), slopes.values(), orbitals.stride());
+        for a in 0..m {
+            for b in 0..a {
+                let mut value = 0.;
+                for i in 0..count {
+                    let k = start + i;
+                    for axis in 0..3 {
+                        value += weights[axis * n + k]
+                            * (phi[a * w + i] * g[(axis * m + b) * w + i]
+                                - phi[b * w + i] * g[(axis * m + a) * w + i]);
+                    }
+                }
+                out[(a, b)] += value * dv;
+                out[(b, a)] -= value * dv;
+            }
+        }
+    }
+    Ok(out)
+}
 /// integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
 /// the term it folded from its crystal ([`crate::periodic::paw::PawSupercell`]).
 pub fn spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
@@ -353,6 +397,32 @@ pub(crate) fn spinor_parts(
     spin_orbit: Option<&Matrix>,
     shared: &Shared,
 ) -> Result<(SpinorEvaluation, super::dft::Fields, ChannelPotentials)> {
+    spinor_parts_with(integrals, d, name, spin_orbit, shared, false, None)
+}
+
+/// [`spinor_parts`] on the real-time path: reads `Im D` for a meta-GGA's gauge-invariant kinetic
+/// density `(\tilde{\tau}_0, \tilde{\mathbf{T}})` and current Fock operator, in the optional
+/// uniform vector potential `field` (Bohr^-1).
+pub(crate) fn spinor_parts_realtime(
+    integrals: &MolecularIntegrals,
+    d: &Matrix,
+    name: &str,
+    spin_orbit: Option<&Matrix>,
+    shared: &Shared,
+    field: Option<[f64; 3]>,
+) -> Result<SpinorEvaluation> {
+    Ok(spinor_parts_with(integrals, d, name, spin_orbit, shared, true, field)?.0)
+}
+
+fn spinor_parts_with(
+    integrals: &MolecularIntegrals,
+    d: &Matrix,
+    name: &str,
+    spin_orbit: Option<&Matrix>,
+    shared: &Shared,
+    complex_density: bool,
+    field: Option<[f64; 3]>,
+) -> Result<(SpinorEvaluation, super::dft::Fields, ChannelPotentials)> {
     use crate::spinor_terms::{
         ConstantTerm, ExchangeTerm, HartreeTerm, HubbardTerm, OneBodyTerm, PauliXcTerm, Spinor,
         SpinorFields,
@@ -368,6 +438,8 @@ pub(crate) fn spinor_parts(
             &integrals.context,
             &integrals.grid,
         )?),
+        complex_density,
+        field,
     };
     let hubbard = HubbardTerm {
         report: std::cell::RefCell::new(None),
@@ -392,6 +464,7 @@ pub(crate) fn spinor_parts(
     let fock = matrices
         .sum(0)
         .ok_or_else(|| invalid("a spinor evaluation without a Fock matrix"))?;
+    let xc_current = fields.xc_current;
     let (fields, pauli) = fields.into_parts(integrals)?;
     Ok((
         SpinorEvaluation {
@@ -402,6 +475,7 @@ pub(crate) fn spinor_parts(
             hubbard_energy: energies.get(EnergySlot::Hubbard),
             hubbard_report: hubbard.report.into_inner(),
             terms: energies,
+            xc_current,
         },
         fields,
         ChannelPotentials {

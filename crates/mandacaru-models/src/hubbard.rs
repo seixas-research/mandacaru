@@ -28,24 +28,30 @@ pub const MAX_L: usize = 3;
 /// Anti-Hermitian part tolerated in `n`, relative to `max(1, max |n_ij|)`.
 pub const HERMITIAN_TOLERANCE: f64 = 1e-10;
 
-/// Variant of the functional. Only the simplified fully-localized-limit form (`"dudarev"`)
-/// and the rotationally invariant Liechtenstein form (`"liechtenstein"`) exist; others
-/// (around-mean-field) get a variant here.
+/// Variant of the functional: simplified fully-localized-limit (`"dudarev"`),
+/// rotationally invariant Liechtenstein with FLL double counting (`"liechtenstein"`),
+/// or rotationally invariant with Around Mean Field double counting (`"amf"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Dudarev,
     Liechtenstein,
+    Amf,
 }
 
 impl Form {
     /// Every form the engine implements, in the order messages list them.
-    pub const ALL: [Form; 2] = [Form::Dudarev, Form::Liechtenstein];
+    pub const ALL: [Form; 3] = [Form::Dudarev, Form::Liechtenstein, Form::Amf];
     /// The name the option and the crystal snapshot write.
     pub fn name(self) -> &'static str {
         match self {
             Self::Dudarev => "dudarev",
             Self::Liechtenstein => "liechtenstein",
+            Self::Amf => "amf",
         }
+    }
+    /// True when the form uses the full 4-index Slater-Condon interaction tensor.
+    pub fn uses_slater_tensor(self) -> bool {
+        matches!(self, Self::Liechtenstein | Self::Amf)
     }
     /// The form named `name`; raises, listing the implemented ones, for any other.
     pub fn parse(name: &str) -> Result<Self> {
@@ -65,8 +71,49 @@ impl Form {
     }
 }
 
-/// The letter of a correlated shell (`d` or `f`) and its angular momentum.
-pub const SHELLS: [(char, usize); 2] = [('d', 2), ('f', 3)];
+/// Subspace projector normalization for DFT+U (`HU-D1` / `U5`):
+/// - `"raw"` (`Projector::Raw`, default): sphere-truncated PAW partial-wave projectors (`n = W^T R W`,
+///   `n < 1` for a filled shell).
+/// - `"orthonormal"` (`Projector::Orthonormal`): Löwdin $S^{-1/2}$-orthonormalized shell projectors
+///   (`q_ortho = q_raw (q_raw^\dagger S^{-1} q_raw)^{-1/2}`), so `q_ortho^\dagger S^{-1} q_ortho = I`,
+///   `0 <= n <= 1`, and a filled shell reaches `n -> 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Projector {
+    #[default]
+    Raw,
+    Orthonormal,
+}
+
+impl Projector {
+    /// Every projector mode the engine implements, in the order messages list them.
+    pub const ALL: [Projector; 2] = [Projector::Raw, Projector::Orthonormal];
+    /// The name the option and the crystal snapshot write.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Orthonormal => "orthonormal",
+        }
+    }
+    /// The projector mode named `name`; raises, listing the implemented ones, for any other.
+    pub fn parse(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name() == name)
+            .ok_or_else(|| {
+                let known: Vec<String> = Self::ALL
+                    .iter()
+                    .map(|p| format!("'{}'", p.name()))
+                    .collect();
+                invalid(format!(
+                    "unknown Hubbard projector '{name}'; the implemented projectors are {}",
+                    known.join(", ")
+                ))
+            })
+    }
+}
+
+/// The letter of a correlated shell (`s`, `p`, `d`, or `f`) and its angular momentum.
+pub const SHELLS: [(char, usize); 4] = [('s', 0), ('p', 1), ('d', 2), ('f', 3)];
 
 /// The letter of the shell with angular momentum `l`; `None` for an `l` that takes no `U`.
 pub fn shell_letter(l: usize) -> Option<char> {
@@ -117,7 +164,8 @@ pub struct Hubbard {
 }
 
 impl Hubbard {
-    /// `U >= 0`, `J >= 0`, `J <= U` (so `U_eff >= 0`), all finite.
+    /// `U >= 0`, `J >= 0`, all finite; for `Form::Dudarev`, also `J <= U` (so `U_eff >= 0`).
+    /// For `Form::Liechtenstein` and `Form::Amf`, `J > U >= 0` is admitted (`HL-D3`).
     pub fn with_form(u: f64, j: f64, form: Form) -> Result<Self> {
         if !u.is_finite() || !j.is_finite() {
             return Err(invalid("Hubbard U and J must be finite"));
@@ -127,7 +175,7 @@ impl Hubbard {
                 "Hubbard U and J must not be negative (U = {u}, J = {j})"
             )));
         }
-        if j > u {
+        if form == Form::Dudarev && j > u {
             return Err(invalid(format!(
                 "Hubbard J = {j} exceeds U = {u}: U_eff = U - J would be negative"
             )));
@@ -149,7 +197,7 @@ impl Hubbard {
     pub fn is_inert(&self) -> bool {
         match self.form {
             Form::Dudarev => self.u_eff() == 0.,
-            Form::Liechtenstein => self.u == 0. && self.j == 0.,
+            Form::Liechtenstein | Form::Amf => self.u == 0. && self.j == 0.,
         }
     }
 }
@@ -268,7 +316,9 @@ pub fn evaluate(
 ) -> Result<Evaluation> {
     match h.form {
         Form::Dudarev => evaluate_dudarev(ctx, h, l, spin, channels),
-        Form::Liechtenstein => super::hubbard_liechtenstein::evaluate(ctx, h, l, spin, channels),
+        Form::Liechtenstein | Form::Amf => {
+            super::hubbard_liechtenstein::evaluate(ctx, h, l, spin, channels)
+        }
     }
 }
 

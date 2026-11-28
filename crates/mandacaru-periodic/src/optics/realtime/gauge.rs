@@ -73,6 +73,9 @@ pub(super) fn gauge_invariant_kinetic(
     shared: &Gradients,
     field: [f64; 3],
 ) -> Result<GaugeInvariant> {
+    if c.spinor {
+        return spinor_gauge_invariant_kinetic(c, matrices, rho, shared, field);
+    }
     let (n, nk) = (c.grid.index.points(), c.points.len());
     let share = if c.spins == 1 { 0.5 } else { 1. };
     let mut current = vec![0f64; c.spins * 3 * n];
@@ -172,6 +175,101 @@ pub(super) fn gauge_invariant_kinetic(
     })
 }
 
+/// Noncollinear (spinor) gauge-invariant kinetic density `(\tilde{\tau}_0, \tilde{\mathbf{T}})`
+/// on the Pauli channels (`c.field_channels()` = 4 magnetic/non-TR or 1 TR): uses the SO(3)-invariant
+/// shift [`mandacaru_models::noncollinear::current_tau_shift`] with the shifted currents
+/// `u_0 = j_0^para - n_core A`, `u_a = j_a^para`.
+fn spinor_gauge_invariant_kinetic(
+    c: &Crystal,
+    matrices: &[StoredMatrix],
+    rho: &[f64],
+    shared: &Gradients,
+    field: [f64; 3],
+) -> Result<GaugeInvariant> {
+    let (n, nk) = (c.grid.index.points(), c.points.len());
+    let channels = c.field_channels();
+    let mut current = vec![0f64; channels * 3 * n];
+    let mut raw = vec![0f64; channels * n];
+    let lanes = c.context.lanes(Level::Kpts, nk);
+    let mut states = vec![(); lanes];
+    let batch = 4 * lanes;
+    for first in (0..nk).step_by(batch) {
+        let parts =
+            c.context
+                .map_tasks(Level::Kpts, &mut states, batch.min(nk - first), |_, i| {
+                    let k = first + i;
+                    let weight = c.points[k].weight;
+                    shared.with(c, k, |samples, gradients| {
+                        let mut part = vec![0f64; channels * 4 * n];
+                        let mut x = vec![C64::new(0., 0.); n];
+                        let d_full = matrices[k].matrix(&c.context)?;
+                        for a in 0..channels {
+                            let d = mandacaru_models::noncollinear::component(&d_full, c.m, a);
+                            let t = complex_product(samples.as_view(), false, d.as_view())?;
+                            for (axis, g) in gradients.iter().enumerate() {
+                                contract(&t, g, &mut x);
+                                let out = &mut part[(a * 3 + axis) * n..(a * 3 + axis + 1) * n];
+                                for (to, x) in out.iter_mut().zip(&x) {
+                                    *to = weight * x.im;
+                                }
+                                let u = complex_product(g.as_view(), false, d.as_view())?;
+                                contract(&u, g, &mut x);
+                                let out =
+                                    &mut part[(channels * 3 + a) * n..(channels * 3 + a + 1) * n];
+                                for (to, x) in out.iter_mut().zip(&x) {
+                                    *to += 0.5 * weight * x.re;
+                                }
+                            }
+                        }
+                        Ok(part)
+                    })
+                })?;
+        for part in parts {
+            for (to, from) in current.iter_mut().zip(&part[..channels * 3 * n]) {
+                *to += from;
+            }
+            for (to, from) in raw.iter_mut().zip(&part[channels * 3 * n..]) {
+                *to += from;
+            }
+        }
+    }
+    let mut tau = c.context.allocate::<f64>(channels * n)?;
+    tau.as_mut_slice().copy_from_slice(&raw);
+    for value in &mut tau.as_mut_slice()[..n] {
+        *value = value.max(0.);
+    }
+    let mut density = vec![0f64; channels * n];
+    let square: f64 = field.iter().map(|a| a * a).sum();
+    for r in 0..n {
+        let core = c.core.as_slice()[r];
+        let mut n_pauli = [0.; 4];
+        let mut u = [[0.; 3]; 4];
+        for a in 0..channels {
+            let n_v = rho[a * n + r];
+            let n_tot = if a == 0 { n_v + core } else { n_v };
+            density[a * n + r] = n_tot;
+            n_pauli[a] = n_tot;
+            for axis in 0..3 {
+                let j_para = current[(a * 3 + axis) * n + r];
+                let j_kin = j_para + n_v * field[axis];
+                current[(a * 3 + axis) * n + r] = j_kin;
+                u[a][axis] = j_kin - n_tot * field[axis];
+            }
+        }
+        let shift = mandacaru_models::noncollinear::current_tau_shift(n_pauli, u);
+        tau.as_mut_slice()[r] = tau.as_slice()[r] - shift[0] + 0.5 * core * square;
+        for a in 1..channels {
+            tau.as_mut_slice()[a * n + r] -= shift[a];
+        }
+    }
+    Ok(GaugeInvariant {
+        tau,
+        current,
+        density,
+        field,
+    })
+}
+
 /// `x_r = sum_b conj(t_rb) g_rb` of two `n x m` column-major matrices, column by column.
 pub(super) fn contract(t: &Matrix, g: &Matrix, x: &mut [C64]) {
     x.fill(C64::new(0., 0.));
@@ -193,6 +291,32 @@ impl GaugeInvariant {
         local: &mut [f64],
     ) -> Vec<Vec<f64>> {
         let n = c.grid.index.points();
+        if c.spinor {
+            let channels = c.field_channels();
+            let mut weights = vec![vec![0f64; 3 * n]; channels];
+            for r in 0..n {
+                let mut n_pauli = [0.; 4];
+                let mut u = [[0.; 3]; 4];
+                let mut vt = [0.; 4];
+                for a in 0..channels {
+                    n_pauli[a] = self.density[a * n + r];
+                    vt[a] = v_tau[a * n + r];
+                    for axis in 0..3 {
+                        u[a][axis] =
+                            self.current[(a * 3 + axis) * n + r] - n_pauli[a] * self.field[axis];
+                    }
+                }
+                let (delta_v, w) =
+                    mandacaru_models::noncollinear::current_tau_derivatives(n_pauli, u, vt);
+                for a in 0..channels {
+                    local[a * n + r] += delta_v[a];
+                    for axis in 0..3 {
+                        weights[a][axis * n + r] = w[a][axis];
+                    }
+                }
+            }
+            return weights;
+        }
         (0..c.spins)
             .map(|s| {
                 let mut weights = vec![0f64; 3 * n];
@@ -221,6 +345,34 @@ impl GaugeInvariant {
     /// core, where `n_v,s = n_s`.
     pub(super) fn exchange_correlation_current(&self, c: &Crystal, v_tau: &[f64]) -> [f64; 3] {
         let n = c.grid.index.points();
+        if c.spinor {
+            let channels = c.field_channels();
+            let dv = c.grid.index.dv();
+            let mut out = [0f64; 3];
+            for r in 0..n {
+                let core = c.core.as_slice()[r];
+                if core == 0. {
+                    continue;
+                }
+                let mut n_pauli = [0.; 4];
+                let mut u = [[0.; 3]; 4];
+                let mut vt = [0.; 4];
+                for a in 0..channels {
+                    n_pauli[a] = self.density[a * n + r];
+                    vt[a] = v_tau[a * n + r];
+                    for axis in 0..3 {
+                        u[a][axis] =
+                            self.current[(a * 3 + axis) * n + r] - n_pauli[a] * self.field[axis];
+                    }
+                }
+                let (_, w) =
+                    mandacaru_models::noncollinear::current_tau_derivatives(n_pauli, u, vt);
+                for (axis, to) in out.iter_mut().enumerate() {
+                    *to += dv * core * (w[0][axis] + vt[0] * self.field[axis]);
+                }
+            }
+            return out;
+        }
         let share = if c.spins == 1 { 0.5 } else { 1. };
         let scale = c.grid.index.dv() / share;
         let mut out = [0f64; 3];

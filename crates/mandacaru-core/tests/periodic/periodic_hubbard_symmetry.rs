@@ -45,6 +45,7 @@ fn dummy_shell(atom: usize) -> Shell {
         weights: vec![1.],
         basis: None,
         source: None,
+        sphere_fraction: None,
         seed: Seed::Moment {
             n_electrons: 8.,
             moment: 0.,
@@ -77,6 +78,7 @@ fn hermitian(seed: u64) -> Vec<C64> {
 fn spec(atoms: usize) -> Spec {
     Spec {
         form: mandacaru_models::hubbard::Form::Dudarev,
+        projector: mandacaru_models::hubbard::Projector::Raw,
         shells: (0..atoms).map(dummy_shell).collect(),
     }
 }

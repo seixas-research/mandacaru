@@ -627,8 +627,9 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
         table(|h| h["shells"][1]["projectors"] = h["shells"][0]["projectors"].clone())
             .contains("share")
     );
-    assert!(table(|h| h["form"] = "amf".into()).contains("form"));
-    assert!(table(|h| h["shells"][0]["l"] = 1.into()).contains("d or f"));
+    assert!(table(|h| h["form"] = "unknown_form".into()).contains("form"));
+    assert!(table(|h| h["projector"] = "unknown_projector".into()).contains("projector"));
+    assert!(table(|h| h["shells"][0]["l"] = 4.into()).contains("s, p, d, or f"));
     assert!(table(|h| h["shells"][0]["u"] = (-1.).into()).contains("negative"));
     assert!(table(|h| h["shells"][0]["j"] = 1.0.into()).contains("exceeds"));
     assert!(table(|h| h["shells"][0]["seed"]["n_electrons"] = 50.into()).contains("seed"));
@@ -669,4 +670,162 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
         .to_string();
     assert!(message.contains("diagonalize_with"), "{message}");
     assert!(try_load(&ctx, "cuh_7", |_| {}).is_ok());
+}
+
+#[test]
+fn orthonormal_projector_filled_shell_snapshot_and_spinor_parity() {
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let opts = Options {
+        tolerance: 1e-12,
+        density_tolerance: 1e-11,
+        width: 0.01 / HARTREE_EV,
+        ..Default::default()
+    };
+    let mut raw_c = load(&ctx, "cuh_7");
+    with_u(&mut raw_c, 4.0);
+    let raw_res = raw_c.solve(&opts).unwrap();
+    assert!(raw_res.converged);
+
+    let mut ortho_c = load(&ctx, "cuh_7");
+    with_u(&mut ortho_c, 4.0);
+    ortho_c.hubbard.as_mut().unwrap().projector = mandacaru_models::hubbard::Projector::Orthonormal;
+
+    // 1. Snapshot JSON round-trip preserves projector="orthonormal" (and omits it for default "raw").
+    let raw_json = raw_c.hubbard.as_ref().unwrap().to_json();
+    assert!(raw_json.get("projector").is_none());
+    let ortho_json = ortho_c.hubbard.as_ref().unwrap().to_json();
+    assert_eq!(ortho_json["projector"], "orthonormal");
+    let parsed = mandacaru_periodic::hubbard::Spec::parse(
+        &ortho_json,
+        ortho_c.p,
+        ortho_c.spins,
+        ortho_c.spinor,
+        mandacaru_math::storage::Precision::Float64,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        parsed.projector,
+        mandacaru_models::hubbard::Projector::Orthonormal
+    );
+
+    // 2. Filled-shell occupation on CuH crystal: orthonormal approaches 1.0 (closer than raw).
+    let ortho_res = ortho_c.solve(&opts).unwrap();
+    assert!(ortho_res.converged);
+    let raw_occ = raw_res.hubbard.as_ref().unwrap().occupation_trace(0, 0, 5) / 5.0;
+    let ortho_occ = ortho_res
+        .hubbard
+        .as_ref()
+        .unwrap()
+        .occupation_trace(0, 0, 5)
+        / 5.0;
+    assert!(
+        (1.0 - ortho_occ).abs() < (1.0 - raw_occ).abs(),
+        "crystal orthonormal filled-shell occ ({ortho_occ:.6}) must be closer to 1 than raw ({raw_occ:.6})"
+    );
+    assert!(
+        ortho_occ > 0.95 && ortho_occ <= 1.0 + 1e-10,
+        "crystal orthonormal filled-shell occ must approach 1.0, got {ortho_occ:.6} (raw {raw_occ:.6})"
+    );
+
+    // 3. Collinear vs spinor parity (< 1e-12) for orthonormal projector on a crystal (zero SOC).
+    let datasets: Vec<_> = ["Cu", "H"]
+        .iter()
+        .map(|s| std::sync::Arc::new(crate::setup_shells_support::dataset(&ctx, "lda-fr", s)))
+        .collect();
+    let input = mandacaru_periodic::setup::SetupInput {
+        mesh: None,
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: nalgebra::Matrix3::from_diagonal(&nalgebra::Vector3::new(7.5, 7.5, 7.5)),
+        grid_shape: [18, 18, 18],
+        atoms: vec![
+            mandacaru_periodic::setup::AtomSpec {
+                species: 0,
+                symbol: "Cu".into(),
+                fractional: [0.15, 0.2, 0.2],
+                moment: 0.0,
+            },
+            mandacaru_periodic::setup::AtomSpec {
+                species: 1,
+                symbol: "H".into(),
+                fractional: [0.50, 0.2, 0.2],
+                moment: 0.0,
+            },
+        ],
+        kpoints_frac: vec![[0.0, 0.0, 0.0]],
+        weights: vec![1.0],
+        functional: "lda".into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: true,
+        spin: false,
+        symmetry: false,
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: Some(
+            mandacaru_models::hubbard_request::Request::parse(
+                r#"{"Cu": {"l": "d", "U": 4.0, "projector": "orthonormal"}}"#,
+            )
+            .unwrap(),
+        ),
+        charge: None,
+    };
+    let mut spinor_c = mandacaru_periodic::setup::create_setup(&ctx, input, datasets)
+        .unwrap()
+        .build(&ctx)
+        .unwrap();
+    for point in &mut spinor_c.points {
+        if let Some(so) = &mut point.spin_orbit {
+            so.fill(C64::default());
+        }
+    }
+    let tmp_path = std::env::temp_dir().join(format!(
+        "mandacaru_ortho_parity_{}.json",
+        std::process::id()
+    ));
+    spinor_c.save(tmp_path.to_str().unwrap()).unwrap();
+    let raw_str = std::fs::read_to_string(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut col_json: Value = serde_json::from_str(&raw_str).unwrap();
+    let n_pts = col_json["grid"]["shape"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as usize)
+        .product::<usize>();
+    col_json["spinor"] = serde_json::json!(false);
+    col_json["time_reversal"] = serde_json::json!(false);
+    col_json["spins"] = serde_json::json!(1);
+    col_json["initial_m"] = serde_json::json!(vec![0.0; n_pts]);
+    for point in col_json["kpoints"].as_array_mut().unwrap() {
+        point.as_object_mut().unwrap().remove("spin_orbit");
+    }
+    let col_pair_c = Crystal::from_json(&ctx, &col_json.to_string()).unwrap();
+    let col_pair_res = col_pair_c.solve(&opts).unwrap();
+    let spinor_res = spinor_c.solve(&opts).unwrap();
+    assert!(col_pair_res.converged && spinor_res.converged);
+    let e_diff = (spinor_res.free_energy - col_pair_res.free_energy).abs();
+    assert!(
+        e_diff < 1e-12,
+        "crystal collinear vs spinor orthonormal free energy parity: {e_diff:.3e}"
+    );
+    let col_pair_occ = col_pair_res
+        .hubbard
+        .as_ref()
+        .unwrap()
+        .occupation_trace(0, 0, 5)
+        / 5.0;
+    let spinor_occ = spinor_res
+        .hubbard
+        .as_ref()
+        .unwrap()
+        .occupation_trace(0, 0, 5)
+        / 10.0;
+    let occ_diff = (spinor_occ - col_pair_occ).abs();
+    assert!(
+        occ_diff < 1e-12,
+        "crystal collinear vs spinor orthonormal occupation parity: {occ_diff:.3e}"
+    );
 }

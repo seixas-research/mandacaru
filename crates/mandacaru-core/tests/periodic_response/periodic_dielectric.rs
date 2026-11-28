@@ -423,17 +423,6 @@ fn unsupported_requests_are_refused_by_name() {
         &Request::new(vec![0.], 0.05, Kernel::Independent)
     )
     .is_err());
-    let mut meta = lih("lda-sr");
-    meta.functional = "r2scan";
-    let meta = solve(&meta);
-    assert!(dielectric(
-        &meta.sampler(),
-        &mesh,
-        &Request::new(vec![0.], 0.05, Kernel::Hartree)
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("meta-GGA"));
     let mut negative = Request::new(vec![0.], -0.1, Kernel::Independent);
     assert!(dielectric(&sampler, &mesh, &negative)
         .unwrap_err()
@@ -776,4 +765,122 @@ fn a_window_above_the_memory_budget_names_the_largest_that_fits() {
     drop(hog);
     assert!(named.0 * named.1 < full.window[0].0 * full.window[0].1);
     assert!(named_fits && !wider_fits);
+}
+
+#[test]
+fn meta_gga_velocity_commutator_is_hermitian_and_matches_independent_real_time() {
+    use mandacaru_periodic::{
+        optics::momentum::{
+            band_momenta, kinetic_potential, meta_band_velocity, one_center_momentum,
+        },
+        setup::pulay::Mesh,
+        wannier::sampling::Frame,
+    };
+    let mut cell = lih("lda-sr");
+    cell.functional = "r2scan";
+    let solved = solve(&cell);
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+
+    // 1. Hermiticity (< 1e-13) and non-zero v_tau velocity contribution.
+    let ctx = &solved.ctx;
+    let one_center = one_center_momentum(ctx, &solved.setup).unwrap();
+    let grid_mesh = Mesh::new(ctx, &solved.setup.grid).unwrap();
+    let k_frac = mesh.point(0);
+    let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(k_frac)).into();
+    let points = solved.setup.matrices_at(ctx, &[k_frac], &[1.]).unwrap();
+    let bands: Vec<usize> = (0..solved.crystal.bands()).collect();
+    let frame = Frame::from_point(&solved.crystal, &solved.state, &points[0], 0, &bands).unwrap();
+    let v_tau = kinetic_potential(&solved.crystal, &solved.state, 0).unwrap();
+    let v_meta = meta_band_velocity(ctx, &solved.setup, &frame, k, v_tau).unwrap();
+    let bare = band_momenta(ctx, &solved.setup, &grid_mesh, &frame, k, &one_center).unwrap();
+    let mut meta_norm = 0f64;
+    let mut bare_norm = 0f64;
+    let mut anti_herm = 0f64;
+    for (vm, vb) in v_meta.iter().zip(&bare.matrices) {
+        meta_norm = meta_norm.max(vm.camax());
+        bare_norm = bare_norm.max(vb.camax());
+        anti_herm = anti_herm.max((vm - vm.adjoint()).camax());
+    }
+    let rel_herm = anti_herm / meta_norm.max(1e-15);
+    eprintln!(
+        "LiH r2SCAN velocity: |v_tau| {meta_norm:.4e} vs |p| {bare_norm:.4e}, anti-Herm {rel_herm:.2e}"
+    );
+    assert!(
+        meta_norm > 1e-3 * bare_norm,
+        "v_tau velocity too small: {meta_norm:e}"
+    );
+    assert!(
+        rel_herm < 1e-13,
+        "v_tau velocity not Hermitian: {rel_herm:e}"
+    );
+
+    // 2. Exact parity between dielectric(kernel="independent") and get_real_time(kernel="independent").
+    let damping = 0.1;
+    let frequencies: Vec<f64> = (1..=30).map(|i| 0.05 * i as f64).collect();
+    let freq = dielectric(
+        &sampler,
+        &mesh,
+        &Request::new(frequencies.clone(), damping, Kernel::Independent),
+    )
+    .unwrap();
+    let strength = 1e-3;
+    let mut rt_req = realtime::Request::new([1., 0., 0.], strength, 0.05, 2000);
+    rt_req.kernel = mandacaru_models::realtime::Kernel::Independent;
+    let plus = propagate(&sampler, &rt_req).unwrap();
+    let mut minus_req = rt_req.clone();
+    minus_req.strength = -strength;
+    let minus = propagate(&sampler, &minus_req).unwrap();
+    let odd: Vec<f64> = plus
+        .corrected
+        .iter()
+        .zip(&minus.corrected)
+        .map(|(a, b)| 0.5 * (a - b))
+        .collect();
+    let rt_eps = dielectric_function(
+        ctx,
+        &odd,
+        rt_req.time_step,
+        strength,
+        &frequencies,
+        damping,
+        Window::Exponential,
+    )
+    .unwrap();
+    let mut worst = 0f64;
+    let mut largest = 0f64;
+    for (t, r) in freq.tensor.iter().zip(rt_eps.values.as_slice()) {
+        largest = largest.max(t[0][0].im.abs());
+        worst = worst.max((t[0][0] - r).norm());
+    }
+    eprintln!(
+        "LiH r2SCAN IP parity (dielectric vs RT): worst {worst:.2e} of {largest:.4e} (rel {:.2e})",
+        worst / largest
+    );
+    assert!(
+        worst < 1e-3 * largest,
+        "r2SCAN IP dielectric vs RT mismatch: {worst:e} of {largest:e}"
+    );
+
+    // 3. r2scan, r2scan+rvv10 (collinear & spinor) work for independent, hartree, and long-range.
+    for (functional, dataset, spinor) in [
+        ("r2scan", "lda-sr", false),
+        ("r2scan+rvv10", "pbe-sr", false),
+        ("r2scan", "lda-fr", true),
+    ] {
+        let mut c = lih(dataset);
+        c.functional = functional;
+        c.spinor = spinor;
+        let s = solve(&c);
+        for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::LongRange] {
+            let out =
+                dielectric(&s.sampler(), &mesh, &Request::new(vec![0.1], 0.05, kernel)).unwrap();
+            assert!(
+                out.static_tensor[0][0].is_finite() && out.static_tensor[0][0] > 1.,
+                "{functional} spinor={spinor} {:?}: {:?}",
+                kernel,
+                out.static_tensor
+            );
+        }
+    }
 }

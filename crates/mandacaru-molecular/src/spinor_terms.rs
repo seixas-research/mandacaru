@@ -4,12 +4,14 @@
 //! The screened exchange takes the four spin blocks, with the frozen sphere terms linear in the
 //! charge. The spin-orbit term, the spinor `+U` and the PAW constant are fixed operators. No
 //! restricted evaluation is subtracted and replaced: every term is the spinor one.
-use crate::dft::{grid_densities, Fields, Screening};
+use crate::dft::{grid_currents, grid_densities, Fields, Screening};
 use crate::hubbard::MolecularHubbardReport;
-use crate::spinor_dft::{channel_densities, local_matrix, meta_channels, meta_matrix, Shared};
+use crate::spinor_dft::{
+    channel_densities, current_matrix, local_matrix, meta_channels, meta_matrix, Shared,
+};
 use crate::{invalid, scf, MolecularIntegrals};
 use mandacaru_math::fft::Poisson;
-use mandacaru_math::{Buffer, Result, C64};
+use mandacaru_math::{product, Buffer, Result, C64};
 use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices, MatrixSlot, System};
 use mandacaru_models::{noncollinear, noncollinear_xc, xc};
 use nalgebra::DMatrix;
@@ -26,6 +28,12 @@ pub(crate) struct Spinor<'a> {
     pub(crate) shared: &'a Shared,
     pub(crate) spin_orbit: Option<&'a Matrix>,
     pub(crate) poisson: RefCell<Poisson>,
+    /// The real-time path reads `Im D` for a meta-GGA's gauge-invariant kinetic density and
+    /// antisymmetric current Fock operator.
+    pub(crate) complex_density: bool,
+    /// The velocity gauge's uniform vector potential (Bohr^-1), which a meta-GGA's kinetic fields
+    /// carry on the real-time path.
+    pub(crate) field: Option<[f64; 3]>,
 }
 
 impl System for Spinor<'_> {
@@ -41,6 +49,8 @@ pub(crate) struct PauliXc {
     pub(crate) potentials: Buffer<f64>,
     /// A meta-GGA's kinetic potentials (`4 n`) and fluxes (`4 x 3 n`).
     pub(crate) meta: Option<(Buffer<f64>, Buffer<f64>)>,
+    /// A meta-GGA's paramagnetic current Fock weights (`4 x 3 n`, carrying the `1/2` factor).
+    pub(crate) current_weights: Option<Buffer<f64>>,
 }
 
 /// The grid fields of a spinor evaluation.
@@ -54,6 +64,8 @@ pub(crate) struct SpinorFields {
     total: Buffer<C64>,
     hartree: Buffer<C64>,
     xc: Option<PauliXc>,
+    /// `dE_xc / dA` at fixed `D` (meta-GGA with partial core on the real-time path; zero else).
+    pub(crate) xc_current: [f64; 3],
 }
 
 impl SpinorFields {
@@ -82,6 +94,7 @@ impl SpinorFields {
             total: ctx.allocate::<C64>(n)?,
             hartree: ctx.allocate::<C64>(n)?,
             xc: None,
+            xc_current: [0.; 3],
         })
     }
     /// The grid fields a force contracts: the valence, the Hartree potential and the charge
@@ -229,10 +242,14 @@ impl EnergyTerm<Spinor<'_>> for HartreeTerm {
 pub(crate) struct PauliXcTerm;
 
 impl EnergyTerm<Spinor<'_>> for PauliXcTerm {
-    fn fields(&self, system: &Spinor, _d: &Matrix, fields: &mut SpinorFields) -> Result<()> {
+    fn fields(&self, system: &Spinor, d: &Matrix, fields: &mut SpinorFields) -> Result<()> {
         let integrals = system.integrals;
         let (ctx, name) = (&integrals.context, system.name);
-        let n = integrals.grid.index.points();
+        let (m, n, dv) = (
+            integrals.m(),
+            integrals.grid.index.points(),
+            integrals.grid.index.dv(),
+        );
         let mut grid = channel_densities(integrals, &fields.channels)?;
         let paw = paw(integrals);
         if let Some(paw) = paw {
@@ -262,14 +279,64 @@ impl EnergyTerm<Spinor<'_>> for PauliXcTerm {
                     energy: pauli.energy,
                     potentials: pauli.potentials,
                     meta: None,
+                    current_weights: None,
                 }
             }
             Some(gradients) => {
                 // The kinetic densities and product-rule gradients of the four channels, the
                 // partial core in the charge channel; the flux is contracted with the orbital
                 // products in the projection.
-                let (tau, slopes) = meta_channels(integrals, &fields.channels, gradients, true)?;
-                let lifted = noncollinear_xc::evaluate_meta_on(
+                let (mut tau, slopes) =
+                    meta_channels(integrals, &fields.channels, gradients, true)?;
+                for value in &mut tau.as_mut_slice()[..n] {
+                    *value = value.max(0.);
+                }
+                let shifted_currents = if system.complex_density {
+                    let mut pauli_d: Vec<Matrix> =
+                        (0..4).map(|a| noncollinear::component(d, m, a)).collect();
+                    if pauli_d[1..4]
+                        .iter()
+                        .all(|c| c.iter().all(|z| z.norm() < 1e-11))
+                    {
+                        for c in &mut pauli_d[1..4] {
+                            c.fill(C64::new(0., 0.));
+                        }
+                    }
+                    let mut j_u = ctx.allocate::<f64>(product(&[12, n])?)?;
+                    for pair in 0..2 {
+                        let half =
+                            grid_currents(integrals, &pauli_d[2 * pair..2 * pair + 2], gradients)?;
+                        j_u.as_mut_slice()[6 * pair * n..6 * (pair + 1) * n]
+                            .copy_from_slice(half.as_slice());
+                    }
+                    let a_vec = system.field.unwrap_or([0.; 3]);
+                    let a2: f64 = a_vec.iter().map(|v| v * v).sum();
+                    for k in 0..n {
+                        let core = paw.map_or(0., |p| p.core.as_slice()[k]);
+                        for axis in 0..3 {
+                            j_u.as_mut_slice()[axis * n + k] -= core * a_vec[axis];
+                        }
+                        let n_pauli = [
+                            grid.as_slice()[k].max(0.),
+                            grid.as_slice()[n + k],
+                            grid.as_slice()[2 * n + k],
+                            grid.as_slice()[3 * n + k],
+                        ];
+                        let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                            std::array::from_fn(|axis| j_u.as_slice()[(3 * c + axis) * n + k])
+                        });
+                        let shift = noncollinear::current_tau_shift(n_pauli, u);
+                        tau.as_mut_slice()[k] =
+                            (tau.as_slice()[k] - shift[0] + 0.5 * core * a2).max(0.);
+                        for a in 1..4 {
+                            tau.as_mut_slice()[a * n + k] -= shift[a];
+                        }
+                    }
+                    Some(j_u)
+                } else {
+                    None
+                };
+                let mut lifted = noncollinear_xc::evaluate_meta_on(
                     ctx,
                     &integrals.grid,
                     &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
@@ -277,12 +344,55 @@ impl EnergyTerm<Spinor<'_>> for PauliXcTerm {
                     name,
                     (relativistic, false),
                 )?;
+                let current_weights = if let Some(j_u) = shifted_currents.as_ref() {
+                    let mut weights = ctx.allocate::<f64>(product(&[12, n])?)?;
+                    let a_vec = system.field.unwrap_or([0.; 3]);
+                    let mut xc_current = [0.; 3];
+                    for k in 0..n {
+                        let n_pauli = [
+                            grid.as_slice()[k].max(0.),
+                            grid.as_slice()[n + k],
+                            grid.as_slice()[2 * n + k],
+                            grid.as_slice()[3 * n + k],
+                        ];
+                        let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                            std::array::from_fn(|axis| j_u.as_slice()[(3 * c + axis) * n + k])
+                        });
+                        let v_tau = [
+                            lifted.kinetic.as_slice()[k],
+                            lifted.kinetic.as_slice()[n + k],
+                            lifted.kinetic.as_slice()[2 * n + k],
+                            lifted.kinetic.as_slice()[3 * n + k],
+                        ];
+                        let (delta_v, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+                        for a in 0..4 {
+                            lifted.potentials.as_mut_slice()[a * n + k] += delta_v[a];
+                            for axis in 0..3 {
+                                weights.as_mut_slice()[(3 * a + axis) * n + k] = 0.5 * w[a][axis];
+                            }
+                        }
+                        if let Some(paw) = paw {
+                            let core = paw.core.as_slice()[k];
+                            if core != 0. {
+                                for axis in 0..3 {
+                                    xc_current[axis] +=
+                                        dv * core * (w[0][axis] + v_tau[0] * a_vec[axis]);
+                                }
+                            }
+                        }
+                    }
+                    fields.xc_current = xc_current;
+                    Some(weights)
+                } else {
+                    None
+                };
                 // The four Pauli channels' fluxes (an rVV10 total density's is in the potentials).
                 let flux = ctx.copy_slice(&lifted.flux.as_slice()[..12 * n])?;
                 PauliXc {
                     energy: lifted.energy,
                     potentials: lifted.potentials,
                     meta: Some((lifted.kinetic, flux)),
+                    current_weights,
                 }
             }
         });
@@ -312,17 +422,39 @@ impl EnergyTerm<Spinor<'_>> for PauliXcTerm {
                     *to += h.re;
                 }
             }
-            let matrix = match (&pauli.meta, system.shared.gradients.as_ref()) {
-                (Some((kinetic, flux)), Some(gradients)) => meta_matrix(
-                    integrals,
-                    gradients,
-                    &v,
-                    &kinetic.as_slice()[a * n..(a + 1) * n],
-                    &flux.as_slice()[3 * a * n..3 * (a + 1) * n],
-                )?,
-                _ => local_matrix(integrals, &v)?,
+            let mut channel = match (&pauli.meta, system.shared.gradients.as_ref()) {
+                (Some((kinetic, flux)), Some(gradients)) => {
+                    let k_slice = &kinetic.as_slice()[a * n..(a + 1) * n];
+                    let f_slice = &flux.as_slice()[3 * a * n..3 * (a + 1) * n];
+                    if a > 0
+                        && v.iter().all(|&x| x == 0.)
+                        && k_slice.iter().all(|&x| x == 0.)
+                        && f_slice.iter().all(|&x| x == 0.)
+                    {
+                        Matrix::zeros(m, m)
+                    } else {
+                        complex(&meta_matrix(integrals, gradients, &v, k_slice, f_slice)?)
+                    }
+                }
+                _ => {
+                    if a > 0 && v.iter().all(|&x| x == 0.) {
+                        Matrix::zeros(m, m)
+                    } else {
+                        complex(&local_matrix(integrals, &v)?)
+                    }
+                }
             };
-            channels.push(complex(&matrix));
+            if let (Some(weights), Some(gradients)) = (
+                pauli.current_weights.as_ref(),
+                system.shared.gradients.as_ref(),
+            ) {
+                let w_slice = &weights.as_slice()[3 * a * n..3 * (a + 1) * n];
+                if w_slice.iter().any(|&x| x != 0.) {
+                    let curr = current_matrix(integrals, gradients, w_slice)?;
+                    channel += curr.map(|val| C64::new(0., val));
+                }
+            }
+            channels.push(channel);
         }
         matrices.add(0, MatrixSlot::Local, lift(&channels, m));
         Ok(())

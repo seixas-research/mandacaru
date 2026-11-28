@@ -52,8 +52,15 @@ fn the_form_field_is_optional_and_names_a_form_the_engine_implements() {
     let omitted = Request::parse(r#"{"Ni": {"l": "d", "U": 3.0}}"#).unwrap();
     let explicit = Request::parse(r#"{"Ni": {"l": "d", "U": 3.0, "form": "dudarev"}}"#).unwrap();
     assert_eq!(omitted, explicit);
-    let unknown = message(r#"{"Ni": {"l": "d", "U": 3.0, "form": "amf"}}"#);
-    for part in ["hubbard_u", "Ni", "amf", "dudarev", "liechtenstein"] {
+    let unknown = message(r#"{"Ni": {"l": "d", "U": 3.0, "form": "bogus"}}"#);
+    for part in [
+        "hubbard_u",
+        "Ni",
+        "bogus",
+        "dudarev",
+        "liechtenstein",
+        "amf",
+    ] {
         assert!(unknown.contains(part), "{unknown}");
     }
     assert!(message(r#"{"Ni": {"l": "d", "U": 3.0, "form": 1}}"#).contains("form must be a string"));
@@ -94,14 +101,124 @@ fn slater_ratios_parse_for_liechtenstein_and_refuse_invalid_combinations() {
 }
 
 #[test]
-fn the_shell_letters_are_d_and_f() {
-    assert_eq!((shell_l("d"), shell_l("f")), (Some(2), Some(3)));
-    for letter in ["p", "s", "", "dd", "D"] {
+fn the_shell_letters_are_s_p_d_and_f() {
+    assert_eq!(
+        (shell_l("s"), shell_l("p"), shell_l("d"), shell_l("f")),
+        (Some(0), Some(1), Some(2), Some(3))
+    );
+    for letter in ["g", "", "dd", "D", "P", "S"] {
         assert_eq!(shell_l(letter), None, "{letter:?}");
     }
     assert_eq!(
-        (shell_letter(2), shell_letter(3), shell_letter(1)),
-        (Some('d'), Some('f'), None)
+        (
+            shell_letter(0),
+            shell_letter(1),
+            shell_letter(2),
+            shell_letter(3),
+            shell_letter(4)
+        ),
+        (Some('s'), Some('p'), Some('d'), Some('f'), None)
+    );
+}
+
+#[test]
+fn j_exceeding_u_is_allowed_for_liechtenstein_and_refused_for_dudarev() {
+    let liech =
+        Request::parse(r#"{"Ni": {"l": "d", "U": 1.0, "J": 2.0, "form": "liechtenstein"}}"#)
+            .unwrap();
+    let ni = liech.entry("Ni").unwrap();
+    assert_eq!(ni.u, 1.0 / HARTREE_TO_EV);
+    assert_eq!(ni.j, 2.0 / HARTREE_TO_EV);
+    assert!(message(r#"{"Ni": {"l": "d", "U": 1.0, "J": 2.0}}"#).contains("exceeds U"));
+    assert!(
+        message(r#"{"Ni": {"l": "d", "U": 1.0, "J": 2.0, "form": "dudarev"}}"#)
+            .contains("exceeds U")
+    );
+}
+
+#[test]
+fn explicit_slater_integrals_round_trip_with_u_j_and_ratios() {
+    // s shell: F0 only
+    let s_fk = Request::parse(r#"{"H": {"l": "s", "form": "liechtenstein", "F0": 3.5}}"#).unwrap();
+    let s_uj = Request::parse(r#"{"H": {"l": "s", "form": "liechtenstein", "U": 3.5}}"#).unwrap();
+    assert_eq!(s_fk, s_uj);
+
+    // p shell: F0 and F2 (J = F2 / 5)
+    let p_fk =
+        Request::parse(r#"{"O": {"l": "p", "form": "liechtenstein", "F0": 4.0, "F2": 3.5}}"#)
+            .unwrap();
+    let p_uj = Request::parse(r#"{"O": {"l": "p", "form": "liechtenstein", "U": 4.0, "J": 0.7}}"#)
+        .unwrap();
+    assert_eq!(p_fk.entry("O").unwrap().l, 1);
+    assert!((p_fk.entry("O").unwrap().u - p_uj.entry("O").unwrap().u).abs() < 1e-15);
+    assert!((p_fk.entry("O").unwrap().j - p_uj.entry("O").unwrap().j).abs() < 1e-15);
+
+    // d shell: F0, F2, F4 (J = (F2 + F4) / 14, f4_f2 = F4 / F2)
+    let (f0, f2, f4) = (5.0, 8.0, 5.0);
+    let d_fk = Request::parse(&format!(
+        r#"{{"Ni": {{"l": "d", "form": "liechtenstein", "F0": {f0}, "F2": {f2}, "F4": {f4}}}}}"#
+    ))
+    .unwrap();
+    let j_d = (f2 + f4) / 14.0;
+    let d_uj = Request::parse(&format!(
+        r#"{{"Ni": {{"l": "d", "form": "liechtenstein", "U": {f0}, "J": {j_d}, "f4_f2": {}}}}}"#,
+        f4 / f2
+    ))
+    .unwrap();
+    let (a, b) = (d_fk.entry("Ni").unwrap(), d_uj.entry("Ni").unwrap());
+    assert!((a.u - b.u).abs() < 1e-15);
+    assert!((a.j - b.j).abs() < 1e-15);
+    assert!((a.ratios.f4_f2 - b.ratios.f4_f2).abs() < 1e-15);
+
+    // f shell: F0, F2, F4, F6
+    let (f0, f2, f4, f6) = (6.0, 9.0, 6.0, 4.5);
+    let f_fk = Request::parse(&format!(
+        r#"{{"Gd": {{"l": "f", "form": "liechtenstein", "F0": {f0}, "F2": {f2}, "F4": {f4}, "F6": {f6}}}}}"#
+    ))
+    .unwrap();
+    let j_f = (2.0 / 45.0) * f2 + (1.0 / 33.0) * f4 + (50.0 / 1287.0) * f6;
+    let f_uj = Request::parse(&format!(
+        r#"{{"Gd": {{"l": "f", "form": "liechtenstein", "U": {f0}, "J": {j_f}, "f4_f2": {}, "f6_f2": {}}}}}"#,
+        f4 / f2,
+        f6 / f2
+    ))
+    .unwrap();
+    let (a, b) = (f_fk.entry("Gd").unwrap(), f_uj.entry("Gd").unwrap());
+    assert!((a.u - b.u).abs() < 1e-15);
+    assert!((a.j - b.j).abs() < 1e-15);
+    assert!((a.ratios.f4_f2 - b.ratios.f4_f2).abs() < 1e-15);
+    assert!((a.ratios.f6_f2.unwrap() - b.ratios.f6_f2.unwrap()).abs() < 1e-15);
+
+    // Refusals: mixing U/J with Fk, using Fk with dudarev, wrong Fk for l, missing F4
+    assert!(
+        message(r#"{"Ni": {"l": "d", "form": "liechtenstein", "U": 5.0, "F0": 5.0}}"#)
+            .contains("cannot mix")
+    );
+    assert!(message(r#"{"Ni": {"l": "d", "F0": 5.0}}"#).contains("liechtenstein"));
+
+    // Form::Amf accepts U/J, J > U, custom f4_f2/f6_f2, and explicit F0/F2/F4/F6
+    let amf_jgt =
+        Request::parse(r#"{"Ni": {"l": "d", "form": "amf", "U": 1.0, "J": 1.5, "f4_f2": 0.6}}"#)
+            .unwrap();
+    assert_eq!(amf_jgt.form(), Form::Amf);
+    assert!((amf_jgt.entry("Ni").unwrap().ratios.f4_f2 - 0.6).abs() < 1e-15);
+
+    let amf_fk =
+        Request::parse(r#"{"Ni": {"l": "d", "form": "amf", "F0": 4.0, "F2": 8.0, "F4": 5.0}}"#)
+            .unwrap();
+    assert_eq!(amf_fk.form(), Form::Amf);
+    assert!((amf_fk.entry("Ni").unwrap().u - 4.0 / HARTREE_TO_EV).abs() < 1e-15);
+    assert!(
+        message(r#"{"H": {"l": "s", "form": "liechtenstein", "F0": 5.0, "F2": 1.0}}"#)
+            .contains("only has Slater integral 'F0'")
+    );
+    assert!(message(
+        r#"{"O": {"l": "p", "form": "liechtenstein", "F0": 5.0, "F2": 1.0, "F4": 0.5}}"#
+    )
+    .contains("'F0' and 'F2'"));
+    assert!(
+        message(r#"{"Ni": {"l": "d", "form": "liechtenstein", "F0": 5.0, "F2": 8.0}}"#)
+            .contains("requires 'F4'")
     );
 }
 
@@ -137,8 +254,14 @@ fn every_malformed_option_is_refused_with_its_reason() {
             r#"{"Ni": {"l": "d", "U": 6.0, "K": 1.0}}"#,
             &["'Ni'", "needs the keys"],
         ),
-        (r#"{"Ni": {"l": "p", "U": 6.0}}"#, &["'Ni'", "'d' or 'f'"]),
-        (r#"{"Ni": {"l": 2, "U": 6.0}}"#, &["'Ni'", "'d' or 'f'"]),
+        (
+            r#"{"Ni": {"l": "g", "U": 6.0}}"#,
+            &["'Ni'", "'s', 'p', 'd', or 'f'"],
+        ),
+        (
+            r#"{"Ni": {"l": 2, "U": 6.0}}"#,
+            &["'Ni'", "'s', 'p', 'd', or 'f'"],
+        ),
         (
             r#"{"Ni": {"l": "d", "U": -1.0}}"#,
             &["'Ni'", "U must be a finite number >= 0 in eV"],

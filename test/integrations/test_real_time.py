@@ -109,6 +109,19 @@ def test_spinor_rvv10_propagates_with_norm_and_energy():
     assert np.all(np.isfinite(rt.dipole))
 
 
+def test_spinor_r2scan_propagates_with_norm_and_energy():
+    """A spinor ``r2scan`` molecule propagates with the noncollinear gauge-invariant kinetic
+    density and current Fock operator, conserving norm and energy."""
+    rt = hydrogen(
+        xc="r2scan",
+        paw_dataset="pbe-fr",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+    ).calc.get_real_time(duration=0.2, time_step=0.01, direction="z")
+    assert rt.functional == "r2scan"
+    assert rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    assert np.all(np.isfinite(rt.dipole))
+
+
 def test_the_hartree_kernel_refuses_what_it_cannot_freeze():
     with pytest.raises(NotImplementedError, match="meta-GGA"):
         hydrogen(xc="r2scan").calc.get_real_time(duration=0.1, kernel="hartree")
@@ -124,7 +137,8 @@ def chain(tmp_path=None, **options):
                   cell=[6.0 * BOHR, 8.0 * BOHR, 8.0 * BOHR], pbc=True)
     settings = dict(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
                     grid_spacing=0.4 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
-                    smearing={"method": "fermi-dirac", "width": 0.01}, trace=False, **options)
+                    smearing={"method": "fermi-dirac", "width": 0.01}, trace=False)
+    settings.update(options)
     if tmp_path is not None:
         settings["txt"] = str(tmp_path / "run.log")
     atoms.calc = Mandacaru(**settings)
@@ -222,3 +236,21 @@ def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):
         atoms.calc.get_dielectric_function([5.0], direction="all")
     with pytest.raises(ValueError, match="crystal"):
         hydrogen().calc.get_dielectric_function([5.0])
+
+
+def test_a_crystal_rvv10_propagates_and_r2scan_has_dielectric_and_bse():
+    """W2.1-A: crystal ``pbe+rvv10`` propagates in real time with norm and energy conservation,
+    and crystal ``r2scan`` computes dielectric functions (independent, hartree, long-range, bse)
+    and BSE excitons carrying the exact ``v_tau`` velocity commutator."""
+    rvv = chain(xc="pbe+rvv10", paw_dataset="pbe-sr")
+    rt = rvv.calc.get_real_time(duration=0.3, time_step=0.01, direction="x")
+    assert rt.periodic and rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    assert np.all(np.isfinite(rt.current))
+
+    meta = chain(xc="r2scan")
+    for kernel in ("independent", "hartree", "long-range", "bse"):
+        view = meta.calc.get_dielectric_function([5.0, 10.0], damping=1.0, kernel=kernel)
+        assert view.kernel == kernel
+        assert np.all(np.isfinite(view.tensor)) and view.static_tensor[0, 0] > 1.0
+    excitons = meta.calc.get_excitations(1)
+    assert len(excitons.energies) == 1 and np.all(np.isfinite(excitons.energies))

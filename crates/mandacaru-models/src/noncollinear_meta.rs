@@ -1,5 +1,5 @@
 //! The noncollinear meta-GGA (r2SCAN) on the Pauli fields: the four-branch reduction of RD3.24
-//! NC-5 (`dev_plan/NONCOLLINEAR_GGA_PLAN.md`).
+//! NC-5.
 //!
 //! A spinor state's meta-GGA sees the charge `n`, the magnetization `m`, their gradients, the
 //! kinetic density `tau_0` and the spin kinetic density `T = tau_vec`: twenty quantities a point.
@@ -1013,6 +1013,302 @@ pub fn hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]
         }
     }
     Ok(out)
+}
+
+/// Exact analytic `t^2` coefficient of the twenty partials at an unpolarized point (`m = 0`,
+/// `grad m = 0`, `T = 0`) along `fields + t change + t^2 tau2` (where `tau2` is the kinetic
+/// curvature `[tau2_0, T2_x, T2_y, T2_z]` from paramagnetic spin currents). Uses spin-swap
+/// symmetry and one `MetaPoint::third` call: zero finite differences, exact to machine precision.
+#[inline(never)]
+fn unpolarized_second_change<P: MetaPoint>(
+    f: &P,
+    fields: &MetaFields,
+    change: &MetaFields,
+    tau2: [f64; 4],
+) -> Result<[f64; K]> {
+    let mut out = [0.; K];
+    let n = fields.n;
+    let total = n.max(0.);
+    if total <= WEIGHT_CUTOFF {
+        return Ok(out);
+    }
+    let gn = fields.grad_n;
+    let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
+    let tau_half = (0.5 * fields.tau).max(0.);
+    let x0 = [
+        0.5 * total,
+        0.5 * total,
+        0.25 * g,
+        0.25 * g,
+        0.25 * g,
+        tau_half,
+        tau_half,
+    ];
+    let (_, _, h, t3) = f.third(x0)?;
+    let dgn = change.grad_n;
+    let gn_dot_dgn: f64 = (0..3).map(|i| gn[i] * dgn[i]).sum();
+    let dgn_sq: f64 = (0..3).map(|i| dgn[i] * dgn[i]).sum();
+    // Charge Jacobian jac[u][j] = dx_j / du for u in {0, 4, 5, 6, 16}.
+    let mut jac = [[0.; 7]; K];
+    jac[0][0] = 0.5;
+    jac[0][1] = 0.5;
+    for i in 0..3 {
+        for j in [2, 3, 4] {
+            jac[4 + i][j] = 0.5 * gn[i];
+        }
+    }
+    jac[16][5] = 0.5;
+    jac[16][6] = 0.5;
+    let dx1 = [
+        0.5 * change.n,
+        0.5 * change.n,
+        0.5 * gn_dot_dgn,
+        0.5 * gn_dot_dgn,
+        0.5 * gn_dot_dgn,
+        0.5 * change.tau,
+        0.5 * change.tau,
+    ];
+    let dx2 = [
+        0.,
+        0.,
+        0.25 * dgn_sq,
+        0.25 * dgn_sq,
+        0.25 * dgn_sq,
+        0.5 * tau2[0],
+        0.5 * tau2[0],
+    ];
+    let mut p1 = [0.; 7];
+    let mut p2 = [0.; 7];
+    for j in 0..7 {
+        for k in 0..7 {
+            p1[j] += h[j][k] * dx1[k];
+            p2[j] += h[j][k] * dx2[k];
+            for l in 0..7 {
+                p2[j] += 0.5 * t3[j][k][l] * dx1[k] * dx1[l];
+            }
+        }
+    }
+    let charge = [0, 4, 5, 6, 16];
+    for &u in &charge {
+        for j in 0..7 {
+            out[u] += p2[j] * jac[u][j];
+        }
+    }
+    for i in 0..3 {
+        out[4 + i] += 0.5 * dgn[i] * (p1[2] + p1[3] + p1[4]);
+    }
+    // Spin block M(c) and its derivatives wrt x_k.
+    let e = [
+        [0.5, -0.5, 0., 0., 0., 0., 0.],
+        [0., 0., 0.5, 0., -0.5, 0., 0.],
+        [0., 0., 0., 0., 0., 0.5, -0.5],
+    ];
+    let odd = |a: usize, b: usize| -> f64 {
+        let mut value = 0.;
+        for j in 0..7 {
+            for k in 0..7 {
+                value += h[j][k] * e[a][j] * e[b][k];
+            }
+        }
+        value
+    };
+    let dodd = |a: usize, b: usize, k: usize| -> f64 {
+        let mut value = 0.;
+        for r in 0..7 {
+            for s in 0..7 {
+                value += t3[r][s][k] * e[a][r] * e[b][s];
+            }
+        }
+        value
+    };
+    let (betabeta, gammagamma) = (odd(1, 1), odd(2, 2));
+    let (q1, q2, q3) = (odd(0, 1), odd(0, 2), odd(1, 2));
+    let dmumu: [f64; 7] = std::array::from_fn(|k| dodd(0, 0, k));
+    let dbetabeta: [f64; 7] = std::array::from_fn(|k| dodd(1, 1, k));
+    let dgammagamma: [f64; 7] = std::array::from_fn(|k| dodd(2, 2, k));
+    let dq1: [f64; 7] = std::array::from_fn(|k| dodd(0, 1, k));
+    let dq2: [f64; 7] = std::array::from_fn(|k| dodd(0, 2, k));
+    let dq3: [f64; 7] = std::array::from_fn(|k| dodd(1, 2, k));
+    let dh_c: [f64; 7] = std::array::from_fn(|k| 0.25 * (h[2][k] - h[3][k] + h[4][k]));
+
+    // 1. Charge-spin-spin: 1/2 s1^T (dM / dc) s1.
+    let mut s_m2 = 0.;
+    let mut s_w2 = 0.;
+    let mut s_t2 = 0.;
+    let mut s_mw = 0.;
+    let mut s_mt = 0.;
+    let mut s_wt = 0.;
+    let mut s_c = 0.;
+    let mut w_a = [0.; 3];
+    let mut dw_a = [0.; 3];
+    for a in 0..3 {
+        let ma = change.m[a];
+        let ta = change.t[a];
+        let mut wa = 0.;
+        let mut dwa = 0.;
+        let mut ca = 0.;
+        for i in 0..3 {
+            let g_ia = change.grad_m[i][a];
+            wa += gn[i] * g_ia;
+            dwa += dgn[i] * g_ia;
+            ca += g_ia * g_ia;
+        }
+        w_a[a] = wa;
+        dw_a[a] = dwa;
+        s_m2 += ma * ma;
+        s_w2 += wa * wa;
+        s_t2 += ta * ta;
+        s_mw += ma * wa;
+        s_mt += ma * ta;
+        s_wt += wa * ta;
+        s_c += ca;
+    }
+    let mut dform_dx = [0.; 7];
+    for k in 0..7 {
+        dform_dx[k] = 0.5
+            * (dmumu[k] * s_m2
+                + dbetabeta[k] * s_w2
+                + dgammagamma[k] * s_t2
+                + 2. * dq1[k] * s_mw
+                + 2. * dq2[k] * s_mt
+                + 2. * dq3[k] * s_wt
+                + 2. * dh_c[k] * s_c);
+    }
+    for &u in &charge {
+        for k in 0..7 {
+            out[u] += dform_dx[k] * jac[u][k];
+        }
+    }
+    for i in 0..3 {
+        let mut extra = 0.;
+        for a in 0..3 {
+            extra +=
+                (betabeta * w_a[a] + q1 * change.m[a] + q3 * change.t[a]) * change.grad_m[i][a];
+        }
+        out[4 + i] += extra;
+    }
+
+    // 2. Spin-charge-spin + spin-tau2: (dM/dt) s1 + M s2.
+    let dot7 = |v: &[f64; 7]| -> f64 { (0..7).map(|k| v[k] * dx1[k]).sum() };
+    let (d_mumu, d_betabeta, d_gammagamma) = (dot7(&dmumu), dot7(&dbetabeta), dot7(&dgammagamma));
+    let (d_q1, d_q2, d_q3, d_hc) = (dot7(&dq1), dot7(&dq2), dot7(&dq3), dot7(&dh_c));
+    for a in 0..3 {
+        let (ma, ta, wa, dwa) = (change.m[a], change.t[a], w_a[a], dw_a[a]);
+        out[1 + a] += d_mumu * ma + d_q1 * wa + q1 * dwa + d_q2 * ta + q2 * tau2[1 + a];
+        out[17 + a] +=
+            d_q2 * ma + d_q3 * wa + q3 * dwa + d_gammagamma * ta + gammagamma * tau2[1 + a];
+        let coeff = q1 * ma + betabeta * wa + q3 * ta;
+        let dcoeff = d_q1 * ma + d_betabeta * wa + betabeta * dwa + d_q3 * ta;
+        for i in 0..3 {
+            let gma = 7 + 3 * i + a;
+            out[gma] += dcoeff * gn[i]
+                + coeff * dgn[i]
+                + 2. * d_hc * change.grad_m[i][a]
+                + q3 * gn[i] * tau2[1 + a];
+        }
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn add_hessian_vec<P: MetaPoint>(
+    f: &P,
+    at: &MetaFields,
+    vec: &[f64; K],
+    scale: f64,
+    out: &mut [f64; K],
+) -> Result<()> {
+    let h = hessian(f, at)?;
+    for i in 0..K {
+        let mut s = 0.;
+        for j in 0..K {
+            s += h[i][j] * vec[j];
+        }
+        out[i] += scale * s;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn magnetized_second_change<P: MetaPoint>(
+    f: &P,
+    fields: &MetaFields,
+    change: &MetaFields,
+    tau2: [f64; 4],
+) -> Result<[f64; K]> {
+    let mu =
+        (fields.m[0] * fields.m[0] + fields.m[1] * fields.m[1] + fields.m[2] * fields.m[2]).sqrt();
+    let total = 0.5 * (fields.n + mu).max(0.) + 0.5 * (fields.n - mu).max(0.);
+    if total <= WEIGHT_CUTOFF {
+        return Ok([0.; K]);
+    }
+    let x0 = fields.to_array();
+    let x1 = change.to_array();
+    let mut out = [0.; K];
+    // H(x0) * x2 (only tau2 slots 16..20 are nonzero).
+    if tau2.iter().any(|&v| v != 0.) {
+        let mut x2 = [0.; K];
+        x2[16..20].copy_from_slice(&tau2);
+        add_hessian_vec(f, fields, &x2, 1., &mut out)?;
+    }
+    // 1/2 d/dt [H(x0 + t x1) x1] by central difference of `hessian`.
+    let g_scale = (x0[4] * x0[4] + x0[5] * x0[5] + x0[6] * x0[6])
+        .sqrt()
+        .max(GRADIENT_NOISE * fields.n.max(0.).powf(4. / 3.));
+    let scales = [
+        fields.n.abs().max(1e-12),
+        g_scale.max(1e-12),
+        fields.tau.abs().max(1e-12),
+    ];
+    let mut rel = 0f64;
+    for k in 0..4 {
+        rel = rel.max(x1[k].abs() / scales[0]);
+    }
+    for k in 4..16 {
+        rel = rel.max(x1[k].abs() / scales[1]);
+    }
+    for k in 16..20 {
+        rel = rel.max(x1[k].abs() / scales[2]);
+    }
+    if rel > 0. {
+        let h_step = (1e-4 / rel).min(0.25 / rel);
+        let plus = MetaFields::from_array(std::array::from_fn(|k| x0[k] + h_step * x1[k]));
+        let minus = MetaFields::from_array(std::array::from_fn(|k| x0[k] - h_step * x1[k]));
+        let inv = 0.25 / h_step;
+        add_hessian_vec(f, &plus, &x1, inv, &mut out)?;
+        add_hessian_vec(f, &minus, &x1, -inv, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Half the second change (`t^2` coefficient) of the twenty partials of the noncollinear meta-GGA
+/// along the curve `fields + t change + t^2 tau2` (`tau2 = [tau2_0, T2_x, T2_y, T2_z]` from
+/// paramagnetic spin currents). Uses exact analytic third partials at unpolarized points and a
+/// central difference of [`hessian`] plus `H(fields) * tau2` at magnetized points.
+pub fn second_change<P: MetaPoint>(
+    f: &P,
+    fields: &MetaFields,
+    change: &MetaFields,
+    tau2: [f64; 4],
+) -> Result<MetaPartials> {
+    let arr = if unpolarized(fields) {
+        unpolarized_second_change(f, fields, change, tau2)?
+    } else {
+        magnetized_second_change(f, fields, change, tau2)?
+    };
+    Ok(partials_from_array(arr))
+}
+
+fn partials_from_array(d: [f64; K]) -> MetaPartials {
+    MetaPartials {
+        energy: 0.,
+        n: d[0],
+        m: [d[1], d[2], d[3]],
+        flux_n: [d[4], d[5], d[6]],
+        flux_m: std::array::from_fn(|i| std::array::from_fn(|a| d[7 + 3 * i + a])),
+        tau: d[16],
+        t: [d[17], d[18], d[19]],
+    }
 }
 
 #[cfg(test)]

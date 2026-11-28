@@ -25,6 +25,26 @@ use num_complex::Complex64;
 /// Largest number of partial waves per channel the weights accept.
 const MAX_WAVES: usize = 8;
 
+/// Sphere-fraction threshold below which a DFT+U shell emits a warning (`U8-a`).
+pub const LOW_SPHERE_FRACTION: f64 = 0.70;
+
+/// Warning message when a Hubbard shell's reference orbital has less than
+/// [`LOW_SPHERE_FRACTION`] of its norm inside the PAW augmentation sphere; `None` otherwise.
+pub fn low_sphere_fraction_warning(
+    symbol: &str,
+    shell: char,
+    sphere_fraction: Option<f64>,
+) -> Option<String> {
+    let frac = sphere_fraction?;
+    (frac < LOW_SPHERE_FRACTION).then(|| {
+        format!(
+            "DFT+U shell {symbol} '{shell}' has a low PAW sphere fraction ({frac:.3} < {LOW_SPHERE_FRACTION:.2}): \
+             the reference orbital extends significantly beyond the augmentation sphere, so the \
+             projected occupation matrix undercounts the shell"
+        )
+    })
+}
+
 /// The geometry a channel's integrals share: the grid points inside the sphere and
 /// the reference wave.
 struct Reference<'a> {
@@ -129,6 +149,51 @@ pub fn sphere_fraction(
     occupations: &[f64],
 ) -> Result<f64> {
     let reference = reference(channel, r, occupations)?;
+    sphere_fraction_ref(ctx, r, reference)
+}
+
+/// Sphere share of the reference orbital directly from a PAW record's channel.
+pub fn dataset_sphere_fraction(
+    ctx: &Context,
+    channel: &super::record::Channel,
+    r: &[f64],
+) -> Result<f64> {
+    let view = Channel {
+        l: 0,
+        waves: channel.ae_waves.len(),
+        ae: &[],
+        ps: &[],
+        vanderbilt: channel.vanderbilt.data(),
+        r_cut: channel.r_cut,
+    };
+    let reference = reference_parts(&view, r, channel.occupations.data(), |i| {
+        channel.ae_waves[i].as_slice()
+    })?;
+    sphere_fraction_ref(ctx, r, reference)
+}
+
+/// Sphere share of the reference orbital from separate wave vectors, vanderbilt matrix and occupations.
+pub fn channel_sphere_fraction(
+    ctx: &Context,
+    waves: &[impl AsRef<[f64]>],
+    vanderbilt: &[f64],
+    r_cut: f64,
+    r: &[f64],
+    occupations: &[f64],
+) -> Result<f64> {
+    let view = Channel {
+        l: 0,
+        waves: waves.len(),
+        ae: &[],
+        ps: &[],
+        vanderbilt,
+        r_cut,
+    };
+    let reference = reference_parts(&view, r, occupations, |i| waves[i].as_ref())?;
+    sphere_fraction_ref(ctx, r, reference)
+}
+
+fn sphere_fraction_ref(ctx: &Context, r: &[f64], reference: Reference<'_>) -> Result<f64> {
     let mut scratch = ctx.allocate::<f64>(r.len())?;
     let inner = square_norm(r, reference.chi, reference.inside, &mut scratch)?;
     let full = square_norm(r, reference.chi, r.len(), &mut scratch)?;
@@ -309,4 +374,226 @@ pub fn occupation(
         }
         sum
     }))
+}
+
+/// Minimum eigenvalue of a Hubbard shell's overlap Gram matrix `M = q_raw^dagger S^-1 q_raw`.
+const METRIC_FLOOR: f64 = 1e-10;
+
+/// Eigendecomposition and Löwdin factors of a real symmetric Hubbard shell Gram matrix
+/// `M = q_raw^T S^-1 q_raw` (`(2l+1) x (2l+1)`), together with the exact Fréchet derivative of
+/// `M^{-1/2}`.
+#[derive(Clone, Debug)]
+pub struct RealOrthonormalMetric {
+    pub sqrt: DMatrix<f64>,
+    pub inv_sqrt: DMatrix<f64>,
+    pub eigenvectors: DMatrix<f64>,
+    pub eigenvalues: Vec<f64>,
+}
+
+impl RealOrthonormalMetric {
+    /// Builds `M^{1/2}` and `M^{-1/2}` from the `(2l+1) x (2l+1)` real symmetric Gram matrix `gram`.
+    pub fn from_gram(gram: &DMatrix<f64>) -> Result<Self> {
+        let p = gram.nrows();
+        if p == 0 || gram.ncols() != p || gram.iter().any(|x| !x.is_finite()) {
+            return Err(invalid(
+                "PAW shell: Hubbard Gram matrix must be square and finite",
+            ));
+        }
+        let sym = (gram + gram.transpose()) * 0.5;
+        let (values, vectors) = mandacaru_math::linalg::real_eigen(sym)?;
+        if values.iter().any(|&v| !v.is_finite() || v <= METRIC_FLOOR) {
+            return Err(invalid(format!(
+                "PAW shell: Hubbard orthonormal projector Gram matrix is singular \
+                 (min eigenvalue {:e})",
+                values.first().copied().unwrap_or(0.0)
+            )));
+        }
+        let sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            p,
+            values.iter().map(|v| v.sqrt()),
+        ));
+        let inv_sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            p,
+            values.iter().map(|v| 1.0 / v.sqrt()),
+        ));
+        let sqrt = &vectors * sqrt_diag * vectors.transpose();
+        let inv_sqrt = &vectors * inv_sqrt_diag * vectors.transpose();
+        Ok(Self {
+            sqrt,
+            inv_sqrt,
+            eigenvectors: vectors,
+            eigenvalues: values,
+        })
+    }
+
+    /// Exact self-adjoint Fréchet derivative kernel `K = L_M(B)` such that for any symmetric
+    /// perturbation `dM`, `tr[B d(M^{-1/2})] = -tr[K dM]`:
+    /// `K = U [ (U^T B U)_{ab} / (sqrt(lam_a) sqrt(lam_b) (sqrt(lam_a) + sqrt(lam_b))) ] U^T`.
+    pub fn frechet_inv_sqrt(&self, b: &DMatrix<f64>) -> DMatrix<f64> {
+        let p = self.eigenvalues.len();
+        let u = &self.eigenvectors;
+        let rot = u.transpose() * b * u;
+        let s: Vec<f64> = self.eigenvalues.iter().map(|v| v.sqrt()).collect();
+        let scaled = DMatrix::from_fn(p, p, |a, b_idx| {
+            rot[(a, b_idx)] / (s[a] * s[b_idx] * (s[a] + s[b_idx]))
+        });
+        let k = u * scaled * u.transpose();
+        (&k + k.transpose()) * 0.5
+    }
+}
+
+/// Eigendecomposition and Löwdin factors of a complex Hermitian Hubbard shell Gram matrix
+/// `M = q_raw^dagger S^-1 q_raw` (`(2l+1) x (2l+1)`), together with the exact Fréchet derivative
+/// of `M^{-1/2}`.
+#[derive(Clone, Debug)]
+pub struct OrthonormalMetric {
+    pub sqrt: DMatrix<Complex64>,
+    pub inv_sqrt: DMatrix<Complex64>,
+    pub eigenvectors: DMatrix<Complex64>,
+    pub eigenvalues: Vec<f64>,
+}
+
+impl OrthonormalMetric {
+    /// Builds `M^{1/2}` and `M^{-1/2}` from the `(2l+1) x (2l+1)` Hermitian Gram matrix `gram`.
+    pub fn from_gram(gram: &DMatrix<Complex64>) -> Result<Self> {
+        let p = gram.nrows();
+        if p == 0
+            || gram.ncols() != p
+            || gram.iter().any(|x| !x.re.is_finite() || !x.im.is_finite())
+        {
+            return Err(invalid(
+                "PAW shell: Hubbard Gram matrix must be square and finite",
+            ));
+        }
+        let herm = (gram + gram.adjoint()) * Complex64::new(0.5, 0.0);
+        let (values, vectors) = mandacaru_math::linalg::eigen(herm)?;
+        if values.iter().any(|&v| !v.is_finite() || v <= METRIC_FLOOR) {
+            return Err(invalid(format!(
+                "PAW shell: Hubbard orthonormal projector Gram matrix is singular \
+                 (min eigenvalue {:e})",
+                values.first().copied().unwrap_or(0.0)
+            )));
+        }
+        let sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            p,
+            values.iter().map(|v| Complex64::new(v.sqrt(), 0.0)),
+        ));
+        let inv_sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+            p,
+            values.iter().map(|v| Complex64::new(1.0 / v.sqrt(), 0.0)),
+        ));
+        let sqrt = &vectors * sqrt_diag * vectors.adjoint();
+        let inv_sqrt = &vectors * inv_sqrt_diag * vectors.adjoint();
+        Ok(Self {
+            sqrt,
+            inv_sqrt,
+            eigenvectors: vectors,
+            eigenvalues: values,
+        })
+    }
+
+    /// Exact self-adjoint Fréchet derivative kernel `K = L_M(B)` such that for any Hermitian
+    /// perturbation `dM`, `tr[B d(M^{-1/2})] = -tr[K dM]`:
+    /// `K = U [ (U^dagger B U)_{ab} / (sqrt(lam_a) sqrt(lam_b) (sqrt(lam_a) + sqrt(lam_b))) ] U^dagger`.
+    pub fn frechet_inv_sqrt(&self, b: &DMatrix<Complex64>) -> DMatrix<Complex64> {
+        let p = self.eigenvalues.len();
+        let u = &self.eigenvectors;
+        let rot = u.adjoint() * b * u;
+        let s: Vec<f64> = self.eigenvalues.iter().map(|v| v.sqrt()).collect();
+        let scaled = DMatrix::from_fn(p, p, |a, b_idx| {
+            rot[(a, b_idx)] / (s[a] * s[b_idx] * (s[a] + s[b_idx]))
+        });
+        let k = u * scaled * u.adjoint();
+        (&k + k.adjoint()) * Complex64::new(0.5, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn real_and_complex_frechet_inv_sqrt_match_finite_difference() {
+        let m = DMatrix::from_row_slice(3, 3, &[1.4, 0.25, -0.1, 0.25, 0.9, 0.15, -0.1, 0.15, 1.2]);
+        let dm = DMatrix::from_row_slice(
+            3,
+            3,
+            &[0.12, -0.08, 0.05, -0.08, -0.07, 0.11, 0.05, 0.11, 0.09],
+        );
+        let b = DMatrix::from_row_slice(3, 3, &[0.7, 0.2, -0.3, 0.2, -0.4, 0.5, -0.3, 0.5, 0.8]);
+        let metric = RealOrthonormalMetric::from_gram(&m).unwrap();
+        let prod = &metric.inv_sqrt * &m * &metric.inv_sqrt;
+        assert!((&prod - DMatrix::identity(3, 3)).amax() < 1e-13);
+
+        let k = metric.frechet_inv_sqrt(&b);
+        let analytic = -(&k * &dm).trace();
+        let h = 5e-6;
+        let mp = RealOrthonormalMetric::from_gram(&(&m + &dm * h)).unwrap();
+        let mm = RealOrthonormalMetric::from_gram(&(&m - &dm * h)).unwrap();
+        let fd = ((&b * (&mp.inv_sqrt - &mm.inv_sqrt)) / (2.0 * h)).trace();
+        assert!(
+            (analytic - fd).abs() < 1e-9,
+            "real frechet_inv_sqrt: analytic {analytic:.12e} vs fd {fd:.12e}"
+        );
+
+        let mc = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                Complex64::new(1.4, 0.0),
+                Complex64::new(0.25, 0.12),
+                Complex64::new(-0.1, -0.07),
+                Complex64::new(0.25, -0.12),
+                Complex64::new(0.9, 0.0),
+                Complex64::new(0.15, 0.09),
+                Complex64::new(-0.1, 0.07),
+                Complex64::new(0.15, -0.09),
+                Complex64::new(1.2, 0.0),
+            ],
+        );
+        let dmc = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                Complex64::new(0.12, 0.0),
+                Complex64::new(-0.08, 0.04),
+                Complex64::new(0.05, -0.03),
+                Complex64::new(-0.08, -0.04),
+                Complex64::new(-0.07, 0.0),
+                Complex64::new(0.11, 0.06),
+                Complex64::new(0.05, 0.03),
+                Complex64::new(0.11, -0.06),
+                Complex64::new(0.09, 0.0),
+            ],
+        );
+        let bc = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                Complex64::new(0.7, 0.0),
+                Complex64::new(0.2, -0.15),
+                Complex64::new(-0.3, 0.1),
+                Complex64::new(0.2, 0.15),
+                Complex64::new(-0.4, 0.0),
+                Complex64::new(0.5, -0.2),
+                Complex64::new(-0.3, -0.1),
+                Complex64::new(0.5, 0.2),
+                Complex64::new(0.8, 0.0),
+            ],
+        );
+        let cm = OrthonormalMetric::from_gram(&mc).unwrap();
+        let cprod = &cm.inv_sqrt * &mc * &cm.inv_sqrt;
+        assert!((&cprod - DMatrix::identity(3, 3)).camax() < 1e-13);
+        let ck = cm.frechet_inv_sqrt(&bc);
+        let canalytic = -(&ck * &dmc).trace().re;
+        let cmp = OrthonormalMetric::from_gram(&(&mc + &dmc * Complex64::new(h, 0.0))).unwrap();
+        let cmm = OrthonormalMetric::from_gram(&(&mc - &dmc * Complex64::new(h, 0.0))).unwrap();
+        let cfd = ((&bc * (&cmp.inv_sqrt - &cmm.inv_sqrt)) / Complex64::new(2.0 * h, 0.0))
+            .trace()
+            .re;
+        assert!(
+            (canalytic - cfd).abs() < 1e-9,
+            "complex frechet_inv_sqrt: analytic {canalytic:.12e} vs fd {cfd:.12e}"
+        );
+    }
 }

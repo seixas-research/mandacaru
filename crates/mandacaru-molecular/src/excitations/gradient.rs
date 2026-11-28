@@ -307,13 +307,11 @@ fn check(
     let definition = mandacaru_models::functional(name)?;
     if reference.method == SpinRep::Spinor {
         return match definition.semilocal {
-            Kind::Lda | Kind::Pbe
-                if definition.nonlocal_b.is_none() && definition.screened_exchange.is_none() =>
-            {
+            Kind::Lda | Kind::Pbe | Kind::R2scan if definition.screened_exchange.is_none() => {
                 Ok(Model::Spinor)
             }
             _ => unsupported(
-                "excited-state forces of a spinor reference are implemented for xc='lda' and xc='pbe'",
+                "excited-state forces of a spinor reference are implemented for xc='lda', xc='pbe', xc='pbe+rvv10', xc='r2scan', and xc='r2scan+rvv10'",
             ),
         };
     }

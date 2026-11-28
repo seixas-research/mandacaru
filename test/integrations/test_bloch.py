@@ -606,6 +606,84 @@ class TestThePawLcaoSupercell:
         print(f"H2 chain bond force F_x(H 1): PAW-LCAO {paw[1][0]:+.6f}, HAO {hao[1][0]:+.6f} eV/A")
         assert (paw[1][0] > 0) == (hao[1][0] > 0)
 
+    def test_exact_circuit_device_forces_match_analytic_state_vector(self):
+        """Stage 6c: exact (noiseless) circuit execution on a PAW-LCAO supercell computes
+        analytic crystal forces folded back to the primitive cell, matching state-vector
+        analytic forces to < 1e-6 eV/A and satisfying the translational sum rule."""
+        common = dict(
+            method="vqe",
+            basis="PAW-LCAO",
+            grid_spacing=0.25,
+            mapping="jordan_wigner",
+            kpts=GAMMA2,
+            active_space={"orbitals": 2, "frozen": [0]},
+            optimizer=SLSQP,
+            trace=False,
+            **REAL,
+        )
+        atoms_sv = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
+                         cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
+        atoms_sv.calc = Mandacaru(**common)
+        f_sv = atoms_sv.get_forces()
+
+        atoms_dev = atoms_sv.copy()
+        atoms_dev.calc = Mandacaru(execute_circuits=True, **common)
+        f_dev = atoms_dev.get_forces()
+
+        assert f_dev.shape == (2, 3)
+        assert atoms_dev.calc.result.force_details["density_matrices"] == "measured on the device"
+        assert np.allclose(f_dev, f_sv, atol=1e-6)
+        assert np.abs(f_dev.sum(axis=0)).max() < 1e-3
+
+    def test_finite_shot_device_forces_run_cleanly_on_paw_supercell(self):
+        """Stage 6c: finite-shot PAW-LCAO crystal forces on a (2, 1, 1) supercell run without
+        raising and return finite primitive-cell forces with device force_details."""
+        atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]],
+                      cell=np.diag([2.2, 4.5, 4.5]), pbc=[True, False, False])
+        atoms.calc = Mandacaru(
+            method="adapt-vqe",
+            pool="qubit",
+            max_iterations=1,
+            basis="PAW-LCAO",
+            grid_spacing=0.35,
+            mapping="jordan_wigner",
+            kpts=GAMMA2,
+            shots=512,
+            backend_options={"seed": 7},
+            optimizer={"method": "COBYLA", "maxiter": 4},
+            measurement_budget={"circuit_instances": 5000},
+            parallelization={"threads": 1},
+            trace=False,
+            **REAL,
+        )
+        forces = atoms.get_forces()
+        assert forces.shape == (1, 3)
+        assert np.all(np.isfinite(forces))
+        details = atoms.calc.result.force_details
+        assert details["scheme"] == "analytic"
+        assert details["density_matrices"] == "measured on the device"
+        assert details["gradient_error_ha_per_bohr"] is None or (
+            np.asarray(details["gradient_error_ha_per_bohr"]).shape == (1, 3)
+            and np.all(np.isfinite(details["gradient_error_ha_per_bohr"]))
+        )
+
+    def test_circuit_forces_are_still_refused_for_hao_and_kspace_paw(self):
+        """HAO circuit forces (finite differences need state vectors) and PAW k-space circuit
+        forces (complex Bloch orbitals) remain refused before any work."""
+        hao = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                    cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
+        hao.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4,
+                             execute_circuits=True, trace=False, **REAL)
+        with pytest.raises(NotImplementedError, match="HAO or Gaussian"):
+            hao.get_forces()
+
+        paw_k = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                      cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
+        paw_k.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
+                               execute_circuits=True, crystal_orbitals="k-space", trace=False)
+        with pytest.raises(NotImplementedError, match="real-space"):
+            paw_k.get_forces()
+
 
 def spin_orbit_chain(method="adapt-vqe", size=(1, 1, 1), **options):
     """An HCl chain (bond 1.275 A, period 3.7 A) on the fully relativistic LDA set: Cl 3s 3p and
@@ -687,6 +765,30 @@ class TestTheSpinOrbitPawSupercell:
         atoms.get_potential_energy()
         with pytest.raises(NotImplementedError, match="spin-free density matrices"):
             atoms.calc.finite_size_correction("mpc")
+
+    def test_k_space_spinor_active_space_and_double_factorized_run(self):
+        """Spinor ``crystal_orbitals='k-space'`` supports energy-ordered Kramers-pair active
+        spaces and double-factorized two-body representations."""
+        atoms = spin_orbit_chain(
+            method="vqe",
+            crystal_orbitals="k-space",
+            active_space={"frozen": [0, 1, 2], "orbitals": 2},
+            two_body={"representation": "double-factorized", "truncation": 1e-4},
+            optimizer=SLSQP,
+        )
+        e_df = atoms.get_potential_energy()
+        assert np.isfinite(e_df)
+        assert atoms.calc.result.hamiltonian.spinor
+        assert atoms.calc.problem.num_qubits == 4
+
+        atoms_dense = spin_orbit_chain(
+            method="vqe",
+            crystal_orbitals="k-space",
+            active_space={"frozen": [0, 1, 2], "orbitals": 2},
+            optimizer=SLSQP,
+        )
+        e_dense = atoms_dense.get_potential_energy()
+        assert e_df == pytest.approx(e_dense, abs=1e-4)
 
 
 class TestCrystalSymmetryIntegration:

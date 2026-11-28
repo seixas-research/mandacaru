@@ -70,7 +70,7 @@ _BARE_WRITE = re.compile(
 
 
 def test_the_development_plans_live_in_their_folder():
-    """``TDDFT_PLAN.md``, ``PAW_SAGA.md``, ``VALSQA_PLAN.md`` and the other
+    """``BLOCH_VQE_PLAN.md``, ``PAW_SAGA.md``, ``VALSQA_PLAN.md`` and the other
     plans are in ``dev_plan/``, not in the root, and the folder holds only
     Markdown."""
     folder = os.path.join(REPO, DEV_PLAN_DIR)

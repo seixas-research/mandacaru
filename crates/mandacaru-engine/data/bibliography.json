@@ -901,6 +901,17 @@
   },
   {
     "category": "algorithms",
+    "key": "Czyzyk1994",
+    "entry": "@article{Czyzyk1994,\n  author  = {Czy{\\.z}yk, M. T. and Sawatzky, G. A.},\n  title   = {Local-density functional and on-site correlations: The electronic structure of {La$_2$CuO$_4$} and {LaCuO$_3$}},\n  journal = {Phys. Rev. B},\n  volume  = {49},\n  pages   = {14211--14228},\n  year    = {1994},\n  doi     = {10.1103/PhysRevB.49.14211}\n}",
+    "note": "the around-mean-field (AMF) double counting for DFT+U",
+    "verified": true,
+    "topics": [
+      "dft",
+      "hubbard"
+    ]
+  },
+  {
+    "category": "algorithms",
     "key": "Cococcioni2005",
     "entry": "@article{Cococcioni2005,\n  author  = {Cococcioni, M. and de Gironcoli, S.},\n  title   = {Linear response approach to the calculation of the effective interaction parameters in the {LDA+U} method},\n  journal = {Phys. Rev. B},\n  volume  = {71},\n  pages   = {035105},\n  year    = {2005},\n  doi     = {10.1103/PhysRevB.71.035105}\n}",
     "note": "the linear response determination of Hubbard parameters",

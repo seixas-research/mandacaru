@@ -28,14 +28,12 @@ fn dummy_shell(u: f64) -> Shell {
         l: 0,
         u,
         j: 0.,
-        ratios: Ratios {
-            f4_f2: 0.625,
-            f6_f2: None,
-        },
+        ratios: Ratios::default_for(0).unwrap(),
         projectors: vec![0],
         weights: vec![1.],
         basis: None,
         source: None,
+        sphere_fraction: None,
         seed: Seed::Moment {
             n_electrons: 1.,
             moment: 0.,
@@ -55,6 +53,7 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     // Inactive hubbard (U - J = 0)
     data.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
+        projector: mandacaru_models::hubbard::Projector::Raw,
         shells: vec![dummy_shell(0.)],
     });
     assert!(!data.crystal.hubbard.as_ref().unwrap().is_active());
@@ -65,6 +64,7 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     // 2. Active hubbard (U = 0.1) on semilocal scalar crystal is ACCEPTED
     data.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
+        projector: mandacaru_models::hubbard::Projector::Raw,
         shells: vec![dummy_shell(0.1)],
     });
     assert!(data.crystal.hubbard.as_ref().unwrap().is_active());
@@ -89,6 +89,7 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     let mut hybrid = Data::load("lih_hse06");
     hybrid.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
+        projector: mandacaru_models::hubbard::Projector::Raw,
         shells: vec![dummy_shell(0.1)],
     });
     assert!(hybrid.crystal.hubbard_hook().is_some());
@@ -136,6 +137,7 @@ fn hubbard_provider_and_stress_wiring() {
     let mut data = Data::load("lih");
     data.crystal.hubbard = Some(Spec {
         form: Form::Dudarev,
+        projector: mandacaru_models::hubbard::Projector::Raw,
         shells: vec![dummy_shell(0.2)],
     });
 
@@ -638,4 +640,94 @@ fn e8_6_liechtenstein_spinor_forces_and_stress() {
         [0., 0.],
         r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.6, "form": "liechtenstein", "f4_f2": 0.7}}"#,
     );
+}
+
+#[test]
+fn orthonormal_projector_crystal_forces_and_stress_match_fd() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let opts = SolverOptions {
+        tolerance: 1e-11,
+        density_tolerance: 1e-10,
+        width: 0.01,
+        max_iterations: 300,
+        ..SolverOptions::default()
+    };
+    let lattice = skew_cuh_lattice();
+    let fractional = [[0.15, 0.18, 0.20], [0.51, 0.22, 0.23]];
+    let inv_lat = lattice.try_inverse().unwrap();
+    let hub_spec =
+        r#"{"Cu": {"l": "d", "U": 6.0, "J": 0.0, "form": "dudarev", "projector": "orthonormal"}}"#;
+    let (mut input, datasets) = dim_setup_input(
+        &ctx,
+        "lda-sr",
+        ["Cu", "H"],
+        lattice,
+        fractional,
+        [0., 0.],
+        false,
+        false,
+        None,
+        false,
+        Some(hub_spec),
+    );
+    input.functional = "lda".into();
+    let setup = create_setup(&ctx, input, datasets).unwrap();
+    let crystal = setup.build(&ctx).unwrap();
+    let result = crystal.solve(&opts).unwrap();
+    assert!(result.converged);
+
+    // 1. Analytic crystal forces vs reconverged central FD (< 1e-6 Ha/Bohr).
+    let forces = crystal_forces(&crystal, &result).unwrap();
+    let h_pos = 1e-3;
+    let eval_disp = |disp: f64| -> f64 {
+        let mut moved = fractional;
+        let dfrac = inv_lat * Vector3::new(disp, 0., 0.);
+        for j in 0..3 {
+            moved[0][j] += dfrac[j];
+        }
+        let displaced = setup.with_geometry(&ctx, &lattice, &moved).unwrap();
+        let state = displaced
+            .build(&ctx)
+            .unwrap()
+            .solve_with(&opts, Some(&result), None)
+            .unwrap();
+        assert!(state.converged);
+        state.free_energy
+    };
+    let fd_force = -(eval_disp(h_pos) - eval_disp(-h_pos)) / (2. * h_pos);
+    let force_err = (forces[0][0] - fd_force).abs();
+    assert!(
+        force_err < 1e-6,
+        "orthonormal crystal force[0][0]: analytic {:.8e}, fd {:.8e}, diff {force_err:.2e}",
+        forces[0][0],
+        fd_force
+    );
+
+    // 2. Analytic crystal stress vs reconverged central FD (< 1e-6 Ha).
+    let stress = stress_all_entries(&crystal, &result).unwrap();
+    let h_strain = 5e-4;
+    for (a, b) in [(0, 0), (0, 1)] {
+        let eval_strain = |eps_val: f64| -> f64 {
+            let mut eps = Matrix3::zeros();
+            eps[(a, b)] = eps_val;
+            let strained = setup
+                .with_geometry(&ctx, &((Matrix3::identity() + eps) * lattice), &fractional)
+                .unwrap();
+            let state = strained
+                .build(&ctx)
+                .unwrap()
+                .solve_with(&opts, Some(&result), None)
+                .unwrap();
+            assert!(state.converged);
+            state.free_energy
+        };
+        let fd = (eval_strain(h_strain) - eval_strain(-h_strain)) / (2. * h_strain);
+        let err = (stress.gradient[a][b] - fd).abs();
+        assert!(
+            err < 1e-6,
+            "orthonormal crystal stress dF/d eps_{a}{b}: analytic {:.8e}, fd {:.8e}, diff {err:.2e}",
+            stress.gradient[a][b],
+            fd
+        );
+    }
 }

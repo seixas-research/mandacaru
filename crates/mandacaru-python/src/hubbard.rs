@@ -261,6 +261,17 @@ pub(crate) fn view<'py>(
         item.set_item("energy_ha", energies[index])?;
         item.set_item("trace", traces)?;
         item.set_item("n", array(py, &[crystal.spins, d, d], values)?)?;
+        item.set_item("sphere_fraction", shell.sphere_fraction)?;
+        item.set_item("projector", spec.projector.name())?;
+        if spec.is_active() && spec.projector == mandacaru_models::hubbard::Projector::Raw {
+            if let Some(warning) = mandacaru_paw::shell::low_sphere_fraction_warning(
+                &shell.symbol,
+                shell_letter(shell.l).unwrap_or('?'),
+                shell.sphere_fraction,
+            ) {
+                item.set_item("sphere_fraction_warning", warning)?;
+            }
+        }
         if let Some(source) = &shell.source {
             item.set_item("U_source", source)?;
         }
@@ -497,8 +508,8 @@ impl PyHubbardResponse {
         for g in groups {
             let j_val = match (form, j_ha) {
                 (Form::Dudarev, _) => j_ha.unwrap_or(0.0),
-                (Form::Liechtenstein, Some(jv)) => jv,
-                (Form::Liechtenstein, None) => match j_vec {
+                (Form::Liechtenstein | Form::Amf, Some(jv)) => jv,
+                (Form::Liechtenstein | Form::Amf, None) => match j_vec {
                     Some(jv) => {
                         let vals: Vec<f64> = g.shells.iter().map(|&s| jv[s].max(0.0)).collect();
                         vals.iter().sum::<f64>() / vals.len() as f64
@@ -506,7 +517,7 @@ impl PyHubbardResponse {
                     None => 0.0,
                 },
             };
-            if j_val > g.u.max(0.0) {
+            if form == Form::Dudarev && j_val > g.u.max(0.0) {
                 return Err(PyValueError::new_err(format!(
                     "Hubbard J ({:.4} {}) exceeds extracted U ({:.4} {}) for {:?}",
                     j_val * self.energy_scale,

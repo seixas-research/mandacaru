@@ -215,7 +215,7 @@ class TestEveryRegisteredChoiceIsCitable:
         assert set(_EIGENSOLVER_KEYS) == {"direct", "davidson", "rmm-diis",
                                           "mixed"}
         assert set(_EXXDIV_KEYS) == set(_EXXDIV_TREATMENTS)
-        assert set(_HUBBARD_KEYS) == {"dudarev", "liechtenstein",
+        assert set(_HUBBARD_KEYS) == {"dudarev", "liechtenstein", "amf",
                                       "linear-response"}
 
     def test_every_key_in_every_table_exists(self):
@@ -476,9 +476,10 @@ class TestWhatTheCodeImplementsIsCited:
     def test_the_hubbard_forms_and_their_response_cite_their_papers(self):
         assert "Dudarev1998" in citation_keys(hubbard="dudarev")
         assert "Liechtenstein1995" in citation_keys(hubbard="liechtenstein")
+        assert {"Liechtenstein1995", "Czyzyk1994"} <= set(citation_keys(hubbard="amf"))
         both = citation_keys(hubbard=("dudarev", "linear-response"))
         assert {"Dudarev1998", "Cococcioni2005"} <= set(both)
-        assert not {"Dudarev1998", "Liechtenstein1995"} & set(citation_keys())
+        assert not {"Dudarev1998", "Liechtenstein1995", "Czyzyk1994"} & set(citation_keys())
 
     def test_the_crystal_solver_options_cite_their_algorithms(self):
         assert "Davidson1975" in citation_keys(eigensolver="davidson")

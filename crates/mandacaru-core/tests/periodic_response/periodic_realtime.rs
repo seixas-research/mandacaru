@@ -1108,3 +1108,85 @@ fn the_band_sum_tensor_is_symmetric_on_a_skew_cell() {
     assert!(x[1].abs() > 1e-4 * x[0], "{x:?}");
     assert!((x[1] - y[0]).abs() < 1e-12 * x[0], "{x:?} {y:?}");
 }
+
+#[test]
+fn a_spinor_r2scan_crystal_propagates_and_matches_the_collinear_current() {
+    // SOC-11b: spinor r2SCAN crystal real-time propagation with the noncollinear gauge-invariant
+    // kinetic density (\tilde{\tau}_0, \tilde{T}) and current Fock operator. On LiH (SZ, negligible
+    // SOC) it conserves norm and energy and matches the collinear r2SCAN current.
+    let mut collinear_cell = lih("lda-sr");
+    collinear_cell.functional = "r2scan";
+    let mut spinor_cell = lih("lda-fr");
+    spinor_cell.functional = "r2scan";
+    spinor_cell.spinor = true;
+    let collinear_solved = solve(&collinear_cell);
+    let spinor_solved = solve(&spinor_cell);
+    let mut request = Request::new([1., 0.3, 0.], 0.02, 0.15, 25);
+    request.statics = Some([0.; 3]);
+    let a = propagate(&collinear_solved.sampler(), &request).unwrap();
+    let b = propagate(&spinor_solved.sampler(), &request).unwrap();
+    let (rel, scale) = relative_difference(&a.along, &b.along);
+    eprintln!(
+        "LiH spinor r2SCAN: current rel diff {rel:.2e} of {scale:.4e}, norm {:.2e}, drift {:.2e} (collinear {:.2e})",
+        b.worst_norm_error, b.energy_drift, a.energy_drift
+    );
+    assert!(scale > 1e-5, "the kick moved no current");
+    assert!(
+        b.worst_norm_error < 1e-10,
+        "norm error {:e}",
+        b.worst_norm_error
+    );
+    assert!(b.energy_drift < 0.05, "energy drift {:e}", b.energy_drift);
+    assert!(rel < 1e-3, "spinor vs collinear r2SCAN current: {rel:e}");
+}
+
+#[test]
+fn rvv10_crystal_propagates_and_conserves_norm_energy_and_linearity() {
+    // W2.1-A: crystal rVV10 real-time propagation (pbe+rvv10 and r2scan+rvv10, collinear & spinor).
+    for (functional, dataset, spinor) in [
+        ("pbe+rvv10", "pbe-sr", false),
+        ("r2scan+rvv10", "pbe-sr", false),
+        ("pbe+rvv10", "pbe-fr", true),
+        ("r2scan+rvv10", "pbe-fr", true),
+    ] {
+        let mut cell = lih(dataset);
+        cell.functional = functional;
+        cell.spinor = spinor;
+        let solved = solve(&cell);
+        let sampler = solved.sampler();
+        let mut request = Request::new([1., 0.3, 0.], 0.01, 0.1, 10);
+        request.statics = Some([0.; 3]);
+        let prepared = prepare(&sampler, &request).unwrap();
+        let e_diff = (prepared.ground_energy - solved.state.energy).abs();
+        let run = prepared.propagate(&sampler, &request).unwrap();
+        eprintln!(
+            "LiH {functional} (spinor={spinor}): start diff {e_diff:.2e}, norm {:.2e}, drift {:.2e}",
+            run.worst_norm_error, run.energy_drift
+        );
+        assert!(e_diff < 1e-7, "{functional} spinor={spinor}: {e_diff:e}");
+        assert!(
+            run.worst_norm_error < 1e-11,
+            "{functional} spinor={spinor}: norm {:e}",
+            run.worst_norm_error
+        );
+        assert!(
+            run.energy_drift < 1e-3,
+            "{functional} spinor={spinor}: drift {:e}",
+            run.energy_drift
+        );
+        if functional == "pbe+rvv10" && !spinor {
+            // Weak-kick linearity on pbe+rvv10: j(2 A) / 2 matches j(A).
+            let mut req1 = Request::new([1., 0., 0.], 1e-3, 0.1, 10);
+            req1.statics = Some([0.; 3]);
+            let mut req2 = req1.clone();
+            req2.strength = 2e-3;
+            let r1 = propagate(&sampler, &req1).unwrap();
+            let r2 = propagate(&sampler, &req2).unwrap();
+            let scaled: Vec<f64> = r2.along.iter().map(|v| 0.5 * v).collect();
+            let (lin_err, scale) = relative_difference(&r1.along, &scaled);
+            eprintln!("LiH pbe+rvv10 weak-kick linearity: rel diff {lin_err:.2e} of {scale:.4e}");
+            assert!(scale > 1e-6, "the kick moved no current");
+            assert!(lin_err < 1e-4, "weak-kick linearity error {lin_err:e}");
+        }
+    }
+}

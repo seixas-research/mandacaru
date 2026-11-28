@@ -79,9 +79,13 @@ pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
         let matrices: Vec<SpinMatrices> = (0..l.spins)
             .map(|spin| {
                 let bands = &frozen.state.bands[spin][k];
+                let mut weighted = bands.weighted(l.reference);
+                if let Some(ortho) = &frozen.hubbard_orthonormal {
+                    weighted -= &ortho.dw_metric[spin][k];
+                }
                 SpinMatrices {
                     density: bands.density(),
-                    weighted: bands.weighted(l.reference),
+                    weighted,
                 }
             })
             .collect();
@@ -101,10 +105,16 @@ pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
                     })
                     .collect(),
             );
-            let hubbard = frozen.hubbard.as_ref().map(|o| &o[spin]);
+            let hubbard = match &frozen.hubbard_orthonormal {
+                Some(ortho) => Some(&ortho.operators[spin][k]),
+                None => frozen.hubbard.as_ref().map(|o| &o[spin]),
+            };
             let operator = projector_operator(s, &frozen.fields, hubbard);
             let cd = c.adjoint() * &matrices[spin].density;
-            let z = &operator * &cd - s.augmentation() * c.adjoint() * &matrices[spin].weighted;
+            let mut z = &operator * &cd - s.augmentation() * c.adjoint() * &matrices[spin].weighted;
+            if let Some(ortho) = &frozen.hubbard_orthonormal {
+                z += &ortho.z_metric[spin][k];
+            }
             // `Re tr[dC Z]` with `dC` (m x p) and `Z` (p x m).
             projection.push(dc.iter().map(|dc| 2. * w * trace(dc, &z)).collect());
         }

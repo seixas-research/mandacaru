@@ -192,6 +192,21 @@ pub fn hubbard_operators(c: &Crystal, densities: &[StoredMatrix]) -> Result<Vec<
     }
 }
 
+/// Per-(spin, k) +U operators `O_s(k)` (`[spin][k]`) of the density matrices `densities`;
+/// empty when the crystal has no active +U shells.
+pub fn hubbard_operators_per_k(
+    c: &Crystal,
+    densities: &[StoredMatrix],
+) -> Result<Vec<Vec<Matrix>>> {
+    match &c.hubbard {
+        Some(h) if h.is_active() => {
+            let n = h.occupations(c, densities)?;
+            h.operators_per_k(c, &n)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// The fields of an output density, on the mesh.
 pub struct OutputFields {
     /// `v_ee + v_xc` the basis sees, one block of `n` per spin channel.
@@ -308,6 +323,19 @@ pub fn rediagonalize(
     exchange: &[Matrix],
     hubbard: &[Matrix],
 ) -> Result<Vec<Vec<Bands>>> {
+    let nk = c.points.len();
+    let per_k: Vec<Vec<Matrix>> = hubbard.iter().map(|o| vec![o.clone(); nk]).collect();
+    rediagonalize_per_k(c, fields, options, exchange, &per_k)
+}
+
+/// [`rediagonalize`] with per-(spin, k) +U operators (`[spin][k]`) for `Projector::Orthonormal`.
+pub fn rediagonalize_per_k(
+    c: &Crystal,
+    fields: &OutputFields,
+    options: &Options,
+    exchange: &[Matrix],
+    hubbard: &[Vec<Matrix>],
+) -> Result<Vec<Vec<Bands>>> {
     let n = c.grid.index.points();
     let hybrid = c.screened_exchange()?.is_some();
     if exchange.len() != if hybrid { c.spins * c.points.len() } else { 0 } {
@@ -356,7 +384,7 @@ pub fn rediagonalize(
                     local,
                     fields.moments.as_slice(),
                     kinetic,
-                    hubbard.get(s),
+                    hubbard.get(s).and_then(|per_k| per_k.get(k)),
                     exchange.get(idx),
                 )?;
                 Ok((eps, coefficient))
@@ -413,6 +441,21 @@ impl super::Hubbard for Crystal {
     fn operators(&self, state: &super::State) -> Result<Vec<Matrix>> {
         let densities = densities(self, &state.bands)?;
         hubbard_operators(self, &densities)
+    }
+
+    fn orthonormal(
+        &self,
+        input: &super::State,
+        bands_state: &super::State,
+    ) -> Result<Option<super::OrthonormalHubbard>> {
+        let Some(h) = self.hubbard.as_ref().filter(|h| {
+            h.is_active() && h.projector == mandacaru_models::hubbard::Projector::Orthonormal
+        }) else {
+            return Ok(None);
+        };
+        let densities = densities(self, &input.bands)?;
+        let n = h.occupations(self, &densities)?;
+        Ok(Some(h.orthonormal_gradient_terms(self, &n, bands_state)?))
     }
 }
 

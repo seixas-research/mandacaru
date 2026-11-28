@@ -101,10 +101,11 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
             ));
         };
         let definition = mandacaru_models::functional(name)?;
-        if definition.requires_tau || !definition.semilocal.noncollinear() {
+        if !definition.requires_tau && !definition.semilocal.noncollinear() {
             return unsupported(format!(
-                "spinor real-time propagation supports 'lda', 'pbe', 'pbe+rvv10' and 'hse06' \
-                 (the semilocal ones with or without hubbard_u), not xc='{name}'"
+                "spinor real-time propagation supports 'lda', 'pbe', 'pbe+rvv10', 'r2scan', \
+                 'r2scan+rvv10' and 'hse06' (the semilocal and meta-GGA ones with or without \
+                 hubbard_u), not xc='{name}'"
             ));
         }
     }

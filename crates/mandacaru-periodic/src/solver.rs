@@ -928,29 +928,48 @@ impl Crystal {
                     q.as_slice(),
                     tau.as_ref().map(|t| t.as_slice()),
                 )?;
-                let hub_operators = match hub {
-                    Some(h) if active => Some(h.operators(c, &hub_in)?),
+                let hub_operators_per_k: Option<Vec<Vec<Matrix>>> = match hub {
+                    Some(h) if active => Some(h.operators_per_k(c, &hub_in)?),
                     _ => None,
                 };
-                let effective_operators: Option<Vec<Matrix>> = match (hub_operators, shifts) {
-                    (Some(mut ops), Some(sh)) => {
-                        for (op, s) in ops.iter_mut().zip(sh) {
-                            if op.nrows() == 2 * c.p && s.nrows() == c.p {
-                                for block in 0..2 {
-                                    let mut dst =
-                                        op.view_mut((block * c.p, block * c.p), (c.p, c.p));
-                                    dst += s;
+                let effective_operators: Option<Vec<Vec<Matrix>>> =
+                    match (hub_operators_per_k, shifts) {
+                        (Some(mut ops), Some(sh)) => {
+                            let per_k_shifts = sh.len() == c.spins * nk;
+                            for (s_idx, spin_ops) in ops.iter_mut().enumerate() {
+                                for (k_idx, op) in spin_ops.iter_mut().enumerate() {
+                                    let s = if per_k_shifts {
+                                        &sh[s_idx * nk + k_idx]
+                                    } else {
+                                        &sh[s_idx]
+                                    };
+                                    if op.nrows() == 2 * c.p && s.nrows() == c.p {
+                                        for block in 0..2 {
+                                            let mut dst =
+                                                op.view_mut((block * c.p, block * c.p), (c.p, c.p));
+                                            dst += s;
+                                        }
+                                    } else {
+                                        *op += s;
+                                    }
                                 }
+                            }
+                            Some(ops)
+                        }
+                        (None, Some(sh)) => {
+                            if sh.len() == c.spins * nk {
+                                Some(
+                                    (0..c.spins)
+                                        .map(|s| sh[s * nk..(s + 1) * nk].to_vec())
+                                        .collect(),
+                                )
                             } else {
-                                *op += s;
+                                Some(sh.iter().map(|s| vec![s.clone(); nk]).collect())
                             }
                         }
-                        Some(ops)
-                    }
-                    (None, Some(sh)) => Some(sh.to_vec()),
-                    (Some(ops), None) => Some(ops),
-                    (None, None) => None,
-                };
+                        (Some(ops), None) => Some(ops),
+                        (None, None) => None,
+                    };
                 let mut eigenvalues = vec![];
                 let mut coefficients = vec![];
                 let current_residual = history
@@ -979,7 +998,7 @@ impl Crystal {
                                     &v.as_slice()[s * n..(s + 1) * n]
                                 }
                             }),
-                            hubbard: effective_operators.as_ref().map(|o| &o[s]),
+                            hubbard: effective_operators.as_ref().map(|o| &o[s][k_idx]),
                             exchange: hybrid.map(|_| &exchange_in[idx]),
                         },
                         super::spinor::SpinorDiagOptions {
@@ -1214,7 +1233,16 @@ impl Crystal {
                     let hubbard = match hub {
                         Some(h) => {
                             let (n, operators) = match (hub_out, effective_operators) {
-                                (Some(n), Some(o)) => (n, o),
+                                (Some(n), Some(o)) => {
+                                    let ops = if h.projector
+                                        == mandacaru_models::hubbard::Projector::Raw
+                                    {
+                                        o.into_iter().map(|mut v| v.remove(0)).collect()
+                                    } else {
+                                        h.operators(c, &n)?
+                                    };
+                                    (n, ops)
+                                }
                                 _ => {
                                     let n = h.occupations(c, &matrices)?;
                                     let o = h.operators(c, &n)?;
@@ -1325,20 +1353,40 @@ impl Crystal {
             let _projector_work = ctx.reserve(product(&[c.p, c.p, 16, 12])?)?;
             let _matrix_work = ctx.reserve(product(&[m, m, 16, 16])?)?;
 
-            let base_operators = ground_state.hubbard.as_ref().map(|h| &h.operators);
+            let base_per_k: Option<Vec<Vec<Matrix>>> = if hub.is_active() {
+                ground_state
+                    .hubbard
+                    .as_ref()
+                    .map(|h| hub.operators_per_k(c, &h.occupations))
+                    .transpose()?
+            } else {
+                None
+            };
+            let per_k_shifts = shifts.is_some_and(|sh| sh.len() == c.spins * nk);
             let mut eigenvalues = Vec::with_capacity(c.spins * nk);
             let mut coefficients = Vec::with_capacity(c.spins * nk);
 
             for s in 0..c.spins {
-                let mut op = base_operators.and_then(|ops| ops.get(s)).cloned();
-                if let Some(sh) = shifts.and_then(|s_ops| s_ops.get(s)) {
-                    if let Some(existing) = &mut op {
-                        *existing += sh;
-                    } else {
-                        op = Some(sh.clone());
+                for (k_idx, data) in c.points.iter().enumerate() {
+                    let mut op = base_per_k
+                        .as_ref()
+                        .and_then(|ops| ops.get(s))
+                        .and_then(|per_k| per_k.get(k_idx))
+                        .cloned();
+                    let shift = shifts.and_then(|s_ops| {
+                        if per_k_shifts {
+                            s_ops.get(s * nk + k_idx)
+                        } else {
+                            s_ops.get(s)
+                        }
+                    });
+                    if let Some(sh) = shift {
+                        if let Some(existing) = &mut op {
+                            *existing += sh;
+                        } else {
+                            op = Some(sh.clone());
+                        }
                     }
-                }
-                for data in &c.points {
                     let (eps, coeff, _) = diagonalize_with_exchange(
                         c,
                         data,

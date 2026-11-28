@@ -34,7 +34,7 @@ use nalgebra::DMatrix;
 
 mod densities;
 mod frame;
-mod grid;
+pub(crate) mod grid;
 mod spinor_hartree_fock;
 mod terms;
 
@@ -478,7 +478,7 @@ impl MolecularIntegrals {
 
 impl MolecularIntegrals {
     /// The occupied orbitals on the grid, from the stored samples (`occupied.len() x n`).
-    fn on_grid(&self, occupied: &[Occupied]) -> Result<Buffer<f64>> {
+    pub(crate) fn on_grid(&self, occupied: &[Occupied]) -> Result<Buffer<f64>> {
         let (ctx, n, m) = (&self.context, self.grid.index.points(), self.m());
         let mut psi = ctx.allocate::<f64>(product(&[occupied.len().max(1), n])?)?;
         psi.as_mut_slice().fill(0.);

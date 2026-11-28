@@ -225,11 +225,32 @@ fn integrals_follow_u_j_and_the_ratios_and_j_comes_back() {
 }
 
 #[test]
+fn s_and_p_shell_slater_integrals_and_weights() {
+    let s = build(0, Basis::Complex);
+    assert_eq!(s.orders(), &[0]);
+    assert_eq!(s.j_weights().unwrap(), vec![0.0]);
+    let rs = Ratios::default_for(0).unwrap();
+    assert_eq!(s.integrals(4.0, 0.0, &rs).unwrap(), vec![4.0]);
+    assert_eq!(s.exchange_j(&[4.0]).unwrap(), 0.0);
+
+    let p = build(1, Basis::Complex);
+    assert_eq!(p.orders(), &[0, 2]);
+    let w = p.j_weights().unwrap();
+    assert!((w[0]).abs() < 1e-14 && (w[1] - 0.2).abs() < 1e-14, "{w:?}");
+    let rp = Ratios::default_for(1).unwrap();
+    let ints = p.integrals(4.0, 0.8, &rp).unwrap();
+    assert!((ints[0] - 4.0).abs() < 1e-14 && (ints[1] - 4.0).abs() < 1e-14);
+    assert!((p.exchange_j(&[4.0, 5.0]).unwrap() - 1.0).abs() < 1e-14);
+    assert!(Ratios::new(1, Some(0.5), None).is_err());
+    assert!(Ratios::new(0, None, Some(0.5)).is_err());
+}
+
+#[test]
 fn unsupported_input_raises() {
     let ctx = context();
-    for l in [0usize, 1, 4] {
+    for l in [4usize, 5] {
         let m = message(Coupling::new(&ctx, l, Basis::Complex).unwrap_err());
-        assert!(m.contains("d or f"), "{m}");
+        assert!(m.contains("s, p, d, or f"), "{m}");
         assert!(Ratios::default_for(l).is_err() && real_coefficients(l).is_err());
     }
     let d = build(2, Basis::Complex);

@@ -303,6 +303,7 @@ impl Context {
             .get_or_init(|| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(self.layout.workers())
+                    .stack_size(8 * 1024 * 1024)
                     .thread_name(|i| format!("mandacaru-worker-{i}"))
                     .build()
                     .ok()

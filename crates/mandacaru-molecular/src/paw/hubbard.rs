@@ -41,7 +41,8 @@ pub fn build(
         ));
     }
     let mut shells = Vec::new();
-    let form = request.entries[0].form;
+    let form = request.form();
+    let projector = request.projector();
 
     for (a, &s) in atoms.iter().enumerate() {
         let z = geometry.numbers()[a];
@@ -84,8 +85,10 @@ pub fn build(
                 j: entry.j,
                 ratios: entry.ratios,
                 weights: weights.clone(),
+                sphere_fraction: sp.channels[ch_idx].sphere_fraction,
                 q: q_ao.clone(),
                 q_ao,
+                metric: None,
             });
         }
     }
@@ -101,5 +104,9 @@ pub fn build(
         )));
     }
 
-    Ok(MolecularHubbard { form, shells })
+    Ok(MolecularHubbard {
+        form,
+        projector,
+        shells,
+    })
 }

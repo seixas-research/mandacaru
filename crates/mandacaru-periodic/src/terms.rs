@@ -405,10 +405,10 @@ impl<'a> EnergyTerm<SpinorPoint<'a>> for KineticTerm {
                 }
                 Ok(())
             }
-            (true, None) => Err(invalid(
-                "a spinor meta-GGA Hamiltonian needs its kinetic potential",
-            )),
-            (false, _) => Ok(()),
+            // `None` on a meta-GGA crystal skips the kinetic operator here so the real-time
+            // builder can assemble `tau` and `F^j` together from shared Bloch gradients
+            // (`spinor::diagonalize` still guards against dropping the kinetic potential).
+            (true, None) | (false, _) => Ok(()),
         }
     }
 }

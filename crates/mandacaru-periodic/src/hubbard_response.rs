@@ -108,7 +108,9 @@ fn spin_shift_matrix(
     ]
 }
 
-/// Assembles `c.spins` PAW projector shift operators (`p x p` scalar, `2p x 2p` spinor).
+/// Assembles PAW projector shift operators (`p x p` scalar, `2p x 2p` spinor).
+/// For `Projector::Raw`, returns `c.spins` k-independent matrices; for `Projector::Orthonormal`,
+/// returns `c.spins * nk` per-k matrices (`spin * nk + k`) with `W (alpha M(k)^{-1}) W^T`.
 fn shift_operators(
     c: &Crystal,
     spec: &Spec,
@@ -117,6 +119,78 @@ fn shift_operators(
 ) -> Result<Vec<Matrix>> {
     let p = c.p;
     let channels = response_channels(c);
+    if spec.projector == mandacaru_models::hubbard::Projector::Orthonormal {
+        let nk = c.points.len();
+        if c.spinor {
+            let mut per_k = Vec::with_capacity(nk);
+            for point in &c.points {
+                let mut op = Matrix::zeros(2 * p, 2 * p);
+                for (shell_idx, shell) in spec.shells.iter().enumerate() {
+                    let v = spin_shift_matrix(channels, shifts, shell_idx, axes[shell_idx]);
+                    if v.iter().all(|z| z.norm() == 0.) {
+                        continue;
+                    }
+                    let metric = Spec::shell_metric(shell, point)?;
+                    let m_inv = &metric.inv_sqrt * &metric.inv_sqrt;
+                    let (p_shell, w) = (shell.size(), shell.weights.len());
+                    for a in 0..p_shell {
+                        for b in 0..p_shell {
+                            let mij = m_inv[(a, b)];
+                            for i in 0..w {
+                                for j in 0..w {
+                                    let pi = shell.projectors[a * w + i];
+                                    let pj = shell.projectors[b * w + j];
+                                    let weight = shell.weights[i] * shell.weights[j];
+                                    for s in 0..2 {
+                                        for t in 0..2 {
+                                            op[(s * p + pi, t * p + pj)] +=
+                                                v[s * 2 + t] * mij * weight;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                per_k.push(op);
+            }
+            return Ok(per_k);
+        }
+        let mut operators = Vec::with_capacity(c.spins * nk);
+        for spin in 0..c.spins {
+            for point in &c.points {
+                let mut op = Matrix::zeros(p, p);
+                for (shell_idx, shell) in spec.shells.iter().enumerate() {
+                    let alpha = if channels == 1 {
+                        shifts[shell_idx]
+                    } else {
+                        shifts[shell_idx * channels + spin]
+                    };
+                    if alpha == 0.0 {
+                        continue;
+                    }
+                    let metric = Spec::shell_metric(shell, point)?;
+                    let m_inv = &metric.inv_sqrt * &metric.inv_sqrt;
+                    let (p_shell, w) = (shell.size(), shell.weights.len());
+                    for a in 0..p_shell {
+                        for b in 0..p_shell {
+                            let val = m_inv[(a, b)] * alpha;
+                            for i in 0..w {
+                                for j in 0..w {
+                                    let pi = shell.projectors[a * w + i];
+                                    let pj = shell.projectors[b * w + j];
+                                    let weight = shell.weights[i] * shell.weights[j];
+                                    op[(pi, pj)] += val * weight;
+                                }
+                            }
+                        }
+                    }
+                }
+                operators.push(op);
+            }
+        }
+        return Ok(operators);
+    }
     if c.spinor {
         let mut op = Matrix::zeros(2 * p, 2 * p);
         for (shell_idx, shell) in spec.shells.iter().enumerate() {
@@ -371,8 +445,8 @@ impl ResponseResult {
             .map(|g| {
                 let j_val = match (form, j_override) {
                     (Form::Dudarev, _) => j_override.unwrap_or(0.0),
-                    (Form::Liechtenstein, Some(jv)) => jv,
-                    (Form::Liechtenstein, None) => match j_vec {
+                    (Form::Liechtenstein | Form::Amf, Some(jv)) => jv,
+                    (Form::Liechtenstein | Form::Amf, None) => match j_vec {
                         Some(jv) => {
                             let vals: Vec<f64> = g.shells.iter().map(|&s| jv[s].max(0.0)).collect();
                             vals.iter().sum::<f64>() / vals.len() as f64
@@ -380,7 +454,7 @@ impl ResponseResult {
                         None => 0.0,
                     },
                 };
-                if j_val > g.u.max(0.0) {
+                if form == Form::Dudarev && j_val > g.u.max(0.0) {
                     return Err(invalid(format!(
                         "Hubbard J ({j_val:.4} Ha) exceeds extracted U ({:.4} Ha) for {:?}",
                         g.u, g.key
@@ -414,77 +488,47 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
             let coeff = result.coefficients[k].matrix(&crystal.context)?;
             let mut shell_matrices = Vec::with_capacity(shells * channels);
             for (shell_idx, shell) in hub.shells.iter().enumerate() {
-                let w = &shell.weights;
-                let proj = &shell.projectors;
-                let cols = Matrix::from_fn(crystal.m, proj.len(), |a, b| {
-                    crystal.points[k].projections[(a, proj[b])]
-                });
-                let p_shell = shell.size();
+                let q_raw = Spec::shell_q_raw(shell, &crystal.points[k].projections);
+                let q_eff = if hub.projector == mandacaru_models::hubbard::Projector::Orthonormal {
+                    let metric = Spec::shell_metric(shell, &crystal.points[k])?;
+                    &q_raw * &metric.inv_sqrt
+                } else {
+                    q_raw
+                };
                 if crystal.spinor && channels == 2 {
-                    let u_mat = coeff.rows(0, crystal.m).adjoint() * &cols;
-                    let d_mat = coeff.rows(crystal.m, crystal.m).adjoint() * &cols;
+                    let u_mat = coeff.rows(0, crystal.m).adjoint() * &q_eff;
+                    let d_mat = coeff.rows(crystal.m, crystal.m).adjoint() * &q_eff;
+                    let uu = &u_mat * u_mat.adjoint();
+                    let dd = &d_mat * d_mat.adjoint();
+                    let ud = &u_mat * d_mat.adjoint();
+                    let du = &d_mat * u_mat.adjoint();
                     let [mx, my, mz] = axes[shell_idx];
                     for ch in 0..2 {
                         let sign = if ch == 0 { 1.0 } else { -1.0 };
-                        let mut m_shell = vec![C64::new(0., 0.); m * m];
                         let p00 = C64::new(0.5 * (1.0 + sign * mz), 0.0);
                         let p11 = C64::new(0.5 * (1.0 - sign * mz), 0.0);
                         let p01 = C64::new(0.5 * sign * mx, -0.5 * sign * my);
                         let p10 = C64::new(0.5 * sign * mx, 0.5 * sign * my);
-                        for n_idx in 0..m {
-                            for m_idx in 0..m {
-                                let mut sum = C64::new(0., 0.);
-                                for alpha in 0..p_shell {
-                                    let (mut u_n, mut u_m, mut d_n, mut d_m) = (
-                                        C64::default(),
-                                        C64::default(),
-                                        C64::default(),
-                                        C64::default(),
-                                    );
-                                    for i in 0..w.len() {
-                                        let idx = alpha * w.len() + i;
-                                        u_n += u_mat[(n_idx, idx)] * w[i];
-                                        u_m += u_mat[(m_idx, idx)] * w[i];
-                                        d_n += d_mat[(n_idx, idx)] * w[i];
-                                        d_m += d_mat[(m_idx, idx)] * w[i];
-                                    }
-                                    sum += u_n * p00 * u_m.conj()
-                                        + u_n * p01 * d_m.conj()
-                                        + d_n * p10 * u_m.conj()
-                                        + d_n * p11 * d_m.conj();
-                                }
-                                m_shell[n_idx * m + m_idx] = sum;
-                            }
-                        }
+                        let mat = &uu * p00 + &ud * p01 + &du * p10 + &dd * p11;
+                        let mat_ref = &mat;
+                        let m_shell: Vec<C64> = (0..m)
+                            .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(n_idx, m_idx)]))
+                            .collect();
                         shell_matrices.push(m_shell);
                     }
                 } else {
-                    let mut m_shell = vec![C64::new(0., 0.); m * m];
-                    let blocks_a = if crystal.spinor {
-                        vec![
-                            coeff.rows(0, crystal.m).adjoint() * &cols,
-                            coeff.rows(crystal.m, crystal.m).adjoint() * &cols,
-                        ]
+                    let mat = if crystal.spinor {
+                        let u_mat = coeff.rows(0, crystal.m).adjoint() * &q_eff;
+                        let d_mat = coeff.rows(crystal.m, crystal.m).adjoint() * &q_eff;
+                        &u_mat * u_mat.adjoint() + &d_mat * d_mat.adjoint()
                     } else {
-                        vec![coeff.adjoint() * cols]
+                        let a_mat = coeff.adjoint() * &q_eff;
+                        &a_mat * a_mat.adjoint()
                     };
-                    for n_idx in 0..m {
-                        for m_idx in 0..m {
-                            let mut sum = C64::new(0., 0.);
-                            for alpha in 0..p_shell {
-                                for a_mat in &blocks_a {
-                                    let mut v_n = C64::new(0., 0.);
-                                    let mut v_m = C64::new(0., 0.);
-                                    for i in 0..w.len() {
-                                        v_n += a_mat[(n_idx, alpha * w.len() + i)] * w[i];
-                                        v_m += a_mat[(m_idx, alpha * w.len() + i)] * w[i];
-                                    }
-                                    sum += v_n.conj() * v_m;
-                                }
-                            }
-                            m_shell[n_idx * m + m_idx] = sum;
-                        }
-                    }
+                    let mat_ref = &mat;
+                    let m_shell: Vec<C64> = (0..m)
+                        .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(m_idx, n_idx)]))
+                        .collect();
                     shell_matrices.push(m_shell);
                 }
             }
@@ -543,29 +587,20 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
 
                 let mut shell_matrices = Vec::with_capacity(shells);
                 for shell in &hub.shells {
-                    let w = &shell.weights;
-                    let proj = &shell.projectors;
-                    let cols = Matrix::from_fn(m, proj.len(), |a, b| {
-                        crystal.points[k].projections[(a, proj[b])]
-                    });
-                    let a_mat = coeff.adjoint() * cols;
-                    let p_shell = shell.size();
-                    let mut m_shell = vec![C64::new(0., 0.); m * m];
-                    for n_idx in 0..m {
-                        for m_idx in 0..m {
-                            let mut sum = C64::new(0., 0.);
-                            for alpha in 0..p_shell {
-                                let mut v_n = C64::new(0., 0.);
-                                let mut v_m = C64::new(0., 0.);
-                                for i in 0..w.len() {
-                                    v_n += a_mat[(n_idx, alpha * w.len() + i)] * w[i];
-                                    v_m += a_mat[(m_idx, alpha * w.len() + i)] * w[i];
-                                }
-                                sum += v_n.conj() * v_m;
-                            }
-                            m_shell[n_idx * m + m_idx] = sum;
-                        }
-                    }
+                    let q_raw = Spec::shell_q_raw(shell, &crystal.points[k].projections);
+                    let q_eff =
+                        if hub.projector == mandacaru_models::hubbard::Projector::Orthonormal {
+                            let metric = Spec::shell_metric(shell, &crystal.points[k])?;
+                            &q_raw * &metric.inv_sqrt
+                        } else {
+                            q_raw
+                        };
+                    let a_mat = coeff.adjoint() * &q_eff;
+                    let mat = &a_mat * a_mat.adjoint();
+                    let mat_ref = &mat;
+                    let m_shell: Vec<C64> = (0..m)
+                        .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(m_idx, n_idx)]))
+                        .collect();
                     shell_matrices.push(m_shell);
                 }
 

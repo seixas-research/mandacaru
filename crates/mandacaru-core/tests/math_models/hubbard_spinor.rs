@@ -551,13 +551,22 @@ fn liechtenstein_potential_matches_complex_hermitian_finite_difference() {
 fn liechtenstein_refusals_inert_and_memory_budget() {
     let ctx = context();
     let mut rng = Lcg(89);
-    // p shell (l = 1) rejected with 0 bytes retained.
+    // p shell (l = 1) is accepted by spinor Liechtenstein (U8-b) and returns a finite energy.
     let lay_p = layout(1, false);
     let (n_p, _, _) = random_state(lay_p.size(), &mut rng);
     let o_p = Occupation::new(&ctx, lay_p, &flat(&n_p)).unwrap();
+    let eval_p = spinor::evaluate(&ctx, &hub_liech(3.0, 0.5), &o_p).unwrap();
+    assert!(eval_p.energy.is_finite());
+
+    // Wrong form passed to evaluate_liechtenstein_with_ratios is rejected with 0 bytes retained.
     let used = ctx.memory_used();
     assert!(matches!(
-        spinor::evaluate(&ctx, &hub_liech(3.0, 0.5), &o_p),
+        spinor::evaluate_liechtenstein_with_ratios(
+            &ctx,
+            &Hubbard::new(3.0, 0.5).unwrap(),
+            &Ratios::default_for(1).unwrap(),
+            &o_p
+        ),
         Err(Error::Invalid(_))
     ));
     assert_eq!(ctx.memory_used(), used);
@@ -584,4 +593,173 @@ fn liechtenstein_refusals_inert_and_memory_budget() {
         Err(Error::Budget { .. })
     ));
     assert_eq!(small.memory_used(), used_small);
+}
+
+#[test]
+fn amf_spinor_uniform_shell_vanishes_collinear_parity_and_kernel_linearity_symmetry() {
+    let ctx = context();
+    let mut rng = Lcg(1337);
+    let spdf_cases = [
+        (0, false, 4.2, 0.0),
+        (0, true, 4.2, 0.0),
+        (1, false, 5.1, 0.9),
+        (1, true, 5.1, 0.9),
+        (2, false, 6.0, 1.0),
+        (2, true, 6.0, 1.0),
+        (3, false, 7.0, 0.8),
+        (3, true, 7.0, 0.8),
+    ];
+
+    for (l, real, u, j) in spdf_cases {
+        let lay = layout(l, real);
+        let p = lay.width();
+        let d = lay.size();
+        let hb = Hubbard::with_form(u, j, Form::Amf).unwrap();
+        let ratios = Ratios::default_for(l).unwrap();
+        let basis = if real { Basis::Real } else { Basis::Complex };
+
+        // 1. Uniform noncollinear shell: n = (n0 I_2 + m . sigma) x I_p vanishes identically.
+        for (n0, mx, my, mz) in [(0.45, 0.0, 0.0, 0.0), (0.52, 0.14, -0.09, 0.21)] {
+            let mut n_unif = DMatrix::zeros(d, d);
+            for a in 0..p {
+                n_unif[(a, a)] = C64::new(n0 + mz, 0.0);
+                n_unif[(p + a, p + a)] = C64::new(n0 - mz, 0.0);
+                n_unif[(a, p + a)] = C64::new(mx, -my);
+                n_unif[(p + a, a)] = C64::new(mx, my);
+            }
+            let e_unif = eval(&hb, lay, &n_unif);
+            assert!(
+                e_unif.energy.abs() < 1e-14,
+                "l={l} real={real} uniform E_U^AMF = {:e}",
+                e_unif.energy
+            );
+            assert!(
+                e_unif.per_u_eff.abs() < 1e-14,
+                "l={l} real={real} uniform per_u_eff = {:e}",
+                e_unif.per_u_eff
+            );
+            let max_v = max_abs(&potential(&e_unif));
+            assert!(
+                max_v < 1e-14,
+                "l={l} real={real} uniform max |V^AMF| = {max_v:e}"
+            );
+        }
+
+        // 2. Exact collinear-spinor embedding parity (< 1e-14) for E, V, and kernel.
+        let (up, _, _) = random_state(p, &mut rng);
+        let (dn, _, _) = random_state(p, &mut rng);
+        let mut n_col = DMatrix::zeros(d, d);
+        n_col.view_mut((0, 0), (p, p)).copy_from(&up);
+        n_col.view_mut((p, p), (p, p)).copy_from(&dn);
+        let e_sp = eval(&hb, lay, &n_col);
+        let (fu, fd) = (flat(&up), flat(&dn));
+        let e_co = hubbard_liechtenstein::evaluate_with_form_and_ratios(
+            &ctx,
+            &hb,
+            l,
+            &ratios,
+            basis,
+            Spin::Unrestricted,
+            &[fu.as_slice(), fd.as_slice()],
+        )
+        .unwrap();
+        assert!(
+            (e_sp.energy - e_co.energy).abs() < 1e-14 * e_co.energy.abs().max(1.0),
+            "l={l} real={real} energy parity diff = {:e}",
+            (e_sp.energy - e_co.energy).abs()
+        );
+        assert!(
+            (e_sp.double_counting - e_co.double_counting).abs()
+                < 1e-14 * e_co.double_counting.abs().max(1.0),
+            "l={l} real={real} dc parity diff"
+        );
+        assert!(
+            (e_sp.per_u_eff - e_co.per_u_eff).abs() < 1e-14,
+            "l={l} real={real} per_u_eff parity diff"
+        );
+        let v_sp = potential(&e_sp);
+        for (s, blk) in e_co.potentials.iter().enumerate() {
+            for a in 0..p {
+                for b in 0..p {
+                    assert!(
+                        (v_sp[(s * p + a, s * p + b)] - blk.as_slice()[a * p + b]).norm() < 1e-14,
+                        "l={l} real={real} V parity mismatch"
+                    );
+                }
+            }
+        }
+        for a in 0..p {
+            for b in 0..p {
+                assert_eq!(v_sp[(a, p + b)], C64::default());
+                assert_eq!(v_sp[(p + a, b)], C64::default());
+            }
+        }
+
+        // Kernel collinear-spinor parity
+        let k_sp = spinor::spinor_linear(&ctx, &hb, &ratios, &occ(lay, &n_col)).unwrap();
+        let k_co = hubbard_liechtenstein::linear(
+            &ctx,
+            &hb,
+            l,
+            &ratios,
+            basis,
+            Spin::Unrestricted,
+            &[fu.as_slice(), fd.as_slice()],
+        )
+        .unwrap();
+        for (s, blk) in k_co.iter().enumerate() {
+            for a in 0..p {
+                for b in 0..p {
+                    let sp_val = k_sp.as_slice()[(s * p + a) * d + (s * p + b)];
+                    assert!(
+                        (sp_val - blk.as_slice()[a * p + b]).norm() < 1e-14,
+                        "l={l} real={real} kernel parity mismatch"
+                    );
+                }
+            }
+        }
+
+        // 3. Spinor kernel linearity & symmetry (at both m = 0 and noncollinear m != 0).
+        let (n_nc, _, _) = random_state(d, &mut rng);
+        let n_m0 = DMatrix::identity(d, d) * C64::new(0.4, 0.0);
+        let (d1, _, _) = random_state(d, &mut rng);
+        let (d2, _, _) = random_state(d, &mut rng);
+        let k1 = spinor::spinor_linear(&ctx, &hb, &ratios, &occ(lay, &d1)).unwrap();
+        let k2 = spinor::spinor_linear(&ctx, &hb, &ratios, &occ(lay, &d2)).unwrap();
+        for n_ref in [&n_m0, &n_nc] {
+            let v0 = potential(&eval(&hb, lay, n_ref));
+            let vp = potential(&eval(&hb, lay, &(n_ref + &d1)));
+            let kv = DMatrix::from_fn(d, d, |r, c| k1.as_slice()[r * d + c]);
+            let diff = max_abs(&((vp - v0) - kv));
+            assert!(
+                diff < 1e-14 * d as f64,
+                "l={l} real={real} spinor kernel linearity diff = {diff:e}"
+            );
+        }
+        let mut lhs = 0.0;
+        let mut rhs = 0.0;
+        let mut scale = 1.0_f64;
+        for a in 0..d {
+            for b in 0..d {
+                let t1 = d1[(a, b)] * k2.as_slice()[b * d + a];
+                let t2 = d2[(a, b)] * k1.as_slice()[b * d + a];
+                lhs += t1.re;
+                rhs += t2.re;
+                scale += t1.norm() + t2.norm();
+            }
+        }
+        assert!(
+            (lhs - rhs).abs() < 1e-14 * scale,
+            "l={l} real={real} spinor kernel symmetry diff = {:e} (rel = {:e})",
+            (lhs - rhs).abs(),
+            (lhs - rhs).abs() / scale
+        );
+
+        // 4. SU(2) spin rotation and SO(3) x SU(2) covariance for AMF.
+        let w = spin_rotation(p, &mut rng);
+        let base = eval(&hb, lay, &n_nc);
+        let rot = eval(&hb, lay, &(&w * &n_nc * w.adjoint()));
+        assert!((rot.energy - base.energy).abs() < 1e-12);
+        assert!(max_abs(&(potential(&rot) - &w * potential(&base) * w.adjoint())) < 1e-12);
+    }
 }

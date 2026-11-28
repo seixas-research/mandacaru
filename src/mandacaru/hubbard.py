@@ -10,11 +10,18 @@ object of the crystal snapshot that Rust writes.
 
 from __future__ import annotations
 
-import json
+import json, warnings
 
 import numpy as np
 
 from . import _native
+
+
+def warn_shells(result):
+    """Emit deduplicated RuntimeWarnings for active Hubbard shells with sphere_fraction < 0.70."""
+    for note in dict.fromkeys(s["sphere_fraction_warning"] for s in (result._raw.get("hubbard") or ()) if s.get("sphere_fraction_warning")):
+        warnings.warn(note, RuntimeWarning, stacklevel=3)
+    return result
 
 
 def _plain(value):
@@ -94,7 +101,7 @@ def check_atoms(spec, context, atoms, paw, xc):
     Loads the dataset of each distinct element (cached, and read again by the calculation) from
     the set of the functional ``xc`` unless the basis names a folder, and
     hands its file and reference occupations to Rust, which accepts spin-orbit datasets for both
-    ``dudarev`` and ``liechtenstein`` on crystals and refuses an
+    ``dudarev``, ``liechtenstein``, and ``amf`` on crystals and refuses an
     element the option names that ``atoms`` lacks, a dataset without the shell and a shell
     with no occupied reference wave. What needs the assembled crystal (a symmetry table the
     shells cannot be completed over) is refused at the first calculation, before any SCF.
@@ -112,12 +119,8 @@ def check_atoms(spec, context, atoms, paw, xc):
     symbols = sorted(set(atoms.get_chemical_symbols()))
     datasets = [load(symbol, folder) for symbol in symbols]
     _native.hubbard_check_atoms(
-        context,
-        spec,
-        any(getattr(dataset, "has_spin_orbit", False) for dataset in datasets),
-        symbols,
-        [str(getattr(dataset, "source", "")) for dataset in datasets],
-        [_channels(dataset) for dataset in datasets],
+        context, spec, any(getattr(d, "has_spin_orbit", False) for d in datasets),
+        symbols, [str(getattr(d, "source", "")) for d in datasets], [_channels(d) for d in datasets],
     )
 
 

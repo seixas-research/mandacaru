@@ -641,6 +641,38 @@ pub fn metric_gradient(
     )
 }
 
+/// The model- and geometry-dependent crystal data prepared once for repeated fixed-density
+/// gradients on the same PAW-LCAO supercell (such as the RDM-orbit Jacobian of a device force).
+pub struct PreparedSupercell {
+    crystal: Crystal,
+    cells: Vec<[usize; 3]>,
+    kpoints: Vec<[f64; 3]>,
+    harmonics: DMatrix<C64>,
+    onsite: DMatrix<C64>,
+    mesh: [usize; 3],
+    spinor: bool,
+}
+
+impl PreparedSupercell {
+    pub(crate) fn new(integrals: &MolecularIntegrals) -> Result<Self> {
+        let source = integrals.paw_supercell.as_ref().ok_or_else(|| {
+            invalid("the supercell's fixed-density gradient needs the PAW-LCAO supercell source")
+        })?;
+        let (setup, mesh) = (source.setup.as_ref(), source.mesh);
+        let (crystal, cells, kpoints, harmonics) = mesh_crystal(&integrals.context, setup, mesh)?;
+        let onsite = hartree_fock_onsite(&crystal)?;
+        Ok(Self {
+            crystal,
+            cells,
+            kpoints,
+            harmonics,
+            onsite,
+            mesh,
+            spinor: setup.spinor,
+        })
+    }
+}
+
 /// The explicit derivative of the PAW-LCAO supercell Hamiltonian's energy of fixed raw-AO
 /// densities (`d/dR [tr(P h) - tr(W S) + E2 + E_ions]`, the seam of
 /// [`MolecularIntegrals::fixed_density_gradient`] for [`HamiltonianKind::PawSupercell`]):
@@ -655,7 +687,16 @@ pub(crate) fn fixed_density_gradient(
     integrals: &MolecularIntegrals,
     densities: &crate::variational_gradient::FixedDensities,
 ) -> Result<crate::forces::Gradient> {
-    fixed_with(integrals, densities, None)
+    let prepared = PreparedSupercell::new(integrals)?;
+    fixed_with(integrals, &prepared, densities, None)
+}
+
+pub(crate) fn fixed_density_gradient_prepared(
+    integrals: &MolecularIntegrals,
+    prepared: &PreparedSupercell,
+    densities: &crate::variational_gradient::FixedDensities,
+) -> Result<crate::forces::Gradient> {
+    fixed_with(integrals, prepared, densities, None)
 }
 
 /// [`fixed_density_gradient`] of a spin-orbit supercell's relaxed densities: `densities` holds
@@ -669,17 +710,24 @@ pub fn spinor_fixed_density_gradient(
     densities: &crate::variational_gradient::FixedDensities,
     spin_orbit: &DMatrix<C64>,
 ) -> Result<crate::forces::Gradient> {
-    fixed_with(integrals, densities, Some(spin_orbit))
+    let prepared = PreparedSupercell::new(integrals)?;
+    fixed_with(integrals, &prepared, densities, Some(spin_orbit))
 }
 
 fn fixed_with(
     integrals: &MolecularIntegrals,
+    prepared: &PreparedSupercell,
     densities: &crate::variational_gradient::FixedDensities,
     spin_orbit: Option<&DMatrix<C64>>,
 ) -> Result<crate::forces::Gradient> {
     let source = integrals.paw_supercell.as_ref().ok_or_else(|| {
         invalid("the supercell's fixed-density gradient needs the PAW-LCAO supercell source")
     })?;
+    if prepared.mesh != source.mesh || prepared.spinor != source.setup.spinor {
+        return Err(invalid(
+            "a prepared fixed-density gradient belongs to another supercell: prepare it again for this one",
+        ));
+    }
     if densities.cluster_frame.is_some() {
         return Err(mandacaru_math::Error::Unsupported(
             "the analytic force of a PAW-LCAO supercell has no frame response of a cut              degenerate cluster: choose an active space that closes the cluster"
@@ -695,11 +743,33 @@ fn fixed_with(
     {
         return Err(invalid("fixed densities must match the basis"));
     }
-    let ctx = &integrals.context;
-    let (setup, mesh) = (source.setup.as_ref(), source.mesh);
     let one = match spin_orbit {
-        None => one_body_gradient(ctx, setup, mesh, &densities.one, &densities.weighted)?,
+        None => {
+            require_collinear_force(source.setup.as_ref())?;
+            mandacaru_periodic::response::supercell::one_body_gradient(
+                &prepared.crystal,
+                &fold_to_mesh(
+                    &prepared.cells,
+                    &prepared.kpoints,
+                    &prepared.harmonics,
+                    &densities.one,
+                )?,
+                &fold_to_mesh(
+                    &prepared.cells,
+                    &prepared.kpoints,
+                    &prepared.harmonics,
+                    &densities.weighted,
+                )?,
+                &prepared.onsite,
+                prepared.cells.len(),
+            )?
+        }
         Some(p) => {
+            if !prepared.spinor {
+                return Err(invalid(
+                    "the spinor one-body gradient needs a spin-orbit supercell",
+                ));
+            }
             if p.shape() != (2 * m, 2 * m) {
                 return Err(invalid("a spinor density has 2m rows and columns"));
             }
@@ -716,22 +786,37 @@ fn fixed_with(
             let mut weighted = DMatrix::<C64>::zeros(2 * m, 2 * m);
             weighted.view_mut((0, 0), (m, m)).copy_from(&half);
             weighted.view_mut((m, m), (m, m)).copy_from(&half);
-            spinor_one_body_gradient(ctx, setup, mesh, p, &weighted)?
+            mandacaru_periodic::response::supercell::one_body_gradient(
+                &prepared.crystal,
+                &fold_spinor_to_mesh(&prepared.cells, &prepared.kpoints, &prepared.harmonics, p)?,
+                &fold_spinor_to_mesh(
+                    &prepared.cells,
+                    &prepared.kpoints,
+                    &prepared.harmonics,
+                    &weighted,
+                )?,
+                &prepared.onsite,
+                prepared.cells.len(),
+            )?
         }
     };
     let two = if densities.two.is_empty() {
         None
     } else {
+        check_frame(&prepared.crystal, prepared.cells.len(), &densities.frame)?;
         // The streamed pair engine densifies the forms a block at a time, on the grid tables and
         // the setup of the energy engine this source keeps.
-        Some(two_body_gradient_on(
-            ctx,
-            setup,
-            mesh,
-            &densities.frame,
-            &FactoredForms(&densities.two),
-            &source.engine,
-        )?)
+        Some(
+            mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
+                &prepared.crystal,
+                prepared.mesh,
+                &prepared.crystal.points,
+                &prepared.harmonics,
+                &densities.frame,
+                &FactoredForms(&densities.two),
+                &source.engine,
+            )?,
+        )
     };
     images_of(integrals, &one, two.as_ref())
 }

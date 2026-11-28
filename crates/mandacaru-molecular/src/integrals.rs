@@ -980,7 +980,20 @@ impl MolecularIntegrals {
             }
             if let Some(hubbard) = c.hubbard.as_mut() {
                 for shell in &mut hubbard.shells {
-                    shell.q = lowdin.transpose() * &shell.q_ao;
+                    let q_raw = lowdin.transpose() * &shell.q_ao;
+                    match hubbard.projector {
+                        mandacaru_models::hubbard::Projector::Raw => {
+                            shell.q = q_raw;
+                            shell.metric = None;
+                        }
+                        mandacaru_models::hubbard::Projector::Orthonormal => {
+                            let gram = q_raw.transpose() * &q_raw;
+                            let metric =
+                                mandacaru_paw::shell::RealOrthonormalMetric::from_gram(&gram)?;
+                            shell.q = &q_raw * &metric.inv_sqrt;
+                            shell.metric = Some(metric);
+                        }
+                    }
                 }
             }
         }

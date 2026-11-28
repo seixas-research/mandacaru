@@ -55,8 +55,8 @@ def single(symbol, moment=0.0):
         ({"Ni": {"l": "d", "U": 6.0, "weight": 1}}, "needs the keys"),
         ({"Ni": {"l": "d", "U": 6.0, "form": "x"}}, "unknown Hubbard form"),
         ({"Ni": {"l": "d", "U": 6.0, "form": 1}}, "form must be a string"),
-        ({"Ni": {"l": "p", "U": 6.0}}, "'d' or 'f'"),
-        ({"Ni": {"l": 2, "U": 6.0}}, "'d' or 'f'"),
+        ({"Ni": {"l": "g", "U": 6.0}}, "'s', 'p', 'd', or 'f'"),
+        ({"Ni": {"l": 2, "U": 6.0}}, "'s', 'p', 'd', or 'f'"),
         ({"Ni": {"l": "d", "U": -1.0}}, "finite number >= 0"),
         ({"Ni": {"l": "d", "U": True}}, "finite number >= 0"),
         ({"Ni": {"l": "d", "U": float("nan")}}, "finite number >= 0"),
@@ -550,3 +550,185 @@ def test_hubbard_response_structured_view_logging_and_molecular_cuh(tmp_path):
     assert grouped["Cu"]["U"] > 0.0 and grouped["Cu"]["spread"] == 0.0
     log_text = log_path.read_text(encoding="utf-8")
     assert "[HUBBARD RESPONSE]" in log_text
+
+
+def test_s_and_p_shells_liechtenstein_j_gt_u_and_slater_fk_round_trip():
+    """U8-b, HL-D3, HL-D4: s/p shells, J > U in Liechtenstein, and explicit F0/F2/F4 round-trip."""
+    # p shell on O in H2O molecule (Dudarev & Liechtenstein)
+    water = Atoms(
+        "OH2",
+        positions=[[3.0, 3.0, 3.0], [3.0, 3.76, 3.59], [3.0, 2.24, 3.59]],
+        cell=[6.0] * 3,
+        pbc=False,
+    )
+    for spec in (
+        {"O": {"l": "p", "U": 3.0}},
+        {"O": {"l": "p", "form": "liechtenstein", "F0": 3.0, "F2": 2.5}},
+    ):
+        mol = water.copy()
+        mol.calc = Mandacaru(method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=spec, trace=False)
+        energy = mol.get_potential_energy()
+        assert np.isfinite(energy)
+        assert mol.calc.result.hubbard[0]["l"] == "p"
+        assert mol.calc.result.hubbard[0]["n"].shape == (1, 3, 3)
+
+    # s shell on H in periodic CuH crystal (SCF + forces + stress)
+    crystal = cuh()
+    crystal.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
+        hubbard_u={"H": {"l": "s", "U": 2.0}}, trace=False,
+        smearing={"method": "fermi-dirac", "width": 0.01},
+    )
+    with pytest.warns(RuntimeWarning, match=r"H 's'.*sphere fraction"):
+        assert np.isfinite(crystal.get_potential_energy())
+    shell_s = crystal.calc.result.hubbard[0]
+    assert shell_s["l"] == "s" and shell_s["n"].shape == (1, 1, 1)
+    assert shell_s["sphere_fraction"] is not None and shell_s["sphere_fraction"] < 0.70
+    assert np.isfinite(crystal.get_forces()).all()
+    assert np.isfinite(crystal.get_stress()).all()
+
+    # J > U in Liechtenstein (HL-D3) and explicit F0/F2/F4 round-trip (HL-D4) on CuH molecule
+    mol_base = Atoms("CuH", positions=[[3.0, 3.0, 3.0], [3.0, 3.0, 4.46]], cell=[6.0] * 3)
+    mol_jgt = mol_base.copy()
+    mol_jgt.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, trace=False,
+        hubbard_u={"Cu": {"l": "d", "U": 1.0, "J": 1.5, "form": "liechtenstein"}},
+    )
+    assert np.isfinite(mol_jgt.get_potential_energy())
+
+    mol_fk = mol_base.copy()
+    mol_fk.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, trace=False,
+        hubbard_u={"Cu": {"l": "d", "form": "liechtenstein", "F0": 4.0, "F2": 8.0, "F4": 5.0}},
+    )
+    mol_uj = mol_base.copy()
+    mol_uj.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, trace=False,
+        hubbard_u={"Cu": {"l": "d", "form": "liechtenstein", "U": 4.0, "J": 13.0 / 14.0, "f4_f2": 5.0 / 8.0}},
+    )
+    assert mol_fk.get_potential_energy() == pytest.approx(mol_uj.get_potential_energy(), abs=1e-10)
+    assert mol_fk.calc.result.hubbard_energy == pytest.approx(mol_uj.calc.result.hubbard_energy, abs=1e-10)
+    assert mol_fk.calc.result.hubbard[0]["sphere_fraction"] == pytest.approx(0.96, abs=0.02)
+
+
+def test_amf_form_molecule_and_crystal_end_to_end(tmp_path):
+    """F5-B: Around Mean Field (form='amf') SCF, forces, excitations, stress, and snapshot."""
+    amf_spec = {"Cu": {"l": "d", "U": 4.0, "J": 0.8, "form": "amf"}}
+
+    # Molecule: SCF + analytic forces + excitations + hubbard_response.hubbard_u(form='amf')
+    mol = Atoms("CuH", positions=[[3.0, 3.0, 3.0], [3.0, 3.0, 4.46]], cell=[6.0] * 3)
+    mol.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=amf_spec, trace=False,
+    )
+    e_mol = mol.get_potential_energy()
+    assert np.isfinite(e_mol)
+    assert np.isfinite(mol.calc.result.hubbard_energy)
+    f_mol = mol.get_forces()
+    assert f_mol.shape == (2, 3) and np.isfinite(f_mol).all()
+    exc = mol.calc.get_excitations(num_states=2)
+    assert len(exc.energies) >= 2 and np.isfinite(exc.energies).all()
+
+    resp = mol.calc.hubbard_response(alphas=(0.05,))
+    grouped = resp.hubbard_u(form="amf")
+    assert grouped["Cu"]["form"] == "amf"
+    assert np.isfinite(grouped["Cu"]["U"])
+
+    # Crystal: SCF + forces + stress + snapshot round-trip
+    snap = tmp_path / "cuh_amf.json"
+    crystal = cuh()
+    crystal.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
+        hubbard_u=amf_spec, save_crystal=snap, trace=False,
+        smearing={"method": "fermi-dirac", "width": 0.01},
+    )
+    e_cry = crystal.get_potential_energy()
+    assert np.isfinite(e_cry)
+    assert np.isfinite(crystal.calc.result.hubbard_energy)
+    f_cry = crystal.get_forces()
+    s_cry = crystal.get_stress()
+    assert np.isfinite(f_cry).all() and np.isfinite(s_cry).all()
+
+    reloaded = cuh()
+    reloaded.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
+        load_crystal=str(snap), trace=False,
+        smearing={"method": "fermi-dirac", "width": 0.01},
+    )
+    assert reloaded.get_potential_energy() == pytest.approx(e_cry, abs=1e-8)
+    assert reloaded.calc.result.hubbard_energy == pytest.approx(
+        crystal.calc.result.hubbard_energy, abs=1e-8
+    )
+
+
+def test_orthonormal_projector_molecule_and_crystal_end_to_end(tmp_path):
+    """F5-C (U5): projector='orthonormal' vs 'raw' on molecule & crystal (filled-shell n -> 1, forces, stress, snapshot)."""
+    # Validation: unknown projector and mixed projectors raise ValueError
+    with pytest.raises(ValueError, match="projector"):
+        Mandacaru(method="dft", xc="lda", hubbard_u={"Cu": {"l": "d", "U": 4.0, "projector": "invalid"}})
+    with pytest.raises(ValueError, match="one projector"):
+        Mandacaru(
+            method="dft",
+            xc="lda",
+            hubbard_u={
+                "Cu": {"l": "d", "U": 4.0, "projector": "raw"},
+                "Ni": {"l": "d", "U": 4.0, "projector": "orthonormal"},
+            },
+        )
+
+    raw_spec = {"Cu": {"l": "d", "U": 6.0, "projector": "raw"}}
+    ortho_spec = {"Cu": {"l": "d", "U": 6.0, "projector": "orthonormal"}}
+
+    # Molecule: filled 3d^10 CuH -> orthonormal n/5 closer to 1 than raw, forces finite & analytic
+    mol_raw = Atoms("CuH", positions=[[3.0, 3.0, 3.0], [3.0, 3.0, 4.46]], cell=[6.0] * 3)
+    mol_raw.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=raw_spec, trace=False,
+    )
+    mol_raw.get_potential_energy()
+    raw_occ = float(mol_raw.calc.result.hubbard[0]["trace"][0]) / 5.0
+    assert mol_raw.calc.result.hubbard[0]["projector"] == "raw"
+
+    mol_ortho = Atoms("CuH", positions=[[3.0, 3.0, 3.0], [3.0, 3.0, 4.46]], cell=[6.0] * 3)
+    mol_ortho.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=ortho_spec, trace=False,
+    )
+    e_mol = mol_ortho.get_potential_energy()
+    assert np.isfinite(e_mol)
+    ortho_occ = float(mol_ortho.calc.result.hubbard[0]["trace"][0]) / 5.0
+    assert mol_ortho.calc.result.hubbard[0]["projector"] == "orthonormal"
+    assert abs(1.0 - ortho_occ) < abs(1.0 - raw_occ)
+    assert 0.985 < ortho_occ <= 1.0 + 1e-10
+    f_mol = mol_ortho.get_forces()
+    assert f_mol.shape == (2, 3) and np.isfinite(f_mol).all()
+
+    # Crystal: SCF + forces + stress + snapshot round-trip + mismatch refusal
+    snap = tmp_path / "cuh_ortho.json"
+    crystal = cuh()
+    crystal.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
+        hubbard_u=ortho_spec, save_crystal=snap, trace=False,
+        smearing={"method": "fermi-dirac", "width": 0.01},
+    )
+    e_cry = crystal.get_potential_energy()
+    assert np.isfinite(e_cry)
+    assert crystal.calc.result.hubbard[0]["projector"] == "orthonormal"
+    cry_occ = float(crystal.calc.result.hubbard[0]["trace"][0]) / 5.0
+    assert 0.985 < cry_occ <= 1.0 + 1e-10
+    f_cry = crystal.get_forces()
+    s_cry = crystal.get_stress()
+    assert np.isfinite(f_cry).all() and np.isfinite(s_cry).all()
+
+    reloaded = cuh()
+    reloaded.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
+        load_crystal=str(snap), trace=False,
+        smearing={"method": "fermi-dirac", "width": 0.01},
+    )
+    assert reloaded.get_potential_energy() == pytest.approx(e_cry, abs=1e-8)
+    assert reloaded.calc.result.hubbard[0]["projector"] == "orthonormal"
+
+    # Mismatched projector against loaded crystal raises ValueError
+    with pytest.raises(ValueError, match="disagrees with the crystal file"):
+        Mandacaru(
+            method="dft", trace=False, load_crystal=str(snap), hubbard_u=raw_spec,
+            periodic_scf_options={"max_iterations": 1},
+        ).run()

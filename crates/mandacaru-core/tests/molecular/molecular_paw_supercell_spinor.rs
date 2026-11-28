@@ -709,3 +709,199 @@ fn the_k_space_spinor_model_conserves_momentum_and_keeps_the_forces() {
     assert!(energy < 1e-9, "{energy:e}");
     assert!(force < 1e-8, "{force:e}");
 }
+
+/// With spin-orbit coupling zeroed, the spinor `k-space` active space matches the collinear
+/// `k-space` active space: orbital count, frozen core constant, momentum labels, and exact
+/// active-space ground-state energy.
+#[test]
+fn zero_soc_spinor_k_space_active_space_matches_collinear() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mut zeroed = setup(&ctx, 1);
+    for coupling in zeroed.spin_orbit_couplings.values_mut() {
+        coupling.values.iter_mut().for_each(|v| *v = 0.);
+    }
+    let (_, spinor_integrals, spinor_state) = ghf_per_cell(&ctx, zeroed, [1, 1, 1]);
+    let scalar = cells_of(&ctx, "lda-fr", false, &hydrogen_chloride_cell(), 1, [0.; 3]);
+    let scalar =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(scalar), [1, 1, 1], None).unwrap();
+    let n = scalar.neutral_electrons();
+    let restricted = scalar
+        .mean_field("rhf", [n / 2, n / 2], &options())
+        .unwrap();
+    assert!(restricted.converged);
+
+    // ClH at Gamma: 5 spatial orbitals (4 occupied, 1 virtual). Freeze the lowest 1 (Cl 3s),
+    // keeping 4 active orbitals (3 occupied, 1 virtual): no degenerate group is split.
+    let spec = r#"{"frozen":[0],"orbitals":4}"#;
+    let (sp_model, sp_mom) = spinor_state
+        .bloch_model(&spinor_integrals, Some(spec), Representation::Dense)
+        .unwrap();
+    let (col_model, col_mom) = restricted
+        .bloch_model(&scalar, Some(spec), Representation::Dense)
+        .unwrap();
+
+    assert!(sp_model.spinor);
+    assert_eq!(sp_model.m, col_model.m);
+    assert_eq!(sp_model.particles, col_model.particles);
+    assert_eq!(sp_mom.mesh, col_mom.mesh);
+    assert_eq!(sp_mom.orbital_k.len(), 2 * col_mom.orbital_k.len());
+    for (p, &k) in col_mom.orbital_k.iter().enumerate() {
+        assert_eq!(sp_mom.orbital_k[p], k);
+        assert_eq!(sp_mom.orbital_k[sp_model.m + p], k);
+    }
+    let core_gap = (sp_model.constant - col_model.constant).abs();
+    let sp_prob = sp_model
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let col_prob = col_model
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (e_sp, _) = exact_ground(&sp_prob);
+    let (e_col, _) = exact_ground(&col_prob);
+    let energy_gap = (e_sp - e_col).abs();
+    eprintln!(
+        "HCl Gamma zero-SOC k-space active space vs collinear: core {core_gap:.2e} Ha, \
+         exact energy {energy_gap:.2e} Ha (m = {})",
+        sp_model.m
+    );
+    assert!(core_gap < 1e-10, "core energy mismatch: {core_gap:e}");
+    assert!(energy_gap < 1e-9, "active energy mismatch: {energy_gap:e}");
+}
+
+/// Live-SOC (`lda-fr`) spinor `k-space` active space on a `(2, 1, 1)` mesh preserves crystal
+/// momentum conservation on both one-body (`k1 == k2`) and two-body (`k1 + k2 == k3 + k4 mod mesh`)
+/// integrals, preserves Kramers pairing, and matches the real-space spinor active-space energy.
+#[test]
+fn live_soc_spinor_k_space_active_space_conserves_momentum_and_kramers() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
+    // 2 cells x 5 primitive orbitals = 10 Kramers pairs (8 occupied, 2 virtual).
+    // Freeze the 6 lowest Kramers pairs (Cl 3s + lower p) and keep 4 active pairs (2 occupied, 2 virtual).
+    let spec = r#"{"frozen":[0,1,2,3,4,5],"orbitals":4}"#;
+    let (model, momentum) = state
+        .bloch_model(&integrals, Some(spec), Representation::Dense)
+        .unwrap();
+    let na = model.m;
+    let n = 2 * na;
+    assert!(model.spinor && na == 4 && momentum.orbital_k.len() == n);
+    assert_eq!(model.frozen_indices.len(), 12);
+    assert_eq!(model.orbital_indices.len(), 8);
+
+    // Check one-body momentum conservation: h_{pq} = 0 unless k_p == k_q.
+    let one = model.one.as_slice();
+    let one_leak = (0..n)
+        .flat_map(|p| (0..n).map(move |q| (p, q)))
+        .filter(|&(p, q)| momentum.orbital_k[p] != momentum.orbital_k[q])
+        .map(|(p, q)| one[p * n + q].norm())
+        .fold(0f64, f64::max);
+
+    // Check two-body momentum conservation: <pq|rs> = 0 unless k_p + k_q == k_r + k_s (mod mesh).
+    let two = model.dense_two("momentum check").unwrap();
+    let mesh = momentum.mesh;
+    let k_add = |a: [i64; 3], b: [i64; 3]| -> [i64; 3] {
+        std::array::from_fn(|d| (a[d] + b[d]).rem_euclid(mesh[d] as i64))
+    };
+    let mut two_leak = 0f64;
+    for p in 0..n {
+        for q in 0..n {
+            let lhs = k_add(momentum.orbital_k[p], momentum.orbital_k[q]);
+            for r in 0..n {
+                for s in 0..n {
+                    let rhs = k_add(momentum.orbital_k[r], momentum.orbital_k[s]);
+                    if lhs != rhs {
+                        two_leak = two_leak.max(two[((p * n + q) * n + r) * n + s].norm());
+                    }
+                }
+            }
+        }
+    }
+
+    // Kramers pairing: on a (2,1,1) mesh every k-point is a TRIM, so each pair (p, na + p) shares k.
+    for p in 0..na {
+        assert_eq!(momentum.orbital_k[p], momentum.orbital_k[na + p]);
+    }
+
+    // Active-space exact ground energy matches real-space spinor active model.
+    let real_model = state.active_model(&integrals, spec).unwrap();
+    let k_prob = model
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let r_prob = real_model
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (e_k, _) = exact_ground(&k_prob);
+    let (e_r, _) = exact_ground(&r_prob);
+    let energy_gap = (e_k - e_r).abs();
+    eprintln!(
+        "HCl (2,1,1) live-SOC k-space active space: 1-body leak {one_leak:.2e} Ha, \
+         2-body leak {two_leak:.2e} Ha, vs real-space active energy {energy_gap:.2e} Ha"
+    );
+    assert!(one_leak < 1e-10, "1-body momentum leak: {one_leak:e}");
+    assert!(two_leak < 1e-10, "2-body momentum leak: {two_leak:e}");
+    assert!(
+        energy_gap < 1e-9,
+        "k-space vs real-space active energy: {energy_gap:e}"
+    );
+}
+
+/// Double-factorized spinor `k-space` models (zero truncation and finite truncation) match the
+/// dense spinor `k-space` energy within the truncation bound.
+#[test]
+fn double_factorized_spinor_k_space_matches_dense_within_truncation() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
+    let spec = r#"{"frozen":[0,1],"orbitals":3}"#;
+
+    let (dense, mom_dense) = state
+        .bloch_model(&integrals, Some(spec), Representation::Dense)
+        .unwrap();
+    let (df_exact, mom_df0) = state
+        .bloch_model(
+            &integrals,
+            Some(spec),
+            Representation::DoubleFactorized { truncation: 0. },
+        )
+        .unwrap();
+    let truncation = 1e-3;
+    let (df_cut, mom_cut) = state
+        .bloch_model(
+            &integrals,
+            Some(spec),
+            Representation::DoubleFactorized { truncation },
+        )
+        .unwrap();
+
+    assert_eq!(mom_dense.orbital_k, mom_df0.orbital_k);
+    assert_eq!(mom_dense.orbital_k, mom_cut.orbital_k);
+    let sf_cut = df_cut.spinor_factorized.as_ref().unwrap();
+    assert!(sf_cut.error_bound <= truncation + 1e-12);
+
+    let p_dense = dense
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let p_df0 = df_exact
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let p_cut = df_cut
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (e_dense, _) = exact_ground(&p_dense);
+    let (e_df0, _) = exact_ground(&p_df0);
+    let (e_cut, _) = exact_ground(&p_cut);
+    let gap0 = (e_df0 - e_dense).abs();
+    let gap_cut = (e_cut - e_dense).abs();
+    eprintln!(
+        "HCl Gamma spinor k-space DF vs dense: tau=0 gap {gap0:.2e} Ha; \
+         tau={truncation:.1e} Ha gap {gap_cut:.2e} Ha (bound {:.2e} Ha, kept {}/{})",
+        sf_cut.error_bound, sf_cut.kept, sf_cut.eigenpairs
+    );
+    assert!(gap0 < 1e-9, "tau=0 DF mismatch: {gap0:e}");
+    assert!(
+        gap_cut <= sf_cut.error_bound + 1e-9,
+        "truncated DF mismatch {gap_cut:e} exceeds bound {:e}",
+        sf_cut.error_bound
+    );
+}

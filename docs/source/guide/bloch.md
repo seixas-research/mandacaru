@@ -75,9 +75,11 @@ momentum-conserving excitations (the per-k register). `"k-space"` is the default
 supercell orbitals are transformed into crystal-momentum Bloch orbitals
 (`MeanField.bloch_model`) and the momentum-violating excitations are pruned from the pools
 (`QuantumProblem.with_momentum`). Under `"k-space"` an `active_space` takes only `method="energy"`
-(with `orbitals`, `frozen` and `symmetry`), and the `transfer` hand-over is refused where the
-orbital phases are complex (the seed is not accepted). On a spin-orbit crystal `"k-space"`
-takes the full space with a dense two-body only ([the spin-orbit crystal](#bloch-spin-orbit)).
+(with `orbitals`, `frozen` and `symmetry` for collinear references, or `orbitals` and `frozen`
+over Kramers pairs on a spin-orbit crystal), and the `transfer` hand-over is refused where the
+orbital phases are complex (the seed is not accepted). Both dense and double-factorized
+`two_body` representations run under `"k-space"`, including on a spin-orbit crystal
+([the spin-orbit crystal](#bloch-spin-orbit)).
 On a molecule the option is refused.
 
 ## Options
@@ -97,14 +99,17 @@ On a molecule the option is refused.
 plain method. `subspace-vqe` and `subspace-adapt-vqe` raise on a periodic geometry.
 
 **Forces** of a quantum method on a crystal depend on the basis. On a PAW-LCAO supercell the force
-is analytic: the gradient of the energy per cell, in Rust (with a double-factorized `two_body`
-it raises `NotImplementedError` when the model drops pairs, and under
+is analytic: the gradient of the energy per cell, in Rust, for both state-vector runs and
+circuit/shot-based runs under `crystal_orbitals="real-space"` (measured RDMs and shift-rule
+Z-vector correction folded back to the primitive cell; circuit runs under
+`crystal_orbitals="k-space"` raise `NotImplementedError` naming `real-space`, and with a
+double-factorized `two_body` it raises `NotImplementedError` when the model drops pairs, or under
 `crystal_orbitals="k-space"` at every truncation: the supercell's factors have
 no derivative, [the forces guide](#forces-factorized)). On an HAO or Gaussian basis it is a
 central finite difference of the energy per cell (a 1e-3 Bohr step; each displaced energy is a
 full calculation with the same options, run by the engine), which the rest of this paragraph and the next describe;
-the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on either basis,
-because both need the state vector. Displacing a primitive atom moves all its images, so the
+the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on HAO or
+Gaussian bases, because their finite differences need deterministic state-vector energies. Displacing a primitive atom moves all its images, so the
 derivative of the energy per cell is the force on that atom. The energy is translation
 invariant, so the forces sum to zero (1e-10 eV/A on the H2 chain), and smooth in the positions
 (the bond derivative is -5.03257, -5.03272 and -5.03333 eV/A at steps of 1, 2 and 4 mA). Their error is the grid convergence of the band-limited
@@ -159,9 +164,10 @@ spinor force engine at the mesh points, the derivative of the folded spin-orbit 
 Both values of `crystal_orbitals` run. Under `"k-space"` (the default) the supercell spinors are
 transformed into Bloch spinors with one crystal momentum each: spin-orbit coupling conserves the
 crystal momentum, not the spin, so the generalized Fock matrix is block-diagonal by momentum and
-each block gives `2n` Bloch spinors (`n` primitive orbitals). This takes the full space with a
-dense two-body: an `active_space` or a factorized `two_body` raises `NotImplementedError` naming
-`crystal_orbitals='real-space'`, which runs both. The crystal point symmetry is not attached to
+each block gives `2n` Bloch spinors (`n` primitive orbitals). Both energy-ordered Kramers-pair
+`active_space` selections (`frozen`, `orbitals`) and `two_body` double-factorized
+(`SpinorFactorized`) representations run under `"k-space"` as well as `"real-space"`. The crystal
+point symmetry is not attached to
 the spinor model (its double group is not built for the quantum model). The unfolded bands and the
 density of states are those of the generalized Hartree-Fock reference and the spectral function at
 the mesh points is that of the correlated spinor state ([below](#bloch-spin-orbit-bands)); `finite_size_correction()` raises `NotImplementedError` (it
@@ -374,10 +380,9 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 - a UPAW-LCAO supercell, and a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
   (each raises; the PAW-LCAO supercell with the other options runs);
 - on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): `finite_size_correction()`
-  (`NotImplementedError`: spin-free density matrices), `crystal_orbitals="k-space"` with an
-  `active_space` or a factorized `two_body` (`NotImplementedError` naming
-  `crystal_orbitals='real-space'`), and the crystal point symmetry of the spinor model (not
-  attached); the energy, the analytic forces, the quantum methods under either `crystal_orbitals`,
+  (`NotImplementedError`: spin-free density matrices) and the crystal point symmetry of the spinor
+  model (not attached); the energy, the analytic forces, the quantum methods under either
+  `crystal_orbitals` (including `active_space` and double-factorized `two_body`),
   the unfolded bands and DOS and the spectral function at the mesh points run, see
   [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a
   spinor model with their default pool and need `pool="spin-orbit-generalized"`);

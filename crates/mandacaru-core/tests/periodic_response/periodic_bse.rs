@@ -904,3 +904,65 @@ fn the_two_channel_excitons_are_the_spin_conserving_ones_of_the_spinor_crystal()
     assert_eq!(channels.iter().filter(|&&c| c == 1).count(), 2);
     assert!(worst < 1e-7, "{worst:e}");
 }
+
+#[test]
+fn meta_gga_crystal_bse_is_hermitian_and_reduces_to_independent_limit() {
+    // W2.1-A: r2scan (and r2scan+rvv10) crystal BSE: Hermiticity (< 1e-15), IP limit (E0),
+    // and finite excitonic spectrum.
+    let mut cell = lih("lda-sr");
+    cell.functional = "r2scan";
+    let solved = solve(&cell);
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+
+    // E0 IP limit on r2scan.
+    let ip = operator(
+        &sampler,
+        &mesh,
+        &Request::new(Kernel::Independent, Spin::Singlet),
+    )
+    .unwrap();
+    let all = ip.dense().unwrap();
+    let frequencies = [0., 0.1, 0.25, 0.4];
+    let reference = dielectric(
+        &sampler,
+        &mesh,
+        &Optical::new(frequencies.to_vec(), 0.05, Kernel::Independent),
+    )
+    .unwrap();
+    let ours: Vec<_> = frequencies
+        .iter()
+        .map(|w| ip.tensor(&all, C64::new(*w, 0.05)))
+        .collect();
+    let diff = worst(&ours, &reference.tensor);
+    assert!(diff < 1e-12, "r2scan BSE IP limit diff {diff:e}");
+    assert_eq!(ip.hermiticity, 0.);
+
+    // Full BSE on r2scan (collinear) and r2scan+rvv10 (collinear) and r2scan (spinor).
+    for (functional, dataset, spinor) in [
+        ("r2scan", "lda-sr", false),
+        ("r2scan+rvv10", "pbe-sr", false),
+        ("r2scan", "lda-fr", true),
+    ] {
+        let mut c = lih(dataset);
+        c.functional = functional;
+        c.spinor = spinor;
+        let s = solve(&c);
+        let mut req = Request::new(Kernel::Bse, Spin::Singlet);
+        req.cutoff = 2.;
+        let op = operator(&s.sampler(), &mesh, &req).unwrap();
+        let excitons = op.dense().unwrap();
+        let spec = op.tensor(&excitons, C64::new(0.2, 0.05));
+        eprintln!(
+            "LiH {functional} (spinor={spinor}) BSE: hermiticity {:.2e}, lowest {:.6} Ha, eps_xx(0.2+0.05i) {}",
+            op.hermiticity, excitons.energies[0], spec[0][0]
+        );
+        assert!(
+            op.hermiticity < 1e-14,
+            "{functional} spinor={spinor} BSE hermiticity {:e}",
+            op.hermiticity
+        );
+        assert!(excitons.energies.iter().all(|e| e.is_finite()));
+        assert!(spec[0][0].re.is_finite() && spec[0][0].im.is_finite());
+    }
+}

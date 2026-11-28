@@ -157,11 +157,16 @@ impl Prepared {
             let gradients = Gradients::new(c, true)?;
             let fields = gauge_invariant_kinetic(c, &matrices, rho.as_slice(), &gradients, field)?;
             let n = c.grid.index.points();
-            let share = if c.spins == 1 { 0.5 } else { 1. };
-            Ok(KineticFields {
-                valence: (0..c.spins * n)
+            let valence = if c.spinor {
+                rho.as_slice().to_vec()
+            } else {
+                let share = if c.spins == 1 { 0.5 } else { 1. };
+                (0..c.spins * n)
                     .map(|i| share * rho.as_slice()[i])
-                    .collect(),
+                    .collect()
+            };
+            Ok(KineticFields {
+                valence,
                 density: fields.density,
                 current: fields.current,
                 gauge_invariant: fields.tau.as_slice().to_vec(),

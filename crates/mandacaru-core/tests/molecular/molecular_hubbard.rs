@@ -143,12 +143,15 @@ fn shell_of(form: Form, l: usize, u: f64, j: f64) -> (MolecularHubbard, Molecula
         j,
         ratios,
         weights: vec![1.],
+        sphere_fraction: None,
         q_ao: DMatrix::zeros(1, p),
         q: DMatrix::zeros(1, p),
+        metric: None,
     };
     (
         MolecularHubbard {
             form,
+            projector: mandacaru_models::hubbard::Projector::Raw,
             shells: vec![shell.clone()],
         },
         shell,
@@ -161,10 +164,10 @@ fn the_liechtenstein_energy_of_real_harmonic_occupations_is_the_real_basis_energ
     // equals the real-harmonic tensor of the model and the paper's formula on that tensor, energy
     // and potential, for d and f, restricted and unrestricted, with and without J.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    for l in [2usize, 3] {
+    for l in [0usize, 1, 2, 3] {
         let p = 2 * l + 1;
         let real = Coupling::new(&ctx, l, Basis::Real).unwrap();
-        for (u, j) in [(0.7, 0.0), (0.7, 0.1), (0.4, 0.4)] {
+        for (u, j) in [(0.7, 0.0), (0.7, 0.1), (0.4, 0.4), (0.3, 0.6)] {
             let (hubbard, shell) = shell_of(Form::Liechtenstein, l, u, j);
             for channels in [1usize, 2] {
                 let ns: Vec<DMatrix<f64>> = (0..channels)
@@ -696,4 +699,138 @@ fn spinor_molecule_dft_plus_u_scf_and_analytic_forces_match_finite_differences()
             "{label}: spinor +U analytic dE/dR = {analytic_grad:.8e} vs FD {fd_grad:.8e} (diff {err:.3e})"
         );
     }
+}
+
+#[test]
+fn orthonormal_projector_filled_shell_parity_and_analytic_forces() {
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::paw::Arrays;
+    let Some(root_os) = std::env::var_os("MANDACARU_PAW_PATH") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root_os);
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let electrons = (dataset::read(&ctx, "lda-sr", "Cu").valence_charge
+        + dataset::read(&ctx, "lda-sr", "H").valence_charge)
+        .round() as usize;
+    let base_pos = [[7.0, 7.0, 5.62], [7.0, 7.0, 8.38]];
+    let file = |set: &str, sym: &str| {
+        root.join(set)
+            .join(format!("{sym}.parquet"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let build_cuh = |set: &str, spec: &str| -> MolecularIntegrals {
+        let extra = vec![("hubbard", serde_json::Value::String(spec.to_string()))];
+        molecule_with(
+            &ctx,
+            &[29, 1],
+            &base_pos,
+            14.0,
+            0.4,
+            (
+                vec![
+                    serde_json::json!({ "file": file(set, "Cu") }),
+                    serde_json::json!({ "file": file(set, "H") }),
+                ],
+                vec![0, 1],
+                Arrays::new(),
+            ),
+            "raw",
+            &analytic_shells(&[0, 1, 2]),
+            &extra,
+        )
+    };
+    let displace = |base: &MolecularIntegrals, dz: f64| -> MolecularIntegrals {
+        let mut pos = base_pos;
+        pos[1][2] += dz;
+        let geom = Geometry::new(
+            base.geometry.numbers().to_vec(),
+            pos.to_vec(),
+            *base.geometry.cell(),
+            base.geometry.pbc(),
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        base.at_geometry(geom).unwrap()
+    };
+    let opts = ScfOptions {
+        max_iterations: 200,
+        tolerance: 1e-12,
+        ..ScfOptions::default()
+    };
+    let pair = [electrons / 2, electrons / 2];
+
+    // 1. Filled-shell occupation: orthonormal reaches n -> 1 (significantly closer to 1 than raw).
+    let raw_int = build_cuh(
+        "lda-sr",
+        r#"{"Cu": {"l": "d", "U": 6.0, "J": 0.0, "projector": "raw"}}"#,
+    );
+    let ortho_int = build_cuh(
+        "lda-sr",
+        r#"{"Cu": {"l": "d", "U": 6.0, "J": 0.0, "projector": "orthonormal"}}"#,
+    );
+    let raw_state = raw_int.kohn_sham("lda", pair, false, &opts).unwrap();
+    let ortho_state = ortho_int.kohn_sham("lda", pair, false, &opts).unwrap();
+    assert!(raw_state.converged && ortho_state.converged);
+    let raw_occ = raw_state.hubbard.as_ref().unwrap()[0].trace[0] / 5.0;
+    let ortho_occ = ortho_state.hubbard.as_ref().unwrap()[0].trace[0] / 5.0;
+    println!("CuH molecule: raw occ/orb = {raw_occ:.6}, ortho occ/orb = {ortho_occ:.6}");
+    assert!(
+        (1.0 - ortho_occ).abs() < 0.2 * (1.0 - raw_occ).abs(),
+        "orthonormal filled-shell occ ({ortho_occ:.6}) must be much closer to 1 than raw ({raw_occ:.6})"
+    );
+    assert!(
+        ortho_occ > 0.95 && ortho_occ <= 1.0 + 1e-10,
+        "orthonormal filled-shell occ must approach 1.0, got {ortho_occ:.6}"
+    );
+    assert!(
+        ortho_state.hubbard.as_ref().unwrap()[0].projector
+            == mandacaru_models::hubbard::Projector::Orthonormal
+    );
+
+    // 2. Collinear vs spinor parity (< 1e-12) for orthonormal projector (zero SOC on lda-sr).
+    let spinor_state = ortho_int.spinor_kohn_sham("lda", electrons, &opts).unwrap();
+    assert!(spinor_state.converged);
+    let e_diff = (spinor_state.electronic_energy - ortho_state.electronic_energy).abs();
+    assert!(
+        e_diff < 1e-12,
+        "collinear vs spinor orthonormal energy parity: {e_diff:.3e}"
+    );
+    let occ_diff = (spinor_state.hubbard.as_ref().unwrap()[0].trace[0]
+        - ortho_state.hubbard.as_ref().unwrap()[0].trace[0])
+        .abs();
+    assert!(
+        occ_diff < 1e-12,
+        "collinear vs spinor orthonormal occupation parity: {occ_diff:.3e}"
+    );
+
+    // 3. Analytic molecular force vs central FD (< 1e-6 Ha/Bohr) for collinear orthonormal.
+    let grad = ortho_int.gradient(&ortho_state).unwrap();
+    let h = 2e-4;
+    let total = |dz: f64| {
+        let moved = displace(&ortho_int, dz);
+        let st = moved.kohn_sham("lda", pair, false, &opts).unwrap();
+        assert!(st.converged);
+        st.electronic_energy + moved.nuclear
+    };
+    let fd_grad = (total(h) - total(-h)) / (2.0 * h);
+    let analytic_grad = grad.total.as_slice()[5];
+    let force_err = (analytic_grad - fd_grad).abs();
+    println!(
+        "CuH molecule ortho force: analytic = {analytic_grad:.10e}, fd = {fd_grad:.10e}, diff = {force_err:.3e}"
+    );
+    assert!(
+        force_err < 1e-6,
+        "collinear orthonormal force dE/dR = {analytic_grad:.8e} vs FD {fd_grad:.8e} (diff {force_err:.3e})"
+    );
+
+    // 4. Spinor analytic force parity with collinear (< 1e-10) for orthonormal projector.
+    let spinor_grad = ortho_int.spinor_gradient(&spinor_state).unwrap();
+    let spinor_force_diff = (spinor_grad.total.as_slice()[5] - analytic_grad).abs();
+    println!("CuH molecule spinor vs collinear ortho force diff = {spinor_force_diff:.3e}");
+    assert!(
+        spinor_force_diff < 1e-10,
+        "spinor vs collinear orthonormal force parity: {spinor_force_diff:.3e}"
+    );
 }

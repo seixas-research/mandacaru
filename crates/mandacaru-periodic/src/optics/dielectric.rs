@@ -38,9 +38,11 @@
 //! spin-orbit term when the crystal has it ([`super::momentum`]); without the term a
 //! Kramers-unpolarized spinor crystal gives the collinear tensor.
 //!
-//! Refused: metals and fractional occupations (the intraband term), hybrids and meta-GGAs (the
-//! velocity of a nonlocal exchange potential and of the `v_tau` kinetic term is not in `P`),
-//! float32, a mesh not closed under `-k`, `kernel="adiabatic"`. DFT+U is not refused: `P` carries the
+//! Refused: metals and fractional occupations (the intraband term), hybrids (the
+//! velocity of a nonlocal exchange potential is not in `P`),
+//! float32, a mesh not closed under `-k`, `kernel="adiabatic"`. Meta-GGAs (`r2scan`,
+//! `r2scan+rvv10`, collinear and spinor) carry the exact velocity commutator
+//! `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in `P`. DFT+U is not refused: `P` carries the
 //! velocity `i [V_U, r]` of the +U operator and every kernel but `"independent"` the adiabatic
 //! +U kernel, not yet gated by a dedicated test. `kernel="bse"` is the Bethe-Salpeter equation of
 //! [`super::bse`], on the same columns, and `kernel="long-range"` the local fields with the model
@@ -59,7 +61,7 @@ use super::{
         setup::pulay::Mesh,
     },
     momentum::{
-        band_momenta_with_hubbard, check_inversion_closed, hubbard_operator, one_center_momentum,
+        band_momenta_with, check_inversion_closed, one_center_momentum, velocity_operators,
     },
 };
 use mandacaru_math::{gemm::complex_product, product, storage::Precision, Error, Result, C64};
@@ -284,14 +286,6 @@ fn check_crystal(sampler: &Sampler<'_>) -> Result<()> {
                 .into(),
         ));
     }
-    if mandacaru_models::functional(&crystal.functional)?.requires_tau {
-        return Err(Error::Unsupported(
-            "the dielectric function of a meta-GGA crystal is not offered: the velocity of its \
-             v_tau kinetic term is not in the momentum matrix (and its static response is not the \
-             band sum); get_real_time propagates it"
-                .into(),
-        ));
-    }
     if crystal.precision != Precision::Float64 {
         return Err(invalid(
             "the dielectric function runs in float64 only (precision='float32' is refused)",
@@ -477,14 +471,14 @@ pub fn default_window(
         let fractional = mesh.point(point[s]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
-        let momenta = band_momenta_with_hubbard(
+        let momenta = band_momenta_with(
             ctx,
             sampler.setup,
             &grid_mesh,
             &frame,
             k,
             &one_center,
-            hubbard_operator(crystal, sampler.state, s),
+            velocity_operators(crystal, sampler.state, s),
         )?;
         for v in 0..hi {
             for c in hi..bands {
@@ -733,14 +727,14 @@ fn columns_with(
         let fractional = mesh.point(point[s]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
-        let momenta = band_momenta_with_hubbard(
+        let momenta = band_momenta_with(
             ctx,
             sampler.setup,
             &grid_mesh,
             frame,
             k,
             &one_center,
-            hubbard_operator(crystal, sampler.state, s),
+            velocity_operators(crystal, sampler.state, s),
         )?;
         residual = residual.max(momenta.residual);
         let (valence, conduction) = window[s];

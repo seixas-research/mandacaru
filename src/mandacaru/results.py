@@ -104,13 +104,16 @@ class CalculationResult:
 
     @property
     def hubbard(self):
-        """The DFT+U shells of a periodic run, one dictionary per atom, or ``None``.
+        """The DFT+U shells of a periodic or molecular run, one dictionary per atom, or ``None``.
 
-        ``atom``, ``symbol``, ``l`` (``"d"`` or ``"f"``), ``U``, ``J``, ``U_eff`` and the shell's
-        ``energy`` in the result's energy unit, and the occupation matrices ``n``
-        (``spins x (2l+1) x (2l+1)``, Hermitian, in the basis of complex harmonics ordered
-        ``m = -l..l``) with their ``trace`` per spin. ``n`` is the PAW partial-wave
-        projection: a filled shell has an occupation below 1.
+        ``atom``, ``symbol``, ``l`` (``"s"``, ``"p"``, ``"d"``, or ``"f"``), ``U``, ``J``,
+        ``U_eff`` and the shell's ``energy`` in the result's energy unit, the occupation matrices
+        ``n`` (``spins x (2l+1) x (2l+1)``, Hermitian, in the basis of complex harmonics ordered
+        ``m = -l..l``) with their ``trace`` per spin, ``sphere_fraction`` (the PAW reference
+        wave norm fraction inside the augmentation sphere), and ``projector`` (``"raw"`` or
+        ``"orthonormal"``). With ``projector="raw"``, ``n`` is the sphere-truncated PAW
+        partial-wave projection (below 1 for a filled shell); with ``projector="orthonormal"``,
+        ``n`` uses Löwdin $S^{-1/2}$-orthonormalized projectors ($0 \\le n \\le 1$).
         """
         shells = self._raw.get("hubbard")
         if shells is None:
@@ -121,8 +124,8 @@ class CalculationResult:
                 symbol=s["symbol"],
                 l=s["shell"],
                 **{name: self._in_unit(s[f"{key}_ha"]) for name, key in self._HUBBARD_ENERGIES},
-                trace=np.array(s["trace"]),
-                n=s["n"].copy(),
+                trace=np.array(s["trace"]), n=s["n"].copy(),
+                sphere_fraction=s.get("sphere_fraction"), projector=s.get("projector", "raw"),
                 **({"U_source": s["U_source"]} if "U_source" in s else {}),
             )
             for s in shells

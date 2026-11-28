@@ -144,21 +144,20 @@ def check_derivatives(calculation, properties):
     supercell the analytic crystal stress of a variational state is not implemented.
     """
     if "stress" in properties:
-        if calculation._basis_spec is not None:
-            reason = ("a strain changes the set of plane waves inside the band limit of the supercell orbitals, "
-                      "so a finite difference of the energy jumps; use method='dft' with a PAW-LCAO basis for stress")
-        else:
-            reason = "the analytic crystal stress of a variational state is not implemented; use method='dft' for stress"
+        reason = ("a strain changes the set of plane waves inside the band limit of the supercell orbitals, so a finite difference of the energy jumps; use method='dft' with a PAW-LCAO basis for stress"
+                  if calculation._basis_spec is not None else "the analytic crystal stress of a variational state is not implemented; use method='dft' for stress")
         raise NotImplementedError("no stress for a quantum method on a crystal: " + reason)
     if "forces" in properties:
-        if calculation._execute_circuits:
-            raise NotImplementedError(
-                "crystal forces need the state vector (HAO differences its energies, PAW-LCAO "
-                "differentiates it); a circuit run (shots, a device, execute_circuits) has none")
         if calculation._basis_spec is not None:
-            supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model),
-                        ("load_hamiltonian", calculation._load_hamiltonian))
+            if calculation._execute_circuits:
+                raise NotImplementedError(
+                    "crystal forces on an HAO or Gaussian basis need the state vector (they difference "
+                    "its energies); a circuit run (shots, a device, execute_circuits) has none")
+            supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model), ("load_hamiltonian", calculation._load_hamiltonian))
             calculation._session.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
+        elif calculation._execute_circuits and calculation._crystal_orbitals == "k-space":
+            raise NotImplementedError("measured device forces on a PAW-LCAO supercell use real supercell orbitals "
+                                      "rather than complex Bloch orbitals: pass crystal_orbitals='real-space'")
 
 
 def supercell(calculation):

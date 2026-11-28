@@ -2,11 +2,12 @@
 use super::invalid;
 use mandacaru_math::{Context, Result};
 use mandacaru_models::{
-    hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Spin,
+    hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Projector, hubbard::Spin,
     hubbard_liechtenstein as liechtenstein_model, hubbard_slater::Basis, hubbard_slater::Ratios,
     hubbard_spinor as spinor_model, hubbard_spinor::Layout as SpinorLayout,
     hubbard_spinor::Occupation as SpinorOcc,
 };
+use mandacaru_paw::shell::RealOrthonormalMetric;
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 
@@ -28,10 +29,17 @@ pub struct MolecularHubbardShell {
     pub j: f64,
     pub ratios: Ratios,
     pub weights: Vec<f64>,
+    /// Sphere norm fraction of the reference partial wave inside `r_cut` (`U8-a`).
+    pub sphere_fraction: Option<f64>,
     /// Subspace projector in the AO basis, shape `(m, 2l+1)`.
     pub q_ao: DMatrix<f64>,
     /// Subspace projector in the Loewdin orthonormal basis, shape `(m, 2l+1)`.
+    /// When `projector == Projector::Orthonormal`, this already carries `M^{-1/2}`:
+    /// `q = X^T q_ao M^{-1/2}` with `q^T q = I`.
     pub q: DMatrix<f64>,
+    /// Löwdin Gram metric `M = q_ao^T S^{-1} q_ao` when `projector == Projector::Orthonormal`;
+    /// `None` for `Projector::Raw`.
+    pub metric: Option<RealOrthonormalMetric>,
 }
 
 impl MolecularHubbardShell {
@@ -47,6 +55,7 @@ impl MolecularHubbardShell {
 #[derive(Clone)]
 pub struct MolecularHubbard {
     pub form: Form,
+    pub projector: Projector,
     pub shells: Vec<MolecularHubbardShell>,
 }
 
@@ -64,6 +73,10 @@ pub struct MolecularHubbardReport {
     /// Occupation matrix in the complex spherical harmonic basis `m = -l..l`.
     /// Shape `(spins, 2l+1, 2l+1)`.
     pub n: Vec<Matrix>,
+    /// Sphere norm fraction of the reference partial wave inside `r_cut` (`U8-a`).
+    pub sphere_fraction: Option<f64>,
+    /// Subspace projector mode (`"raw"` or `"orthonormal"`).
+    pub projector: Projector,
 }
 
 /// Unitary matrix `U` converting real (Cartesian) spherical harmonics `m = -l..l`
@@ -97,10 +110,7 @@ pub fn unitary_real_to_complex(l: usize) -> DMatrix<C64> {
 impl MolecularHubbard {
     /// The model's [`Hubbard`] of `shell`, in this container's form.
     fn parameters(&self, shell: &MolecularHubbardShell) -> Result<Hubbard> {
-        Ok(Hubbard {
-            form: self.form,
-            ..Hubbard::new(shell.u, shell.j)?
-        })
+        Hubbard::with_form(shell.u, shell.j, self.form)
     }
 
     /// The model evaluated at occupation matrices given in the **real** (Cartesian) harmonics
@@ -120,7 +130,10 @@ impl MolecularHubbard {
         channels: &[DMatrix<C64>],
     ) -> Result<(f64, Vec<DMatrix<C64>>)> {
         let p = shell.size();
-        let rotation = (self.form == Form::Liechtenstein).then(|| unitary_real_to_complex(shell.l));
+        let rotation = self
+            .form
+            .uses_slater_tensor()
+            .then(|| unitary_real_to_complex(shell.l));
         let flat: Vec<Vec<C64>> = channels
             .iter()
             .map(|n| {
@@ -132,12 +145,12 @@ impl MolecularHubbard {
             })
             .collect();
         let refs: Vec<&[C64]> = flat.iter().map(|v| v.as_slice()).collect();
+        let hubbard = self.parameters(shell)?;
         let eval = match self.form {
-            Form::Dudarev => model::evaluate(ctx, &self.parameters(shell)?, shell.l, spin, &refs)?,
-            Form::Liechtenstein => liechtenstein_model::evaluate_with_ratios(
+            Form::Dudarev => model::evaluate(ctx, &hubbard, shell.l, spin, &refs)?,
+            Form::Liechtenstein | Form::Amf => liechtenstein_model::evaluate_with_form_and_ratios(
                 ctx,
-                shell.u,
-                shell.j,
+                &hubbard,
                 shell.l,
                 &shell.ratios,
                 Basis::Complex,
@@ -298,6 +311,8 @@ impl MolecularHubbard {
                 energy_ha: energy,
                 trace: traces,
                 n: complex_n,
+                sphere_fraction: shell.sphere_fraction,
+                projector: self.projector,
             });
         }
 
@@ -322,8 +337,8 @@ impl MolecularHubbard {
         let hubbard = self.parameters(shell)?;
         match self.form {
             Form::Dudarev => spinor_model::evaluate(ctx, &hubbard, &occ),
-            Form::Liechtenstein => {
-                spinor_model::evaluate_liechtenstein_with_ratios(ctx, &hubbard, &shell.ratios, &occ)
+            Form::Liechtenstein | Form::Amf => {
+                spinor_model::evaluate_with_ratios(ctx, &hubbard, &shell.ratios, &occ)
             }
         }
     }
@@ -395,6 +410,8 @@ impl MolecularHubbard {
                 energy_ha: eval.energy,
                 trace: traces,
                 n: vec![n_up, n_dn],
+                sphere_fraction: shell.sphere_fraction,
+                projector: self.projector,
             });
         }
 

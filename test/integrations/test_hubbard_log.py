@@ -39,3 +39,18 @@ def test_a_run_without_the_correction_writes_no_hubbard_lines(tmp_path):
     log, _ = logged(tmp_path, "plain")
     assert "hubbard" not in log.read_text()
     assert "[SCF SUMMARY]" in log.read_text()
+
+
+def test_an_aufbau_inverted_scf_writes_not_aufbau_in_scf_summary(tmp_path):
+    """RD3.4: pin the ``occupation: not aufbau`` label in ``[SCF SUMMARY]``."""
+    log = tmp_path / "not_aufbau.log"
+    atoms = Atoms("O2", positions=[[0, 0, 0], [0.02, 0, 1.21]], cell=[6.0, 6.0, 7.0])
+    atoms.center()
+    atoms.calc = Mandacaru(
+        method="dft", xc="lda", grid_spacing=0.35, trace=False, txt=str(log),
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+        smearing={"method": "fermi-dirac", "width": 1e-6},
+    )
+    atoms.get_potential_energy()
+    summary = parse_output(str(log))["summary"]
+    assert summary["occupation"].startswith("not aufbau (inversion ")

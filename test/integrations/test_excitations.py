@@ -446,6 +446,20 @@ def test_a_spin_orbit_dataset_reaches_the_excited_state():
     assert abs(force - difference) < 2e-3, (force, difference)
 
 
+@pytest.mark.parametrize("xc", ["pbe+rvv10", "r2scan"])
+def test_spinor_rvv10_and_r2scan_have_excited_state_forces(xc):
+    """Spinor ``excited_state=`` forces run cleanly for ``pbe+rvv10`` and ``r2scan``,
+    giving finite, antisymmetric dimer forces with positive excitation energy."""
+    excited = hydrogen(xc=xc, paw_dataset="pbe-fr", grid_spacing=0.5,
+                       excited_state={"root": 3})
+    energy = excited.get_potential_energy()
+    assert np.isfinite(energy)
+    forces = excited.get_forces()
+    assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
+    assert abs(forces[0, 2] + forces[1, 2]) < 5e-2
+    assert abs(forces[1, 2]) > 0.1
+
+
 def test_a_magnetized_spinor_reference_has_excited_state_forces():
     """A magnetized spinor reference without spin-orbit coupling (H2+ from noncollinear initial
     moments) has excited-state forces (gated in Rust on H2+ and H3): its lowest state, a spin

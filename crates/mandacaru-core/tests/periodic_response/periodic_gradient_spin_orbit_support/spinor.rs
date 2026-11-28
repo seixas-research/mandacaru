@@ -153,5 +153,6 @@ pub fn frozen(toy: &Toy, seed: u64) -> Frozen<()> {
         fields: (),
         q: Vec::new(),
         hubbard: None,
+        hubbard_orthonormal: None,
     }
 }

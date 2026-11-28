@@ -280,6 +280,19 @@ impl Frame {
         } else {
             None
         };
+        let hub_op = match (
+            c.hubbard.as_ref().filter(|h| h.is_active()),
+            result.hubbard.as_ref(),
+        ) {
+            (Some(spec), Some(rep)) => Some(spec.operator_at_matrices(
+                c,
+                &rep.occupations,
+                if c.spinor { 0 } else { spin },
+                &point.projections,
+                &point.lowdin,
+            )?),
+            _ => None,
+        };
         let (e, coefficients, _) = diagonalize_with_exchange(
             c,
             point,
@@ -293,8 +306,8 @@ impl Frame {
                 .kinetic_potential
                 .as_ref()
                 .map(|v| &v.as_slice()[spin * n..(spin + 1) * n]),
-            // The converged DFT+U operator of this spin channel.
-            result.hubbard.as_ref().map(|h| &h.operators[spin]),
+            // The converged DFT+U operator of this spin channel (k-dependent for orthonormal).
+            hub_op.as_ref(),
             exchange.as_ref(),
         )?;
         let memory = ctx.reserve(product(&[c.bands() + components * c.p, bands.len(), 16])?)?;

@@ -763,7 +763,7 @@ class Mandacaru(ASEProperties, Calculator):
             self._geometry = value
             if isinstance(source, Atoms):
                 self.atoms = source.copy()
-            self.result = result
+            self.result = hubbard.warn_shells(result)
             cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
             periodic_magmom = result._raw["magnetic_moment"] if (self.method == "dft" and result.periodic is not None) else None
             particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None) else None

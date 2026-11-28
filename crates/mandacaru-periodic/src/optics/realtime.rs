@@ -46,7 +46,7 @@
 //! `dE_xc / dA = sum_s int v_tau,s (1 - n_v,s / n_s) j_s` (`j_s` kinetic), zero without a partial
 //! core: the run's current and the static field's trace both read it.
 //!
-//! Refused: a spinor meta-GGA crystal, hybrids (Q24), rVV10 (Q28), a meta-GGA with
+//! Refused: hybrids (Q24), a meta-GGA with
 //! `formulation="moved"` or `kernel="hartree"`, `formulation="moved"` with a time-dependent `A`,
 //! metals and fractional occupations (Q25), a charged cell, float32, a mesh not closed under
 //! `-k`, and a snapshot without a setup recipe. DFT+U is not refused with `formulation="moved"`
@@ -64,13 +64,13 @@ use super::{
             density, diagonalize_with_exchange, energy, exchange_correlation, local_potential,
             local_potential_with, sym_field,
         },
-        spinor::{diagonalize_with_exchange as spinor_diagonalize, lowdin_block},
+        spinor::lowdin_block,
         wannier::sampling::Frame,
         Crystal, KPoint, PeriodicResult,
     },
     momentum::{
-        basis_momenta_with_hubbard, check_inversion_closed, hubbard_operator, one_center_momentum,
-        transitions,
+        basis_momenta_with, basis_momenta_with_hubbard, check_inversion_closed, hubbard_operator,
+        kinetic_potential, one_center_momentum, transitions,
     },
 };
 use mandacaru_math::{
@@ -323,14 +323,8 @@ fn check_crystal(crystal: &Crystal, setup: &PeriodicSetup) -> Result<()> {
     {
         use mandacaru_models::capability::{check, Feature, Property::RealTime, System::Crystal};
         let xc = definition.name;
-        if crystal.spinor && definition.requires_tau {
-            check(Feature::SpinorMeta, Crystal, RealTime, xc)?;
-        }
         if definition.screened_exchange.is_some() {
             check(Feature::Hybrid, Crystal, RealTime, xc)?;
-        }
-        if definition.nonlocal_b.is_some() {
-            check(Feature::Rvv10, Crystal, RealTime, xc)?;
         }
     }
     if setup.charge.is_some_and(|q| q != 0.) {
@@ -624,7 +618,7 @@ impl<'a> CrystalMap<'a> {
         let hubbard = match c.hubbard.as_ref().filter(|h| h.is_active()) {
             Some(spec) => {
                 let n = spec.raw_occupations(c, &matrices)?;
-                Some((spec.operators(c, &n)?, spec.energy(c, &n)?))
+                Some((spec.operators_per_k(c, &n)?, spec.energy(c, &n)?))
             }
             None => None,
         };
@@ -638,17 +632,29 @@ impl<'a> CrystalMap<'a> {
                 let (s, k) = (idx / nk, idx % nk);
                 let point = &c.points[k];
                 let h = if c.spinor {
-                    let h = crate::terms::spinor_hamiltonian(
+                    let shared = meta.is_some();
+                    let mut h = crate::terms::spinor_hamiltonian(
                         c,
                         point,
                         &crate::terms::Potentials {
                             local: v,
                             moments: w,
-                            kinetic: None,
-                            hubbard: operators.map(|o| &o[0]),
+                            kinetic: kinetic.filter(|_| !shared),
+                            hubbard: operators.map(|o| &o[0][k]),
                             exchange: None,
                         },
                     )?;
+                    if let Some(t) = kinetic.filter(|_| shared) {
+                        let channels = c.field_channels();
+                        let mut ops = Vec::with_capacity(channels);
+                        for a in 0..channels {
+                            let weights = current_weights.as_ref().map(|w| w[a].as_slice());
+                            let operator =
+                                meta_operator(c, k, &t[a * n..(a + 1) * n], weights, gradients)?;
+                            ops.push((&operator + operator.adjoint()) * C64::new(0.5, 0.));
+                        }
+                        mandacaru_models::noncollinear::assemble_into(&mut h, &ops, c.m);
+                    }
                     let lowdin = lowdin_block(point, c.m, true);
                     lowdin.adjoint() * h * lowdin
                 } else {
@@ -661,7 +667,7 @@ impl<'a> CrystalMap<'a> {
                             local: &v[s * n..(s + 1) * n],
                             moments: w,
                             kinetic: kinetic.filter(|_| !shared).map(|t| &t[s * n..(s + 1) * n]),
-                            hubbard: operators.map(|o| &o[s]),
+                            hubbard: operators.map(|o| &o[s][k]),
                             exchange: None,
                         },
                         ws.as_mut(),
@@ -1009,8 +1015,16 @@ fn prepare_on(
     let mut momenta = Vec::with_capacity(tasks);
     for s in 0..c.spins {
         let hub = hubbard_operator(scf, state, s).map(|(op, _)| op);
+        // For `kernel="independent"`, `bare()` is never called during propagation, so the
+        // frozen-Hamiltonian velocity carries the meta-GGA commutator `1/2 (v_tau p + p v_tau)`.
+        // For `kernel="adiabatic"`, `gauge_invariant_kinetic` already couples `A` into `tau~`.
+        let kin = if request.kernel == Kernel::Independent {
+            kinetic_potential(scf, state, s)
+        } else {
+            None
+        };
         for point in &c.points {
-            let basis = basis_momenta_with_hubbard(
+            let basis = basis_momenta_with(
                 ctx,
                 &setup,
                 &grid_mesh,
@@ -1018,6 +1032,7 @@ fn prepare_on(
                 &one_center,
                 c.spinor,
                 hub,
+                kin,
             )?;
             momentum_residual = momentum_residual.max(basis.residual);
             let lowdin = lowdin_block(point, c.m, c.spinor);
@@ -1033,13 +1048,31 @@ fn prepare_on(
     let mut densities = Vec::with_capacity(tasks);
     for s in 0..c.spins {
         for point in &c.points {
+            let hub_op = match (
+                c.hubbard.as_ref().filter(|h| h.is_active()),
+                state.hubbard.as_ref(),
+            ) {
+                (Some(spec), Some(rep)) => Some(spec.operator_at_matrices(
+                    &c,
+                    &rep.occupations,
+                    if c.spinor { 0 } else { s },
+                    &point.projections,
+                    &point.lowdin,
+                )?),
+                _ => None,
+            };
             let (_, _, y) = if c.spinor {
-                spinor_diagonalize(
+                crate::spinor::diagonalize_with_solver(
                     &c,
                     point,
                     potential,
                     state.moment_potential.as_slice(),
-                    state.hubbard.as_ref().map(|h| &h.operators[0]),
+                    state.kinetic_potential.as_ref().map(|v| v.as_slice()),
+                    hub_op.as_ref(),
+                    None,
+                    crate::solver::Eigensolver::Direct,
+                    1e-2,
+                    0.0,
                     None,
                 )?
             } else {
@@ -1052,7 +1085,7 @@ fn prepare_on(
                         .kinetic_potential
                         .as_ref()
                         .map(|v| &v.as_slice()[s * n..(s + 1) * n]),
-                    state.hubbard.as_ref().map(|h| &h.operators[s]),
+                    hub_op.as_ref(),
                     None,
                 )?
             };

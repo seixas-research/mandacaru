@@ -14,7 +14,7 @@ use mandacaru_math::{product, Buffer, Result};
 use nalgebra::{Matrix3, Vector3};
 
 /// The grid points as `[x, y, z]` triples.
-pub(super) fn points(integrals: &MolecularIntegrals) -> Result<Buffer<f64>> {
+pub(crate) fn points(integrals: &MolecularIntegrals) -> Result<Buffer<f64>> {
     let n = integrals.grid.index.points();
     let mut out = integrals.context.allocate::<f64>(product(&[3, n])?)?;
     let workers = integrals.context.width().max(1).min(n.max(1));
@@ -336,7 +336,7 @@ pub(super) fn contract_combined(
 }
 
 /// The force on every atom from one action (`nocc * n` values).
-pub(super) fn contract(
+pub(crate) fn contract(
     integrals: &MolecularIntegrals,
     occupied: &[Occupied],
     points: &[f64],

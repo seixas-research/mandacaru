@@ -372,8 +372,8 @@ impl ResponseResult {
             .map(|g| {
                 let j_val = match (form, j_override) {
                     (Form::Dudarev, _) => j_override.unwrap_or(0.0),
-                    (Form::Liechtenstein, Some(jv)) => jv,
-                    (Form::Liechtenstein, None) => match j_vec {
+                    (Form::Liechtenstein | Form::Amf, Some(jv)) => jv,
+                    (Form::Liechtenstein | Form::Amf, None) => match j_vec {
                         Some(jv) => {
                             let vals: Vec<f64> = g.shells.iter().map(|&s| jv[s].max(0.0)).collect();
                             vals.iter().sum::<f64>() / vals.len() as f64
@@ -381,7 +381,7 @@ impl ResponseResult {
                         None => 0.0,
                     },
                 };
-                if j_val > g.u.max(0.0) {
+                if form == Form::Dudarev && j_val > g.u.max(0.0) {
                     return Err(invalid(format!(
                         "Hubbard J ({j_val:.4} Ha) exceeds extracted U ({:.4} Ha) for {:?}",
                         g.u, g.key

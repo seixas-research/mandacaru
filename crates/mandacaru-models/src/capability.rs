@@ -110,27 +110,12 @@ use Property::*;
 
 pub const REFUSALS: &[Refusal] = &[
     row(
-        Rvv10,
-        System::Crystal,
-        RealTime,
-        Unsupported,
-        "real-time propagation with rVV10 is not offered in v1 (Q28)",
-    ),
-    row(
         Hybrid,
         System::Crystal,
         RealTime,
         Unsupported,
         "real-time propagation of a hybrid crystal is not offered (one hybrid iteration per \
          step; owner decision Q24)",
-    ),
-    row(
-        SpinorMeta,
-        System::Crystal,
-        RealTime,
-        Unsupported,
-        "real-time propagation of a spinor meta-GGA crystal is not offered (noncollinear \
-         current tau is not implemented)",
     ),
     row(
         TsWithRvv10,
@@ -276,20 +261,20 @@ mod tests {
         let refused = |f, s, p| matches!(capability(f, s, p), Support::No(_));
         assert!(!refused(Rvv10, System::Molecule, LinearResponse));
         assert!(!refused(SpinorMeta, System::Molecule, LinearResponse));
-        assert!(refused(SpinorMeta, System::Crystal, RealTime));
+        assert!(!refused(SpinorMeta, System::Crystal, RealTime));
         assert!(refused(Hybrid, System::Crystal, RealTime));
         assert!(!refused(Hybrid, System::Molecule, RealTime));
         assert!(!refused(Ts, System::Molecule, Energy));
         assert!(!refused(Ts, System::Crystal, Stress));
         assert!(refused(TsWithRvv10, System::Crystal, Options));
         assert!(!refused(Rvv10, System::Molecule, RealTime));
-        assert!(refused(Rvv10, System::Crystal, RealTime));
-        let error = check(SpinorMeta, System::Crystal, RealTime, "r2scan").unwrap_err();
+        assert!(!refused(Rvv10, System::Crystal, RealTime));
+        let error = check(Hybrid, System::Crystal, RealTime, "hse06").unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)));
         assert!(
             error
                 .to_string()
-                .starts_with("real-time propagation of a spinor meta-GGA crystal"),
+                .starts_with("real-time propagation of a hybrid crystal"),
             "{error}"
         );
         let quoted = check(TsUnparametrized, System::Any, Energy, "hse06").unwrap_err();

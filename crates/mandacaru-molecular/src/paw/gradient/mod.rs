@@ -257,16 +257,17 @@ impl Response<'_> {
             gradient: contract(&pi.coulomb),
         });
         if include_hubbard {
-            if let Some(pi) = hubbard::derivatives(
+            if let Some(grad) = hubbard::collinear_force(
                 setup,
                 integrals,
                 self.occupied,
                 &self.projected,
+                &samples,
                 self.unrestricted,
             )? {
                 out.push(Contribution {
                     name: "hubbard/projection",
-                    gradient: contract(&pi),
+                    gradient: grad,
                 });
             }
         }

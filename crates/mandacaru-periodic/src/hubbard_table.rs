@@ -238,7 +238,8 @@ pub fn build(ctx: &Context, request: &Request, layout: &Layout<'_>) -> Result<Sp
             )
             .map_err(named)?;
             let electrons = shell::reference_electrons(&channel.occupations).map_err(named)?;
-            Ok((weights, electrons))
+            let frac = shell::sphere_fraction(ctx, &view, &species.r, &channel.occupations).ok();
+            Ok((weights, electrons, frac))
         },
     )
 }
@@ -310,7 +311,8 @@ pub fn build_paw(ctx: &Context, request: &Request, layout: &PawLayout<'_>) -> Re
                     .map_err(named)?;
             let electrons =
                 shell::reference_electrons(channel.occupations.data()).map_err(named)?;
-            Ok((weights, electrons))
+            let frac = shell::dataset_sphere_fraction(ctx, channel, ds.r.as_slice()).ok();
+            Ok((weights, electrons, frac))
         },
     )
 }
@@ -325,7 +327,7 @@ fn build_table(
         usize,
         &str,
         &mandacaru_models::hubbard_request::Entry,
-    ) -> Result<(Vec<f64>, f64)>,
+    ) -> Result<(Vec<f64>, f64, Option<f64>)>,
 ) -> Result<Spec> {
     // The shells in order of the first projector of each atom, as the crystal lists them.
     let mut shells: Vec<Slots> = Vec::new();
@@ -361,7 +363,7 @@ fn build_table(
             shells.len()
         )));
     }
-    let mut cache: HashMap<(usize, usize, &str), (Vec<f64>, f64)> = HashMap::new();
+    let mut cache: HashMap<(usize, usize, &str), (Vec<f64>, f64, Option<f64>)> = HashMap::new();
     let mut table = Vec::with_capacity(shells.len());
     for slots in &shells {
         let first = &projectors[slots.first];
@@ -376,7 +378,7 @@ fn build_table(
         if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
             e.insert(weights_for(species_index, l, basis, entry)?);
         }
-        let (weights, electrons) = &cache[&key];
+        let (weights, electrons, sphere_fraction) = &cache[&key];
         let moment = *moments.get(atom).filter(|m| m.is_finite()).ok_or_else(|| {
             invalid(format!(
                 "hubbard_u: atom {atom} needs a finite initial magnetic moment"
@@ -409,6 +411,7 @@ fn build_table(
             weights: weights.clone(),
             basis: Some(basis.to_string()),
             source: Some("user".to_string()),
+            sphere_fraction: *sphere_fraction,
             seed: Seed::Moment {
                 n_electrons: *electrons,
                 moment,
@@ -417,6 +420,7 @@ fn build_table(
     }
     Ok(Spec {
         form: request.form(),
+        projector: request.projector(),
         shells: table,
     })
 }
@@ -492,14 +496,16 @@ pub fn check_loaded(request: &Request, loaded: Option<&Spec>) -> Result<()> {
             .map(|s| (s.symbol.as_str(), s.l, s.u, s.j, s.ratios)),
     );
     let same_form = loaded.is_none_or(|spec| spec.form == request.form());
-    if file == wanted && same_form {
+    let same_projector = loaded.is_none_or(|spec| spec.projector == request.projector());
+    if file == wanted && same_form && same_projector {
         return Ok(());
     }
     Err(invalid(format!(
         "hubbard_u disagrees with the crystal file, which owns the DFT+U correction (file: {}; \
-         option: {}, energies in Hartree, form '{}'); drop the option to use the file's",
+         option: {}, energies in Hartree, form '{}', projector '{}'); drop the option to use the file's",
         show(&file),
         show(&wanted),
-        request.form().name()
+        request.form().name(),
+        request.projector().name()
     )))
 }

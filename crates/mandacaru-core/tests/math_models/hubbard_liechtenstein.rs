@@ -12,7 +12,9 @@ use mandacaru_math::{Context, Error};
 use mandacaru_models::{hubbard::evaluate, hubbard::Form, hubbard::Hubbard, hubbard::Spin};
 use mandacaru_models::{
     hubbard_liechtenstein::evaluate_with_basis, hubbard_liechtenstein::evaluate_with_coupling,
-    hubbard_liechtenstein::evaluate_with_ratios, hubbard_liechtenstein::Liechtenstein,
+    hubbard_liechtenstein::evaluate_with_form_and_ratios,
+    hubbard_liechtenstein::evaluate_with_ratios, hubbard_liechtenstein::linear,
+    hubbard_liechtenstein::Liechtenstein,
 };
 use mandacaru_models::{hubbard_slater::Basis, hubbard_slater::Coupling, hubbard_slater::Ratios};
 use nalgebra::DMatrix;
@@ -707,12 +709,33 @@ fn refusals() {
     let ev: Vec<f64> = (0..p).map(|k| 0.8 - 0.5 * k as f64 / p as f64).collect();
     let n = flat(&hermitian(p, &ev, &mut rng));
 
-    // l not 2 or 3 raises
+    // l > 3 raises
     let h = Hubbard::with_form(4.0, 1.0, Form::Liechtenstein).unwrap();
     assert!(matches!(
-        evaluate(&ctx, &h, 1, Spin::Restricted, &[&[C64::default(); 9]]),
-        Err(Error::Invalid(m)) if m.contains("d or f shell")
+        evaluate(&ctx, &h, 4, Spin::Restricted, &[&[C64::default(); 81]]),
+        Err(Error::Invalid(m)) if m.contains("s, p, d, or f shell")
     ));
+
+    // J > U is allowed for Liechtenstein (HL-D3)
+    let j_gt_u = Hubbard::with_form(1.0, 2.0, Form::Liechtenstein).unwrap();
+    let eval_j_gt_u = evaluate(&ctx, &j_gt_u, 2, Spin::Restricted, &[&n]).unwrap();
+    assert!(eval_j_gt_u.energy.is_finite());
+
+    // s (l = 0) and p (l = 1) shells evaluate cleanly and s matches Dudarev
+    let n_s = [C64::new(0.6, 0.0)];
+    let eval_s = evaluate(&ctx, &h, 0, Spin::Restricted, &[&n_s]).unwrap();
+    let dud_s = mandacaru_models::hubbard::evaluate(
+        &ctx,
+        &Hubbard::new(4.0, 1.0).unwrap(),
+        0,
+        Spin::Restricted,
+        &[&n_s],
+    )
+    .unwrap();
+    assert!((eval_s.energy - dud_s.energy).abs() < 1e-13);
+    let n_p = flat(&hermitian(3, &[0.8, 0.5, 0.2], &mut rng));
+    let eval_p = evaluate(&ctx, &h, 1, Spin::Restricted, &[&n_p]).unwrap();
+    assert!(eval_p.energy.is_finite());
 
     // Bad parameters
     assert!(matches!(
@@ -721,10 +744,6 @@ fn refusals() {
     ));
     assert!(matches!(
         Hubbard::with_form(1.0, -0.5, Form::Liechtenstein),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
-        Hubbard::with_form(1.0, 2.0, Form::Liechtenstein),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
@@ -818,4 +837,231 @@ fn custom_ratios_and_basis_evaluation() {
     let e_real =
         evaluate_with_basis(&ctx, 6.0, 1.0, 2, Basis::Real, Spin::Restricted, &[&n]).unwrap();
     assert!(e_real.energy.is_finite());
+}
+
+#[test]
+fn amf_vanishes_identically_on_uniform_shells_across_spdf() {
+    let ctx = context();
+    for (l, u, j) in [
+        (0, 4.5, 0.0),
+        (1, 5.2, 1.1),
+        (2, 6.0, 0.9),
+        (2, 1.2, 2.1), // J > U
+        (3, 7.0, 0.8),
+    ] {
+        let p = 2 * l + 1;
+        let h = Hubbard::with_form(u, j, Form::Amf).unwrap();
+        let ratios = Ratios::default_for(l).unwrap();
+        for basis in [Basis::Complex, Basis::Real] {
+            // Restricted fractional uniform shell
+            let n_r = flat(&(DMatrix::<C64>::identity(p, p) * C64::new(0.43, 0.0)));
+            let ev_r = evaluate_with_form_and_ratios(
+                &ctx,
+                &h,
+                l,
+                &ratios,
+                basis,
+                Spin::Restricted,
+                &[&n_r],
+            )
+            .unwrap();
+            assert!(
+                ev_r.energy.abs() < 1e-14,
+                "l={l} basis={basis:?} restricted E_U^AMF = {:e}",
+                ev_r.energy
+            );
+            assert!(
+                ev_r.per_u_eff.abs() < 1e-14,
+                "l={l} restricted dE/dU = {:e}",
+                ev_r.per_u_eff
+            );
+            assert!(
+                ev_r.per_j.abs() < 1e-14,
+                "l={l} restricted dE/dJ = {:e}",
+                ev_r.per_j
+            );
+            let max_v_r = ev_r.potentials[0]
+                .as_slice()
+                .iter()
+                .map(|z| z.norm())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_v_r < 1e-14,
+                "l={l} basis={basis:?} restricted max |V^AMF| = {max_v_r:e}"
+            );
+
+            // Unrestricted fractional uniform shell (different spin fillings)
+            let n_up = flat(&(DMatrix::<C64>::identity(p, p) * C64::new(0.73, 0.0)));
+            let n_dn = flat(&(DMatrix::<C64>::identity(p, p) * C64::new(0.29, 0.0)));
+            let ev_u = evaluate_with_form_and_ratios(
+                &ctx,
+                &h,
+                l,
+                &ratios,
+                basis,
+                Spin::Unrestricted,
+                &[&n_up, &n_dn],
+            )
+            .unwrap();
+            assert!(
+                ev_u.energy.abs() < 1e-14,
+                "l={l} basis={basis:?} unrestricted E_U^AMF = {:e}",
+                ev_u.energy
+            );
+            assert!(
+                ev_u.per_u_eff.abs() < 1e-14,
+                "l={l} unrestricted dE/dU = {:e}",
+                ev_u.per_u_eff
+            );
+            assert!(
+                ev_u.per_j.abs() < 1e-14,
+                "l={l} unrestricted dE/dJ = {:e}",
+                ev_u.per_j
+            );
+            for s in 0..2 {
+                let max_v = ev_u.potentials[s]
+                    .as_slice()
+                    .iter()
+                    .map(|z| z.norm())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_v < 1e-14,
+                    "l={l} basis={basis:?} spin={s} max |V^AMF| = {max_v:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn amf_collinear_derivatives_euler_homogeneity_and_kernel_linearity_symmetry() {
+    let ctx = context();
+    let mut rng = Lcg(919);
+    for (l, u, j) in [(0, 4.0, 0.0), (1, 5.0, 0.8), (2, 6.2, 1.1), (3, 7.1, 0.9)] {
+        let p = 2 * l + 1;
+        let h = Hubbard::with_form(u, j, Form::Amf).unwrap();
+        let ratios = Ratios::default_for(l).unwrap();
+
+        let ev_up: Vec<f64> = (0..p).map(|k| 0.85 - 0.55 * k as f64 / p as f64).collect();
+        let ev_dn: Vec<f64> = (0..p).map(|k| 0.15 + 0.45 * k as f64 / p as f64).collect();
+        let n_up = flat(&hermitian(p, &ev_up, &mut rng));
+        let n_dn = flat(&hermitian(p, &ev_dn, &mut rng));
+
+        let eval = evaluate(&ctx, &h, l, Spin::Unrestricted, &[&n_up, &n_dn]).unwrap();
+
+        // Euler homogeneity: E_U^AMF = 1/2 sum_s Re Tr[V^s n^s]
+        let mut euler = 0.0;
+        for (s, ns) in [&n_up, &n_dn].iter().enumerate() {
+            let vs = eval.potentials[s].as_slice();
+            for a in 0..p {
+                for b in 0..p {
+                    euler += 0.5 * (vs[a * p + b] * ns[b * p + a]).re;
+                }
+            }
+        }
+        assert!(
+            (eval.energy - euler).abs() < 1e-13 * eval.energy.abs().max(1.0),
+            "l={l} Euler mismatch: E={}, euler={}",
+            eval.energy,
+            euler
+        );
+
+        // Parameter derivatives dE/dU and dE/dJ vs central FD
+        let eps = 1e-6;
+        let hu_p = Hubbard::with_form(u + eps, j, Form::Amf).unwrap();
+        let hu_m = Hubbard::with_form(u - eps, j, Form::Amf).unwrap();
+        let fd_u = (evaluate(&ctx, &hu_p, l, Spin::Unrestricted, &[&n_up, &n_dn])
+            .unwrap()
+            .energy
+            - evaluate(&ctx, &hu_m, l, Spin::Unrestricted, &[&n_up, &n_dn])
+                .unwrap()
+                .energy)
+            / (2.0 * eps);
+        assert!(
+            (eval.per_u_eff - fd_u).abs() < 1e-9,
+            "l={l} dE/dU analytic={} fd={}",
+            eval.per_u_eff,
+            fd_u
+        );
+        if j > eps {
+            let hj_p = Hubbard::with_form(u, j + eps, Form::Amf).unwrap();
+            let hj_m = Hubbard::with_form(u, j - eps, Form::Amf).unwrap();
+            let fd_j = (evaluate(&ctx, &hj_p, l, Spin::Unrestricted, &[&n_up, &n_dn])
+                .unwrap()
+                .energy
+                - evaluate(&ctx, &hj_m, l, Spin::Unrestricted, &[&n_up, &n_dn])
+                    .unwrap()
+                    .energy)
+                / (2.0 * eps);
+            assert!(
+                (eval.per_j - fd_j).abs() < 1e-9,
+                "l={l} dE/dJ analytic={} fd={}",
+                eval.per_j,
+                fd_j
+            );
+        }
+
+        // Kernel linearity: V(n + dn) - V(n) == linear(dn)
+        let d1_up = flat(&hermitian(p, &vec![0.13; p], &mut rng));
+        let d1_dn = flat(&hermitian(p, &vec![-0.09; p], &mut rng));
+        let d2_up = flat(&hermitian(p, &vec![-0.07; p], &mut rng));
+        let d2_dn = flat(&hermitian(p, &vec![0.11; p], &mut rng));
+
+        let n_plus_up: Vec<C64> = n_up.iter().zip(&d1_up).map(|(a, b)| a + b).collect();
+        let n_plus_dn: Vec<C64> = n_dn.iter().zip(&d1_dn).map(|(a, b)| a + b).collect();
+        let eval_plus =
+            evaluate(&ctx, &h, l, Spin::Unrestricted, &[&n_plus_up, &n_plus_dn]).unwrap();
+        let k1 = linear(
+            &ctx,
+            &h,
+            l,
+            &ratios,
+            Basis::Complex,
+            Spin::Unrestricted,
+            &[&d1_up, &d1_dn],
+        )
+        .unwrap();
+        let k2 = linear(
+            &ctx,
+            &h,
+            l,
+            &ratios,
+            Basis::Complex,
+            Spin::Unrestricted,
+            &[&d2_up, &d2_dn],
+        )
+        .unwrap();
+
+        for s in 0..2 {
+            let vp = eval_plus.potentials[s].as_slice();
+            let v0 = eval.potentials[s].as_slice();
+            let kv = k1[s].as_slice();
+            for idx in 0..p * p {
+                let diff = ((vp[idx] - v0[idx]) - kv[idx]).norm();
+                assert!(
+                    diff < 1e-14,
+                    "l={l} spin={s} kernel linearity diff = {diff:e}"
+                );
+            }
+        }
+
+        // Kernel symmetry: Re Tr[d1 K[d2]] == Re Tr[d2 K[d1]]
+        let mut lhs = 0.0;
+        let mut rhs = 0.0;
+        for (s, (d1, d2)) in [(&d1_up, &d2_up), (&d1_dn, &d2_dn)].iter().enumerate() {
+            let k2s = k2[s].as_slice();
+            let k1s = k1[s].as_slice();
+            for a in 0..p {
+                for b in 0..p {
+                    lhs += (d1[a * p + b] * k2s[b * p + a]).re;
+                    rhs += (d2[a * p + b] * k1s[b * p + a]).re;
+                }
+            }
+        }
+        assert!(
+            (lhs - rhs).abs() < 1e-14,
+            "l={l} kernel symmetry diff = {:e}",
+            (lhs - rhs).abs()
+        );
+    }
 }

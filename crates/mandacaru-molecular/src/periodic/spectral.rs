@@ -223,10 +223,11 @@ impl crate::MeanField {
     /// The `k`-space Bloch model of a generalized (spinor) reference of a spin-orbit crystal: the
     /// Bloch sums of each spin block (`I2 x U`) block-diagonalize its `2m x 2m` Fock by crystal
     /// momentum (checked; spin-orbit coupling conserves it, not the spin), each `2n x 2n` block
-    /// gives `2n` Bloch spinors of one momentum, sorted by energy, and the model is built on them
-    /// with one momentum label per spinor. The full space with a dense two-body only: an active
-    /// space and a factorized two-body are refused by name, and no crystal point symmetry is
-    /// attached (a spinor needs the double group).
+    /// gives `2n` Bloch spinors of one momentum, sorted by energy into Kramers-pair slots
+    /// (`[0..m]` first partner, `[m..2m]` second partner), and the model is built on them with one
+    /// momentum label per spinor. Supports energy-ordered Kramers-pair active spaces (`frozen`,
+    /// `orbitals`) and both dense and double-factorized (`SpinorFactorized`) two-body
+    /// representations; no crystal point symmetry is attached (a spinor needs the double group).
     fn spinor_bloch_model(
         &self,
         integrals: &MolecularIntegrals,
@@ -236,27 +237,30 @@ impl crate::MeanField {
         Arc<crate::transform::Model>,
         mandacaru_algebra::CrystalMomentum,
     )> {
+        use crate::active::{core_orbitals, indices, ActiveSpaceMethod};
         use crate::double_factorized::Representation;
-        if specification.is_some() || !matches!(representation, Representation::Dense) {
-            return Err(mandacaru_math::Error::Unsupported(
-                "crystal_orbitals='k-space' on a spin-orbit crystal takes the full space with a \
-                 dense two-body: an active space or a factorized two-body runs with \
-                 crystal_orbitals='real-space'"
-                    .into(),
-            ));
-        }
+        use crate::frame::clusters;
+        use crate::spinor_factorized::SpinorFactorized;
+        use serde_json::Value;
+
         integrals.require_hartree_fock_core()?;
         self.require_frame()?;
         let supercell = integrals.supercell.as_ref().ok_or_else(|| {
             invalid("crystal_orbitals='k-space' needs a periodic supercell calculation")
         })?;
         let m = integrals.m();
+        let n = 2 * m;
         let cells = supercell.orbital_cells(&integrals.basis)?;
         let (np, mesh) = (cells.n_primitive, supercell.mesh);
         let nk = supercell.n_cells();
-        if self.model_orbitals.shape() != (2 * m, 2 * m)
+        let coefficients = self
+            .coefficients
+            .first()
+            .filter(|c| c.shape() == (n, n))
+            .ok_or_else(|| invalid("the spinor mean field does not span the supercell basis"))?;
+        if self.model_orbitals.shape() != (n, n)
             || self.energies.len() != 1
-            || self.energies[0].len() != 2 * m
+            || self.energies[0].len() != n
         {
             return Err(invalid(
                 "the spinor mean field does not span the supercell basis",
@@ -266,7 +270,7 @@ impl crate::MeanField {
         // spin `s`.
         let translations = supercell.cell_translations();
         let norm = 1. / (nk as f64).sqrt();
-        let mut u = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        let mut u = DMatrix::<C64>::zeros(n, n);
         let mut momenta = Vec::with_capacity(nk);
         for q0 in 0..mesh[0] {
             for q1 in 0..mesh[1] {
@@ -289,13 +293,13 @@ impl crate::MeanField {
             }
         }
         let levels = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
-            2 * m,
+            n,
             self.energies[0].iter().map(|v| C64::new(*v, 0.)),
         ));
-        let fock = u.adjoint() * &self.model_orbitals * levels * self.model_orbitals.adjoint() * &u;
+        let fock = u.adjoint() * coefficients * levels * coefficients.adjoint() * &u;
         let momentum_of = |r: usize| (r % m) / np;
-        for r in 0..2 * m {
-            for c in 0..2 * m {
+        for r in 0..n {
+            for c in 0..n {
                 if momentum_of(r) != momentum_of(c) && fock[(r, c)].norm() > 1e-6 {
                     return Err(invalid(
                         "the spinor mean-field Fock matrix breaks crystal translation symmetry across k-blocks",
@@ -303,7 +307,7 @@ impl crate::MeanField {
                 }
             }
         }
-        let mut orbitals = Vec::with_capacity(2 * m);
+        let mut orbitals = Vec::with_capacity(n);
         for (q, &k) in momenta.iter().enumerate() {
             let slots: Vec<usize> = (0..2)
                 .flat_map(|s| (0..np).map(move |b| s * m + q * np + b))
@@ -311,7 +315,7 @@ impl crate::MeanField {
             let block = DMatrix::from_fn(2 * np, 2 * np, |i, j| fock[(slots[i], slots[j])]);
             let (values, vectors) = eigen((&block + block.adjoint()) * C64::new(0.5, 0.))?;
             for b in 0..2 * np {
-                let column: Vec<C64> = (0..2 * m)
+                let column: Vec<C64> = (0..n)
                     .map(|row| {
                         slots
                             .iter()
@@ -328,17 +332,253 @@ impl crate::MeanField {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let mut bloch = DMatrix::<C64>::zeros(2 * m, 2 * m);
-        let mut labels = Vec::with_capacity(2 * m);
-        for (column, (_, k, _, values)) in orbitals.into_iter().enumerate() {
-            labels.push([k[0] as i64, k[1] as i64, k[2] as i64]);
+        // Canonical spinor slot layout: pair `p` occupies slots `p` and `m + p`, so the reference
+        // determinant occupies `[0..n_a, m..m + n_b]`, the `n_e` lowest-energy Bloch spinors.
+        let mut bloch = DMatrix::<C64>::zeros(n, n);
+        let mut labels = vec![[0i64; 3]; n];
+        let mut sorted_energies = Vec::with_capacity(n);
+        for (idx, (energy, k, _, values)) in orbitals.into_iter().enumerate() {
+            sorted_energies.push(energy);
+            let slot = if idx % 2 == 0 { idx / 2 } else { m + idx / 2 };
+            labels[slot] = [k[0] as i64, k[1] as i64, k[2] as i64];
             for (row, v) in values.into_iter().enumerate() {
-                bloch[(row, column)] = v;
+                bloch[(row, slot)] = v;
             }
         }
-        let mut model = self.build_model_from_orbitals(integrals, &bloch)?;
+
+        if specification.is_none() && matches!(representation, Representation::Dense) {
+            let mut model = self.build_model_from_orbitals(integrals, &bloch)?;
+            model.bloch_orbitals = Some(bloch);
+            let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, labels)?;
+            return Ok((Arc::new(model), momentum));
+        }
+
+        let spec_str = specification.unwrap_or("{}");
+        let spec: Value = serde_json::from_str(spec_str).map_err(|e| invalid(e.to_string()))?;
+        let object = spec
+            .as_object()
+            .ok_or_else(|| invalid("active_space must be an object"))?;
+        if object.keys().any(|k| {
+            ![
+                "method",
+                "orbitals",
+                "threshold",
+                "frozen",
+                "symmetry",
+                "correlating_pairs",
+                "pno_cutoff",
+                "full_domains",
+                "amplitude_tolerance",
+            ]
+            .contains(&k.as_str())
+        }) {
+            return Err(invalid("unknown active_space option"));
+        }
+        let unsupported = |what: &str| {
+            mandacaru_math::Error::Unsupported(format!(
+                "{what} is not available for an active space of a spinor (generalized \
+                 Hartree-Fock) reference: its pairs are selected by orbital energy, with 'frozen' \
+                 and 'orbitals' only"
+            ))
+        };
+        let method_name = if spec["method"].is_null() {
+            "energy"
+        } else {
+            spec["method"]
+                .as_str()
+                .ok_or_else(|| invalid("active-space method must be a string"))?
+        };
+        if ActiveSpaceMethod::parse(method_name) != Some(ActiveSpaceMethod::Energy) {
+            return Err(unsupported(&format!(
+                "the selection method {method_name:?}"
+            )));
+        }
+        for key in [
+            "threshold",
+            "correlating_pairs",
+            "symmetry",
+            "pno_cutoff",
+            "full_domains",
+            "amplitude_tolerance",
+        ] {
+            if !matches!(spec[key], Value::Null | Value::Bool(false)) {
+                return Err(unsupported(&format!("the option {key:?}")));
+            }
+        }
+        if specification.is_some() && !self.converged {
+            return Err(invalid(
+                "active spaces require a converged mean-field state",
+            ));
+        }
+        let electrons = self.particles[0] + self.particles[1];
+        let full = electrons / 2;
+        let occupied_pairs = electrons.div_ceil(2);
+        let mut frozen = match &spec["frozen"] {
+            Value::Null => vec![],
+            Value::String(s) if s == "auto" => (0..core_orbitals(integrals)).collect(),
+            value => indices(value, m)?,
+        };
+        if frozen.iter().any(|&k| k >= full) {
+            return Err(invalid("frozen Kramers pairs must be fully occupied"));
+        }
+        let candidates: Vec<usize> = (0..m).filter(|k| !frozen.contains(k)).collect();
+        let active: Vec<usize> = match &spec["orbitals"] {
+            Value::Null => candidates,
+            Value::Array(_) => indices(&spec["orbitals"], m)?,
+            Value::Number(num) => {
+                let count = num
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&c| c > 0 && c <= candidates.len())
+                    .ok_or_else(|| {
+                        invalid("active count exceeds remaining Kramers pairs or is zero")
+                    })?;
+                candidates[..count].to_vec()
+            }
+            Value::Object(counts) => {
+                if counts
+                    .keys()
+                    .any(|k| !["occupied", "virtual"].contains(&k.as_str()))
+                {
+                    return Err(invalid("orbital counts accept occupied and virtual"));
+                }
+                let available = occupied_pairs - frozen.len();
+                let get = |key: &str, default: usize| -> Result<usize> {
+                    counts.get(key).map_or(Ok(default), |v| {
+                        v.as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|&i| i <= default)
+                            .ok_or_else(|| invalid("active count exceeds available Kramers pairs"))
+                    })
+                };
+                let keep = get("occupied", available)?;
+                let virtuals = get("virtual", m - occupied_pairs)?;
+                let extra: Vec<usize> = (0..full)
+                    .filter(|k| !frozen.contains(k))
+                    .take(available - keep)
+                    .collect();
+                if extra.len() != available - keep {
+                    return Err(invalid(
+                        "the half-filled Kramers pair cannot be frozen: keep at least one occupied pair",
+                    ));
+                }
+                frozen.extend(extra);
+                frozen.sort_unstable();
+                (0..occupied_pairs + virtuals)
+                    .filter(|k| !frozen.contains(k))
+                    .collect()
+            }
+            _ => return Err(invalid("invalid active orbital selection")),
+        };
+        if active.is_empty()
+            || active.iter().any(|k| frozen.contains(k))
+            || (0..occupied_pairs).any(|k| !frozen.contains(&k) && !active.contains(&k))
+        {
+            return Err(invalid(
+                "occupied Kramers pairs must be frozen or active, and the active space must be nonempty",
+            ));
+        }
+        // No exactly degenerate group of Bloch spinors may be cut.
+        let role = |spinor: usize| {
+            let k = spinor / 2;
+            if frozen.contains(&k) {
+                0
+            } else if active.contains(&k) {
+                1
+            } else {
+                2
+            }
+        };
+        for group in clusters(&sorted_energies, &[(0..n).collect()])? {
+            if group.iter().any(|&s| role(s) != role(group[0])) {
+                return Err(mandacaru_math::Error::Unsupported(format!(
+                    "the active space splits an exactly degenerate group of Bloch spinors \
+                     (spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): choose an active \
+                     space that keeps the group whole",
+                    sorted_energies[group[0]],
+                    group
+                        .iter()
+                        .map(|s| s / 2)
+                        .collect::<std::collections::BTreeSet<_>>()
+                )));
+            }
+        }
+        let ctx = &integrals.context;
+        let slots = |pairs: &[usize]| -> Vec<usize> {
+            pairs
+                .iter()
+                .copied()
+                .chain(pairs.iter().map(|&k| m + k))
+                .collect()
+        };
+        let (core, kept) = (slots(&frozen), slots(&active));
+        let mut model = match representation {
+            Representation::Dense => {
+                let mut selected: Vec<usize> = frozen.iter().chain(&active).copied().collect();
+                selected.sort_unstable();
+                let columns = slots(&selected);
+                let selected_orbitals =
+                    DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
+                let (one, two) = self.model_tensors(integrals, &selected_orbitals)?;
+                let mut reference = crate::transform::Model::new(
+                    ctx,
+                    selected.len(),
+                    [electrons.div_ceil(2), electrons / 2],
+                    one,
+                    two,
+                    integrals.nuclear,
+                    true,
+                )?;
+                reference.exchange_madelung = integrals.exchange_madelung()?;
+                let position = |k: &usize| selected.iter().position(|s| s == k).unwrap_or(0);
+                reference.reduce(
+                    ctx,
+                    &frozen.iter().map(position).collect::<Vec<_>>(),
+                    &active.iter().map(position).collect::<Vec<_>>(),
+                )?
+            }
+            Representation::DoubleFactorized { truncation } => {
+                let columns: Vec<usize> = core.iter().chain(&kept).copied().collect();
+                let selected_orbitals =
+                    DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
+                let eri = integrals.eri()?;
+                let (factorized, terms) = SpinorFactorized::from_eri(
+                    ctx,
+                    &eri,
+                    &selected_orbitals,
+                    core.len(),
+                    truncation,
+                )?;
+                let size = kept.len();
+                let h = selected_orbitals.adjoint()
+                    * integrals.core_operator(self.method)?
+                    * &selected_orbitals;
+                let mut constant = integrals.nuclear + terms.constant;
+                constant += (0..core.len()).map(|i| h[(i, i)].re).sum::<f64>();
+                let mut one = ctx.allocate::<C64>(product(&[size, size])?)?;
+                for p in 0..size {
+                    for q in 0..size {
+                        one.as_mut_slice()[p * size + q] =
+                            h[(core.len() + p, core.len() + q)] + terms.one[p * size + q];
+                    }
+                }
+                let rest = electrons - core.len();
+                let mut model = crate::transform::Model::spinor_double_factorized(
+                    ctx,
+                    [rest.div_ceil(2), rest / 2],
+                    one,
+                    factorized,
+                    constant,
+                )?;
+                model.exchange_madelung = integrals.exchange_madelung()?;
+                model
+            }
+        };
+        let active_k: Vec<[i64; 3]> = kept.iter().map(|&idx| labels[idx]).collect();
+        model.orbital_indices = kept;
+        model.frozen_indices = core;
         model.bloch_orbitals = Some(bloch);
-        let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, labels)?;
+        let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, active_k)?;
         Ok((Arc::new(model), momentum))
     }
 

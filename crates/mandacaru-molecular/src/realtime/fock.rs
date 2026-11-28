@@ -259,15 +259,15 @@ impl<'a> MolecularMap<'a> {
                 spin_orbit,
                 shared,
             } => {
-                let eval = spinor_dft::spinor_parts(
+                let eval = spinor_dft::spinor_parts_realtime(
                     integrals,
                     &densities[0],
                     name,
                     spin_orbit.as_ref(),
                     shared,
-                )?
-                .0;
-                self.xc_current = [[0.; 3]; 2];
+                    field,
+                )?;
+                self.xc_current = [eval.xc_current, [0.; 3]];
                 Ok((vec![eval.fock], eval.energy))
             }
             Theory::HartreeFock { core, eri } => {

@@ -22,7 +22,7 @@
 use super::{
     elements::atomic_number,
     functional,
-    hubbard::{shell_l, shell_letter, Form},
+    hubbard::{shell_l, shell_letter, Form, Projector},
     hubbard_slater::Ratios,
     invalid,
 };
@@ -33,16 +33,31 @@ use std::borrow::Cow;
 /// The shape of the option, quoted in the message for a mapping that is not one.
 const EXAMPLE: &str = "{'Ni': {'l': 'd', 'U': 6.0, 'J': 0.0}}";
 /// The keys a shell may carry.
-const REQUIRED: [&str; 2] = ["l", "U"];
-const OPTIONAL: [&str; 4] = ["J", "form", "f4_f2", "f6_f2"];
+const UJ_KEYS: [&str; 4] = ["U", "J", "f4_f2", "f6_f2"];
+const SLATER_KEYS: [&str; 4] = ["F0", "F2", "F4", "F6"];
+const ALL_KEYS: [&str; 11] = [
+    "l",
+    "form",
+    "projector",
+    "U",
+    "J",
+    "f4_f2",
+    "f6_f2",
+    "F0",
+    "F2",
+    "F4",
+    "F6",
+];
 
 /// One element's correlated shell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub symbol: String,
-    /// Angular momentum of the shell: 2 for `d`, 3 for `f`.
+    /// Angular momentum of the shell: 0 for `s`, 1 for `p`, 2 for `d`, 3 for `f`.
     pub l: usize,
     pub form: Form,
+    /// Subspace projector mode (`"raw"` default `HU-D1`, or `"orthonormal"` Löwdin).
+    pub projector: Projector,
     /// Hartree.
     pub u: f64,
     /// Hartree.
@@ -56,7 +71,7 @@ impl Entry {
     pub fn u_eff(&self) -> f64 {
         self.u - self.j
     }
-    /// The shell letter, `'d'` or `'f'`.
+    /// The shell letter: `'s'`, `'p'`, `'d'`, or `'f'`.
     pub fn letter(&self) -> char {
         shell_letter(self.l).unwrap_or('?')
     }
@@ -130,21 +145,32 @@ impl Entry {
                 "hubbard_u: '{symbol}' is not an element symbol"
             )));
         }
-        let keys = value.as_object().filter(|shell| {
-            REQUIRED.iter().all(|k| shell.contains_key(*k))
-                && shell
-                    .keys()
-                    .all(|k| REQUIRED.contains(&k.as_str()) || OPTIONAL.contains(&k.as_str()))
-        });
-        let Some(shell) = keys else {
+        let Some(shell) = value.as_object() else {
             return Err(invalid(format!(
-                "hubbard_u['{symbol}'] needs the keys 'l' and 'U' and may have 'J', 'form', \
-                 'f4_f2', and 'f6_f2', got {value}"
+                "hubbard_u['{symbol}'] needs the keys 'l' and 'U' (or 'F0' for form='liechtenstein' or 'amf') \
+                 and may have 'J', 'form', 'projector', 'f4_f2', 'f6_f2', 'F2', 'F4', and 'F6', got {value}"
             )));
         };
+        if !shell.contains_key("l")
+            || !shell.keys().all(|k| ALL_KEYS.contains(&k.as_str()))
+            || (!shell.contains_key("U") && !shell.contains_key("F0"))
+        {
+            return Err(invalid(format!(
+                "hubbard_u['{symbol}'] needs the keys 'l' and 'U' (or 'F0' for form='liechtenstein' or 'amf') \
+                 and may have 'J', 'form', 'projector', 'f4_f2', 'f6_f2', 'F2', 'F4', and 'F6', got {value}"
+            )));
+        }
+        let has_uj = UJ_KEYS.iter().any(|k| shell.contains_key(*k));
+        let has_slater = SLATER_KEYS.iter().any(|k| shell.contains_key(*k));
+        if has_uj && has_slater {
+            return Err(invalid(format!(
+                "hubbard_u['{symbol}']: cannot mix 'U'/'J'/'f4_f2'/'f6_f2' with explicit Slater \
+                 integrals 'F0'/'F2'/'F4'/'F6'"
+            )));
+        }
         let l = shell["l"].as_str().and_then(shell_l).ok_or_else(|| {
             invalid(format!(
-                "hubbard_u['{symbol}']: the shell 'l' must be 'd' or 'f', got {}",
+                "hubbard_u['{symbol}']: the shell 'l' must be 's', 'p', 'd', or 'f', got {}",
                 shell["l"]
             ))
         })?;
@@ -160,41 +186,172 @@ impl Entry {
                 .and_then(Form::parse)
                 .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?,
         };
-        let u = energy(symbol, "U", &shell["U"])?;
-        let j = match shell.get("J") {
-            None => 0.,
-            Some(j) => energy(symbol, "J", j)?,
+        let projector = match shell.get("projector") {
+            None => Projector::Raw,
+            Some(name) => name
+                .as_str()
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "hubbard_u['{symbol}']: projector must be a string, got {name}"
+                    ))
+                })
+                .and_then(Projector::parse)
+                .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?,
         };
-        if j > u {
-            return Err(invalid(format!(
-                "hubbard_u['{symbol}']: J = {j} eV exceeds U = {u} eV (U_eff = U - J would be \
-                 negative)"
-            )));
-        }
-        let f4_f2 = shell
-            .get("f4_f2")
-            .map(|v| ratio(symbol, "f4_f2", v))
-            .transpose()?;
-        let f6_f2 = shell
-            .get("f6_f2")
-            .map(|v| ratio(symbol, "f6_f2", v))
-            .transpose()?;
-        if form != Form::Liechtenstein && (f4_f2.is_some() || f6_f2.is_some()) {
-            return Err(invalid(format!(
-                "hubbard_u['{symbol}']: 'f4_f2' and 'f6_f2' are only valid with form='{}'",
-                Form::Liechtenstein.name()
-            )));
-        }
-        let ratios = Ratios::new(l, f4_f2, f6_f2)
-            .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?;
+        let (u, j, ratios) = if has_slater {
+            if !form.uses_slater_tensor() {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: explicit Slater integrals 'F0'/'F2'/'F4'/'F6' are \
+                     only valid with form='{}' or '{}'",
+                    Form::Liechtenstein.name(),
+                    Form::Amf.name()
+                )));
+            }
+            parse_slater_integrals(symbol, l, shell)?
+        } else {
+            let u = energy(symbol, "U", &shell["U"])?;
+            let j = match shell.get("J") {
+                None => 0.,
+                Some(j) => energy(symbol, "J", j)?,
+            };
+            if form == Form::Dudarev && j > u {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: J = {j} eV exceeds U = {u} eV (U_eff = U - J would be \
+                     negative)"
+                )));
+            }
+            let f4_f2 = shell
+                .get("f4_f2")
+                .map(|v| ratio(symbol, "f4_f2", v))
+                .transpose()?;
+            let f6_f2 = shell
+                .get("f6_f2")
+                .map(|v| ratio(symbol, "f6_f2", v))
+                .transpose()?;
+            if !form.uses_slater_tensor() && (f4_f2.is_some() || f6_f2.is_some()) {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: 'f4_f2' and 'f6_f2' are only valid with form='{}' or '{}'",
+                    Form::Liechtenstein.name(),
+                    Form::Amf.name()
+                )));
+            }
+            let ratios = Ratios::new(l, f4_f2, f6_f2)
+                .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?;
+            (u, j, ratios)
+        };
         Ok(Self {
             symbol: symbol.to_string(),
             l,
             form,
+            projector,
             u: u / HARTREE_TO_EV,
             j: j / HARTREE_TO_EV,
             ratios,
         })
+    }
+}
+
+/// Resolves explicit Slater integrals `("F0", "F2", "F4", "F6")` (in eV) into `(U, J, Ratios)`
+/// using the exact FLL tensor-trace formulas (`HL-D4`).
+fn parse_slater_integrals(
+    symbol: &str,
+    l: usize,
+    shell: &serde_json::Map<String, Value>,
+) -> Result<(f64, f64, Ratios)> {
+    let f0 = energy(symbol, "F0", &shell["F0"])?;
+    let f2 = shell
+        .get("F2")
+        .map(|v| energy(symbol, "F2", v))
+        .transpose()?;
+    let f4 = shell
+        .get("F4")
+        .map(|v| energy(symbol, "F4", v))
+        .transpose()?;
+    let f6 = shell
+        .get("F6")
+        .map(|v| energy(symbol, "F6", v))
+        .transpose()?;
+    match l {
+        0 => {
+            if f2.is_some() || f4.is_some() || f6.is_some() {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: an 's' shell only has Slater integral 'F0'"
+                )));
+            }
+            Ok((f0, 0., Ratios::default_for(0)?))
+        }
+        1 => {
+            if f4.is_some() || f6.is_some() {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: a 'p' shell only has Slater integrals 'F0' and 'F2'"
+                )));
+            }
+            let f2 = f2.unwrap_or(0.);
+            Ok((f0, f2 / 5., Ratios::default_for(1)?))
+        }
+        2 => {
+            if f6.is_some() {
+                return Err(invalid(format!(
+                    "hubbard_u['{symbol}']: a 'd' shell only has Slater integrals 'F0', 'F2', and 'F4'"
+                )));
+            }
+            let f2 = f2.unwrap_or(0.);
+            let f4 = match (f2 > 0., f4) {
+                (true, Some(v)) => v,
+                (true, None) => {
+                    return Err(invalid(format!(
+                        "hubbard_u['{symbol}']: a 'd' shell with F2 > 0 requires 'F4'"
+                    )));
+                }
+                (false, Some(v)) if v > 0. => {
+                    return Err(invalid(format!(
+                        "hubbard_u['{symbol}']: 'F2' must be positive when 'F4' is nonzero"
+                    )));
+                }
+                (false, _) => 0.,
+            };
+            let j = (f2 + f4) / 14.;
+            let ratios = if f2 > 0. {
+                Ratios::new(2, Some(f4 / f2), None)
+                    .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?
+            } else {
+                Ratios::default_for(2)?
+            };
+            Ok((f0, j, ratios))
+        }
+        3 => {
+            let f2 = f2.unwrap_or(0.);
+            let (f4, f6) = match (f2 > 0., f4, f6) {
+                (true, Some(v4), Some(v6)) => (v4, v6),
+                (true, _, _) => {
+                    return Err(invalid(format!(
+                        "hubbard_u['{symbol}']: an 'f' shell with F2 > 0 requires 'F4' and 'F6'"
+                    )));
+                }
+                (false, Some(v4), _) if v4 > 0. => {
+                    return Err(invalid(format!(
+                        "hubbard_u['{symbol}']: 'F2' must be positive when 'F4' or 'F6' is nonzero"
+                    )));
+                }
+                (false, _, Some(v6)) if v6 > 0. => {
+                    return Err(invalid(format!(
+                        "hubbard_u['{symbol}']: 'F2' must be positive when 'F4' or 'F6' is nonzero"
+                    )));
+                }
+                (false, _, _) => (0., 0.),
+            };
+            let j = (2. / 45.) * f2 + (1. / 33.) * f4 + (50. / 1287.) * f6;
+            let ratios = if f2 > 0. {
+                Ratios::new(3, Some(f4 / f2), Some(f6 / f2))
+                    .map_err(|e| invalid(format!("hubbard_u['{symbol}']: {e}")))?
+            } else {
+                Ratios::default_for(3)?
+            };
+            Ok((f0, j, ratios))
+        }
+        _ => Err(invalid(format!(
+            "hubbard_u['{symbol}']: unsupported shell l = {l}"
+        ))),
     }
 }
 
@@ -223,6 +380,16 @@ impl Request {
                 other.form.name()
             )));
         }
+        if let Some(other) = entries.iter().find(|e| e.projector != entries[0].projector) {
+            return Err(invalid(format!(
+                "hubbard_u: {} uses the projector '{}' and {} uses '{}'; one projector applies to \
+                 the whole calculation",
+                entries[0].symbol,
+                entries[0].projector.name(),
+                other.symbol,
+                other.projector.name()
+            )));
+        }
         Ok(Self { entries })
     }
 
@@ -237,6 +404,11 @@ impl Request {
     /// The form of the calculation (the entries agree).
     pub fn form(&self) -> Form {
         self.entries[0].form
+    }
+
+    /// The projector mode of the calculation (the entries agree).
+    pub fn projector(&self) -> Projector {
+        self.entries[0].projector
     }
 
     /// The entry for the element `symbol`.

@@ -52,3 +52,223 @@ pub fn assemble_into(h: &mut DMatrix<C64>, channels: &[DMatrix<C64>], m: usize) 
         }
     }
 }
+
+/// Noncollinear gauge-invariant kinetic-density shift `[Delta tau_0, Delta T_x, Delta T_y, Delta T_z]`
+/// at one grid point from the Pauli density `n_pauli = [n, m_x, m_y, m_z]` and shifted currents
+/// `u = [u_0, u_x, u_y, u_z]` (`u_0 = j_0^kin - n A = j_0^para - n_core A`,
+/// `u_a = j_a^kin - m_a A = j_a^para` for `a = 1..=3`).
+///
+/// Uses the SO(3)-invariant anticommutator `1/4 {N^{-1}, J . J}`, which is smooth at `|m| = 0`,
+/// reproduces `|u_s|^2 / (2 n_s)` on any collinear state, and falls back to the majority-channel
+/// pseudoinverse when `n - |m| <= 1e-12 n` (full spin polarization).
+pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
+    let n = n_pauli[0];
+    if n <= 0. {
+        return [0.; 4];
+    }
+    let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
+    let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let diff = n - mu;
+    if diff <= 1e-12 * n {
+        if mu <= 0. {
+            return [0.; 4];
+        }
+        let n_plus = 0.5 * (n + mu);
+        let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
+        let mut u_plus_sq = 0.;
+        for axis in 0..3 {
+            let u_plus = 0.5
+                * (u[0][axis]
+                    + m_hat[0] * u[1][axis]
+                    + m_hat[1] * u[2][axis]
+                    + m_hat[2] * u[3][axis]);
+            u_plus_sq += u_plus * u_plus;
+        }
+        let shift_plus = 0.5 * u_plus_sq / n_plus;
+        return [
+            shift_plus,
+            m_hat[0] * shift_plus,
+            m_hat[1] * shift_plus,
+            m_hat[2] * shift_plus,
+        ];
+    }
+    let denom = 2. * diff * (n + mu);
+    let mut s = 0.;
+    for c in 0..4 {
+        for axis in 0..3 {
+            s += u[c][axis] * u[c][axis];
+        }
+    }
+    let mut c_dot = [0.; 3];
+    for a in 0..3 {
+        c_dot[a] = u[0][0] * u[a + 1][0] + u[0][1] * u[a + 1][1] + u[0][2] * u[a + 1][2];
+    }
+    let p = m[0] * c_dot[0] + m[1] * c_dot[1] + m[2] * c_dot[2];
+    [
+        (n * s - 2. * p) / denom,
+        (2. * n * c_dot[0] - m[0] * s) / denom,
+        (2. * n * c_dot[1] - m[1] * s) / denom,
+        (2. * n * c_dot[2] - m[2] * s) / denom,
+    ]
+}
+
+/// Exact variational derivatives of `-v_tau0 Delta tau_0 - sum_a v_{T,a} Delta T_a` at one grid
+/// point with respect to the Pauli densities `n_pauli` (local potential correction `delta_v[0..4]`)
+/// and the paramagnetic Pauli currents `j_a^para` (weights `w[a][axis] = -dE_xc / dj_a^para`).
+///
+/// The exchange-correlation current density in a uniform vector potential `A` is
+/// `n_core * (w[0][axis] + v_tau[0] * A[axis])`.
+pub fn current_tau_derivatives(
+    n_pauli: [f64; 4],
+    u: [[f64; 3]; 4],
+    v_tau: [f64; 4],
+) -> ([f64; 4], [[f64; 3]; 4]) {
+    let n = n_pauli[0];
+    if n <= 0. {
+        return ([0.; 4], [[0.; 3]; 4]);
+    }
+    let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
+    let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let diff = n - mu;
+    if diff <= 1e-12 * n {
+        if mu <= 0. {
+            return ([0.; 4], [[0.; 3]; 4]);
+        }
+        let n_plus = 0.5 * (n + mu);
+        let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
+        let v_plus = v_tau[0] + m_hat[0] * v_tau[1] + m_hat[1] * v_tau[2] + m_hat[2] * v_tau[3];
+        let mut u_plus = [0.; 3];
+        let mut u_plus_sq = 0.;
+        for axis in 0..3 {
+            u_plus[axis] = 0.5
+                * (u[0][axis]
+                    + m_hat[0] * u[1][axis]
+                    + m_hat[1] * u[2][axis]
+                    + m_hat[2] * u[3][axis]);
+            u_plus_sq += u_plus[axis] * u_plus[axis];
+        }
+        let dv_plus = 0.25 * v_plus * u_plus_sq / (n_plus * n_plus);
+        let delta_v = [
+            dv_plus,
+            m_hat[0] * dv_plus,
+            m_hat[1] * dv_plus,
+            m_hat[2] * dv_plus,
+        ];
+        let factor = 0.5 * v_plus / n_plus;
+        let mut w = [[0.; 3]; 4];
+        for axis in 0..3 {
+            w[0][axis] = factor * u_plus[axis];
+            for a in 0..3 {
+                w[a + 1][axis] = m_hat[a] * factor * u_plus[axis];
+            }
+        }
+        return (delta_v, w);
+    }
+    let denom = 2. * diff * (n + mu);
+    let mut s = 0.;
+    for c in 0..4 {
+        for axis in 0..3 {
+            s += u[c][axis] * u[c][axis];
+        }
+    }
+    let mut c_dot = [0.; 3];
+    for a in 0..3 {
+        c_dot[a] = u[0][0] * u[a + 1][0] + u[0][1] * u[a + 1][1] + u[0][2] * u[a + 1][2];
+    }
+    let m_dot_vt = m[0] * v_tau[1] + m[1] * v_tau[2] + m[2] * v_tau[3];
+    let alpha = (n * v_tau[0] - m_dot_vt) / denom;
+    let beta = [
+        (n * v_tau[1] - v_tau[0] * m[0]) / denom,
+        (n * v_tau[2] - v_tau[0] * m[1]) / denom,
+        (n * v_tau[3] - v_tau[0] * m[2]) / denom,
+    ];
+    let g = alpha * s + 2. * (beta[0] * c_dot[0] + beta[1] * c_dot[1] + beta[2] * c_dot[2]);
+    let vt_dot_c = v_tau[1] * c_dot[0] + v_tau[2] * c_dot[1] + v_tau[3] * c_dot[2];
+    let delta_v = [
+        (4. * n * g - (v_tau[0] * s + 2. * vt_dot_c)) / denom,
+        (-4. * m[0] * g + (v_tau[1] * s + 2. * v_tau[0] * c_dot[0])) / denom,
+        (-4. * m[1] * g + (v_tau[2] * s + 2. * v_tau[0] * c_dot[1])) / denom,
+        (-4. * m[2] * g + (v_tau[3] * s + 2. * v_tau[0] * c_dot[2])) / denom,
+    ];
+    let mut w = [[0.; 3]; 4];
+    for axis in 0..3 {
+        w[0][axis] = 2.
+            * (alpha * u[0][axis]
+                + beta[0] * u[1][axis]
+                + beta[1] * u[2][axis]
+                + beta[2] * u[3][axis]);
+        for a in 0..3 {
+            w[a + 1][axis] = 2. * (alpha * u[a + 1][axis] + beta[a] * u[0][axis]);
+        }
+    }
+    (delta_v, w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_tau_derivatives_match_finite_differences_and_collinear_limit() {
+        let n_pauli = [1.3, 0.2, -0.35, 0.4];
+        let u = [
+            [0.12, -0.07, 0.05],
+            [-0.03, 0.08, -0.02],
+            [0.04, 0.01, -0.06],
+            [-0.05, 0.02, 0.09],
+        ];
+        let v_tau = [0.7, -0.15, 0.22, -0.31];
+        let energy = |np: [f64; 4], uu: [[f64; 3]; 4]| -> f64 {
+            let sh = current_tau_shift(np, uu);
+            -(0..4).map(|a| v_tau[a] * sh[a]).sum::<f64>()
+        };
+        let (dv, w) = current_tau_derivatives(n_pauli, u, v_tau);
+        let h = 1e-6;
+        for a in 0..4 {
+            let mut plus = n_pauli;
+            let mut minus = n_pauli;
+            plus[a] += h;
+            minus[a] -= h;
+            let fd = (energy(plus, u) - energy(minus, u)) / (2. * h);
+            assert!(
+                (dv[a] - fd).abs() < 1e-10,
+                "dv[{a}]: analytic {} vs fd {}",
+                dv[a],
+                fd
+            );
+            for axis in 0..3 {
+                let mut u_plus = u;
+                let mut u_minus = u;
+                u_plus[a][axis] += h;
+                u_minus[a][axis] -= h;
+                // w = -dE / du
+                let fd_u = -(energy(n_pauli, u_plus) - energy(n_pauli, u_minus)) / (2. * h);
+                assert!(
+                    (w[a][axis] - fd_u).abs() < 1e-10,
+                    "w[{a}][{axis}]: analytic {} vs fd {}",
+                    w[a][axis],
+                    fd_u
+                );
+            }
+        }
+        // Collinear limit along z: matches per-spin |j_s|^2 / (2 n_s).
+        let (n_up, n_dn) = (0.9, 0.4);
+        let j_up = [0.15, -0.04, 0.08];
+        let j_dn = [-0.03, 0.06, -0.02];
+        let np = [n_up + n_dn, 0., 0., n_up - n_dn];
+        let uu = [
+            std::array::from_fn(|k| j_up[k] + j_dn[k]),
+            [0.; 3],
+            [0.; 3],
+            std::array::from_fn(|k| j_up[k] - j_dn[k]),
+        ];
+        let sh = current_tau_shift(np, uu);
+        let sh_up = 0.5 * (sh[0] + sh[3]);
+        let sh_dn = 0.5 * (sh[0] - sh[3]);
+        let ref_up = 0.5 * j_up.iter().map(|x| x * x).sum::<f64>() / n_up;
+        let ref_dn = 0.5 * j_dn.iter().map(|x| x * x).sum::<f64>() / n_dn;
+        assert!((sh_up - ref_up).abs() < 1e-14);
+        assert!((sh_dn - ref_dn).abs() < 1e-14);
+        assert!(sh[1].abs() < 1e-15 && sh[2].abs() < 1e-15);
+    }
+}

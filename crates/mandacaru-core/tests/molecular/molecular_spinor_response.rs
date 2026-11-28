@@ -664,3 +664,219 @@ fn the_subspace_casida_of_a_magnetized_spinor_reference_has_the_dense_roots() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+/// Compact fixed-grid synthetic H2 (8 Bohr box, 0.65 Bohr spacing) for fast (< 30 s) excited-state
+/// force finite-difference tests.
+fn compact_h2(
+    ctx: &Context,
+    h_fd: f64,
+) -> (MolecularIntegrals, MolecularIntegrals, MolecularIntegrals) {
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::paw::Arrays;
+    use paw_molecular_support::{analytic_shells, molecule, species};
+    let mut arrays = Arrays::new();
+    let sp = species(ctx, &mut arrays);
+    let base = molecule(
+        ctx,
+        &[1, 1],
+        &H2,
+        7.,
+        0.75,
+        (vec![sp], vec![0, 0], arrays),
+        "dual",
+        &analytic_shells(&[0, 1]),
+    );
+    let at = |dz: f64| {
+        let mut pos = H2;
+        pos[1][2] += dz;
+        let g = Geometry::new(
+            base.geometry.numbers().to_vec(),
+            pos.to_vec(),
+            *base.geometry.cell(),
+            base.geometry.pbc(),
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        base.at_geometry(g).unwrap()
+    };
+    let base_p = at(h_fd);
+    let base_m = at(-h_fd);
+    (base, base_p, base_m)
+}
+
+fn check_spinor_h2_excited_force_fd(name: &str) {
+    use mandacaru_molecular::excitations::{excited_state, gradient::pick};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let h_fd = 1e-3;
+        let (base, base_p, base_m) = compact_h2(&ctx, h_fd);
+        let state = spinor_state(&base, name, 2);
+        let state_p = spinor_state(&base_p, name, 2);
+        let state_m = spinor_state(&base_m, name, 2);
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let req = request(None, approximation, 4);
+            // Root 3 is the non-degenerate singlet.
+            let ex = excited_state(&base, &state, &req, 3).unwrap();
+            let e_p = pick(&base_p, &state_p, &req, 3, None).unwrap().energy;
+            let e_m = pick(&base_m, &state_m, &req, 3, None).unwrap().energy;
+            let analytic = ex.gradient.total.as_slice()[5]; // atom 1, z
+            let fd = (e_p - e_m) / (2. * h_fd);
+            let err = (analytic - fd).abs();
+            eprintln!(
+                "H2 {name} {}: analytic={analytic:+.10} fd={fd:+.10} err={err:.2e} Ha/Bohr",
+                approximation.name()
+            );
+            assert!(
+                err < 1e-5,
+                "H2 {name} {}: analytic {analytic:e} vs fd {fd:e} (err {err:e})",
+                approximation.name()
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// Spinor `pbe+rvv10` excited-state analytic forces (TDA & Casida) match reconverged central FD
+/// (`< 1e-5 Ha/Bohr`).
+#[test]
+fn spinor_excited_forces_for_pbe_rvv10_match_fd() {
+    check_spinor_h2_excited_force_fd("pbe+rvv10");
+}
+
+/// Spinor `r2scan` excited-state analytic forces (TDA & Casida) match reconverged central FD
+/// (`< 1e-5 Ha/Bohr`) and zero-SOC collinear restricted triplet forces (`< 1e-9 Ha/Bohr`).
+#[test]
+fn spinor_excited_forces_for_r2scan_match_fd_and_collinear() {
+    use mandacaru_molecular::excitations::{excited_state, gradient::seams};
+    check_spinor_h2_excited_force_fd("r2scan");
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let (base, _, _) = compact_h2(&ctx, 1e-3);
+        let spinor_r2 = spinor_state(&base, "r2scan", 2);
+        let rks_r2 = base.kohn_sham("r2scan", [1, 1], false, &options()).unwrap();
+        assert!(rks_r2.converged);
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let sp_ex = excitations(&base, &spinor_r2, &request(None, approximation, 4)).unwrap();
+            let triplet_req = request(Some(Spin::Triplet), approximation, 2);
+            let col_t = excited_state(&base, &rks_r2, &triplet_req, 0).unwrap();
+            let (sp_force, _, diag) = seams::spinor_state(&base, &spinor_r2, &sp_ex, 0).unwrap();
+            let miss = sp_force
+                .iter()
+                .zip(col_t.gradient.total.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+            eprintln!(
+                "H2 r2scan {} parity: |spinor - restricted triplet| = {miss:.2e} Ha/Bohr (ground seam {:.2e})",
+                approximation.name(),
+                diag.ground
+            );
+            assert!(diag.ground < 1e-10, "ground seam {:e}", diag.ground);
+            assert!(
+                miss < 1e-9,
+                "r2scan {} parity miss {miss:e}",
+                approximation.name()
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// Spinor `r2scan+rvv10` excited-state analytic forces (TDA & Casida) match reconverged central FD
+/// (`< 1e-5 Ha/Bohr`).
+#[test]
+fn spinor_excited_forces_for_r2scan_rvv10_match_fd() {
+    check_spinor_h2_excited_force_fd("r2scan+rvv10");
+}
+
+/// Spin-orbit (`pbe-fr`, `spin_orbit = true`) HBr excited-state analytic forces (Casida) for
+/// `pbe+rvv10`, `r2scan`, and `r2scan+rvv10` against reconverged central finite differences
+/// (`< 1e-5 Ha/Bohr`).
+fn check_hbr_soc_excited_force_fd(name: &str) {
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::{
+        excitations::excited_state, excitations::gradient::pick, paw::Arrays,
+    };
+    use paw_molecular_support::{analytic_shells, molecule_with};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
+        );
+        let file = |e: &str| {
+            root.join("pbe-fr")
+                .join(format!("{e}.parquet"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let base_pos = [[0., 0., -0.5], [0., 0., 2.25]];
+        let base = molecule_with(
+            &ctx,
+            &[35, 1],
+            &base_pos,
+            8.,
+            0.8,
+            (
+                vec![
+                    serde_json::json!({ "file": file("Br") }),
+                    serde_json::json!({ "file": file("H") }),
+                ],
+                vec![0, 1],
+                Arrays::new(),
+            ),
+            "raw",
+            &analytic_shells(&[0, 1]),
+            &[("spin_orbit", serde_json::json!(true))],
+        );
+        let at = |dz: f64| {
+            let mut pos = base_pos;
+            pos[1][2] += dz;
+            let g = Geometry::new(
+                base.geometry.numbers().to_vec(),
+                pos.to_vec(),
+                *base.geometry.cell(),
+                base.geometry.pbc(),
+                LengthUnit::Bohr,
+            )
+            .unwrap();
+            base.at_geometry(g).unwrap()
+        };
+        let h_fd = 2e-4;
+        let base_p = at(h_fd);
+        let base_m = at(-h_fd);
+        let req = request(None, Approximation::Casida, 3);
+        let state = spinor_state(&base, name, 8);
+        let state_p = spinor_state(&base_p, name, 8);
+        let state_m = spinor_state(&base_m, name, 8);
+        let ex = excited_state(&base, &state, &req, 0).unwrap();
+        let e_p = pick(&base_p, &state_p, &req, 0, None).unwrap().energy;
+        let e_m = pick(&base_m, &state_m, &req, 0, None).unwrap().energy;
+        let analytic = ex.gradient.total.as_slice()[5]; // H atom, z
+        let fd = (e_p - e_m) / (2. * h_fd);
+        let err = (analytic - fd).abs();
+        eprintln!(
+            "HBr pbe-fr SOC {name} Casida: sep={:.2e} z_res={:.2e} analytic={analytic:+.10} fd={fd:+.10} err={err:.2e} Ha/Bohr",
+            ex.separation,
+            ex.z_residual,
+        );
+        assert!(
+            err < 1e-5,
+            "HBr SOC {name}: analytic {analytic:e} vs fd {fd:e} (err {err:e})"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn spinor_soc_excited_forces_for_pbe_rvv10_match_fd() {
+    check_hbr_soc_excited_force_fd("pbe+rvv10");
+}
+
+#[test]
+fn spinor_soc_excited_forces_for_r2scan_match_fd() {
+    check_hbr_soc_excited_force_fd("r2scan");
+}
+
+#[test]
+fn spinor_soc_excited_forces_for_r2scan_rvv10_match_fd() {
+    check_hbr_soc_excited_force_fd("r2scan+rvv10");
+}

@@ -25,12 +25,12 @@ use mandacaru_math::{
     product, storage::MatrixSource, storage::Precision, storage::StoredMatrix, Result, C64,
 };
 use mandacaru_models::{
-    hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Spin,
+    hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Projector, hubbard::Spin,
     hubbard_liechtenstein as liechtenstein_model, hubbard_slater::Basis, hubbard_slater::Ratios,
     hubbard_spinor as spinor_model, hubbard_spinor::Layout as SpinorLayout,
     hubbard_spinor::Occupation as SpinorOcc,
 };
-use mandacaru_paw::shell;
+use mandacaru_paw::shell::{self, OrthonormalMetric};
 use nalgebra::DMatrix;
 use serde_json::{json, Value};
 use std::mem::size_of;
@@ -81,6 +81,8 @@ pub struct Shell {
     pub basis: Option<String>,
     /// Origin of `(U, J)` (e.g. `"user"`, `"linear-response"`, `"lr-scf"`).
     pub source: Option<String>,
+    /// Sphere norm fraction of the reference partial wave inside `r_cut` (`U8-a`).
+    pub sphere_fraction: Option<f64>,
     pub seed: Seed,
 }
 
@@ -92,15 +94,15 @@ impl Shell {
     pub fn u_eff(&self) -> f64 {
         self.u - self.j
     }
-    fn parse(v: &Value, projectors: usize, spins: usize, spinor: bool) -> Result<Self> {
+    fn parse(v: &Value, form: Form, projectors: usize, spins: usize, spinor: bool) -> Result<Self> {
         let l = count(&v["l"], "Hubbard shell l")?;
-        if !(2..=3).contains(&l) {
+        if model::shell_letter(l).is_none() {
             return Err(invalid(format!(
-                "Hubbard shells are d or f (l = 2 or 3), not l = {l}"
+                "Hubbard shells are s, p, d, or f (l = 0..=3), not l = {l}"
             )));
         }
         let (u, j) = (number(&v["u"], "Hubbard U")?, number(&v["j"], "Hubbard J")?);
-        Hubbard::new(u, j)?;
+        Hubbard::with_form(u, j, form)?;
         let f4_f2 = (!v["f4_f2"].is_null())
             .then(|| number(&v["f4_f2"], "Hubbard F^4/F^2 ratio"))
             .transpose()?;
@@ -183,6 +185,9 @@ impl Shell {
                 .collect::<Result<Vec<_>>>()?;
             Seed::Occupations(matrices)
         };
+        let sphere_fraction = (!v["sphere_fraction"].is_null())
+            .then(|| number(&v["sphere_fraction"], "Hubbard sphere fraction"))
+            .transpose()?;
         Ok(Self {
             atom: count(&v["atom"], "Hubbard atom")?,
             symbol: v["symbol"]
@@ -201,6 +206,7 @@ impl Shell {
                 .as_str()
                 .or_else(|| v["u_source"].as_str())
                 .map(str::to_string),
+            sphere_fraction,
             seed,
         })
     }
@@ -220,6 +226,9 @@ impl Shell {
             if let Some(source) = &self.source {
                 map.insert("U_source".into(), json!(source));
             }
+            if let Some(frac) = self.sphere_fraction {
+                map.insert("sphere_fraction".into(), json!(frac));
+            }
             if Ratios::default_for(self.l).is_ok_and(|d| self.ratios != d) {
                 map.insert("f4_f2".into(), json!(self.ratios.f4_f2));
                 if let Some(f6) = self.ratios.f6_f2 {
@@ -235,6 +244,7 @@ impl Shell {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spec {
     pub form: Form,
+    pub projector: Projector,
     pub shells: Vec<Shell>,
 }
 
@@ -311,6 +321,13 @@ impl Spec {
                 .as_str()
                 .ok_or_else(|| invalid("a Hubbard object needs a form name"))?,
         )?;
+        let projector = match value.get("projector") {
+            None | Some(Value::Null) => Projector::Raw,
+            Some(v) => Projector::parse(
+                v.as_str()
+                    .ok_or_else(|| invalid("a Hubbard projector must be a string"))?,
+            )?,
+        };
         let listed = value["shells"]
             .as_array()
             .filter(|s| !s.is_empty())
@@ -323,7 +340,7 @@ impl Spec {
         }
         let shells = listed
             .iter()
-            .map(|s| Shell::parse(s, projectors, spins, spinor))
+            .map(|s| Shell::parse(s, form, projectors, spins, spinor))
             .collect::<Result<Vec<_>>>()?;
         let mut seen = vec![false; projectors];
         for (i, shell) in shells.iter().enumerate() {
@@ -339,7 +356,11 @@ impl Spec {
                 }
             }
         }
-        Ok(Some(Self { form, shells }))
+        Ok(Some(Self {
+            form,
+            projector,
+            shells,
+        }))
     }
     /// Logical heap bytes of the table: at most [`MAX_TABLE_BYTES`] for a table that parsed.
     pub fn table_bytes(&self) -> usize {
@@ -357,11 +378,17 @@ impl Spec {
             .sum()
     }
     pub fn to_json(&self) -> Value {
-        json!({"form": self.form.name(), "shells": self.shells.iter().map(Shell::to_json).collect::<Vec<_>>()})
+        let mut out = json!({"form": self.form.name(), "shells": self.shells.iter().map(Shell::to_json).collect::<Vec<_>>()});
+        if self.projector != Projector::Raw {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("projector".into(), json!(self.projector.name()));
+            }
+        }
+        out
     }
     /// Sets `U` and `J` (Hartree) on every shell.
     pub fn set_interaction(&mut self, u: f64, j: f64) -> Result<()> {
-        Hubbard::new(u, j)?;
+        Hubbard::with_form(u, j, self.form)?;
         for shell in &mut self.shells {
             shell.u = u;
             shell.j = j;
@@ -378,7 +405,7 @@ impl Spec {
             return Err(invalid("one (U, J) update per Hubbard shell is needed"));
         }
         for (shell, &(u, j)) in self.shells.iter_mut().zip(updates) {
-            Hubbard::new(u, j)?;
+            Hubbard::with_form(u, j, self.form)?;
             shell.u = u;
             shell.j = j;
             shell.source = Some(source.to_string());
@@ -389,7 +416,7 @@ impl Spec {
     pub fn is_active(&self) -> bool {
         match self.form {
             Form::Dudarev => self.shells.iter().any(|s| s.u_eff() != 0.),
-            Form::Liechtenstein => self.shells.iter().any(|s| s.u != 0. || s.j != 0.),
+            Form::Liechtenstein | Form::Amf => self.shells.iter().any(|s| s.u != 0. || s.j != 0.),
         }
     }
     /// Bytes of the occupations and operators held during the SCF.
@@ -603,7 +630,39 @@ impl Spec {
         }
         Ok(out)
     }
-    /// Unsymmetrized shell occupations `n^sigma = W^T R^sigma W` summed directly over `c.points`
+    /// Raw shell projector `q_raw(k) = C_shell(k) W` (`m x (2l+1)`) from the k-point's projections.
+    pub fn shell_q_raw(shell: &Shell, projections: &Matrix) -> Matrix {
+        let m = projections.nrows();
+        let p = shell.size();
+        let w = shell.weights.len();
+        Matrix::from_fn(m, p, |mu, a| {
+            let mut sum = C64::default();
+            for i in 0..w {
+                sum += projections[(mu, shell.projectors[a * w + i])] * shell.weights[i];
+            }
+            sum
+        })
+    }
+
+    /// Löwdin orthonormalization metric `M(k) = q_raw(k)^dagger S(k)^{-1} q_raw(k)` (`(2l+1) x (2l+1)`)
+    /// from the k-point's projections `C(k)` and Löwdin matrix `X(k) = S(k)^{-1/2}`.
+    pub fn shell_metric_from_matrices(
+        shell: &Shell,
+        projections: &Matrix,
+        lowdin: &Matrix,
+    ) -> Result<OrthonormalMetric> {
+        let q_raw = Self::shell_q_raw(shell, projections);
+        let q_ortho_basis = lowdin.adjoint() * &q_raw;
+        let gram = q_ortho_basis.adjoint() * &q_ortho_basis;
+        OrthonormalMetric::from_gram(&gram)
+    }
+
+    /// Löwdin orthonormalization metric `M(k)` of `shell` at k-point `point`.
+    pub fn shell_metric(shell: &Shell, point: &super::input::KPoint) -> Result<OrthonormalMetric> {
+        Self::shell_metric_from_matrices(shell, &point.projections, &point.lowdin)
+    }
+
+    /// Unsymmetrized shell occupations `n^sigma` summed directly over `c.points`
     /// with no point-group or time-reversal averaging; for full-BZ propagations where an external
     /// field breaks time reversal (such as the moved-basis `k + A` mesh).
     pub fn raw_occupations(&self, c: &Crystal, matrices: &[StoredMatrix]) -> Result<Vec<Vec<C64>>> {
@@ -620,7 +679,9 @@ impl Spec {
             16,
             if c.spinor { 12 } else { 6 },
         ])?)?;
-        let mut out = if c.spinor {
+        let mut out = if self.projector == Projector::Orthonormal {
+            self.raw_occupations_orthonormal(c, matrices)?
+        } else if c.spinor {
             let mut projected: Vec<[Matrix; 4]> = self
                 .shells
                 .iter()
@@ -703,18 +764,12 @@ impl Spec {
         } else {
             (Spin::Unrestricted, vec![&n[shell], &n[k + shell]])
         };
+        let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
         match self.form {
-            Form::Dudarev => {
-                let hubbard = Hubbard {
-                    form: self.form,
-                    ..Hubbard::new(s.u, s.j)?
-                };
-                model::evaluate(&c.context, &hubbard, s.l, spin, &channels)
-            }
-            Form::Liechtenstein => liechtenstein_model::evaluate_with_ratios(
+            Form::Dudarev => model::evaluate(&c.context, &hubbard, s.l, spin, &channels),
+            Form::Liechtenstein | Form::Amf => liechtenstein_model::evaluate_with_form_and_ratios(
                 &c.context,
-                s.u,
-                s.j,
+                &hubbard,
                 s.l,
                 &s.ratios,
                 Basis::Complex,
@@ -732,15 +787,12 @@ impl Spec {
         let s = &self.shells[shell];
         let layout = SpinorLayout::new(s.l, false)?;
         let occ = SpinorOcc::new(&c.context, layout, &n[shell])?;
-        let hubbard = Hubbard {
-            form: self.form,
-            ..Hubbard::new(s.u, s.j)?
-        };
+        let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
         match self.form {
             Form::Dudarev => spinor_model::evaluate(&c.context, &hubbard, &occ),
-            Form::Liechtenstein => spinor_model::evaluate_liechtenstein_with_ratios(
-                &c.context, &hubbard, &s.ratios, &occ,
-            ),
+            Form::Liechtenstein | Form::Amf => {
+                spinor_model::evaluate_with_ratios(&c.context, &hubbard, &s.ratios, &occ)
+            }
         }
     }
     /// `E_U` (Hartree) of the occupations `n`.
@@ -799,6 +851,325 @@ impl Spec {
             }
         }
         Ok(out)
+    }
+
+    fn raw_occupations_orthonormal(
+        &self,
+        c: &Crystal,
+        matrices: &[StoredMatrix],
+    ) -> Result<Vec<Vec<C64>>> {
+        let (ctx, nk, k) = (&c.context, c.points.len(), self.shells.len());
+        if c.spinor {
+            let mut accum: Vec<[Matrix; 4]> = self
+                .shells
+                .iter()
+                .map(|s| std::array::from_fn(|_| Matrix::zeros(s.size(), s.size())))
+                .collect();
+            for (index, data) in c.points.iter().enumerate() {
+                let d = matrices[index].matrix(ctx)?;
+                let weight = C64::new(data.weight, 0.);
+                for (shell, blocks) in self.shells.iter().zip(&mut accum) {
+                    let q_raw = Self::shell_q_raw(shell, &data.projections);
+                    let metric = Self::shell_metric(shell, data)?;
+                    let q_eff = &q_raw * &metric.inv_sqrt;
+                    for st in 0..4 {
+                        let (s, t) = (st / 2, st % 2);
+                        let sub = d.view((s * c.m, t * c.m), (c.m, c.m));
+                        blocks[st] += q_eff.adjoint() * (sub * &q_eff) * weight;
+                    }
+                }
+            }
+            let mut spinor_out = Vec::with_capacity(k);
+            for (shell, blocks) in self.shells.iter().zip(&accum) {
+                let p = shell.size();
+                let dim = 2 * p;
+                let mut flat = vec![C64::default(); dim * dim];
+                for st in 0..4 {
+                    let (s, t) = (st / 2, st % 2);
+                    for a in 0..p {
+                        for b in 0..p {
+                            flat[(s * p + a) * dim + (t * p + b)] = blocks[st][(a, b)];
+                        }
+                    }
+                }
+                spinor_out.push(flat);
+            }
+            return Ok(spinor_out);
+        }
+        let mut col_out = Vec::with_capacity(c.spins * k);
+        for spin in 0..c.spins {
+            let mut accum: Vec<Matrix> = self
+                .shells
+                .iter()
+                .map(|s| Matrix::zeros(s.size(), s.size()))
+                .collect();
+            for (index, data) in c.points.iter().enumerate() {
+                let d = matrices[spin * nk + index].matrix(ctx)?;
+                let weight = C64::new(data.weight / c.degeneracy(), 0.);
+                for (shell, sum) in self.shells.iter().zip(&mut accum) {
+                    let q_raw = Self::shell_q_raw(shell, &data.projections);
+                    let metric = Self::shell_metric(shell, data)?;
+                    let q_eff = &q_raw * &metric.inv_sqrt;
+                    *sum += q_eff.adjoint() * (&*d * &q_eff) * weight;
+                }
+            }
+            for (shell, sum) in self.shells.iter().zip(&accum) {
+                let p = shell.size();
+                col_out.push((0..p * p).map(|i| sum[(i / p, i % p)]).collect());
+            }
+        }
+        Ok(col_out)
+    }
+
+    /// Per-k-point `+U` projector operators `O^sigma(k)` (`[spin][k]`) for
+    /// `Projector::Orthonormal`: `W (M(k)^{-1/2} V^sigma M(k)^{-1/2}) W^T`. For `Projector::Raw`,
+    /// every k-point shares the k-independent `self.operators(c, n)`.
+    pub fn operators_per_k(&self, c: &Crystal, n: &[Vec<C64>]) -> Result<Vec<Vec<Matrix>>> {
+        let nk = c.points.len();
+        if self.projector == Projector::Raw {
+            let base = self.operators(c, n)?;
+            return Ok(base.into_iter().map(|o| vec![o; nk]).collect());
+        }
+        if c.spinor {
+            let evals: Vec<spinor_model::Evaluation> = (0..self.shells.len())
+                .map(|i| self.evaluate_spinor(c, n, i))
+                .collect::<Result<Vec<_>>>()?;
+            let mut per_k = Vec::with_capacity(nk);
+            for point in &c.points {
+                let mut op = Matrix::zeros(2 * c.p, 2 * c.p);
+                for (index, shell) in self.shells.iter().enumerate() {
+                    let metric = Self::shell_metric(shell, point)?;
+                    let (p, w) = (shell.size(), shell.weights.len());
+                    let d = 2 * p;
+                    let v_slice = evals[index].potential.as_slice();
+                    for s in 0..2 {
+                        for t in 0..2 {
+                            let v_st = Matrix::from_fn(p, p, |a, b| {
+                                v_slice[(s * p + a) * d + (t * p + b)]
+                            });
+                            let v_eff = &metric.inv_sqrt * &v_st * &metric.inv_sqrt;
+                            for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                                let val = v_eff[(a, b)];
+                                for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                                    op[(
+                                        s * c.p + shell.projectors[a * w + i],
+                                        t * c.p + shell.projectors[b * w + j],
+                                    )] += val * (shell.weights[i] * shell.weights[j]);
+                                }
+                            }
+                        }
+                    }
+                }
+                per_k.push(op);
+            }
+            return Ok(vec![per_k]);
+        }
+        let evals: Vec<model::Evaluation> = (0..self.shells.len())
+            .map(|i| self.evaluate(c, n, i))
+            .collect::<Result<Vec<_>>>()?;
+        let mut out: Vec<Vec<Matrix>> = (0..c.spins)
+            .map(|_| (0..nk).map(|_| Matrix::zeros(c.p, c.p)).collect())
+            .collect();
+        for (k_idx, point) in c.points.iter().enumerate() {
+            for (index, shell) in self.shells.iter().enumerate() {
+                let metric = Self::shell_metric(shell, point)?;
+                let (p, w) = (shell.size(), shell.weights.len());
+                for (spin, spin_ops) in out.iter_mut().enumerate() {
+                    let v_slice = evals[index].potentials[spin].as_slice();
+                    let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+                    let v_eff = &metric.inv_sqrt * &v_mat * &metric.inv_sqrt;
+                    let operator = &mut spin_ops[k_idx];
+                    for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                        let val = v_eff[(a, b)];
+                        for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                            operator[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
+                                val * (shell.weights[i] * shell.weights[j]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Operator `O_eff(k)` at an arbitrary k-point given its projections `C(k)` and Löwdin matrix
+    /// `X(k)` (for `optics/momentum.rs` and band/frame postprocessing).
+    pub fn operator_at_matrices(
+        &self,
+        c: &Crystal,
+        n: &[Vec<C64>],
+        spin: usize,
+        projections: &Matrix,
+        lowdin: &Matrix,
+    ) -> Result<Matrix> {
+        if self.projector == Projector::Raw {
+            let ops = self.operators(c, n)?;
+            let idx = if c.spinor { 0 } else { spin };
+            return Ok(ops[idx].clone());
+        }
+        if c.spinor {
+            let mut op = Matrix::zeros(2 * c.p, 2 * c.p);
+            for (index, shell) in self.shells.iter().enumerate() {
+                let metric = Self::shell_metric_from_matrices(shell, projections, lowdin)?;
+                let eval = self.evaluate_spinor(c, n, index)?;
+                let (p, w) = (shell.size(), shell.weights.len());
+                let d = 2 * p;
+                let v_slice = eval.potential.as_slice();
+                for s in 0..2 {
+                    for t in 0..2 {
+                        let v_st =
+                            Matrix::from_fn(p, p, |a, b| v_slice[(s * p + a) * d + (t * p + b)]);
+                        let v_eff = &metric.inv_sqrt * &v_st * &metric.inv_sqrt;
+                        for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                            let val = v_eff[(a, b)];
+                            for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                                op[(
+                                    s * c.p + shell.projectors[a * w + i],
+                                    t * c.p + shell.projectors[b * w + j],
+                                )] += val * (shell.weights[i] * shell.weights[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(op);
+        }
+        let mut operator = Matrix::zeros(c.p, c.p);
+        for (index, shell) in self.shells.iter().enumerate() {
+            let metric = Self::shell_metric_from_matrices(shell, projections, lowdin)?;
+            let eval = self.evaluate(c, n, index)?;
+            let (p, w) = (shell.size(), shell.weights.len());
+            let v_slice = eval.potentials[spin].as_slice();
+            let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+            let v_eff = &metric.inv_sqrt * &v_mat * &metric.inv_sqrt;
+            for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                let val = v_eff[(a, b)];
+                for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                    operator[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
+                        val * (shell.weights[i] * shell.weights[j]);
+                }
+            }
+        }
+        Ok(operator)
+    }
+
+    /// Exact per-(spin, k) derivative data (`o_eff`, `z_metric`, `dw_metric`) for crystal forces
+    /// and crystal stress when `self.projector == Projector::Orthonormal`.
+    pub fn orthonormal_gradient_terms(
+        &self,
+        c: &Crystal,
+        n: &[Vec<C64>],
+        state: &crate::gradient::State,
+    ) -> Result<crate::gradient::OrthonormalHubbard> {
+        let nk = c.points.len();
+        let operators = self.operators_per_k(c, n)?;
+        if c.spinor {
+            let evals: Vec<spinor_model::Evaluation> = (0..self.shells.len())
+                .map(|i| self.evaluate_spinor(c, n, i))
+                .collect::<Result<Vec<_>>>()?;
+            let mut z_k = Vec::with_capacity(nk);
+            let mut dw_k = Vec::with_capacity(nk);
+            for (k_idx, point) in c.points.iter().enumerate() {
+                let d_full = state.bands[0][k_idx].density();
+                let s_inv = &point.lowdin * point.lowdin.adjoint();
+                let mut o_k_scalar = Matrix::zeros(c.p, c.p);
+                let mut dw_scalar = Matrix::zeros(c.m, c.m);
+                for (index, shell) in self.shells.iter().enumerate() {
+                    let metric = Self::shell_metric(shell, point)?;
+                    let q_raw = Self::shell_q_raw(shell, &point.projections);
+                    let q_eff = &q_raw * &metric.inv_sqrt;
+                    let (p, w) = (shell.size(), shell.weights.len());
+                    let d = 2 * p;
+                    let v_slice = evals[index].potential.as_slice();
+                    let mut a_mat = Matrix::zeros(p, p);
+                    for s in 0..2 {
+                        for t in 0..2 {
+                            let v_st = Matrix::from_fn(p, p, |a, b| {
+                                v_slice[(s * p + a) * d + (t * p + b)]
+                            });
+                            let d_ts = d_full.view((t * c.m, s * c.m), (c.m, c.m));
+                            let n_ts = q_eff.adjoint() * (d_ts * &q_eff);
+                            a_mat += &v_st * &n_ts * &metric.sqrt;
+                        }
+                    }
+                    let b_mat = &a_mat + a_mat.adjoint();
+                    let k_mat = metric.frechet_inv_sqrt(&b_mat);
+                    for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                        let val = k_mat[(a, b)];
+                        for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                            o_k_scalar
+                                [(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
+                                val * (shell.weights[i] * shell.weights[j]);
+                        }
+                    }
+                    let y = &s_inv * &q_raw;
+                    dw_scalar += &y * &k_mat * y.adjoint();
+                }
+                let z_scalar = -(&o_k_scalar * point.projections.adjoint() * &s_inv);
+                let mut z_2 = Matrix::zeros(2 * c.p, 2 * c.m);
+                let mut dw_2 = Matrix::zeros(2 * c.m, 2 * c.m);
+                let half = C64::new(0.5, 0.0);
+                for s in 0..2 {
+                    z_2.view_mut((s * c.p, s * c.m), (c.p, c.m))
+                        .copy_from(&(&z_scalar * half));
+                    dw_2.view_mut((s * c.m, s * c.m), (c.m, c.m))
+                        .copy_from(&(&dw_scalar * half));
+                }
+                z_k.push(z_2);
+                dw_k.push(dw_2);
+            }
+            return Ok(crate::gradient::OrthonormalHubbard {
+                operators,
+                z_metric: vec![z_k],
+                dw_metric: vec![dw_k],
+            });
+        }
+        let evals: Vec<model::Evaluation> = (0..self.shells.len())
+            .map(|i| self.evaluate(c, n, i))
+            .collect::<Result<Vec<_>>>()?;
+        let mut z_all = Vec::with_capacity(c.spins);
+        let mut dw_all = Vec::with_capacity(c.spins);
+        for spin in 0..c.spins {
+            let mut z_k = Vec::with_capacity(nk);
+            let mut dw_k = Vec::with_capacity(nk);
+            for (k_idx, point) in c.points.iter().enumerate() {
+                let d_mat = state.bands[spin][k_idx].density();
+                let s_inv = &point.lowdin * point.lowdin.adjoint();
+                let mut o_k = Matrix::zeros(c.p, c.p);
+                let mut dw = Matrix::zeros(c.m, c.m);
+                for (index, shell) in self.shells.iter().enumerate() {
+                    let metric = Self::shell_metric(shell, point)?;
+                    let q_raw = Self::shell_q_raw(shell, &point.projections);
+                    let q_eff = &q_raw * &metric.inv_sqrt;
+                    let (p, w) = (shell.size(), shell.weights.len());
+                    let v_slice = evals[index].potentials[spin].as_slice();
+                    let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+                    let n_k = q_eff.adjoint() * (&d_mat * &q_eff);
+                    let a_mat = &v_mat * &n_k * &metric.sqrt;
+                    let b_mat = &a_mat + a_mat.adjoint();
+                    let k_mat = metric.frechet_inv_sqrt(&b_mat);
+                    for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
+                        let val = k_mat[(a, b)];
+                        for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
+                            o_k[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
+                                val * (shell.weights[i] * shell.weights[j]);
+                        }
+                    }
+                    let y = &s_inv * &q_raw;
+                    dw += &y * &k_mat * y.adjoint();
+                }
+                let z = -(&o_k * point.projections.adjoint() * &s_inv);
+                z_k.push(z);
+                dw_k.push(dw);
+            }
+            z_all.push(z_k);
+            dw_all.push(dw_k);
+        }
+        Ok(crate::gradient::OrthonormalHubbard {
+            operators,
+            z_metric: z_all,
+            dw_metric: dw_all,
+        })
     }
     pub fn report(&self, occupations: Vec<Vec<C64>>, operators: Vec<Matrix>) -> Report {
         Report {
@@ -860,13 +1231,10 @@ impl Spec {
                 let eval_v = |occ_slice: &[C64]| -> Result<Vec<C64>> {
                     let layout = SpinorLayout::new(s.l, false)?;
                     let occ = SpinorOcc::new(&c.context, layout, occ_slice)?;
-                    let hubbard = Hubbard {
-                        form: self.form,
-                        ..Hubbard::new(s.u, s.j)?
-                    };
+                    let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
                     let eval = match self.form {
                         Form::Dudarev => spinor_model::evaluate(&c.context, &hubbard, &occ)?,
-                        Form::Liechtenstein => spinor_model::evaluate_liechtenstein_with_ratios(
+                        Form::Liechtenstein | Form::Amf => spinor_model::evaluate_with_ratios(
                             &c.context, &hubbard, &s.ratios, &occ,
                         )?,
                     };
@@ -906,24 +1274,22 @@ impl Spec {
             } else {
                 let eval_v_unres = |up: &[C64], dn: &[C64]| -> Result<[Vec<C64>; 2]> {
                     let chans = [up, dn];
+                    let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
                     let eval = match self.form {
                         Form::Dudarev => {
-                            let hubbard = Hubbard {
-                                form: self.form,
-                                ..Hubbard::new(s.u, s.j)?
-                            };
                             model::evaluate(&c.context, &hubbard, s.l, Spin::Unrestricted, &chans)?
                         }
-                        Form::Liechtenstein => liechtenstein_model::evaluate_with_ratios(
-                            &c.context,
-                            s.u,
-                            s.j,
-                            s.l,
-                            &s.ratios,
-                            Basis::Complex,
-                            Spin::Unrestricted,
-                            &chans,
-                        )?,
+                        Form::Liechtenstein | Form::Amf => {
+                            liechtenstein_model::evaluate_with_form_and_ratios(
+                                &c.context,
+                                &hubbard,
+                                s.l,
+                                &s.ratios,
+                                Basis::Complex,
+                                Spin::Unrestricted,
+                                &chans,
+                            )?
+                        }
                     };
                     Ok([
                         eval.potentials[0].as_slice().to_vec(),

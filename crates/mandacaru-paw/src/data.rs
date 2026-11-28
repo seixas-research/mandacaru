@@ -48,6 +48,7 @@ pub struct Channel {
     pub xc: DMatrix<f64>,
     pub core_exchange: DMatrix<f64>,
     pub weights: Option<Vec<f64>>,
+    pub sphere_fraction: Option<f64>,
 }
 pub struct Species {
     pub atomic_number: u8,
@@ -355,6 +356,15 @@ impl Species {
                 },
             )
             .ok();
+            let shell_sphere_fraction = crate::shell::channel_sphere_fraction(
+                ctx,
+                &ae_waves,
+                b.as_slice(),
+                radius,
+                r_slice,
+                occupations,
+            )
+            .ok();
             channels.push(Channel {
                 l,
                 radius,
@@ -371,6 +381,7 @@ impl Species {
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
+                sphere_fraction: shell_sphere_fraction,
             });
             transforms.push(transform);
         }
@@ -710,6 +721,15 @@ impl Species {
                 },
             )
             .ok();
+            let shell_sphere_fraction = crate::shell::channel_sphere_fraction(
+                ctx,
+                &ae_waves,
+                b.as_slice(),
+                radius,
+                r.as_slice(),
+                &occupations,
+            )
+            .ok();
             channels.push(Channel {
                 l,
                 radius,
@@ -726,6 +746,7 @@ impl Species {
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
+                sphere_fraction: shell_sphere_fraction,
             });
             transforms.push(transform);
         }

@@ -1065,6 +1065,32 @@ fn check(fields: &Fields) -> Result<()> {
 
 /// The energy density and its 16 partials at `fields` (the potentials and the fluxes).
 pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partials> {
+    // Exact closed-shell fast path: `SpinorFields::new` scrubs `< 1e-11` round-off magnetization on
+    // Kramers-unpolarized states, so `m == 0` and `grad_m == 0` needs one `partials` call and no
+    // Hessian.
+    if fields.m == [0.; 3] && fields.grad_m == [[0.; 3]; 3] {
+        check(fields)?;
+        let raw = 0.5 * fields.n;
+        let n_half = raw.max(0.);
+        let ind = f64::from(raw >= 0.);
+        let weighted = n_half + n_half > WEIGHT_CUTOFF;
+        let gn = if weighted { fields.grad_n } else { [0.; 3] };
+        let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
+        let s = 0.25 * g;
+        let (energy, p) = point.partials([n_half, n_half, s, s, s])?;
+        let slope = 0.5 * (p[2] + p[3] + p[4]);
+        return Ok(Partials {
+            energy,
+            n: 0.5 * (p[0] + p[1]) * ind,
+            m: [0.; 3],
+            flux_n: if weighted {
+                [slope * gn[0], slope * gn[1], slope * gn[2]]
+            } else {
+                [0.; 3]
+            },
+            flux_m: [[0.; 3]; 3],
+        });
+    }
     evaluate_with(point, fields, Regime::Auto)
 }
 
@@ -1236,4 +1262,94 @@ pub fn directional_replayed<P: CollinearPoint>(
         next: std::cell::Cell::new(0),
     };
     directional(&replay, fields, change)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Counted<'a, P> {
+        inner: &'a P,
+        partials_calls: Cell<usize>,
+        hessian_calls: Cell<usize>,
+    }
+
+    impl<P: CollinearPoint> CollinearPoint for Counted<'_, P> {
+        fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+            self.partials_calls.set(self.partials_calls.get() + 1);
+            self.inner.partials(x)
+        }
+        fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+            self.hessian_calls.set(self.hessian_calls.get() + 1);
+            self.inner.hessian(x)
+        }
+        fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+            self.inner.kink_gradient(n)
+        }
+    }
+
+    #[test]
+    fn closed_shell_fast_path_matches_general_corner_with_zero_hessian_calls() {
+        for name in ["lda", "pbe", "hse06"] {
+            let point = Semilocal::new(name, false).expect("valid semilocal functional");
+            for fields in [
+                Fields {
+                    n: 0.37,
+                    m: [0.; 3],
+                    grad_n: [0.14, -0.22, 0.09],
+                    grad_m: [[0.; 3]; 3],
+                },
+                Fields {
+                    n: 0.5 * WEIGHT_CUTOFF,
+                    m: [0.; 3],
+                    grad_n: [0.14, -0.22, 0.09],
+                    grad_m: [[0.; 3]; 3],
+                },
+            ] {
+                let counted = Counted {
+                    inner: &point,
+                    partials_calls: Cell::new(0),
+                    hessian_calls: Cell::new(0),
+                };
+                let fast = evaluate(&counted, &fields).expect("fast path");
+                assert_eq!(counted.partials_calls.get(), 1, "{name}: one partials call");
+                assert_eq!(counted.hessian_calls.get(), 0, "{name}: zero hessian calls");
+
+                let mut tiny_m = fields;
+                tiny_m.m = [1e-13 * fields.n.min(1.), 0., 0.];
+                let corner = evaluate_with(&point, &tiny_m, Regime::Corner).expect("corner path");
+                let exact_corner =
+                    evaluate_with(&point, &fields, Regime::Corner).expect("exact corner path");
+
+                assert!(
+                    (fast.energy - exact_corner.energy).abs() < 1e-15,
+                    "{name} exact energy: fast={} corner={}",
+                    fast.energy,
+                    exact_corner.energy
+                );
+                assert!(
+                    (fast.energy - corner.energy).abs() < 1e-13,
+                    "{name} energy: fast={} corner={}",
+                    fast.energy,
+                    corner.energy
+                );
+                let fast_arr = fast.to_array();
+                let corner_arr = corner.to_array();
+                let exact_arr = exact_corner.to_array();
+                for (k, ((a, b), c)) in fast_arr.iter().zip(&corner_arr).zip(&exact_arr).enumerate()
+                {
+                    let scale = 1.0_f64.max(a.abs()).max(b.abs());
+                    assert!(
+                        (a - c).abs() < 1e-15 * scale,
+                        "{name} exact partial[{k}]: fast={a} corner={c}"
+                    );
+                    assert!(
+                        (a - b).abs() < 1e-13 * scale,
+                        "{name} partial[{k}]: fast={a} corner={b}"
+                    );
+                }
+            }
+        }
+    }
 }

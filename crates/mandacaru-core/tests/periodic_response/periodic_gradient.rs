@@ -381,6 +381,7 @@ fn stale(s: &Scenario, loose: &Solution) -> Frozen<scf::Fields> {
         fields: scf::fields(prep, loose.input.r, &loose.input.q),
         q: loose.input.q.iter().map(|&q| c(q)).collect(),
         hubbard: Some(scf::hubbard(prep, &loose.input.n).1),
+        hubbard_orthonormal: None,
     }
 }
 

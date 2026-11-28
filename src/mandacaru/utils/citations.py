@@ -115,8 +115,8 @@ _SMEARING_KEYS = {
 #: Hubbard correction (``hubbard_u=``): its ``form`` and the linear-response
 #: determination of U (``hubbard_response``).
 _HUBBARD_KEYS = {
-    "dudarev": ("Dudarev1998",),
-    "liechtenstein": ("Liechtenstein1995",),
+    "dudarev": ("Dudarev1998",), "liechtenstein": ("Liechtenstein1995",),
+    "amf": ("Liechtenstein1995", "Czyzyk1994"),
     "linear-response": ("Cococcioni2005",),
 }
 
@@ -349,7 +349,7 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
     ``xc`` and ``vdw`` name the functional and the dispersion correction (``xc``
     as the calculator resolves it, ``"pbe+rvv10"`` included), ``smearing`` the
     occupation broadening of a crystal, ``hubbard`` the Hubbard form or forms
-    (``"dudarev"``, ``"liechtenstein"``) and ``"linear-response"`` when
+    (``"dudarev"``, ``"liechtenstein"``, ``"amf"``) and ``"linear-response"`` when
     U was determined, ``eigensolver`` and ``exxdiv_treatment`` the crystal
     eigensolver and the exact-exchange divergence treatment, ``device`` the
     simulated device (``"AER_mps"`` is a matrix-product-state simulation) and

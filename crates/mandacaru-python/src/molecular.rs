@@ -470,7 +470,8 @@ impl PyMeanField {
             })
             .map_err(error)?;
         let out = PyDict::new(py);
-        let shape = [self.integrals.geometry.numbers().len(), 3];
+        // One row per atom of the result: a PAW-LCAO supercell's force is per primitive atom.
+        let shape = [result.gradient.as_slice().len() / 3, 3];
         out.set_item(
             "gradient",
             array(py, &shape, result.gradient.as_slice().to_vec())?,
@@ -951,6 +952,19 @@ impl PyMeanField {
                     vals.extend(n_spin.iter().map(|z| Complex64::new(z.re, z.im)));
                 }
                 item.set_item("n", array(py, &[r.n.len(), p, p], vals)?)?;
+                item.set_item("sphere_fraction", r.sphere_fraction)?;
+                item.set_item("projector", r.projector.name())?;
+                if (r.u_eff_ha != 0.0 || r.j_ha != 0.0)
+                    && r.projector == mandacaru_models::hubbard::Projector::Raw
+                {
+                    if let Some(warning) = mandacaru_paw::shell::low_sphere_fraction_warning(
+                        &r.symbol,
+                        mandacaru_models::hubbard::shell_letter(r.l).unwrap_or('?'),
+                        r.sphere_fraction,
+                    ) {
+                        item.set_item("sphere_fraction_warning", warning)?;
+                    }
+                }
                 list.append(item)?;
             }
             out.set_item("hubbard", list)?;

@@ -589,6 +589,94 @@ impl<T: Real> Real for Dual<T> {
     }
 }
 
+/// Truncated second-order Taylor series `c[0] + c[1] t + c[2] t^2` (for the third derivative of
+/// the nonlocal correlation energy along a density curve).
+#[derive(Clone, Copy, Debug)]
+struct Taylor2([f64; 3]);
+
+impl std::ops::Add for Taylor2 {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self([self.0[0] + o.0[0], self.0[1] + o.0[1], self.0[2] + o.0[2]])
+    }
+}
+impl std::ops::Sub for Taylor2 {
+    type Output = Self;
+    fn sub(self, o: Self) -> Self {
+        Self([self.0[0] - o.0[0], self.0[1] - o.0[1], self.0[2] - o.0[2]])
+    }
+}
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl std::ops::Mul for Taylor2 {
+    type Output = Self;
+    fn mul(self, o: Self) -> Self {
+        Self([
+            self.0[0] * o.0[0],
+            self.0[0] * o.0[1] + self.0[1] * o.0[0],
+            self.0[0] * o.0[2] + self.0[1] * o.0[1] + self.0[2] * o.0[0],
+        ])
+    }
+}
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl std::ops::Div for Taylor2 {
+    type Output = Self;
+    fn div(self, o: Self) -> Self {
+        let q0 = self.0[0] / o.0[0];
+        let q1 = (self.0[1] - q0 * o.0[1]) / o.0[0];
+        let q2 = (self.0[2] - q1 * o.0[1] - q0 * o.0[2]) / o.0[0];
+        Self([q0, q1, q2])
+    }
+}
+impl std::ops::Neg for Taylor2 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self([-self.0[0], -self.0[1], -self.0[2]])
+    }
+}
+impl Real for Taylor2 {
+    fn constant(v: f64) -> Self {
+        Self([v, 0., 0.])
+    }
+    fn value(self) -> f64 {
+        self.0[0]
+    }
+    fn exp(self) -> Self {
+        let e0 = self.0[0].exp();
+        Self([
+            e0,
+            e0 * self.0[1],
+            e0 * (self.0[2] + 0.5 * self.0[1] * self.0[1]),
+        ])
+    }
+    fn exp_m1(self) -> Self {
+        let e0 = self.0[0].exp();
+        Self([
+            self.0[0].exp_m1(),
+            e0 * self.0[1],
+            e0 * (self.0[2] + 0.5 * self.0[1] * self.0[1]),
+        ])
+    }
+    fn ln(self) -> Self {
+        let inv = 1. / self.0[0];
+        let l1 = self.0[1] * inv;
+        Self([self.0[0].ln(), l1, (self.0[2] - 0.5 * self.0[1] * l1) * inv])
+    }
+    fn sqrt(self) -> Self {
+        let s0 = self.0[0].sqrt();
+        let s1 = 0.5 * self.0[1] / s0;
+        Self([s0, s1, (0.5 * self.0[2] - 0.5 * s1 * s1) / s0])
+    }
+    fn powf(self, p: f64) -> Self {
+        let p1 = p * self.0[0].powf(p - 1.);
+        let p2 = 0.5 * p * (p - 1.) * self.0[0].powf(p - 2.);
+        Self([
+            self.0[0].powf(p),
+            p1 * self.0[1],
+            p1 * self.0[2] + p2 * self.0[1] * self.0[1],
+        ])
+    }
+}
+
 /// `theta_a(n, sigma)` of [`local`] in any [`Real`]: the same function, its derivatives exact.
 fn theta<T: Real>(n: T, sigma: T, options: &Options, splines: &Cardinals, column: usize) -> T {
     let c = T::constant;
@@ -729,6 +817,218 @@ impl Reference {
         )?;
         Ok(dv)
     }
+
+    /// First and half-second changes `(dv1, dv2)` of the rVV10 potential along the total-density
+    /// curve `T(t) = T_0 + t change + t^2 curvature` (`d^2 v / dt^2 = 2 dv2`): the third-order
+    /// nonlocal response needed for excited-state forces.
+    pub fn second_change<G: crate::grid_xc::GradientOperator>(
+        &self,
+        ctx: &Context,
+        grid: &SpatialGrid,
+        op: &mut G,
+        change: &[f64],
+        curvature: Option<&[f64]>,
+    ) -> Result<(Buffer<f64>, Buffer<f64>)> {
+        let n = grid.index.points();
+        if change.len() != n {
+            return Err(invalid("a nonlocal second change must match the grid"));
+        }
+        finite(change, "nonlocal density change")?;
+        if let Some(c) = curvature {
+            if c.len() != n {
+                return Err(invalid("a nonlocal curvature must match the grid"));
+            }
+            finite(c, "nonlocal density curvature")?;
+        }
+        let mut slope1 = ctx.allocate::<f64>(product(&[3, n])?)?;
+        crate::grid_xc::field_gradients(op, change, 1, n, slope1.as_mut_slice())?;
+        let slope2 = if let Some(c) = curvature {
+            let mut s2 = ctx.allocate::<f64>(product(&[3, n])?)?;
+            crate::grid_xc::field_gradients(op, c, 1, n, s2.as_mut_slice())?;
+            Some(s2)
+        } else {
+            None
+        };
+        let (g0, g1) = (self.gradient.as_slice(), slope1.as_slice());
+        let g2 = slope2.as_ref().map(|b| b.as_slice());
+        let mut dsigma1 = ctx.allocate::<f64>(n)?;
+        let mut dsigma2 = ctx.allocate::<f64>(n)?;
+        for k in 0..n {
+            if self.total.as_slice()[k] > 1e-10 {
+                let mut dot01 = 0.;
+                let mut sq1 = 0.;
+                let mut dot02 = 0.;
+                for a in 0..3 {
+                    let v0 = g0[a * n + k];
+                    let v1 = g1[a * n + k];
+                    dot01 += v0 * v1;
+                    sq1 += v1 * v1;
+                    if let Some(g2) = g2 {
+                        dot02 += v0 * g2[a * n + k];
+                    }
+                }
+                dsigma1.as_mut_slice()[k] = 2. * dot01;
+                dsigma2.as_mut_slice()[k] = sq1 + 2. * dot02;
+            }
+        }
+        let (mut dv1, mut dv2, dv_s1, dv_s2) = second_response(
+            ctx,
+            grid,
+            (self.total.as_slice(), self.sigma.as_slice()),
+            (change, dsigma1.as_slice()),
+            (curvature, dsigma2.as_slice()),
+            self.options,
+        )?;
+        let mut flux1 = ctx.allocate::<f64>(product(&[3, n])?)?;
+        let mut flux2 = ctx.allocate::<f64>(product(&[3, n])?)?;
+        let v_s0 = self.v_sigma.as_slice();
+        let (vs1, vs2) = (dv_s1.as_slice(), dv_s2.as_slice());
+        for a in 0..3 {
+            for k in 0..n {
+                let idx = a * n + k;
+                flux1.as_mut_slice()[idx] = 2. * (vs1[k] * g0[idx] + v_s0[k] * g1[idx]);
+                flux2.as_mut_slice()[idx] = 2.
+                    * (vs2[k] * g0[idx] + vs1[k] * g1[idx] + v_s0[k] * g2.map_or(0., |s| s[idx]));
+            }
+        }
+        let mut work = ctx.allocate::<f64>(n)?;
+        crate::grid_xc::subtract_divergence(
+            op,
+            flux1.as_slice(),
+            1,
+            n,
+            dv1.as_mut_slice(),
+            work.as_mut_slice(),
+        )?;
+        crate::grid_xc::subtract_divergence(
+            op,
+            flux2.as_slice(),
+            1,
+            n,
+            dv2.as_mut_slice(),
+            work.as_mut_slice(),
+        )?;
+        Ok((dv1, dv2))
+    }
+}
+
+/// First and half-second changes `(dv_n1, dv_n2, dv_s1, dv_s2)` of `(dE/dn, dE/dsigma)` along the
+/// curve `n(t) = n_0 + t dn1 + t^2 dn2`, `sigma(t) = sigma_0 + t ds1 + t^2 ds2`.
+type SecondResponse = (Buffer<f64>, Buffer<f64>, Buffer<f64>, Buffer<f64>);
+
+fn second_response(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    fields: (&[f64], &[f64]),
+    first: (&[f64], &[f64]),
+    second: (Option<&[f64]>, &[f64]),
+    options: Options,
+) -> Result<SecondResponse> {
+    ctx.run(|| {
+        let (density, sigma) = fields;
+        let (dn1, ds1) = first;
+        let (dn2, ds2) = second;
+        let n = grid.index.points();
+        let mut s = spectra(ctx, grid, density, sigma, &options)?;
+        let (shape, padded, half, spectrum, nodes) =
+            (s.shape, s.padded, s.half, s.spectrum, s.nodes);
+        let table = Table::new(ctx, s.mesh.as_slice(), s.wave.as_slice())?;
+        let local = |splines: &Cardinals, g: usize, a: usize, inner_n: bool| {
+            let (on, os) = if inner_n { (1., 0.) } else { (0., 1.) };
+            let x = Dual {
+                v: Taylor2([density[g], dn1[g], dn2.map_or(0., |c| c[g])]),
+                d: Taylor2([on, 0., 0.]),
+            };
+            let y = Dual {
+                v: Taylor2([sigma[g], ds1[g], ds2[g]]),
+                d: Taylor2([os, 0., 0.]),
+            };
+            theta(x, y, &options, splines, a)
+        };
+        let mut first_spec = ctx.allocate::<C64>(product(&[nodes, spectrum])?)?;
+        let mut second_spec = ctx.allocate::<C64>(product(&[nodes, spectrum])?)?;
+        let mut work2 = ctx.allocate::<C64>(product(&padded)?)?;
+        for a in 0..nodes {
+            s.work.as_mut_slice().fill(C64::default());
+            work2.as_mut_slice().fill(C64::default());
+            for i in 0..shape[0] {
+                for j in 0..shape[1] {
+                    for k in 0..shape[2] {
+                        let g = (i * shape[1] + j) * shape[2] + k;
+                        let val = local(&s.splines, g, a, true).v.0;
+                        let dst = (i * padded[1] + j) * padded[2] + k;
+                        s.work.as_mut_slice()[dst] = C64::new(val[1], 0.);
+                        work2.as_mut_slice()[dst] = C64::new(val[2], 0.);
+                    }
+                }
+            }
+            s.fft.transform(s.work.as_mut_slice(), false)?;
+            s.fft.transform(work2.as_mut_slice(), false)?;
+            for row in 0..padded[0] * padded[1] {
+                let dst = a * spectrum + row * half..a * spectrum + (row + 1) * half;
+                let src = row * padded[2]..row * padded[2] + half;
+                first_spec.as_mut_slice()[dst.clone()]
+                    .copy_from_slice(&s.work.as_slice()[src.clone()]);
+                second_spec.as_mut_slice()[dst].copy_from_slice(&work2.as_slice()[src]);
+            }
+        }
+        drop(work2);
+        let mut dv_n1 = ctx.allocate::<f64>(n)?;
+        let mut dv_n2 = ctx.allocate::<f64>(n)?;
+        let mut dv_s1 = ctx.allocate::<f64>(n)?;
+        let mut dv_s2 = ctx.allocate::<f64>(n)?;
+        let mut u0 = ctx.allocate::<f64>(n)?;
+        let mut u1 = ctx.allocate::<f64>(n)?;
+        for a in 0..nodes {
+            convolve(&mut s, &table, None, a)?;
+            for i in 0..shape[0] {
+                for j in 0..shape[1] {
+                    for k in 0..shape[2] {
+                        let g = (i * shape[1] + j) * shape[2] + k;
+                        u0.as_mut_slice()[g] =
+                            s.work.as_slice()[(i * padded[1] + j) * padded[2] + k].re;
+                    }
+                }
+            }
+            convolve(&mut s, &table, Some(first_spec.as_slice()), a)?;
+            for i in 0..shape[0] {
+                for j in 0..shape[1] {
+                    for k in 0..shape[2] {
+                        let g = (i * shape[1] + j) * shape[2] + k;
+                        u1.as_mut_slice()[g] =
+                            s.work.as_slice()[(i * padded[1] + j) * padded[2] + k].re;
+                    }
+                }
+            }
+            convolve(&mut s, &table, Some(second_spec.as_slice()), a)?;
+            for i in 0..shape[0] {
+                for j in 0..shape[1] {
+                    for k in 0..shape[2] {
+                        let g = (i * shape[1] + j) * shape[2] + k;
+                        let u2g = s.work.as_slice()[(i * padded[1] + j) * padded[2] + k].re;
+                        let (u0g, u1g) = (u0.as_slice()[g], u1.as_slice()[g]);
+                        let pn = local(&s.splines, g, a, true).d.0;
+                        let ps = local(&s.splines, g, a, false).d.0;
+                        dv_n1.as_mut_slice()[g] -= 1.5 * (u1g * pn[0] + u0g * pn[1]);
+                        dv_n2.as_mut_slice()[g] -= 1.5 * (u2g * pn[0] + u1g * pn[1] + u0g * pn[2]);
+                        dv_s1.as_mut_slice()[g] -= 1.5 * (u1g * ps[0] + u0g * ps[1]);
+                        dv_s2.as_mut_slice()[g] -= 1.5 * (u2g * ps[0] + u1g * ps[1] + u0g * ps[2]);
+                    }
+                }
+            }
+        }
+        if dv_n1
+            .as_slice()
+            .iter()
+            .chain(dv_n2.as_slice())
+            .chain(dv_s1.as_slice())
+            .chain(dv_s2.as_slice())
+            .any(|v| !v.is_finite())
+        {
+            return Err(invalid("nonfinite nonlocal second response"));
+        }
+        Ok((dv_n1, dv_n2, dv_s1, dv_s2))
+    })
 }
 
 /// The kernel of the rVV10 correlation (REFACTOR P5): the change `(dv_n, dv_sigma)` of its
@@ -1197,6 +1497,63 @@ mod tests {
             "<d, K d> {quadratic:e}, E'' {second:e}"
         );
         drop((dv_n, dv_s, first, table, s));
+        assert_eq!(ctx.memory_used(), 0);
+    }
+
+    /// `Reference::second_change` gives the first and half-second derivatives of the rVV10
+    /// potential along a density curve `T(t) = T_0 + t d1 + t^2 d2`, checked against central
+    /// finite differences of `Reference::potential_change`.
+    #[test]
+    fn the_nonlocal_second_change_is_the_derivative_of_the_kernel() {
+        use crate::grid_xc::Stencil;
+        let ctx = Context::new(Some(1), 256 << 20).unwrap();
+        let (_, density, _, [d1, d2]) = fields();
+        let h_grid = 0.45;
+        let grid = SpatialGrid::new(
+            [8, 8, 8],
+            [0.; 3],
+            [h_grid, 0., 0., 0., h_grid, 0., 0., 0., h_grid],
+            false,
+        )
+        .unwrap();
+        let options = Options::default();
+        let reference =
+            Reference::new(&ctx, &grid, &mut Stencil(&grid), &density, options).unwrap();
+        let (dv1, dv2) = reference
+            .second_change(&ctx, &grid, &mut Stencil(&grid), &d1.0, Some(&d2.0))
+            .unwrap();
+        let dv1_ref = reference
+            .potential_change(&ctx, &grid, &mut Stencil(&grid), &d1.0)
+            .unwrap();
+        let n = 512;
+        let scale1 = dv1_ref.as_slice().iter().fold(0f64, |a, v| a.max(v.abs()));
+        let miss1 = (0..n)
+            .map(|k| (dv1.as_slice()[k] - dv1_ref.as_slice()[k]).abs())
+            .fold(0f64, f64::max);
+        assert!(miss1 < 1e-12 * scale1, "dv1 miss {miss1:e} of {scale1:e}");
+        let eval_at = |t: f64| {
+            let shifted: Vec<f64> = (0..n)
+                .map(|k| density[k] + t * d1.0[k] + t * t * d2.0[k])
+                .collect();
+            let dir: Vec<f64> = (0..n).map(|k| d1.0[k] + 2. * t * d2.0[k]).collect();
+            let r = Reference::new(&ctx, &grid, &mut Stencil(&grid), &shifted, options).unwrap();
+            r.potential_change(&ctx, &grid, &mut Stencil(&grid), &dir)
+                .unwrap()
+        };
+        let step = 1e-3;
+        let (vp, vm) = (eval_at(step), eval_at(-step));
+        let scale2 = dv2.as_slice().iter().fold(0f64, |a, v| a.max(v.abs()));
+        let miss2 = (0..n)
+            .map(|k| {
+                let fd = (vp.as_slice()[k] - vm.as_slice()[k]) / (4. * step);
+                (fd - dv2.as_slice()[k]).abs()
+            })
+            .fold(0f64, f64::max);
+        assert!(
+            scale2 > 1e-10 && miss2 < 1e-5 * scale2,
+            "dv2 miss {miss2:e} of {scale2:e}"
+        );
+        drop((dv1, dv2, dv1_ref, vp, vm, reference));
         assert_eq!(ctx.memory_used(), 0);
     }
 }

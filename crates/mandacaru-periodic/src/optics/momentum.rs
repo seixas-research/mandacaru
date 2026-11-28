@@ -197,6 +197,223 @@ pub fn hubbard_operator<'a>(
         })
 }
 
+/// The converged meta-GGA kinetic potential `v_tau` for spin channel `channel` (collinear: `n`
+/// grid points; spinor: `crystal.field_channels() * n` Pauli channels).
+pub fn kinetic_potential<'a>(
+    crystal: &Crystal,
+    state: &'a PeriodicResult,
+    channel: usize,
+) -> Option<&'a [f64]> {
+    let v = state.kinetic_potential.as_ref()?.as_slice();
+    if crystal.spinor {
+        Some(v)
+    } else {
+        let n = crystal.grid.index.points();
+        let start = channel * n;
+        let end = start + n;
+        v.get(start..end)
+    }
+}
+
+/// Optional nonlocal / semilocal velocity-commutator operators carried into `band_momenta_with`.
+#[derive(Clone, Copy, Default)]
+pub struct VelocityOperators<'a> {
+    pub hubbard: Option<(&'a Matrix, bool)>,
+    pub kinetic: Option<&'a [f64]>,
+}
+
+/// The DFT+U and meta-GGA velocity operators of `state` for spin channel `channel`.
+pub fn velocity_operators<'a>(
+    crystal: &Crystal,
+    state: &'a PeriodicResult,
+    channel: usize,
+) -> VelocityOperators<'a> {
+    VelocityOperators {
+        hubbard: hubbard_operator(crystal, state, channel),
+        kinetic: kinetic_potential(crystal, state, channel),
+    }
+}
+
+/// The meta-GGA velocity commutator `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in the band basis
+/// of `frame`, where `V_tau = 1/2 p . (v_tau p)` and `p = -i grad`:
+/// `<psi_n | 1/2 (v_tau p_a + p_a v_tau) | psi_m> = (-i/2) int v_tau [psi_n^* d_a psi_m - (d_a psi_n)^* psi_m] dr`.
+/// Supports collinear (`frame.components == 1`, `v_tau.len() == n`) and spinor (`frame.components == 2`,
+/// `v_tau.len() == n` for time-reversal or `4 * n` for magnetic Pauli channels).
+pub fn meta_band_velocity(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    frame: &Frame,
+    k: [f64; 3],
+    v_tau: &[f64],
+) -> Result<[Matrix; 3]> {
+    let n = setup.grid.index.points();
+    let dv = setup.grid.index.dv();
+    let components = frame.components;
+    if components != 1 && components != 2 {
+        return Err(invalid("a frame has one or two components"));
+    }
+    let channels = if components == 1 {
+        if v_tau.len() != n {
+            return Err(invalid(
+                "collinear kinetic potential must match the periodic grid",
+            ));
+        }
+        1
+    } else if v_tau.len() == n {
+        1
+    } else if v_tau.len() == 4 * n {
+        4
+    } else {
+        return Err(invalid(
+            "spinor kinetic potential must match 1 or 4 grid channels",
+        ));
+    };
+    let total_rows = frame.projections.nrows();
+    let bands = total_rows / components;
+    let samples = frame
+        .samples
+        .read_range(ctx, 0, mandacaru_math::product(&[total_rows, n])?)?;
+    let gradients = crate::fields::bloch_gradients(ctx, &setup.grid, k, &samples, total_rows)?;
+    let grad_slice = gradients.as_slice();
+    let scale_cols = |g: &Matrix, v: &[f64]| -> Matrix {
+        let mut out = g.clone();
+        for mut col in out.column_iter_mut() {
+            for (r, val) in col.iter_mut().enumerate() {
+                *val *= v[r] * dv;
+            }
+        }
+        out
+    };
+    let mut out = [
+        Matrix::zeros(bands, bands),
+        Matrix::zeros(bands, bands),
+        Matrix::zeros(bands, bands),
+    ];
+    if components == 1 {
+        let phi = Matrix::from_column_slice(n, bands, &samples);
+        for (axis, dst) in out.iter_mut().enumerate() {
+            let g = Matrix::from_column_slice(
+                n,
+                bands,
+                &grad_slice[axis * bands * n..(axis + 1) * bands * n],
+            );
+            let scaled = scale_cols(&g, v_tau);
+            let y = mandacaru_math::gemm::complex_product(phi.as_view(), true, scaled.as_view())?;
+            *dst = (&y - y.adjoint()) * C64::new(0., -0.5);
+        }
+        return Ok(out);
+    }
+    let phi_up = Matrix::from_column_slice(n, bands, &samples[..bands * n]);
+    let phi_dn = Matrix::from_column_slice(n, bands, &samples[bands * n..]);
+    for (axis, dst) in out.iter_mut().enumerate() {
+        let base = axis * total_rows * n;
+        let g_up = Matrix::from_column_slice(n, bands, &grad_slice[base..base + bands * n]);
+        let g_dn = Matrix::from_column_slice(
+            n,
+            bands,
+            &grad_slice[base + bands * n..base + 2 * bands * n],
+        );
+        // a = 0: sigma_0 = I
+        let v0 = &v_tau[..n];
+        let s_up = scale_cols(&g_up, v0);
+        let s_dn = scale_cols(&g_dn, v0);
+        let w0 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_up.as_view())?
+            + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_dn.as_view())?;
+        *dst += (&w0 - w0.adjoint()) * C64::new(0., -0.5);
+        if channels == 4 {
+            // a = 1: sigma_x
+            let v1 = &v_tau[n..2 * n];
+            let s_up = scale_cols(&g_up, v1);
+            let s_dn = scale_cols(&g_dn, v1);
+            let w1 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_dn.as_view())?
+                + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_up.as_view())?;
+            *dst += (&w1 - w1.adjoint()) * C64::new(0., -0.5);
+            // a = 2: sigma_y = [[0, -i], [i, 0]]
+            let v2 = &v_tau[2 * n..3 * n];
+            let s_up = scale_cols(&g_up, v2);
+            let s_dn = scale_cols(&g_dn, v2);
+            let w2 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_dn.as_view())?
+                * C64::new(0., -1.)
+                + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_up.as_view())?
+                    * C64::new(0., 1.);
+            *dst += (&w2 - w2.adjoint()) * C64::new(0., -0.5);
+            // a = 3: sigma_z = [[1, 0], [0, -1]]
+            let v3 = &v_tau[3 * n..4 * n];
+            let s_up = scale_cols(&g_up, v3);
+            let s_dn = scale_cols(&g_dn, v3);
+            let w3 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_up.as_view())?
+                - mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_dn.as_view())?;
+            *dst += (&w3 - w3.adjoint()) * C64::new(0., -0.5);
+        }
+    }
+    Ok(out)
+}
+
+/// The meta-GGA velocity commutator `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in the Bloch LCAO
+/// basis of `point` (`m x m` for collinear, `2m x 2m` spin-major for spinor).
+pub fn meta_basis_velocity(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    point: &KPoint,
+    v_tau: &[f64],
+    spinor: bool,
+) -> Result<[Matrix; 3]> {
+    let m = setup.shells.functions();
+    let n = setup.grid.index.points();
+    let dv = setup.grid.index.dv();
+    let channels = if !spinor {
+        if v_tau.len() != n {
+            return Err(invalid(
+                "collinear kinetic potential must match the periodic grid",
+            ));
+        }
+        1
+    } else if v_tau.len() == n {
+        1
+    } else if v_tau.len() == 4 * n {
+        4
+    } else {
+        return Err(invalid(
+            "spinor kinetic potential must match 1 or 4 grid channels",
+        ));
+    };
+    let samples = point
+        .psi
+        .read_range(ctx, 0, mandacaru_math::product(&[m, n])?)?;
+    let gradients = crate::fields::bloch_gradients(ctx, &setup.grid, point.k, &samples, m)?;
+    let grad_slice = gradients.as_slice();
+    let phi = Matrix::from_column_slice(n, m, &samples);
+    let dim = if spinor { 2 * m } else { m };
+    let mut out = [
+        Matrix::zeros(dim, dim),
+        Matrix::zeros(dim, dim),
+        Matrix::zeros(dim, dim),
+    ];
+    for (axis, dst) in out.iter_mut().enumerate() {
+        let g = Matrix::from_column_slice(n, m, &grad_slice[axis * m * n..(axis + 1) * m * n]);
+        let spatial = |v: &[f64]| -> Result<Matrix> {
+            let mut scaled = g.clone();
+            for mut col in scaled.column_iter_mut() {
+                for (r, val) in col.iter_mut().enumerate() {
+                    *val *= v[r] * dv;
+                }
+            }
+            let y = mandacaru_math::gemm::complex_product(phi.as_view(), true, scaled.as_view())?;
+            Ok((&y - y.adjoint()) * C64::new(0., -0.5))
+        };
+        if !spinor {
+            *dst = spatial(v_tau)?;
+        } else {
+            let mut ops = Vec::with_capacity(channels);
+            for a in 0..channels {
+                ops.push(spatial(&v_tau[a * n..(a + 1) * n])?);
+            }
+            mandacaru_models::noncollinear::assemble_into(dst, &ops, m);
+        }
+    }
+    Ok(out)
+}
+
 /// The one-center Hubbard velocity `i [V_U, r]` at the Cartesian `k`, in the Bloch LCAO basis:
 /// three Hermitian `m x m` matrices (for collinear) or `2m x 2m` spin-major matrices (for spinor).
 ///
@@ -406,6 +623,31 @@ pub fn band_momenta_with_hubbard(
     one_center: &[Matrix; 3],
     hubbard: Option<(&Matrix, bool)>,
 ) -> Result<BandMomenta> {
+    band_momenta_with(
+        ctx,
+        setup,
+        mesh,
+        frame,
+        k,
+        one_center,
+        VelocityOperators {
+            hubbard,
+            kinetic: None,
+        },
+    )
+}
+
+/// [`band_momenta`] with the optional DFT+U (`i [V_U, r]`) and meta-GGA (`i [V_tau, r]`)
+/// velocity commutators in `operators`.
+pub fn band_momenta_with(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: &Mesh,
+    frame: &Frame,
+    k: [f64; 3],
+    one_center: &[Matrix; 3],
+    operators: VelocityOperators<'_>,
+) -> Result<BandMomenta> {
     let whole = momenta(
         ctx,
         setup,
@@ -421,17 +663,14 @@ pub fn band_momenta_with_hubbard(
             *to += (&proj + proj.adjoint()) * C64::new(0.5, 0.);
         }
     };
-    match frame.components {
+    let mut matrices = match frame.components {
         1 => {
             let mut matrices = whole.matrices;
-            if let Some((op, _)) = hubbard {
+            if let Some((op, _)) = operators.hubbard {
                 let velocity = hubbard_velocity(ctx, setup, k, op, false)?;
                 add_basis_term(&mut matrices, &velocity, &frame.coefficients);
             }
-            Ok(BandMomenta {
-                matrices,
-                residual: whole.residual,
-            })
+            matrices
         }
         // A spinor's rows are `(component, band)`, and `p` is diagonal in the spin: `P_ab` is the
         // sum of the two components' blocks.
@@ -461,17 +700,24 @@ pub fn band_momenta_with_hubbard(
                     *to += c.adjoint() * v * c;
                 }
             }
-            if let Some((op, _)) = hubbard {
+            if let Some((op, _)) = operators.hubbard {
                 let velocity = hubbard_velocity(ctx, setup, k, op, true)?;
                 add_basis_term(&mut matrices, &velocity, &frame.coefficients);
             }
-            Ok(BandMomenta {
-                matrices,
-                residual: whole.residual,
-            })
+            matrices
         }
-        _ => Err(invalid("a frame has one or two components")),
+        _ => return Err(invalid("a frame has one or two components")),
+    };
+    if let Some(v_tau) = operators.kinetic {
+        let velocity = meta_band_velocity(ctx, setup, frame, k, v_tau)?;
+        for (to, v) in matrices.iter_mut().zip(&velocity) {
+            *to += v;
+        }
     }
+    Ok(BandMomenta {
+        matrices,
+        residual: whole.residual,
+    })
 }
 
 /// [`BandMomenta`] of the Bloch basis functions of `point` (`m x m`, the frame the SCF's `H(k)`
@@ -497,6 +743,21 @@ pub fn basis_momenta_with_hubbard(
     spinor: bool,
     hubbard: Option<&Matrix>,
 ) -> Result<BandMomenta> {
+    basis_momenta_with(ctx, setup, mesh, point, one_center, spinor, hubbard, None)
+}
+
+/// [`basis_momenta_with_hubbard`] with an optional meta-GGA velocity commutator `i [V_tau, r]`.
+#[allow(clippy::too_many_arguments)]
+pub fn basis_momenta_with(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: &Mesh,
+    point: &KPoint,
+    one_center: &[Matrix; 3],
+    spinor: bool,
+    hubbard: Option<&Matrix>,
+    kinetic: Option<&[f64]>,
+) -> Result<BandMomenta> {
     let whole = momenta(
         ctx,
         setup,
@@ -506,7 +767,7 @@ pub fn basis_momenta_with_hubbard(
         point.k,
         one_center,
     )?;
-    if !spinor {
+    let mut matrices = if !spinor {
         let mut matrices = whole.matrices;
         if let Some(op) = hubbard {
             let velocity = hubbard_velocity(ctx, setup, point.k, op, false)?;
@@ -514,38 +775,43 @@ pub fn basis_momenta_with_hubbard(
                 *to += v;
             }
         }
-        return Ok(BandMomenta {
-            matrices,
-            residual: whole.residual,
+        matrices
+    } else {
+        let m = setup.shells.functions();
+        let mut matrices: [Matrix; 3] = whole.matrices.map(|spatial| {
+            let mut big = Matrix::zeros(2 * m, 2 * m);
+            big.view_mut((0, 0), (m, m)).copy_from(&spatial);
+            big.view_mut((m, m), (m, m)).copy_from(&spatial);
+            big
         });
-    }
-    let m = setup.shells.functions();
-    let mut matrices: [Matrix; 3] = whole.matrices.map(|spatial| {
-        let mut big = Matrix::zeros(2 * m, 2 * m);
-        big.view_mut((0, 0), (m, m)).copy_from(&spatial);
-        big.view_mut((m, m), (m, m)).copy_from(&spatial);
-        big
-    });
-    if !setup.spin_orbit_couplings.is_empty() {
-        let velocity = spin_orbit::velocity(
-            ctx,
-            &setup.shells,
-            &setup.lattice,
-            point.k,
-            &setup.spin_orbit_projectors,
-            &setup.spin_orbit_couplings,
-        )?;
-        for (to, v) in matrices.iter_mut().zip(&velocity) {
-            if v.as_slice().len() != 4 * m * m {
-                return Err(invalid(
-                    "the spin-orbit velocity does not match the basis size",
-                ));
+        if !setup.spin_orbit_couplings.is_empty() {
+            let velocity = spin_orbit::velocity(
+                ctx,
+                &setup.shells,
+                &setup.lattice,
+                point.k,
+                &setup.spin_orbit_projectors,
+                &setup.spin_orbit_couplings,
+            )?;
+            for (to, v) in matrices.iter_mut().zip(&velocity) {
+                if v.as_slice().len() != 4 * m * m {
+                    return Err(invalid(
+                        "the spin-orbit velocity does not match the basis size",
+                    ));
+                }
+                *to += Matrix::from_row_slice(2 * m, 2 * m, v.as_slice());
             }
-            *to += Matrix::from_row_slice(2 * m, 2 * m, v.as_slice());
         }
-    }
-    if let Some(op) = hubbard {
-        let velocity = hubbard_velocity(ctx, setup, point.k, op, true)?;
+        if let Some(op) = hubbard {
+            let velocity = hubbard_velocity(ctx, setup, point.k, op, true)?;
+            for (to, v) in matrices.iter_mut().zip(&velocity) {
+                *to += v;
+            }
+        }
+        matrices
+    };
+    if let Some(v_tau) = kinetic {
+        let velocity = meta_basis_velocity(ctx, setup, point, v_tau, spinor)?;
         for (to, v) in matrices.iter_mut().zip(&velocity) {
             *to += v;
         }
@@ -717,14 +983,14 @@ pub fn transitions(
         let fractional = mesh.point(point[s]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
-        let momenta = band_momenta_with_hubbard(
+        let momenta = band_momenta_with(
             ctx,
             sampler.setup,
             &grid_mesh,
             &frame,
             k,
             &one_center,
-            hubbard_operator(sampler.crystal, sampler.state, s),
+            velocity_operators(sampler.crystal, sampler.state, s),
         )?;
         out.residual = out.residual.max(momenta.residual);
         let along = &momenta.matrices[0] * C64::new(e[0], 0.)

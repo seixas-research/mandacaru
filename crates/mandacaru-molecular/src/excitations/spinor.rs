@@ -172,59 +172,13 @@ pub struct Spinor<'a> {
 
 /// A spinor meta-GGA's linear-response state: its 20x20 four-branch kernel (plus optional rVV10),
 /// orbital gradients for the SCF-consistent contractions and the paramagnetic spin-current term,
-/// and the SO(3)-invariant spin-current weights `[w_diag | w_cross_x | w_cross_y | w_cross_z]`.
+/// and the ground-state Pauli fields (`4 n`) and kinetic potentials (`4 n`) for
+/// [`noncollinear::current_tau_shift`] and [`noncollinear::current_tau_derivatives`].
 struct SpinorMeta {
     kernel: SpinorMetaKernel,
     grad_samples: Buffer<f64>,
-    current_weights: Buffer<f64>,
-}
-
-/// The SO(3)-invariant paramagnetic spin-current weights `[w_diag | w_cross_x | w_cross_y |
-/// w_cross_z]` (`4 * n`) of a spinor meta-GGA reference: `w_diag = (w_+ + w_-) / 4` and
-/// `w_cross = ((w_+ - w_-) / 4) m_hat` with `w_+- = v_{tau,+-} / n_+-` (zero where `n_+- <= 0`).
-/// On a collinear reference along `z` this reproduces the unrestricted `A - B` current term
-/// `w_up |j_up|^2 + w_dn |j_dn|^2` identically; at `|m| = 0` it is isotropic across all four
-/// Pauli channels.
-fn spinor_current_weights(
-    ctx: &mandacaru_math::Context,
-    fields: &[f64],
-    kinetic: &[f64],
-    n: usize,
-) -> Result<Buffer<f64>> {
-    let mut out = ctx.allocate::<f64>(product(&[4, n])?)?;
-    let w = out.as_mut_slice();
-    for k in 0..n {
-        let rho = fields[k];
-        let m = [fields[n + k], fields[2 * n + k], fields[3 * n + k]];
-        let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-        let n_plus = 0.5 * (rho + mu);
-        let n_minus = 0.5 * (rho - mu);
-        let v_tau0 = kinetic[k];
-        let v_t = [kinetic[n + k], kinetic[2 * n + k], kinetic[3 * n + k]];
-        let v_t_par = if mu > 0. {
-            (m[0] * v_t[0] + m[1] * v_t[1] + m[2] * v_t[2]) / mu
-        } else {
-            0.
-        };
-        let w_plus = if n_plus > 0. {
-            (v_tau0 + v_t_par) / n_plus
-        } else {
-            0.
-        };
-        let w_minus = if n_minus > 0. {
-            (v_tau0 - v_t_par) / n_minus
-        } else {
-            0.
-        };
-        w[k] = 0.25 * (w_plus + w_minus);
-        if mu > 0. {
-            let diff = 0.25 * (w_plus - w_minus) / mu;
-            for a in 0..3 {
-                w[(a + 1) * n + k] = diff * m[a];
-            }
-        }
-    }
-    Ok(out)
+    fields: Buffer<f64>,
+    v_tau: Buffer<f64>,
 }
 
 /// The exact exchange of a spinor reference, on the pair factors of its SCF's exchange.
@@ -444,18 +398,13 @@ impl<'a> Spinor<'a> {
                     name,
                     (false, false),
                 )?;
-                let current_weights = spinor_current_weights(
-                    ctx,
-                    fields.as_slice(),
-                    evaluated.kinetic.as_slice(),
-                    n,
-                )?;
                 let grad_samples =
                     super::meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
                 meta = Some(SpinorMeta {
                     kernel: built,
                     grad_samples,
-                    current_weights,
+                    fields,
+                    v_tau: evaluated.kinetic,
                 });
             } else {
                 let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
@@ -464,7 +413,7 @@ impl<'a> Spinor<'a> {
                     ctx,
                     &integrals.grid,
                     fields.as_slice(),
-                    definition.semilocal.name(),
+                    name,
                     relativistic,
                 )?;
                 if let Some(screening) = integrals.screening(name)? {
@@ -605,19 +554,116 @@ impl<'a> Spinor<'a> {
         noncollinear::assemble_into(&mut fock, &matrices, m);
         Ok(fock)
     }
+    /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
+    pub(super) fn unpolarized(&self) -> Result<bool> {
+        if let Some(kernel) = &self.kernel {
+            Ok(kernel.unpolarized())
+        } else if let Some(meta) = &self.meta {
+            Ok(meta.kernel.unpolarized())
+        } else {
+            Err(invalid(
+                "a spinor excited-state gradient needs a Kohn-Sham kernel",
+            ))
+        }
+    }
+
+    /// Contracts four Pauli-channel meta-GGA potentials `(v, k, flux)` into channel matrices
+    /// (`4 x m x m`, complex with zero imaginary part).
+    fn meta_channel_matrices(
+        &self,
+        meta: &SpinorMeta,
+        v: &[f64],
+        k: &[f64],
+        f: &[f64],
+    ) -> Result<Vec<DMatrix<C64>>> {
+        let (n, m, dv_cell) = (
+            self.integrals.grid.index.points(),
+            self.m,
+            self.integrals.grid.index.dv(),
+        );
+        (0..4)
+            .map(|a| {
+                let va = &v[a * n..(a + 1) * n];
+                let ka = &k[a * n..(a + 1) * n];
+                let fa = &f[3 * a * n..3 * (a + 1) * n];
+                if va.iter().all(|&y| y == 0.)
+                    && ka.iter().all(|&y| y == 0.)
+                    && fa.iter().all(|&y| y == 0.)
+                {
+                    Ok(DMatrix::zeros(m, m))
+                } else {
+                    super::meta::general_elements(
+                        super::meta::MetaBasis {
+                            samples: self.samples.as_slice(),
+                            gradients: meta.grad_samples.as_slice(),
+                            n,
+                            m,
+                        },
+                        va,
+                        ka,
+                        fa,
+                        dv_cell,
+                    )
+                    .map(|mat| mat.map(|y| C64::new(y, 0.)))
+                }
+            })
+            .collect()
+    }
+
+    /// Kinetic and gradient changes `(dtau, dslopes)` of the real Pauli channels of `x`.
+    fn meta_field_changes(
+        &self,
+        meta: &SpinorMeta,
+        x: &DMatrix<C64>,
+    ) -> Result<(Buffer<f64>, Buffer<f64>)> {
+        let (ctx, n, m) = (
+            &self.integrals.context,
+            self.integrals.grid.index.points(),
+            self.m,
+        );
+        let mut dtau = ctx.allocate::<f64>(product(&[4, n])?)?;
+        let mut dslopes = ctx.allocate::<f64>(product(&[12, n])?)?;
+        let mut scratch_dn = ctx.allocate::<f64>(n)?;
+        for a in 0..4 {
+            let channel = noncollinear::component(x, m, a).map(|z| z.re);
+            if channel.amax() > 0. {
+                super::meta::general_changes(
+                    super::meta::MetaBasis {
+                        samples: self.samples.as_slice(),
+                        gradients: meta.grad_samples.as_slice(),
+                        n,
+                        m,
+                    },
+                    &channel,
+                    scratch_dn.as_mut_slice(),
+                    &mut dslopes.as_mut_slice()[3 * a * n..3 * (a + 1) * n],
+                    &mut dtau.as_mut_slice()[a * n..(a + 1) * n],
+                )?;
+            }
+        }
+        Ok((dtau, dslopes))
+    }
+
     /// The first-order Fock `F1[x]` (`2m x 2m`) of a Hermitian change `x` (Hartree of the
     /// charge, the compensation pairs and the kernel of the four Pauli channels), and the
-    /// kernel's exchange-correlation change `dv` (`4 x points`).
-    pub(super) fn first_order_fock(&self, x: &DMatrix<C64>) -> Result<(DMatrix<C64>, Buffer<f64>)> {
+    /// kernel's exchange-correlation potential change (`ChannelPotentials`).
+    pub(super) fn first_order_fock(
+        &self,
+        x: &DMatrix<C64>,
+    ) -> Result<(DMatrix<C64>, spinor_dft::ChannelPotentials)> {
         let (integrals, m) = (self.integrals, self.m);
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
         if self.kernel.is_none() && self.meta.is_none() {
             // Two-component Hartree-Fock: the Coulomb and exchange of the pair factors.
             return match &self.exchange {
-                Some(Exchange::HartreeFock(eri)) => {
-                    Ok((pair_terms(eri, m, x, 1., true), ctx.allocate::<f64>(0)?))
-                }
+                Some(Exchange::HartreeFock(eri)) => Ok((
+                    pair_terms(eri, m, x, 1., true),
+                    spinor_dft::ChannelPotentials {
+                        v: ctx.allocate::<f64>(0)?,
+                        meta: None,
+                    },
+                )),
                 _ => Err(invalid(
                     "a spinor reference has neither a kernel nor exchange",
                 )),
@@ -641,26 +687,7 @@ impl<'a> Spinor<'a> {
             // the kernel's changes of the potentials, kinetic potentials and fluxes, contracted
             // per channel as the SCF contracts its own; the Hartree term in the charge channel;
             // and the paramagnetic spin-current term from `Im(X_a)`.
-            let mut dtau = ctx.allocate::<f64>(product(&[4, n])?)?;
-            let mut dslopes = ctx.allocate::<f64>(product(&[12, n])?)?;
-            let mut scratch_dn = ctx.allocate::<f64>(n)?;
-            for a in 0..4 {
-                let channel = noncollinear::component(x, m, a).map(|z| z.re);
-                if channel.amax() > 0. {
-                    super::meta::general_changes(
-                        super::meta::MetaBasis {
-                            samples: self.samples.as_slice(),
-                            gradients: meta.grad_samples.as_slice(),
-                            n,
-                            m,
-                        },
-                        &channel,
-                        scratch_dn.as_mut_slice(),
-                        &mut dslopes.as_mut_slice()[3 * a * n..3 * (a + 1) * n],
-                        &mut dtau.as_mut_slice()[a * n..(a + 1) * n],
-                    )?;
-                }
-            }
+            let (dtau, dslopes) = self.meta_field_changes(meta, x)?;
             let (dv, dk, dflux) = meta.kernel.apply(
                 ctx,
                 &integrals.grid,
@@ -672,35 +699,12 @@ impl<'a> Spinor<'a> {
             for k in 0..n {
                 local.as_mut_slice()[k] += hartree.as_slice()[k].re;
             }
-            let (v, k, f) = (local.as_slice(), dk.as_slice(), dflux.as_slice());
-            let dv_cell = integrals.grid.index.dv();
-            let mut matrices: Vec<DMatrix<C64>> = (0..4)
-                .map(|a| {
-                    let va = &v[a * n..(a + 1) * n];
-                    let ka = &k[a * n..(a + 1) * n];
-                    let fa = &f[3 * a * n..3 * (a + 1) * n];
-                    if va.iter().all(|&y| y == 0.)
-                        && ka.iter().all(|&y| y == 0.)
-                        && fa.iter().all(|&y| y == 0.)
-                    {
-                        Ok(DMatrix::zeros(m, m))
-                    } else {
-                        super::meta::general_elements(
-                            super::meta::MetaBasis {
-                                samples: self.samples.as_slice(),
-                                gradients: meta.grad_samples.as_slice(),
-                                n,
-                                m,
-                            },
-                            va,
-                            ka,
-                            fa,
-                            dv_cell,
-                        )
-                        .map(|mat| mat.map(|y| C64::new(y, 0.)))
-                    }
-                })
-                .collect::<Result<_>>()?;
+            let mut matrices = self.meta_channel_matrices(
+                meta,
+                local.as_slice(),
+                dk.as_slice(),
+                dflux.as_slice(),
+            )?;
             let imag_channels: Vec<DMatrix<f64>> = (0..4)
                 .map(|a| noncollinear::component(x, m, a).map(|z| z.im))
                 .collect();
@@ -717,31 +721,35 @@ impl<'a> Spinor<'a> {
                     )?;
                 }
                 let j = currents.as_slice();
-                let w = meta.current_weights.as_slice();
-                let mut field = ctx.allocate::<f64>(product(&[3, n])?)?;
-                let dv_cell = integrals.grid.index.dv();
-                for a in 0..4 {
-                    let out_field = field.as_mut_slice();
-                    for axis in 0..3 {
-                        let off = axis * n;
-                        for pt in 0..n {
-                            let wd = w[pt];
-                            out_field[off + pt] = if a == 0 {
-                                0.5 * (wd * j[off + pt]
-                                    + w[n + pt] * j[3 * n + off + pt]
-                                    + w[2 * n + pt] * j[6 * n + off + pt]
-                                    + w[3 * n + pt] * j[9 * n + off + pt])
-                            } else {
-                                0.5 * (w[a * n + pt] * j[off + pt] + wd * j[a * 3 * n + off + pt])
-                            };
+                let fields = meta.fields.as_slice();
+                let vt = meta.v_tau.as_slice();
+                let mut all_fields = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+                for pt in 0..n {
+                    let n_pauli = [
+                        fields[pt].max(0.),
+                        fields[n + pt],
+                        fields[2 * n + pt],
+                        fields[3 * n + pt],
+                    ];
+                    let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                        std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
+                    });
+                    let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
+                    let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+                    for a in 0..4 {
+                        for axis in 0..3 {
+                            all_fields.as_mut_slice()[(3 * a + axis) * n + pt] = 0.5 * w[a][axis];
                         }
                     }
+                }
+                let dv_cell = integrals.grid.index.dv();
+                for a in 0..4 {
                     let f_im = super::meta::current_fock(
                         self.samples.as_slice(),
                         meta.grad_samples.as_slice(),
                         n,
                         m,
-                        field.as_slice(),
+                        &all_fields.as_slice()[3 * a * n..3 * (a + 1) * n],
                         dv_cell,
                     )?;
                     matrices[a] += f_im.map(|y| C64::new(0., y));
@@ -749,7 +757,13 @@ impl<'a> Spinor<'a> {
             }
             let mut fock = DMatrix::zeros(2 * m, 2 * m);
             noncollinear::assemble_into(&mut fock, &matrices, m);
-            (fock, dv)
+            (
+                fock,
+                spinor_dft::ChannelPotentials {
+                    v: dv,
+                    meta: Some((dk, dflux)),
+                },
+            )
         } else {
             let kernel = self
                 .kernel
@@ -768,7 +782,10 @@ impl<'a> Spinor<'a> {
             for k in 0..n {
                 potentials.as_mut_slice()[k] += hartree.as_slice()[k].re;
             }
-            (self.local_fock(potentials.as_slice())?, xc)
+            (
+                self.local_fock(potentials.as_slice())?,
+                spinor_dft::ChannelPotentials { v: xc, meta: None },
+            )
         };
         // The compensation pairs see the charge: `w_k tr[B_k D_0]`.
         if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
@@ -799,6 +816,174 @@ impl<'a> Spinor<'a> {
             fock += hub.spinor_linear(ctx, x)?;
         }
         Ok((fock, xc))
+    }
+
+    /// Half the second-order XC Fock (`F2[t, t] / 2`) and its `ChannelPotentials` along a
+    /// Hermitian direction `t` (`2m x 2m`): for LDA/PBE/PBE+rVV10, `NoncollinearKernel::second_change`;
+    /// for r2SCAN/r2SCAN+rVV10, `SpinorMetaKernel::second_change` with the paramagnetic
+    /// spin-current curvature `tau2 = -Delta tau` and its density derivative `delta_v`.
+    pub(super) fn second_order_fock(
+        &self,
+        t: &DMatrix<C64>,
+    ) -> Result<(DMatrix<C64>, spinor_dft::ChannelPotentials)> {
+        let (integrals, m) = (self.integrals, self.m);
+        let (ctx, grid, n) = (
+            &integrals.context,
+            &integrals.grid,
+            integrals.grid.index.points(),
+        );
+        if let Some(meta) = self.meta.as_ref() {
+            let delta = self.channel_densities(t)?;
+            let (dtau, dslopes) = self.meta_field_changes(meta, t)?;
+            let mut tau2 = ctx.allocate::<f64>(product(&[4, n])?)?;
+            let mut delta_v = ctx.allocate::<f64>(product(&[4, n])?)?;
+            let imag_channels: Vec<DMatrix<f64>> = (0..4)
+                .map(|a| noncollinear::component(t, m, a).map(|z| z.im))
+                .collect();
+            if imag_channels.iter().any(|c| c.amax() > 0.) {
+                let mut currents = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+                for a in 0..4 {
+                    if imag_channels[a].amax() > 0. {
+                        super::meta::current(
+                            self.samples.as_slice(),
+                            meta.grad_samples.as_slice(),
+                            n,
+                            m,
+                            &imag_channels[a],
+                            &mut currents.as_mut_slice()[a * 3 * n..(a + 1) * 3 * n],
+                        )?;
+                    }
+                }
+                let j = currents.as_slice();
+                let fields = meta.fields.as_slice();
+                let vt = meta.v_tau.as_slice();
+                for pt in 0..n {
+                    let n_pauli = [
+                        fields[pt].max(0.),
+                        fields[n + pt],
+                        fields[2 * n + pt],
+                        fields[3 * n + pt],
+                    ];
+                    let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                        std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
+                    });
+                    let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
+                    let shift = noncollinear::current_tau_shift(n_pauli, u);
+                    let (dv_curr, _) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+                    for a in 0..4 {
+                        tau2.as_mut_slice()[a * n + pt] = -shift[a];
+                        delta_v.as_mut_slice()[a * n + pt] = dv_curr[a];
+                    }
+                }
+            }
+            let (mut sec_v, sec_k, sec_flux) = meta.kernel.second_change(
+                ctx,
+                grid,
+                delta.as_slice(),
+                dtau.as_slice(),
+                dslopes.as_slice(),
+                tau2.as_slice(),
+            )?;
+            for (v, dv) in sec_v.as_mut_slice().iter_mut().zip(delta_v.as_slice()) {
+                *v += dv;
+            }
+            let matrices = self.meta_channel_matrices(
+                meta,
+                sec_v.as_slice(),
+                sec_k.as_slice(),
+                sec_flux.as_slice(),
+            )?;
+            let mut fock = DMatrix::zeros(2 * m, 2 * m);
+            noncollinear::assemble_into(&mut fock, &matrices, m);
+            return Ok((
+                fock,
+                spinor_dft::ChannelPotentials {
+                    v: sec_v,
+                    meta: Some((sec_k, sec_flux)),
+                },
+            ));
+        }
+        let kernel = self
+            .kernel
+            .as_ref()
+            .ok_or_else(|| invalid("missing semilocal spinor kernel"))?;
+        let sec = kernel.second_change(ctx, grid, self.channel_densities(t)?.as_slice())?;
+        let fock = self.local_fock(sec.as_slice())?;
+        Ok((fock, spinor_dft::ChannelPotentials { v: sec, meta: None }))
+    }
+
+    /// The explicit nuclear gradient of a meta-GGA's paramagnetic spin-current energy
+    /// `1/4 tr(t F_curr[t]) = -1/2 sum_a int v_{tau,a} Delta tau_a` through the basis gradients
+    /// inside `j_a[t]` at fixed ground-state weights: `None` without a meta-GGA or when `Im(t_a)`
+    /// vanishes.
+    pub(super) fn current_force(&self, t: &DMatrix<C64>) -> Result<Option<Vec<f64>>> {
+        let Some(meta) = self.meta.as_ref() else {
+            return Ok(None);
+        };
+        let (integrals, m) = (self.integrals, self.m);
+        let (ctx, n) = (&integrals.context, integrals.grid.index.points());
+        let imag_channels: Vec<DMatrix<f64>> = (0..4)
+            .map(|a| noncollinear::component(t, m, a).map(|z| z.im))
+            .collect();
+        if imag_channels.iter().all(|c| c.amax() == 0.) {
+            return Ok(None);
+        }
+        let mut currents = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+        for a in 0..4 {
+            if imag_channels[a].amax() > 0. {
+                super::meta::current(
+                    self.samples.as_slice(),
+                    meta.grad_samples.as_slice(),
+                    n,
+                    m,
+                    &imag_channels[a],
+                    &mut currents.as_mut_slice()[a * 3 * n..(a + 1) * 3 * n],
+                )?;
+            }
+        }
+        let j = currents.as_slice();
+        let fields = meta.fields.as_slice();
+        let vt = meta.v_tau.as_slice();
+        let mut u_fields = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+        for pt in 0..n {
+            let n_pauli = [
+                fields[pt].max(0.),
+                fields[n + pt],
+                fields[2 * n + pt],
+                fields[3 * n + pt],
+            ];
+            let u: [[f64; 3]; 4] =
+                std::array::from_fn(|c| std::array::from_fn(|axis| j[(3 * c + axis) * n + pt]));
+            let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
+            let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+            for a in 0..4 {
+                for axis in 0..3 {
+                    u_fields.as_mut_slice()[(3 * a + axis) * n + pt] = -0.5 * w[a][axis];
+                }
+            }
+        }
+        let lowdin_orbitals: Vec<Vec<f64>> = (0..m)
+            .map(|p| integrals.lowdin.column(p).iter().copied().collect())
+            .collect();
+        let mut total = vec![0.; 3 * integrals.geometry.numbers().len()];
+        for a in 0..4 {
+            if imag_channels[a].amax() == 0. {
+                continue;
+            }
+            let actions = super::meta::current_actions(
+                integrals,
+                self.samples.as_slice(),
+                meta.grad_samples.as_slice(),
+                m,
+                &imag_channels[a],
+                &u_fields.as_slice()[3 * a * n..3 * (a + 1) * n],
+            )?;
+            let force = integrals.action_gradient(&lowdin_orbitals, actions.as_slice())?;
+            for (tot, f) in total.iter_mut().zip(force) {
+                *tot += f;
+            }
+        }
+        Ok(Some(total))
     }
     /// The first-order change of the spheres' polarization operators of a screened hybrid
     /// (`sum_a sigma_a x dO^a`, before the hybrid's `-fraction`) along the Hermitian change `x`, at

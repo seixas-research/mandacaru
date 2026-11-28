@@ -1,8 +1,10 @@
-<h1 align="center" style="margin-top:20px; margin-bottom:50px;">
-
-<img src="https://raw.githubusercontent.com/seixas-research/mandacaru/refs/heads/main/logo/logo_light.png#gh-light-mode-only" alt="Mandacaru logo" height="200">
-<img src="https://raw.githubusercontent.com/seixas-research/mandacaru/refs/heads/main/logo/logo_dark.png#gh-dark-mode-only" alt="Mandacaru logo" height="200">
-</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_light.png">
+    <img alt="Mandacaru logo" src="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_light.png" height="200">
+  </picture>
+</p>
 
 <div align="center">
 

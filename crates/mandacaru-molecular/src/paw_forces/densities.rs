@@ -45,8 +45,10 @@ const ORBITAL_BLOCK: usize = 8;
 /// densities of one model at one geometry (the device force) prepares once and applies per
 /// density; applied to another model or geometry it is refused by name.
 pub struct PreparedFixedDensity {
-    /// `None` for a PAW-LCAO supercell, whose fixed-density gradient is the crystal's engine.
+    /// Molecular PAW-LCAO prepared terms (`None` for a PAW-LCAO supercell).
     terms: Option<PreparedTerms>,
+    /// PAW-LCAO supercell prepared crystal data (`None` for a molecule).
+    supercell: Option<crate::periodic::paw::PreparedSupercell>,
 }
 
 impl PreparedFixedDensity {
@@ -94,13 +96,17 @@ impl MolecularIntegrals {
     /// What [`Self::fixed_density_gradient_prepared`] takes from the model and the geometry.
     pub fn prepare_fixed_density(&self) -> Result<PreparedFixedDensity> {
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
-            return Ok(PreparedFixedDensity { terms: None });
+            return Ok(PreparedFixedDensity {
+                terms: None,
+                supercell: Some(crate::periodic::paw::PreparedSupercell::new(self)?),
+            });
         }
         let setup = self.paw_setup.as_ref().ok_or_else(|| {
             invalid("the analytic variational force needs a PAW-LCAO setup; the all-electron basis has none")
         })?;
         Ok(PreparedFixedDensity {
             terms: Some(self.context.run(|| setup.prepare_terms(self))?),
+            supercell: None,
         })
     }
 
@@ -155,13 +161,20 @@ impl MolecularIntegrals {
         prepared: &PreparedFixedDensity,
         densities: &FixedDensities,
     ) -> Result<Gradient> {
-        let Some(held) = prepared.terms.as_ref() else {
+        if let Some(supercell) = prepared.supercell.as_ref() {
             if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
                 return Err(invalid(
                     "a prepared fixed-density gradient belongs to another model: prepare it again for this one",
                 ));
             }
-            return crate::periodic::paw::fixed_density_gradient(self, densities);
+            return crate::periodic::paw::fixed_density_gradient_prepared(
+                self, supercell, densities,
+            );
+        }
+        let Some(held) = prepared.terms.as_ref() else {
+            return Err(invalid(
+                "a prepared fixed-density gradient belongs to another model: prepare it again for this one",
+            ));
         };
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
             return Err(invalid(

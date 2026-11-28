@@ -273,21 +273,45 @@ pub struct Evaluation {
     pub potential: Potential,
 }
 
-/// Evaluates the correction for one shell (Dudarev FLL for any `l <= MAX_L`, or rotationally
-/// invariant Liechtenstein FLL for `l = 2, 3` with default Slater ratios). The potential is
+/// Evaluates the correction for one shell (Dudarev FLL, rotationally invariant Liechtenstein FLL,
+/// or Around Mean Field for any `l <= MAX_L` with default Slater ratios). The potential is
 /// reserved from `ctx` before anything is computed; on error nothing is kept.
 pub fn evaluate(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evaluation> {
     match h.form {
         Form::Dudarev => evaluate_dudarev(ctx, h, n),
-        Form::Liechtenstein => {
+        Form::Liechtenstein | Form::Amf => {
             let l = check_shell(n.layout.l)?;
-            evaluate_liechtenstein_with_ratios(ctx, h, &Ratios::default_for(l)?, n)
+            evaluate_with_ratios(ctx, h, &Ratios::default_for(l)?, n)
         }
     }
 }
 
-/// Evaluates the noncollinear Liechtenstein functional for a `d` or `f` shell using
-/// explicit Slater integral ratios `ratios` (`F^4/F^2` and, for `f`, `F^6/F^2`).
+/// Evaluates the noncollinear functional for any form using explicit Slater integral ratios
+/// `ratios` (ignored for `Form::Dudarev`; used for `Form::Liechtenstein` and `Form::Amf`).
+pub fn evaluate_with_ratios(
+    ctx: &Context,
+    h: &Hubbard,
+    ratios: &Ratios,
+    n: &Occupation,
+) -> Result<Evaluation> {
+    if h.form == Form::Dudarev {
+        return evaluate_dudarev(ctx, h, n);
+    }
+    let layout = n.layout;
+    let l = check_shell(layout.l)?;
+    ratios.validate(l)?;
+    let basis = if layout.real {
+        Basis::Real
+    } else {
+        Basis::Complex
+    };
+    let coupling = Coupling::new(ctx, l, basis)?;
+    let integrals = coupling.integrals(h.u, h.j, ratios)?;
+    evaluate_liechtenstein_core(ctx, h, &coupling, &integrals, n)
+}
+
+/// Evaluates the noncollinear Liechtenstein functional using explicit Slater integral ratios
+/// `ratios` (`F^4/F^2` and, for `f`, `F^6/F^2`).
 pub fn evaluate_liechtenstein_with_ratios(
     ctx: &Context,
     h: &Hubbard,
@@ -301,17 +325,39 @@ pub fn evaluate_liechtenstein_with_ratios(
             h.form.name()
         )));
     }
-    let layout = n.layout;
-    let l = check_shell(layout.l)?;
-    ratios.validate(l)?;
-    let basis = if layout.real {
-        Basis::Real
-    } else {
-        Basis::Complex
-    };
-    let coupling = Coupling::new(ctx, l, basis)?;
-    let integrals = coupling.integrals(h.u, h.j, ratios)?;
-    evaluate_liechtenstein_core(ctx, h, &coupling, &integrals, n)
+    evaluate_with_ratios(ctx, h, ratios, n)
+}
+
+/// First-order potential response `dV[dn] = V(n + dn) - V(n)` of the spinor Hubbard functional
+/// for any `Form` (`Dudarev`, `Liechtenstein`, or `Amf`). Exact and independent of `n` because
+/// all three functionals are quadratic in `n` (smooth at `m = 0`).
+pub fn spinor_linear(
+    ctx: &Context,
+    h: &Hubbard,
+    ratios: &Ratios,
+    dn: &Occupation,
+) -> Result<Potential> {
+    let layout = dn.layout;
+    let d = layout.size();
+    let moved = evaluate_with_ratios(ctx, h, ratios, dn)?;
+    if h.form == Form::Amf {
+        // V_U^AMF(0) = 0 identically because E_U^AMF is homogeneous of degree 2.
+        return Ok(moved.potential);
+    }
+    let zeros = vec![C64::default(); d * d];
+    let zero_occ = Occupation::new(ctx, layout, &zeros)?;
+    let origin = evaluate_with_ratios(ctx, h, ratios, &zero_occ)?;
+    let mut data = ctx.allocate::<C64>(d * d)?;
+    for (dst, (&mv, &ov)) in data.as_mut_slice().iter_mut().zip(
+        moved
+            .potential
+            .as_slice()
+            .iter()
+            .zip(origin.potential.as_slice().iter()),
+    ) {
+        *dst = mv - ov;
+    }
+    Ok(Potential { layout, data })
 }
 
 fn evaluate_dudarev(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evaluation> {
@@ -374,14 +420,28 @@ fn evaluate_liechtenstein_core(
     let data = n.data.as_slice();
 
     // Exact Hermitian spin blocks n^{s t}_{ab} and total orbital occupation N = n^{00} + n^{11}.
+    // For AMF, subtract each spin block's orbital mean (Tr[n^{st}] / p) I_p so that
+    // E_U^AMF[n] = E_Hub[n_tilde] and V_U^AMF[n] = V_Hub[n_tilde] with zero cancellation.
     let mut blocks = vec![C64::default(); 4 * p * p];
     let mut n_total = vec![C64::default(); p * p];
     for s in 0..2 {
         for t in 0..2 {
             let blk = (s * 2 + t) * (p * p);
+            let mean = if h.form == Form::Amf {
+                let mut block_tr = C64::default();
+                for a in 0..p {
+                    block_tr += hermitian(d, data, s * p + a, t * p + a);
+                }
+                block_tr / (p as f64)
+            } else {
+                C64::default()
+            };
             for a in 0..p {
                 for b in 0..p {
-                    let val = hermitian(d, data, s * p + a, t * p + b);
+                    let mut val = hermitian(d, data, s * p + a, t * p + b);
+                    if a == b {
+                        val -= mean;
+                    }
                     blocks[blk + a * p + b] = val;
                     if s == t {
                         n_total[a * p + b] += val;
@@ -392,17 +452,21 @@ fn evaluate_liechtenstein_core(
     }
 
     let mut tr = 0.0_f64;
-    let mut sq = 0.0_f64;
     for a in 0..d {
         tr += data[a * d + a].re;
-        for b in 0..d {
-            sq += hermitian(d, data, a, b).norm_sqr();
-        }
     }
-    let per_u_eff = 0.5 * (tr - sq);
+    let mut sq_eff = 0.0_f64;
+    for val in &blocks {
+        sq_eff += val.norm_sqr();
+    }
     let spin_vector = pauli(layout, data);
-    let moment = spin_vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let m2 = spin_vector.iter().map(|x| x * x).sum::<f64>();
+    let moment = m2.sqrt();
     let (plus, minus) = (0.5 * (tr + moment), 0.5 * (tr - moment));
+    let per_u_eff = match h.form {
+        Form::Amf => -0.5 * sq_eff,
+        _ => 0.5 * (tr - sq_eff),
+    };
 
     if h.is_inert() {
         return Ok(Evaluation {
@@ -457,22 +521,39 @@ fn evaluate_liechtenstein_core(
             }
         }
     }
-    let interaction = 0.5 * (e_dir - e_exch);
-    let double_counting = hubbard::double_counting(h, plus, minus);
-    let energy = interaction - double_counting;
-
-    // Spin-rotationally invariant FLL double-counting potential:
-    // dE_dc/dn = [U(N - 1/2) - J/2 (N - 1)] I - (J/2) (m . sigma).
+    let quad_energy = 0.5 * (e_dir - e_exch);
     let (mx, my, mz) = (spin_vector[0], spin_vector[1], spin_vector[2]);
-    let dc_scalar = h.u * (tr - 0.5) - 0.5 * h.j * (tr - 1.0);
+    let (energy, interaction, double_counting, dc_scalar, dc_mag) = match h.form {
+        Form::Liechtenstein => {
+            // Spin-rotationally invariant FLL double-counting:
+            // dE_dc/dn = [U(N - 1/2) - J/2 (N - 1)] I - (J/2) (m . sigma).
+            let dc = hubbard::double_counting(h, plus, minus);
+            let scalar = h.u * (tr - 0.5) - 0.5 * h.j * (tr - 1.0);
+            (quad_energy - dc, quad_energy, dc, scalar, 0.5 * h.j)
+        }
+        Form::Amf => {
+            // Spin-rotationally invariant Around Mean Field double-counting:
+            // E_dc^AMF = U/2 N^2 - (U + 2l J)/(4(2l+1)) (N^2 + |m|^2),
+            // already subtracted via the traceless blocks n_tilde.
+            let c = (h.u + 2.0 * (layout.l as f64) * h.j) / (2.0 * (p as f64));
+            let dc = 0.5 * h.u * tr * tr - 0.5 * c * (tr * tr + m2);
+            (quad_energy, quad_energy + dc, dc, 0.0, 0.0)
+        }
+        Form::Dudarev => {
+            return Err(invalid(
+                "Slater-tensor spinor evaluation requires form 'liechtenstein' or 'amf'",
+            ));
+        }
+    };
+
     let dc_spin = [
         [
-            C64::new(dc_scalar - 0.5 * h.j * mz, 0.0),
-            C64::new(-0.5 * h.j * mx, 0.5 * h.j * my),
+            C64::new(dc_scalar - dc_mag * mz, 0.0),
+            C64::new(-dc_mag * mx, dc_mag * my),
         ],
         [
-            C64::new(-0.5 * h.j * mx, -0.5 * h.j * my),
-            C64::new(dc_scalar + 0.5 * h.j * mz, 0.0),
+            C64::new(-dc_mag * mx, -dc_mag * my),
+            C64::new(dc_scalar + dc_mag * mz, 0.0),
         ],
     ];
 

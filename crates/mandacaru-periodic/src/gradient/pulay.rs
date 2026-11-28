@@ -104,10 +104,16 @@ struct KData {
 
 pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Pulay> {
     let reference = d.layout().reference;
-    contract_matrices(d, &frozen.fields, frozen.hubbard.as_deref(), |s, k| {
-        let bands = &frozen.state.bands[s][k];
-        (bands.density(), bands.weighted(reference))
-    })
+    contract_matrices_with_orthonormal(
+        d,
+        &frozen.fields,
+        frozen.hubbard.as_deref(),
+        frozen.hubbard_orthonormal.as_ref(),
+        |s, k| {
+            let bands = &frozen.state.bands[s][k];
+            (bands.density(), bands.weighted(reference))
+        },
+    )
 }
 
 /// [`contract`] at any density `D` and energy-weighted density `W` of each `(spin, k)`
@@ -119,6 +125,16 @@ pub fn contract_matrices<D: Derivatives>(
     d: &D,
     fields: &D::Fields,
     extra: Option<&[Matrix]>,
+    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
+) -> Result<Pulay> {
+    contract_matrices_with_orthonormal(d, fields, extra, None, matrices)
+}
+
+fn contract_matrices_with_orthonormal<D: Derivatives>(
+    d: &D,
+    fields: &D::Fields,
+    extra: Option<&[Matrix]>,
+    orthonormal: Option<&super::OrthonormalHubbard>,
     matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
 ) -> Result<Pulay> {
     let l = d.layout();
@@ -168,7 +184,10 @@ pub fn contract_matrices<D: Derivatives>(
             spin_orbit,
         } = data;
         for (s, (crosses, spheres)) in spins.into_iter().enumerate() {
-            let (density, weighted) = matrices(s, k);
+            let (density, mut weighted) = matrices(s, k);
+            if let Some(ortho) = orthonormal {
+                weighted -= &ortho.dw_metric[s][k];
+            }
             let w = l.degeneracy * l.weights[k];
             for (term, g) in &crosses {
                 // P1 enters the energy through -W dS, every other term through D dH.
@@ -191,9 +210,16 @@ pub fn contract_matrices<D: Derivatives>(
                     out.short_range[atom][axis] -= t;
                 }
             }
-            let operator = projector_operator(d, fields, extra.map(|o| &o[s]));
+            let hub_op = match orthonormal {
+                Some(ortho) => Some(&ortho.operators[s][k]),
+                None => extra.map(|o| &o[s]),
+            };
+            let operator = projector_operator(d, fields, hub_op);
             let cd = c.adjoint() * &density;
-            let z = &operator * &cd - d.augmentation() * c.adjoint() * &weighted;
+            let mut z = &operator * &cd - d.augmentation() * c.adjoint() * &weighted;
+            if let Some(ortho) = orthonormal {
+                z += &ortho.z_metric[s][k];
+            }
             for (axis, ga) in gc.iter().enumerate() {
                 for (mu, &row) in l.row_owner.iter().enumerate() {
                     for (p, &column) in l.projector_owner.iter().enumerate() {

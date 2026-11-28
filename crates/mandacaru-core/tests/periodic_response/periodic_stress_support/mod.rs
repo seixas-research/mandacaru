@@ -316,6 +316,7 @@ impl World {
             fields,
             q: self.q.clone(),
             hubbard: None,
+            hubbard_orthonormal: None,
         }
     }
 

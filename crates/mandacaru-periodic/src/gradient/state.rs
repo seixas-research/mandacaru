@@ -94,6 +94,17 @@ pub fn moments<D: Derivatives>(d: &D, state: &State) -> Result<Vec<C64>> {
     Ok(q)
 }
 
+/// Per-(spin, k) orthonormal-projector +U terms for forces and stress (`Projector::Orthonormal`).
+#[derive(Clone, Debug)]
+pub struct OrthonormalHubbard {
+    /// `[spin][k]`: effective projector operator `O_eff(s, k)` (`p x p` or `2p x 2p`).
+    pub operators: Vec<Vec<Matrix>>,
+    /// `[spin][k]`: metric projection term `-O_K(s, k) C_k^\dagger S_k^{-1}` added to `Z`.
+    pub z_metric: Vec<Vec<Matrix>>,
+    /// `[spin][k]`: metric overlap term `S_k^{-1} q_k K_{s,k} q_k^\dagger S_k^{-1}` subtracted from `W`.
+    pub dw_metric: Vec<Vec<Matrix>>,
+}
+
 /// A consistent state for the contraction: bands, the fields and `q` of the density the bands
 /// were re-diagonalized for, and the +U operator of the same density.
 pub struct Frozen<F> {
@@ -102,6 +113,8 @@ pub struct Frozen<F> {
     pub q: Vec<C64>,
     /// `O_s` per spin channel, `None` without +U.
     pub hubbard: Option<Vec<Matrix>>,
+    /// Per-(spin, k) orthonormal +U derivative terms, `Some` only for `Projector::Orthonormal`.
+    pub hubbard_orthonormal: Option<OrthonormalHubbard>,
 }
 
 /// Recomputes everything from the OUTPUT density of `input`, then re-diagonalizes.
@@ -110,12 +123,12 @@ pub fn freeze<D: Derivatives>(
     input: &State,
     hubbard: Option<&dyn Hubbard>,
 ) -> Result<Frozen<D::Fields>> {
-    let hubbard = hubbard.or_else(|| d.hubbard());
+    let hubbard_hook = hubbard.or_else(|| d.hubbard());
     input.check(d)?;
     let l = d.layout();
     let q = moments(d, input)?;
     let fields = d.fields(input, &q)?;
-    let hubbard = hubbard.map(|h| h.operators(input)).transpose()?;
+    let hubbard = hubbard_hook.map(|h| h.operators(input)).transpose()?;
     if let Some(o) = &hubbard {
         if o.len() != l.spins || o.iter().any(|m| m.shape() != (l.p, l.p)) {
             return Err(invalid("crystal gradient: one p x p +U operator per spin"));
@@ -130,10 +143,15 @@ pub fn freeze<D: Derivatives>(
         .collect::<Result<Vec<_>>>()?;
     let state = State { bands };
     state.check(d)?;
+    let hubbard_orthonormal = hubbard_hook
+        .map(|h| h.orthonormal(input, &state))
+        .transpose()?
+        .flatten();
     Ok(Frozen {
         state,
         fields,
         q,
         hubbard,
+        hubbard_orthonormal,
     })
 }

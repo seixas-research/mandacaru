@@ -35,13 +35,18 @@ atoms.calc = Mandacaru(
 ```
 
 `hubbard_u` maps an element symbol to a dictionary configuring its correlated shell:
-* `"l"`: the angular momentum shell, `"d"` ($l = 2$) or `"f"` ($l = 3$).
+* `"l"`: the angular momentum shell: `"s"` ($l = 0$), `"p"` ($l = 1$), `"d"` ($l = 2$), or `"f"` ($l = 3$).
 * `"U"`: on-site Coulomb interaction parameter in eV (finite, $\ge 0$).
-* `"J"`: on-site Hund's exchange coupling parameter in eV (finite, $\ge 0$; defaults to 0.0).
+* `"J"`: on-site Hund's exchange coupling parameter in eV (finite, $\ge 0$; defaults to 0.0). For `"dudarev"`, $J \le U$ is enforced ($U_\mathrm{eff} = U - J \ge 0$); for `"liechtenstein"` and `"amf"`, $J > U \ge 0$ is accepted.
 * `"form"`: functional formulation:
   * `"dudarev"`: simplified rotationally invariant Dudarev functional with fully localized limit (FLL) double counting (default).
-  * `"liechtenstein"`: rotationally invariant Slater integral formulation with separate $U$ and $J$.
-* Optional Slater ratio parameters (`"form": "liechtenstein"` only): `"f4_f2"` ($F^4/F^2$) and `"f6_f2"` ($F^6/F^2$, $f$ shells only).
+  * `"liechtenstein"`: rotationally invariant Slater integral formulation with separate $U$ and $J$ and FLL double counting.
+  * `"amf"`: rotationally invariant Slater integral formulation with Around Mean Field (AMF) double counting (Czyżyk & Sawatzky, 1994).
+* `"projector"`: subspace projector normalization (optional; applies uniformly to all shells in the calculation):
+  * `"raw"` (default): sphere-truncated PAW partial-wave projectors ($n = W^T R W$, $n < 1$ for a filled shell).
+  * `"orthonormal"`: Löwdin $S^{-1/2}$-orthonormalized shell projectors ($\tilde{q} = q (q^\dagger S^{-1} q)^{-1/2}$ at each $\mathbf{k}$-point for crystals and in the AO metric for molecules), guaranteeing $\tilde{q}^\dagger S^{-1} \tilde{q} = I$, $0 \le n \le 1$, filled-shell occupations $n \to 1$, rotational/space-group covariance, and exact analytic forces and crystal stress via the Fréchet derivative of $M^{-1/2}$.
+* Optional Slater ratio parameters (`"form": "liechtenstein"` or `"amf"`): `"f4_f2"` ($F^4/F^2$, $d$ and $f$ shells) and `"f6_f2"` ($F^6/F^2$, $f$ shells only).
+* Alternatively, for `"form": "liechtenstein"` or `"amf"`, explicit Slater integrals `"F0"`, `"F2"`, `"F4"`, `"F6"` in eV (finite, $\ge 0$, mutually exclusive with `"U"`/`"J"`/`"f4_f2"`/`"f6_f2"`) may be supplied directly ($s$: `"F0"`; $p$: `"F0"`, `"F2"`; $d$: `"F0"`, `"F2"`, `"F4"`; $f$: `"F0"`, `"F2"`, `"F4"`, `"F6"`). They resolve to $(U, J)$ and Slater ratios via the exact tensor-trace formulas.
 
 Each atom of a listed element receives the correction on that shell; an element may carry
 one shell. Specifying no `hubbard_u` runs plain DFT, and passing $U = 0$ reproduces plain DFT
@@ -66,7 +71,7 @@ grid for both forms and for a spin-polarized state (`result.force_details` lists
 `hubbard/projection`). A request the molecule cannot carry raises when the calculation starts:
 an element the molecule does not contain, or a shell the dataset lacks, is an error and never
 runs as plain DFT. A molecule on a fully relativistic dataset (`lda-fr`, `pbe-fr`) or with
-noncollinear moments runs spinor Kohn–Sham with DFT+U (`dudarev` and `liechtenstein`) and
+noncollinear moments runs spinor Kohn–Sham with DFT+U (`dudarev`, `liechtenstein`, and `amf`) and
 carries the spinor +U force term (with a semilocal functional: a spinor molecule on the screened
 hybrid `hse06` raises, [below](#dft-u-hybrid)). The spinor SCF fills integer occupations by default; `smearing={"method": "fermi-dirac", "width": ...}`
 fills the spinors with Fermi-Dirac occupations (another smearing, or a start from moment vectors,
@@ -289,10 +294,39 @@ $$
 J = \frac{1}{p(p - 1)} \sum_{k \ge 2} F^k S_k, \qquad S_k = \sum_{ab} a_k(a,b,b,a).
 $$
 
+For $s$ shells ($p = 1$), only $F^0 = U$ enters. For $p$ shells ($p = 3$), $J = F^2 / 5$ ($F^2 = 5J$).
 For $d$ shells ($p = 5$), $J = \frac{F^2 + F^4}{14}$. The default Slater integral ratio is
 $F^4/F^2 = 5/8 \approx 0.625$. For $f$ shells ($p = 7$), $J = \frac{2}{45}F^2 + \frac{1}{33}F^4 + \frac{50}{1287}F^6$,
 with hydrogenic defaults $F^4/F^2 = 451/675$ and $F^6/F^2 = 1001/2025$. These ratios can be
-overridden via the optional keys `"f4_f2"` and `"f6_f2"`.
+overridden via the optional keys `"f4_f2"` and `"f6_f2"`, or all $F^k$ can be passed directly
+as `"F0"`, `"F2"`, `"F4"`, `"F6"` (in eV).
+
+### 2b. Around Mean Field (AMF) double counting
+
+The Around Mean Field formulation (`form="amf"`) uses the same rotationally invariant
+Slater-Condon on-site interaction $E_\mathrm{Hub}[n]$ as `form="liechtenstein"`, paired with
+the Around Mean Field double counting of Czyżyk and Sawatzky (1994). For a shell of width
+$p = 2l + 1$:
+
+$$
+E_\mathrm{dc}^\mathrm{AMF} = \frac{1}{2} U N^2 - \frac{U + 2l J}{2(2l+1)} \sum_\sigma N_\sigma^2, \qquad
+V_\mathrm{dc}^{\mathrm{AMF},\sigma} = \left( U N - \frac{U + 2l J}{2l+1} N_\sigma \right) \mathbf{I}_p,
+$$
+
+and in the noncollinear spinor representation with total occupation $N = \mathrm{Tr}\,n$ and
+spin vector $\mathbf{m} = \mathrm{Tr}(\boldsymbol{\sigma} n)$:
+
+$$
+E_\mathrm{dc}^\mathrm{AMF}(N, \mathbf{m}) = \frac{1}{2} U N^2 - \frac{U + 2l J}{4(2l+1)} \left( N^2 + |\mathbf{m}|^2 \right),
+$$
+
+$$
+V_\mathrm{dc}^\mathrm{AMF} = \left( U - \frac{U + 2l J}{2(2l+1)} \right) N \mathbf{I}_{2p} - \frac{U + 2l J}{2(2l+1)} (\mathbf{m} \cdot \boldsymbol{\sigma}) \otimes \mathbf{I}_p.
+$$
+
+For any uniform shell occupation $n^\sigma = \bar{n}_\sigma \mathbf{I}_p$ (or
+$n = (\bar{n}_0 \mathbf{I}_2 + \bar{\mathbf{m}} \cdot \boldsymbol{\sigma}) \otimes \mathbf{I}_p$),
+the correction vanishes identically ($E_U^\mathrm{AMF} = 0$, $V_U^\mathrm{AMF} = 0$).
 
 ### 3. Noncollinear spinor DFT+U functional
 
@@ -369,12 +403,13 @@ On the calculator result (`calc.result`):
 Each per-shell dictionary in `result.hubbard` contains:
 * `"atom"`: integer atom index in the geometry.
 * `"symbol"`: element chemical symbol.
-* `"l"`: shell angular momentum (`"d"` or `"f"`).
+* `"l"`: shell angular momentum (`"s"`, `"p"`, `"d"`, or `"f"`).
 * `"U"`: applied on-site $U$ in eV.
 * `"J"`: applied on-site $J$ in eV.
 * `"energy"`: shell contribution to $E_U$ in eV.
 * `"trace"`: occupation count $\mathrm{Tr}[n^\sigma]$ for each spin channel.
 * `"n"`: occupation matrix array of shape `(spins, 2l+1, 2l+1)`, complex Hermitian, ordered $m = -l, \dots, +l$.
+* `"sphere_fraction"`: `float` or `None` — fraction of the PAW reference partial wave's norm inside the augmentation sphere $r_c$. When an active shell has `sphere_fraction < 0.70` (for example `lda-fr` Ni $3d$ at `0.638` or `lda-sr` Gd $4f$ at `0.458`), a `RuntimeWarning` is emitted naming the element, shell, and fraction.
 
 ```python
 result = atoms.calc.result
@@ -560,7 +595,7 @@ Every unsupported combination raises an explicit error; none silently runs a dif
 | Molecule with `xc="hse06"` (screened hybrid) | **Supported** for collinear restricted and unrestricted states, both forms: SCF and analytic forces ([Molecules on the screened hybrid](#dft-u-hybrid)). |
 | Molecule with `xc="hse06"`: a spinor state, `hubbard_response`, `get_excitations`, `excited_state=`, `get_real_time` | Raises `NotImplementedError` ("hubbard_u with the hybrid functional 'hse06' is not implemented for ..."), naming the request. |
 | Single precision (`precision="float32"`) | Raises `ValueError` ("precision='float64'"). |
-| Periodic crystal on a fully relativistic / spin-orbit dataset (`lda-fr`, `pbe-fr`) | **Supported** for both `dudarev` and `liechtenstein` forms (SCF, analytic forces, and stress across `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`). Collinear moments start its noncollinear magnetization, and so does one moment vector per atom ([noncollinear moments](#noncollinear-moments)); no test combines `hubbard_u` with moment vectors, so that start is not gated. |
+| Periodic crystal on a fully relativistic / spin-orbit dataset (`lda-fr`, `pbe-fr`) | **Supported** for `dudarev`, `liechtenstein`, and `amf` forms (SCF, analytic forces, and stress across `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`). Collinear moments start its noncollinear magnetization, and so does one moment vector per atom ([noncollinear moments](#noncollinear-moments)); no test combines `hubbard_u` with moment vectors, so that start is not gated. |
 | Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor (a spin-orbit dataset or noncollinear moments, both forms); its analytic forces include the +U term. |
 | Molecule stress with `hubbard_u` | `get_stress()` raises `PropertyNotImplementedError`: stress is only available for periodic structures. |
 | Excited-state forces (`excited_state=`) of a spinor molecule with `hubbard_u` | Raises `NotImplementedError`; the forces of a collinear +U molecule run. |
@@ -619,6 +654,10 @@ nickel sites.
   *Density-functional theory and strong interactions: Orbital ordering in Mott-Hubbard insulators*,
   *Phys. Rev. B* **52**, R5467–R5470 (1995),
   [doi:10.1103/PhysRevB.52.R5467](https://doi.org/10.1103/PhysRevB.52.R5467).
+- Czyżyk, M. T. and Sawatzky, G. A.,
+  *Local-density functional and on-site correlations: The electronic structure of $\mathrm{La}_2\mathrm{CuO}_4$ and $\mathrm{LaCuO}_3$*,
+  *Phys. Rev. B* **49**, 14211–14228 (1994),
+  [doi:10.1103/PhysRevB.49.14211](https://doi.org/10.1103/PhysRevB.49.14211).
 - Cococcioni, M. and de Gironcoli, S.,
   *Linear response approach to the calculation of the effective interaction parameters in the LDA+U method*,
   *Phys. Rev. B* **71**, 035105 (2005),

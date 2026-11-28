@@ -77,11 +77,9 @@ mandacaru-paw = "mandacaru.pseudopotentials.library_cli:main"
 [tool.hatch.version]
 path = "src/mandacaru/version.py"
 
-# The PyPI description is README.md with its GitHub-only markup rewritten.
-# GitHub picks the logo for its light or dark theme from the
-# #gh-light-mode-only / #gh-dark-mode-only fragments; PyPI ignores them and
-# would show both logos, so it gets the light one alone.  Relative links are
-# made absolute, since PyPI has no repository to resolve them against.
+# The PyPI description is README.md with its theme-switching <picture> block
+# flattened to the light-mode <img> alone, and relative links made absolute,
+# since PyPI has no repository to resolve them against.
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
 content-type = "text/markdown"
 
@@ -89,12 +87,8 @@ content-type = "text/markdown"
 path = "README.md"
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-pattern = '<img src="[^"]*#gh-dark-mode-only"[^>]*>\n?'
-replacement = ''
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-pattern = '#gh-light-mode-only'
-replacement = ''
+pattern = '(?s)<picture>\s*(?:<source[^>]*>\s*)*(<img[^>]*>)\s*</picture>'
+replacement = '\1'
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '\]\(LICENSE\)'

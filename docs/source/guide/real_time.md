@@ -25,9 +25,7 @@ largest `alpha` at a step of 0.1 atomic units and 1.3e-4 at 0.05, second order).
 the velocity gauge, and `get_dielectric_function` gives its frequency-domain response; this
 guide has no section on them beyond [how the two compare](#real-time-crystal-lr), and the docstrings of `Mandacaru.get_real_time` and
 `Mandacaru.get_dielectric_function` ([the API reference](#options-reference)) list the
-crystal keywords (`kpts=`, `kernel=`) and what a crystal refuses. `get_real_time` refuses
-a spinor meta-GGA crystal (a spinor crystal is one on a spin-orbit dataset), because the noncollinear kinetic-density current is
-not implemented; a spinor crystal with `xc="lda"` or `"pbe"` propagates (xenon with `kernel="hartree"` is held against the dielectric function without the PAW on-site remainder to within 2.1e-4 at the converged cutoff (gate 1e-3)). `get_dielectric_function` takes a spinor crystal. `get_dielectric_function` takes `kernel="hartree"` (the
+crystal keywords (`kpts=`, `kernel=`) and what a crystal refuses. Both collinear and spinor crystals propagate with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"` or `"r2scan+rvv10"` (xenon with `kernel="hartree"` is held against the dielectric function without the PAW on-site remainder to within 2.1e-4 at the converged cutoff (gate 1e-3)). `get_dielectric_function` takes a collinear or spinor crystal (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`), carrying the exact `v_tau` velocity commutator for meta-GGAs. `get_dielectric_function` takes `kernel="hartree"` (the
 default: the random-phase approximation with local fields), `"independent"` (independent
 particles), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets: local fields
 and the statically screened electron-hole attraction) or `"long-range"` (local fields and the
@@ -372,11 +370,10 @@ raises `ValueError` and names the accepted ones.
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the propagation needs a mean-field state |
 | `method="ghf"` | `ValueError` |
-| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"` or `"pbe"`, with or without `hubbard_u`, or `xc="hse06"` without it; any other functional (`r2scan`, the rVV10 pairings) raises `NotImplementedError`, and `kick="spin"`, which splits collinear channels, raises `ValueError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
-| `xc="pbe+rvv10"` or `"r2scan+rvv10"` on a spinor reference | `NotImplementedError` (a scalar molecule propagates both on the ground state's Fock builder, which carries the nonlocal correlation) |
+| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"` (with or without `hubbard_u`), or `xc="hse06"` without `hubbard_u` on a molecule; `kick="spin"`, which splits collinear channels, raises `ValueError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
 | `kpts=` or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for `direction="all"`: they are options of a crystal |
 | `kernel="hartree"` on a molecule with a meta-GGA, a hybrid, `hubbard_u`, a spinor or Hartree-Fock reference | `NotImplementedError`: only a density-only exchange-correlation potential is frozen |
-| A crystal that is a spinor meta-GGA, a hybrid or an rVV10 one, a metal, fractional occupations, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
+| A crystal that is a hybrid, a metal, fractional occupations, a meta-GGA with `kernel="hartree"`, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
 | `precision="float32"` | `ValueError`: the propagation runs in `float64` only |
 | An unconverged SCF | `ValueError` |
 | A periodic grid or supercell on the molecular route | `ValueError`: the propagation needs an isolated molecule |
