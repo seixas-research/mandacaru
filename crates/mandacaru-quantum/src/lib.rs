@@ -31,4 +31,6 @@ use mandacaru_algebra::{
 };
 use mandacaru_math::C64;
 pub use model::ModelProblem;
-pub use solver::{GroundSolve, QuantumProblem, SolveOptions, SolveResult, Space};
+pub use solver::{
+    GroundSolve, QuantumProblem, Register, SectorSymmetry, SolveOptions, SolveResult, Space,
+};

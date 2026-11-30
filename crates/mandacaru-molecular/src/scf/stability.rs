@@ -32,6 +32,10 @@ pub struct OrbitalHessian {
     /// gradient (zero at a stationary point); the energy's change along a rotation `x` is
     /// `4 g . x` (RHF) or `2 g . x` (UHF, GHF), so `H x = -g` is the Newton step.
     gradient: DVector<f64>,
+    /// The point group of a symmetrized SCF ([`DensityProjector`]): the operator acts on the
+    /// totally symmetric rotations only (a restricted real state), so its roots are those of the
+    /// subspace the projected SCF lives in, and a mirror-breaking mode is not one of them.
+    symmetry: Option<Arc<DensityProjector>>,
 }
 
 impl OrbitalHessian {
@@ -97,6 +101,7 @@ impl OrbitalHessian {
             complex,
             zero_modes: DMatrix::zeros(0, 0),
             gradient: DVector::zeros(0),
+            symmetry: None,
         };
         hessian.gradient = hessian.pack(&blocks);
         let dimension = hessian.size();
@@ -205,12 +210,38 @@ impl OrbitalHessian {
             })
             .collect()
     }
-    fn project(&self, block: DMatrix<f64>) -> DMatrix<f64> {
-        if self.zero_modes.ncols() == 0 {
-            return block;
+    /// The Hessian restricted to the totally symmetric rotations of `projector`, when there is one.
+    /// The gradient is projected with the operator: its part off the subspace is the two-body
+    /// integrals' symmetry noise, which the constrained problem has no coordinate for.
+    pub(super) fn constrained(mut self, projector: Option<&Arc<DensityProjector>>) -> Self {
+        self.symmetry = projector.cloned();
+        if self.symmetry.is_some() {
+            let column =
+                DMatrix::from_column_slice(self.gradient.len(), 1, self.gradient.as_slice());
+            let projected = self.project(column);
+            self.gradient = projected.column(0).into_owned();
         }
-        let overlap = self.zero_modes.transpose() * &block;
-        block - &self.zero_modes * overlap
+        self
+    }
+    fn project(&self, block: DMatrix<f64>) -> DMatrix<f64> {
+        let mut block = if self.zero_modes.ncols() == 0 {
+            block
+        } else {
+            let overlap = self.zero_modes.transpose() * &block;
+            block - &self.zero_modes * overlap
+        };
+        if let Some(group) = &self.symmetry {
+            for column in 0..block.ncols() {
+                let x = self.unpack(block.column(column).as_slice());
+                let symmetric: Vec<Matrix> = x
+                    .iter()
+                    .zip(&self.channels)
+                    .map(|(x, (c, _, n))| group.symmetric_rotation(c, *n, x))
+                    .collect();
+                block.set_column(column, &self.pack(&symmetric));
+            }
+        }
+        block
     }
     /// The spin representation of the determinant.
     pub fn method(&self) -> SpinRep {
@@ -347,10 +378,12 @@ pub(super) fn lowest_mode(
     method: SpinRep,
     densities: &[Matrix],
     particles: [usize; 2],
+    projector: Option<&Arc<DensityProjector>>,
 ) -> Result<Option<(OrbitalHessian, mandacaru_math::davidson::LowestRoot)>> {
     let Some(hessian) = OrbitalHessian::new(eri, h, method, densities, particles)? else {
         return Ok(None);
     };
+    let hessian = hessian.constrained(projector);
     let root =
         mandacaru_math::davidson::lowest_root(&hessian, DENSE_HESSIAN_LIMIT, HESSIAN_TOLERANCE)?;
     Ok(root.map(|root| (hessian, root)))
@@ -393,6 +426,7 @@ pub(super) fn follow_instabilities(
     h: &Matrix,
     particles: [usize; 2],
     options: &ScfOptions,
+    projector: Option<&Arc<DensityProjector>>,
     mut best: Candidate,
 ) -> Result<Candidate> {
     for follow in 0..=STABILITY_FOLLOWS {
@@ -400,8 +434,14 @@ pub(super) fn follow_instabilities(
             break;
         }
         let eri = integrals.eri()?;
-        let Some((hessian, root)) =
-            lowest_mode(eri.clone(), h, method, &best.densities, particles)?
+        let Some((hessian, root)) = lowest_mode(
+            eri.clone(),
+            h,
+            method,
+            &best.densities,
+            particles,
+            projector,
+        )?
         else {
             break;
         };
@@ -425,10 +465,12 @@ pub(super) fn follow_instabilities(
             particles,
             start.clone(),
             options,
+            projector,
             SETTLE_ITERATIONS,
         )?;
         if !(candidate.converged && below(&candidate)) {
-            let second = second_order_descent(integrals, method, h, particles, options, start)?;
+            let second =
+                second_order_descent(integrals, method, h, particles, options, projector, start)?;
             if (second.converged && below(&second)) || second.energy < candidate.energy - 1e-10 {
                 candidate = second;
             }
@@ -455,6 +497,7 @@ pub(super) fn second_order_descent(
     h: &Matrix,
     particles: [usize; 2],
     options: &ScfOptions,
+    projector: Option<&Arc<DensityProjector>>,
     start: Vec<Matrix>,
 ) -> Result<Candidate> {
     let eri = integrals.eri()?;
@@ -464,19 +507,24 @@ pub(super) fn second_order_descent(
         SpinRep::Spinor => vec![particles.iter().sum()],
     };
     let densities = |c: &[Matrix]| -> Vec<Matrix> {
-        c.iter().zip(&filled).map(|(c, &n)| density(c, n)).collect()
+        let d: Vec<Matrix> = c.iter().zip(&filled).map(|(c, &n)| density(c, n)).collect();
+        match projector {
+            Some(projector) => d.iter().map(|d| projector.project(d)).collect(),
+            None => d,
+        }
     };
     let mut c = start;
     let mut d = densities(&c);
     let mut f_now = fock(eri.as_ref(), h, &d, method);
     let mut value = energy(&d, &f_now, h, method);
-    let mut stat_now = stationarity(&f_now, &d);
+    let mut stat_now = stationarity_in(projector, &f_now, &d);
     let mut radius = NEWTON_RADIUS;
     let mut missed = false;
     for _ in 0..NEWTON_STEPS {
         let Some(hessian) = OrbitalHessian::new(eri.clone(), h, method, &d, particles)? else {
             break;
         };
+        let hessian = hessian.constrained(projector);
         let target = (options.tolerance * 1e-2).max(1e-13);
         if hessian.gradient.amax() < target && stat_now < target {
             break;
@@ -546,7 +594,7 @@ pub(super) fn second_order_descent(
             let td = densities(&trial);
             let tf = fock(eri.as_ref(), h, &td, method);
             let trial_value = energy(&td, &tf, h, method);
-            let trial_stat = stationarity(&tf, &td);
+            let trial_stat = stationarity_in(projector, &tf, &td);
             let floor_tol = 1e-12 * (1. + value.abs());
             if trial_value < value
                 || (root.value >= -STABILITY_TOLERANCE
@@ -566,7 +614,7 @@ pub(super) fn second_order_descent(
         }
     }
     let _ = f_now;
-    let mut out = iterate(integrals, method, h, particles, c, options, 0)?;
+    let mut out = iterate(integrals, method, h, particles, c, options, projector, 0)?;
     out.converged &= !missed;
     Ok(out)
 }

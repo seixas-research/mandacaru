@@ -54,6 +54,14 @@ use geometry::{PyGeometry, PyGrid, PySpatialGrid, Workspace};
 fn bibliography_records() -> &'static str {
     mandacaru_engine::bibliography::records_json()
 }
+
+/// The bibliography keys an architecture-search run cites for its method and annealing schedule
+/// (`mandacaru_engine::bibliography::search_citations`); `ValueError` for an unknown schedule.
+#[pyfunction]
+#[pyo3(signature = (method, schedule=None))]
+fn search_citations(method: Option<&str>, schedule: Option<&str>) -> PyResult<Vec<&'static str>> {
+    mandacaru_engine::bibliography::search_citations(method, schedule).map_err(error)
+}
 // Importing this module into a free-threaded interpreter re-enables the GIL.
 // NumPy input snapshots are taken while attached; only Rust-owned data is used
 // in detached work. Free-threaded support needs a separate NumPy alias audit.
@@ -112,10 +120,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "ACTIVE_SPACE_METHODS",
         mandacaru_molecular::active::METHODS.to_vec(),
     )?;
-    m.add(
-        "OPERATOR_POOLS",
-        mandacaru_engine::request::OPERATOR_POOLS.to_vec(),
-    )?;
+    m.add("OPERATOR_POOLS", mandacaru_quantum::pools::names())?;
     m.add(
         "ANSATZ_NAMES",
         mandacaru_engine::request::ANSATZ_NAMES.to_vec(),
@@ -145,6 +150,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(models::functional_table, m)?)?;
     m.add_function(wrap_pyfunction!(models::dispersion_total, m)?)?;
     m.add_function(wrap_pyfunction!(bibliography_records, m)?)?;
+    m.add_function(wrap_pyfunction!(search_citations, m)?)?;
+    m.add_function(wrap_pyfunction!(quantum::validate_search, m)?)?;
     m.add_class::<excitations::PyExcitedStateTarget>()?;
     m.add_function(wrap_pyfunction!(excitations::line_spectrum, m)?)?;
     m.add_class::<excitations::PyExcitations>()?;
@@ -168,8 +175,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dipole::dipole_one_body, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::twirled_instances, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::budget_check, m)?)?;
+    m.add_function(wrap_pyfunction!(measurement::pool_gradients_measured, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;
+    m.add_function(wrap_pyfunction!(quantum::canonical_architecture, m)?)?;
+    m.add_function(wrap_pyfunction!(quantum::search_temperature, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_norm, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::require_normalized_state, m)?)?;
     m.add_function(wrap_pyfunction!(

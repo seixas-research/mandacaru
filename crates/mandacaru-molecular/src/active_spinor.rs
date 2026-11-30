@@ -13,8 +13,11 @@
 //! An exactly degenerate group of spinors (levels within the degeneracy tolerance) must lie whole
 //! in the frozen, the active or the deleted spinors: a cut through it would make the model depend
 //! on the eigensolver's choice inside the group, and is refused by name. The selection is by
-//! orbital energy only; MP2 ranking, occupation thresholds, symmetry labels, correlating
-//! partners and a double-factorized representation are not available for a spinor reference.
+//! orbital energy only; MP2 ranking, occupation thresholds and correlating partners are not
+//! available for a spinor reference. `symmetry` selects nothing: it turns each degenerate cluster
+//! into eigenvectors of the point group's Abelian double subgroup and labels the spinors with its
+//! characters (`super::spinor_irreps`), so that the ADAPT pool is pruned; the analytic force of
+//! such a model is refused by name (its frame is no longer the reference's).
 use super::active::{core_orbitals, indices};
 use super::double_factorized::Representation;
 use super::frame::clusters;
@@ -24,6 +27,7 @@ use super::{invalid, MeanField, MolecularIntegrals};
 use mandacaru_math::{product, Result, C64};
 use nalgebra::DMatrix;
 use serde_json::Value;
+use std::sync::Arc;
 
 impl MeanField {
     /// The active-space model of a spinor reference for the `specification` already parsed into
@@ -38,7 +42,7 @@ impl MeanField {
             mandacaru_math::Error::Unsupported(format!(
                 "{what} is not available for an active space of a spinor (generalized \
                  Hartree-Fock) reference: its pairs are selected by orbital energy, with 'frozen' \
-                 and 'orbitals' only"
+                 and 'orbitals' only ('symmetry' labels the chosen spinors, it never selects)"
             ))
         };
         let method_name = spec["method"].as_str().unwrap_or("energy");
@@ -49,10 +53,14 @@ impl MeanField {
                 "the selection method {method_name:?}"
             )));
         }
+        let symmetry = match &spec["symmetry"] {
+            Value::Null => false,
+            Value::Bool(flag) => *flag,
+            _ => return Err(invalid("active-space symmetry must be a boolean")),
+        };
         for key in [
             "threshold",
             "correlating_pairs",
-            "symmetry",
             "pno_cutoff",
             "full_domains",
             "amplitude_tolerance",
@@ -169,8 +177,28 @@ impl MeanField {
                 )));
             }
         }
+        // With `symmetry` the frame is the reference's turned into eigenvectors of the generators of
+        // the Abelian double subgroup inside each degenerate cluster (`spinor_irreps`), and the
+        // spinors carry its labels; otherwise it is the reference's own, untouched.
+        let irreps = symmetry
+            .then(|| self.spinor_irreps(integrals).map(Arc::new))
+            .transpose()?;
+        let frame = irreps
+            .as_ref()
+            .and_then(|irreps| irreps.frame.clone())
+            .unwrap_or_else(|| self.model_orbitals.clone());
+        let label = |mut model: Model| -> Result<Model> {
+            if let Some(irreps) = &irreps {
+                model.crystal_point_symmetry =
+                    irreps.point_symmetry(&model.orbital_indices, &model)?;
+                model.orbital_irreps = Some(irreps.clone());
+            }
+            Ok(model)
+        };
         if let Representation::DoubleFactorized { truncation } = representation {
-            return self.factorized_spinor_model(integrals, &frozen, &active, truncation);
+            let model =
+                self.factorized_spinor_model(integrals, &frame, &frozen, &active, truncation)?;
+            return label(model);
         }
         // The selected pairs in ascending order (every occupied one comes first), as the model
         // of their spinors; then the frozen core is folded in by the pair reduction.
@@ -181,11 +209,9 @@ impl MeanField {
             .copied()
             .chain(selected.iter().map(|&k| m + k))
             .collect();
-        let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| {
-            self.model_orbitals[(r, columns[c])]
-        });
+        let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| frame[(r, columns[c])]);
         let (one, two) = self.model_tensors(integrals, &orbitals)?;
-        let mut reference = Model::new(
+        let mut reference = Model::with_two(
             ctx,
             selected.len(),
             [electrons.div_ceil(2), electrons / 2],
@@ -211,7 +237,7 @@ impl MeanField {
         };
         model.orbital_indices = slots(&active);
         model.frozen_indices = slots(&frozen);
-        Ok(model)
+        label(model)
     }
 }
 
@@ -223,6 +249,7 @@ impl MeanField {
     fn factorized_spinor_model(
         &self,
         integrals: &MolecularIntegrals,
+        frame: &DMatrix<C64>,
         frozen: &[usize],
         active: &[usize],
         truncation: f64,
@@ -239,9 +266,7 @@ impl MeanField {
         };
         let (core, kept) = (slots(frozen), slots(active));
         let columns: Vec<usize> = core.iter().chain(&kept).copied().collect();
-        let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| {
-            self.model_orbitals[(r, columns[c])]
-        });
+        let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| frame[(r, columns[c])]);
         let eri = integrals.eri()?;
         let (factorized, terms) =
             SpinorFactorized::from_eri(ctx, &eri, &orbitals, core.len(), truncation)?;

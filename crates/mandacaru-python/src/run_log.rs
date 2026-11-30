@@ -230,6 +230,9 @@ fn run_log_electrons<'py>(
                     qubits_before: found.n,
                     signs: found.signs.clone(),
                     dropped: inner.dropped.len(),
+                    cut_ha: found.report.tolerance,
+                    cut_terms: found.report.dropped,
+                    cut_norm_ha: found.report.norm,
                 },
             };
             let [alpha, beta] = inner.encoding.particles;
@@ -253,18 +256,22 @@ fn run_log_electrons<'py>(
             (require::<[u64; 2]>(raw, "num_particles")?, orbitals, None)
         }
     };
-    let block = run_log::electrons(&run_log::Electrons {
-        discretization,
-        loaded_two_body: loaded,
-        particles,
-        spatial_orbitals,
-        register,
-    })
+    let block = run_log::electrons(
+        &run_log::Electrons {
+            discretization,
+            loaded_two_body: loaded,
+            particles,
+            spatial_orbitals,
+            register,
+        },
+        unit,
+    )
     .map_err(error)?;
     lines(py, block)
 }
 
-/// The `[SCF SETUP]` block of a molecule from its SCF `snapshot` (`functional`, `method`) and the
+/// The `[SCF SETUP]` block of a molecule from its SCF `snapshot` (`functional`, `method`,
+/// `projection_group`: the point group the density was projected onto, or `None`) and the
 /// `scf_options` the user set (`max_iterations`, `tolerance`, `diis`; the engine's defaults
 /// otherwise).
 #[pyfunction]
@@ -283,7 +290,14 @@ fn run_log_scf_setup<'py>(
             .map(|diis| diis.is_truthy())
             .transpose()?,
     };
-    let block = run_log::scf_setup(functional.as_deref(), &method, &overrides).map_err(error)?;
+    let projection: Option<String> = get(snapshot, "projection_group")?;
+    let block = run_log::scf_setup(
+        functional.as_deref(),
+        &method,
+        &overrides,
+        projection.as_deref(),
+    )
+    .map_err(error)?;
     lines(py, block)
 }
 
@@ -409,6 +423,12 @@ fn run_log_active_space<'py>(
         &model.source.orbital_indices,
         orbitals,
         &descriptions,
+        model
+            .source
+            .orbital_irreps
+            .as_ref()
+            .map(|irreps| irreps.summary(&model.source.orbital_indices))
+            .as_deref(),
     );
     let out = PyDict::new(py);
     for (name, rows) in tables {
@@ -534,9 +554,11 @@ fn run_log_optimizer_setup<'py>(
                 max_length: require(&search, "max_length")?,
                 move_weights: require(&search, "move_weights")?,
                 temperatures_ha: require(&search, "temperatures")?,
+                schedule: require(&search, "schedule")?,
                 length_penalty_ha: require(&search, "length_penalty")?,
                 proposal: require(&search, "proposal")?,
                 proposal_temperature: require(&search, "proposal_temperature")?,
+                position_temperature: require(&search, "position_temperature")?,
                 proposal_model,
                 warm_start: require(&search, "warm_start")?,
                 replace_start: require(&search, "replace_start")?,
@@ -546,17 +568,34 @@ fn run_log_optimizer_setup<'py>(
                 replicas: require(&search, "replicas")?,
                 replica_spacing: require(&search, "replica_spacing")?,
                 transfer,
+                transfer_annealing: get(&search, "transfer_annealing")?,
             }))
         }
     };
-    let backend = run_log::backend_text(shots, sparse, sector, inner.n_qubits(), || {
-        Ok(inner.register("dimension")?.len())
-    })
-    .map_err(error)?;
+    // The problem owns whether its basis is restricted to a symmetry sector; the caller knows
+    // only whether it asked for a number sector.
+    let state_sector = match (&inner.symmetry_sector, sector) {
+        (Some(restricted), _) => run_log::StateSector::Symmetry {
+            number: restricted.number_dimension,
+            cut: restricted.cut.map(|cut| run_log::NoiseCut {
+                cut_ha: cut.tolerance,
+                terms: cut.dropped,
+                norm_ha: cut.norm,
+            }),
+        },
+        (None, true) => run_log::StateSector::Number,
+        (None, false) => run_log::StateSector::Register,
+    };
+    let backend =
+        run_log::backend_text(shots, sparse, state_sector, inner.n_qubits(), unit, || {
+            Ok(inner.register("dimension")?.len())
+        })
+        .map_err(error)?;
     let block = run_log::optimizer_setup(
         &run_log::OptimizerSetup {
             pool,
             pool_size: inner.pool.len(),
+            pool_pruning: inner.pool_pruning.clone(),
             precision,
             tolerance: get(optimizer, "tol")?,
             circuit_execution: execute_circuits,
@@ -591,12 +630,17 @@ fn run_log_search_summary<'py>(
         }
     }
     let swaps: Option<[u64; 2]> = get(raw, "swap_acceptance")?;
+    let architecture_changed = match get::<Bound<'py, PyDict>>(raw, "transfer")? {
+        Some(carried) => get(&carried, "architecture_changed")?,
+        None => None,
+    };
     let block = run_log::search_summary(
         &run_log::SearchSummary {
             final_energy,
             acceptance,
             architectures: get(raw, "num_architectures")?.unwrap_or(0),
             replica_swaps: swaps.map(|[taken, tried]| (taken, tried)),
+            architecture_changed,
         },
         unit,
     );
@@ -686,6 +730,27 @@ fn snapshot_two_body<'py>(
 #[pyfunction]
 fn pool_kind(name: &str) -> PyResult<&'static str> {
     pools::kind(name).map_err(error)
+}
+
+/// What the pool table says about the ADAPT pool `name`: `circuits` (a circuit can run every
+/// generator), `excited` (it reaches excited levels), `spin_orbit` and `conserves_number`. Raises
+/// for an unknown pool.
+#[pyfunction]
+fn pool_capabilities<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
+    let flags = pools::capabilities(name).map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("circuits", flags.circuits)?;
+    out.set_item("excited", flags.excited)?;
+    out.set_item("spin_orbit", flags.spin_orbit)?;
+    out.set_item("conserves_number", flags.conserves_number)?;
+    Ok(out)
+}
+
+/// The bibliography keys of the papers that define the ADAPT pool `name`. Raises for an unknown
+/// pool.
+#[pyfunction]
+fn pool_citations(name: &str) -> PyResult<Vec<&'static str>> {
+    pools::citations(name).map(<[&str]>::to_vec).map_err(error)
 }
 
 /// The box diagnostic of a molecule's diffuse functions (`molecular::paw::Setup::diffuse_box`):
@@ -820,5 +885,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(snapshot_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_two_body, m)?)?;
     m.add_function(wrap_pyfunction!(pool_kind, m)?)?;
+    m.add_function(wrap_pyfunction!(pool_capabilities, m)?)?;
+    m.add_function(wrap_pyfunction!(pool_citations, m)?)?;
     Ok(())
 }

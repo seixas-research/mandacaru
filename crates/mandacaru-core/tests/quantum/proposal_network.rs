@@ -317,3 +317,52 @@ fn extended_gnn_bloch_curvature_and_delete_heads_match_finite_differences_and_ro
     }
     assert_eq!(context.memory_used(), 0);
 }
+
+#[test]
+fn the_descriptor_clip_guards_an_applied_head_and_the_training_pass_sees_the_unclipped_input() {
+    use mandacaru_quantum::search::learning::data::EditKind;
+    let context = Context::new(Some(1), 64 << 20).unwrap();
+    {
+        let graph = graph(&context);
+        let rows =
+            Candidates::new(&context, &graph, &[1, 0, 0], &[0, 1], &[0.3, 0.7], 0.1).unwrap();
+        let mut parameters = Parameters::new(&context, 17).unwrap();
+        // The descriptor weights start at zero: set them so the linear path carries the input
+        // (the hidden layer saturates at a large |z| and would hide the difference).
+        parameters.values.get_mut("w_desc").unwrap().fill(0.1);
+        // The scores of one head with every descriptor column standardized by `std` (mean 0).
+        let scores = |std: f64, applied: bool| -> Vec<f64> {
+            let mut tape = Tape::new(&context);
+            let variables = parameters.variables(&mut tape).unwrap();
+            let embeddings = network::embed(&mut tape, &variables, &graph).unwrap();
+            let features = network::ScoreFeatures {
+                mean: &[0.; 9],
+                std: &[std; 9],
+                curvatures: None,
+                positions: None,
+                move_kind: EditKind::Insert,
+            };
+            let head = if applied {
+                network::head
+            } else {
+                network::training_head
+            };
+            let output = head(&mut tape, &variables, embeddings, &rows, features).unwrap();
+            tape.value(output).as_slice().to_vec()
+        };
+        // Inside the clip (|z| <= 10) the two passes are the same function.
+        assert_eq!(scores(1e3, true), scores(1e3, false));
+        // |z| = |value| / std is far above 10 for every nonzero descriptor at these scales: the
+        // applied head sees +-10 whatever the scale, the training pass sees the raw standardized
+        // value and moves with it.
+        assert_eq!(scores(1e-6, true), scores(2e-6, true));
+        let (one, two) = (scores(1e-6, false), scores(2e-6, false));
+        let moved = one
+            .iter()
+            .zip(&two)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max);
+        assert!(moved > 1e-3, "the training pass is unclipped: {moved}");
+    }
+    assert_eq!(context.memory_used(), 0);
+}

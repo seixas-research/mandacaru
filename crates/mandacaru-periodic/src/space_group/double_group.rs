@@ -26,7 +26,10 @@ const SPLIT_TOL: f64 = 1e-6;
 
 /// SU(2) spinor rotation matrix `U(R)` (`psi'_s = sum_t U_st psi_t`) for proper or improper
 /// Cartesian orthogonal matrix `r` (an improper operation acts on axial spin as `det(r) * r`).
-pub(crate) fn su2(r: &Matrix3<f64>) -> [[C64; 2]; 2] {
+/// The lift to spinors of the double group, public so that a molecule's labels
+/// (`mandacaru_molecular`) and the crystal's spinor representations take it from here. The hybrid
+/// star code (`star.rs`, frozen) keeps a private wrapper of its own.
+pub fn su2(r: &Matrix3<f64>) -> [[C64; 2]; 2] {
     let proper = if r.determinant() < 0. { -r } else { *r };
     let q = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(proper));
     let (w, x, y, z) = (q.w, q.i, q.j, q.k);

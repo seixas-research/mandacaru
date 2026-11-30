@@ -724,6 +724,26 @@
   },
   {
     "category": "algorithms",
+    "key": "Geman1984",
+    "entry": "@article{Geman1984,\n  author  = {Geman, Stuart and Geman, Donald},\n  title   = {Stochastic relaxation, {G}ibbs distributions, and the {B}ayesian\n             restoration of images},\n  journal = {IEEE Trans. Pattern Anal. Mach. Intell.},\n  volume  = {6},\n  pages   = {721},\n  year    = {1984},\n  doi     = {10.1109/TPAMI.1984.4767596}\n}",
+    "note": "the logarithmic annealing schedule of VASQA (temperature schedule 'logarithmic')",
+    "verified": false,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hajek1988",
+    "entry": "@article{Hajek1988,\n  author  = {Hajek, Bruce},\n  title   = {Cooling schedules for optimal annealing},\n  journal = {Math. Oper. Res.},\n  volume  = {13},\n  pages   = {311},\n  year    = {1988},\n  doi     = {10.1287/moor.13.2.311}\n}",
+    "note": "the logarithmic annealing schedule of VASQA (temperature schedule 'logarithmic')",
+    "verified": false,
+    "topics": [
+      "vasqa"
+    ]
+  },
+  {
+    "category": "algorithms",
     "key": "Hukushima1996",
     "entry": "@article{Hukushima1996,\n  author  = {Hukushima, Koji and Nemoto, Koji},\n  title   = {Exchange {M}onte {C}arlo method and application to spin glass\n             simulations},\n  journal = {J. Phys. Soc. Jpn.},\n  volume  = {65},\n  pages   = {1604},\n  year    = {1996},\n  doi     = {10.1143/JPSJ.65.1604}\n}",
     "note": "the replica exchange of the VASQA architecture chain (replicas > 1)",
@@ -1346,6 +1366,17 @@
     "topics": [
       "pool",
       "ceo"
+    ]
+  },
+  {
+    "category": "pools",
+    "key": "Lee2019",
+    "entry": "@article{Lee2019,\n  author  = {Lee, Joonho and Huggins, William J. and Head-Gordon, Martin and\n             Whaley, K. Birgitta},\n  title   = {Generalized unitary coupled cluster wave functions for quantum\n             computation},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {15},\n  pages   = {311--324},\n  year    = {2019},\n  doi     = {10.1021/acs.jctc.8b01004}\n}",
+    "note": "spin-adapted generalized singles and doubles in a unitary coupled-cluster ansatz; a partial match for the singlet pool, which is not a generalized (any-to-any) set",
+    "verified": false,
+    "topics": [
+      "pool",
+      "singlet"
     ]
   },
   {

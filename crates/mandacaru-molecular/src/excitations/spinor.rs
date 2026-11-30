@@ -1217,6 +1217,7 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
             residuals: residuals[..take].to_vec(),
             iterations: 0,
             applications: 2 * n,
+            products: 0,
         },
         count,
     ))
@@ -1400,6 +1401,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
                     residuals: residuals[..take].to_vec(),
                     iterations,
                     applications,
+                    products: 0,
                 },
                 count,
             ));
@@ -1558,6 +1560,10 @@ pub(super) fn spinor_excitations(
         residuals: vec![],
         iterations: solved.iterations,
         applications: solved.applications,
+        products: solved.products,
+        symmetry: super::ExcitationSymmetry::unavailable(
+            "a spinor reference needs the double group, which is not available",
+        ),
         spinor: None,
     };
     // The states of the group of equal roots being read, `h`-orthonormal.

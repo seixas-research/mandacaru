@@ -1,14 +1,15 @@
 //! Bindings of the band-path and irreducible-zone views: validated inputs are copied in, owned
 //! arrays come back; the numerics are in `mandacaru_periodic::kpath`.
-use crate::arrays::{array, copy, error};
+use crate::arrays::{array, error};
 use crate::context::PyContext;
+use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::spectrum;
 use mandacaru_periodic::{
     kpath::interpolate, kpath::irreducible_zone as reduce, kpath::select, kpath::BandPath,
     kpath::Metric, kpath::PathPoints,
 };
 use nalgebra::Matrix3;
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -160,41 +161,39 @@ pub fn ase_band_path<'py>(
     Ok(out)
 }
 
-/// The space group of the cell and the irreducible zone of the `size` mesh under it.
+/// The irreducible zone of the `size` mesh under the operations the setup would keep for
+/// `geometry` (the native geometry, Bohr) and its initial moments: the one detection
+/// (`space_group::detect`) of the calculation.
 #[pyfunction]
-#[pyo3(signature=(context, cell, positions, numbers, size, *, gamma=false, symprec=1e-5))]
+#[pyo3(signature=(context, geometry, size, *, gamma=false, moments=None, moment_vectors=None, spinor=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn irreducible_zone<'py>(
     py: Python<'py>,
     context: &PyContext,
-    cell: PyReadonlyArray2<'py, f64>,
-    positions: PyReadonlyArray2<'py, f64>,
-    numbers: PyReadonlyArray1<'py, i64>,
+    geometry: PyRef<'py, crate::geometry::PyGeometry>,
     size: [usize; 3],
     gamma: bool,
-    symprec: f64,
+    moments: Option<Bound<'py, PyAny>>,
+    moment_vectors: Option<Bound<'py, PyAny>>,
+    spinor: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let lattice = lattice(&cell)?;
     let ctx = &context.inner;
-    if positions.ndim() != 2
-        || positions.shape()[1] != 3
-        || numbers.shape() != [positions.shape()[0]]
-    {
-        return Err(PyValueError::new_err(
-            "positions must be (n, 3) and numbers (n,)",
-        ));
-    }
-    let (flat, _positions) = copy(ctx, &positions)?;
-    let fractional: Vec<[f64; 3]> = flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-    let (numbers, _numbers) = copy(ctx, &numbers)?;
-    let labels = numbers
-        .iter()
-        .map(|&z| {
-            u32::try_from(z).map_err(|_| PyValueError::new_err("atomic numbers must be positive"))
-        })
-        .collect::<PyResult<Vec<u32>>>()?;
+    let geometry = &geometry.inner;
+    let vectors = crate::symmetry::parse_moments(
+        moments.as_ref(),
+        moment_vectors.as_ref(),
+        geometry.positions().len(),
+    )?;
+    let species: Vec<u32> = geometry.numbers().iter().map(|&z| u32::from(z)).collect();
+    let tolerances = Tolerances::DEFAULT;
     let zone = py
-        .detach(|| reduce(ctx, &lattice, &fractional, &labels, size, gamma, symprec))
+        .detach(|| -> mandacaru_math::Result<_> {
+            let structure =
+                Structure::from_positions(*geometry.cell(), geometry.positions(), &species)?;
+            let magnetism = Magnetism::of(spinor, vectors.as_deref().unwrap_or(&[]), &tolerances)?;
+            let detection = detect(ctx, &structure, &magnetism, tolerances)?;
+            reduce(ctx, &detection, size, gamma)
+        })
         .map_err(error)?;
     let out = PyDict::new(py);
     let mesh = &zone.mesh;
@@ -214,6 +213,7 @@ pub fn irreducible_zone<'py>(
     )?;
     out.set_item("space_group_operations", zone.space_group_operations)?;
     out.set_item("distinct_rotations", zone.distinct_rotations)?;
+    out.set_item("time_reversal", zone.time_reversal)?;
     Ok(out)
 }
 

@@ -1077,6 +1077,60 @@ impl PyPeriodicResult {
         Ok(out)
     }
 
+    /// The linear-tetrahedron density of states on the Gamma-centered `size` mesh (eV and states
+    /// per eV per cell, spin summed). The crystal is diagonalized at every point of the mesh, or,
+    /// with `irreducible`, at one point of each star of the operations its setup kept, and the
+    /// bands are unfolded (`periodic::unfold`; a crystal that cannot be reduced raises by name).
+    /// `axis` (eV) or, without it, `npoints` over the bands widened by `margin_ev`.
+    #[pyo3(signature=(size, *, gamma=true, axis=None, npoints=2001, margin_ev=0.5, projected=false, irreducible=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn tetrahedron_dos<'py>(
+        &self,
+        py: Python<'py>,
+        size: [usize; 3],
+        gamma: bool,
+        axis: Option<PyReadonlyArray1<'py, f64>>,
+        npoints: usize,
+        margin_ev: f64,
+        projected: bool,
+        irreducible: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_periodic::unfold::{tetrahedron_dos, Axis, Reduction};
+        let setup = self.resolve_setup(py)?;
+        let c = &self.crystal;
+        let given = match &axis {
+            Some(values) => Some(copy(&c.context, values)?),
+            None => None,
+        };
+        let dos = py
+            .detach(|| {
+                let reduction = if irreducible {
+                    Reduction::of(c, size, gamma)?
+                } else {
+                    Reduction::whole(&c.context, size, gamma)?
+                };
+                let axis = match &given {
+                    Some((energies, _)) => Axis::Given(energies),
+                    None => Axis::Spanning { npoints, margin_ev },
+                };
+                tetrahedron_dos(c, &setup, &self.inner, &reduction, axis, projected)
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        let points = dos.axis.len();
+        out.set_item("axis", array(py, &[points], dos.axis)?)?;
+        out.set_item("dos", array(py, &[points], dos.dos)?)?;
+        out.set_item("integrated", array(py, &[points], dos.integrated)?)?;
+        if let Some(values) = dos.projected {
+            out.set_item("projected", array(py, &[points, dos.groups.len()], values)?)?;
+            out.set_item("groups", dos.groups)?;
+        }
+        out.set_item("representatives", dos.representatives)?;
+        out.set_item("points", dos.points)?;
+        out.set_item("operations", dos.operations)?;
+        Ok(out)
+    }
+
     /// Double-group irreducible representation classification of converged Bloch bands at mesh
     /// index `k_index`.
     #[pyo3(signature=(k_index=0, *, spin=0, degeneracy_tol=1e-5))]

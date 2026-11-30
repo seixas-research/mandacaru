@@ -480,6 +480,7 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "warm_start",
         "replace_start",
         "proposal_temperature",
+        "position_temperature",
         "proposal",
         "replicas",
         "replica_spacing",
@@ -487,6 +488,8 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "screen_hamiltonian_terms",
         "strip_zero_operators",
         "carry_hessian",
+        "transfer_temperature",
+        "transfer_from",
     ]
     .into_iter()
     .map(|o| (o, search.clone()))
@@ -542,13 +545,28 @@ pub fn refuse_inapplicable(method: &str, changed: &[String]) -> Result<(), Reque
     )))
 }
 
+/// The `symmetrize` key of `scf_options=` (`None`: absent, so `default`): `True` or `False`, any
+/// other value is refused naming it. The one validator of the key, for the molecule's constructor
+/// check and the crystal route's SCF options alike. Whether the route can project the density is
+/// the SCF's to say, at the run.
+pub fn scf_symmetrize(symmetrize: Option<&Value>, default: bool) -> Result<bool, RequestError> {
+    match symmetrize {
+        None => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(RequestError::Value(format!(
+            "scf_options['symmetrize'] must be True or False, got {}",
+            other.repr()
+        ))),
+    }
+}
+
 /// The execution controls the constructor checks first: precision, gradient, the boolean
 /// controls, `profile`, `execute_circuits`, and the quantum-only options on a classical method.
 pub struct Execution<'a> {
     pub capability: Capability,
     /// The options by name (`precision`, `gradient`, the boolean controls, `profile`,
     /// `execute_circuits`, `backend_provider`, `device`, `shots`, `backend_options`,
-    /// `measurement_budget`, `hamiltonian`, `load_hamiltonian`, `native_model`); the objects among
+    /// `measurement_budget`, `hamiltonian`, `load_hamiltonian`, `native_model`, `pool`); the objects among
     /// them (a provider, a model) as `Value::Other`.
     pub options: &'a Entries,
     /// Normalizes `backend_provider` (the interface's SDK adapter), called only when a provider
@@ -653,19 +671,22 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
             )));
         }
     }
+    // A pool with a generator no circuit can run is refused here, before any job is spent (the
+    // name is validated by `ansatz`; an unknown one is its to raise).
+    if let Some(why) = opt("pool")
+        .as_str()
+        .and_then(mandacaru_quantum::pools::circuit_refusal)
+    {
+        if e.capability.quantum && execute_circuits {
+            return Err(RequestError::Value(format!(
+                "{why}. Use shots=0 on the local device (no hardware device, no \
+                 execute_circuits=True), or another pool for a circuit run"
+            )));
+        }
+    }
     Ok(execute_circuits)
 }
 
-/// The operator pools the native solver builds.
-pub const OPERATOR_POOLS: [&str; 7] = [
-    "fermionic",
-    "qubit",
-    "qeb",
-    "ceo",
-    "ceo-ovp",
-    "spin-orbit",
-    "spin-orbit-generalized",
-];
 /// The circuit templates of `method="vqe"` (`ansatz=`).
 pub const ANSATZ_NAMES: [&str; 2] = ["uccsd", "hva"];
 /// The canonical fermion-to-qubit mappings.
@@ -705,9 +726,25 @@ pub fn ansatz(
         // The one owner of the default: the method's (`None` for a classical method, which has
         // no pool and refuses an explicit one).
         Value::None => capability.default_pool.map(str::to_string),
-        Value::Str(p) if OPERATOR_POOLS.contains(&p.as_str()) => Some(p.clone()),
+        Value::Str(p) if mandacaru_quantum::pools::kind(p).is_ok() => Some(p.clone()),
         _ => return Err(RequestError::Value("unknown native operator pool".into())),
     };
+    // A subspace method looks for levels above the lowest: a pool whose ansatz keeps the spin of
+    // its reference cannot reach them, so it is refused here, not at the run.
+    if let Some(name) = pool.as_deref() {
+        // An unknown name cannot be shown to reach them: it is refused too (it was validated
+        // above, so this is the flag of a pool in the table).
+        if capability.objective == "subspace"
+            && !mandacaru_quantum::pools::reaches_excited_levels(name).unwrap_or(false)
+        {
+            return Err(RequestError::Value(format!(
+                "method={} cannot use pool={name:?}: its references are determinants of every \
+                 spin pattern, and the generators of this pool keep the spin of the state they act \
+                 on, so the levels would be those of a mixed-spin ansatz; use pool='fermionic'",
+                repr(capability.name)
+            )));
+        }
+    }
     let name = get(ansatz, "name").and_then(Value::as_str);
     if !name.is_some_and(|n| ANSATZ_NAMES.contains(&n)) {
         return Err(RequestError::Value(
@@ -750,9 +787,9 @@ pub fn ansatz(
         }
         (None, None)
     };
-    if !matches!(sector, Value::None | Value::Bool(_)) {
+    if !matches!(sector, Value::None | Value::Bool(_)) && sector.as_str() != Some("symmetry") {
         return Err(RequestError::Type(
-            "sector must be True, False or None for automatic selection".into(),
+            "sector must be True, False, 'symmetry' or None for automatic selection".into(),
         ));
     }
     if !matches!(project_translation, Value::Bool(_))
@@ -763,6 +800,92 @@ pub fn ansatz(
         ));
     }
     Ok(Ansatz { pool, hva, warning })
+}
+
+/// The `sector=` option as the two flags the quantum problem takes, `(number, symmetry)`: the
+/// one owner of its default.
+///
+/// `sector=None` is the number sector unless the pool or the ansatz leave it: the qubit pool and
+/// the Hamiltonian-variational ansatz simulate the whole register (the whole tapered register,
+/// when tapered); a collinear model also leaves it with a spin-orbit pool, while a `spinor`
+/// model's sector is the total-number one those pools conserve. A tapered register keeps the
+/// sector: its basis is the image of the number sector in the reference's Z2 sector, so the state
+/// vector has the sector's size, not `2^(n-k)`. `True` and `False` stand as given, except that
+/// `True` with the Hamiltonian-variational ansatz is refused (its Trotter stages leave the number
+/// sector, and the ansatz is always built on the whole register). `"symmetry"` is the number sector restricted to the symmetry
+/// labels of the reference determinant (a state-vector basis of particle-conserving excitations;
+/// on a tapered register, its image there), so it is refused, naming the combination, with
+/// `shots > 0`, the Hamiltonian-variational ansatz, the qubit pool, a spin-orbit pool on a
+/// collinear model and `transfer=True`.
+///
+/// `spinor` is whether the model has a spinor register: `Some` once the model is known (the
+/// build), `None` while it is not (the calculator's constructor, which cannot tell a spin-orbit
+/// dataset, a loaded snapshot or a supplied Hamiltonian from a collinear model). Everything that
+/// depends on it waits: with `None` a spin-orbit pool is not refused for the symmetry sector
+/// (the build resolves again with the real flag and refuses it there on a collinear model), and
+/// the default is the collinear one. Every other refusal does not depend on the model and is
+/// raised at once.
+pub fn resolve_sector(
+    sector: &Value,
+    pool: Option<&str>,
+    hva: bool,
+    shots: f64,
+    transfer: bool,
+    spinor: Option<bool>,
+) -> Result<(bool, bool), RequestError> {
+    match sector {
+        Value::None => {
+            let stays = pool.is_none_or(mandacaru_quantum::pools::conserves_number) && !hva;
+            let spin_mixing = pool.is_some_and(mandacaru_quantum::pools::is_spin_orbit);
+            Ok((stays && (spinor == Some(true) || !spin_mixing), false))
+        }
+        Value::Bool(true) if hva => Err(RequestError::Value(
+            "sector=True does not combine with ansatz='hva': the Trotter stages of the ansatz \
+             leave the particle-number sector, so it simulates the whole register (the whole \
+             tapered register with taper=True); leave sector unset"
+                .into(),
+        )),
+        Value::Bool(flag) => Ok((*flag, false)),
+        Value::Str(name) if name == "symmetry" => {
+            if shots > 0. {
+                return Err(RequestError::Value(
+                    "sector='symmetry' is a state-vector basis; a shot-based run builds none. \
+                     Use taper=True to spend symmetry on qubits"
+                        .into(),
+                ));
+            }
+            for (refused, reason) in [
+                (
+                    hva,
+                    "ansatz='hva' (its Trotter stages leave the number sector)",
+                ),
+                (
+                    pool.is_some_and(|name| !mandacaru_quantum::pools::conserves_number(name)),
+                    "a pool whose generators do not conserve the particle number (the qubit pool)",
+                ),
+                (
+                    spinor == Some(false)
+                        && pool.is_some_and(mandacaru_quantum::pools::is_spin_orbit),
+                    "a spin-orbit pool on a collinear model (its generators change the \
+                     alpha/beta parity, so every one would leave the sector)",
+                ),
+                (
+                    transfer,
+                    "transfer=True (a carried ansatz indexes the pool the sector renumbers)",
+                ),
+            ] {
+                if refused {
+                    return Err(RequestError::Value(format!(
+                        "sector='symmetry' does not combine with {reason}"
+                    )));
+                }
+            }
+            Ok((true, true))
+        }
+        _ => Err(RequestError::Type(
+            "sector must be True, False, 'symmetry' or None for automatic selection".into(),
+        )),
+    }
 }
 
 /// Checks a k-point mesh size: three positive integers (`Value::Int` only: the interface passes
@@ -928,6 +1051,117 @@ mod tests {
             eigensolver(" RMM_DIIS ", &Value::Str(" RMM_DIIS ".into())).unwrap(),
             "rmm-diis"
         );
+    }
+
+    #[test]
+    fn the_sector_option_resolves_to_the_two_flags_of_the_problem() {
+        let (none, symmetry) = (Value::None, Value::Str("symmetry".into()));
+        let resolve =
+            |sector: &Value, pool: &str, hva: bool, shots: f64, transfer: bool, spinor: bool| {
+                resolve_sector(sector, Some(pool), hva, shots, transfer, Some(spinor))
+            };
+        let plain = |sector: &Value, pool: &str| resolve(sector, pool, false, 0., false, false);
+        assert_eq!(plain(&none, "fermionic").unwrap(), (true, false));
+        assert_eq!(plain(&Value::Bool(true), "qubit").unwrap(), (true, false));
+        assert_eq!(plain(&Value::Bool(false), "ceo").unwrap(), (false, false));
+        assert_eq!(plain(&symmetry, "ceo").unwrap(), (true, true));
+        // A spinor model's spin-orbit pool conserves the electron count: the sector holds it.
+        assert_eq!(
+            resolve(&symmetry, "spin-orbit", false, 0., false, true).unwrap(),
+            (true, true)
+        );
+        // The default leaves the number sector where the pool or the ansatz do. The tapering is
+        // not an input: a tapered register keeps the number sector (its image), and so does the
+        // symmetry sector.
+        assert_eq!(plain(&none, "qubit").unwrap(), (false, false));
+        assert_eq!(plain(&none, "spin-orbit").unwrap(), (false, false));
+        assert_eq!(
+            resolve(&none, "spin-orbit", false, 0., false, true).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            resolve(&none, "qubit", false, 0., false, true).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            resolve(&none, "fermionic", true, 0., false, false).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            resolve(&Value::Bool(false), "fermionic", true, 0., false, false).unwrap(),
+            (false, false)
+        );
+        // An explicit number sector with the ansatz is named.
+        let error = resolve(&Value::Bool(true), "fermionic", true, 0., false, false).unwrap_err();
+        assert!(error.to_string().contains("ansatz='hva'"), "{error}");
+        // The symmetry sector names what it cannot hold.
+        for (word, args) in [
+            ("shot-based", ("fermionic", false, 100., false)),
+            ("hva", ("fermionic", true, 0., false)),
+            ("qubit", ("qubit", false, 0., false)),
+            ("spin-orbit", ("spin-orbit", false, 0., false)),
+            ("transfer=True", ("fermionic", false, 0., true)),
+        ] {
+            let (pool, hva, shots, transfer) = args;
+            let error = resolve(&symmetry, pool, hva, shots, transfer, false).unwrap_err();
+            assert!(error.to_string().contains(word), "{word}: {error}");
+        }
+        // The same pool on a collinear model is refused only once the model is known: the
+        // calculator's constructor asks with `None` (no model yet) and must not refuse what a
+        // spin-orbit dataset accepts, while every refusal that does not read the model stays.
+        let before_the_model = |sector: &Value, pool: &str, hva: bool| {
+            resolve_sector(sector, Some(pool), hva, 0., false, None)
+        };
+        assert_eq!(
+            before_the_model(&symmetry, "spin-orbit", false).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            before_the_model(&none, "spin-orbit", false).unwrap(),
+            (false, false)
+        );
+        assert!(before_the_model(&symmetry, "qubit", false).is_err());
+        assert!(before_the_model(&symmetry, "fermionic", true).is_err());
+        assert!(matches!(
+            before_the_model(&Value::Str("full".into()), "fermionic", false),
+            Err(RequestError::Type(_))
+        ));
+        assert!(matches!(
+            plain(&Value::Str("full".into()), "fermionic"),
+            Err(RequestError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn a_pool_that_keeps_the_spin_is_refused_by_every_subspace_method_and_only_by_them() {
+        let spec: Entries = vec![("name".to_string(), Value::Str("uccsd".into()))];
+        let ask = |method: &str, pool: &str| {
+            ansatz(
+                crate::methods::resolve(method).unwrap(),
+                &Value::None,
+                &Value::Str(pool.into()),
+                &spec,
+                &Value::None,
+                &Value::Bool(false),
+            )
+        };
+        for name in mandacaru_quantum::pools::names() {
+            let excited = mandacaru_quantum::pools::reaches_excited_levels(name).unwrap();
+            for method in crate::methods::METHODS.iter().filter(|m| m.quantum) {
+                let asked = ask(method.name, name);
+                if method.objective == "subspace" && !excited {
+                    let error = asked.unwrap_err().to_string();
+                    assert!(
+                        error.contains(method.name) && error.contains(name),
+                        "{error}"
+                    );
+                } else {
+                    assert!(asked.is_ok(), "{} with {name}", method.name);
+                }
+            }
+        }
+        assert!(ask("subspace-vqe", "singlet").is_err());
+        assert!(ask("adapt-vqe", "singlet").is_ok());
     }
 
     #[test]

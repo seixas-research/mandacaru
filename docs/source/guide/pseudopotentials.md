@@ -222,8 +222,8 @@ Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
   `pool:` line says so. `spin-orbit` holds the spin-orbit-mixing excitations of the reference
   (occupied to empty spinors); `spin-orbit-generalized` holds them over every spinor pair
   (singles) and every set of four spinors in its three pairings (doubles), whatever the
-  reference fills. The pools that keep the spin of an excitation, `fermionic`, `qeb`, `ceo`
-  and `ceo-ovp`, raise `NotImplementedError` naming `spin-orbit`, `spin-orbit-generalized`
+  reference fills. The pools that keep the spin of an excitation, `fermionic`, `singlet`,
+  `qeb`, `ceo` and `ceo-ovp`, raise `NotImplementedError` naming `spin-orbit`, `spin-orbit-generalized`
   and `qubit`, because they cannot reach the ground state: on HBr the CEO pool stops 5.0e-4
   Ha above it. The sector is the total electron number unless `sector=` says otherwise.
   `pool="qubit"` and `ansatz="hva"` on a spinor model have no test.
@@ -243,7 +243,9 @@ Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
 - **Active space and frozen core.** The unit is a Kramers pair of consecutive spinors
   ([the spinor active space](#spinor-active-space)).
 - **Two-body model.** The double-factorized `two_body` is available for the energy; its
-  force and its `measurement_scheme="double-factorized"` raise
+  force is the dense force at `truncation` 0 and raises above it, and its
+  `measurement_scheme="double-factorized"` raises `NotImplementedError` (a dense spinor
+  model takes that scheme with complex Givens networks)
   ([Scalability](scalability.md)).
 - **Forces.** `ghf` has an analytic force and `vqe` and `adapt-vqe` have the variational
   one ([the spinor force](#forces-variational-spinor)).

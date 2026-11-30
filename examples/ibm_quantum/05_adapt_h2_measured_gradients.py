@@ -6,13 +6,13 @@ gradient is the measured expectation value of its commutator [H, A_k], merged
 with the other operators' into qubit-wise-commuting bases.  The run log's
 [GRADIENT MEASUREMENT] block says what one growth step measures and costs.
 
-The fake backend rehearses the run locally.  fake_manila is five qubits:
-without qiskit-aer a fake backend runs on Qiskit's BasicSimulator, which takes
-at most 24 qubits, and a circuit transpiled to a 156-qubit processor
-(fake_kingston, fake_fez, fake_marrakesh) spans all 156 wires.  With qiskit-aer
-installed, rehearse on the processor you mean to use.  Set DEVICE to an ibm_*
-name to submit to a real processor -- only after reading the plan in the log,
-and with service.usage() checked against the quota.
+The fake backend rehearses the run locally under the processor's noise model
+(qiskit-aer, a dependency).  fake_manila is five qubits, so it is the cheap
+rehearsal of this four-qubit register; rehearse on the processor you mean to use
+(fake_kingston, fake_fez, fake_marrakesh) once the register is larger.  Set
+DEVICE to an ibm_* name to submit to a real processor -- only after reading the
+plan in the log, and with service.usage() checked against the quota.  The run
+budget (jobs) and max_execution_time below bound what a submission can spend.
 """
 import os
 

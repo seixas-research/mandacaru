@@ -10,6 +10,7 @@ pub mod fields;
 pub mod gradients;
 pub mod images;
 pub mod ions;
+pub mod kmesh;
 pub mod matrices;
 pub mod parse;
 pub mod projection_table;
@@ -365,11 +366,9 @@ impl PeriodicSetup {
 
         let mut permutations = Vec::new();
         if let Some(ref sym) = self.symmetry {
-            let n_pts = self.grid.index.points();
+            permutations.reserve_exact(sym.len());
             for op in 0..sym.len() {
-                let mut perm = vec![0; n_pts];
-                sym.permutation(op, &mut perm);
-                permutations.push(perm);
+                permutations.push(sym.node_map(op)?);
             }
         }
 

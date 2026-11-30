@@ -115,9 +115,13 @@
 //! round-off, and the mixture quotient `(h_+ - h_-) / (2 mu omega)` has no digits (it multiplied
 //! `m_a d_i n` in the flux of `m_a`, and the first-order Fock of a magnetized H2 with PBE missed by
 //! 7e-3 of its scale, RD3.24 NC-2c). The regime is therefore chosen by `omega~` **as the branch
-//! values resolve it**, `|h_+ - h_-| / ((|h_+| + |h_-|) mu~)` (the relative separation of the
-//! branches over `mu~`, which is `omega~` up to the share of the energy that depends on the gradient
-//! contraction), whenever that falls below [`NOISE_BELOW`] (and `mu~` is above [`FLOOR`]): the point
+//! values and partials resolve it**: the largest same-slot relative separation of `h`, `f3`, `f4`
+//! and `f5` between the two branches, `|a_+ - a_-| / (|a_+| + |a_-|)`, over `mu~`. The values alone
+//! would read `omega~` times the share of the energy that depends on the gradient contraction, which
+//! is `1e-8` at a strongly polarized point whose minority channel has a reduced gradient of order
+//! one, where the partials of the branches differ by order one; the series would then be used where
+//! it is invalid and the layer's partials would not be the derivative of its energy. The regime is
+//! taken from it whenever that falls below [`NOISE_BELOW`] (and `mu~` is above [`FLOOR`]): the point
 //! then takes the small-`omega` rule and, below [`FLOOR`], the Hessian, whose partials are evaluated
 //! directly at the tiny contractions and carry no difference of branches. Above [`NOISE_BELOW`] the
 //! choice is the ratios' own, so a state whose gradients are not negligible against its density
@@ -176,8 +180,9 @@ pub const SERIES_BELOW: f64 = 3e-2;
 /// the point Hessian instead of a quotient of first partials (about the square root of the
 /// round-off, where the quotient's error and the series' truncation meet).
 pub const FLOOR: f64 = 2e-8;
-/// The resolved `omega~` (the branches' relative separation over `mu~`) below which `omega` is
-/// taken as small whatever the ratio `omega~` of the contractions says: the mixture quotient then
+/// The resolved `omega~` (the largest same-slot separation of `h`, `f3`, `f4`, `f5` over `mu~`)
+/// below which `omega` is taken as small whatever the ratio `omega~` of the contractions says: the
+/// mixture quotient then
 /// carries `1e-16 / (mu~ NOISE_BELOW)` of relative error at best.
 pub const NOISE_BELOW: f64 = 1e-5;
 /// `mu / n` and `omega~` both below which `d` is the Hessian's mixed derivative (a value: its slope
@@ -600,15 +605,56 @@ fn ratios<S: Real>(inv: &Invariants<S>) -> (f64, f64) {
     )
 }
 
-/// `omega~` as the branch values `h_+` and `h_-` resolve it: their relative separation over `mu~`
-/// when that is below [`NOISE_BELOW`] (the smaller of it and the ratio `om_t`), else `om_t`. A
-/// point with `mu~` below [`FLOOR`] keeps its ratio (its `d` multiplies `m`).
-fn resolved_omega(mu_t: f64, om_t: f64, h_plus: f64, h_minus: f64) -> f64 {
-    let scale = h_plus.abs() + h_minus.abs();
-    if mu_t < FLOOR || scale <= 0. {
-        return om_t;
+/// The relative separation of two numbers, `|a - b| / (|a| + |b|)`; `None` when both are zero.
+/// A NaN or infinite number gives NaN, never `None`: a slot that failed must not read as a slot
+/// that agrees (or as one that is absent), since the separation picks the regime.
+fn relative_separation(a: f64, b: f64) -> Option<f64> {
+    if !(a.is_finite() && b.is_finite()) {
+        return Some(f64::NAN);
     }
-    let resolved = (h_plus - h_minus).abs() / scale / mu_t;
+    let scale = a.abs() + b.abs();
+    (scale > 0.).then(|| (a - b).abs() / scale)
+}
+
+/// The largest relative separation of the slot pairs, NaN if any slot is non-finite (`f64::max`
+/// would drop it); `None` when every slot is zero on both sides.
+fn largest_separation(slots: [(f64, f64); 4]) -> Option<f64> {
+    slots
+        .into_iter()
+        .filter_map(|(a, b)| relative_separation(a, b))
+        .reduce(|x, y| {
+            if x.is_nan() || y.is_nan() {
+                f64::NAN
+            } else {
+                x.max(y)
+            }
+        })
+}
+
+/// The largest relative separation of the same slot of the two branches: the value `h` and the
+/// partials `f3`, `f4`, `f5` (`bp.f3` against `bm.f3`, never against another slot); `None` when
+/// every slot is zero on both, NaN when any slot is non-finite (NaN is below no threshold, so it
+/// can never resolve a small `omega~`; `reduce` and `regime_of` refuse such a branch with an error
+/// before the separation is read, [`finite_branch`]). The values alone are not enough: the gradient part of
+/// the energy can be a share of `1e-8` of it while the partial of a polarized point's minority
+/// channel is huge, so the energies agree where the partials differ by order one.
+fn branch_separation<S: Real>(bp: &Branch<S>, bm: &Branch<S>) -> Option<f64> {
+    largest_separation([
+        (bp.h.re(), bm.h.re()),
+        (bp.f3.re(), bm.f3.re()),
+        (bp.f4.re(), bm.f4.re()),
+        (bp.f5.re(), bm.f5.re()),
+    ])
+}
+
+/// `omega~` as the branches resolve it: their [`branch_separation`] over `mu~` when that is below
+/// [`NOISE_BELOW`] (the smaller of it and the ratio `om_t`), else `om_t`. A point with `mu~` below
+/// [`FLOOR`], or whose branches are zero everywhere, keeps its ratio (its `d` multiplies `m`).
+fn resolved_omega<S: Real>(mu_t: f64, om_t: f64, bp: &Branch<S>, bm: &Branch<S>) -> f64 {
+    let Some(separation) = branch_separation(bp, bm).filter(|_| mu_t >= FLOOR) else {
+        return om_t;
+    };
+    let resolved = separation / mu_t;
     if resolved < NOISE_BELOW {
         om_t.min(resolved)
     } else {
@@ -709,8 +755,10 @@ pub fn regime_of<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Regime
     let inv = invariants(&plain(fields));
     let bp = branch(point, [inv.np, inv.nm, inv.suu, inv.sud, inv.sdd], inv.ind)?;
     let bm = branch(point, [inv.np, inv.nm, inv.sdd, inv.sud, inv.suu], inv.ind)?;
+    finite_branch("plus", &bp)?;
+    finite_branch("minus", &bm)?;
     let (mu_t, om_t) = ratios(&inv);
-    Ok(select(mu_t, resolved_omega(mu_t, om_t, bp.h, bm.h)))
+    Ok(select(mu_t, resolved_omega(mu_t, om_t, &bp, &bm)))
 }
 
 /// One branch of the collinear function: its value, the derivatives with respect to
@@ -860,7 +908,74 @@ fn gradient_free<S: Real, P: CollinearPoint>(
     })
 }
 
+/// The two branches' value and partials of the point function and the outputs of the layer, which
+/// must be finite: a NaN slot would otherwise take the ratio's regime in [`resolved_omega`] and
+/// reach the energy and the potential as a number. Raises, naming the cause.
+fn finite_branch<S: Real>(name: &str, b: &Branch<S>) -> Result<()> {
+    let slots = [
+        ("value", b.h),
+        ("n", b.n),
+        ("mu", b.mu),
+        ("g", b.g),
+        ("C", b.c),
+        ("beta", b.beta),
+        ("f3", b.f3),
+        ("f4", b.f4),
+        ("f5", b.f5),
+    ];
+    match slots.iter().find(|(_, v)| !v.re().is_finite()) {
+        Some((slot, _)) => Err(invalid(format!(
+            "nonfinite noncollinear GGA evaluation: the {name} branch of the point function has a \
+             nonfinite {slot}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn finite_out<S: Real>(out: &Out<S>) -> Result<()> {
+    let fluxes = out.flux_n.iter().chain(out.flux_m.iter().flatten());
+    let outputs = std::iter::once(("energy", out.energy))
+        .chain(std::iter::once(("density partial", out.n.re())))
+        .chain(out.m.iter().map(|v| ("moment partial", v.re())))
+        .chain(fluxes.map(|v| ("flux", v.re())));
+    match outputs.into_iter().find(|(_, v)| !v.is_finite()) {
+        Some((what, _)) => Err(invalid(format!(
+            "nonfinite noncollinear GGA evaluation: the {what} is not finite"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The numbers a public entry point returns, which must be finite: [`finite_out`] reads the value of
+/// each output of the layer only (`.re()`), so the slope of [`directional`], the series of
+/// [`second_change`] and the closed-shell fast path of [`evaluate`] (which does not pass through
+/// [`reduce`]) are checked here, on the [`Partials`] they return. Raises, naming the entry point and
+/// the number.
+fn finite_partials(entry: &str, p: &Partials) -> Result<()> {
+    let outputs = std::iter::once(("energy", p.energy))
+        .chain(std::iter::once(("density partial", p.n)))
+        .chain(p.m.iter().map(|&v| ("moment partial", v)))
+        .chain(p.flux_n.iter().map(|&v| ("density flux", v)))
+        .chain(p.flux_m.iter().flatten().map(|&v| ("moment flux", v)));
+    match outputs.into_iter().find(|(_, v)| !v.is_finite()) {
+        Some((what, _)) => Err(invalid(format!(
+            "nonfinite noncollinear GGA evaluation: the {what} returned by {entry} is not finite"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn reduce<S: Real, P: CollinearPoint>(point: &P, f: &Field<S>, force: Regime) -> Result<Out<S>> {
+    let out = reduce_branches(point, f, force)?;
+    finite_out(&out)?;
+    Ok(out)
+}
+
+fn reduce_branches<S: Real, P: CollinearPoint>(
+    point: &P,
+    f: &Field<S>,
+    force: Regime,
+) -> Result<Out<S>> {
     let remembered = Remember::new(point);
     let point = &remembered;
     let zero = S::constant(0.);
@@ -874,6 +989,8 @@ fn reduce<S: Real, P: CollinearPoint>(point: &P, f: &Field<S>, force: Regime) ->
     let args_m = [inv.np, inv.nm, inv.sdd, inv.sud, inv.suu];
     let bp = branch(point, args_p, inv.ind)?;
     let bm = branch(point, args_m, inv.ind)?;
+    finite_branch("plus", &bp)?;
+    finite_branch("minus", &bm)?;
 
     let mu_omega = mu * omega;
     let c = if mu_omega.re() > 0. {
@@ -886,7 +1003,7 @@ fn reduce<S: Real, P: CollinearPoint>(point: &P, f: &Field<S>, force: Regime) ->
     let energy = wp.re() * bp.h.re() + wm.re() * bm.h.re();
 
     let (mu_t, om_ratio) = ratios(&inv);
-    let om_t = resolved_omega(mu_t, om_ratio, bp.h.re(), bm.h.re());
+    let om_t = resolved_omega(mu_t, om_ratio, &bp, &bm);
     let regime = if force == Regime::Auto {
         select(mu_t, om_t)
     } else {
@@ -1079,7 +1196,7 @@ pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partial
         let s = 0.25 * g;
         let (energy, p) = point.partials([n_half, n_half, s, s, s])?;
         let slope = 0.5 * (p[2] + p[3] + p[4]);
-        return Ok(Partials {
+        let partials = Partials {
             energy,
             n: 0.5 * (p[0] + p[1]) * ind,
             m: [0.; 3],
@@ -1089,7 +1206,9 @@ pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partial
                 [0.; 3]
             },
             flux_m: [[0.; 3]; 3],
-        });
+        };
+        finite_partials("evaluate", &partials)?;
+        return Ok(partials);
     }
     evaluate_with(point, fields, Regime::Auto)
 }
@@ -1133,13 +1252,15 @@ pub fn second_change<P: CollinearPoint>(
     };
     let out = reduce(point, &field, Regime::Auto)?;
     let second = |s: Taylor2| s.c[2];
-    Ok(Partials {
+    let partials = Partials {
         energy: 0.,
         n: second(out.n),
         m: out.m.map(second),
         flux_n: out.flux_n.map(second),
         flux_m: out.flux_m.map(|r| r.map(second)),
-    })
+    };
+    finite_partials("second_change", &partials)?;
+    Ok(partials)
 }
 
 /// The partials at `fields` and their derivative along `change` (a change of the 16 fields):
@@ -1176,6 +1297,8 @@ pub fn directional<P: CollinearPoint>(
         flux_n: out.flux_n.map(|d| d.t),
         flux_m: out.flux_m.map(|r| r.map(|d| d.t)),
     };
+    finite_partials("directional (partials)", &value)?;
+    finite_partials("directional (slope)", &slope)?;
     Ok((value, slope))
 }
 
@@ -1286,6 +1409,184 @@ mod tests {
         }
         fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
             self.inner.kink_gradient(n)
+        }
+    }
+
+    #[test]
+    fn a_non_finite_slot_propagates_through_the_branch_separation() {
+        let agree = [(1., 1.), (2., 2.), (3., 3.), (4., 4. * (1. + 1e-9))];
+        let separation = largest_separation(agree).expect("nonzero slots");
+        assert!(separation > 0. && separation < 1e-8);
+        assert_eq!(largest_separation([(0., 0.); 4]), None);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for slot in 0..4 {
+                let mut slots = agree;
+                slots[slot].1 = bad;
+                let separation = largest_separation(slots).expect("a failed slot is reported");
+                assert!(separation.is_nan(), "slot {slot} = {bad}: {separation}");
+            }
+        }
+        let mut both_zero_but_one_nan = [(0., 0.); 4];
+        both_zero_but_one_nan[2] = (f64::NAN, 0.);
+        assert!(largest_separation(both_zero_but_one_nan).unwrap().is_nan());
+    }
+
+    /// A point function whose value or one partial is replaced by `bad`.
+    struct Poisoned<'a, P> {
+        inner: &'a P,
+        slot: Option<usize>,
+        bad: f64,
+    }
+
+    impl<P: CollinearPoint> CollinearPoint for Poisoned<'_, P> {
+        fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+            let (mut value, mut partials) = self.inner.partials(x)?;
+            match self.slot {
+                Some(slot) => partials[slot] = self.bad,
+                None => value = self.bad,
+            }
+            Ok((value, partials))
+        }
+        fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+            self.inner.hessian(x)
+        }
+        fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+            self.inner.kink_gradient(n)
+        }
+    }
+
+    #[test]
+    fn a_non_finite_branch_slot_is_an_error_not_a_number() {
+        let fields = Fields {
+            n: 0.37,
+            m: [0.05, -0.03, 0.1],
+            grad_n: [0.14, -0.22, 0.09],
+            grad_m: [[0.03, 0.01, -0.02], [0.02, 0.04, 0.01], [-0.01, 0.02, 0.05]],
+        };
+        let point = Semilocal::new("pbe", false).expect("valid semilocal functional");
+        evaluate(&point, &fields).expect("the unpoisoned point evaluates");
+        for bad in [f64::NAN, f64::INFINITY] {
+            for slot in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+                let poisoned = Poisoned {
+                    inner: &point,
+                    slot,
+                    bad,
+                };
+                let message = evaluate(&poisoned, &fields)
+                    .expect_err("a non-finite slot must not give a result")
+                    .to_string();
+                assert!(
+                    message.contains("nonfinite noncollinear GGA evaluation"),
+                    "slot {slot:?} = {bad}: {message}"
+                );
+            }
+        }
+    }
+
+    fn closed_shell(n: f64) -> Fields {
+        Fields {
+            n,
+            m: [0.; 3],
+            grad_n: [0.14, -0.22, 0.09],
+            grad_m: [[0.; 3]; 3],
+        }
+    }
+
+    #[test]
+    fn a_non_finite_closed_shell_partial_is_an_error_not_a_number() {
+        let point = Semilocal::new("pbe", false).expect("valid semilocal functional");
+        // the unpoisoned fast path returns a result at a weighted, an unweighted and an empty point
+        for n in [0.37, 0.5 * WEIGHT_CUTOFF, 0.] {
+            evaluate(&point, &closed_shell(n))
+                .unwrap_or_else(|e| panic!("n = {n}: the healthy fast path refused: {e}"));
+        }
+        let fields = closed_shell(0.37);
+        for bad in [f64::NAN, f64::INFINITY] {
+            for slot in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+                let poisoned = Poisoned {
+                    inner: &point,
+                    slot,
+                    bad,
+                };
+                let message = evaluate(&poisoned, &fields)
+                    .expect_err("a non-finite closed-shell partial must not give a result")
+                    .to_string();
+                assert!(
+                    message.contains("returned by evaluate is not finite"),
+                    "slot {slot:?} = {bad}: {message}"
+                );
+            }
+        }
+    }
+
+    /// A point function whose derivative data are replaced by `bad` while its value and its first
+    /// partials stay intact: every second partial (read by the slope of [`directional`]) and the
+    /// `t` and `t^2` coefficients of the partials along a curve (read by [`second_change`]). The
+    /// value of every output is then finite and only a slope or a series is not.
+    struct PoisonedDerivatives<'a, P> {
+        inner: &'a P,
+        bad: f64,
+    }
+
+    impl<P: CollinearPoint> CollinearPoint for PoisonedDerivatives<'_, P> {
+        fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+            self.inner.partials(x)
+        }
+        fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+            let (f, p, _) = self.inner.hessian(x)?;
+            Ok((f, p, [[self.bad; 5]; 5]))
+        }
+        fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+            self.inner.kink_gradient(n)
+        }
+        fn curve(&self, x: [[f64; 3]; 5]) -> Result<([f64; 3], [[f64; 3]; 5])> {
+            let (f, mut p) = self.inner.curve(x)?;
+            for series in &mut p {
+                series[1] = self.bad;
+                series[2] = self.bad;
+            }
+            Ok((f, p))
+        }
+        fn curve_hessian(&self, x: [[f64; 3]; 5]) -> Result<CurveHessian> {
+            self.inner.curve_hessian(x)
+        }
+    }
+
+    #[test]
+    fn a_non_finite_slope_or_series_is_an_error_not_a_number() {
+        let fields = Fields {
+            n: 0.37,
+            m: [0.05, -0.03, 0.1],
+            grad_n: [0.14, -0.22, 0.09],
+            grad_m: [[0.03, 0.01, -0.02], [0.02, 0.04, 0.01], [-0.01, 0.02, 0.05]],
+        };
+        let change = Fields {
+            n: 0.02,
+            m: [0.01, -0.02, 0.015],
+            grad_n: [0.01, 0.02, -0.01],
+            grad_m: [[0.005; 3]; 3],
+        };
+        let point = Semilocal::new("pbe", false).expect("valid semilocal functional");
+        directional(&point, &fields, &change).expect("the healthy slope is returned");
+        second_change(&point, &fields, &change).expect("the healthy series is returned");
+        for bad in [f64::NAN, f64::INFINITY] {
+            let poisoned = PoisonedDerivatives { inner: &point, bad };
+            // the value path reads no second partial at this point: only the slope is poisoned
+            evaluate(&poisoned, &fields).expect("the values of the poisoned point are finite");
+            let message = directional(&poisoned, &fields, &change)
+                .expect_err("a non-finite slope must not give a result")
+                .to_string();
+            assert!(
+                message.contains("returned by directional (slope) is not finite"),
+                "{bad}: {message}"
+            );
+            let message = second_change(&poisoned, &fields, &change)
+                .expect_err("a non-finite second change must not give a result")
+                .to_string();
+            assert!(
+                message.contains("returned by second_change is not finite"),
+                "{bad}: {message}"
+            );
         }
     }
 

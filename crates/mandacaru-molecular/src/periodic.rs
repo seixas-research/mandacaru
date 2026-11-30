@@ -37,6 +37,7 @@
 //! and the mean-field band structure at any `k` (exact at the mesh points, a Fourier
 //! interpolation between them).
 pub mod paw;
+pub mod symmetry;
 
 use super::integrals::{MolecularIntegrals, PeriodicElectrostatics};
 use super::invalid;

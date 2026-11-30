@@ -11,6 +11,7 @@ use super::{
     PeriodicSetup, Pins,
 };
 use crate::invalid;
+use crate::space_group::{Magnetism, Tolerances};
 use mandacaru_math::{Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
@@ -62,6 +63,17 @@ pub struct SetupInput {
     pub projector_basis: String,
 }
 
+impl SetupInput {
+    /// Whether the setup lets time reversal halve a mesh: not for a magnetic crystal (any atom with
+    /// a moment) nor for a spinor crystal with two spin channels, whose mesh is whole or reduced
+    /// by its operations alone. The one owner of the rule: the reduction below and the run log's
+    /// `kmesh_symmetry` line (`KMeshReport::time_reversal`) both read it.
+    pub fn halves_mesh_by_time_reversal(&self) -> bool {
+        let magnetic = self.atoms.iter().any(|a| a.moment != 0.);
+        !(magnetic || (self.spinor && self.spin))
+    }
+}
+
 /// Construct a [`PeriodicSetup`] from structured inputs and loaded datasets. Every initial moment
 /// points along `+z` (its sign is the moment's): [`create_setup_directed`] aims them.
 pub fn create_setup(
@@ -75,7 +87,7 @@ pub fn create_setup(
 
 /// [`create_setup`] with the initial moment of atom `a` along the unit vector `directions[a]`
 /// (length `|moment|`): the start of a noncollinear spinor crystal. The magnetic group keeps the
-/// operations that map the moment vectors onto themselves ([`Symmetry::new_magnetic_spinor`]).
+/// operations that map the moment vectors onto themselves ([`Magnetism::Axial`]).
 pub fn create_setup_directed(
     ctx: &Context,
     mut input: SetupInput,
@@ -497,59 +509,35 @@ pub fn create_setup_directed(
     );
     let symmetry = if input.symmetry && (spin_rotation_free || magnetic_spinor) && hybrid_reducible
     {
-        if magnetic_spinor {
-            let geom = Geometry {
-                lattice: input.lattice,
-                fractional: &fractional_atoms,
-                species: &atomic_numbers,
-                labels: &atomic_numbers,
-                grid: shape,
-                symprec: 1e-4,
-                max_l,
-            };
-            let vectors: Vec<[f64; 3]> = moments
-                .iter()
-                .zip(&directions)
-                .map(|(&m, d)| [m * d[0], m * d[1], m * d[2]])
-                .collect();
-            // Measured: with every Pauli component of the moments live, the magnetic group's SCF
-            // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997
-            // (`dev_plan/SOC_PLAN.md`, SOC-12); the cause is not found, so the case is refused.
-            if (0..3).all(|axis| vectors.iter().any(|v| v[axis].abs() > 1e-9)) {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "initial moments with all three components nonzero need symmetry=False: the \
-                     magnetic group of such a start converges to a different state"
-                        .into(),
-                ));
-            }
-            Some(Symmetry::new_magnetic_spinor(&geom, &vectors)?)
-        } else {
-            let mut keys: Vec<(u32, i64)> = Vec::new();
-            let labels: Vec<u32> = atomic_numbers
-                .iter()
-                .zip(&moments)
-                .map(|(&z, &m)| {
-                    let key = (z, (m * 1e4).round() as i64);
-                    match keys.iter().position(|k| *k == key) {
-                        Some(i) => i as u32,
-                        None => {
-                            keys.push(key);
-                            (keys.len() - 1) as u32
-                        }
-                    }
-                })
-                .collect();
-            let geom = Geometry {
-                lattice: input.lattice,
-                fractional: &fractional_atoms,
-                species: &atomic_numbers,
-                labels: &labels,
-                grid: shape,
-                symprec: 1e-4,
-                max_l,
-            };
-            Some(Symmetry::new(&geom)?)
+        let vectors: Vec<[f64; 3]> = moments
+            .iter()
+            .zip(&directions)
+            .map(|(&m, d)| [m * d[0], m * d[1], m * d[2]])
+            .collect();
+        // Measured: with every Pauli component of the moments live, the magnetic group's SCF
+        // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997
+        // (`dev_plan/SOC_PLAN.md`, SOC-12); the cause is not found, so the case is refused.
+        if magnetic_spinor && (0..3).all(|axis| vectors.iter().any(|v| v[axis].abs() > 1e-9)) {
+            return Err(mandacaru_math::Error::Unsupported(
+                "initial moments with all three components nonzero need symmetry=False: the \
+                 magnetic group of such a start converges to a different state"
+                    .into(),
+            ));
         }
+        // One detection: collinear moments keep the operations that map each atom onto an atom of
+        // its species and moment class; a magnetic spinor crystal keeps the magnetic little group
+        // (unitary and anti-unitary operations); a nonmagnetic one keeps the space group.
+        let tolerances = Tolerances::DEFAULT;
+        let magnetism = Magnetism::of(input.spinor, &vectors, &tolerances)?;
+        let geom = Geometry {
+            lattice: input.lattice,
+            fractional: &fractional_atoms,
+            species: &atomic_numbers,
+            grid: shape,
+            tolerances,
+            max_l,
+        };
+        Some(Symmetry::new(ctx, &geom, &magnetism)?)
     } else {
         None
     };
@@ -557,7 +545,7 @@ pub fn create_setup_directed(
     // The k mesh, reduced here when the request names one.
     let mut symmetry = symmetry;
     if let Some((size, gamma)) = input.mesh {
-        let whole = magnetic || (input.spinor && input.spin);
+        let whole = !input.halves_mesh_by_time_reversal();
         let reduced = if let Some(sym) = symmetry.take() {
             let kept = sym.keeping_mesh(size, gamma)?;
             let reduced = kept.mesh(ctx, size, gamma)?;

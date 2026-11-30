@@ -91,6 +91,16 @@ change:
   buffers and estimated scratch; it is not a limit on the process, and the NumPy
   copies returned to Python are outside it.
 - Units inside the boundary are Hartree and Bohr.
+- One binding departs from the two rules above because it implements ASE's protocol:
+  `SymmetryConstraint` (`calc.symmetry_constraint()`), a duck-typed ASE constraint.
+  ASE's protocol is an in-place effect on the `(n, 3)` array it hands to the
+  `adjust_positions`, `adjust_forces` and `adjust_momenta` hooks, so these change the
+  caller's array through NumPy's own `__setitem__` of an owned array
+  (`array[:] = owned`); Rust computes the owned array and never writes caller memory.
+  The hooks (and `adjust_cell`) take positions and cells in Angstrom, converting the
+  lattice and the tolerances to Bohr inside. Its constructor still takes the native
+  geometry in Bohr. It exposes `discarded_force`, the largest per-atom norm of the
+  force part the last `adjust_forces` removed.
 - When a signature in the bindings changes, `_native.pyi` changes with it.
 
 ## One calculation

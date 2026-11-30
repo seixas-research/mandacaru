@@ -21,6 +21,7 @@
 //! snapshot's node permutations) is refused. An old snapshot has no block: its energy is
 //! unaffected, and a force or a stress raises naming the missing block.
 use super::{invalid, point_group, point_group::PointGroup};
+use crate::node_map::NodeMap;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
 use nalgebra::Matrix3;
 use serde_json::Value;
@@ -329,7 +330,7 @@ fn declared_bytes(
 impl Description {
     /// Parses the `setup` block of the snapshot `root` of `m` basis functions and `p` projectors.
     ///
-    /// `lattice` is the cell (columns, Bohr), `permutations` the snapshot's grid-node permutations.
+    /// `lattice` is the cell (columns, Bohr), `permutations` the snapshot's grid-node maps.
     /// Everything the description holds is reserved from `ctx` BEFORE it is allocated, from the
     /// lengths of the arrays the file already carries ([`declared_bytes`]); every angular momentum,
     /// order and atom index is bounded here, before a shell or a shape reads it. Public (and hidden) so
@@ -342,7 +343,7 @@ impl Description {
         p: usize,
         lattice: &Matrix3<f64>,
         shape: [usize; 3],
-        permutations: &[Vec<usize>],
+        permutations: &[NodeMap],
     ) -> Result<Self> {
         let block = &root["setup"];
         let sites = &root["sites"];

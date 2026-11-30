@@ -11,20 +11,32 @@
 //! 291 (1999)). Singlets and triplets of a closed shell are separate spin-adapted solves; an
 //! unrestricted reference runs [`Unrestricted`], whose vector holds both spins' transitions.
 //!
+//! Every root carries the irrep of its excitation in an Abelian subgroup of the molecule's point
+//! group ([`ExcitationSymmetry`]). When the request asks for it ([`Blocking`]; off by default),
+//! each irrep is solved on its own by an operator built from only that irrep's orbital pairs, and
+//! the roots are merged (`blocks`, `restricted`): the same roots as one search over every
+//! transition, with fewer orbital-pair products (the grid Hartree and exchange-correlation passes
+//! per trial vector are not reduced, so the total cost is not measured). A molecule that cannot be
+//! blocked is solved whole, with the reason in the record, unless blocking was required, which
+//! refuses it by name.
+//!
 //! Atomic units throughout: energies in Hartree, dipoles in e Bohr.
 //!
 //! [`math::davidson::lowest`]: mandacaru_math::davidson::lowest
 //! [`math::davidson::lowest_paired`]: mandacaru_math::davidson::lowest_paired
+mod blocks;
 pub mod gradient;
 mod hubbard;
 mod lane;
 mod meta;
 mod properties;
 mod response;
+mod restricted;
 pub mod spinor;
 mod two_body;
 mod unrestricted;
 
+pub use blocks::{ExcitationSymmetry, BLOCK_LEAKAGE, IRREP_PURITY, MIXED};
 pub use gradient::{
     excited_state, followed_excited_state, pick, ExcitedState, Followed, Picked, Track,
 };
@@ -105,6 +117,26 @@ pub struct Request {
     /// The largest residual norm of a root.
     pub tolerance: f64,
     pub max_iterations: usize,
+    /// Whether each irrep of an Abelian subgroup of the point group is solved on its own
+    /// ([`Blocking`]; [`Blocking::Off`] by default: the pair work falls but the whole-grid Hartree
+    /// and exchange-correlation passes per trial vector do not, and the total cost is not
+    /// measured). The labels are read in every case.
+    pub irrep_blocks: Blocking,
+}
+
+/// How a request treats the irreps of the transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocking {
+    /// One search over every transition.
+    Off,
+    /// Solve each irrep on its own, with an operator built from only that irrep's pairs, when the
+    /// molecule allows it (every canonical orbital has a signature, at least two irreps hold
+    /// transitions, the operator has a pair-restricted form and stays in its block); otherwise
+    /// solve every transition at once and say why in the record. The roots are the same.
+    Auto,
+    /// Solve each irrep on its own or refuse by name: a request the orbitals or the operator
+    /// cannot meet is never answered by the whole solve.
+    Required,
 }
 impl Request {
     pub fn new(num_states: usize) -> Self {
@@ -115,6 +147,7 @@ impl Request {
             coupling: Kernel::Adiabatic,
             tolerance: 1e-5,
             max_iterations: 200,
+            irrep_blocks: Blocking::Off,
         }
     }
 }
@@ -186,6 +219,15 @@ pub struct Excitations {
     pub residuals: Vec<f64>,
     pub iterations: usize,
     pub applications: usize,
+    /// The multiply-adds of the orbital-pair contractions the solve made, counted analytically
+    /// (`restricted` documents the unit): the work that blocking by irrep reduces. The Hartree and
+    /// exchange-correlation passes over the grid cost the same per trial vector whatever the
+    /// block and are in `applications`, not here. Zero for a spinor reference, whose operator does
+    /// not count.
+    pub products: u64,
+    /// The irrep of each root in an Abelian subgroup of the point group, and whether the roots
+    /// were solved by irrep ([`ExcitationSymmetry`]).
+    pub symmetry: ExcitationSymmetry,
     /// A spinor reference (a spin-orbit dataset or noncollinear moments): the complex moments,
     /// amplitudes and spinors. Then `transition_dipoles`, `transition_velocities`, `plus` and
     /// `minus` are empty, the one channel holds the spinor counts and energies (its real
@@ -383,6 +425,28 @@ pub(super) trait Operator {
     fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
     fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
     fn spin(&self) -> Spin;
+    /// The real orbital frames the transitions run over, in order (empty for an operator with
+    /// none, a spinor's): what the irreps of the transitions are read from.
+    fn frames(&self) -> Vec<blocks::Frame<'_>> {
+        Vec::new()
+    }
+    /// The multiply-adds of the orbital-pair contractions applied so far (`restricted`); zero for
+    /// an operator that counts none.
+    fn products(&self) -> u64 {
+        0
+    }
+}
+
+/// An operator that can be restricted to a subset of its transitions without forming a vector of
+/// the full dimension: the operator of one irrep's block.
+pub(super) trait Restrict: Operator {
+    type On<'s>: Operator
+    where
+        Self: 's;
+    /// The operator over the transitions `members` (ascending indices of the full vector), acting
+    /// on vectors of `members.len()` rows. A term with no pair-restricted form is refused by name
+    /// ([`mandacaru_math::Error::Unsupported`]).
+    fn restrict<'s>(&'s self, members: &[usize]) -> Result<Self::On<'s>>;
 }
 
 struct Tda<'r, O>(&'r O);
@@ -421,6 +485,8 @@ struct Solved {
     residuals: Vec<f64>,
     iterations: usize,
     applications: usize,
+    /// The operator's orbital-pair products over the solve (set by `blocks::roots_by_irrep`).
+    products: u64,
 }
 
 fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<Solved> {
@@ -458,6 +524,7 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
                 residuals: roots.residuals,
                 iterations: roots.iterations,
                 applications: roots.applications,
+                products: 0,
             })
         }
         Approximation::Casida => {
@@ -482,6 +549,7 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
                 residuals: roots.residuals,
                 iterations: roots.iterations,
                 applications: roots.applications,
+                products: 0,
             })
         }
     }
@@ -503,16 +571,22 @@ fn remedy(spin: Spin) -> &'static str {
     }
 }
 
-/// The lowest roots of `operator` for `request`, completed to whole multiplets: the solve and
-/// the number of roots kept.
-fn roots<O: Operator>(operator: &O, request: &Request) -> Result<(Solved, usize)> {
-    let n = operator.dimension();
+/// The request names no more roots than the operator has transitions.
+fn check_count(n: usize, request: &Request) -> Result<()> {
     if request.num_states > n {
         return Err(invalid(format!(
             "num_states={} exceeds the {n} occupied-to-empty transitions of this basis",
             request.num_states
         )));
     }
+    Ok(())
+}
+
+/// The lowest roots of `operator` for `request`, completed to whole multiplets: the solve and
+/// the number of roots kept.
+fn roots<O: Operator>(operator: &O, request: &Request) -> Result<(Solved, usize)> {
+    let n = operator.dimension();
+    check_count(n, request)?;
     let mut extra = 3;
     loop {
         let roots = (request.num_states + extra).min(n);
@@ -549,6 +623,13 @@ pub fn excitations(
     }
     integrals.context.run(|| {
         if reference.method == SpinRep::Spinor {
+            if request.irrep_blocks == Blocking::Required {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "irrep blocking was requested but a spinor reference has no irreps to block \
+                     by (it needs the double group, which is not available)"
+                        .into(),
+                ));
+            }
             return spinor::spinor_excitations(integrals, reference, request);
         }
         if reference.method == SpinRep::Unrestricted {
@@ -560,14 +641,16 @@ pub fn excitations(
                 ));
             }
             let operator = Unrestricted::new(integrals, reference, request.coupling)?;
-            let (solved, count) = roots(&operator, request)?;
+            let (solved, count, symmetry) = blocks::roots_by_irrep(integrals, &operator, request)?;
             return properties::assemble_unrestricted(
-                integrals, reference, &operator, request, solved, count,
+                integrals, reference, &operator, request, solved, count, symmetry,
             );
         }
         let spin = request.spin.unwrap_or(Spin::Singlet);
         let response = Response::new(integrals, reference, spin, request.coupling)?;
-        let (solved, count) = roots(&response, request)?;
-        properties::assemble(integrals, reference, &response, request, solved, count)
+        let (solved, count, symmetry) = blocks::roots_by_irrep(integrals, &response, request)?;
+        properties::assemble(
+            integrals, reference, &response, request, solved, count, symmetry,
+        )
     })
 }

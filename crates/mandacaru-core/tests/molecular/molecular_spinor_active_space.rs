@@ -53,7 +53,6 @@ fn an_active_space_that_cuts_a_degenerate_group_of_spinors_is_refused_by_name() 
         for key in [
             r#"{"method":"mp2"}"#,
             r#"{"threshold":0.001}"#,
-            r#"{"symmetry":true}"#,
             r#"{"correlating_pairs":true}"#,
         ] {
             match state.active_model(&base, key) {

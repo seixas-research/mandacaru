@@ -1,5 +1,5 @@
-//! Fermionic, spin-orbit, qubit-excitation and coupled-exchange ADAPT pools, plus optional
-//! Bloch crystal-momentum symmetry filtering.
+//! Fermionic, singlet-adapted, spin-orbit, qubit-excitation and coupled-exchange ADAPT pools,
+//! plus optional Bloch crystal-momentum symmetry filtering.
 use super::algebra::{excitation_pool_filtered, Generator, Term};
 use super::{Encoding, Operator, C64};
 use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry};
@@ -122,30 +122,257 @@ fn spin_orbit_pair(
     Ok([real, imaginary])
 }
 
-/// Every pool `build` accepts and what it generates, in one table.
-const KINDS: [(&str, &str); 7] = [
-    ("fermionic", "fermionic excitations"),
-    ("spin-orbit", "spin-orbit excitations of the reference"),
-    (
-        "spin-orbit-generalized",
-        "spin-orbit generalized excitations",
-    ),
-    ("qubit", "individual Pauli strings"),
-    ("qeb", "qubit excitations"),
-    ("ceo", "coupled exchange operators"),
-    (
-        "ceo-ovp",
-        "coupled exchange operators, one parameter per growth step",
-    ),
+/// The spin-summed excitation `E = a†_{to,alpha} a_{from,alpha} + a†_{to,beta} a_{from,beta}` of
+/// spatial orbitals: a rank-zero spin tensor, so it commutes with S^2 and Sz.
+fn spin_summed_excitation(
+    ctx: &Context,
+    encoding: &Encoding,
+    from: usize,
+    to: usize,
+) -> Result<Operator> {
+    let m = encoding.modes / 2;
+    let alpha = encoding.monomial(ctx, &[(to, true), (from, false)])?;
+    let beta = encoding.monomial(ctx, &[(to + m, true), (from + m, false)])?;
+    alpha.add(ctx, &beta, C64::new(1., 0.))
+}
+
+/// `value - value†`, the anti-Hermitian generator of an excitation.
+fn antihermitian_part(ctx: &Context, value: &Operator) -> Result<Operator> {
+    value.add(ctx, &value.dagger(ctx)?, C64::new(-1., 0.))
+}
+
+/// The singlet-adapted excitations of a closed-shell reference: every generator is built from
+/// spin-summed excitations `E_ai` of the occupied spatial orbital `i` into the empty one `a`, so
+/// the alpha and beta partners share one parameter and the generator commutes with S^2 and Sz.
+///
+/// - Singles: `E_ai - E_ai†`, labeled `SS(i->a)`.
+/// - Doubles: one generator for each unordered pair of singles, `E_ai E_bj - h.c.`, labeled
+///   `SD(i,j->a,b)` (the first list pairs with the second in order, `i->a` and `j->b`). A set of
+///   four orbitals with two distinct occupied and two distinct empty ones therefore gives the two
+///   independent singlet couplings, `SD(i,j->a,b)` and `SD(i,j->b,a)`. The count is `N (N + 1) / 2`
+///   for `N` singles, the dimension of the singlet doubles.
+///
+/// A label carries the one spatial excitation that the generator is made of, so its character
+/// under an Abelian group (momentum, point group) is that of the whole generator, and `keep`
+/// receives spatial indices.
+fn singlet_excitation_pool(
+    ctx: &Context,
+    encoding: &Encoding,
+    singles: bool,
+    keep: impl Fn(&[usize], &[usize]) -> bool,
+) -> Result<Vec<Generator>> {
+    let m = encoding.modes / 2;
+    let [alpha, beta] = encoding.particles;
+    if alpha != beta {
+        return Err(Error::Unsupported(format!(
+            "the singlet pool needs a closed-shell reference (equal alpha and beta electrons, \
+             got {alpha} and {beta}): its generators keep the spin of a singlet, which an \
+             open-shell reference does not have; use pool='fermionic' or 'qeb'"
+        )));
+    }
+    let mut excitations = Vec::new();
+    for i in 0..alpha {
+        for a in alpha..m {
+            excitations.push((i, a, spin_summed_excitation(ctx, encoding, i, a)?));
+        }
+    }
+    let mut pool = Vec::new();
+    if singles {
+        for (i, a, excitation) in &excitations {
+            if keep(&[*i], &[*a]) {
+                pool.push(Generator {
+                    label: format!("SS({i}->{a})"),
+                    operator: antihermitian_part(ctx, excitation)?,
+                });
+            }
+        }
+    }
+    for (first, (i, a, left)) in excitations.iter().enumerate() {
+        for (j, b, right) in &excitations[first..] {
+            if keep(&[*i, *j], &[*a, *b]) {
+                pool.push(Generator {
+                    label: format!("SD({i},{j}->{a},{b})"),
+                    operator: antihermitian_part(ctx, &left.compose(ctx, right)?)?,
+                });
+            }
+        }
+    }
+    Ok(pool)
+}
+
+/// One pool `build` accepts: its name, what it generates, and the bibliography keys of the papers
+/// that define it (`"ceo"` couples the qubit excitations of Yordanov2021, so it cites both).
+struct PoolEntry {
+    name: &'static str,
+    kind: &'static str,
+    citations: &'static [&'static str],
+    /// Whether every generator is a product of Pauli rotations, which a circuit can run (`false`:
+    /// some generator has Pauli terms that do not commute, so only the state vector exponentiates it).
+    circuits: bool,
+    /// Whether the pool can reach a level above the lowest state of its sector, as a subspace
+    /// method (references of every spin pattern) or deflation does (`false`: every state of the
+    /// ansatz has the spin of the reference, so a level of another spin would be skipped).
+    excited: bool,
+    /// Whether the generators are the spin-orbit excitations of the reference or of every spinor
+    /// pair and quadruple (`"spin-orbit"`, `"spin-orbit-generalized"`): they change the alpha/beta
+    /// parity, so they need an untapered register and belong to a spinor model.
+    spin_orbit: bool,
+    /// Whether every generator keeps the particle number (`false`: the individual Pauli strings
+    /// of the qubit pool change it, so a number-sector basis cannot hold them).
+    conserves_number: bool,
+}
+
+/// What the table says about a pool, for a caller that decides by capability and never by the
+/// pool's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// A circuit can run every generator ([`runs_on_circuits`]).
+    pub circuits: bool,
+    /// The pool reaches excited levels ([`reaches_excited_levels`]).
+    pub excited: bool,
+    /// The pool is a spin-orbit pool ([`is_spin_orbit`]).
+    pub spin_orbit: bool,
+    /// Every generator keeps the particle number ([`conserves_number`]).
+    pub conserves_number: bool,
+}
+
+/// Every pool `build` accepts, in one table: the owner of its description for a run log and of the
+/// papers a run that used it cites.
+const POOLS: [PoolEntry; 8] = [
+    PoolEntry {
+        name: "fermionic",
+        spin_orbit: false,
+        conserves_number: true,
+        kind: "fermionic excitations",
+        citations: &["Grimsley2019"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "singlet",
+        spin_orbit: false,
+        conserves_number: true,
+        kind: "singlet-adapted excitations, one parameter for both spins",
+        citations: &["Grimsley2019", "Lee2019"],
+        circuits: false,
+        excited: false,
+    },
+    PoolEntry {
+        name: "spin-orbit",
+        spin_orbit: true,
+        conserves_number: true,
+        kind: "spin-orbit excitations of the reference",
+        citations: &["Grimsley2019"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "spin-orbit-generalized",
+        spin_orbit: true,
+        conserves_number: true,
+        kind: "spin-orbit generalized excitations",
+        citations: &["Grimsley2019", "Yordanov2021"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "qubit",
+        spin_orbit: false,
+        conserves_number: false,
+        kind: "individual Pauli strings",
+        citations: &["Tang2021"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "qeb",
+        spin_orbit: false,
+        conserves_number: true,
+        kind: "qubit excitations",
+        citations: &["Yordanov2021"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "ceo",
+        spin_orbit: false,
+        conserves_number: true,
+        kind: "coupled exchange operators",
+        citations: &["Yordanov2021", "Ramoa2025"],
+        circuits: true,
+        excited: true,
+    },
+    PoolEntry {
+        name: "ceo-ovp",
+        spin_orbit: false,
+        conserves_number: true,
+        kind: "coupled exchange operators, one parameter per growth step",
+        citations: &["Yordanov2021", "Ramoa2025"],
+        circuits: true,
+        excited: true,
+    },
 ];
+
+/// The name of every pool `build` accepts: the one list the request layer validates `pool=`
+/// against.
+pub fn names() -> Vec<&'static str> {
+    POOLS.iter().map(|pool| pool.name).collect()
+}
+
+/// Whether a circuit can run every generator of the pool called `name` (a product of Pauli
+/// rotations); `false` for a pool only the state vector exponentiates. Raises for an unknown name.
+pub fn runs_on_circuits(name: &str) -> Result<bool> {
+    entry(name).map(|pool| pool.circuits)
+}
+
+/// Whether the pool called `name` can reach the excited levels a subspace method or deflation
+/// looks for; `false` for a pool whose ansatz keeps the spin of its reference. Raises for an
+/// unknown name.
+pub fn reaches_excited_levels(name: &str) -> Result<bool> {
+    entry(name).map(|pool| pool.excited)
+}
+
+/// Why no circuit can run the pool called `name`, or `None` when one can (or when the name is
+/// unknown, which `build` and the request layer raise): the one sentence a refusal before a job and
+/// a profile that is skipped both say.
+pub fn circuit_refusal(name: &str) -> Option<String> {
+    match runs_on_circuits(name) {
+        Ok(false) => Some(format!(
+            "pool={name:?} runs on the state vector only: some of its generators have Pauli terms \
+             that do not commute, so a circuit cannot apply them as one rotation each"
+        )),
+        _ => None,
+    }
+}
+
+/// What the table says about the pool called `name`, every flag at once. Raises for an unknown
+/// name.
+pub fn capabilities(name: &str) -> Result<Capabilities> {
+    entry(name).map(|pool| Capabilities {
+        circuits: pool.circuits,
+        excited: pool.excited,
+        spin_orbit: pool.spin_orbit,
+        conserves_number: pool.conserves_number,
+    })
+}
+
+fn entry(name: &str) -> Result<&'static PoolEntry> {
+    POOLS
+        .iter()
+        .find(|pool| pool.name == name)
+        .ok_or_else(|| Error::Invalid("unknown ADAPT operator pool".into()))
+}
+
 /// What the pool called `name` generates, for a run log. Raises for a name
 /// `build` does not accept, so a log never describes a pool that was not built.
 pub fn kind(name: &str) -> Result<&'static str> {
-    KINDS
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map(|(_, label)| *label)
-        .ok_or_else(|| Error::Invalid("unknown ADAPT operator pool".into()))
+    entry(name).map(|pool| pool.kind)
+}
+
+/// The bibliography keys of the papers that define the pool called `name`. Raises for a name
+/// `build` does not accept.
+pub fn citations(name: &str) -> Result<&'static [&'static str]> {
+    entry(name).map(|pool| pool.citations)
 }
 
 /// The refusal of a pool that is register-based by construction, which only an untapered register
@@ -153,22 +380,35 @@ pub fn kind(name: &str) -> Result<&'static str> {
 /// both raise it.
 pub fn untapered_register(name: &str) -> Error {
     Error::Invalid(
-        match name {
-            "spin-orbit" | "spin-orbit-generalized" => "the spin-orbit pool changes alpha/beta parity and requires an untapered register",
-            _ => "the individual Pauli pool uses an untapered register; use qeb for a particle-conserving tapered pool",
+        if is_spin_orbit(name) {
+            "the spin-orbit pool changes alpha/beta parity and requires an untapered register"
+        } else {
+            "the individual Pauli pool uses an untapered register; use qeb for a particle-conserving tapered pool"
         }
         .into(),
     )
 }
-/// Whether the pool called `name` is register-based and so needs an untapered register.
+/// Whether the pool called `name` is register-based and so needs an untapered register: the
+/// spin-orbit pools (they change the alpha/beta parity) and the pool whose generators change the
+/// particle number. An unknown name needs one (fail closed).
 pub fn needs_untapered_register(name: &str) -> bool {
-    matches!(name, "spin-orbit" | "spin-orbit-generalized" | "qubit")
+    match entry(name) {
+        Ok(pool) => pool.spin_orbit || !pool.conserves_number,
+        Err(_) => true,
+    }
 }
 /// The spin-orbit pools: the excitations of the reference (`"spin-orbit"`, the fixed ansatz of a
 /// VQE) or, generalized, of every spinor pair and quadruple (`"spin-orbit-generalized"`, the pool
-/// a growing ansatz screens, as the coupled-exchange pool of a collinear model).
+/// a growing ansatz screens, as the coupled-exchange pool of a collinear model). Read from the
+/// table; an unknown name is not one.
 pub fn is_spin_orbit(name: &str) -> bool {
-    matches!(name, "spin-orbit" | "spin-orbit-generalized")
+    entry(name).is_ok_and(|pool| pool.spin_orbit)
+}
+/// Whether every generator of the pool called `name` keeps the particle number, so that a basis
+/// of the number sector can hold them. Read from the table; an unknown name does not (fail
+/// closed).
+pub fn conserves_number(name: &str) -> bool {
+    entry(name).is_ok_and(|pool| pool.conserves_number)
 }
 
 pub fn build(ctx: &Context, encoding: &Encoding, name: &str, singles: bool) -> Result<Pool> {
@@ -232,6 +472,13 @@ pub fn build_with_crystal_symmetry(
         "fermionic" => {
             for generator in
                 excitation_pool_filtered(ctx, encoding, singles, |a, c| conserves(a, c))?
+            {
+                append(generator, true, vec![]);
+            }
+        }
+        "singlet" => {
+            for generator in
+                singlet_excitation_pool(ctx, encoding, singles, |a, c| conserves(a, c))?
             {
                 append(generator, true, vec![]);
             }

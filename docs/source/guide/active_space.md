@@ -29,8 +29,63 @@ that deletes one is refused, because it would take its electrons with it.
 | `"orbitals"` | how many orbitals reach the register, by count, by `{"occupied": n, "virtual": m}`, or by an explicit list of indices |
 | `"threshold"` | keep the virtual natural orbitals whose occupation is at least this value; `True` means `1e-3` |
 | `"frozen"` | the frozen core: `"auto"`, a list of orbital indices, or a count |
-| `"symmetry"` | keep degenerate orbital sets whole (closed shell only) |
+| `"symmetry"` | keep degenerate orbital sets whole (closed shell only); `adapt-vqe` also drops the pool operators the point group forbids ([below](#active-space-pool-pruning)). On a spin-orbit reference it selects nothing and labels the spinors by the double group ([below](#spinor-active-space-symmetry)) |
 | `"correlating_pairs"` | `True` keeps the correlating partner of every active doubly occupied orbital active (not with `"symmetry"`) |
+
+`"symmetry"` finds the sets from the operations of the molecule's point group at a
+tolerance of 0.02 bohr, not the 1e-4 bohr of the `point_group` line of the run log. A
+geometry relaxed only to the accuracy of its forces keeps its degenerate multiplets whole
+(an ammonia with one hydrogen 1.3e-3 Angstrom out of place is `Cs` by the label and `C3v`
+here, and its `e` pair stays one set). The run log's `orbital_symmetry_group` line names
+the group that was used ([the run log](#run-log-symmetry)). A linear molecule's
+continuous group is sampled by `2 (2 l + 1)` operations (`C*v`) or `4 (2 l + 1)` (`D*h`),
+`l` being the largest angular momentum of the basis, so a shell up to that `l` is mixed
+by the sample.
+
+With `"symmetry"` on, the run log also reports which irrep each active orbital carries,
+in an `orbital_irreps` line of the `[ACTIVE SPACE]` block ([the run log](#run-log-orbital-irreps)).
+The irreps are those of the best Abelian subgroup of the molecule's point group (one of
+`D2h`, `C2v`, `D2`, `C2h`, `Cs`, `Ci`, `C2` or `C1`), because a
+degenerate multiplet is not an eigenvector of a non-Abelian group's elements; an orbital
+that is not an eigenvector of the subgroup's generators prints as `<d>-fold (...)` with
+its multiplet's dimension and characters instead of an irrep, and a molecule whose
+operations are not a group at 0.02 bohr prints `unavailable (...)`. The selection runs
+first and does not read the labels; the pool pruning below does. Only the active
+orbitals are counted in the line.
+
+(active-space-pool-pruning)=
+**The point group prunes the pool.** With `"symmetry"` on, a ground-state `adapt-vqe`
+run drops every operator of its pool whose irrep product is not totally symmetric. Such
+an operator has an exactly zero gradient at a determinant, so the run keeps its path and
+its energy and measures fewer gradients. On an aligned `HAO` water on a 0.20 Angstrom
+grid (frozen oxygen 1s, six active orbitals, fermionic pool with singles) the pool goes
+from 92 operators to 30, 62 of them dropped by the point-group generators C2 and sigma_xz;
+the largest gradient of a dropped operator at the reference is 0.0, the largest kept one is
+0.2075, and one ADAPT step picks the same operator at -39.824360489843 Ha on
+both pools. `pool_size` in the run log counts the pruned pool, and
+`[OPTIMIZATION SETUP]` gains a `pool_point_group` line with the count and the generators
+([the run log](#run-log-pool-point-group)). There is no option for it: `"symmetry"` is
+the request. The `singlet` pool is pruned the same way: a label such as
+`SD(i,j->a,b)` lists the spatial orbitals of one excitation, so its irrep product is read
+whole.
+
+- **Kept whole, with the reason on the `pool_point_group` line.** A method that looks
+  for more than the lowest state keeps the whole pool, because a pruned pool stays in
+  the reference's irrep and would report another state in place of a lower one: `vqe`
+  (whose `energy_levels()` deflates the problem the run built) and the four `subspace-*`
+  methods. So do `vasqa` and `valsqa`, the learned-proposal methods: their trained model
+  reads the whole pool, so a pruned pool would hand it inputs it was not built on.
+- **Nothing is pruned, and the line says why,** when any active orbital has no irrep
+  (an arbitrary rotation inside a degenerate multiplet), when the irreps are
+  unavailable, when no generator of the group separates the orbitals, or when the
+  integrals break a generator. The pruning is never partial.
+- **A spin-orbit (spinor) molecule** is pruned by its double group, under the limits
+  of [the spinor section](#spinor-active-space-symmetry): an odd electron count, or any
+  spinor without a label, prunes nothing, and the line says why.
+- **Unchanged:** a crystal, whose pool is pruned by its crystal momentum and point symmetry
+  as before.
+- **`"symmetry": False`** selects the orbitals without the point group and reaches
+  every irrep.
 
 Three more keys belong to `"method": "dlpno-mp2"` alone; with another method each
 raises `ValueError` ("applies to the dlpno-mp2 method only"):
@@ -252,6 +307,7 @@ model.frozen_indices              # the frozen core
 model.mp2_correlation_energy      # untruncated, Hartree (None for "energy")
 model.selection_occupations       # the spectrum the cut was made on
 model.orbital_rotation            # the rotation applied to the canonical orbitals
+model.orbital_irreps              # the point-group irreps of the source orbitals (None without "symmetry")
 ```
 
 The correlation energy is the untruncated one on purpose: it is what the
@@ -262,6 +318,14 @@ a few meV below an untruncated one, when the solver's own residual on the
 larger space exceeds the truncation error. Compare truncations by exact
 diagonalization, or with a tolerance tight enough that the solver is not the
 largest error.
+
+The two-electron tensor of a real-orbital model is stored packed by its permutation
+symmetry, about `n^4 / 8` real numbers instead of `n^4` (4 orbitals take 440 bytes
+against 4096); complex Bloch orbitals and spinor models keep the dense tensor. The
+`two_body` array of the model is still the dense `(n, n, n, n)` array, expanded on
+demand, and the Pauli coefficients move only at the transform's round-off (1e-17 Ha);
+this is the stored size of the tensor, not a lower peak memory of the run
+([the scalability guide](scalability.md)).
 
 Densities, cube files and natural orbitals work with a truncated space: frozen
 occupied orbitals are included, deleted virtual ones are not, and the electron
@@ -289,17 +353,21 @@ Mandacaru(method="adapt-vqe",
 ```
 
 Only `method="energy"` selection exists for a spinor reference. The `mp2` and
-`dlpno-mp2` ranking, `threshold`, `symmetry` and `correlating_pairs` raise
-`NotImplementedError` naming the option. The double-factorized two-body
+`dlpno-mp2` ranking, `threshold` and `correlating_pairs` raise
+`NotImplementedError` naming the option; `symmetry` is accepted and selects nothing
+([below](#spinor-active-space-symmetry)). The double-factorized two-body
 representation (`two_body`) is available: the leaves of the Cholesky factors are
 projected on the complex spinors (each a complex Hermitian matrix), diagonalized,
 and truncated as for a spin-free model, with the eigenvalues of a Kramers doublet
 dropped together; the frozen core is folded in from the whole leaves. Its energy
 equals the dense model's at a truncation of 0 (to the 1e-12 Hartree cutoff of the
 Pauli coefficients, a few 1e-12 Ha on 16 spinors) and stays inside its error bound,
-`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it raises
-`NotImplementedError`, and `measurement_scheme="double-factorized"` on a spinor model
-raises `ValueError` ("needs a spin-free model"); the memory of the representation is in
+`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it is the dense force at a
+truncation of 0 and raises `NotImplementedError` at a truncation above 0 (the derivative
+of the dropped leaf pairs is not implemented). `measurement_scheme="double-factorized"`
+on a spinor model measures with complex Givens networks when the two-body representation
+is dense, and raises `NotImplementedError` on a double-factorized spinor model (it needs
+the dense representation); the memory of the representation is in
 [the scalability guide](scalability.md).
 A partition that cuts an exactly degenerate group of spinors (levels within
 1e-8 Ha, more than one pair) raises `NotImplementedError` naming the group:
@@ -311,3 +379,66 @@ eigenvalue first (its phase fixed by a fixed vector of the orthonormal basis) an
 its time reversal second, whatever the eigensolver returned. A truncated ansatz on a
 pair is then a function of the geometry. A pair that the axis does not resolve
 (no spin along it) stays as the SCF returned it.
+
+(spinor-active-space-symmetry)=
+### The double group labels the spinors
+
+`"symmetry": True` on a spinor reference labels each active spinor with a character of the
+molecule's double group, and `adapt-vqe` prunes its pool by those labels as it does for a
+spin-free molecule ([the pool pruning](#active-space-pool-pruning)). It selects nothing: the
+pairs are still chosen by orbital energy. The labels are read in a rotated frame: each
+exactly degenerate cluster of spinors (occupied and empty apart) is turned into eigenvectors
+of the subgroup's generators, which leaves the reference determinant and every exact energy
+unchanged. Without the key the frame is the reference's own.
+
+Only an Abelian subgroup of the double group labels spinors:
+
+- **Which subgroups.** One half turn or one mirror, with the inversion when the molecule has
+  it: `C2`, `Cs`, `Ci` or `C2h`. The lifts of two perpendicular half turns or mirrors
+  anticommute, so in `C2v`, `D2` and `D2h` the spinor irreps are two-dimensional and give no
+  one-dimensional label; the subgroup takes the first half turn (else mirror) of the point
+  group in the canonical order, which for a linear molecule is the bond axis. A molecule with
+  none of the three (`C1`) has no labels.
+- **Characters.** A spinor carries `+i` or `-i` under a lifted half turn or mirror, `+1` or
+  `-1` under the inversion, and `exp(+i pi/4)` or `exp(-i pi/4)` under a quarter turn
+  (the fourfold axis of a crystal). The two spinors of a Kramers pair carry opposite
+  characters. Only the unitary subgroup is used: time reversal is not a pruning symmetry.
+- **The names.** `1E1/2` and `2E1/2` (with `g` or `u` appended when the subgroup holds the
+  inversion; `E1/2g` and `E1/2u` for `Ci`), and the subgroup reads `C2 double group`, `Cs
+  double group`, and so on ([the run log](#run-log-orbital-irreps)).
+
+On HBr (`pbe-fr`, six active spinors) the six spinors split into three of `1E1/2` and
+three of `2E1/2`, and the pool prunes as follows. Every dropped operator has a zero
+gradient at the reference, and the energy is unchanged.
+
+| pool | operators built | operators kept |
+|---|---|---|
+| `spin-orbit` | 28 | 16 |
+| `spin-orbit-generalized` (the `adapt-vqe` default) | 120 | 66 |
+
+The pruning is all or nothing, as for a spin-free molecule, and only `adapt-vqe` prunes
+(`vqe`, the `subspace-*` methods, `vasqa` and `valsqa` keep the whole pool and say why). An
+odd electron count prunes nothing: the half-filled Kramers pair is a cluster of an occupied
+and an empty spinor, which is not turned, so its spinors have no label. So does any other
+unlabeled spinor, and the `pool_point_group` line gives the reason.
+
+A spinor crystal takes the same key at one k-point only. With `crystal_orbitals="k-space"`
+the labels need a 1 x 1 x 1 mesh and the dense two-body representation; a larger mesh (a
+degenerate cluster of several momenta, turned into eigenvectors of the point group, would
+mix their labels) and a double-factorized spinor model raise `NotImplementedError` naming
+the reason. On an HCl crystal at Gamma (generators C2 and C4) the `spin-orbit` pool goes
+from 88 to 32 operators and the `spin-orbit-generalized` pool from 1350 to 340.
+
+What a model with labels does not offer:
+
+- **No analytic force.** Its spinors sit in a frame that is not the reference's, and the
+  spinor force pairs the two, so `get_forces()` of a `vqe` or `adapt-vqe` run built with
+  `"symmetry": True` raises `NotImplementedError`. Build the model without `symmetry` for
+  forces ([the spinor force](#forces-variational-spinor)).
+- **No density in the reference's orbitals.** The density of a state of such a model, lifted
+  in the reference's orbitals, raises `NotImplementedError` for the same reason (so does the
+  labeled Bloch model of a spinor crystal).
+- **No irrep blocking of excited states.** The roots of a spinor reference carry no labels
+  yet ([the irreps of the roots](#excited-states-irreps)).
+- **Double-factorized spinor models** are not labeled (a molecule skips the labels and keeps
+  its whole pool, naming the cause).

@@ -273,8 +273,8 @@ fn open_shell_mp2_is_second_order_perturbation_theory_in_its_partition() {
         let m = model.m;
         let mp2 = correlation::open_shell_natural_orbitals(&integrals, &state.model_orbitals, 2, 1)
             .unwrap();
-        let (e2, gamma) =
-            rayleigh_schroedinger(m, model.one.as_slice(), model.two.as_slice(), [2, 1]);
+        let two = model.dense_two(&ctx, "the reference energy").unwrap();
+        let (e2, gamma) = rayleigh_schroedinger(m, model.one.as_slice(), &two, [2, 1]);
         eprintln!(
             "m {m}: E2 {:.12} (reference {e2:.12})",
             mp2.correlation_energy
@@ -324,11 +324,12 @@ fn a_closed_shell_reference_gives_the_closed_shell_mp2() {
             .mean_field("rhf", [1, 1], &ScfOptions::default())
             .unwrap();
         let model = state.model(&integrals).unwrap();
+        let two = model.dense_two(&ctx, "the closed-shell reference").unwrap();
         let closed = correlation::natural_orbitals(
             &ctx,
             model.m,
             model.one.as_slice(),
-            model.two.as_slice(),
+            &two,
             1,
             model.exchange_madelung,
         )

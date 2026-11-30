@@ -59,14 +59,16 @@ class Mandacaru(ASEProperties, Calculator):
         optimizer=None, mapping=None, active_space=None,
         load_hamiltonian=None, save_hamiltonian=None, native_model=None,
         checkpoint=None, checkpoint_every=None, resume=None,
-        transfer=False, transfer_threshold=0.9, transfer_steps=None, update_between_geometries=False,
+        transfer=False, transfer_threshold=0.9, transfer_steps=None, transfer_temperature=None,
+        transfer_from=None, update_between_geometries=False,
         pool=None, ansatz="uccsd", trotter=False, include_singles=True, sector=None, sparse=False, taper=False,
         convergence=None, max_iterations=50, quenching=True, tetris=False, prune=False,
         weights=None, num_states=2, atomic_units=False, trace=False, txt=None, gradient="analytic", profile=None,
         execute_circuits=None, backend_provider=None, device="AER_simulator", shots=0,
         backend_options=None, measurement_budget=None, measurement_scheme="qwc",
         max_steps=None, min_length=0, max_length=20, move_weights=None, temperature=None, length_penalty=0.0,
-        warm_start=True, replace_start="zero", screen_insertions=0, proposal_temperature=0.1,
+        warm_start=True, replace_start="zero", screen_insertions=0,
+        proposal_temperature=0.1, position_temperature=0.5,
         proposal="gradient", proposal_model=None, record=None, seed=None, replicas=1, replica_spacing=2.0,
         early_reject=False, screen_hamiltonian_terms=None, strip_zero_operators=False, carry_hessian=False,
         kinetic="spectral", two_body=None, paw_dataset=None, project_translation="auto",
@@ -87,6 +89,10 @@ class Mandacaru(ASEProperties, Calculator):
         xc_norm, vdw_norm = _native.Session.parse_method(xc, vdw)
         self._init_resources_and_basis(opts, xc_norm, vdw_norm)
         self._init_solver_and_periodic(opts)
+        if opts["transfer_from"] is not None:
+            from .integrations.transfer import adopt
+
+            adopt(self, opts["transfer_from"])
 
     def _init_controls(self, opts):
         from .backends.providers import normalize_provider
@@ -98,6 +104,7 @@ class Mandacaru(ASEProperties, Calculator):
         configure_transfer(
             self, transfer=opts["transfer"], transfer_threshold=opts["transfer_threshold"],
             transfer_steps=opts["transfer_steps"], update_between_geometries=opts["update_between_geometries"], resume=opts["resume"],
+            transfer_from=opts["transfer_from"],
         )
         self._pool, self._hva = self._session.ansatz(
             opts["mapping"], opts["pool"], opts["ansatz"], opts["sector"], opts["project_translation"],
@@ -174,18 +181,15 @@ class Mandacaru(ASEProperties, Calculator):
         self._trotter = opts["trotter"] or self._hva is not None or self._execute_circuits or self._capabilities.solver == "search"
         self._include_singles = opts["include_singles"]
         self._taper = tapering.validate(
-            opts["taper"], sector=opts["sector"], hva=self._hva is not None,
-            transfer=self._transfer, save_hamiltonian=opts["save_hamiltonian"],
+            opts["taper"], transfer=self._transfer, save_hamiltonian=opts["save_hamiltonian"],
         )
         self._measurement_scheme = scheme_options.validate(
             opts["measurement_scheme"], execute_circuits=self._execute_circuits,
             hamiltonian=opts["hamiltonian"], load_hamiltonian=opts["load_hamiltonian"],
             mapping=opts["mapping"], taper=self._taper, hva=self._hva is not None,
         )
-        self._sector = (
-            (self._pool not in ("qubit", "spin-orbit", "spin-orbit-generalized") and self._hva is None and not self._taper)
-            if opts["sector"] is None else opts["sector"]
-        )
+        self._sector, self._symmetry_sector = self._session.resolve_sector(
+            opts["sector"], self._pool, self._hva is not None, float(self._shots), bool(self._transfer), None)
         self._sparse, self._max_growth = opts["sparse"], opts["max_iterations"]
         self._weights = _native.Session.state_weights(opts["num_states"], opts["weights"])
         self._convergence = dict({"gradient": 1e-3, "energy": 1e-3} if opts["convergence"] is None else opts["convergence"])
@@ -199,11 +203,13 @@ class Mandacaru(ASEProperties, Calculator):
                 min_length=opts["min_length"], max_length=opts["max_length"], move_weights=opts["move_weights"],
                 temperature=opts["temperature"], length_penalty=opts["length_penalty"], warm_start=opts["warm_start"],
                 replace_start=opts["replace_start"], screen_insertions=opts["screen_insertions"],
-                proposal_temperature=opts["proposal_temperature"], proposal=opts["proposal"], record=opts["record"],
+                proposal_temperature=opts["proposal_temperature"], position_temperature=opts["position_temperature"],
+                proposal=opts["proposal"], record=opts["record"],
                 seed=opts["seed"], proposal_model=opts["proposal_model"], replicas=opts["replicas"],
                 replica_spacing=opts["replica_spacing"], early_reject=opts["early_reject"],
                 screen_hamiltonian_terms=opts["screen_hamiltonian_terms"],
                 strip_zero_operators=opts["strip_zero_operators"], carry_hessian=opts["carry_hessian"],
+                transfer_temperature=opts["transfer_temperature"],
             )
         elif opts["max_steps"] is not None or opts["record"] is not None or opts["screen_insertions"] or opts["proposal_model"] is not None:
             raise ValueError("architecture-search controls require vasqa, valsqa, subspace-vasqa or subspace-valsqa")
@@ -280,7 +286,7 @@ class Mandacaru(ASEProperties, Calculator):
     @property
     def basis(self): return copy.deepcopy(self._basis)
     @property
-    def implemented_properties(self): return self._session.implemented_properties(self._taper, self._kinetic)
+    def implemented_properties(self): return self._session.implemented_properties(self._kinetic)
 
     @property
     def n_qubits(self):
@@ -467,7 +473,7 @@ class Mandacaru(ASEProperties, Calculator):
 
     def _quantum_problem_kwargs(self):
         return {
-            "mapping": self._mapping, "sector": self._sector, "sparse": self._sparse,
+            "mapping": self._mapping, "sector": self._sector, "symmetry_sector": self._symmetry_sector, "sparse": self._sparse,
             "include_singles": self._include_singles, "pool": self._pool, "precision": self._precision,
             "taper": self._taper, "register_free": self._shots > 0,
         }
@@ -492,13 +498,13 @@ class Mandacaru(ASEProperties, Calculator):
                     raise TypeError("hamiltonian must be a Fermion, PauliSum, or native PauliOperator")
             orb, part = self._hamiltonian_orbitals, self._hamiltonian_particles
             mixed = self.context.spin_mixed(operator, orb, part, mapping=self._mapping)
-            self.problem = self.context.quantum_problem(operator, orb, part, **(spinor_pool.options(self, common) if mixed else common))
+            self.problem = self.context.quantum_problem(operator, orb, part, **spinor_pool.options(self, common, mixed))
         elif self._load_hamiltonian is not None:
             if not os.path.exists(self._load_hamiltonian):
                 raise FileNotFoundError(f"load_hamiltonian: no such file: {os.fspath(self._load_hamiltonian)!r}")
             snapshot = self.context.read_snapshot(str(self._load_hamiltonian), "mandacaru-qubit-hamiltonian")
             self._loaded_two_body = _native.snapshot_two_body(snapshot)
-            options = spinor_pool.options(self, common) if snapshot.spinor else common
+            options = spinor_pool.options(self, common, snapshot.spinor)
             self.problem = snapshot.problem(**{k: v for k, v in options.items() if k != "mapping"})
             if self._requested_mapping is not None and self.problem.mapping != self._mapping:
                 raise ValueError("mapping disagrees with the cached Hamiltonian")
@@ -511,7 +517,7 @@ class Mandacaru(ASEProperties, Calculator):
 
                 scheme_options.check_model(model, _native)
                 measured["measurement"] = self._measurement_scheme
-            self.problem = model.problem(**(spinor_pool.options(self, common) if model.spinor else common), **measured)
+            self.problem = model.problem(**spinor_pool.options(self, common, model.spinor), **measured, whole_pool=self._capabilities.whole_pool)
         if self._hva is not None:
             self.problem = self.problem.hva(**self._hva)
         if reference is None and self._save_hamiltonian and not self._saves_over_its_source():
@@ -739,8 +745,8 @@ class Mandacaru(ASEProperties, Calculator):
             self.results, self.n_supercells = {}, 1
             is_periodic = value is not None and any(value.pbc)
             route = self._session.validate_run(
-                log_expressivity=log_expressivity, shots=float(self._shots), taper=self._taper,
-                has_geometry=value is not None, is_periodic=is_periodic,
+                log_expressivity=log_expressivity, shots=float(self._shots),
+                symmetry_sector=self._symmetry_sector, has_geometry=value is not None, is_periodic=is_periodic,
                 has_load_crystal=self._load_crystal is not None,
                 has_supplied_quantum=any(x is not None for x in (self._load_hamiltonian, self._supplied_model, self._supplied_hamiltonian)),
                 crystal_orbitals=self._crystal_orbitals, kpts_workers=self.context.kpts, bands_workers=self.context.bands,
@@ -810,7 +816,7 @@ class Mandacaru(ASEProperties, Calculator):
             periodic_geometry = geometry is not None and any(geometry.pbc)
             plan = self._session.validate_calculate(
                 list(properties), is_periodic=periodic_geometry, precision=self._precision,
-                taper=self._taper, kinetic=self._kinetic,
+                kinetic=self._kinetic,
                 project_translation_false=self._project_translation is False,
                 n_atoms=len(geometry.numbers), is_paw_basis=self._basis_spec is None,
             )

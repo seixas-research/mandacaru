@@ -2,17 +2,15 @@
 //!
 //! A proposal is relaxed first. Its reverse probability reads one half of its distribution (an
 //! insertion is undone by a deletion, which reads the removal weights; a deletion by an insertion,
-//! which reads the operator probabilities; a replacement by a replacement, which reads both), so
-//! only that half is computed, and the other half only if the proposal is accepted and becomes the
-//! current state. The rows keep every field, so the frozen chain of
-//! `test/migration/test_native_search_chain.py` is the pin of the whole chain; this file proves the
-//! two pieces that pin cannot see: the matched-only `log_q` is bit-equal to the full one, and the
-//! lazily completed states and the work counts are what the staging says.
+//! which reads the operator probabilities and the insertion slots; a replacement by a replacement,
+//! which reads the probabilities and the removal weights), so only that half is computed, and the
+//! other half only if the proposal is accepted and becomes the current state. This file proves
+//! that the matched-only `log_q` is bit-equal to the full one, and that the lazily completed
+//! states and the screening counts are what the staging says.
 use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{random::Rng, Context, C64};
 use mandacaru_quantum::{
-    evolution::Work, search::kernel, search::kernel::Kernel, search::vasqa::SearchOptions,
-    QuantumProblem,
+    search::kernel, search::kernel::Kernel, search::vasqa::SearchOptions, QuantumProblem,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -37,7 +35,7 @@ fn architectures(pool: usize, maximum: usize) -> Vec<Vec<usize>> {
     all
 }
 
-/// Distinct, positive, normalized weights that depend on the state (as the driver's do).
+/// Distinct, positive, normalized weights that depend on the state (as a learned proposal's do).
 fn probabilities(state: &[usize], pool: usize) -> Vec<f64> {
     let gradients: Vec<f64> = (0..pool)
         .map(|i| 0.3 + 0.7 * ((i + 2 * state.len() + state.iter().sum::<usize>()) % 5) as f64)
@@ -45,13 +43,27 @@ fn probabilities(state: &[usize], pool: usize) -> Vec<f64> {
     kernel::softmax(&gradients, 0.4).unwrap()
 }
 
+fn normalized(raw: Vec<f64>) -> Vec<f64> {
+    let total: f64 = raw.iter().sum();
+    raw.into_iter().map(|w| w / total).collect()
+}
+
 fn removal(state: &[usize]) -> Vec<f64> {
-    let importances: Vec<f64> = state
-        .iter()
-        .enumerate()
-        .map(|(i, &op)| 1. / (1. + i as f64) + 0.1 * op as f64)
-        .collect();
-    kernel::removal(&importances, 0.4).unwrap()
+    normalized(
+        state
+            .iter()
+            .enumerate()
+            .map(|(i, &op)| 1. / (1. + i as f64) + 0.1 * op as f64)
+            .collect(),
+    )
+}
+
+fn insertion(state: &[usize]) -> Vec<f64> {
+    normalized(
+        (0..=state.len())
+            .map(|s| 0.5 + 0.3 * s as f64 + 0.1 * state.iter().sum::<usize>() as f64)
+            .collect(),
+    )
 }
 
 #[test]
@@ -72,12 +84,16 @@ fn the_matched_only_reverse_probability_is_bit_equal_to_the_full_one() {
         let states = architectures(pool, maximum);
         let (mut matched, mut duplicates) = (0, 0);
         for source in &states {
-            let (p, w) = (probabilities(source, pool), removal(source));
+            let (p, a, w) = (
+                probabilities(source, pool),
+                insertion(source),
+                removal(source),
+            );
             for target in &states {
-                let full = kernel.log_q(&context, target, source, &p, &w).unwrap();
+                let full = kernel.log_q(&context, target, source, &p, &a, &w).unwrap();
                 // Whatever the pair, the one kind connecting it reads no more than its own half.
                 let by_halves = kernel
-                    .log_q_matched(target, source, Some(&p), Some(&w))
+                    .log_q_matched(target, source, Some(&p), Some(&a), Some(&w))
                     .unwrap();
                 assert_eq!(
                     by_halves.to_bits(),
@@ -85,14 +101,14 @@ fn the_matched_only_reverse_probability_is_bit_equal_to_the_full_one() {
                     "{source:?} -> {target:?}"
                 );
                 let own = match (target.len() as isize - source.len() as isize).abs() {
-                    1 if target.len() > source.len() => Some((Some(&p[..]), None)),
-                    1 => Some((None, Some(&w[..]))),
-                    0 => Some((Some(&p[..]), Some(&w[..]))),
+                    1 if target.len() > source.len() => Some((Some(&p[..]), Some(&a[..]), None)),
+                    1 => Some((None, None, Some(&w[..]))),
+                    0 => Some((Some(&p[..]), None, Some(&w[..]))),
                     _ => None,
                 };
-                if let Some((p_only, w_only)) = own {
+                if let Some((p_only, a_only, w_only)) = own {
                     let own = kernel
-                        .log_q_matched(target, source, p_only, w_only)
+                        .log_q_matched(target, source, p_only, a_only, w_only)
                         .unwrap();
                     assert_eq!(own.to_bits(), full.to_bits(), "{source:?} -> {target:?}");
                 }
@@ -113,9 +129,14 @@ fn the_matched_only_reverse_probability_is_bit_equal_to_the_full_one() {
     }
     // A half that the kind reads must be given.
     let kernel = Kernel::new(3, 3, [1.; 3]).unwrap();
-    assert!(kernel.log_q_matched(&[0], &[], None, Some(&[])).is_err());
     assert!(kernel
-        .log_q_matched(&[], &[0], Some(&probabilities(&[0], 3)), None)
+        .log_q_matched(&[0], &[], None, Some(&[1.]), None)
+        .is_err());
+    assert!(kernel
+        .log_q_matched(&[0], &[], Some(&probabilities(&[], 3)), None, None)
+        .is_err());
+    assert!(kernel
+        .log_q_matched(&[], &[0], Some(&probabilities(&[0], 3)), None, None)
         .is_err());
     assert_eq!(context.memory_used(), 0);
 }
@@ -162,11 +183,12 @@ fn indices(value: &Value) -> Vec<usize> {
         .collect()
 }
 
-/// The work a chain with `warm_start = true` does, from its rows: the reference is screened once,
-/// a deletion or replacement screens its proposal, an insertion only when accepted, and the
-/// importances are spent on the proposals that are inserted, replaced or accepted.
+/// The screens a chain with `warm_start = true` does, from its rows: the reference is screened
+/// once, a deletion or replacement screens its proposal (the reverse probability of a deletion
+/// reads the operator probabilities), an insertion only when accepted. Positional weights measure
+/// nothing, so nothing else is counted.
 #[test]
-fn a_warm_chain_screens_and_weighs_only_what_a_decision_reads() {
+fn a_warm_chain_screens_only_what_a_decision_reads() {
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {
         let problem = problem(&context);
@@ -180,51 +202,20 @@ fn a_warm_chain_screens_and_weighs_only_what_a_decision_reads() {
             ..Default::default()
         };
         let result = problem.search(&options, &[], &[]).unwrap();
-        let (mut screens, mut weighed, mut naive_screens, mut naive_weighed) =
-            (1usize, 0usize, 1usize, 0usize);
-        // The importances of a state of `l` operators: one prefix and sweep per position.
-        let (mut work, mut separate) = (Work::default(), Work::default());
-        let mut weigh = |length: usize| {
-            separate += Work::separate_evaluations(length);
-            work += Work {
-                rotations: if length == 0 {
-                    0
-                } else {
-                    (length - 1) + length * (length - 1) / 2
-                },
-                adjoint_steps: length * (length + 1) / 2,
-                expectations: length,
-            };
-            length
-        };
+        let (mut screens, mut naive_screens) = (1usize, 1usize);
         let mut skipped_screens = 0;
-        let mut skipped_weights = 0;
         for row in &result.steps {
             let accepted = row["accepted"].as_bool().unwrap();
-            let length = row["proposed"].as_array().unwrap().len();
             naive_screens += 1;
-            naive_weighed += length;
             match row["move"].as_str().unwrap() {
                 "insert" => {
-                    weighed += weigh(length);
                     if accepted {
                         screens += 1;
                     } else {
                         skipped_screens += 1;
                     }
                 }
-                "delete" => {
-                    screens += 1;
-                    if accepted {
-                        weighed += weigh(length);
-                    } else {
-                        skipped_weights += length;
-                    }
-                }
-                _ => {
-                    screens += 1;
-                    weighed += weigh(length);
-                }
+                _ => screens += 1,
             }
         }
         // A screened insertion is only recorded: it reads the relaxation alone.
@@ -236,9 +227,10 @@ fn a_warm_chain_screens_and_weighs_only_what_a_decision_reads() {
         assert!(!screened_rows.is_empty());
         for row in &screened_rows {
             naive_screens += 1;
-            naive_weighed += row["proposed"].as_array().unwrap().len();
             skipped_screens += 1;
-            skipped_weights += row["proposed"].as_array().unwrap().len();
+            // Its slot is drawn from the insertion law of the chain: a valid slot of the source.
+            let source = row["source"].as_array().unwrap().len();
+            assert!(row["position"].as_u64().unwrap() as usize <= source);
         }
         // The final gradient screens `best` once when it is a rejected insertion (or a screened one).
         assert!(
@@ -247,25 +239,17 @@ fn a_warm_chain_screens_and_weighs_only_what_a_decision_reads() {
             result.num_screenings,
             screens + 1
         );
-        assert_eq!(result.num_importance_evaluations, weighed);
-        // The work is what the shared prefix and the truncated sweeps say, against one full
-        // evaluation per position; the optimizer read a gradient for fewer points than it
-        // evaluated (its rejected trials computed the energy alone).
-        assert_eq!(result.importance_work, work);
-        assert!(work.rotations < separate.rotations && work.adjoint_steps < separate.adjoint_steps);
-        assert_eq!(work.expectations, separate.expectations);
+        // The optimizer read a gradient for fewer points than it evaluated (its rejected trials
+        // computed the energy alone).
         assert!(result.num_gradient_evaluations > 0);
         assert!(result.num_gradient_evaluations <= result.solution.history.len());
         assert!(result.num_screenings < naive_screens);
-        assert!(result.num_importance_evaluations < naive_weighed);
-        assert!(skipped_screens > 0 && skipped_weights > 0);
+        assert!(skipped_screens > 0);
         println!(
-            "steps {}: screens {} of {}, importance evaluations {} of {} (skipped screens {skipped_screens}, importances {skipped_weights})",
+            "steps {}: screens {} of {} (skipped {skipped_screens})",
             result.steps.len(),
             result.num_screenings,
-            naive_screens,
-            result.num_importance_evaluations,
-            naive_weighed
+            naive_screens
         );
     }
     assert_eq!(context.memory_used(), 0);
@@ -344,26 +328,15 @@ fn a_lazily_completed_state_equals_a_fully_evaluated_one() {
                     "source_parameters",
                     "source_gradients",
                     "source_probabilities",
-                    "source_importances",
                     "source_removal",
                 ] {
                     assert_eq!(row[key], seen[key], "{source:?}: {key}");
                 }
-                // The weights are those of the state's own relaxation, computed fully and apart.
-                let parameters = floats(&row["source_parameters"]);
-                for (i, importance) in floats(&row["source_importances"]).into_iter().enumerate() {
-                    let mut zeroed = parameters.clone();
-                    zeroed[i] = 0.;
-                    let full = problem.evaluate(&source, &zeroed, true).unwrap().gradient[i].abs();
-                    assert_eq!(importance.to_bits(), full.to_bits(), "{source:?}[{i}]");
-                }
+                // The weights are the positional ones of the source's length: a function of the
+                // length alone, whichever way the state was completed.
                 assert_eq!(
                     floats(&row["source_removal"]),
-                    kernel::removal(
-                        &floats(&row["source_importances"]),
-                        options.proposal_temperature
-                    )
-                    .unwrap()
+                    kernel::position_weights(source.len(), options.position_temperature).unwrap()
                 );
                 if !uniform {
                     assert_eq!(
@@ -393,6 +366,8 @@ fn a_lazily_completed_state_equals_a_fully_evaluated_one() {
                         &source,
                         &target,
                         &floats(&to["source_probabilities"]),
+                        &kernel::position_weights(target.len() + 1, options.position_temperature)
+                            .unwrap(),
                         &floats(&to["source_removal"]),
                     )
                     .unwrap();

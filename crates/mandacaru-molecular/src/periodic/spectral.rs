@@ -227,7 +227,11 @@ impl crate::MeanField {
     /// (`[0..m]` first partner, `[m..2m]` second partner), and the model is built on them with one
     /// momentum label per spinor. Supports energy-ordered Kramers-pair active spaces (`frozen`,
     /// `orbitals`) and both dense and double-factorized (`SpinorFactorized`) two-body
-    /// representations; no crystal point symmetry is attached (a spinor needs the double group).
+    /// representations. With `symmetry` in the active space (one k-point, the dense two-body
+    /// tensor) each degenerate cluster of spinors is turned into eigenvectors of the supercell's
+    /// point operations lifted to spinors (its double group,
+    /// [`super::symmetry::spinor_periodic_representations`]) and the characters every operation
+    /// leaves diagonal and conserved are attached; without it none is.
     fn spinor_bloch_model(
         &self,
         integrals: &MolecularIntegrals,
@@ -248,6 +252,23 @@ impl crate::MeanField {
         let supercell = integrals.supercell.as_ref().ok_or_else(|| {
             invalid("crystal_orbitals='k-space' needs a periodic supercell calculation")
         })?;
+        let wants_symmetry = match specification {
+            None => false,
+            Some(text) => {
+                let spec: Value = serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?;
+                match &spec["symmetry"] {
+                    Value::Null => false,
+                    Value::Bool(flag) => *flag,
+                    _ => return Err(invalid("active-space symmetry must be a boolean")),
+                }
+            }
+        };
+        if wants_symmetry {
+            super::symmetry::require_spinor_label_scope(
+                supercell.n_cells(),
+                matches!(representation, Representation::Dense),
+            )?;
+        }
         let m = integrals.m();
         let n = 2 * m;
         let cells = supercell.orbital_cells(&integrals.basis)?;
@@ -346,8 +367,49 @@ impl crate::MeanField {
             }
         }
 
+        // The double-group characters of the Bloch spinors (`symmetry` in the active space).
+        let mut characters = None;
+        if wants_symmetry {
+            // Each exactly degenerate cluster of occupied, or of empty, spinors is turned into
+            // eigenvectors of the point-group operations (as the spin-free bands are), in the
+            // order of the energies; the occupied and the empty spinors of one cluster (an odd
+            // electron count) are told apart, as turning them would change the reference.
+            let electrons = self.particles[0] + self.particles[1];
+            let order: Vec<usize> = (0..n)
+                .map(|s| if s % 2 == 0 { s / 2 } else { m + s / 2 })
+                .collect();
+            let keyed: Vec<f64> = sorted_energies
+                .iter()
+                .enumerate()
+                .map(|(s, e)| if s < electrons { *e } else { *e + 1e3 })
+                .collect();
+            let detection = super::symmetry::supercell_detection(integrals)?;
+            let mut sorted = DMatrix::from_fn(n, n, |r, c| bloch[(r, order[c])]);
+            let initial =
+                super::symmetry::spinor_periodic_representations(integrals, &detection, &sorted)?;
+            super::symmetry::symmetrize_degenerate_blocks(&keyed, &mut sorted, &initial.matrices)?;
+            for (a, &c) in order.iter().enumerate() {
+                bloch.set_column(c, &sorted.column(a));
+            }
+            characters = Some(super::symmetry::spinor_periodic_representations(
+                integrals, &detection, &bloch,
+            )?);
+        }
+        let attach = |model: &mut crate::transform::Model, active: &[usize]| -> Result<()> {
+            if let Some(reps) = &characters {
+                model.crystal_point_symmetry = super::symmetry::verified_point_symmetry(
+                    &reps.labels,
+                    &reps.matrices,
+                    active,
+                    model,
+                )?;
+            }
+            Ok(())
+        };
+
         if specification.is_none() && matches!(representation, Representation::Dense) {
             let mut model = self.build_model_from_orbitals(integrals, &bloch)?;
+            attach(&mut model, &(0..n).collect::<Vec<_>>())?;
             model.bloch_orbitals = Some(bloch);
             let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, labels)?;
             return Ok((Arc::new(model), momentum));
@@ -396,7 +458,6 @@ impl crate::MeanField {
         for key in [
             "threshold",
             "correlating_pairs",
-            "symmetry",
             "pno_cutoff",
             "full_domains",
             "amplitude_tolerance",
@@ -520,7 +581,7 @@ impl crate::MeanField {
                 let selected_orbitals =
                     DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
                 let (one, two) = self.model_tensors(integrals, &selected_orbitals)?;
-                let mut reference = crate::transform::Model::new(
+                let mut reference = crate::transform::Model::with_two(
                     ctx,
                     selected.len(),
                     [electrons.div_ceil(2), electrons / 2],
@@ -575,6 +636,7 @@ impl crate::MeanField {
             }
         };
         let active_k: Vec<[i64; 3]> = kept.iter().map(|&idx| labels[idx]).collect();
+        attach(&mut model, &kept)?;
         model.orbital_indices = kept;
         model.frozen_indices = core;
         model.bloch_orbitals = Some(bloch);
@@ -696,13 +758,16 @@ impl crate::MeanField {
                 c_bloch[(row_idx, col_idx)] = v;
             }
         }
-        let initial_reps = crate::symmetry::periodic_representations(integrals, &c_bloch)?;
-        crate::symmetry::symmetrize_degenerate_blocks(
+        // The supercell's operations are detected once (`space_group::detect`) for both passes.
+        let detection = super::symmetry::supercell_detection(integrals)?;
+        let initial_reps =
+            super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
+        super::symmetry::symmetrize_degenerate_blocks(
             &sorted_vals,
             &mut c_bloch,
             &initial_reps.matrices,
         )?;
-        let reps = crate::symmetry::periodic_representations(integrals, &c_bloch)?;
+        let reps = super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
         let attach_crystal_symmetry = |model: &mut crate::transform::Model,
                                        active_indices: &[usize]|
          -> Result<()> {
@@ -719,7 +784,7 @@ impl crate::MeanField {
                     (!mapped.is_empty()).then_some(mapped)
                 })
                 .collect();
-            model.crystal_point_symmetry = crate::symmetry::verified_point_symmetry(
+            model.crystal_point_symmetry = super::symmetry::verified_point_symmetry(
                 &reps.labels,
                 &reps.matrices,
                 active_indices,
@@ -903,8 +968,8 @@ impl crate::MeanField {
         ];
         let mut model = match representation {
             Representation::Dense => {
-                let two = transform::four(ctx, &eri, [&c_active; 4])?;
-                transform::Model::new(ctx, n, particles, one, two, constant, false)?
+                let two = transform::two_electron(ctx, &eri, &c_active)?;
+                transform::Model::with_two(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
                 let factorized =

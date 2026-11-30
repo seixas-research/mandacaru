@@ -693,6 +693,8 @@ impl PyRunLogRenderer {
         tolerance: f64,
         iterations: i64,
         applications: i64,
+        irreps: Option<Vec<String>>,
+        irrep_blocking: &str,
         reference_spin_squared: Option<f64>,
         has_spin_squared: bool,
         has_one_center_hartree: bool,
@@ -711,7 +713,9 @@ impl PyRunLogRenderer {
     ) -> Vec<String> {
         let root_items: Vec<ExcitationRoot> = roots
             .into_iter()
-            .map(|r| ExcitationRoot {
+            .enumerate()
+            .map(|(k, r)| ExcitationRoot {
+                irrep: irreps.as_ref().and_then(|labels| labels.get(k).cloned()),
                 energy: r.0,
                 wavelength: r.1,
                 oscillator_strength: r.2,
@@ -734,6 +738,7 @@ impl PyRunLogRenderer {
             tolerance,
             iterations,
             applications,
+            irreps: irrep_blocking,
             reference_spin_squared,
             has_spin_squared,
             has_one_center_hartree,

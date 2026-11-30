@@ -1,3 +1,4 @@
+use super::two_body::{DenseView, PackedBuilder, TwoBody};
 use super::{integrals::Eri, invalid};
 use mandacaru_algebra::{Encoding, Operator, Term};
 use mandacaru_math::C64;
@@ -93,11 +94,93 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
     }
     Ok(current)
 }
+
+/// The most (relative to the larger of 1 and the largest element, Hartree) a dense transform of
+/// real orbitals may break the eight-fold symmetry before [`two_electron`] refuses to pack it.
+/// The round-off asymmetry of a transform is about 1e-15. The Cholesky and augmentation routes,
+/// which build the packed tensor without a dense one, apply the same bound to each transformed
+/// factor (relative to the larger of 1 and the largest element of the factor).
+pub const PACK_ASYMMETRY: f64 = 1e-12;
+
+/// The two-body tensor `<pq|rs>` of the orbitals `c` (columns over the basis), in the one form its
+/// orbitals allow ([`TwoBody`]): the real-orbital tensor is built straight into the packed
+/// eight-fold form (about `n^4 / 8` numbers, against the dense form's `n^4`), and a complex
+/// orbital set keeps the dense `n^4` tensor of [`four`]. The packed element of an orbit is the
+/// value [`four`] computes at the orbit's representative, bit for bit. Every route refuses, by
+/// name, a factor that breaks the symmetry the packing assumes ([`PACK_ASYMMETRY`]).
+pub fn two_electron(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<TwoBody> {
+    if c.iter().any(|v| v.im != 0.) {
+        return TwoBody::from_dense(c.ncols(), four(ctx, eri, [c; 4])?);
+    }
+    Ok(real_packed(ctx, eri, c)?.finish())
+}
+
+/// Refuses the transformed factor `block` of a Cholesky or augmentation term that is not
+/// symmetric: the packed element of an orbit stands for all eight permutations of it, which holds
+/// only when `(pr|qs)` is symmetric in `p, r` (and in `q, s`) as the factor is. The asymmetry is
+/// measured, as for a dense tensor, relative to the larger of 1 and the largest element of the
+/// block, against [`PACK_ASYMMETRY`].
+fn require_symmetric(block: &DMatrix<C64>, what: &str) -> Result<()> {
+    let scale = block.iter().fold(1f64, |a, v| a.max(v.norm()));
+    let mut asymmetry = 0f64;
+    for p in 0..block.nrows() {
+        for r in 0..p {
+            asymmetry = asymmetry.max((block[(p, r)] - block[(r, p)]).norm());
+        }
+    }
+    if asymmetry > PACK_ASYMMETRY * scale {
+        return Err(invalid(format!(
+            "{what} of real orbitals is not symmetric in its two orbitals ({asymmetry:.3e}, \
+             above the packing bound {:.3e}); the two-body tensor cannot be packed",
+            PACK_ASYMMETRY * scale
+        )));
+    }
+    Ok(())
+}
+
+fn real_packed(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<PackedBuilder> {
+    let (m, n) = (eri.m(), c.ncols());
+    if c.nrows() != m {
+        return Err(invalid("MO transformation dimensions disagree"));
+    }
+    if let Eri::Augmented {
+        base, correction, ..
+    } = eri
+    {
+        let mut out = real_packed(ctx, base, c)?;
+        let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
+        for (weight, factor) in correction.iter() {
+            let left = factor.block(c, c);
+            require_symmetric(&left, "an augmentation factor")?;
+            let right = factor.block(c, c);
+            out.add(|p, q, r, s| (weight * left[(p, r)] * right[(q, s)]).re);
+        }
+        return Ok(out);
+    }
+    if let Some(rank) = eri.factor_count() {
+        let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
+        let mut out = PackedBuilder::new(ctx, n)?;
+        for column in 0..rank {
+            let b = eri.factor(column).map(|v| C64::new(v, 0.));
+            let left = c.adjoint() * &b * c;
+            require_symmetric(&left, "a Cholesky factor")?;
+            let right = c.adjoint() * b * c;
+            out.add(|p, q, r, s| (left[(p, r)] * right[(q, s)]).re);
+        }
+        return Ok(out);
+    }
+    let dense = four(ctx, eri, [c; 4])?;
+    let scale = dense.as_slice().iter().fold(1f64, |a, v| a.max(v.norm()));
+    PackedBuilder::from_dense(ctx, n, dense.as_slice(), PACK_ASYMMETRY * scale)
+}
+
 pub struct Model {
     pub m: usize,
     pub particles: [usize; 2],
     pub one: Buffer<C64>,
-    pub two: Buffer<C64>,
+    /// The two-body tensor `<pq|rs>`, packed for real orbitals ([`TwoBody`]); readers go through
+    /// [`Model::two_body`], which also refuses a factorized model.
+    pub two: TwoBody,
     pub constant: f64,
     pub spinor: bool,
     pub orbital_indices: Vec<usize>,
@@ -108,8 +191,24 @@ pub struct Model {
     /// when built with `crystal_orbitals="k-space"`.
     pub bloch_orbitals: Option<DMatrix<C64>>,
     pub orbital_symmetry_sets: Vec<Vec<usize>>,
-    /// Verified Abelian crystal point-/space-group orbital characters for active orbitals.
+    /// Verified Abelian point-/space-group orbital characters of the active orbitals (one per
+    /// orbital of this model; [`Self::reduce`] keeps the active ones). A crystal reads them with
+    /// its momentum; a molecule's are the signs of its point-group generators
+    /// ([`super::irreps::OrbitalIrreps::point_symmetry`]). A spinor model's are its double
+    /// group's. The ADAPT pool is pruned by them in `ModelProblem::problem_with`, for a spinor
+    /// model (molecule or crystal) only when the method prunes.
     pub crystal_point_symmetry: Option<mandacaru_algebra::CrystalPointSymmetry>,
+    /// The point-group irreps of the source orbitals ([`super::irreps`]) of a molecule's
+    /// active-space model built with `symmetry` on; `None` when it was off, or for a periodic
+    /// supercell. Indexed by source orbital, like `orbital_symmetry_sets`. The orbital selection
+    /// never reads it; the quantum layer reads its presence to prune the pool, and its reason
+    /// when the pool is not pruned.
+    pub orbital_irreps: Option<std::sync::Arc<super::irreps::OrbitalIrreps>>,
+    /// Whether the model's orbitals are in the frame adapted to the point group
+    /// ([`super::MeanField::adapted_orbitals`]) and not in the lab frame of the reference.
+    /// `frame_response` differentiates the lab-frame operators only, so an analytic force on such
+    /// a model refuses ([`super::MeanField::require_lab_frame`]).
+    pub frame_adapted: bool,
     /// The double-factorized two-body representation, when the model holds one instead of the
     /// dense tensor; `two` is then empty and every reader of it goes through
     /// [`Model::dense_two`], which refuses by name.
@@ -133,6 +232,36 @@ pub struct OrbitalRotation {
     pub(crate) _memory: Reservation,
 }
 impl Model {
+    /// Refuse `what` on a spinor model whose spinors are labeled by the double group. The labels
+    /// are read in a frame turned inside the degenerate clusters of the reference: a molecule's
+    /// active space built with `symmetry` on carries that frame in its irreps, and a spinor
+    /// crystal's Bloch orbitals are turned before its characters are verified (it carries no
+    /// irreps, so its characters are the label). Such a model is not in the reference's frame, so
+    /// every reader that pairs it with the reference (the analytic force, a density in the
+    /// reference's orbitals) refuses it. A turned model whose clusters gave no character is
+    /// labeled by nothing and is not refused here.
+    pub fn require_reference_spinors(&self, what: &str) -> Result<()> {
+        let turned = self
+            .orbital_irreps
+            .as_ref()
+            .is_some_and(|irreps| irreps.frame.is_some())
+            || (self.spinor
+                && self
+                    .crystal_point_symmetry
+                    .as_ref()
+                    .is_some_and(|symmetry| {
+                        symmetry.kind == mandacaru_algebra::PointGroupKind::Crystal
+                    }));
+        if turned {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "{what} is refused: a spinor model built with symmetry on (an active space's, or a \
+                 spinor crystal's Bloch orbitals) has its degenerate spinors turned into \
+                 eigenvectors of the double-group generators, so it is not in the reference's \
+                 frame; build the model without symmetry"
+            )));
+        }
+        Ok(())
+    }
     pub fn new(
         ctx: &Context,
         m: usize,
@@ -143,8 +272,34 @@ impl Model {
         spinor: bool,
     ) -> Result<Self> {
         let n = if spinor { 2 * m } else { m };
+        if two.as_slice().len() != product(&[n, n, n, n])? {
+            return Err(invalid("invalid molecular model dimensions or occupation"));
+        }
+        Self::with_two(
+            ctx,
+            m,
+            particles,
+            one,
+            TwoBody::from_dense(n, two)?,
+            constant,
+            spinor,
+        )
+    }
+    /// A model over the two-body tensor `two` in the form its orbitals allow
+    /// ([`two_electron`]). A packed tensor is a real spin-free one: a spinor model refuses it.
+    pub fn with_two(
+        ctx: &Context,
+        m: usize,
+        particles: [usize; 2],
+        one: Buffer<C64>,
+        two: TwoBody,
+        constant: f64,
+        spinor: bool,
+    ) -> Result<Self> {
+        let n = if spinor { 2 * m } else { m };
         if one.as_slice().len() != product(&[n, n])?
-            || two.as_slice().len() != product(&[n, n, n, n])?
+            || two.n() != n
+            || (spinor && two.is_packed())
             || particles.iter().any(|p| *p > m)
             || !constant.is_finite()
         {
@@ -163,6 +318,8 @@ impl Model {
             bloch_orbitals: None,
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
+            orbital_irreps: None,
+            frame_adapted: false,
             factorized: None,
             spinor_factorized: None,
             exchange_madelung: 0.,
@@ -189,7 +346,7 @@ impl Model {
             m,
             particles,
             one,
-            two: ctx.allocate(0)?,
+            two: TwoBody::empty(ctx)?,
             constant,
             spinor: false,
             orbital_indices: (0..m).collect(),
@@ -198,6 +355,8 @@ impl Model {
             bloch_orbitals: None,
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
+            orbital_irreps: None,
+            frame_adapted: false,
             factorized: Some(std::sync::Arc::new(factorized)),
             spinor_factorized: None,
             exchange_madelung: 0.,
@@ -225,7 +384,7 @@ impl Model {
             m: n / 2,
             particles,
             one,
-            two: ctx.allocate(0)?,
+            two: TwoBody::empty(ctx)?,
             constant,
             spinor: true,
             orbital_indices: (0..n).collect(),
@@ -234,6 +393,8 @@ impl Model {
             bloch_orbitals: None,
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
+            orbital_irreps: None,
+            frame_adapted: false,
             factorized: None,
             spinor_factorized: Some(std::sync::Arc::new(factorized)),
             exchange_madelung: 0.,
@@ -314,11 +475,16 @@ impl Model {
         }
         Ok(())
     }
-    /// The dense two-body tensor, for a reader that needs every element; refuses a
-    /// double-factorized model by name rather than densifying it.
-    pub fn dense_two(&self, what: &str) -> Result<&[C64]> {
+    /// The two-body tensor, for a reader that needs its elements ([`TwoBody::get`],
+    /// [`TwoBody::dense`]); refuses a double-factorized model by name rather than densifying it.
+    pub fn two_body(&self, what: &str) -> Result<&TwoBody> {
         self.require_dense(what)?;
-        Ok(self.two.as_slice())
+        Ok(&self.two)
+    }
+    /// The dense `n^4` tensor as a slice, for a reader that needs one (expanded under a `ctx`
+    /// reservation when the tensor is packed); refuses a double-factorized model by name.
+    pub fn dense_two(&self, ctx: &Context, what: &str) -> Result<DenseView<'_>> {
+        self.two_body(what)?.dense(ctx)
     }
     /// Frozen core and active subspace of a spinor model by Kramers pairs: pair `k` is the model
     /// slots `k` and `m + k`, the reference spinors `2k` and `2k + 1`. A frozen pair is fully
@@ -346,7 +512,7 @@ impl Model {
                 "a frozen Kramers pair must be fully occupied, every occupied pair must be frozen or active, and the active space must be nonempty",
             ));
         }
-        let two = self.dense_two("a frozen-core reduction of the model")?;
+        let two = self.two_body("a frozen-core reduction of the model")?;
         let n = 2 * m;
         let core: Vec<usize> = frozen
             .iter()
@@ -359,7 +525,7 @@ impl Model {
             .chain(active.iter().map(|&k| m + k))
             .collect();
         let h = |p: usize, q: usize| self.one.as_slice()[p * n + q];
-        let g = |p: usize, q: usize, r: usize, s: usize| two[((p * n + q) * n + r) * n + s];
+        let g = |p: usize, q: usize, r: usize, s: usize| two.get(p, q, r, s);
         let mut constant = self.constant;
         for &i in &core {
             constant += h(i, i).re;
@@ -369,7 +535,6 @@ impl Model {
         }
         let size = slots.len();
         let mut one = ctx.allocate(product(&[size, size])?)?;
-        let mut reduced = ctx.allocate(product(&[size, size, size, size])?)?;
         for (a, &p) in slots.iter().enumerate() {
             for (b, &q) in slots.iter().enumerate() {
                 one.as_mut_slice()[a * size + b] = h(p, q)
@@ -377,16 +542,11 @@ impl Model {
                         .iter()
                         .map(|&i| g(p, i, q, i) - g(p, i, i, q))
                         .sum::<C64>();
-                for (c, &r) in slots.iter().enumerate() {
-                    for (d, &s) in slots.iter().enumerate() {
-                        reduced.as_mut_slice()[((a * size + b) * size + c) * size + d] =
-                            g(p, q, r, s);
-                    }
-                }
             }
         }
+        let reduced = two.select(ctx, &slots)?;
         let rest = electrons - core.len();
-        let mut result = Self::new(
+        let mut result = Self::with_two(
             ctx,
             active.len(),
             [rest.div_ceil(2), rest / 2],
@@ -414,7 +574,7 @@ impl Model {
         if self.spinor {
             return self.reduce_pairs(ctx, frozen, active);
         }
-        let two = self.dense_two("a frozen-core reduction of the model")?;
+        let two = self.two_body("a frozen-core reduction of the model")?;
         let mut seen = vec![false; self.m];
         for &i in frozen.iter().chain(active) {
             if i >= self.m || seen[i] {
@@ -440,7 +600,7 @@ impl Model {
         let m = self.m;
         let n = active.len();
         let h = |p, q| self.one.as_slice()[p * m + q];
-        let g = |p, q, r, s| two[((p * m + q) * m + r) * m + s];
+        let g = |p, q, r, s| two.get(p, q, r, s);
         let mut constant = self.constant;
         for &i in frozen {
             constant += 2. * h(i, i).re;
@@ -449,7 +609,6 @@ impl Model {
             }
         }
         let mut one = ctx.allocate(product(&[n, n])?)?;
-        let mut two = ctx.allocate(product(&[n, n, n, n])?)?;
         for (a, &p) in active.iter().enumerate() {
             for (b, &q) in active.iter().enumerate() {
                 one.as_mut_slice()[a * n + b] = h(p, q)
@@ -457,14 +616,10 @@ impl Model {
                         .iter()
                         .map(|&i| 2. * g(p, i, q, i) - g(p, i, i, q))
                         .sum::<C64>();
-                for (c, &r) in active.iter().enumerate() {
-                    for (d, &s) in active.iter().enumerate() {
-                        two.as_mut_slice()[((a * n + b) * n + c) * n + d] = g(p, q, r, s);
-                    }
-                }
             }
         }
-        let mut result = Self::new(
+        let reduced = two.select(ctx, active)?;
+        let mut result = Self::with_two(
             ctx,
             n,
             [
@@ -472,7 +627,7 @@ impl Model {
                 self.particles[1] - frozen.len(),
             ],
             one,
-            two,
+            reduced,
             constant,
             false,
         )?;
@@ -487,7 +642,30 @@ impl Model {
         result.orbital_rotation = self.orbital_rotation.clone();
         result.bloch_orbitals = self.bloch_orbitals.clone();
         result.orbital_symmetry_sets = self.orbital_symmetry_sets.clone();
-        result.crystal_point_symmetry = self.crystal_point_symmetry.clone();
+        // The characters are per orbital of this model: the reduced model keeps the active ones.
+        result.crystal_point_symmetry = match &self.crystal_point_symmetry {
+            None => None,
+            Some(point) if point.n_orbitals() == self.m => Some(
+                mandacaru_algebra::CrystalPointSymmetry::new(
+                    point.labels.clone(),
+                    point
+                        .characters
+                        .iter()
+                        .map(|row| active.iter().map(|&p| row[p]).collect())
+                        .collect(),
+                )?
+                .with_kind(point.kind),
+            ),
+            Some(point) => {
+                return Err(invalid(format!(
+                    "the point characters hold {} orbitals but the model has {}",
+                    point.n_orbitals(),
+                    self.m
+                )))
+            }
+        };
+        result.orbital_irreps = self.orbital_irreps.clone();
+        result.frame_adapted = self.frame_adapted;
         Ok(result)
     }
     /// Lightweight descriptor holding only orbital index sets on `0..m` for canonical CPHF relaxation.
@@ -496,7 +674,7 @@ impl Model {
             m,
             particles,
             one: ctx.allocate(0)?,
-            two: ctx.allocate(0)?,
+            two: TwoBody::empty(ctx)?,
             constant: 0.,
             spinor: false,
             orbital_indices: (0..m).collect(),
@@ -505,6 +683,8 @@ impl Model {
             bloch_orbitals: None,
             orbital_symmetry_sets: Vec::new(),
             crystal_point_symmetry: None,
+            orbital_irreps: None,
+            frame_adapted: false,
             factorized: None,
             spinor_factorized: None,
             exchange_madelung: 0.,
@@ -512,7 +692,7 @@ impl Model {
         })
     }
     pub fn fermion_terms(&self) -> Result<Vec<(Vec<(usize, bool)>, C64)>> {
-        let two = self.dense_two("the fermion term list")?;
+        let two = self.two_body("the fermion term list")?;
         let mut out = vec![(vec![], C64::new(self.constant, 0.))];
         let n = if self.spinor { 2 * self.m } else { self.m };
         for p in 0..n {
@@ -525,7 +705,7 @@ impl Model {
                 }
                 for r in 0..n {
                     for s in 0..n {
-                        let g = two[((p * n + q) * n + r) * n + s];
+                        let g = two.get(p, q, r, s);
                         if g.norm() > 1e-12 {
                             for alpha in 0..if self.spinor { 1 } else { 2 } {
                                 for beta in 0..if self.spinor { 1 } else { 2 } {
@@ -635,16 +815,15 @@ impl Model {
             }
             return true;
         }
-        let two = self.two.as_slice();
-        if two.len() != m * m * m * m {
+        let two = &self.two;
+        if two.n() != m {
             return false;
         }
         for p in 0..m {
             for q in 0..m {
                 for r in 0..m {
                     for s in 0..m {
-                        let idx = ((p * m + q) * m + r) * m + s;
-                        if two[idx].norm() > 1e-8
+                        if two.get(p, q, r, s).norm() > 1e-8
                             && (chars[p].conj() * chars[q].conj() * chars[r] * chars[s]
                                 - C64::new(1., 0.))
                             .norm()

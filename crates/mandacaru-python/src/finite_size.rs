@@ -1,6 +1,6 @@
 //! Python bindings for finite-size corrections (KZK, MPC, CCMH).
 use crate::arrays::{array, error, layout, Array};
-use crate::context::PyContext;
+use crate::context::{context_or, default_context, PyContext};
 use mandacaru_engine::finite_size as engine_fs;
 use mandacaru_math::SpatialGrid;
 use mandacaru_math::{
@@ -440,10 +440,7 @@ pub fn wigner_seitz_kernel<'py>(
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7], slice[8],
     ];
 
-    let ctx = match _context {
-        Some(c) => c.borrow().inner.clone(),
-        None => mandacaru_math::Context::new(None, 64 << 20).map_err(error)?,
-    };
+    let ctx = context_or(_context, None)?;
 
     let grid =
         SpatialGrid::new([shape.0, shape.1, shape.2], [0.0; 3], step_array, true).map_err(error)?;
@@ -505,10 +502,7 @@ pub fn truncated_coulomb_setup<'py>(
     }
     let s = step.as_slice()?;
     let step_matrix = [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]];
-    let ctx = match _context {
-        Some(c) => c.borrow().inner.clone(),
-        None => mandacaru_math::Context::new(None, 64 << 20).map_err(error)?,
-    };
+    let ctx = context_or(_context, None)?;
     let shape = [shape.0, shape.1, shape.2];
     let setup =
         engine_fs::truncated_coulomb_setup(&ctx, shape, step_matrix, shells).map_err(error)?;
@@ -549,7 +543,7 @@ pub fn poisson_solve_stack<'py>(
         ));
     }
     let p_count = rho_stack.shape()[0];
-    let ctx = mandacaru_math::Context::new(None, 64 << 20).map_err(error)?;
+    let ctx = default_context(None)?;
     let out = mandacaru_periodic::finite_size::mpc::poisson_solve_stack(
         &ctx,
         kernel.as_slice()?,

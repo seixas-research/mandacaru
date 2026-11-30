@@ -41,8 +41,19 @@ state:
 * Execution forces the ordered-product form of the ansatz (`trotter=True`), since
   a circuit is an ordered product.
 
-Circuit execution is slower and gives the same state to machine precision, so for
-a simulator it is a verification path, and for a processor the only one.
+Circuit execution is slower. It prepares the ordered product
+$\prod_k e^{\theta_k A_k}|\mathrm{ref}\rangle$, and it matches the state-vector
+run made with `trotter=True` to machine precision (about $5\times10^{-13}$ Ha on a
+four-qubit spinor model). It does not match the default state-vector run
+(`trotter=False`), which prepares $e^{\sum_k \theta_k A_k}|\mathrm{ref}\rangle$,
+the exponential of the sum. The two states coincide only when the generators
+commute (for example a single nonzero angle, which agrees to $10^{-13}$ Ha). With
+several generators at small angles they differ, by $2\times10^{-5}$ to
+$2\times10^{-3}$ Ha on that model, growing roughly as $\theta^3$; each side is the exact energy of
+its own state, so the gap is the ansatz convention and not a circuit error. To
+verify a circuit against the state vector, run the state-vector side with
+`trotter=True` and the same angles (the loop below does this); for a
+processor the circuit is the only path.
 
 With `shots > 0` the calculator holds no state vector at all, however few the
 qubits: the problem is built from Pauli operators only, every energy and every
@@ -63,6 +74,7 @@ for execute in (False, True):
                            grid_spacing=0.25,
                            mapping="parity_reduced",
                            backend_provider="qiskit",
+                           trotter=True,  # the form a circuit implements
                            execute_circuits=execute)
     print(execute, f"{atoms.get_potential_energy():.6f} eV")
 ```
@@ -158,8 +170,13 @@ its recorded error still looks fine.
 
 ## Limits of circuit execution
 
-* Subspace methods and the architecture searches (`vasqa`, `valsqa`) do not
-  execute circuits and raise `NotImplementedError`.
+* Subspace methods do not execute circuits and raise `NotImplementedError`.
+  The architecture searches (`vasqa`, `valsqa`) do: every energy and every pool
+  screen is measured on the device. A search
+  step costs one relaxation of the proposed sequence and at most two pool screens,
+  and nothing for the position of an edit, which depends on the length of the
+  sequence alone ([the cost of a VASQA step](#vasqa-device-cost)). `transfer=True`
+  needs the local state vector.
 * Forces are not an implemented property on a circuit device, and measured
   reduced density matrices are not available; see
   [what is not yet available](#not-yet-available).

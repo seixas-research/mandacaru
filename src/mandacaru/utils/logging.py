@@ -528,7 +528,7 @@ def append_excitations(path: str, view, *, tolerance: float) -> None:
     lines = _R.excitations(
         view.energy_unit, view.approximation, view.spin, view.kernel,
         view.functional, int(view.requested), int(view.added), float(tolerance),
-        int(view.iterations), int(view.applications),
+        int(view.iterations), int(view.applications), view.irreps, view.irrep_blocking,
         None if view.reference_spin_squared is None else float(view.reference_spin_squared),
         view.spin_squared is not None,
         view.one_center_hartree is not None,

@@ -7,7 +7,7 @@ from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 import numpy as np
 import pytest
 
-from mandacaru import Mandacaru
+from mandacaru import Mandacaru, _native
 
 
 def h2():
@@ -79,7 +79,14 @@ def test_ase_hamiltonian_export_reload_and_direct_quantum_handoff(tmp_path, exte
         assert direct.run().optimal_energy == pytest.approx(energy, abs=1e-10)
 
 
-@pytest.mark.parametrize("pool", ["fermionic", "qeb", "qubit", "ceo", "ceo-ovp"])
+# Every pool except the spin-orbit ones, which belong to a spinor model (they change the alpha/beta
+# parity, and this H2 is a collinear closed shell).
+COLLINEAR_POOLS = [
+    pool for pool in _native.OPERATOR_POOLS if not _native.pool_capabilities(pool)["spin_orbit"]
+]
+
+
+@pytest.mark.parametrize("pool", COLLINEAR_POOLS)
 def test_quantum_state_solver_view_and_checkpoint_have_the_same_physical_state(pool):
     atoms = h2()
     with Mandacaru(

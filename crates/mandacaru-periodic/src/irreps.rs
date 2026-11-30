@@ -3,8 +3,8 @@
 //! double-group adapters.
 use super::setup::{symmetry::rotation_tables, PeriodicSetup};
 use super::space_group::{
+    detect::{detect, Magnetism, Structure, Tolerances},
     double_group::{CorepKind, DoubleGroup},
-    find, Cell,
 };
 use super::wannier::sampling::lattice as crystal_lattice;
 use super::{invalid, solver, Crystal, KPoint, PeriodicResult};
@@ -411,15 +411,15 @@ pub fn crystal_double_group(c: &Crystal, k_frac: [f64; 3]) -> Result<DoubleGroup
         let f = inv * Vector3::from(*center);
         fractional.push([f[0], f[1], f[2]]);
     }
-    let ops = find(
-        &Cell {
-            lattice,
-            fractional: &fractional,
-            labels: &labels,
-        },
-        1e-4,
+    // The one detection; the lattice is the grid's (vectors as columns), as `Structure` takes it.
+    let structure = Structure::from_columns(lattice, &fractional, &labels);
+    let detection = detect(
+        &c.context,
+        &structure,
+        &Magnetism::None,
+        Tolerances::DEFAULT,
     )?;
-    DoubleGroup::from_operations(&ops, &lattice, None, Some(k_frac))
+    DoubleGroup::from_operations(&detection.operations, &lattice, None, Some(k_frac))
 }
 
 /// Construct exact PAW AO transformation matrices `D_ao[g]` (`(2m, 2m)` spin-major if `c.spinor`,

@@ -118,7 +118,10 @@ training steps. A softmax keeps every operator at a positive probability, so
 every insertion has its reverse deletion; a proposal whose scores underflow to a
 zero probability raises instead. The model is fixed throughout a chain and the
 distribution at a state depends only on that state, so the Metropolis-Hastings
-ratio stays exact.
+ratio stays exact. The position of an edit is not drawn by this model: a deletion,
+a replacement or an insertion slot uses VASQA's positional weights ([which
+position](vasqa.md)), unless a ready model with a delete head draws the removal
+position itself.
 
 $p_{\mathrm{ML}}$ comes from a graph neural network in three pieces:
 
@@ -145,8 +148,11 @@ $p_{\mathrm{ML}}$ comes from a graph neural network in three pieces:
 `transfer=True` works for VALSQA exactly as for VASQA ([along a
 trajectory](vasqa.md)): in a relaxation or scan, each geometry's chain starts
 from the ansatz the previous geometry reported, and `transfer_steps` sets the
-shorter chain that allows. `update_between_geometries=True` is accepted, but the
-graph model is carried over unchanged: its training is offline.
+shorter chain that allows. So do `transfer_temperature`, `transfer_from` (a donor
+must be a VALSQA calculator too: the method has to match) and the frozen architecture
+of `transfer_steps=0`, which VASQA's tutorial describes along with
+`result.transfer["architecture_changed"]`. `update_between_geometries=True` is accepted,
+but the graph model is carried over unchanged: its training is offline.
 
 ```python
 from ase.optimize import BFGS

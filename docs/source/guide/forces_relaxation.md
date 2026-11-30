@@ -29,8 +29,8 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | --- | --- |
 | `rhf`, `uhf`, `dft` with an all-electron basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
-| `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions |
-| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model, `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
+| `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions; a Z2-tapered register (`taper=True`, `vqe` and `adapt-vqe`) has the same force, its densities read through the lift to the fermionic register |
+| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the dense force at `truncation` 0 and raises above it; `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
 | `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`, `hubbard_u` included) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
@@ -351,8 +351,9 @@ A supercell and what else is refused:
 - a PAW-LCAO supercell model that drops pairs raises `NotImplementedError` (its
   Cholesky factors are stored per translation orbit, `Eri::Translated`, with no
   derivative), and so does a model over complex Bloch orbitals
-  (`crystal_orbitals="k-space"`) at every truncation, a packed Coulomb table, a
-  spinor reference and a Z2-tapered register;
+  (`crystal_orbitals="k-space"`) at every truncation, a packed Coulomb table and a
+  spinor reference (a Z2-tapered register has the force: H2, state-vector and subspace
+  routes, equal to the untapered one);
 - `mp2_natural_orbitals()` and `measurement_scheme="double-factorized"` raise on
   this model whatever the force does.
 
@@ -372,9 +373,19 @@ and the spin-orbit term adds the derivative of its projections.
 
 The conditions, each a `NotImplementedError` naming it:
 
-- a double-factorized spinor model is refused; a frozen core and an active space
+- a double-factorized spinor model is refused only at a `truncation` above 0 (the
+  message says "truncated double-factorized"; the force would need the derivative of
+  the dropped leaf pairs, which no spinor engine gives). At `truncation` 0 only
+  round-off pairs are dropped and the force is the dense one. Use `truncation` 0 or
+  `"representation": "dense"`; a frozen core and an active space
   of Kramers pairs ([the active space](active_space.md)) have the force of the
   state embedded in the whole spinor space (the response uses the full tensors);
+- a model built with `active_space={"symmetry": True}` is refused (a spinor crystal's labeled
+  Bloch model too, whose orbitals are turned the same way): its spinors are turned
+  inside the degenerate clusters of the reference into eigenvectors of the double
+  group's generators ([the labels](#spinor-active-space-symmetry)), a frame the spinor
+  force does not pair with the reference's. Build the model without `symmetry` to get
+  the force;
 - the two spinors of a Kramers pair are in a deterministic frame (the spin
   projection on a fixed axis is diagonal inside the pair), and the force follows
   its rotation with the geometry, so a state that is not invariant under the
@@ -689,3 +700,132 @@ force convention and the scheme details to the run log, and
 and net force and ASE's verdict. Scripts for relaxation and dynamics with the
 supported methods are in `examples/relaxation/` and
 `examples/molecular_dynamics/`.
+
+(forces-symmetry-constraint)=
+### Keeping the symmetry
+
+A relaxation that starts in a point group (a molecule) or a space group (a crystal)
+can drift out of it through round-off in the forces. `calc.symmetry_constraint()`
+returns an ASE constraint that keeps the group. It is opt-in: a calculator that is
+never given the constraint returns the same forces as before. Attach it to the atoms
+the calculator is attached to, after the calculator (the constraint reads the
+structure off it):
+
+```python
+from ase.build import molecule
+from ase.optimize import BFGS
+
+atoms = molecule("NH3")
+atoms.center(vacuum=3.0)
+atoms.calc = Mandacaru(method="rhf",
+                       basis={"name": "PAW-LCAO", "size": "SZ"},
+                       grid_spacing=0.25)
+constraint = atoms.calc.symmetry_constraint()
+print(constraint)                      # the group found, with its order
+atoms.set_constraint(constraint)
+BFGS(atoms, logfile=None).run(fmax=0.05, steps=30)
+```
+
+The group is found once, when the constraint is built, with the detection tolerances
+of [the symmetry view](#bloch-symmetry) (1e-4 bohr for a molecule's and a crystal's
+positions), and held for the whole run. It is never found again, so a step cannot
+leave the group for a subgroup unnoticed. The starting positions are not refined: a
+structure that is symmetric only to the tolerance keeps the subgroup it has, and
+`print(constraint)` (or `constraint.label`) says which group that is. ASE hands the
+constraint every force, optimizer step and, in dynamics, every set of momenta, and
+the constraint projects each onto the displacements that keep the group. For a force
+the projection is
+
+$$
+F_A \;\to\; \frac{1}{|G|} \sum_{R \in G} R^{\mathsf T} F_{g_R(A)},
+$$
+
+where $g_R(A)$ is the atom that the operation $R$ sends atom $A$ to; a step is
+`current + P (new - current)` with the same projection $P$. Exercised so far: BFGS
+steps, forces and momenta; a molecular dynamics run and a nudged elastic band are
+not. A crystal with a k-reduced mesh already symmetrizes its forces in the
+calculation, and that is unchanged.
+
+**What a Cartesian grid carries.** The constraint sees the geometry and never the
+grid. The projection is the orthogonal projector onto a linear subspace of the
+positions, so a projected force is the exact gradient of the grid's energy restricted
+to the symmetric geometries. A real-space grid, though, carries only the operations
+that map the grid onto itself: mirrors and 90-degree rotations through grid planes,
+and not, for example, a threefold axis. For a group the grid does not carry, the raw
+force has a symmetry-breaking part, and the projection discards it. The relaxation
+then ends at the stationary point of the grid energy restricted to symmetric
+geometries, which is not a stationary point of the raw force. Measured on one case, a
+molecule with a synthetic PAW-LCAO dataset on a coarse 0.5 bohr grid: for an
+equilateral H$_3^+$ (D3h) the projection discarded 4.18 eV/Å of a raw force of
+5.92 eV/Å, while for H$_2$ and for a C2v H$_3^+$ with every atom on a grid node it
+discarded round-off (about 1e-13 eV/Å). The ammonia above has a threefold axis, which the
+grid does not carry, so expect that discarded part there. No magnitude is claimed for the shipped datasets, a finer
+grid or a crystal. A state that breaks the symmetry (a degenerate
+ground state with unsymmetric forces) leaves such a part too.
+
+`constraint.discarded_force` tells you how much the projection threw away. It is the
+largest per-atom norm of the force part that the last force adjustment removed, in
+eV/Å, and `None` before the first force. It is near zero when the raw force already
+holds the group, and it is the size of the symmetry-breaking part when it does not, so
+a value that is not small says that the grid (or the state) does not carry the group
+and that the relaxation is following the restricted energy. A copy of the constraint
+shares the value: it reports the last force that any copy adjusted.
+
+**What it refuses.** Nothing is dropped silently. These raise `NotImplementedError`:
+a structure whose group is the identity alone ("there is no symmetry to keep"); a
+step or a call on positions that no longer hold the group, naming the operation and
+the miss; a change of a crystal's cell (a cell filter cannot move the cell); a repeat
+into a supercell; a molecule with initial magnetic moments (the group of its nuclei is
+not what a moment pattern keeps); and a moment off the z axis without a spin-orbit
+calculation. These raise `ValueError`: a basis that is not PAW-LCAO or UPAW-LCAO
+(geometry optimization trusts only those forces), and a selection or reordering of the
+atoms. A magnetic crystal keeps the magnetic group that the calculation's own setup
+keeps for its initial moments, collinear or axial according to whether the
+calculation has a spin-orbit dataset.
+
+**What it does not do.**
+
+- The run log and `write_optimization_summary` record the calculator's raw forces,
+  while ASE converges on the projected ones, so the maximum force in the log can be
+  larger than the force ASE tests against `fmax`.
+- The constraint has no `todict`, so a trajectory written with `trajectory=` holds the
+  frames without it, and a restart attaches the constraint again.
+- `atoms.get_number_of_degrees_of_freedom()` counts only the symmetric displacements:
+  the constraint removes the others (`3 n` less the dimension of the symmetric
+  displacements).
+
+(forces-vasqa-trajectories)=
+### VASQA along a trajectory
+
+`vasqa` and `valsqa` search an ansatz at every geometry, so each geometry is its
+own chain, and a chain that edits the ansatz can switch architecture between two
+neighboring geometries. Three recipes cover a trajectory (all in the PAW-LCAO
+basis, whose forces are the ones to trust; each is written out, with its options,
+in [the VASQA tutorial](../tutorial/vasqa.md)):
+
+- **Relaxation:** `transfer=True` with a short `transfer_steps` starts each
+  geometry from the previous ansatz, optionally on a cold `transfer_temperature`.
+  A positive `transfer_steps` lets the chain edit the ansatz, so the architecture
+  can still switch between geometries.
+- **Molecular dynamics:** `transfer=True` with `transfer_steps=0` freezes the
+  architecture and re-relaxes only its angles, so the energy is one smooth branch
+  and the NVE energy is conserved up to the integrator's error (H$_2$, 40
+  steps of 0.5 fs: a bounded oscillation of 5.79 meV, no jump; a small
+  two-orbital system, see the tutorial); `result.transfer["architecture_changed"]`
+  counts the switches. A geometry that refuses the carried ansatz runs a full
+  `max_steps` search, so keep `max_steps` modest.
+- **Nudged elastic band:** one calculator per image with `transfer=True`, each
+  interior image starting either from the empty sequence or, built and evaluated in
+  order from the reactant, seeded with `transfer_from=` the calculator of the image
+  before it (a seed from the reactant alone loses overlap with the distance). On the
+  measured band the two starts gave the same barrier to within 0.1 meV, so neither is
+  preferred; but neighbor seeding never reached the barrier image there (the step into
+  image 4 was refused at an overlap of 0.8618 and the image started empty), so the tie
+  does not measure it at the barrier. The tutorial runs both on the collinear proton
+  transfer in H$_3^+$ and gives the measurement.
+
+`transfer` is verified on molecules only; on a crystal it is declined where the
+matched orbital phases are complex (k-space Bloch orbitals).
+
+`examples/vasqa/03_vasqa_molecular_dynamics.py` and
+`examples/vasqa/04_vasqa_neb.py` run the last two.

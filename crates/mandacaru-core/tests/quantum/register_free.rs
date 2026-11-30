@@ -6,6 +6,7 @@ use mandacaru_core::persistence::Document;
 use mandacaru_core::persistence::ModelDocument;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_quantum::tapering::Taper;
 use mandacaru_quantum::{
     execution::CircuitExecution, execution::Request, execution::Response, optimizer::Method,
     optimizer::Options, QuantumProblem, SolveOptions, Space,
@@ -160,6 +161,53 @@ fn tapering_keeps_the_problem_register_free() {
             < 1e-12
     );
     assert!(ctx.memory_used() < 32 << 20);
+}
+
+/// The memory `Taper::operator` takes at 50 qubits, in a context of its own, per input term:
+/// the Hamiltonian and its square (every term commutes with the generators), alone and carrying
+/// one decomposition group as large as the operator itself (a molecular Hamiltonian's one- and
+/// two-body groups together hold its terms once more).
+///
+/// The counter is the `Context` reservation, the engine's own measure of its allocations; the
+/// peak RSS of a fresh process is measured separately (`VASQA_LOG.md`, SY-3.4 E1).
+#[test]
+fn tapering_memory_per_term_at_fifty_qubits() {
+    let ctx = context();
+    let encoding = Encoding::new("jordan_wigner", N, [1, 1]).unwrap();
+    let h = hamiltonian(&ctx, false);
+    let taper = Taper::find(&ctx, &h, encoding.reference())
+        .unwrap()
+        .expect("the hops leave Z2 symmetries");
+    let square = h.compose(&ctx, &h).unwrap();
+    let mut grouped = square.copy_into(&ctx).unwrap();
+    grouped.decomposition.push(square.copy_into(&ctx).unwrap());
+    // (name, operator, bytes per input term the peak may take): the output's own reservation
+    // (128 B), the mapped terms (32 B) while it is built, and for a group the same again.
+    for (name, operator, per_term) in [
+        ("H", &h, 160),
+        ("H^2", &square, 160),
+        ("H^2 with a group of its size", &grouped, 288),
+    ] {
+        let fresh = context();
+        let out = taper.operator(&fresh, operator).unwrap();
+        let peak = fresh.memory_peak();
+        println!(
+            "tapering {name}: {} generators, {} -> {} terms, {} -> {} qubits, peak {peak} B \
+             ({:.1} B per input term)",
+            taper.generators.len(),
+            operator.terms.len(),
+            out.terms.len(),
+            operator.n,
+            out.n,
+            peak as f64 / operator.terms.len() as f64
+        );
+        // The composition with the Cliffords it replaced took about 1400 B per term.
+        assert!(
+            peak <= per_term * operator.terms.len(),
+            "{name}: tapering peaked at {peak} B for {} terms",
+            operator.terms.len()
+        );
+    }
 }
 
 /// Smooth synthetic landscape, the same for any problem that asks the same questions.

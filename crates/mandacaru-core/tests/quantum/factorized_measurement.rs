@@ -207,8 +207,20 @@ fn complex_spin_free_integrals_and_a_tensor_without_pair_symmetry_are_refused() 
     let mut complex = model(&ctx, "H2");
     complex.one.as_mut_slice()[0].im = 0.1;
     assert!(complex.factorized_measurement(&ctx).is_err());
-    let mut asymmetric = model(&ctx, "H2");
-    asymmetric.two.as_mut_slice()[1].re += 0.3;
+    // A tensor of the model's own values with one element moved, kept dense as given.
+    let base = model(&ctx, "H2");
+    let mut two = base.dense_two(&ctx, "the copy").unwrap().to_vec();
+    two[1].re += 0.3;
+    let asymmetric = Model::new(
+        &ctx,
+        base.m,
+        base.particles,
+        ctx.copy_slice(base.one.as_slice()).unwrap(),
+        ctx.copy_slice(&two).unwrap(),
+        base.constant,
+        false,
+    )
+    .unwrap();
     assert!(asymmetric.factorized_measurement(&ctx).is_err());
 }
 

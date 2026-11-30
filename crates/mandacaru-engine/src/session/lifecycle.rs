@@ -47,7 +47,8 @@ pub struct RunValidation<'a> {
     pub capability: Capability,
     pub log_expressivity: bool,
     pub shots: f64,
-    pub taper: bool,
+    /// `sector="symmetry"`: a state-vector basis restricted to the reference's symmetry labels.
+    pub symmetry_sector: bool,
     pub has_geometry: bool,
     pub is_periodic: bool,
     pub has_load_crystal: bool,
@@ -68,10 +69,10 @@ pub fn validate_run(v: &RunValidation<'_>) -> Result<RunRoute, RequestError> {
                 .into(),
         ));
     }
-    if v.log_expressivity && v.taper {
+    if v.symmetry_sector && v.shots > 0.0 {
         return Err(RequestError::Value(
-            "log_expressivity compares with the Haar dimension of the particle-number \
-             sector, which a tapered register does not have: use taper=False"
+            "the symmetry sector is a state-vector basis; a shot-based run builds none. Use \
+             taper=True to spend symmetry on qubits"
                 .into(),
         ));
     }
@@ -179,11 +180,7 @@ pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), Request
 }
 
 /// Returns the ASE `implemented_properties` list for a calculator configuration.
-pub fn implemented_properties(
-    capability: Capability,
-    taper: bool,
-    kinetic: &str,
-) -> Vec<&'static str> {
+pub fn implemented_properties(capability: Capability, kinetic: &str) -> Vec<&'static str> {
     let mut values = vec!["energy", "free_energy"];
     if capability.name == "dft" || capability.quantum {
         values.push("stress");
@@ -191,7 +188,7 @@ pub fn implemented_properties(
     if capability.name == "dft" {
         values.push("magmom");
     }
-    if capability.forces && !taper && kinetic == "spectral" {
+    if capability.forces && kinetic == "spectral" {
         values.push("forces");
     }
     values
@@ -260,7 +257,6 @@ pub struct CalculateSpec<'a> {
     pub properties: &'a [String],
     pub is_periodic: bool,
     pub precision: &'a str,
-    pub taper: bool,
     pub kinetic: &'a str,
     pub project_translation_false: bool,
     pub n_atoms: usize,
@@ -273,7 +269,6 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
         properties,
         is_periodic,
         precision,
-        taper,
         kinetic,
         project_translation_false,
         n_atoms,
@@ -281,7 +276,7 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
     } = spec;
     let want_forces = properties.iter().any(|p| p == "forces");
     let want_stress = properties.iter().any(|p| p == "stress");
-    if want_forces && (!capability.forces || taper || (!is_periodic && kinetic != "spectral")) {
+    if want_forces && (!capability.forces || (!is_periodic && kinetic != "spectral")) {
         return Err(RequestError::Engine(Error::Unsupported(
             "forces require a supported native calculation with spectral kinetic energy".into(),
         )));
@@ -517,7 +512,7 @@ mod tests {
             capability: cap("dft"),
             log_expressivity: false,
             shots: 0.0,
-            taper: false,
+            symmetry_sector: false,
             has_geometry: true,
             is_periodic: false,
             has_load_crystal: false,
@@ -611,7 +606,6 @@ mod tests {
             properties: &props,
             is_periodic: false,
             precision: "float64",
-            taper: false,
             kinetic: "spectral",
             project_translation_false: false,
             n_atoms: 2,
@@ -628,7 +622,6 @@ mod tests {
             properties: &props,
             is_periodic: false,
             precision: "float32",
-            taper: false,
             kinetic: "spectral",
             project_translation_false: false,
             n_atoms: 2,
@@ -641,7 +634,6 @@ mod tests {
             properties: &["stress".to_string()],
             is_periodic: false,
             precision: "float64",
-            taper: false,
             kinetic: "spectral",
             project_translation_false: false,
             n_atoms: 2,

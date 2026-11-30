@@ -13,15 +13,28 @@ Two options choose how the operators are held.
 
 * `sector` restricts every operator and state to the particle-number sector, the
   `C(M, n_alpha) C(M, n_beta)` states with the right electron counts, instead of
-  all $2^n$. It is `True`, `False` or `None`; `None` (the default) means on
-  unless the pool is `"qubit"` (it conserves no particle number), `"spin-orbit"` or
-  `"spin-orbit-generalized"` (they conserve the total electron count but mix alpha and
-  beta), or the ansatz is
-  the HVA.
+  all $2^n$. It is `True`, `False`, `None` or `"symmetry"`; `None` (the default) means
+  on unless the pool is `"qubit"` (it conserves no particle number), `"spin-orbit"` or
+  `"spin-orbit-generalized"` on a collinear model (they conserve the total electron
+  count but mix alpha and beta; a spinor model keeps its total-number sector with
+  them), or the ansatz is the HVA or `taper=True`.
+* `sector="symmetry"` goes one step further and keeps only the determinants of the
+  number sector that share the reference's symmetry labels: the $Z_2$ parities of the
+  Hamiltonian (found by the same search and noise cut as `taper=True`, which reports
+  the terms it drops), the total crystal momentum and the Abelian
+  point characters. It shrinks the local state vector and the matrices built on it,
+  and spends no qubit. It is refused with `shots > 0`, `ansatz="hva"`,
+  `pool="qubit"` and `transfer=True`. What it saves depends on what the Hamiltonian
+  shows: H2 goes from 4 determinants to 2 and water (`HAO` basis, 0.35 Angstrom grid)
+  from 225 to 117; the further reduction on larger molecules needs orbitals that carry
+  the point-group classes. No memory
+  saving has been measured. [The options reference](#options-reference) has the counts
+  and what the restricted basis does not hold.
 * `sparse` is `True` or `False` and holds the operators in compressed sparse
   form instead of dense matrices.
 
-Both are booleans; any other value, including a string, is refused.
+`sparse` is a boolean, and `sector` takes the four values above; any other value,
+including another string, is refused.
 
 ```python
 from ase.build import molecule
@@ -109,8 +122,18 @@ fewer factors and less memory.
 (double-factorized-representation)=
 ### The double-factorized representation of the active space
 
-By default the Hamiltonian of the active space holds its $n^4$ two-electron tensor
-(`"representation": "dense"`). With
+By default the Hamiltonian of the active space holds its two-electron tensor over the
+$n$ active orbitals (`"representation": "dense"`). A model over real orbitals stores
+that tensor packed by its permutation symmetry,
+$(pq|rs)=(qp|rs)=(pq|sr)=(rs|pq)=\dots$: about $n^4/8$ real numbers instead of $n^4$
+complex ones (440 bytes against 4096 for 4 orbitals, 1848 against 20736 for 6). Complex
+Bloch orbitals and spinor models keep all $n^4$ complex numbers. The stored values are
+those of the transform, so the Pauli coefficients move only at its round-off (1e-17 Ha)
+and the energies agree to 12 digits. The model's `two_body` array is still the dense
+`(n, n, n, n)` array, expanded on demand, and Hamiltonian files and checkpoints hold the
+Pauli operator, not the tensor. This is the stored size of the tensor, not a lower peak
+memory of a run: the Python array, MP2 natural orbitals and the factorized measurement
+still expand $n^4$ numbers temporarily. With
 
 ```python
 two_body={"method": "cholesky", "representation": "double-factorized",
@@ -147,7 +170,7 @@ $1.1\times10^{-3}$ and $1.5\times10^{-3}$ eV at truncations of 0.0027, 0.027 and
 0.27 eV, each inside its bound (the state is not re-optimized). Building the qubit
 Hamiltonian of 20 of the 27 orbitals (40 qubits) in a fresh process peaked at 86
 to 100 MB of maximum resident memory across truncations of 0 to 1 eV (a spread
-of about 12 MB is the noise of the machine), against 870 MB for the dense tensor. The
+of about 12 MB is the noise of the machine), against 870 MB for the dense tensor (measured before it was packed). The
 number of Pauli terms in that run was 233,001 for the dense route and at every
 truncation. A truncation breaks the point-group zeros of a Hamiltonian, so in
 general it can raise the number of Pauli terms: the representation lowers memory,
@@ -184,8 +207,10 @@ peak process memory was measured; the representation is for larger $n$, where $n
 outgrows the number of leaves times $n^2$. At a truncation of 0 its ground energy equals the
 dense model's to 6e-12 Ha on 16 spinors and 4e-14 Ha with a frozen pair; at truncations of
 1e-6 to 1e-2 Ha the change of the exact ground energy (1.8e-11 to 1.5e-5 Ha) stays inside the
-bound (4.6e-9 to 9.6e-3 Ha). Its force and its `measurement_scheme="double-factorized"`
-raise (`NotImplementedError` and `ValueError`).
+bound (4.6e-9 to 9.6e-3 Ha). Its force is the dense force at a truncation of 0 and
+raises `NotImplementedError` above it; its `measurement_scheme="double-factorized"`
+raises `NotImplementedError` (the plan needs the dense two-body representation, which a
+spinor model takes with complex Givens networks).
 
 (scalability-force-memory)=
 ### The force and the four-index tensor

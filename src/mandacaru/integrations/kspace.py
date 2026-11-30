@@ -11,10 +11,10 @@ import numpy as np
 
 from .. import _native
 from ..analysis.kspace import CrystalSymmetry, IrreducibleZone, KPath
+from ..structure import geometry_value
 
 
-def structure(calculation):
-    """``(cell, pbc, scaled positions, atomic numbers)`` of the calculation's structure."""
+def _atoms(calculation):
     atoms = calculation.atoms
     if atoms is None:
         atoms = getattr(calculation, "_attached_atoms", None)
@@ -22,6 +22,23 @@ def structure(calculation):
         raise RuntimeError(
             "the calculation has no structure: attach it with `atoms.calc = calculation` or run it"
         )
+    return atoms
+
+
+def detection_arguments(calculation):
+    """``(native geometry, keywords)`` the native detection reads: the structure in Bohr, its
+    initial moments and whether the run is a spinor one, the inputs of the calculation's setup."""
+    geometry = geometry_value(_atoms(calculation))
+    return geometry.native(), {
+        "moments": geometry.magnetic_moments,
+        "moment_vectors": geometry.moment_vectors,
+        "spinor": bool(calculation._has_spin_orbit_dataset(geometry)),
+    }
+
+
+def structure(calculation):
+    """``(cell, pbc, scaled positions, atomic numbers)`` of the calculation's structure."""
+    atoms = _atoms(calculation)
     return (
         np.ascontiguousarray(atoms.cell.array, dtype=float),
         tuple(bool(p) for p in atoms.pbc),
@@ -46,34 +63,22 @@ def mesh(calculation, pbc):
     return size, bool(spec.get("gamma", False))
 
 
-def symmetry(calculation, symprec=1e-5):
-    """The space group of the calculation's structure."""
-    if not np.isfinite(symprec) or symprec <= 0:
-        raise ValueError("symprec must be positive and finite")
-    cell, _, positions, numbers = structure(calculation)
-    raw = _native.crystal_symmetry(cell, positions, numbers, float(symprec),
-                                   calculation.context)
-    return CrystalSymmetry(
-        number=int(raw["number"]),
-        international=str(raw["international"]),
-        point_group=str(raw["point_group"]),
-        rotations=np.asarray(raw["rotations"]),
-        translations=np.asarray(raw["translations"]),
-        n_operations=int(raw["n_operations"]),
-        n_pure_translations=int(raw["n_pure_translations"]),
-        symprec=float(raw["symprec"]),
-    )
+def symmetry(calculation):
+    """The space group of the calculation's structure, found as the calculation's setup finds it
+    (one native detection: the same tolerances, and the initial moments are read)."""
+    geometry, options = detection_arguments(calculation)
+    return CrystalSymmetry.from_native(
+        _native.crystal_symmetry(geometry, context=calculation.context, **options))
 
 
-def irreducible_zone(calculation, symprec=1e-5):
-    """The calculation's k-mesh reduced by the crystal's point group and time reversal."""
-    if not np.isfinite(symprec) or symprec <= 0:
-        raise ValueError("symprec must be positive and finite")
-    cell, pbc, positions, numbers = structure(calculation)
+def irreducible_zone(calculation):
+    """The calculation's k-mesh reduced as the setup reduces it with ``symmetry=True``: by the
+    operations its detection keeps that map the mesh onto itself; ``time_reversal`` states what
+    time reversal did there."""
+    _, pbc, _, _ = structure(calculation)
     size, gamma = mesh(calculation, pbc)
-    raw = _native.irreducible_zone(
-        calculation.context, cell, positions, numbers, list(size), gamma=gamma,
-        symprec=float(symprec))
+    geometry, options = detection_arguments(calculation)
+    raw = _native.irreducible_zone(calculation.context, geometry, list(size), gamma=gamma, **options)
     return IrreducibleZone(
         size=size,
         gamma=gamma,
@@ -82,6 +87,7 @@ def irreducible_zone(calculation, symprec=1e-5):
         full=np.asarray(raw["full"]),
         mapping=np.asarray(raw["mapping"]),
         rotations=np.asarray(raw["rotations"]),
+        time_reversal=raw["time_reversal"],
         space_group_operations=int(raw["space_group_operations"]),
         distinct_rotations=int(raw["distinct_rotations"]),
     )

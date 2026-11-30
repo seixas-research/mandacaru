@@ -214,6 +214,50 @@ pub fn highest_occupied(levels: &[f64], bands: usize, particles: &[usize]) -> Re
         .ok_or_else(|| Error::Invalid("an empty molecule has no occupied Fermi level".into()))
 }
 
+/// The standard deviation of a Gaussian density of states must be positive and finite (any unit:
+/// the rule is the one of the broadening itself, `models::spectrum::gaussian_dos`, and of the
+/// axis a density of states is drawn on, [`dos_energy_axis`]).
+pub fn check_dos_width(width: f64) -> Result<()> {
+    if width.is_finite() && width > 0. {
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "the DOS width must be positive and finite".into(),
+    ))
+}
+
+/// The electrons one level of a band structure holds: two for the only channel of a spin-restricted
+/// scalar calculation (each level is a spin pair), one for each channel of a spin-polarized one
+/// and for a spinor (the levels already carry the spin). The one owner of the rule: the crystal's
+/// occupations and the densities of states read it.
+pub fn level_degeneracy(spin_channels: usize, spinor: bool) -> f64 {
+    if spin_channels == 1 && !spinor {
+        2.
+    } else {
+        1.
+    }
+}
+
+/// How many Gaussian widths the energy axis of a density of states extends past the levels.
+pub const DOS_AXIS_WIDTHS: f64 = 8.;
+
+/// The energy axis (eV) of a Gaussian density of states of standard deviation `width_ev`: the
+/// width is checked first ([`check_dos_width`]) whichever axis is asked for, then the axis is
+/// `energies` as given, or spans the levels widened by [`DOS_AXIS_WIDTHS`] widths on each side
+/// ([`energy_axis`]).
+pub fn dos_energy_axis(
+    levels_ha: &[f64],
+    npoints: usize,
+    width_ev: f64,
+    energies: Option<&[f64]>,
+) -> Result<Vec<f64>> {
+    check_dos_width(width_ev)?;
+    match energies {
+        Some(axis) => Ok(axis.to_vec()),
+        None => energy_axis(levels_ha, npoints, width_ev, DOS_AXIS_WIDTHS),
+    }
+}
+
 /// `npoints` energies (eV) evenly spanning the levels (Hartree) widened by `scale * margin` (eV)
 /// on each side (eight Gaussian widths, for one), formed as an even spacing is
 /// (`start + i * step`, the last point exactly the end).

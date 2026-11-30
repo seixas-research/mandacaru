@@ -257,29 +257,84 @@ fn test_million_length_axis_sparse_grid() {
 }
 
 #[test]
-fn test_find_with_context_respects_budget() {
+fn test_detect_respects_budget() {
     use mandacaru_math::{Context, Error};
-    use mandacaru_periodic::space_group::find_with_context;
+    use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 
-    let lat = Matrix3::new(2.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 12.0);
+    let rows = [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 12.0]];
     let frac = [[0.0, 0.0, 0.0]];
-    let labels = [1];
-    let cell = Cell {
-        lattice: lat,
-        fractional: &frac,
-        labels: &labels,
-    };
+    let species = [1];
+    let structure = Structure::from_rows(rows, &frac, &species);
 
     // Tiny 64-byte budget must return Error::Budget
-    let ctx_tiny = Context::new(Some(1), 64);
-    let err = find_with_context(&ctx_tiny, &cell, 1e-5).unwrap_err();
+    let ctx_tiny = Context::new(Some(1), 64).unwrap();
+    let err = detect(&ctx_tiny, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap_err();
     match err {
         Error::Budget { .. } => {}
         other => panic!("expected Error::Budget, got {:?}", other),
     }
 
     // Sufficient budget succeeds
-    let ctx_ok = Context::new(Some(1), 10_000_000);
-    let ops = find_with_context(&ctx_ok, &cell, 1e-5).unwrap();
-    assert_eq!(ops.rotations.len(), 16);
+    let ctx_ok = Context::new(Some(1), 10_000_000).unwrap();
+    let detection = detect(&ctx_ok, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap();
+    assert_eq!(detection.operations.rotations.len(), 16);
+}
+
+/// A collinear or axial detection reads one moment per atom. An empty list (which would index
+/// past the end of the moment classes), a short one and a long one are refused by name, before
+/// the search, and the matching list is accepted.
+#[test]
+fn detect_refuses_a_moment_list_that_does_not_match_the_atoms() {
+    use mandacaru_math::{Context, Error};
+    use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
+
+    let rows = [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 12.0]];
+    let frac = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]];
+    let species = [1, 1];
+    let structure = Structure::from_rows(rows, &frac, &species);
+    let ctx = Context::new(Some(1), 10_000_000).unwrap();
+    for (magnetism, given, kind) in [
+        (Magnetism::Collinear(vec![]), 0, "collinear"),
+        (Magnetism::Collinear(vec![1.]), 1, "collinear"),
+        (Magnetism::Axial(vec![]), 0, "axial"),
+        (Magnetism::Axial(vec![[0., 0., 1.]; 3]), 3, "axial"),
+    ] {
+        let message = match detect(&ctx, &structure, &magnetism, Tolerances::DEFAULT) {
+            Err(Error::Invalid(message)) => message,
+            other => panic!("{kind} with {given} moments: expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            message,
+            format!("{given} moments were given for 2 atoms: a {kind} detection needs one moment per atom")
+        );
+    }
+    let kept = detect(
+        &ctx,
+        &structure,
+        &Magnetism::Collinear(vec![1., -1.]),
+        Tolerances::DEFAULT,
+    )
+    .unwrap();
+    assert!(kept.counts().0 >= 1);
+}
+
+/// Hexagonal hcp Mg is `P6_3/mmc` (No. 194, 24 operations) however it enters: the log's report
+/// and the setup's operations read one structure. A cubic cell cannot show a lattice read as
+/// columns where rows are meant (its matrix is symmetric); a hexagonal one gets the wrong metric.
+#[test]
+fn a_hexagonal_structure_gets_the_same_group_whether_it_enters_through_the_log_or_the_setup() {
+    use crate::setup_symmetry_support::{logged, magnesium};
+    let cell = magnesium(6);
+    let fields = logged(&cell);
+    assert!(
+        fields["space_group"].contains("No. 194") && fields["space_group"].contains("P6_3/mmc"),
+        "the log reports {:?}",
+        fields["space_group"]
+    );
+    assert!(
+        fields["space_group_operations"].starts_with("24 ("),
+        "the log counts {:?}",
+        fields["space_group_operations"]
+    );
+    assert_eq!(cell.symmetry().len(), 24, "the setup keeps 24 operations");
 }

@@ -271,6 +271,46 @@ fn the_small_values_the_views_print_are_computed_once() {
 }
 
 #[test]
+fn the_dos_axis_checks_the_width_first_whichever_axis_is_asked_for() {
+    let levels = [-1. / HARTREE_TO_EV, 1. / HARTREE_TO_EV];
+    // Eight widths of 0.25 eV on each side of levels at -1 and +1 eV.
+    let axis = derived::dos_energy_axis(&levels, 5, 0.25, None).unwrap();
+    assert_eq!(axis.len(), 5);
+    assert!(
+        (axis[0] + 3.).abs() < 1e-12 && (axis[4] - 3.).abs() < 1e-12,
+        "{axis:?}"
+    );
+    // Given energies come back as they are.
+    let given = [0.5, -2., 7.];
+    assert_eq!(
+        derived::dos_energy_axis(&levels, 5, 0.25, Some(&given)).unwrap(),
+        given
+    );
+    // A width that is not positive and finite is refused first, as the DOS width, on both routes
+    // (not as a margin that is not finite).
+    for width in [0., -0.1, f64::NAN, f64::INFINITY] {
+        for energies in [None, Some(&given[..])] {
+            let error = derived::dos_energy_axis(&levels, 5, width, energies).unwrap_err();
+            assert!(
+                error.to_string().contains("DOS width"),
+                "width {width}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_level_holds_two_electrons_only_in_the_one_channel_of_a_scalar_calculation() {
+    // Restricted and scalar: each level is a spin pair.
+    assert_eq!(derived::level_degeneracy(1, false), 2.);
+    // A spinor level carries its spin, and so does each channel of a spin-polarized calculation
+    // (a spinor generalized Hartree-Fock reference has one channel).
+    assert_eq!(derived::level_degeneracy(1, true), 1.);
+    assert_eq!(derived::level_degeneracy(2, false), 1.);
+    assert_eq!(derived::level_degeneracy(2, true), 1.);
+}
+
+#[test]
 fn a_rounded_total_rounds_as_python_does_on_the_exact_binary_value() {
     // 2.675 is below the decimal tie in binary: Python's round gives 2.67, not 2.68.
     assert_eq!(derived::round_total(&[2.675], 2), 2.67);

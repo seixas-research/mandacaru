@@ -46,11 +46,12 @@ impl PySnapshot {
         py.detach(|| self.inner.expectation(&self.context))
             .map_err(error)
     }
-    #[pyo3(signature=(*,sector=true,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
+    #[pyo3(signature=(*,sector=true,symmetry_sector=false,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
     fn problem(
         &self,
         py: Python<'_>,
         sector: bool,
+        symmetry_sector: bool,
         dense: bool,
         include_singles: bool,
         sparse: bool,
@@ -69,8 +70,8 @@ impl PySnapshot {
             .detach(|| {
                 self.inner.problem_in(
                     &self.context,
-                    mandacaru_quantum::Space::of(register_free, sector),
-                    dense,
+                    mandacaru_quantum::Space::requested(register_free, sector, symmetry_sector)?,
+                    dense && !symmetry_sector,
                     include_singles,
                 )
             })
@@ -82,6 +83,10 @@ impl PySnapshot {
         }
         if taper {
             py.detach(|| inner.taper()).map_err(error)?;
+        }
+        if symmetry_sector {
+            py.detach(|| inner.attach_register(mandacaru_quantum::Register::Symmetry, dense))
+                .map_err(error)?;
         }
         if sparse {
             super::quantum::attach_sparse(py, &mut inner)?;

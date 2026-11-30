@@ -37,6 +37,7 @@ mod reciprocal;
 mod relativity_numbers;
 mod separable;
 mod symmetric_solve;
+mod symmetry;
 mod tetrahedron;
 mod ts;
 mod viewer;

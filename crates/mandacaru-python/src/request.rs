@@ -69,7 +69,7 @@ fn into_dict<'py>(py: Python<'py>, entries: &Entries) -> PyResult<Bound<'py, PyD
 }
 
 /// Every method and what it can do, in the interface's order: `name`, `quantum`, `forces`,
-/// `periodic`, `default_pool`, `objective`, `solver`, `learned`.
+/// `periodic`, `default_pool`, `objective`, `solver`, `learned`, `whole_pool` (why the method keeps a molecule's operator pool whole, or `None`).
 #[pyfunction]
 pub fn method_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     methods::METHODS
@@ -84,6 +84,7 @@ pub fn method_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
             d.set_item("objective", m.objective)?;
             d.set_item("solver", m.solver)?;
             d.set_item("learned", m.learned)?;
+            d.set_item("whole_pool", m.whole_pool_reason())?;
             Ok(d)
         })
         .collect()
@@ -136,6 +137,14 @@ impl PySession {
             }
         }
         request::refuse_inapplicable(&name, &changed).map_err(raise)?;
+        // The `symmetrize` key of `scf_options=` is a flag whatever the method. Any mapping is
+        // read through its protocol, as the interface's `dict(scf_options or {})` reads it.
+        if let Some(scf) = options.get_item("scf_options")? {
+            if scf.is_truthy()? && scf.contains("symmetrize")? {
+                let symmetrize = value(&scf.get_item("symmetrize")?)?;
+                request::scf_symmetrize(Some(&symmetrize), false).map_err(raise)?;
+            }
+        }
         Ok(Self { capability })
     }
 
@@ -302,6 +311,22 @@ impl PySession {
             return Err(e);
         }
         result.map_err(raise)
+    }
+
+    /// The `sector=` option as the native `(sector, symmetry_sector)` flags (`resolve_sector`,
+    /// the one owner of its default and of what `sector="symmetry"` refuses). `spinor` is `None`
+    /// while the model is not built: what depends on it is resolved at the build.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_sector(
+        &self,
+        sector: &Bound<'_, PyAny>,
+        pool: Option<&str>,
+        hva: bool,
+        shots: f64,
+        transfer: bool,
+        spinor: Option<bool>,
+    ) -> PyResult<(bool, bool)> {
+        request::resolve_sector(&value(sector)?, pool, hva, shots, transfer, spinor).map_err(raise)
     }
 
     /// Checks `mapping`, `pool`, `ansatz`, `sector` and `project_translation`; returns the pool
@@ -571,17 +596,17 @@ impl PySession {
     }
 
     /// Returns the ASE `implemented_properties` list for this calculator configuration.
-    fn implemented_properties(&self, taper: bool, kinetic: &str) -> Vec<&'static str> {
-        lifecycle::implemented_properties(self.capability, taper, kinetic)
+    fn implemented_properties(&self, kinetic: &str) -> Vec<&'static str> {
+        lifecycle::implemented_properties(self.capability, kinetic)
     }
 
     /// Validates `run()` preconditions and returns the resolved route name.
-    #[pyo3(signature = (*, log_expressivity, shots, taper, has_geometry, is_periodic, has_load_crystal, has_supplied_quantum, crystal_orbitals, kpts_workers, bands_workers, exxdiv_treatment, xc))]
+    #[pyo3(signature = (*, log_expressivity, shots, symmetry_sector, has_geometry, is_periodic, has_load_crystal, has_supplied_quantum, crystal_orbitals, kpts_workers, bands_workers, exxdiv_treatment, xc))]
     fn validate_run(
         &self,
         log_expressivity: &Bound<'_, PyAny>,
         shots: f64,
-        taper: bool,
+        symmetry_sector: bool,
         has_geometry: bool,
         is_periodic: bool,
         has_load_crystal: bool,
@@ -603,7 +628,7 @@ impl PySession {
             capability: self.capability,
             log_expressivity: log_expr,
             shots,
-            taper,
+            symmetry_sector,
             has_geometry,
             is_periodic,
             has_load_crystal,
@@ -648,14 +673,13 @@ impl PySession {
     }
 
     /// Validates `calculate()` derivative preconditions and returns a plan dict.
-    #[pyo3(signature = (properties, *, is_periodic, precision, taper, kinetic, project_translation_false, n_atoms, is_paw_basis))]
+    #[pyo3(signature = (properties, *, is_periodic, precision, kinetic, project_translation_false, n_atoms, is_paw_basis))]
     fn validate_calculate<'py>(
         &self,
         py: Python<'py>,
         properties: Vec<String>,
         is_periodic: bool,
         precision: &str,
-        taper: bool,
         kinetic: &str,
         project_translation_false: bool,
         n_atoms: usize,
@@ -666,7 +690,6 @@ impl PySession {
             properties: &properties,
             is_periodic,
             precision,
-            taper,
             kinetic,
             project_translation_false,
             n_atoms,

@@ -638,7 +638,7 @@ impl Species {
             let l = count(&entry["l"])?;
             let principal_n = count(&entry["principal_n"])?;
             let radius = number(&entry["radius"])?;
-            if l > 8 || principal_n <= l || radius <= 0. {
+            if l > mandacaru_models::atom::MAX_L || principal_n <= l || radius <= 0. {
                 return Err(invalid("invalid PAW angular momentum or radius"));
             }
             let occupations = entry["occupations"]

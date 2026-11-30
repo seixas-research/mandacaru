@@ -2,6 +2,7 @@ use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{random::Rng, Context, C64};
 use mandacaru_quantum::{
     search::kernel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
+    search::vasqa::canonical_architecture, search::vasqa::SearchCheckpoint,
     search::vasqa::SearchOptions, QuantumProblem,
 };
 use serde_json::json;
@@ -31,14 +32,27 @@ fn architectures(pool: usize, maximum: usize) -> Vec<Vec<usize>> {
 fn proposal_mass_and_metropolis_balance_include_every_duplicate_edit() {
     let context = Context::new(Some(1), 16 << 20).unwrap();
     let kernel = Kernel::new(3, 3, [1.; 3]).unwrap();
-    // Importances as a function of the state (position and operator), as the driver's are.
+    // Weights that depend on the whole state (position and operator), as a learned proposal's do:
+    // the kernel is exact for any positive normalized weights, not only the positional ones.
+    let normalized = |raw: Vec<f64>| {
+        let total: f64 = raw.iter().sum();
+        raw.into_iter().map(|w| w / total).collect::<Vec<_>>()
+    };
     let removal = |state: &[usize]| {
-        let importances: Vec<f64> = state
-            .iter()
-            .enumerate()
-            .map(|(i, &op)| 1. / (1. + i as f64) + 0.1 * op as f64)
-            .collect();
-        kernel::removal(&importances, 0.4).unwrap()
+        normalized(
+            state
+                .iter()
+                .enumerate()
+                .map(|(i, &op)| 1. / (1. + i as f64) + 0.1 * op as f64)
+                .collect(),
+        )
+    };
+    let insertion = |state: &[usize]| {
+        normalized(
+            (0..=state.len())
+                .map(|s| 0.5 + 0.3 * s as f64 + 0.1 * state.iter().sum::<usize>() as f64)
+                .collect(),
+        )
     };
     let states = architectures(3, 3);
     let probabilities =
@@ -48,7 +62,7 @@ fn proposal_mass_and_metropolis_balance_include_every_duplicate_edit() {
     for source in &states {
         let p = probabilities(source);
         let actions = kernel
-            .actions(&context, source, &p, &removal(source))
+            .actions(&context, source, &p, &insertion(source), &removal(source))
             .unwrap();
         assert!((actions.items.iter().map(|(_, p)| p).sum::<f64>() - 1.).abs() < 1e-12);
         let mut exhaustive = BTreeMap::<Vec<usize>, f64>::new();
@@ -57,7 +71,14 @@ fn proposal_mass_and_metropolis_balance_include_every_duplicate_edit() {
         }
         for target in &states {
             let forward = kernel
-                .log_q(&context, target, source, &p, &removal(source))
+                .log_q(
+                    &context,
+                    target,
+                    source,
+                    &p,
+                    &insertion(source),
+                    &removal(source),
+                )
                 .unwrap();
             assert!((forward.exp() - exhaustive.get(target).copied().unwrap_or(0.)).abs() < 1e-13);
             let reverse = kernel
@@ -66,6 +87,7 @@ fn proposal_mass_and_metropolis_balance_include_every_duplicate_edit() {
                     source,
                     target,
                     &probabilities(target),
+                    &insertion(target),
                     &removal(target),
                 )
                 .unwrap();
@@ -98,9 +120,17 @@ fn proposal_mass_and_metropolis_balance_include_every_duplicate_edit() {
         }
     }
     let q = kernel
-        .log_q(&context, &[0, 0], &[0], &[0.2, 0.3, 0.5], &[1.])
+        .log_q(
+            &context,
+            &[0, 0],
+            &[0],
+            &[0.2, 0.3, 0.5],
+            &[0.3, 0.7],
+            &[1.],
+        )
         .unwrap()
         .exp();
+    // Inserting operator 0 next to a 0 matches both slots: their masses are summed.
     assert!((q - 0.2 / 3.).abs() < 1e-14);
     let action = Action {
         kind: Move::Insert,
@@ -177,12 +207,7 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
         let recorded = problem.search(&options, &[], &[]).unwrap();
         // A chain that records nothing does not copy the four source vectors into its step rows;
         // the other fields, and so the chain, are the recorded chain's.
-        let vectors = [
-            "source_gradients",
-            "source_probabilities",
-            "source_importances",
-            "source_removal",
-        ];
+        let vectors = ["source_gradients", "source_probabilities", "source_removal"];
         assert!(first
             .steps
             .iter()
@@ -200,6 +225,21 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
             })
             .collect();
         assert_eq!(first.steps, stripped);
+        // Nothing is measured to weigh a position: the recorded removal weights are the
+        // positional ones of the source's length, and no importance is recorded.
+        for row in &recorded.steps {
+            let removal: Vec<f64> = row["source_removal"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w.as_f64().unwrap())
+                .collect();
+            let length = row["source"].as_array().unwrap().len();
+            assert_eq!(
+                removal,
+                kernel::position_weights(length, options.position_temperature).unwrap()
+            );
+        }
         assert!(recorded.records.iter().any(|r| r["screened"] == true));
         assert_eq!(
             recorded
@@ -224,10 +264,9 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
             .unwrap();
         assert!(carried.solution.seed.as_ref().unwrap().kept);
         assert_eq!(carried.steps.len(), 3);
-        // With `warm_start = false` a sequence's cost and removal weights are the optimum from
-        // zeros, a function of the sequence alone: the transferred seed's rows equal the rows of a
-        // chain that was never transferred. (The seed used to be cached at its transferred-start
-        // optimum.)
+        // With `warm_start = false` a sequence's cost is the optimum from zeros and its removal
+        // weights are positional, both functions of the sequence alone: the transferred seed's rows
+        // equal the rows of a chain that was never transferred.
         let seed_sequence = json!(first.solution.indices);
         let mut compared = 0;
         for carried_row in carried
@@ -242,10 +281,6 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
             {
                 assert_eq!(carried_row["source_cost"], cold_row["source_cost"]);
                 assert_eq!(carried_row["source_removal"], cold_row["source_removal"]);
-                assert_eq!(
-                    carried_row["source_importances"],
-                    cold_row["source_importances"]
-                );
                 compared += 1;
             }
         }
@@ -268,44 +303,153 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
 }
 
 #[test]
-fn a_less_important_operator_is_more_likely_to_be_removed_or_replaced() {
-    let context = Context::new(Some(1), 16 << 20).unwrap();
-    let kernel = Kernel::new(3, 4, [1.; 3]).unwrap();
-    // Operator 0 was included with the largest gradient, the last one with the smallest.
-    let removal = kernel::removal(&[0.9, 0.4, 0.05], 0.5).unwrap();
-    assert!(
-        removal[0] < removal[1] && removal[1] < removal[2],
-        "{removal:?}"
-    );
-    let source = [0, 1, 2];
-    let p = [0.2, 0.3, 0.5];
-    let actions = kernel.actions(&context, &source, &p, &removal).unwrap();
-    let mass = |kind: Move, position: usize| -> f64 {
-        actions
-            .items
-            .iter()
-            .filter(|(a, _)| a.kind == kind && a.position == position)
-            .map(|(_, q)| q)
-            .sum()
-    };
-    for kind in [Move::Delete, Move::Replace] {
-        assert!(
-            mass(kind, 0) < mass(kind, 1) && mass(kind, 1) < mass(kind, 2),
-            "{kind:?}"
+fn the_checkpoint_records_the_position_temperature_and_a_resume_must_agree() {
+    let context = Context::new(Some(1), 64 << 20).unwrap();
+    {
+        let operator = Operator::new(
+            &context,
+            4,
+            &[
+                ("ZIII".into(), C64::new(0.3, 0.)),
+                ("XXII".into(), C64::new(0.2, 0.)),
+                ("YYII".into(), C64::new(0.2, 0.)),
+            ],
+        )
+        .unwrap();
+        let problem = QuantumProblem::new(
+            &context,
+            Encoding::new("jordan_wigner", 4, [1, 0]).unwrap(),
+            operator,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        // 0.3 is not a dyadic fraction: the round trip through JSON must keep every bit.
+        let options = SearchOptions {
+            max_steps: 6,
+            max_length: 4,
+            position_temperature: 0.3,
+            seed: 3,
+            ..Default::default()
+        };
+        let first = problem.search(&options, &[], &[]).unwrap();
+        assert_eq!(
+            first.checkpoint.position_temperature.to_bits(),
+            0.3_f64.to_bits()
         );
-        // Each position's share of the move is its removal weight.
-        let total: f64 = (0..3).map(|i| mass(kind, i)).sum();
-        for i in 0..3 {
-            assert!((mass(kind, i) / total - removal[i]).abs() < 1e-14);
+        let stored = first.checkpoint.to_json();
+        let restored =
+            SearchCheckpoint::from_json(&stored, problem.pool.len(), options.max_length).unwrap();
+        assert_eq!(
+            restored.position_temperature.to_bits(),
+            options.position_temperature.to_bits()
+        );
+        let longer = SearchOptions {
+            max_steps: 9,
+            ..options.clone()
+        };
+        let resumed = problem
+            .resume_search(&longer, &restored, None, None)
+            .unwrap();
+        assert_eq!(resumed.steps.len(), 3);
+        // Another position temperature is another kernel: the resume raises.
+        let other = SearchOptions {
+            position_temperature: 0.5,
+            ..longer
+        };
+        assert!(problem
+            .resume_search(&other, &restored, None, None)
+            .is_err());
+        // A checkpoint without the field, or with an invalid one, is refused, never defaulted.
+        for broken in [None, Some(json!(0.)), Some(json!(-1.)), Some(json!("0.3"))] {
+            let mut value = stored.clone();
+            match broken {
+                None => {
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("position_temperature");
+                }
+                Some(bad) => value["position_temperature"] = bad,
+            }
+            assert!(SearchCheckpoint::from_json(&value, problem.pool.len(), 4).is_err());
         }
     }
-    // Equal importances are a uniform choice, and there is no swap move.
-    assert_eq!(kernel::removal(&[0.3, 0.3], 0.5).unwrap(), vec![0.5, 0.5]);
-    assert_eq!(kernel::removal(&[0., 0.], 0.5).unwrap(), vec![0.5, 0.5]);
-    assert!(actions
-        .items
-        .iter()
-        .all(|(a, _)| a.kind != Move::Replace || a.operator != source[a.position]));
+    assert_eq!(context.memory_used(), 0);
+}
+
+#[test]
+fn position_temperature_is_validated() {
+    let base = SearchOptions::default();
+    assert_eq!(base.position_temperature, 0.5);
+    for bad in [0., -0.5, f64::NAN, f64::INFINITY] {
+        assert!(SearchOptions {
+            position_temperature: bad,
+            ..base.clone()
+        }
+        .validate()
+        .is_err());
+    }
+    // A temperature whose weights underflow (exp(-(1 - 1/L) / tau_p) below the smallest normal
+    // number at the longest sequence) would lose the reverse support of an edit: refused, by name.
+    let underflow = SearchOptions {
+        position_temperature: 1e-3,
+        ..base.clone()
+    }
+    .validate()
+    .unwrap_err()
+    .to_string();
+    assert!(underflow.contains("position_temperature"), "{underflow}");
+    // One operator at most has no spread at all, so even a tiny temperature is harmless there.
+    assert!(SearchOptions {
+        position_temperature: 1e-3,
+        max_length: 1,
+        ..base.clone()
+    }
+    .validate()
+    .is_ok());
+    assert!(SearchOptions {
+        position_temperature: 0.25,
+        ..base
+    }
+    .validate()
+    .is_ok());
+}
+
+#[test]
+fn the_canonical_architecture_merges_adjacent_operators_and_drops_identities() {
+    let canonical = |indices: &[usize], parameters: &[f64]| {
+        canonical_architecture(indices, parameters).expect("paired lists")
+    };
+    // A zero angle is an identity gate.
+    assert_eq!(canonical(&[3, 5], &[0., 0.2]), [5]);
+    assert_eq!(canonical(&[3, 5], &[1e-14, 0.2]), [5]);
+    assert_eq!(canonical(&[3, 5], &[2e-14, 0.2]), [3, 5]);
+    // Adjacent equal operators are one: e^{aG} e^{bG} = e^{(a+b)G}.
+    assert_eq!(canonical(&[5, 5], &[0.1, 0.1]), [5]);
+    assert_eq!(canonical(&[5, 5, 5], &[0.1, 0.1, 0.1]), [5]);
+    // One stack pass: an equal operator adds its angle into the top, and a top whose angle falls to
+    // zero is popped, so (+t, -t) cancels and a run that sums to zero leaves no operator.
+    assert_eq!(canonical(&[5, 5], &[0.1, -0.1]), Vec::<usize>::new());
+    assert_eq!(canonical(&[2, 5, 5, 7], &[0.3, 0.1, -0.1, 0.4]), [2, 7]);
+    // Equal operators with another between them are a real edit: nothing merges.
+    assert_eq!(canonical(&[5, 7, 5], &[0.1, 0.2, 0.1]), [5, 7, 5]);
+    assert_eq!(canonical(&[], &[]), Vec::<usize>::new());
+    // An identity between equal operators does not separate them: the state is e^{(a+b)G}.
+    assert_eq!(canonical(&[5, 7, 5], &[0.1, 0., 0.1]), [5]);
+    assert_eq!(canonical(&[5, 7, 5], &[0.1, 0., -0.1]), Vec::<usize>::new());
+    assert_eq!(canonical(&[5, 7, 5], &[0.1, 1e-14, 0.1]), [5]);
+    // A pair that cancels leaves its neighbors adjacent, and they merge in turn.
+    assert_eq!(canonical(&[5, 7, 7, 5], &[0.1, 0.2, -0.2, 0.1]), [5]);
+    // The lists pair one for one: a shorter or a longer angle list is an error, not a truncation.
+    assert!(canonical_architecture(&[5, 7], &[0.1]).is_err());
+    assert!(canonical_architecture(&[5], &[0.1, 0.2]).is_err());
+    // The same architecture however it was reached compares equal.
+    assert_eq!(
+        canonical(&[2, 2, 7, 0], &[0.4, 0.1, 0.2, 0.]),
+        canonical(&[2, 7], &[0.5, 0.2])
+    );
 }
 
 #[test]

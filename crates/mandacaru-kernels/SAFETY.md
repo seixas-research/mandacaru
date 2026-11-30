@@ -29,7 +29,7 @@ from `mandacaru-core` only, and every call requires the contracts below.
 | One-body | `psi[M,G]`, `potential[G]`, inverse metric `[9]`, and separate kinetic/local outputs `[M,M]`; `G=nx*ny*nz`. Each worker owns disjoint output columns and a private Laplacian scratch field. |
 | Laplacian | Input and separate output `[N,nx,ny,nz]`, inverse metric `[9]`; workers own disjoint field/x planes. |
 | Projectors | `psi[M,G]`, `chi[P,G]`, output `[M,P]`; workers own disjoint orbital rows. |
-| Real/Bloch shells | Coordinates `[3,G]`, center `[3]`, strictly increasing knots `[B]` with `B>=2`, interval-major cubic coefficients `[B-1,4]`, valid angular indices `-l..l`, derivative `-1..2`, destination row indices inside `M`. Bloch inputs additionally need translations `[I,3]`, phases `[K,I]` and output `[K,M,G]`. Real outputs use `[M,G]`. Destination rows must be unique to prevent overlapping writes. `bloch::bloch_shell_weighted` (Rust-internal, no `extern` symbol) is `bloch_shell` plus one by-value `weight` in `-1..=2`: `-1` is the plain sum, `0..=2` is allowed only with `derivative` in `0..=2` and multiplies every image's derivative by that component of its own argument `r - center - R` (the strain tangent); it reads no extra memory, so the pointer contract above is its whole contract. `bloch::bloch_shell` keeps its signature and calls it with `-1`. |
+| Real/Bloch shells | Coordinates `[3,G]`, center `[3]`, strictly increasing knots `[B]` with `B>=2`, interval-major cubic coefficients `[B-1,4]`, valid angular indices `-l..l`, derivative `-1..2`, destination row indices inside `M`. Bloch inputs additionally need translations `[I,3]`, phases `[K,I]` and output `[K,M,G]`. Real outputs use `[M,G]`. Destination rows must be unique to prevent overlapping writes. `bloch::bloch_shell_weighted` (Rust-internal, no `extern` symbol) is `bloch_shell` plus one by-value `weight` in `-1..=2`: `-1` is the plain sum, `0..=2` is allowed only with `derivative` in `0..=2` and multiplies every image's derivative by that component of its own argument `r - center - R` (the strain tangent); it reads no extra memory, so the pointer contract above is its whole contract. `bloch::bloch_shell` keeps its signature and calls it with `-1`. `bloch::bloch_images` (Rust-internal, no `extern` symbol) takes the same coordinates, translations `[I,3]`, spline and angular indices, with no phases, rows or weight, and adds `out[(image*M + i)*G + j]`, `I*M*G` entries that cannot alias the inputs; the workers take whole 256-point blocks from one shared counter, each block writing only its own `G` range of every image row, so no two workers write the same entry. |
 | Bloch projection | Shell inputs above, columns `[P,G]` and output `[I,nm,P]`; all dimensions and derived block counts must be positive. The point blocks form fixed groups of `PROJECT_GROUP_BLOCKS` (independent of the thread count), summed and added in group order. Workers own disjoint sets of images (`r % workers == w`): each writes only its own images' rows of the output, through the output pointer, and keeps a private partial; below `PROJECT_INLINE_WORK` the calling thread does it all. |
 | Two-center | Radii `[nr]`, wave numbers `[nk]`, Bessel output `[nr,nk]`; Fourier-Bessel weights `[nr]` and output `[nk]`. Parallel output ranges are disjoint. |
 | Numerov | Coefficients, source and solution all `[N]`, `N>=3`, valid boundary below `N-1`, two initial boundary values, positive squared step and nonsingular recurrence denominators. Solution is the sole mutable buffer. |
@@ -39,7 +39,7 @@ from `mandacaru-core` only, and every call requires the contracts below.
 The checked Phase 1 interfaces cover one-body, both real Laplacian precisions,
 complex projectors, Bessel/Fourier-Bessel, radial eigenpairs, Numerov, real
 shells, and the Bloch shells and Bloch projections of the periodic setup
-(`kernels::bloch_shell`, `kernels::bloch_shell_weighted`, `kernels::bloch_project`: the two complex types share
+(`kernels::bloch_shell`, `kernels::bloch_shell_weighted`, `kernels::bloch_images`, `kernels::bloch_project`: the two complex types share
 layout, asserted at compile time). They validate integer conversions, shape products, finiteness, spline
 sizes and angular/derivative bounds before allocating independent outputs and
 entering unsafe kernels. The remaining raw functions (the one-center radial
@@ -70,12 +70,14 @@ NumPy aliasing and writable-view support require a separate audit.
 Two test targets install a counting `#[global_allocator]`:
 `mandacaru-parquet/src/codec/zstd.rs` (under `#[cfg(test)]`) and the
 consolidated integration-test binary
-`crates/mandacaru-core/tests/memory_alloc/main.rs` (which houses all twelve
+`crates/mandacaru-core/tests/memory_alloc/main.rs` (which houses all fourteen
 counting-allocator test modules: `archive_tile_memory`, `basis_filter`,
 `excited_gradient_memory`, `parquet_errors`, `parquet_memory`,
 `paw_onecenter_memory`, `paw_record_memory`, `periodic_bloch_force`,
 `periodic_description_memory`, `periodic_load_memory`,
-`periodic_pair_engine_memory`, and `variational_gradient_factor_memory`). They
+`periodic_node_map_memory`, `periodic_pair_engine_memory`,
+`two_body_memory`, and
+`variational_gradient_factor_memory`). They
 exist to prove that the memory a decoder, reader, or solver really allocates
 stays below the bytes reserved from the `Context`. They are never part of a
 library build.

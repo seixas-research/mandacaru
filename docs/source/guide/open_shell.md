@@ -102,7 +102,9 @@ naming the dataset.
   orbitals. That determinant need not be a stationary point of the many-electron
   energy in that basis, so single excitations can carry a non-zero gradient.
   After the run `calc.num_particles` reports the occupations of the quantum
-  problem. On a spin-orbit dataset (`lda-fr`, `pbe-fr`) the reference is the
+  problem. The `singlet` pool needs equal counts: its generators keep a singlet a
+  singlet, which an open-shell reference is not, so `n_alpha != n_beta` raises
+  `NotImplementedError` (use `pool="fermionic"`). On a spin-orbit dataset (`lda-fr`, `pbe-fr`) the reference is the
   generalized (spinor) Hartree–Fock determinant, whose spin is not conserved: the model
   keeps only the electron count, the default pool is `spin-orbit-generalized` for
   `adapt-vqe` and `subspace-adapt-vqe` and `spin-orbit` for the other methods, and the pools

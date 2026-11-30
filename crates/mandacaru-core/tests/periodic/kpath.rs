@@ -3,6 +3,7 @@
 //! lattice lying on the zone boundary (and at their known Cartesian positions), the mesh points
 //! on a path, and the orbits of the point group, weights summing to one.
 use mandacaru_math::Context;
+use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::spectrum;
 use mandacaru_periodic::{
     kpath::convention, kpath::interpolate, kpath::irreducible_zone, kpath::select, kpath::BandPath,
@@ -294,7 +295,38 @@ fn reduce(
     size: [usize; 3],
     gamma: bool,
 ) -> mandacaru_periodic::kpath::Zone {
-    irreducible_zone(&context(), cell, fractional, numbers, size, gamma, 1e-5).unwrap()
+    let ctx = context();
+    let lattice = std::array::from_fn(|i| std::array::from_fn(|j| cell[(i, j)]));
+    let structure = Structure::from_rows(lattice, fractional, numbers);
+    let detection = detect(&ctx, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap();
+    irreducible_zone(&ctx, &detection, size, gamma).unwrap()
+}
+
+/// The zone is the mesh the setup lists for the same detection: silicon on a 4^3 mesh reduces
+/// 64 points to the setup's 10, the same points with the same weights.
+#[test]
+fn the_zone_equals_the_setup_mesh_for_the_same_detection() {
+    use crate::setup_symmetry_support::silicon;
+    let cell = silicon(8);
+    let ctx = context();
+    let structure = Structure::from_columns(cell.lattice, &cell.fractional, &cell.species);
+    let detection = detect(&ctx, &structure, &Magnetism::None, cell.tolerances).unwrap();
+    let zone = irreducible_zone(&ctx, &detection, [4, 4, 4], false).unwrap();
+    // No moments: time reversal is added on top of the kept operations, and the zone says so.
+    assert_eq!(
+        zone.time_reversal,
+        mandacaru_periodic::kpath::zone::TIME_REVERSAL_ADDED
+    );
+    let setup = cell
+        .symmetry()
+        .keeping_mesh([4, 4, 4], false)
+        .unwrap()
+        .mesh(&ctx, [4, 4, 4], false)
+        .unwrap();
+    assert_eq!(zone.mesh.points.len(), 10);
+    assert_eq!(zone.mesh.points, setup.points);
+    assert_eq!(zone.mesh.weights, setup.weights);
+    assert_eq!(zone.mesh.mapping, setup.mapping);
 }
 
 fn check_zone(zone: &mandacaru_periodic::kpath::Zone) {

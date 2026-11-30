@@ -1,10 +1,8 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_light.png">
-    <img alt="Mandacaru logo" src="https://raw.githubusercontent.com/seixas-research/mandacaru/main/logo/logo_light.png" height="200">
-  </picture>
-</p>
+<h1 align="center" style="margin-top:20px; margin-bottom:50px;">
+
+<img src="https://raw.githubusercontent.com/seixas-research/mandacaru/refs/heads/main/logo/logo_light.png#gh-light-mode-only" alt="Mandacaru logo" height="200">
+<img src="https://raw.githubusercontent.com/seixas-research/mandacaru/refs/heads/main/logo/logo_dark.png#gh-dark-mode-only" alt="Mandacaru logo" height="200">
+</h1>
 
 <div align="center">
 
@@ -163,7 +161,7 @@ atoms.calc = Mandacaru(
     basis={"name": "PAW-LCAO", "size": "DZP"},
     grid_spacing=0.15,
     active_space={"method": "mp2", "orbitals": 6},          # 6 MP2 natural orbitals reach the register; "energy" ranks by orbital energy
-    pool="ceo",                                             # the default (on a spin-orbit dataset: "spin-orbit-generalized"); alternatives: "fermionic", "qubit", "qeb", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"
+    pool="ceo",                                             # the default (on a spin-orbit dataset: "spin-orbit-generalized"); alternatives: "fermionic", "singlet" (closed shell, state vector only), "qubit", "qeb", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"
     mapping="jordan_wigner",                                # alternatives: "parity", "bravyi_kitaev", "parity_reduced" (two fewer qubits)
     optimizer={"method": "SLSQP", "maxiter": 2000, "tol": 1e-12},  # also "BFGS", "L-BFGS", "CG", "COBYLA", "Nelder-Mead", "SPSA"
     convergence={"gradient": 1e-3, "energy": 1e-3},         # stop at a largest pool gradient (Ha) or energy change (eV) below these

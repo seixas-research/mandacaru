@@ -22,21 +22,9 @@ to the table, teaching a new option to cite it is an edit here.
 
 from __future__ import annotations
 
+from .. import _native
 from .bibliography import REFERENCES
 
-
-#: Pool name -> the papers that define it.  ``"ceo"`` couples the qubit
-#: excitations of :cite:`Yordanov2021`, so it cites both.
-_POOL_KEYS = {
-    "fermionic": ("Grimsley2019",),
-    # The fermionic pool, S_z filter and reality lifted (no separate source); generalized as "ceo".
-    "spin-orbit": ("Grimsley2019",),
-    "spin-orbit-generalized": ("Grimsley2019", "Yordanov2021"),
-    "qubit": ("Tang2021",),
-    "qeb": ("Yordanov2021",),
-    "ceo": ("Yordanov2021", "Ramoa2025"),
-    "ceo-ovp": ("Yordanov2021", "Ramoa2025"),
-}
 
 _MAPPING_KEYS = {
     "jordan_wigner": ("Jordan1928",),
@@ -45,7 +33,8 @@ _MAPPING_KEYS = {
     "bravyi_kitaev": ("BravyiKitaev2002", "Seeley2012"),
 }
 
-_VASQA_KEYS = ("Peruzzo2014", "Grimsley2019", "Metropolis1953", "Hastings1970", "Kirkpatrick1983")
+#: The search methods (``vasqa``, ``valsqa`` and their ``subspace-`` forms) cite through the engine
+#: (``_native.search_citations``), which also knows the annealing schedule.
 _METHOD_KEYS = {
     "rhf": ("Roothaan1951",),
     "uhf": ("PopleNesbet1954",),
@@ -55,10 +44,6 @@ _METHOD_KEYS = {
     "adapt-vqe": ("Peruzzo2014", "Grimsley2019"),
     "subspace-vqe": ("Peruzzo2014", "Nakanishi2019"),
     "subspace-adapt-vqe": ("Peruzzo2014", "Grimsley2019", "Nakanishi2019"),
-    "vasqa": _VASQA_KEYS,
-    "valsqa": _VASQA_KEYS + ("Gilmer2017", "BradleyTerry1952"),
-    "subspace-vasqa": ("Peruzzo2014", "Grimsley2019", "Nakanishi2019", "Metropolis1953", "Hastings1970", "Kirkpatrick1983"),
-    "subspace-valsqa": ("Peruzzo2014", "Grimsley2019", "Nakanishi2019", "Metropolis1953", "Hastings1970", "Kirkpatrick1983", "Gilmer2017", "BradleyTerry1952"),
     "qpe": ("Kitaev1995", "AspuruGuzik2005"),
 }
 
@@ -333,7 +318,7 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
                   taper=False, measurement_scheme=None, periodic=False,
                   forces=None, xc=None, vdw=None, smearing=None, hubbard=(),
                   eigensolver=None, exxdiv_treatment=None, device=None,
-                  trotter=False, analysis=()) -> list:
+                  trotter=False, analysis=(), schedule=None) -> list:
     """The bibliography keys a run with this configuration should cite.
 
     Every argument is optional: what is not known is not cited.  ``family`` and
@@ -353,7 +338,10 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
     U was determined, ``eigensolver`` and ``exxdiv_treatment`` the crystal
     eigensolver and the exact-exchange divergence treatment, ``device`` the
     simulated device (``"AER_mps"`` is a matrix-product-state simulation) and
-    ``trotter`` the product-of-exponentials form of the ansatz.  ``analysis``
+    ``trotter`` the product-of-exponentials form of the ansatz, ``schedule`` the
+    cooling curve of a search method's temperature (``"geometric"`` or
+    ``"logarithmic"``; the logarithmic one also cites its convergence theory,
+    Geman and Geman and Hajek).  ``analysis``
     names what a script computed afterwards: ``"tetrahedron-dos"``,
     ``"spectral-function"``, ``"band-path"``, ``"irreducible-zone"``, ``"time-evolution"``, ``"quantum-echoes"``,
     ``"nested-otoc"``, ``"wannier"``, ``"wannier-populations"`` (Pipek-Mezey
@@ -376,10 +364,12 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
         keys.append("Larsen2017")
 
     keys += list(_METHOD_KEYS.get(_dashed(method), ()))
+    keys += list(_native.search_citations(_dashed(method), schedule))
     if periodic:
         keys += list(_PERIODIC_KEYS)
     keys += list(_ANSATZ_KEYS.get(_key(ansatz), ()))
-    keys += list(_POOL_KEYS.get(_dashed(pool), ()))
+    if pool is not None:
+        keys += list(_native.pool_citations(_dashed(pool)))
     if tetris:
         keys.append("Anastasiou2024")
     if prune:

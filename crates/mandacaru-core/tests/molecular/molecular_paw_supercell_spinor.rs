@@ -237,7 +237,8 @@ fn the_supercells_spin_orbit_term_is_the_molecules_in_the_raw_orbitals() {
 }
 
 /// The supercell's spinor model: the exact level of the total-number sector against ADAPT-VQE with
-/// the default spin-orbit pool, and the reference determinant above it.
+/// each spin-orbit pool (the model's own and the generalized one, the default of `adapt-vqe`), and
+/// the reference determinant above it.
 #[test]
 fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -261,7 +262,7 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
         .unwrap(),
         "the spin-orbit term of Cl mixes the spinors"
     );
-    let problem: QuantumProblem = model
+    let mut problem: QuantumProblem = model
         .problem(&ctx, "jordan_wigner", true, true, true)
         .unwrap();
     assert!(problem.total_number);
@@ -289,18 +290,31 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
         },
         ..Default::default()
     };
-    let energy = problem.solve(&solve, None).unwrap().energy;
-    println!(
-        "HCl supercell spinor model ({} qubits, {dimension} determinants): exact {exact:.12} Ha, \
-         reference {reference:.9} Ha, ADAPT {energy:.12} Ha, miss {:.2e}",
-        2 * model.m,
-        energy - exact
-    );
     assert!(
         reference > exact + 1e-6,
         "the reference is the ground state"
     );
-    assert!(energy - exact > -1e-9 && energy - exact < 1e-6);
+    // The model's own pool, then the generalized one (the default of `adapt-vqe` on a spinor model).
+    for pool in ["spin-orbit", "spin-orbit-generalized"] {
+        if problem.pool_name != pool {
+            problem.use_pool(pool, true).unwrap();
+        }
+        assert_eq!(problem.pool_name, pool);
+        let started = std::time::Instant::now();
+        let energy = problem.solve(&solve, None).unwrap().energy;
+        println!(
+            "HCl supercell spinor model, pool {pool} ({} qubits, {dimension} determinants): exact \
+             {exact:.12} Ha, reference {reference:.9} Ha, ADAPT {energy:.12} Ha, miss {:.2e}, {:.1} s",
+            2 * model.m,
+            energy - exact,
+            started.elapsed().as_secs_f64()
+        );
+        assert!(
+            energy - exact > -1e-9 && energy - exact < 1e-6,
+            "{pool}: {:e}",
+            energy - exact
+        );
+    }
 }
 
 /// Collinear Hartree-Fock cannot carry the spin-orbit term: refused by name. The generalized
@@ -798,7 +812,7 @@ fn live_soc_spinor_k_space_active_space_conserves_momentum_and_kramers() {
         .fold(0f64, f64::max);
 
     // Check two-body momentum conservation: <pq|rs> = 0 unless k_p + k_q == k_r + k_s (mod mesh).
-    let two = model.dense_two("momentum check").unwrap();
+    let two = model.two_body("momentum check").unwrap();
     let mesh = momentum.mesh;
     let k_add = |a: [i64; 3], b: [i64; 3]| -> [i64; 3] {
         std::array::from_fn(|d| (a[d] + b[d]).rem_euclid(mesh[d] as i64))
@@ -811,7 +825,7 @@ fn live_soc_spinor_k_space_active_space_conserves_momentum_and_kramers() {
                 for s in 0..n {
                     let rhs = k_add(momentum.orbital_k[r], momentum.orbital_k[s]);
                     if lhs != rhs {
-                        two_leak = two_leak.max(two[((p * n + q) * n + r) * n + s].norm());
+                        two_leak = two_leak.max(two.get(p, q, r, s).norm());
                     }
                 }
             }

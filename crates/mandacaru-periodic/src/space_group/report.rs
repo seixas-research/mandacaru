@@ -1,72 +1,11 @@
 //! Material, magnetic (Shubnikov), and spin-orbit double-group symmetry log reports for crystals.
 use super::{
     catalog, classify_point_group,
+    detect::{Detection, MagnetismKind, Structure},
     double_group::{CorepKind, DoubleGroup},
-    find_with_context, identify, Cell, Operations,
 };
-use mandacaru_math::{Context, Result};
-use nalgebra::{Matrix3, Vector3};
-
-const MOMENT_TOL: f64 = 1e-4;
-const SYMPREC: f64 = 1e-5;
-
-/// Partition crystal space-group operations into unitary and anti-unitary magnetic operations
-/// keeping atomic axial moment vectors `moments` invariant:
-/// unitary `R`: `det(R) * R * m_a == m_{s(a)}`; anti-unitary `T*R`: `-det(R) * R * m_a == m_{s(a)}`.
-fn magnetic_coset_classification(
-    ops: &Operations,
-    lattice: &Matrix3<f64>,
-    fractional: &[[f64; 3]],
-    moments: &[[f64; 3]],
-) -> Result<(Vec<usize>, Vec<bool>)> {
-    let inv = lattice
-        .try_inverse()
-        .ok_or_else(|| crate::invalid("singular lattice matrix in symmetry report"))?;
-    let mut kept = Vec::new();
-    let mut anti_flags = Vec::new();
-    for s in 0..ops.rotations.len() {
-        let w = ops.rotations[s].map(f64::from);
-        let t = Vector3::from(ops.translations[s]);
-        let r = lattice * w * inv;
-        let det = r.determinant();
-        let mut atom_map = Vec::with_capacity(fractional.len());
-        let mut valid_map = true;
-        for f in fractional {
-            let moved = w * Vector3::from(*f) + t;
-            let matched = fractional.iter().position(|target| {
-                (0..3).all(|axis| {
-                    let d = moved[axis] - target[axis];
-                    (d - d.round()).abs() < 1e-3
-                })
-            });
-            match matched {
-                Some(idx) => atom_map.push(idx),
-                None => {
-                    valid_map = false;
-                    break;
-                }
-            }
-        }
-        if !valid_map {
-            continue;
-        }
-        let check = |sign: f64| -> bool {
-            (0..fractional.len()).all(|a| {
-                let b = atom_map[a];
-                let turned = (r * Vector3::from(moments[a])) * (det * sign);
-                (turned - Vector3::from(moments[b])).norm() <= MOMENT_TOL
-            })
-        };
-        if check(1.) {
-            kept.push(s);
-            anti_flags.push(false);
-        } else if check(-1.) {
-            kept.push(s);
-            anti_flags.push(true);
-        }
-    }
-    Ok((kept, anti_flags))
-}
+use crate::setup::kmesh::KMeshReport;
+use mandacaru_math::Result;
 
 fn corep_summary(dg: &DoubleGroup) -> String {
     let spinor: Vec<_> = dg.irreps.iter().filter(|ir| ir.spinor).collect();
@@ -106,47 +45,70 @@ pub struct SymmetryReportFlags {
     pub magnetic: bool,
     pub spinor: bool,
     pub time_reversal: bool,
-    pub kmesh_reduced: bool,
-    pub kept_operations: Option<usize>,
+    /// What the setup did with the k mesh; `None` when the crystal carries no setup record.
+    pub kmesh: Option<KMeshReport>,
 }
 
+/// The `kmesh_symmetry` line: what the setup did, from the counts it holds (a request for
+/// symmetry that kept no operation, or a mesh of explicit points, reads as it ran). The number of
+/// listed points and the mesh are `[ELECTRONS]`' (`k-points: 4x4x4 ..., 8 in the calculation`),
+/// not repeated here; this line says how the mesh came to that list. Whether time reversal could
+/// have reduced it is the setup's own record (`KMeshReport::time_reversal`), not the run's
+/// physical time reversal: a mesh the setup does not halve is never credited to it.
+pub fn kmesh_text(kmesh: Option<KMeshReport>) -> String {
+    let Some(report) = kmesh else {
+        return "not recorded (the crystal carries no setup)".into();
+    };
+    let kept = match report.kept_operations {
+        Some(n) => format!("{n} kept operations"),
+        None => "no operation kept".into(),
+    };
+    let (Some(size), Some(baseline)) = (report.mesh, report.time_reversal_listed) else {
+        return format!("explicit k points, no mesh to reduce ({kept})");
+    };
+    let whole: usize = size.iter().product();
+    if report.listed >= whole {
+        format!("whole mesh ({kept})")
+    } else if !report.time_reversal {
+        // Without time reversal only the kept operations can reduce a mesh: a list below the whole
+        // mesh with none kept is not something the setup does.
+        if report.kept_operations.is_some() {
+            format!("reduced by the magnetic group ({kept})")
+        } else {
+            format!(
+                "unexplained reduction ({kept}; the setup halves nothing by time reversal here, \
+                 yet the mesh is not whole)"
+            )
+        }
+    } else if report.kept_operations.is_some() && report.listed != baseline {
+        format!("reduced by crystal symmetry ({kept}; time reversal alone would list {baseline} points)")
+    } else if report.listed == baseline {
+        match report.kept_operations {
+            Some(_) => format!("reduced by time reversal alone ({kept}, none reducing it further)"),
+            None => format!("reduced by time reversal alone ({kept})"),
+        }
+    } else {
+        // No operation was kept and the list is neither whole nor what time reversal leaves: the
+        // setup cannot produce it (without operations a mesh is whole or halved), so say so.
+        format!("unexplained reduction ({kept}; the list is neither the whole mesh nor what time reversal alone leaves)")
+    }
+}
+
+/// The `[SYMMETRY]` fields of a crystal run, from the detection the calculation used (and the
+/// `structure` it was made for): the log names the group the setup kept, never a second search.
 pub fn crystal_symmetry_fields(
-    ctx: &Context,
-    lattice_rows: [[f64; 3]; 3],
-    positions_bohr: &[[f64; 3]],
-    labels: &[u32],
-    moments: Option<&[[f64; 3]]>,
+    detection: &Detection,
+    structure: &Structure,
     flags: SymmetryReportFlags,
 ) -> Result<Vec<(String, String)>> {
     let SymmetryReportFlags {
         magnetic,
         spinor,
         time_reversal,
-        kmesh_reduced,
-        kept_operations,
+        kmesh,
     } = flags;
-    let lattice = Matrix3::from_columns(&[
-        Vector3::from(lattice_rows[0]),
-        Vector3::from(lattice_rows[1]),
-        Vector3::from(lattice_rows[2]),
-    ]);
-    let inv = lattice
-        .try_inverse()
-        .ok_or_else(|| crate::invalid("singular crystal lattice in symmetry report"))?;
-    let fractional: Vec<[f64; 3]> = positions_bohr
-        .iter()
-        .map(|p| {
-            let f = inv * Vector3::from(*p);
-            [f[0], f[1], f[2]]
-        })
-        .collect();
-    let cell = Cell {
-        lattice,
-        fractional: &fractional,
-        labels,
-    };
-    let ops = find_with_context(ctx, &cell, SYMPREC)?;
-    let id = identify(&ops, &cell)?;
+    let ops = &detection.operations;
+    let id = detection.identify(structure)?;
     let pg = catalog::lookup(id.number)
         .map(|row| row.point_group)
         .unwrap_or(ops.point_group.symbol);
@@ -168,14 +130,7 @@ pub fn crystal_symmetry_fields(
             "space_group_operations".into(),
             format!("{total_ops} ({n_rot} rotational cosets, {n_pure} pure translations)"),
         ),
-        (
-            "kmesh_symmetry".into(),
-            match (kmesh_reduced, kept_operations) {
-                (true, Some(n)) => format!("reduced by crystal symmetry ({n} kept operations)"),
-                (true, None) => "reduced by crystal symmetry".into(),
-                (false, _) => "whole mesh (symmetry reduction off)".into(),
-            },
-        ),
+        ("kmesh_symmetry".into(), kmesh_text(kmesh)),
         (
             "material_symmetry_discussion".into(),
             format!(
@@ -187,25 +142,13 @@ pub fn crystal_symmetry_fields(
         ),
     ];
 
-    let nonzero_moments = moments.is_some_and(|m| m.iter().flatten().any(|v| v.abs() > MOMENT_TOL));
-    let mut anti_flags_for_dg: Option<Vec<bool>> = None;
-    let mut kept_for_dg: Option<Vec<usize>> = None;
-    if magnetic || nonzero_moments {
-        let moment_vecs: Vec<[f64; 3]> = match moments {
-            Some(m) if m.iter().flatten().any(|v| v.abs() > MOMENT_TOL) => m.to_vec(),
-            // Collinear spin-polarized state with uniform net spin magnetization along z:
-            _ => vec![[0., 0., 1.]; labels.len()],
-        };
-        let (kept, flags) =
-            magnetic_coset_classification(&ops, &lattice, &fractional, &moment_vecs)?;
-        let unitary_rots: Vec<Matrix3<i32>> = kept
-            .iter()
-            .zip(&flags)
-            .filter(|&(_, &anti)| !anti)
-            .map(|(&s, _)| ops.rotations[s])
-            .collect();
-        let n_u = unitary_rots.len();
-        let n_a = flags.iter().filter(|&&anti| anti).count();
+    let moments_read = detection.magnetism != MagnetismKind::None;
+    if moments_read {
+        // The moments' group, as the setup keeps it: a collinear start keeps the operations that
+        // map every atom onto one of its species and moment (so no operation reverses a moment:
+        // Type I), an axial one the unitary and anti-unitary operations of its moment vectors.
+        let unitary_rots = detection.unitary_rotations();
+        let (n_u, n_a) = detection.counts();
         let u_pg = classify_point_group(&unitary_rots)
             .map(|info| info.symbol)
             .unwrap_or("1");
@@ -228,16 +171,22 @@ pub fn crystal_symmetry_fields(
             format!("{n_u} unitary, {n_a} anti-unitary"),
         ));
         fields.push(("time_reversal".into(), tr_text.into()));
+        let moment_kind = detection.magnetism.name();
         fields.push((
             "magnetic_symmetry_discussion".into(),
             format!(
                 "Magnetization lowers the crystal symmetry to its {group_type} \
                  (unitary point group {u_pg}, {n_u} unitary and {n_a} anti-unitary operations \
-                 leaving axial spin moments invariant; time reversal is {tr_text})."
+                 leaving the {moment_kind} spin moments invariant; time reversal is {tr_text})."
             ),
         ));
-        kept_for_dg = Some(kept);
-        anti_flags_for_dg = Some(flags);
+    } else if magnetic {
+        // A magnetic run that gave no initial moment: nothing orients the operations, so the group
+        // acts on the species only. No moment is invented for it.
+        fields.push((
+            "magnetic_symmetry".into(),
+            "no initial moments: the operations above act on the species only".into(),
+        ));
     } else if time_reversal {
         fields.push((
             "time_reversal".into(),
@@ -246,39 +195,41 @@ pub fn crystal_symmetry_fields(
     }
 
     if spinor {
-        let dg = match (kept_for_dg, anti_flags_for_dg) {
-            (Some(kept), Some(flags)) => {
-                let mut full_flags = vec![false; ops.rotations.len()];
-                for (&idx, &f) in kept.iter().zip(&flags) {
-                    full_flags[idx] = f;
+        let lattice = structure.lattice();
+        let dg = if moments_read {
+            let kept: Vec<usize> = detection.kept().map(|(s, _)| s).collect();
+            let full_flags: Vec<bool> = detection
+                .filter
+                .iter()
+                .map(|f| f.unwrap_or(false))
+                .collect();
+            let mut coset_kept = Vec::new();
+            let mut seen_rot = vec![false; ops.n_distinct_rotations];
+            for &s in &kept {
+                let (rot_idx, pure_idx) = ops.op_factors[s];
+                if pure_idx == 0 && !seen_rot[rot_idx] {
+                    seen_rot[rot_idx] = true;
+                    coset_kept.push(s);
                 }
-                let mut coset_kept = Vec::new();
-                let mut seen_rot = vec![false; ops.n_distinct_rotations];
-                for &s in &kept {
-                    let (rot_idx, pure_idx) = ops.op_factors[s];
-                    if pure_idx == 0 && !seen_rot[rot_idx] {
-                        seen_rot[rot_idx] = true;
-                        coset_kept.push(s);
-                    }
-                }
-                let selected = if coset_kept.is_empty() {
-                    &kept
-                } else {
-                    &coset_kept
-                };
-                DoubleGroup::from_raw_operations(
-                    &ops.rotations,
-                    &ops.translations,
-                    selected,
-                    &lattice,
-                    Some(&full_flags),
-                    [0.; 3],
-                )?
             }
-            _ => DoubleGroup::from_operations(&ops, &lattice, None, None)?,
+            let selected = if coset_kept.is_empty() {
+                &kept
+            } else {
+                &coset_kept
+            };
+            DoubleGroup::from_raw_operations(
+                &ops.rotations,
+                &ops.translations,
+                selected,
+                lattice,
+                Some(&full_flags),
+                [0.; 3],
+            )?
+        } else {
+            DoubleGroup::from_operations(ops, lattice, None, None)?
         };
         let n_u_dg = dg.unitary.len();
-        let n_a_dg = if !magnetic && !nonzero_moments && time_reversal {
+        let n_a_dg = if !moments_read && !magnetic && time_reversal {
             n_u_dg
         } else {
             dg.anti_unitary.len()

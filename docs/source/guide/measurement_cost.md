@@ -258,13 +258,18 @@ and Z2 tapering (`taper=True`) are checked and applied on the Pauli terms. The
 result carries no state, so everything that reads one refuses with a message
 saying the run is register-free: density matrices read from a state, natural
 orbitals and molecular fields, forces read from a state, `sparse=True`,
-`energy_levels`, and the subspace and architecture-search methods. (The measured
+`energy_levels`, and the subspace methods. (The measured
 density matrices and the device force of `vqe` and `adapt-vqe` come from the
 circuit, not from a state; see "What is not available" below.) A fixed-ansatz VQE with a
 derivative-free optimizer (SPSA, COBYLA, Nelder-Mead) reports no final gradient
 (`final_max_gradient` is NaN), since measuring it costs two evaluations per
 rotation. A test builds a 50-qubit problem on this path and asserts that no
 exponential object appears (`test/architecture/test_shot_path_memory.py`).
+
+`sector="symmetry"` is not available here: it restricts a local state-vector basis, and
+this path builds none, so a shot-based run refuses it with `ValueError`. The way to spend
+a Hamiltonian's symmetries on a device is `taper=True`, which removes the qubits
+themselves ([the options reference](#options-reference)).
 
 * **The first step is classical and exact.** At the Hartree-Fock determinant
   $\langle b|R|b\rangle$ is $\pm1$ for an `I`/`Z` string and 0 otherwise, so no
@@ -283,6 +288,43 @@ processor's noise model. A circuit transpiled to a 156-qubit processor
 five-qubit `fake_manila` is the cheap rehearsal device for the pool-gradient
 example.
 
+(vasqa-device-cost)=
+## What a VASQA step costs on a device
+
+`method="vasqa"` and `"valsqa"` with `shots > 0` or a device measure what a step
+asks for through the same provider. A step of the chain
+([the VASQA tutorial](../tutorial/vasqa.md)) asks for two things:
+
+* **The relaxation of the proposed sequence:** energy evaluations, as many as the
+  configured `optimizer` takes, each one a measured energy. They are the bulk of
+  the cost. Use a noise-tolerant optimizer, SPSA (the default under `shots > 0`)
+  or COBYLA; [the run budget](#run-budget) counts the jobs.
+* **A pool screen, at most two per step.** The softmax of the pool gradients that
+  draws the operator of an insertion or a replacement needs the gradients of
+  every pool operator at the current state, and the reverse probability of a
+  deletion or a replacement needs them at the proposed state. A screen is the
+  pool-gradient measurement of ADAPT-VQE on the same pool
+  ([above](#adapt-on-a-device)): the gradients are measured on the device as
+  expectation values of Pauli strings, and each request is checked against
+  `measurement_budget` before it is queued. `proposal="uniform"` draws operators
+  without gradients and needs none for the draw.
+
+The position of an edit costs nothing: the positional weights depend on the
+length of the sequence alone, so a step measures no importance of the operators
+already in the sequence and builds no circuits for it. Only a ready VALSQA model
+with a delete head draws the removal position from the state, and its weights
+are not free: the model reads the pool gradients of the state, so on a device
+the delete head costs one screen of that state (the same pool-gradient
+measurement as above), which the step may already have made for the operator
+draw.
+
+`measurement_budget` and the run budget apply as for any other shot-based run,
+and a chain of `max_steps` steps submits many jobs
+(each step relaxes one proposal and may screen twice): size `max_steps`,
+`max_length` and the optimizer's `maxiter` against the budget on a fake backend
+before a real submission. `transfer=True` and the subspace forms need the local
+state vector.
+
 ## What is not available
 
 The calculator measures the **energy** (and, for ADAPT-VQE, the pool gradients)
@@ -291,8 +333,8 @@ density matrices of the optimized circuit (`measured_rdms()`) and `get_forces()`
 is the analytic force on them, with a propagated statistical error
 ([forces of a VQE or ADAPT-VQE state](#forces-variational)). Re-measuring an
 optimized state with `remeasure()` and a separate `measurement_provider` are not
-implemented, and neither are measured density matrices or forces for a tapered
-register or for `vasqa` and `valsqa`; see
+implemented, and neither are measured density matrices or the device force for a
+tapered register (its force on the local state vector runs) or for `vasqa` and `valsqa`; see
 [what is not yet available](#not-yet-available) and
 [what returns forces](#forces-available).
 

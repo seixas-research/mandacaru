@@ -152,8 +152,9 @@ impl PyIntegrals {
     }
     /// Hartree-Fock (`"rhf"`, `"uhf"` or `"ghf"`); `excited_state` (from
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
-    /// a converged collinear reference.
-    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,excited_state=None))]
+    /// a converged collinear reference. `symmetrize` projects the density onto the molecule's
+    /// point group at every iteration (restricted Hartree-Fock only; any other route refuses it).
+    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn mean_field(
         &self,
@@ -164,6 +165,7 @@ impl PyIntegrals {
         tolerance: f64,
         diis: bool,
         guesses: usize,
+        symmetrize: bool,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
         if SpinRep::parse(method) == Some(SpinRep::Spinor) {
@@ -174,6 +176,7 @@ impl PyIntegrals {
             tolerance,
             diis,
             guesses,
+            symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
@@ -190,7 +193,7 @@ impl PyIntegrals {
     }
     /// Kohn-Sham DFT; `excited_state` (from `excited_state_options`) adds the energy and
     /// gradient of one excited state of the converged reference.
-    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn kohn_sham(
         &self,
@@ -202,6 +205,7 @@ impl PyIntegrals {
         tolerance: f64,
         diis: bool,
         guesses: usize,
+        symmetrize: bool,
         smearing: &str,
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
@@ -211,6 +215,7 @@ impl PyIntegrals {
             tolerance,
             diis,
             guesses,
+            symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
@@ -236,7 +241,7 @@ impl PyIntegrals {
     /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.
     /// `smearing="fermi-dirac"` fills the spinors with Fermi-Dirac occupations of `width` Hartree
     /// (the reference of `hubbard_response`); another smearing raises.
-    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham(
         &self,
@@ -247,6 +252,7 @@ impl PyIntegrals {
         tolerance: f64,
         diis: bool,
         guesses: usize,
+        symmetrize: bool,
         smearing: Option<&str>,
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
@@ -256,6 +262,7 @@ impl PyIntegrals {
             tolerance,
             diis,
             guesses,
+            symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
@@ -283,7 +290,7 @@ impl PyIntegrals {
     }
     /// Spinor Kohn-Sham from a noncollinear start: one initial moment vector per atom (Bohr
     /// magneton), the collinear state with the moments' lengths turned per atom.
-    #[pyo3(signature = (functional, moments, *, charge=0, n_electrons=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, excited_state=None))]
+    #[pyo3(signature = (functional, moments, *, charge=0, n_electrons=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham_noncollinear(
         &self,
@@ -296,6 +303,7 @@ impl PyIntegrals {
         tolerance: f64,
         diis: bool,
         guesses: usize,
+        symmetrize: bool,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
         let options = ScfOptions {
@@ -303,6 +311,7 @@ impl PyIntegrals {
             tolerance,
             diis,
             guesses,
+            symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py

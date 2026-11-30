@@ -15,7 +15,7 @@
 
 use crate::format::repr;
 use crate::methods::{self, Capability};
-use crate::request::{Entries, Value};
+use crate::request::{self, Entries, Value};
 use crate::RequestError;
 use mandacaru_algebra::CrystalMomentum;
 use mandacaru_math::geometry::repeat_cell;
@@ -342,6 +342,7 @@ pub fn scf_options(entries: &Entries) -> std::result::Result<ScfOptions, Request
             "tolerance",
             "diis",
             "guesses",
+            "symmetrize",
             "excited_state",
         ],
     )?;
@@ -361,11 +362,13 @@ pub fn scf_options(entries: &Entries) -> std::result::Result<ScfOptions, Request
         tolerance: fields.real_or("tolerance", default.tolerance)?,
         diis: fields.flag_or("diis", default.diis)?,
         guesses: fields.count_or("guesses", default.guesses)?,
+        // Passed on as asked: the supercell SCF refuses it by name.
+        symmetrize: request::scf_symmetrize(fields.get("symmetrize"), default.symmetrize)?,
     })
 }
 
 /// The quantum problem options, every one named (the calculator passes them all): the mapping,
-/// the sector, the sparse matrix, the singles, the pool, the precision, the tapering and the
+/// the sector and whether it is the symmetry sector, the sparse matrix, the singles, the pool, the precision, the tapering and the
 /// register-free flag, which must be off (a shot-based problem holds no state vector to difference
 /// energies of). The problem stores no dense matrix and measures nothing.
 pub fn problem_options(entries: &Entries) -> std::result::Result<ProblemOptions, RequestError> {
@@ -375,6 +378,7 @@ pub fn problem_options(entries: &Entries) -> std::result::Result<ProblemOptions,
         &[
             "mapping",
             "sector",
+            "symmetry_sector",
             "sparse",
             "include_singles",
             "pool",
@@ -393,6 +397,7 @@ pub fn problem_options(entries: &Entries) -> std::result::Result<ProblemOptions,
     Ok(ProblemOptions {
         mapping: fields.text("mapping")?.to_string(),
         sector: fields.flag("sector")?,
+        symmetry_sector: fields.flag("symmetry_sector")?,
         dense: false,
         include_singles: fields.flag("include_singles")?,
         sparse: fields.flag("sparse")?,
@@ -402,6 +407,9 @@ pub fn problem_options(entries: &Entries) -> std::result::Result<ProblemOptions,
         register_free: false,
         measurement: Measurement::Qwc,
         bloch_momentum: None,
+        // The finite-difference crystal force builds collinear models only (a spinor model is
+        // refused before its problem is built), and a scalar crystal's pruning never reads it.
+        whole_pool: None,
     })
 }
 
@@ -695,6 +703,7 @@ mod tests {
         entries(&[
             ("mapping", Value::Str("jordan_wigner".into())),
             ("sector", Value::Bool(true)),
+            ("symmetry_sector", Value::Bool(false)),
             ("sparse", Value::Bool(false)),
             ("include_singles", Value::Bool(true)),
             ("pool", Value::Str("fermionic".into())),

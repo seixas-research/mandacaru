@@ -1,14 +1,12 @@
 //! The periodic setup's symmetry against checks that need no frozen number:
 //! characters and closure of `T^L` up to L = 6 on a cubic and a hexagonal cell,
 //! atom maps and node permutations from the positions, closure of the kept set,
-//! the `(species, moment)` label, the grid rule, the `symprec` rule for a noisy
-//! shift, the refused mesh, and the memory budget.
+//! the `(species, moment)` class, the grid rule, the position-tolerance rule for a noisy
+//! shift, the refused mesh, and the memory budget; and the log's group against the setup's.
 use crate::setup_symmetry_support;
 
 use mandacaru_math::{Context, Error};
-use mandacaru_periodic::{
-    setup::symmetry::Symmetry, space_group::find, space_group::Cell as SpaceCell,
-};
+use mandacaru_periodic::{setup::symmetry::Symmetry, space_group::detect, space_group::Magnetism};
 use num_complex::Complex64;
 use setup_symmetry_support::*;
 use std::collections::HashMap;
@@ -72,8 +70,8 @@ fn atom_maps_and_permutations_follow_the_positions() {
         let mut swapping = 0;
         let mut map = vec![0; n];
         let nodes: usize = cell.grid.iter().product();
-        let mut perm = vec![0; nodes];
         for k in 0..sym.len() {
+            let node_map = sym.node_map(k).unwrap();
             sym.atom_map(k, &mut map);
             let (w, t) = (sym.rotation(k).map(f64::from), sym.translation(k));
             swapping += usize::from(map[0] != 0);
@@ -86,7 +84,6 @@ fn atom_maps_and_permutations_follow_the_positions() {
                     "{name} op {k} atom {a}"
                 );
             }
-            sym.permutation(k, &mut perm);
             let size = cell.grid;
             for flat in (0..nodes).step_by(7) {
                 let node = [
@@ -105,7 +102,7 @@ fn atom_maps_and_permutations_follow_the_positions() {
                     })
                     .collect();
                 assert_eq!(
-                    perm[flat],
+                    node_map.image_flat(flat),
                     (image[0] * size[1] + image[1]) * size[2] + image[2],
                     "{name} op {k}"
                 );
@@ -129,7 +126,7 @@ fn the_species_moment_label_halves_an_antiferromagnet() {
     );
     let alike = cell.symmetry();
     assert_eq!((alike.n_space_group, alike.len()), (96, 96));
-    cell.labels = vec![0, 1];
+    cell.moments = vec![1., -1.];
     let sym = cell.symmetry();
     println!(
         "AFM bcc Fe: {} of {} operations kept",
@@ -168,13 +165,13 @@ fn the_grid_decides_the_operations() {
 }
 
 #[test]
-fn a_noisy_translation_is_judged_by_symprec_not_by_one_millionth_of_a_node() {
+fn a_noisy_translation_is_judged_by_the_position_tolerance_not_by_one_millionth_of_a_node() {
     // The second Si atom is moved by 2e-6 of a lattice vector.  The glide-like
     // operations then have N t = 2 + 1.6e-5 nodes: the old 1e-6 test (grid units)
-    // drops them, the symprec rule keeps them.
+    // drops them, the position-tolerance rule keeps them.
     let mut noisy = silicon(8);
     noisy.fractional[1] = [0.25 + 2e-6, 0.25, 0.25];
-    noisy.symprec = 1e-4;
+    noisy.tolerances.position = 1e-4;
     let sym = noisy.symmetry();
     let old_rule = (0..sym.len()).filter(|&k| {
         let t = sym.translation(k);
@@ -182,26 +179,78 @@ fn a_noisy_translation_is_judged_by_symprec_not_by_one_millionth_of_a_node() {
     });
     let (new, old) = (sym.len(), old_rule.count());
     println!(
-        "noisy Si 8^3 (2e-6 fractional): symprec rule keeps {new} operations, the 1e-6 rule {old}"
+        "noisy Si 8^3 (2e-6 fractional): the position-tolerance rule keeps {new} operations, the 1e-6 rule {old}"
     );
     assert_eq!(new, 48);
     assert!(old < new);
     closed_under_composition(&sym, 512);
-    // The same operations judged at a tighter symprec: the grid test refuses a
-    // shift 1.6e-5 nodes off, it never rounds it away.
-    let ops = find(
-        &SpaceCell {
-            lattice: noisy.lattice.transpose(),
-            fractional: &noisy.fractional,
-            labels: &noisy.species,
-        },
-        1e-4,
+    // The same operations judged at a tighter position tolerance (1e-7 bohr): the grid test
+    // refuses a shift 1.6e-5 nodes off, it never rounds it away.
+    let ctx = Context::new(Some(1), 256 << 20).unwrap();
+    let detection = detect(
+        &ctx,
+        &noisy.geometry().structure(),
+        &Magnetism::None,
+        noisy.tolerances,
     )
     .unwrap();
-    noisy.symprec = 1e-7;
-    let tight = Symmetry::from_operations(ops, &noisy.geometry()).unwrap();
-    println!("same operations at symprec 1e-7 Bohr: {} kept", tight.len());
+    noisy.tolerances.position = 1e-7;
+    let tight = Symmetry::from_detection(detection, &noisy.geometry()).unwrap();
+    println!(
+        "same operations at a position tolerance of 1e-7 bohr: {} kept",
+        tight.len()
+    );
     assert!(tight.len() < new);
+}
+
+/// Si 8^3 with the second atom moved by `bohr` along a cubic axis (the group becomes `Imma`: the
+/// two-fold axes of `Td` that fix the axis, with the inversion that moves to the new midpoint).
+fn silicon_moved_by(bohr: f64) -> Cell {
+    let mut cell = silicon(8);
+    let step = cell.lattice.try_inverse().unwrap() * nalgebra::Vector3::new(bohr, 0., 0.);
+    for (f, d) in cell.fractional[1].iter_mut().zip(step.iter()) {
+        *f += d;
+    }
+    cell
+}
+
+/// The count the log writes for `space_group_operations` ("48 (48 rotational cosets, ...").
+fn logged_count(cell: &Cell) -> (usize, String) {
+    let fields = logged(cell);
+    let count = fields["space_group_operations"]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (count, fields["space_group"].clone())
+}
+
+#[test]
+fn one_displaced_atom_below_the_tolerance_keeps_48_operations_in_the_setup_and_the_log() {
+    // 2e-5 bohr is inside the one tolerance (1e-4 bohr) and outside the log's old 1e-5.
+    let cell = silicon_moved_by(2e-5);
+    assert_eq!(cell.symmetry().len(), 48, "the setup");
+    let (count, group) = logged_count(&cell);
+    assert_eq!(count, 48, "the log counts {count} operations ({group})");
+    assert!(group.contains("Fd-3m"), "the log names {group}");
+}
+
+#[test]
+fn a_displacement_above_the_tolerance_lowers_both_the_setup_and_the_log() {
+    // 3e-4 bohr is outside the tolerance (1e-4 bohr): the group drops to Imma in both. The setup
+    // then keeps the found operations the grid carries (at most `n_space_group`).
+    let cell = silicon_moved_by(3e-4);
+    let setup = cell.symmetry();
+    let (count, group) = logged_count(&cell);
+    assert_eq!(
+        setup.n_space_group, 8,
+        "the setup finds {} operations",
+        setup.n_space_group
+    );
+    assert_eq!(count, 8, "the log counts {count} operations ({group})");
+    assert!(group.contains("Imma"), "the log names {group}");
+    assert!(setup.len() <= setup.n_space_group);
 }
 
 #[test]
@@ -285,6 +334,6 @@ fn the_symmetry_tables_obey_the_memory_budget_and_refuse_bad_input() {
     );
     assert_eq!(ctx.memory_used(), 0);
     let mut bad = silicon(10);
-    bad.labels.pop();
-    assert!(Symmetry::new(&bad.geometry()).is_err());
+    bad.species.pop();
+    assert!(Symmetry::new(&ctx, &bad.geometry(), &Magnetism::None).is_err());
 }

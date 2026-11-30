@@ -20,6 +20,7 @@ pub mod hybrid_setup;
 pub mod input;
 pub mod irreps;
 pub mod kpath;
+pub mod node_map;
 pub mod optics;
 pub mod point_group;
 pub mod response;
@@ -41,6 +42,7 @@ pub mod stress;
 pub mod stress_terms;
 mod terms;
 pub mod tetrahedron;
+pub mod unfold;
 pub mod wannier;
 use mandacaru_math::Error;
 pub fn invalid(message: impl Into<String>) -> Error {

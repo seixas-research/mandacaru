@@ -41,11 +41,12 @@ fn full_domains_and_zero_pno_cutoff_recover_canonical_mp2_energy_and_density() {
         let local = local_correlation::calculate(&integrals, &reference, &[], &options).unwrap();
         assert!(!reference.has_model());
         let model = reference.model(&integrals).unwrap();
+        let two = model.dense_two(&ctx, "the canonical reference").unwrap();
         let canonical = correlation::natural_orbitals(
             &ctx,
             4,
             model.one.as_slice(),
-            model.two.as_slice(),
+            &two,
             2,
             model.exchange_madelung,
         )
@@ -74,11 +75,14 @@ fn full_domains_and_zero_pno_cutoff_recover_canonical_mp2_energy_and_density() {
         assert!(local.iterations > 0);
         let frozen = local_correlation::calculate(&integrals, &reference, &[0], &options).unwrap();
         let reduced = model.reduce(&ctx, &[0], &[1, 2, 3]).unwrap();
+        let two = reduced
+            .dense_two(&ctx, "the frozen-core reference")
+            .unwrap();
         let canonical = correlation::natural_orbitals(
             &ctx,
             3,
             reduced.one.as_slice(),
-            reduced.two.as_slice(),
+            &two,
             1,
             reduced.exchange_madelung,
         )

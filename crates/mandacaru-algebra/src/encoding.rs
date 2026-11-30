@@ -149,6 +149,31 @@ impl Encoding {
         };
         Ok([spin(0..m)?, spin(m..2 * m)?])
     }
+    /// The Z-type masks (qubit `j` at `bit(n_qubits, j)`, the bit order of the Z2 generators of a
+    /// tapering) whose parity on an encoded ket is the parity of the alpha number, of the beta
+    /// number and of the total number, in that order. The encoding is linear over GF(2), so the
+    /// mask of a spin block is read off `decode` one qubit at a time. A parity that the register
+    /// fixes by construction (the reduced parity encoding removes two qubits for them) is a
+    /// constant, not an operator: its mask is zero.
+    pub fn number_parities(&self) -> [u64; 3] {
+        let n = self.n_qubits();
+        let m = self.modes / 2;
+        let alpha_modes: u64 = (0..m).fold(0, |out, i| out | bit(self.modes, i));
+        let beta_modes: u64 = (m..self.modes).fold(0, |out, i| out | bit(self.modes, i));
+        let base = self.decode(0);
+        let mask = |modes: u64| -> u64 {
+            (0..n).fold(0, |out, j| {
+                let column = self.decode(bit(n, j)) ^ base;
+                if (column & modes).count_ones() % 2 == 1 {
+                    out | bit(n, j)
+                } else {
+                    out
+                }
+            })
+        };
+        let (alpha, beta) = (mask(alpha_modes), mask(beta_modes));
+        [alpha, beta, alpha ^ beta]
+    }
     pub fn reference(&self) -> u64 {
         let m = self.modes / 2;
         self.encode(

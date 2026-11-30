@@ -86,8 +86,9 @@ qc = checkpoint.circuit()           # the Qiskit state-preparation circuit
 n, reference, generators, thetas, hamiltonian = checkpoint.problem()
 ```
 
-Nothing in a checkpoint refers to a pool, an ansatz class or a driver, which is
-what makes it algorithm-agnostic.
+Nothing in a wavefunction checkpoint refers to a pool, an ansatz class or a driver, which
+is what makes it algorithm-agnostic. (The chain checkpoint of a search method is a
+different file and records its pool; see below.)
 
 ### Product or sum
 
@@ -128,9 +129,24 @@ are optimal there, not here. The solver re-optimizes them under the new
 Hamiltonian before reading any pool gradient. Resuming a completed native
 checkpoint does not restore an interrupted optimizer iteration.
 
-Subspace methods (`subspace-vqe`, `subspace-adapt-vqe`) refuse `checkpoint=`
-and `resume=`, and the architecture searches (`vasqa`, `valsqa`) refuse
-`resume=`.
+The subspace methods (`subspace-vqe`, `subspace-adapt-vqe`) take `checkpoint=`
+and `resume=` as described above, and so do the architecture searches (`vasqa`,
+`valsqa`): a search checkpoint holds the state of the chain at the end of a
+run, and a run resumed from it continues that chain. `transfer=True` together with `resume=` raises
+`ValueError`.
+
+(search-checkpoint-pool)=
+A search chain stores its sequences as raw indices into the operator pool, so the
+checkpoint also records the pool it was written on: its size and a SHA-256 of the generator
+labels in order. A resume on another pool (a different pool name or singles, another active
+space, or a crystal's momentum pruning that the first run did not have) is refused with
+"search checkpoint pool differs from the problem's", naming both records; resume with the
+same pool options, the same active space and the same method. A
+search checkpoint written before the pool was recorded has no record and is refused too
+("records no pool"): its indices cannot be checked, so it cannot be resumed. A transfer
+carries operator labels, not indices, and does not have this limit. The checkpoint of a fixed
+ansatz or of `adapt-vqe` stores its generators as operators and finds them in the pool it
+resumes in; one the pool lacks is refused, naming the generator.
 
 ## Carrying the ansatz along a relaxation
 
@@ -157,8 +173,12 @@ reference. With SLSQP or BFGS the previous geometry's curvature estimate of the
 angles travels too (conjugated by the generator signs) and the re-optimization
 starts from it; without one it starts from the identity. The start is refused when an orbital's best match falls below
 `transfer_threshold` (default `0.9`). `transfer_steps` sets the shorter chain
-of the architecture searches that a carried start allows
-([VASQA tutorial](../tutorial/vasqa.md)). The transfer is described in the
+of the architecture searches that a carried start allows, `transfer_temperature` its
+cooling curve, and `transfer_from=` starts a calculator's first geometry from another
+calculator's finished ansatz, as the images of a band can
+([VASQA tutorial](../tutorial/vasqa.md)). The transfer is verified on molecules only,
+and `result.transfer["architecture_changed"]` reports whether the canonical
+architecture changed at a geometry. It is described in the
 [native coverage](../development/native_cutover.md).
 
 ## Quantum phase estimation

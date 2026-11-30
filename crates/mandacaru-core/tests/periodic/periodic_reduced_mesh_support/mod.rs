@@ -64,6 +64,20 @@ pub fn build_with_setup(
     cell: &Cell,
     points: Points,
 ) -> (PeriodicSetup, Crystal) {
+    build_confined(ctx, reference, cell, points, None)
+}
+
+/// [`build`] with the single-zeta basis of every element confined by `energy_shift` (eV; `None`:
+/// the default of `basis_size`, 0.1 eV). A larger shift is a shorter basis, which makes the force
+/// and the stress of a small cell cheap: the engine's cost grows with the number of basis function
+/// images that reach an atom's sphere.
+pub fn build_confined(
+    ctx: &Context,
+    reference: &Matrix3<f64>,
+    cell: &Cell,
+    points: Points,
+    energy_shift: Option<f64>,
+) -> (PeriodicSetup, Crystal) {
     let (mesh, kpoints, weights, symmetry) = match points {
         Points::Whole => {
             // The mesh point by point, as the setup lists it before any reduction.
@@ -101,7 +115,22 @@ pub fn build_with_setup(
         .fold(0f64, f64::max);
     let input = SetupInput {
         mesh,
-        recipes: None,
+        recipes: energy_shift.map(|shift| {
+            species
+                .iter()
+                .map(|symbol| {
+                    (
+                        symbol.to_string(),
+                        serde_json::json!({
+                            "zetas": 1,
+                            "polarizations": 0,
+                            "cutoff": "auto",
+                            "energy_shift": shift,
+                        }),
+                    )
+                })
+                .collect()
+        }),
         projector_basis: "raw".into(),
         lattice: cell.lattice,
         grid_shape: cell.grid,

@@ -108,6 +108,10 @@ pub struct Seed {
     /// The previous Hessian approximation under the same operator renaming (`S H S` for the
     /// sign `S` of each carried angle), when the previous run kept one.
     pub hessian: Option<Vec<f64>>,
+    /// The handover was refused because the two systems cannot exchange an ansatz at all (another
+    /// atomic composition, active register, occupations or mapping), as opposed to a refusal
+    /// of this geometry's overlaps, phases or operators.
+    pub incompatible: bool,
 }
 fn refused(reason: impl Into<String>, confidence: f64) -> Seed {
     Seed {
@@ -117,6 +121,7 @@ fn refused(reason: impl Into<String>, confidence: f64) -> Seed {
         accepted: false,
         reason: reason.into(),
         hessian: None,
+        incompatible: false,
     }
 }
 fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatrix<C64>> {
@@ -256,6 +261,12 @@ fn rename(label: &str, permutation: &[usize], signs: &[f64]) -> Option<(String, 
         sign,
     ))
 }
+/// Match the orbitals of `previous` to those of `current` and rename its operators and angles
+/// onto them, refusing (`accepted` false, with the reason) where the smallest matched overlap is
+/// below `threshold`, where the matched orbital phases are complex (which covers the orbitals of a
+/// k-space Bloch calculation: verified on molecules only), or where an operator cannot follow the
+/// matching. Only a different atomic composition, register, occupation or mapping is
+/// `incompatible`.
 pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<Seed> {
     if !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
         return Err(Error::Invalid(
@@ -268,10 +279,13 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         || previous.particles != current.model.particles
         || previous.mapping != current.problem.encoding.mapping
     {
-        return Ok(refused(
-            "geometry changes the atomic composition, active register, occupations or mapping",
-            0.,
-        ));
+        return Ok(Seed {
+            incompatible: true,
+            ..refused(
+                "geometry changes the atomic composition, active register, occupations or mapping",
+                0.,
+            )
+        });
     }
     if previous.labels.is_empty() {
         return Ok(refused("the previous ansatz is empty", 1.));
@@ -346,7 +360,7 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
             .map(|k| h[k] * flips[k / n] * flips[k % n])
             .collect::<Vec<_>>()
     });
-    Ok(Seed {indices:moved,parameters:angles,hessian,confidence,accepted:true,
+    Ok(Seed {indices:moved,parameters:angles,hessian,confidence,accepted:true,incompatible:false,
         reason:format!("previous geometry's ansatz matched in occupied and virtual domains; minimum normalized pseudo-orbital overlap {confidence:.3}")})
 }
 

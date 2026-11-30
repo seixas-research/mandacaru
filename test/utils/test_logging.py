@@ -687,8 +687,9 @@ class TestSearchOptimizationSetup:
               "pool", "pool_class", "pool_size",
               # The chain: its budget, its moves, its acceptance temperature, its proposals.
               "max_steps", "max_length", "move_weights",
-              "temperature_initial_Ha", "temperature_final_Ha", "length_penalty_Ha",
-              "proposal", "proposal_temperature", "warm_start", "replace_start",
+              "temperature_initial_Ha", "temperature_final_Ha", "temperature_schedule", "length_penalty_Ha",
+              "proposal", "proposal_temperature", "position_temperature", "warm_start",
+              "replace_start",
               "screen_insertions", "seed",
               "state_vector_backend", "device", "backend_provider", "circuit_execution",
               "shots", "energy_unit", "reference_energy_Ha")
@@ -722,7 +723,9 @@ class TestSearchOptimizationSetup:
         # The default schedule is 0.1 eV down to 0.001 eV, written in the result unit.
         assert float(setup["temperature_initial_Ha"]) == pytest.approx(.1 / HARTREE_TO_EV)
         assert float(setup["temperature_final_Ha"]) == pytest.approx(.001 / HARTREE_TO_EV)
+        assert setup["temperature_schedule"] == "geometric"
         assert setup["proposal"] == "gradient" and float(setup["proposal_temperature"]) == .1
+        assert float(setup["position_temperature"]) == .5
         assert setup["warm_start"] == "True" and setup["replace_start"] == "zero"
         assert setup["seed"] == "7"
 
@@ -736,6 +739,8 @@ class TestSearchOptimizationSetup:
         assert 0 <= taken <= tried
         assert int(summary["num_architectures"]) >= 1
         assert float(summary["final_energy_Ha"]) <= 0.
+        # A run without `transfer=True` has no branch to report.
+        assert "architecture_changed" not in summary
         # One row per proposal: the table and the summary count the same chain.
         assert len(parsed["markov_chain"]) == tried
 
@@ -787,10 +792,11 @@ class TestNothingIsSaidTwice:
         setup, _, summary = text.partition("[VARIATIONAL QUANTUM SUMMARY]")
         setup_keys, summary_keys = body_keys(setup), body_keys(summary)
         for key in ("max_steps", "seed", "start", "start_energy_eV", "reference_energy_eV",
-                    "classical_optimizer", "temperature_initial_eV"):
+                    "classical_optimizer", "temperature_initial_eV", "transfer_temperature_initial_eV",
+                    "transfer_temperature_schedule"):
             assert key in setup_keys and key not in summary_keys
         for key in ("optimal_energy_eV", "final_energy_eV", "acceptance_by_move",
-                    "num_architectures"):
+                    "num_architectures", "architecture_changed"):
             assert key in summary_keys and key not in setup_keys
         # The search owns the budget as `max_steps`; the ADAPT name is not a second spelling.
         assert "max_iterations" not in keys
@@ -1552,6 +1558,7 @@ def transferred_search_log(tmp_path_factory):
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
     with Mandacaru(method="vasqa", atoms=atoms, basis="HAO", pool="qeb", grid_spacing=.5,
                    transfer=True, transfer_steps=2, max_steps=6, seed=7, record=False,
+                   transfer_temperature={"initial": .02, "final": .005, "schedule": "logarithmic"},
                    parallelization={"threads": 1}, profile=False, txt=out, trace=False):
         atoms.get_potential_energy()
         atoms.positions[1, 2] += .001
@@ -1592,6 +1599,23 @@ class TestASearchLineage:
         assert setup["transfer_steps"] == "2" and setup["max_steps"] == "6"
         assert len(parsed["steps"][1]["markov_chain"]) == 2
         assert len(parsed["steps"][0]["markov_chain"]) == 6
+        # The curve of a kept start is the setup's too, apart from the main one (its own lines).
+        assert setup["transfer_temperature_initial_eV"] == "0.02"
+        assert setup["transfer_temperature_final_eV"] == "0.005"
+        assert setup["transfer_temperature_schedule"] == "logarithmic"
+        assert setup["temperature_schedule"] == "geometric"
+        assert float(setup["temperature_initial_eV"]) == pytest.approx(.1)
+
+    def test_the_summary_says_whether_the_architecture_changed(self, transferred_search_log):
+        first, second = (step["summary"] for step in parse_output(transferred_search_log)["steps"])
+        # The first geometry had nothing to compare with; the second compares the two ansatzes.
+        assert first["architecture_changed"] == "False"
+        # The transfer was kept and the 2-step chain accepted no move (every "k/n" has k = 0), so
+        # the chain ended on the carried ansatz: the architecture did not change.
+        accepted = [int(count) for count in re.findall(r"(\d+)/\d+", second["acceptance_by_move"])]
+        assert accepted and not any(accepted)
+        assert second["num_operators"] == "1" and second["architecture_changed"] == "False"
+        assert int(second["num_architectures"]) >= 1
 
     def test_a_run_without_transfer_writes_no_start_line(self, tmp_path):
         out = str(tmp_path / "output.txt")
@@ -1600,9 +1624,11 @@ class TestASearchLineage:
                        max_steps=2, seed=7, record=False, parallelization={"threads": 1},
                        profile=False, txt=out, trace=False):
             atoms.get_potential_energy()
-        setup = parse_output(out)["setup"]
-        for key in ("start", "transfer_confidence", "transfer_threshold", "transfer_steps"):
-            assert key not in setup
+        parsed = parse_output(out)
+        for key in ("start", "transfer_confidence", "transfer_threshold", "transfer_steps",
+                    "transfer_temperature_initial_eV", "transfer_temperature_schedule"):
+            assert key not in parsed["setup"]
+        assert "architecture_changed" not in parsed["summary"]
 
 
 class TestExpressivityColumn:
@@ -1785,6 +1811,8 @@ def test_symmetry_log_section_reports_material_magnetic_and_double_group(tmp_pat
     sym_mol = parse_output(mol_log)["symmetry"]
     assert sym_mol["system_kind"] == "molecule"
     assert sym_mol["point_group"] == "C2v"
+    # The orbitals keep multiplets whole under the operations found at 0.02 bohr: the same group here.
+    assert sym_mol["orbital_symmetry_group"].startswith("C2v (operations within 0.02 bohr")
     assert "material_symmetry_discussion" in sym_mol
     assert "magnetic_symmetry" not in sym_mol
     assert "spin_orbit_double_group" not in sym_mol
@@ -1839,4 +1867,39 @@ def test_symmetry_log_section_reports_material_magnetic_and_double_group(tmp_pat
     sym_crys = parse_output(crys_log)["symmetry"]
     assert sym_crys["system_kind"] == "periodic crystal"
     assert "Fd-3m" in sym_crys["space_group"]
+    assert sym_crys["kmesh_symmetry"].startswith("whole mesh (")
     assert "spin_orbit_double_group" in sym_crys and "bar_E" in sym_crys["double_group_discussion"]
+
+
+def test_symmetry_log_reports_what_the_setup_did_with_the_k_mesh(tmp_path):
+    """``kmesh_symmetry`` says how the setup reduced the mesh, not what was requested: with
+    ``symmetry=False`` no operation is kept and time reversal alone reduces a 3-point Gamma mesh to
+    the 2 points ``[ELECTRONS]`` lists (the count has one owner)."""
+    from ase.build import bulk
+    from mandacaru import Mandacaru
+    from mandacaru.pseudopotentials import get_paw
+
+    try:
+        get_paw("Si", "lda-sr")
+    except (FileNotFoundError, ValueError):
+        pytest.skip("MANDACARU_PAW_PATH is not configured")
+    log = str(tmp_path / "si_mesh.txt")
+    si = bulk("Si", "diamond", a=5.43)
+    si.calc = Mandacaru(
+        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.5,
+        kpts={"size": (3, 1, 1), "gamma": True}, symmetry=False, txt=log)
+    si.get_potential_energy()
+    line = parse_output(log)["symmetry"]["kmesh_symmetry"]
+    assert line == "reduced by time reversal alone (no operation kept)"
+    assert "2 in the calculation" in parse_output(log)["electrons"]["k-points"]
+
+    # ``symmetry=True`` that keeps nothing: a hybrid on a 2 x 1 x 1 Gamma mesh, which no operation
+    # of diamond reduces beyond time reversal (the setup drops them), runs on the whole mesh.
+    log = str(tmp_path / "si_hybrid.txt")
+    si = bulk("Si", "diamond", a=5.43)
+    si.calc = Mandacaru(
+        method="dft", xc="hse06", basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+        grid_spacing=0.5, kpts={"size": (2, 1, 1), "gamma": True}, symmetry=True, txt=log,
+        parallelization={"threads": 2}, trace=False)
+    si.get_potential_energy()
+    assert parse_output(log)["symmetry"]["kmesh_symmetry"] == "whole mesh (no operation kept)"

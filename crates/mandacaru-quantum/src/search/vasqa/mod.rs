@@ -13,7 +13,8 @@ mod options;
 mod replica;
 
 pub use checkpoint::{ReplicaState, SearchCheckpoint, SearchResult, SubspaceSearchResult};
-pub use options::SearchOptions;
+pub use options::{Annealing, Schedule, SearchOptions};
+pub use replica::canonical_architecture;
 
 use crate::{
     parallel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
@@ -168,8 +169,6 @@ impl QuantumProblem {
             final_parameters,
             num_architectures,
             num_screenings,
-            num_importance_evaluations,
-            importance_work,
             num_gradient_evaluations,
             failures,
             swaps,
@@ -195,8 +194,6 @@ impl QuantumProblem {
             final_parameters,
             num_architectures,
             num_screenings,
-            num_importance_evaluations,
-            importance_work,
             num_gradient_evaluations,
             failures,
             swaps,
@@ -215,6 +212,11 @@ impl QuantumProblem {
         resume: Option<&SearchCheckpoint>,
     ) -> Result<(SearchResult, Option<(Vec<f64>, Vec<f64>, State)>)> {
         options.validate()?;
+        // A chain's sequences are raw pool indices: another pool would read them as other
+        // operators.
+        if let Some(checkpoint) = resume {
+            checkpoint.require_pool(&self.pool)?;
+        }
         if self.hva.is_some()
             || initial_indices.len() != initial_parameters.len()
             || initial_indices.len() > options.max_length
@@ -266,6 +268,12 @@ impl QuantumProblem {
             let (start_step, seeded_kept, chain_steps, mut best, mut best_energy, mut chains, mut swap_random, mut screening_random, mut swap_acceptance, mut acceptance) = if let Some(ckpt) = resume {
                 if ckpt.replicas.len() != replicas {
                     return Err(invalid("search checkpoint replica count disagrees with options.replicas"));
+                }
+                if ckpt.position_temperature != options.position_temperature {
+                    return Err(invalid("search checkpoint position temperature disagrees with options.position_temperature"));
+                }
+                if ckpt.schedule != options.active(ckpt.seeded_kept).schedule {
+                    return Err(invalid("search checkpoint temperature schedule disagrees with the active schedule"));
                 }
                 let chain_steps = if ckpt.seeded_kept {
                     options.transfer_steps.unwrap_or(options.max_steps)
@@ -393,7 +401,7 @@ impl QuantumProblem {
                     [(0,0);3],
                 )
             };
-            let schedule = options.active_temperatures(seeded_kept);
+            let curve = options.active(seeded_kept);
             let kernel = if self.pool.is_empty() {None} else {Some(Kernel::new(self.pool.len(),options.max_length,options.move_weights)?)};
             let mut records = Vec::new();
             let mut steps = Vec::new();
@@ -417,7 +425,7 @@ impl QuantumProblem {
                             .zip(workers.par_iter_mut())
                             .enumerate()
                             .map(|(replica, (chain, worker))| {
-                                let temperature = options.replica_temperature_on(schedule, step, chain_steps, replica);
+                                let temperature = options.replica_temperature_on(curve,step, chain_steps, replica);
                                 parallel::inside(|| {
                                     step_replica(worker, chain, kernel, step, replica, replicas, temperature, None)
                                 })
@@ -437,16 +445,21 @@ impl QuantumProblem {
                     }
                 } else {
                     for (replica, chain) in chains.iter_mut().enumerate() {
-                        let temperature = options.replica_temperature_on(schedule, step, chain_steps, replica);
+                        let temperature = options.replica_temperature_on(curve,step, chain_steps, replica);
                         if options.screen_insertions > 0 && chain.current.sequence.len() < options.max_length && screened.insert(chain.current.sequence.clone()) {
                             let mut remaining: Vec<_> = (0..self.pool.len()).collect();
                             let probabilities = chain.current.screened()?.probabilities.clone();
+                            let slots = chain.current.screened()?.insertion.clone();
                             for _ in 0..options.screen_insertions.min(remaining.len()) {
                                 let mut draw = screening_random.uniform()*remaining.iter().map(|&i|probabilities[i]).sum::<f64>();
                                 let mut selected = remaining.len()-1;
                                 for (j,&i) in remaining.iter().enumerate() {draw-=probabilities[i];if draw<0. {selected=j;break;}}
                                 let operator = remaining.remove(selected);
-                                let action = Action {kind:Move::Insert,position:screening_random.index(chain.current.sequence.len()+1),operator};
+                                // The slot comes from the insertion law of the chain itself.
+                                let mut slot_draw = screening_random.uniform();
+                                let mut position = slots.len()-1;
+                                for (slot,&weight) in slots.iter().enumerate() {slot_draw-=weight;if slot_draw<0. {position=slot;break;}}
+                                let action = Action {kind:Move::Insert,position,operator};
                                 let sequence = action.apply(&chain.current.sequence);
                                 let initial = if options.warm_start {action.transfer(&chain.current.parameters,options.replace_inherit)} else {vec![0.;sequence.len()]};
                                 let (proposed, _) = evaluator.evaluate(
@@ -482,8 +495,8 @@ impl QuantumProblem {
                     // One adjacent pair exchanges its states; the streams stay with their replicas.
                     let pair = swap_random.index(replicas - 1);
                     let (cold, hot) = (
-                        options.replica_temperature_on(schedule, step, chain_steps, pair),
-                        options.replica_temperature_on(schedule, step, chain_steps, pair + 1),
+                        options.replica_temperature_on(curve,step, chain_steps, pair),
+                        options.replica_temperature_on(curve,step, chain_steps, pair + 1),
                     );
                     let (cold_cost, hot_cost) = (chains[pair].current.cost, chains[pair+1].current.cost);
                     let sequences = json!([chains[pair].current.sequence, chains[pair+1].current.sequence]);
@@ -502,6 +515,9 @@ impl QuantumProblem {
                 step: if kernel.is_some() { chain_steps } else { start_step },
                 total_steps: chain_steps,
                 seeded_kept,
+                pool: checkpoint::pool_record(&self.pool),
+                position_temperature: options.position_temperature,
+                schedule: curve.schedule,
                 replicas: chains
                     .iter()
                     .map(|c| ReplicaState {
@@ -524,8 +540,6 @@ impl QuantumProblem {
                 mut history,
                 mut optimizer_steps,
                 mut screenings,
-                mut importance_evaluations,
-                mut importance_work,
                 mut gradient_evaluations,
                 mut failures,
                 seen,
@@ -588,7 +602,7 @@ impl QuantumProblem {
                 };
                 (best.energy, final_state, final_gradients, None)
             };
-            let _ = (&mut history, &mut optimizer_steps, &mut importance_evaluations, &mut importance_work, &mut gradient_evaluations, &mut failures);
+            let _ = (&mut history, &mut optimizer_steps, &mut gradient_evaluations, &mut failures);
             Ok((SearchResult {
                 solution: SolveResult {seed,energy:solution_energy,reference:reference_energy,parameters:best.parameters,
                     state:final_state,labels:best.sequence.iter().map(|&i|self.pool[i].label.clone()).collect(),indices:best.sequence,
@@ -598,7 +612,7 @@ impl QuantumProblem {
                 records,steps,acceptance,optimal_cost:best.cost,best_energy:best_energy.energy,
                 best_energy_indices:best_energy.sequence,best_energy_parameters:best_energy.parameters,final_energy:current.energy,
                 final_indices:current.sequence,final_parameters:current.parameters,num_architectures:seen.len(),
-                num_screenings:screenings,num_importance_evaluations:importance_evaluations,importance_work,num_gradient_evaluations:gradient_evaluations,failures,swaps,swap_acceptance,checkpoint,_memory:memory,
+                num_screenings:screenings,num_gradient_evaluations:gradient_evaluations,failures,swaps,swap_acceptance,checkpoint,_memory:memory,
             }, diag))
         })
     }

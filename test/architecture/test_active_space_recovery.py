@@ -109,6 +109,15 @@ def test_symmetry_selection_keeps_atomic_p_multiplets_whole():
             assert not calc.native_reference.has_model
             sets = selected.orbital_symmetry_sets
             assert any(len(group) == 3 for group in sets)
+            # The atom's irreps as the selected model reports them (a model has them with
+            # `symmetry` on; whether a method prunes its pool by them is the engine's table):
+            # its p multiplet is three distinct signatures of the D2h of the lab axes, one each.
+            irreps = selected.orbital_irreps
+            assert irreps["group"] == "K_h" and irreps["subgroup"] == "D2h"
+            assert irreps["order"] == 8 and irreps["reason"] is None
+            triplet = sets.index(next(g for g in sets if len(g) == 3))
+            parts = irreps["decomposition"][triplet]
+            assert len(parts) == 3 and all(count == 1 for _, count in parts)
             active = set(selected.orbital_indices)
             for group in sets:
                 assert not active.intersection(group) or set(group) <= active

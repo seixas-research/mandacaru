@@ -20,7 +20,8 @@ options apply. The classical mean-field methods are `"rhf"`, `"uhf"`,
 `"ghf"` and `"dft"`. The quantum methods are `"vqe"` (a fixed
 ansatz), `"adapt-vqe"` (the default; the ansatz grows from an operator
 pool), `"subspace-vqe"` and `"subspace-adapt-vqe"` (several states at
-once), and the architecture searches `"vasqa"` and `"valsqa"`. The
+once), and the architecture searches `"vasqa"`, `"valsqa"`,
+`"subspace-vasqa"` and `"subspace-valsqa"`. The
 quantum methods start from a Hartree-Fock reference on the same geometry
 and basis, build the second-quantized Hamiltonian, map it to qubits and
 run the variational solver in Rust. On a structure with any periodic axis
@@ -41,12 +42,12 @@ pseudopotentials (`basis`, `paw_dataset`); the electronic problem
 states (`num_states`, `weights`); architecture search (`max_steps`,
 `min_length`, `max_length`, `move_weights`, `temperature`,
 `length_penalty`, `warm_start`, `replace_start`,
-`screen_insertions`, `proposal_temperature`, `proposal`,
-`proposal_model`, `record`, `seed`, `replicas`,
+`screen_insertions`, `proposal_temperature`, `position_temperature`,
+`proposal`, `proposal_model`, `record`, `seed`, `replicas`,
 `replica_spacing`, `early_reject`, `screen_hamiltonian_terms`,
 `strip_zero_operators`, `carry_hessian`); handover between geometries
-(`transfer`, `transfer_threshold`, `transfer_steps`,
-`update_between_geometries`); circuits and hardware
+(`transfer`, `transfer_threshold`, `transfer_steps`, `transfer_temperature`,
+`transfer_from`, `update_between_geometries`); circuits and hardware
 (`execute_circuits`, `backend_provider`, `device`, `shots`,
 `backend_options`, `measurement_budget`); cached problems
 (`hamiltonian`, `n_spatial_orbitals`, `num_particles`,
@@ -375,9 +376,32 @@ has the wrong parity for the initial magnetic moment, raises
 
 Options of the molecular Hartree-Fock or Kohn-Sham SCF: `max_iterations`
 (default 300), `tolerance` (default 1e-9), `diis` (default
-`True`) and `guesses` (default 3, how many staged starting guesses
-the SCF may try). An unknown key raises `TypeError` at `run()`. A crystal
-refuses it (`ValueError`); use `periodic_scf_options`.
+`True`), `guesses` (default 3, how many staged starting guesses
+the SCF may try) and `symmetrize` (default `False`, below). An unknown key raises
+`TypeError` at `run()`. A crystal refuses it (`ValueError`); use
+`periodic_scf_options`.
+
+`symmetrize=True` projects the SCF density onto the molecule's point group at every
+iteration, $P \leftarrow \frac{1}{|G|}\sum_R U_R P U_R^{\dagger}$, with the exact group
+found at 1e-4 bohr (a nearly symmetric geometry can find only a subgroup and be projected
+less; the run log names the group and its order). It restricts the state, it does not clean noise: where the symmetric state is a
+saddle of the unconstrained problem the projected energy is higher. The HAO water on a
+0.35 Angstrom grid breaks both mirrors in the plain SCF (-44.153501 Ha, lowest stability
+root +0.205 Ha), and the projected state sits at -44.137097 Ha, 16.4 mHa higher, with a
+negative root (-0.119 Ha) along a mirror-breaking mode; on a 0.20 Angstrom grid, where the
+plain state is already symmetric, the energy moves by 1.4e-14 Ha. It is off by default
+because it changes the state wherever the plain SCF left the group. The projected state
+converges when the density, its change and the commutator with the totally symmetric part
+of the Fock matrix are small, and its stability test runs on the totally symmetric
+rotations only. A value other than `True` or `False` raises `ValueError` naming it, in
+the constructor. It is closed-shell restricted Hartree-Fock only: `uhf`, `ghf`, every
+Kohn-Sham method, a PAW molecule, a periodic supercell and the crystal force route are refused by name, never ignored. A
+molecule whose sampled operations are not orthogonal on the grid (an unaligned, tilted
+molecule) is refused too, naming the operation and its deviation from orthogonality
+(tolerance 1e-8). A geometry whose only operation is the identity is refused by name
+(there is no point group to project onto; a molecule with no symmetry has nothing to
+restore). The run log writes a `scf_symmetrization` line, naming the group and its order,
+only when the option is on ([the run log](#run-log-reference)).
 
 ### `optimizer`
 
@@ -424,7 +448,20 @@ orbitals, a list of orbital indices, or `{"occupied": n, "virtual": n}`), `froze
 count, a list of doubly occupied orbital indices, or `"auto"` for the element-based frozen
 core, which is zero for a PAW-LCAO basis), `threshold` (an occupation threshold in (0, 2),
 or `True` for 1e-3; MP2 ranking only), `symmetry` (`True` keeps degenerate orbital
-sets whole; closed shell only), `correlating_pairs` (`True` keeps the correlating
+sets whole, found with the point-group operations within 0.02 bohr, which the run log
+reports as `orbital_symmetry_group`; closed shell only; the `[ACTIVE SPACE]` block of the
+run log then also lists the irreps of the active orbitals in an `orbital_irreps` line,
+and `result.hamiltonian.orbital_irreps` holds them for every source orbital; the selection
+does not read them, but `adapt-vqe` then drops the pool operators whose irrep product is not
+totally symmetric, writes the pruned count in `pool_size` and the reason or generators in a
+`pool_point_group` line, and `vqe`, the `subspace-*` methods, `vasqa` and `valsqa` keep the
+whole pool and say why on that line; `symmetry=False` reaches every irrep: [the pool
+pruning](#active-space-pool-pruning); on a spin-orbit reference `symmetry` selects nothing
+and labels the spinors by the Abelian double subgroup (`C2`, `Cs`, `Ci` or `C2h`), which
+prunes the `adapt-vqe` pool and refuses the analytic force; a spinor crystal needs a
+1 x 1 x 1 mesh and the dense two-body representation, and raises
+`NotImplementedError` otherwise: [the spinor labels](#spinor-active-space-symmetry)),
+`correlating_pairs` (`True` keeps the correlating
 partner of every active doubly occupied orbital active; not together with `symmetry`) and,
 for `"dlpno-mp2"` only, `pno_cutoff` (>= 0, default 1e-8), `full_domains` (default
 `False`) and `amplitude_tolerance` (> 0, default 1e-8). A force on a `"dlpno-mp2"`
@@ -494,11 +531,12 @@ checkpoint. It needs `checkpoint=` and a positive integer
 
 *path, optional*
 
-Continue a fixed-ansatz or ADAPT run from a checkpoint file written
-by `checkpoint`; a `"subspace-*"` run needs a checkpoint of the
-same method and weights (`ValueError`). The architecture searches
-raise `NotImplementedError` at `run()`; `transfer=True`
-together with `resume` raises `ValueError`.
+Continue a fixed-ansatz, ADAPT or architecture-search run from a
+checkpoint file written by `checkpoint`; a `"subspace-*"` run needs a
+checkpoint of the same method and weights (`ValueError`), and a
+`"vasqa"` or `"valsqa"` run needs a file that holds a saved chain state
+(`ValueError` otherwise). `transfer=True` together with `resume` raises
+`ValueError`.
 
 ### `transfer`
 
@@ -507,9 +545,12 @@ together with `resume` raises `ValueError`.
 Carry the optimized ansatz from the previous geometry of this
 calculator to the next one (for relaxations and scans), accepted only if
 its overlap confidence reaches `transfer_threshold`. Requires
-`"adapt-vqe"`, `"vasqa"` or `"valsqa"`, local native execution
+`"adapt-vqe"` or an architecture search (`"vasqa"`, `"valsqa"`,
+`"subspace-vasqa"` or `"subspace-valsqa"`), local native execution
 (no circuit execution) and a fresh run without `resume`; otherwise
-`ValueError`. A non-boolean raises `TypeError`.
+`ValueError`. It does not combine with `sector="symmetry"` (a carried ansatz
+indexes the pool that the restriction renumbers; `ValueError`). A non-boolean
+raises `TypeError`.
 
 ### `transfer_threshold`
 
@@ -523,22 +564,74 @@ Confidence in [0, 1] a carried ansatz must reach to be accepted
 *int, optional*
 
 Number of search steps spent on a carried ansatz. Needs
-`transfer=True` and `"vasqa"` or `"valsqa"`; a negative or
-non-integer value raises `ValueError`.
+`transfer=True` and an architecture search (`"vasqa"`, `"valsqa"`,
+`"subspace-vasqa"` or `"subspace-valsqa"`); a negative or
+non-integer value raises `ValueError`. `0` freezes the architecture: the
+carried ansatz keeps its operators, its angles are re-relaxed at the new
+geometry, and no edit is proposed (the molecular-dynamics recipe of
+[the VASQA tutorial](../tutorial/vasqa.md)). A geometry that refuses the carried
+ansatz, or does not keep it after relaxation, runs a full `max_steps` search, so keep
+`max_steps` modest. `result.transfer["architecture_changed"]` reports whether the
+canonical architecture changed.
+
+### `transfer_temperature`
+
+*float or dict, optional*
+
+Acceptance temperature of the short chain that follows a kept carried ansatz
+(`transfer_steps` steps), in the format and unit of `temperature`: a number, or a
+dict with `initial`, `final` and an optional `schedule`. `None` uses the
+`temperature` schedule. Needs `transfer=True` and an architecture search
+(`"vasqa"`, `"valsqa"`, `"subspace-vasqa"` or `"subspace-valsqa"`;
+`ValueError` otherwise). It has no effect with `transfer_steps=0`, which proposes
+nothing, nor at a geometry whose start is refused or not kept: that chain runs the
+`temperature` schedule. A malformed dict (an unknown or missing key, an unknown
+schedule) raises `ValueError`, and a value that is not a number `TypeError`; a
+negative or non-finite endpoint raises `ValueError`; all at construction. The
+run log writes `transfer_temperature_initial_<unit>`,
+`transfer_temperature_final_<unit>` and `transfer_temperature_schedule` in its setup
+block only when the option is set.
+
+### `transfer_from`
+
+*Mandacaru calculator, optional*
+
+A finished calculator whose last ansatz seeds the first calculation of this one,
+matched through the orbitals as `transfer` does, with `transfer_threshold`,
+`transfer_steps` and `transfer_temperature`. It is one way for the images of a nudged
+elastic band (one calculator per image) to start from a common architecture, the other
+being every image from empty with `transfer=True` ([VASQA tutorial](../tutorial/vasqa.md));
+after the first calculation this calculator's own `transfer` takes over. The donor needs a
+finished calculation and no `transfer=True` of its own; its ansatz is captured when
+this calculator is built, so the donor may then be closed or run again. The
+architecture searches only (`"vasqa"`, `"valsqa"`, `"subspace-vasqa"` and
+`"subspace-valsqa"`). What it raises:
+
+* at construction, `TypeError` for a donor that is not a `Mandacaru` calculator;
+  `ValueError` without `transfer=True` (or with `resume=`), for a donor with no result
+  (not yet run, closed or reset) or whose result holds no ansatz, and for a donor that
+  differs in method, pool, mapping, basis or active space (the message names every
+  difference);
+* at the first `run()`, `ValueError("transfer_from donor does not match this system:
+  ...")` when the atomic composition, charge or spin differs from the donor's;
+* never for an overlap below `transfer_threshold`: that refusal is recorded in
+  `result.transfer` (`accepted` is `False`, with `confidence` and `reason`) and the
+  chain runs in full.
 
 ### `update_between_geometries`
 
 *bool, default False*
 
-`"valsqa"` only (`ValueError` otherwise): record that the proposal
+`"valsqa"` and `"subspace-valsqa"` only (`ValueError` otherwise): record that the proposal
 model is meant to be updated between geometries. The graph model is
 carried unchanged; its training is offline.
 
 ### `pool`
 
-*{"fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"}, optional*
+*{"fermionic", "singlet", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"}, optional*
 
-The operator pool: fermionic excitations, qubit excitations, qubit
+The operator pool: fermionic excitations, singlet-adapted excitations
+(`"singlet"`, below), qubit excitations, qubit
 excitation-based operators, coupled exchange operators (`"ceo"` and
 its `"ceo-ovp"` variant) or spin-orbit-mixing excitations (of the
 reference, `"spin-orbit"`, or of every spinor pair and quadruple,
@@ -564,7 +657,7 @@ defaults to. The classical methods have no pool and refuse it
 dataset) the default is `"spin-orbit-generalized"` for the growing
 ADAPT methods and `"spin-orbit"` for the others: the
 spin slots of a spinor are not spins, so the pools that keep the spin
-of an excitation (`"fermionic"`, `"qeb"`, `"ceo"`, `"ceo-ovp"`)
+of an excitation (`"fermionic"`, `"singlet"`, `"qeb"`, `"ceo"`, `"ceo-ovp"`)
 raise `NotImplementedError` there, the `"ceo"` pool stopping
 5.0e-4 Ha above the exact ground state of HBr. `"qubit"` is allowed.
 A subspace method on a spinor model needs `"spin-orbit-generalized"`
@@ -572,6 +665,31 @@ A subspace method on a spinor model needs `"spin-orbit-generalized"`
 first reference stop 2.7e-3 Ha above the exact excited levels), so
 `"subspace-vqe"`, `"subspace-vasqa"` and `"subspace-valsqa"`
 raise `NotImplementedError` with their default pool.
+
+`"singlet"` builds its generators from the spin-summed excitation
+$E_{ai}=a^\dagger_{a\alpha}a_{i\alpha}+a^\dagger_{a\beta}a_{i\beta}$, so an
+alpha excitation and its beta partner share one parameter: a single is
+$E_{ai}-E_{ai}^\dagger$ (label `SS(i->a)`), a double
+$E_{ai}E_{bj}-\mathrm{h.c.}$ (label `SD(i,j->a,b)`), in spatial orbital
+indices. Every generator commutes with the electron number, $S_z$ and $S^2$,
+so from a closed-shell reference the state stays a singlet. Its limits all
+raise by name:
+
+* an open-shell reference raises `NotImplementedError`, and so does a spinor
+  model (above);
+* it runs on the state vector only: with `shots > 0`, a device other than the
+  default or `execute_circuits=True` it raises `ValueError` at construction
+  ("runs on the state vector only"), because some doubles have Pauli terms that
+  do not commute and a circuit cannot apply them as one rotation each;
+* `"subspace-vqe"`, `"subspace-adapt-vqe"`, `"subspace-vasqa"` and
+  `"subspace-valsqa"` raise `ValueError` at construction, and `energy_levels()`
+  (deflation) raises `NotImplementedError` at the call: every state of a
+  singlet ansatz is a singlet, so a triplet level between the singlets would be
+  skipped.
+
+`symmetry=True` of the active space prunes the pool by its labels,
+`taper=True` keeps it whole and `sector="symmetry"` accepts it. The run log
+writes `pool: singlet` ([the run log](#run-log-reference)).
 
 ### `ansatz`
 
@@ -584,7 +702,7 @@ accepts `layers`, `evolution` (`"exact"` or `"trotter"`),
 `order` (1 or 2), `steps` and `seed_angle`; another key raises
 `ValueError`. `"hva"` requires `method="vqe"` and
 `pool="fermionic"` (`ValueError`), and turns `sector` off and
-`trotter` on by default.
+`trotter` on by default (an explicit `sector=True` raises `ValueError`).
 
 ### `trotter`
 
@@ -593,7 +711,8 @@ accepts `layers`, `evolution` (`"exact"` or `"trotter"`),
 Apply the ansatz as an ordered product of operator exponentials, the
 form a circuit implements, instead of the exponential of the sum of the
 generators. The calculator turns it on regardless of this value for
-`ansatz="hva"`, circuit execution, `"vasqa"` and `"valsqa"`;
+`ansatz="hva"`, circuit execution and every architecture search
+(`"vasqa"`, `"valsqa"`, `"subspace-vasqa"` and `"subspace-valsqa"`);
 an ADAPT ansatz is always recorded (checkpoint, final state) in
 product form. A non-boolean raises
 `TypeError`.
@@ -607,13 +726,109 @@ Include single excitations in the pool. A non-boolean raises
 
 ### `sector`
 
-*bool, optional*
+*{True, False, None, "symmetry"}, optional*
 
-Restrict the simulation to the Hilbert-space sector with the target
-electron numbers. `None` chooses automatically: on unless the pool
-is `"qubit"` or `"spin-orbit"`, or the ansatz is `"hva"`, or
-`taper=True`. Any
-value other than `True`, `False` or `None` raises `TypeError`.
+The basis the state vector lives in.
+
+* `True` restricts the simulation to the Hilbert-space sector with the target
+  electron numbers: the alpha and beta counts of a collinear model, the total
+  count of a spinor model. `False` simulates the whole $2^n$ register (the whole
+  tapered register of $2^{n-k}$ states with `taper=True`). `True` with the
+  Hamiltonian-variational ansatz (`ansatz="hva"`) raises `ValueError`, tapered or
+  not: its Trotter stages leave the number sector, so the ansatz is always built
+  on the whole register.
+* `None` chooses automatically: `True`, except that the whole register is
+  simulated when the pool is `"qubit"` (it conserves no particle number) and when
+  the ansatz is `"hva"`. A collinear model also leaves the number
+  sector with the `"spin-orbit"` and `"spin-orbit-generalized"` pools, which mix
+  alpha and beta; a spinor model keeps its total-number sector with them, since
+  they conserve it. `None` never selects `"symmetry"`: ask for it by name.
+  With `taper=True` it keeps the number sector: the basis of a tapered problem is
+  the image of the number sector's determinants in the reference's $Z_2$ sector
+  (the tapered number sector), so its state vector has the sector's size, not
+  the $2^{n-k}$ of the whole tapered register.
+* `"symmetry"` restricts the number sector further, to the determinants that
+  carry the same symmetry labels as the reference determinant: the $Z_2$
+  parities found in the qubit Hamiltonian, the total crystal momentum and the Abelian
+  point-group characters, for a problem that carries the last two. With or without
+  `taper=True` the $Z_2$ parities come from the same search, with a noise cut of 1e-8
+  Hartree (see below). Without `taper=True` the
+  register is not tapered, so the qubit count and the mapping are unchanged, and a
+  state of the restricted basis is a state of the number sector; only the number of
+  basis states falls. The sector then simulates the Hamiltonian without the
+  symmetry-breaking terms below the cut, which the search counted and reported (below);
+  a dropped 1-norm above 1e-6 Hartree is refused by name ("Z2 symmetry search
+  refused"). With `taper=True` the restriction is attached to the tapered
+  register, whose basis is then the image of the restricted sector there, and its
+  $Z_2$ labels are the generators the tapering removed (the cut search). When the
+  labels remove no determinant, the basis is the plain number
+  sector, `calc.problem.symmetry_sector` is `None` and the run log's backend line
+  reads `particle-number sector`. Pool generators that change a label cannot act in the reference's
+  sector and are dropped (their gradient at the reference is zero, so dropping
+  them is exact); `calc.problem.symmetry_sector` reports the Z2 generators, the
+  restricted `dimension`, the `number_dimension` it is a part of, the `cut` of its own
+  search (`tolerance`, `dropped` and `norm` in Hartree, the same keys as
+  `calc.problem.taper["cut"]`; `None` on a tapered problem, whose `taper["cut"]` holds
+  it) and the `dropped` generators, and is `None` for any other basis. The run log
+  writes `state_vector_backend: symmetry sector, D states of 2^n (the number sector has
+  N)`, followed on an untapered sector by the cut clause (`; symmetry search ignores
+  Hamiltonian terms below C unit; dropped terms: K symmetry-breaking Hamiltonian
+  term(s), 1-norm X unit`, in the log's energy unit); a tapered run writes the cut on
+  its `Z2 tapering` line instead, never on both ([the run log](#run-log-reference)).
+  The saving is the local state vector
+  only: it is not a memory figure (none was measured), and it spends no qubit,
+  which `taper=True` does.
+
+Any value other than these four raises `TypeError`. `"symmetry"` raises
+`ValueError` naming the combination with `shots > 0` (it is a state-vector basis;
+a shot-based run builds none, so use `taper=True` to spend symmetry on qubits),
+`ansatz="hva"`, `pool="qubit"`, a `"spin-orbit"` or `"spin-orbit-generalized"` pool on
+a collinear model (its generators change the alpha/beta parity, so every one would
+leave the sector) and `transfer=True`; `taper=True` is allowed. A spin-orbit pool with
+`"symmetry"` is accepted on a spinor model (a spin-orbit dataset), whose generators
+conserve the total number. The constructor resolves `sector` before the model exists, so
+the spin-orbit pool on a collinear model is refused when the solver is built, after the
+mean field has run, not in the constructor. The `"subspace-*"`
+methods take their excited states in the reference's labels, and, like `vqe`, they keep the
+whole pool under the active space's `symmetry` (the point group prunes only `adapt-vqe`),
+so they carry no point characters into the sector.
+
+What `"symmetry"` buys depends on what the Hamiltonian shows. The $Z_2$ parities
+are read off the Hamiltonian as the mapping wrote it, by the search `taper=True` uses:
+it ignores the roughly 1e-10 integral noise of a grid Hamiltonian (terms below 1e-8
+Hartree), drops the noise terms that break a symmetry it found, and reports them in
+`symmetry_sector["cut"]` and on the run log's `state_vector_backend` line. In the one
+test that builds molecules from their real integrals (the `HAO` basis, a 0.35 Angstrom
+grid), H2 goes from 4 determinants to 2, and water (frozen oxygen 1s, six active
+orbitals, four plus four electrons) finds the same three generators as `taper=True`
+(the two particle-number parities and a spatial one; the state of this 0.35 Angstrom
+water breaks both mirrors): 225 determinants become 117, 788 Hamiltonian terms are
+dropped (1-norm 5.6346e-9 Hartree; 1707 terms become 919), and the sector's lowest
+energy equals the tapered one, -35.116057796849 Ha. The pool of that water goes from 92
+generators to 48. The reduction on the larger molecules needs orbitals that
+carry the point-group classes: `active_space={"symmetry": True}` reports the irreps of
+a molecule's active orbitals (the `orbital_irreps` line of the run log), and an `adapt-vqe`
+run with `sector="symmetry"` takes them as labels, with the characters that prune its pool.
+On the aligned `HAO` water of a 0.20 Angstrom grid that has them (frozen oxygen 1s, six
+active orbitals) the number sector's 225 determinants become 65, and the pool stays at the
+30 operators the point group left. A Hamiltonian that leaks across the characters is
+refused by name; that refusal was not exercised on a leaking molecule. The 0.35 Angstrom
+water above is not such a case: `symmetry=True` refuses it, because its SCF state puts an
+occupied and an empty orbital in one multiplet (the state `scf_options={"symmetrize":
+True}` gives that water has an irrep for every orbital). Tests on
+model Hamiltonians whose orbitals carry the C2v classes count 225 states of the
+number sector against 65 (six orbitals, four plus four electrons) and 25 against 11
+(five orbitals, one plus one), each against an independent enumeration; those are
+not real integrals.
+
+The restricted basis holds only states and operators that keep the labels. The
+Hamiltonian and every kept pool generator are checked against it when the problem
+is built (a restriction that would truncate raises instead), and the one- and
+two-body density matrices and $\langle S^2\rangle$ of a state of the sector equal
+the number sector's on the tested models. A quantity that applies an operator
+connecting the sector to others (the square of such an operator, a variance of it,
+a transition out of the sector) was not audited on this basis: compute it with
+`sector=True`.
 
 ### `sparse`
 
@@ -629,23 +844,61 @@ non-boolean raises `TypeError`.
 Remove the $Z_2$ symmetries of the qubit Hamiltonian from the
 register, one qubit per independent symmetry (`"vqe"`, `"adapt-vqe"`
 and the `"subspace-*"` methods; other methods raise `ValueError`). The
-symmetries are read off the Hamiltonian as the mapping wrote it, so the
-spatial parities of the molecule are found beyond the two particle-number
-parities that `mapping="parity_reduced"` removes. The sector is the one
-that holds the reference determinant; the energy equals the untapered one
-and the density matrices are read from the state lifted back to the
-fermionic register. Pool generators that do not commute with the
-symmetries are dropped (they cannot act in the reference's sector) and
-listed in the run log. A tapered calculation simulates the whole tapered
-register, so `sector=True` raises `ValueError` (`None` resolves to
-`False`), as do `ansatz="hva"`, `transfer=True` and
-`save_hamiltonian`; the `"spin-orbit"` and `"qubit"` pools, which
-need the untapered register, raise at `run()`. The excited states of
+symmetries are read off the Hamiltonian as the mapping wrote it. In a
+Jordan-Wigner register the two particle-number parities are there
+(`mapping="parity_reduced"` has already removed them); a spatial
+parity is found only when the orbitals carry the point-group symmetry, so what it
+removes depends on the molecule, the basis and the grid. The search ignores the
+Hamiltonian terms with `|c|` below a noise cut of 1e-8 Hartree: on a grid the
+integrals a symmetry forbids are about 1e-10, not zero, and one such term would remove
+a spatial generator. The terms below the cut that break a symmetry found are dropped,
+and the run says so: the run log's `Z2 tapering` line gives the cut, the number of terms
+dropped and their 1-norm, which bounds the energy error, in the log's energy unit
+([the run log](#run-log-reference)). `calc.problem.taper` holds the same facts: `kinds`
+names each generator (`"alpha parity"`, `"beta parity"`, `"total parity"` or
+`"spatial"`; the row reduction can fold a number parity into a spatial generator, which
+then reads `"spatial"`), `spatial` counts the independent spatial ones, and `cut` gives
+`tolerance`, `dropped` and `norm` in Hartree. A run whose dropped 1-norm exceeds 1e-6
+Hartree is refused by name. Measured with the `HAO` basis and Jordan-Wigner: H2
+(0.74 Angstrom, 0.35 Angstrom grid) goes from 4 qubits to 1. Water (frozen oxygen 1s,
+six active orbitals, aligned with the grid) depends on the grid: on a 0.20 Angstrom grid
+the state keeps C2v and the register goes from 12 to 8, the two number parities plus two
+spatial Z2s (the two mirrors), with no term dropped; on a 0.35 Angstrom grid the state
+breaks both mirrors and keeps C2, and it goes from 12 to 9, the two parities plus one
+spatial Z2, with 788 of the 1707 Pauli terms dropped (1-norm 5.63e-9 Hartree). There the
+self-consistent state breaks a symmetry its one-body operators keep (the reason is not
+established), and a spatial Z2 is found only when the mean-field orbitals carry it. The sector is the one that holds
+the reference determinant, not necessarily the one of the global ground state: on the
+0.20 Angstrom water the lowest state of the whole number sector (-39.9118 Ha) lies outside
+it, and the tapered register reaches -39.8403 Ha. Within the reference's sector the
+energy equals the untapered one up to the dropped terms, which shift it by at most their
+1-norm, and the density
+matrices are read from the state lifted back to the fermionic register.
+`sector="symmetry"` without `taper=True` runs the same search with the same cut and
+reports it the same way, in `calc.problem.symmetry_sector["cut"]` (see `sector`).
+Pool generators that do not commute with the symmetries are dropped (they
+cannot act in the reference's sector) and listed in the run log.
+A tapered calculation keeps the number sector (`sector=None` or `True`): its
+basis is the image of the number sector's determinants in the reference's
+$Z_2$ sector, so the state vector has the size of that sector, not the
+$2^{n-k}$ of the whole tapered register, which `sector=False` simulates.
+`sector="symmetry"` restricts it further. The Hamiltonian-variational ansatz
+(`ansatz="hva"`) runs on the whole tapered register (leave `sector` unset or
+`False`; `sector=True` raises `ValueError`, tapered or not), with its
+Hamiltonian groups tapered the same way. A tapered problem that carries a
+crystal momentum or a point symmetry refuses the ansatz by name
+(`ValueError`): the groups of a tapered register cannot be checked against
+those labels, so `taper=False` keeps the check. The analytic variational force of a
+tapered register on the local state vector, whole or subspace roots, is the
+untapered register's (the densities are read through the same lift);
+`measurement_scheme="double-factorized"`, `transfer=True` and `save_hamiltonian`
+raise `ValueError`, and `measured_rdms()` and the device force on a tapered
+register raise `NotImplementedError`. The `"spin-orbit"` and `"qubit"` pools,
+which need the untapered register, raise at `run()`. The excited states of
 the `"subspace-*"` methods are the ones in the reference's symmetry
-sector. Density matrices need the `2**n` fermionic-register state: they
-are refused on a shot-based run. A Hamiltonian with no symmetry beyond the
-identity runs untapered, and the run log says so. A non-boolean raises
-`TypeError`.
+sector. Density matrices need a state: they are refused on a shot-based run,
+which builds none. A Hamiltonian with no symmetry beyond the identity runs
+untapered, and the run log says so. A non-boolean raises `TypeError`.
 
 ### `convergence`
 
@@ -756,7 +1009,12 @@ only accepted value is `"analytic"`; any other value raises
 Whether the per-step ADAPT iteration records include circuit metrics
 (CNOT count and depth). `None` computes them for registers of at
 most 12 qubits only; `True` always, `False` never. Anything else
-raises `TypeError`.
+raises `TypeError`. A pool that no circuit can run (for example `singlet`,
+some of whose generators have Pauli terms that do not commute) gets no
+circuit profile whatever this says: the gate counts are `None`, the run log
+omits them, and `result.metrics.reason` (and each iteration's `metrics.reason`)
+says why. This holds for the two-orbital `singlet` pool too, which has only
+commuting terms.
 
 ### `execute_circuits`
 
@@ -769,8 +1027,7 @@ provider and to `False` otherwise. Circuit execution is on whatever
 this says when `shots > 0` or `device` is not `"AER_simulator"`,
 so `False` never overrides those. It removes forces; the
 `"subspace-*"` methods raise `NotImplementedError` at `run()`,
-the architecture searches raise `NotImplementedError` at `run()`,
-and `transfer` refuses it. A non-boolean, non-`None` value raises
+and `transfer` refuses it (`ValueError`). A non-boolean, non-`None` value raises
 `TypeError`; `True` on a classical method raises `ValueError`.
 
 ### `backend_provider`
@@ -819,7 +1076,9 @@ accepted silently and behaves as 0. A shot-based run keeps classical memory poly
 the qubit count: its problem is built register-free, from Pauli operators only (no
 state vector, basis or matrix, up to 50 qubits), so the result has no state and
 density matrices, orbitals, forces, `sparse=True` and the subspace methods refuse
-it with an error naming the operation. For ADAPT it measures the pool gradients on
+it with an error naming the operation. `sector="symmetry"` is refused too
+(`ValueError`): it is a state-vector basis and this run builds none; `taper=True`
+is the way to spend symmetry on qubits. For ADAPT it measures the pool gradients on
 the device; a fixed-ansatz run with a derivative-free optimizer reports no final
 gradient (NaN). Classical methods refuse it. See `optimizer` for the
 default optimizer and the refused ones.
@@ -883,24 +1142,26 @@ option raises `ValueError`. An unknown name raises `ValueError`.
 
 *int, optional*
 
-Length of the architecture-search chain, in edits. `"vasqa"` and
-`"valsqa"` only: setting it for any other method raises
-`ValueError`. Those two methods default to 200.
+Length of the architecture-search chain, in edits. The architecture
+searches only (`"vasqa"`, `"valsqa"`, `"subspace-vasqa"` and
+`"subspace-valsqa"`): setting it for any other method raises
+`ValueError`. Those methods default to 200.
 
 ### `min_length`
 
 *int, default 0*
 
 Smallest ansatz length. The search starts from the empty sequence, so
-only `0` is accepted (`ValueError`) by the search methods; ignored
-by the others.
+only `0` is accepted (`ValueError`) by the search methods; a value
+other than the default raises `ValueError` for any other method.
 
 ### `max_length`
 
 *int, default 20*
 
 Largest number of operators in a searched ansatz; a positive integer
-(`ValueError`). Ignored outside the search methods.
+(`ValueError`). A value other than the default raises `ValueError`
+for a method that is not a search method.
 
 ### `move_weights`
 
@@ -910,9 +1171,10 @@ Relative frequency of the edit moves, with keys from `insert`,
 `delete` and `replace`; moves not named get weight 0. `None`
 weights all three equally. Another key (`swap` included: there is no
 swap move) raises `ValueError`. A deletion or a replacement picks
-its position by importance: the operator whose re-insertion gradient
-is smallest is the most likely to go. Ignored outside the search
-methods.
+its position by importance, which is the position itself: the later
+the operator, the more likely it is to go (see `position_temperature`).
+A value other than the default raises `ValueError` for a method that is
+not a search method.
 
 ### `temperature`
 
@@ -920,31 +1182,40 @@ methods.
 
 Acceptance temperature of the search in the energy unit of the
 results (eV, or Hartree with `atomic_units=True`). A number is
-constant; a dict with exactly `initial` and `final` anneals.
-`None` anneals from 0.1 eV to 0.001 eV. Ignored outside the search
-methods.
+constant and takes no schedule; a dict with `initial` and `final`
+anneals, and may add `schedule`, `"geometric"` (the default) or
+`"logarithmic"`: `T_k = T0 (T1/T0)^(k/(N-1))` or
+`T_k = T0 / (1 + a ln(1+k))` with `a = (T0/T1 - 1)/ln N`, for step
+`k` of `N`. Any other key or schedule name raises `ValueError`, and
+so does a negative or non-finite temperature, or a zero one unless
+`initial` equals `final`. `None` anneals from 0.1 eV to 0.001 eV.
+A value other than `None` raises `ValueError` for a method that is not
+a search method.
 
 ### `length_penalty`
 
 *float, default 0.0*
 
 Energy penalty per operator in the search objective, in the energy unit
-of the results. Ignored outside the search methods.
+of the results. A value other than the default raises `ValueError` for a
+method that is not a search method.
 
 ### `warm_start`
 
 *bool, default True*
 
 Start each re-optimization from the parameters already found. A
-non-boolean raises `TypeError`. Ignored outside the search methods.
+non-boolean raises `TypeError`. A value other than the default raises
+`ValueError` for a method that is not a search method.
 
 ### `replace_start`
 
 *{"zero", "inherit"}, default "zero"*
 
 Starting parameter of an operator introduced by a replace move: zero
-or the replaced operator's value. Anything else raises `ValueError`.
-Ignored outside the search methods.
+or the replaced operator's value. Anything else raises `ValueError`,
+and so does a value other than the default for a method that is not a
+search method.
 
 ### `screen_insertions`
 
@@ -960,22 +1231,44 @@ search methods; for any other method a nonzero value raises
 
 *float, default 0.1*
 
-Temperature of the gradient-weighted proposal distribution. Ignored
-outside the search methods.
+Temperature of the gradient-weighted operator draw of an insert or a
+replace. It does not touch positions. A value other than the default
+raises `ValueError` for a method that is not a search method.
+
+### `position_temperature`
+
+*float, default 0.5*
+
+Temperature `tau_p` of the positional importance that draws the position
+of a deletion, a replacement or an insertion slot: position `i` of a
+sequence of length `L` has importance `(L - i + 1)/L` and weight
+`exp(-I/tau_p)`, normalized; an insertion slot `s` has the weight of
+position `s` in the sequence of length `L + 1`. Positive and finite
+(`ValueError`; a `bool` or a value that is not a number is a `TypeError`). A value so small that the weights
+of the first positions of a sequence of `max_length` operators
+underflow also raises `ValueError`: the weight of the first position
+relative to the last, `exp(-(1 - 1/L)/tau_p)` for `L = max_length`,
+must stay a normal floating-point number (at least about `2.2e-308`),
+which refuses `tau_p` below about 0.0013 at `max_length=20` (the
+bound scales as `(1 - 1/L)/708`). Both are raised when `Mandacaru(...)`
+is built, as are the ranges of `temperature` and `transfer_temperature`,
+not when the run starts. A value other than the default
+raises `ValueError` for a method that is not a search method.
 
 ### `proposal`
 
 *{"gradient", "uniform"}, default "gradient"*
 
 How edits are proposed; anything else raises `ValueError` for the
-search methods. Ignored outside them.
+search methods, and a value other than the default raises `ValueError`
+for any other method.
 
 ### `proposal_model`
 
 *path or object, optional*
 
-`"valsqa"` only (`ValueError` for any other method, including
-`"vasqa"`): a trained proposal model, or its file. `None` looks
+`"valsqa"` and `"subspace-valsqa"` only (`ValueError` for any other method,
+including `"vasqa"`): a trained proposal model, or its file. `None` looks
 for the model file in the `record` directory and, without one, falls
 back to gradient proposals; `False` disables the model.
 
@@ -986,7 +1279,7 @@ back to gradient proposals; `False` disables the model.
 Directory where the search stores its problems and edit chains as
 training data. `None` uses the directory in `MANDACARU_PROPOSAL_DATA`
 if set; `False` records nothing; `True` is refused (`ValueError`).
-Setting it for a method other than `"vasqa"` or `"valsqa"`
+Setting it for a method that is not an architecture search
 raises `ValueError`.
 
 ### `seed`
@@ -994,8 +1287,8 @@ raises `ValueError`.
 *int, optional*
 
 Seed of the search chain, a nonnegative 64-bit integer (`ValueError`
-otherwise); `None` draws a fresh seed. Ignored outside the search
-methods.
+otherwise); `None` draws a fresh seed. Setting it for a method that is
+not a search method raises `ValueError`.
 
 ### `replicas`
 
@@ -1027,10 +1320,14 @@ Ratio of the temperatures of adjacent replicas, at least 1
 
 *bool, default False*
 
-Skip reverse proposal weight/screening evaluation on Metropolis
-proposals already rejected against the transition bound, preserving
-exact detailed balance on stochastic search methods. Ignored outside
-search methods.
+Skip the reverse pool screening of a delete or replace proposal, and the
+reverse learned removal weights of an insertion or a replacement when a ready
+VALSQA delete head is active, on Metropolis proposals already rejected against the
+transition bound, preserving exact detailed balance on stochastic search
+methods. Positional weights cost no measurement to compute, so there is no reverse
+weight to skip for an insertion or a replacement under them; the pool screen of a
+delete or replace proposal is skipped as above. `True` raises `ValueError` for a method that is not a search
+method.
 
 ### `screen_hamiltonian_terms`
 
@@ -1039,23 +1336,26 @@ search methods.
 Optional cap on the largest-magnitude Hamiltonian Pauli terms used when
 screening candidate pool gradients for operator proposals (`None`
 uses the full Hamiltonian). Exact energies remain in use for
-relaxation and acceptance. Ignored outside search methods.
+relaxation and acceptance. Setting it for a method that is not a search
+method raises `ValueError`.
 
 ### `strip_zero_operators`
 
 *bool, default False*
 
 Remove near-zero parameters (`|theta| <= 1e-14`) from the final/best
-circuits after stochastic search completes. Ignored outside search
-methods.
+circuits after stochastic search completes. `True` raises `ValueError`
+for a method that is not a search method.
 
 ### `carry_hessian`
 
 *bool, default False*
 
-Carry BFGS inverse Hessian curvature across accepted insertion steps in
-stochastic search chains rather than restarting from the identity.
-Ignored outside search methods.
+Carry the optimizer's curvature (the SLSQP Hessian or the BFGS inverse Hessian)
+across warm-started insert, delete and replace proposals of a search chain rather
+than restarting from the identity. It needs `warm_start=True` and the SLSQP or BFGS
+optimizer; without them the option has no effect. `True` raises `ValueError` for a
+method that is not a search method.
 
 ### `kinetic`
 
@@ -1142,7 +1442,8 @@ the real supercell orbitals, or `"k-space"`, complex Bloch orbitals
 (Bloch spinors on a spin-orbit crystal) with momentum-conserving excitations. Under
 `"k-space"` an `active_space` takes `method="energy"` only, and none, nor a factorized
 `two_body`, on a spin-orbit crystal (`NotImplementedError`); a `transfer=True` handover
-with complex orbital phases is declined. Any other value raises
+is declined (`accepted` is `False`) where the orbital phases are complex, which the
+k-space orbitals are, and is verified on molecules only. Any other value raises
 `ValueError`; a value other than the default on a molecule raises
 `ValueError` at `run()`.
 
@@ -1205,6 +1506,17 @@ analytic forces equal the full mesh's). When the operations reduce the
 mesh no further than time reversal does, a hybrid keeps the
 time-reversal half. A hybrid's analytic forces and stress on a reduced mesh
 equal the full mesh's.
+The `kmesh_symmetry` line of the `[SYMMETRY]` block of the run log says what the setup did
+with the mesh: the whole mesh, time reversal alone, the crystal's operations or the magnetic
+group; `symmetry=True` that keeps no operation reads `whole mesh (no operation kept)`
+([the run log](#run-log-symmetry)).
+The setup finds the operations to within 1e-4 bohr (5.3e-5 Angstrom) for positions and 1e-4
+Bohr magneton for moments. The run log's `[SYMMETRY]` block and the calculator's `symmetry()`
+and `irreducible_zone()` run that same detection with that same pair and take no tolerance:
+they find the operations the setup found, which it then restricts to those the real-space grid
+and the mesh also carry ([the crystal guide](#bloch-symmetry)). `symmetry()` returns a `CrystalSymmetry` whose fields include
+`tolerance` (bohr), `moment_tolerance`, `magnetism` (`"none"`, `"collinear"` or `"axial"`),
+`n_unitary` and `n_anti_unitary`.
 A non-boolean raises `TypeError`. Ignored for molecules.
 
 ### `hubbard_u`

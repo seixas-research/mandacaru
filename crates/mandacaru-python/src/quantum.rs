@@ -170,6 +170,15 @@ macro_rules! read_state {
     }};
 }
 
+/// The operator sequence of `indices` with the angles `parameters` in canonical form, by one stack
+/// pass: identities (zero angles) skipped, equal neighbors merged with their angles summed, a
+/// merged identity popped (`search::vasqa::canonical_architecture`). The two lists pair one for
+/// one, else `ValueError`.
+#[pyfunction]
+pub fn canonical_architecture(indices: Vec<usize>, parameters: Vec<f64>) -> PyResult<Vec<usize>> {
+    mandacaru_quantum::search::vasqa::canonical_architecture(&indices, &parameters).map_err(error)
+}
+
 /// `sqrt(<psi|psi>)` of a stored state, summed in float64 whatever its dtype.
 #[pyfunction]
 pub fn state_norm(state: &Bound<'_, PyAny>) -> PyResult<f64> {
@@ -218,6 +227,7 @@ pub use helpers::{
     PyRdmMeasurement,
 };
 pub use operator::{optimizer_evaluation_bound, PyOperator};
+pub use search::{search_temperature, validate_search};
 
 #[pyclass(name = "QuantumProblem", module = "mandacaru._native", frozen)]
 pub struct PyQuantumProblem {
@@ -228,7 +238,7 @@ mod search;
 
 #[pymethods]
 impl PyQuantumProblem {
-    #[pyo3(signature=(*,max_steps=200,max_length=20,move_weights=[1.0;3],temperatures=[0.003674932217565499,0.00003674932217565499],length_penalty=0.0,proposal_temperature=0.1,proposal="gradient",warm_start=true,replace_start="zero",screen_insertions=0,record=false,seed=0,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,initial_indices=None,initial_parameters=None,proposal_model=None,transfer_steps=None,replicas=1,replica_spacing=2.0,carry_hessian=false,memoize_warm=false,early_reject=false,strip_zero_operators=false,seeded_temperatures=None,sparse_kernels=true,screen_hamiltonian_terms=None,executor=None,shots=0,resume_json=None))]
+    #[pyo3(signature=(*,max_steps=200,max_length=20,move_weights=[1.0;3],temperatures=[0.003674932217565499,0.00003674932217565499],schedule="geometric",length_penalty=0.0,proposal_temperature=0.1,position_temperature=search::Real(0.5),proposal="gradient",warm_start=true,replace_start="zero",screen_insertions=0,record=false,seed=0,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,initial_indices=None,initial_parameters=None,proposal_model=None,transfer_steps=None,replicas=1,replica_spacing=2.0,carry_hessian=false,memoize_warm=false,early_reject=false,strip_zero_operators=false,transfer_annealing=None,sparse_kernels=true,screen_hamiltonian_terms=None,executor=None,shots=0,resume_json=None))]
     #[allow(clippy::too_many_arguments)]
     fn search<'py>(
         &self,
@@ -237,8 +247,10 @@ impl PyQuantumProblem {
         max_length: usize,
         move_weights: [f64; 3],
         temperatures: [f64; 2],
+        schedule: &str,
         length_penalty: f64,
         proposal_temperature: f64,
+        position_temperature: search::Real,
         proposal: &str,
         warm_start: bool,
         replace_start: &str,
@@ -260,7 +272,7 @@ impl PyQuantumProblem {
         memoize_warm: bool,
         early_reject: bool,
         strip_zero_operators: bool,
-        seeded_temperatures: Option<[f64; 2]>,
+        transfer_annealing: Option<([f64; 2], String)>,
         sparse_kernels: bool,
         screen_hamiltonian_terms: Option<usize>,
         executor: Option<Py<PyAny>>,
@@ -273,8 +285,10 @@ impl PyQuantumProblem {
             max_length,
             move_weights,
             temperatures,
+            schedule,
             length_penalty,
             proposal_temperature,
+            position_temperature.0,
             proposal,
             warm_start,
             replace_start,
@@ -296,7 +310,7 @@ impl PyQuantumProblem {
             memoize_warm,
             early_reject,
             strip_zero_operators,
-            seeded_temperatures,
+            transfer_annealing,
             sparse_kernels,
             screen_hamiltonian_terms,
             executor,
@@ -304,7 +318,7 @@ impl PyQuantumProblem {
             resume_json,
         )
     }
-    #[pyo3(signature=(weights,*,max_steps=200,max_length=20,move_weights=[1.0;3],temperatures=[0.003674932217565499,0.00003674932217565499],length_penalty=0.0,proposal_temperature=0.1,proposal="gradient",warm_start=true,replace_start="zero",screen_insertions=0,record=false,seed=0,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,initial_indices=None,initial_parameters=None,proposal_model=None,transfer_steps=None,replicas=1,replica_spacing=2.0,carry_hessian=false,memoize_warm=true,early_reject=false,strip_zero_operators=false,seeded_temperatures=None,sparse_kernels=true,screen_hamiltonian_terms=None,resume_json=None))]
+    #[pyo3(signature=(weights,*,max_steps=200,max_length=20,move_weights=[1.0;3],temperatures=[0.003674932217565499,0.00003674932217565499],schedule="geometric",length_penalty=0.0,proposal_temperature=0.1,position_temperature=search::Real(0.5),proposal="gradient",warm_start=true,replace_start="zero",screen_insertions=0,record=false,seed=0,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,initial_indices=None,initial_parameters=None,proposal_model=None,transfer_steps=None,replicas=1,replica_spacing=2.0,carry_hessian=false,memoize_warm=true,early_reject=false,strip_zero_operators=false,transfer_annealing=None,sparse_kernels=true,screen_hamiltonian_terms=None,resume_json=None))]
     #[allow(clippy::too_many_arguments)]
     fn search_subspace<'py>(
         &self,
@@ -314,8 +328,10 @@ impl PyQuantumProblem {
         max_length: usize,
         move_weights: [f64; 3],
         temperatures: [f64; 2],
+        schedule: &str,
         length_penalty: f64,
         proposal_temperature: f64,
+        position_temperature: search::Real,
         proposal: &str,
         warm_start: bool,
         replace_start: &str,
@@ -337,7 +353,7 @@ impl PyQuantumProblem {
         memoize_warm: bool,
         early_reject: bool,
         strip_zero_operators: bool,
-        seeded_temperatures: Option<[f64; 2]>,
+        transfer_annealing: Option<([f64; 2], String)>,
         sparse_kernels: bool,
         screen_hamiltonian_terms: Option<usize>,
         resume_json: Option<&str>,
@@ -349,8 +365,10 @@ impl PyQuantumProblem {
             max_length,
             move_weights,
             temperatures,
+            schedule,
             length_penalty,
             proposal_temperature,
+            position_temperature.0,
             proposal,
             warm_start,
             replace_start,
@@ -372,7 +390,7 @@ impl PyQuantumProblem {
             memoize_warm,
             early_reject,
             strip_zero_operators,
-            seeded_temperatures,
+            transfer_annealing,
             sparse_kernels,
             screen_hamiltonian_terms,
             resume_json,
@@ -747,8 +765,12 @@ impl PyQuantumProblem {
         self.inner.n_qubits()
     }
     /// What Z2 tapering removed, or `None` for an untapered register: the register widths, the
-    /// anchor qubits, the sector signs, the symmetry generators and the pool generators dropped as
-    /// symmetry-changing.
+    /// anchor qubits, the sector signs, the symmetry generators with what each is (`kinds`: a
+    /// number parity or spatial; a label on the reduced row echelon basis of the generators, so a
+    /// parity folded into a spatial generator reads spatial, and under `parity_reduced`, whose
+    /// register fixes both parities, every generator does), the independent spatial count
+    /// (`spatial`), what the noise cut of the search dropped (`cut`) and the pool generators
+    /// dropped as symmetry-changing.
     #[getter]
     fn taper<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(taper) = &self.inner.taper else {
@@ -761,6 +783,67 @@ impl PyQuantumProblem {
         out.set_item("anchors", taper.anchors.clone())?;
         out.set_item("signs", taper.signs.clone())?;
         out.set_item("generators", taper.labels())?;
+        out.set_item(
+            "kinds",
+            taper
+                .kinds(&self.inner.encoding)
+                .map_err(error)?
+                .into_iter()
+                .map(|kind| kind.name())
+                .collect::<Vec<_>>(),
+        )?;
+        out.set_item(
+            "spatial",
+            taper.spatial_count(&self.inner.encoding).map_err(error)?,
+        )?;
+        let cut = PyDict::new(py);
+        cut.set_item("tolerance", taper.report.tolerance)?;
+        cut.set_item("dropped", taper.report.dropped)?;
+        cut.set_item("norm", taper.report.norm)?;
+        out.set_item("cut", cut)?;
+        out.set_item(
+            "dropped",
+            self.inner
+                .dropped
+                .iter()
+                .map(|(_, label)| label.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(Some(out))
+    }
+    /// The symmetry sector this problem's basis is restricted to, or `None` (the number sector or
+    /// the whole register): the Z2 generators as `I`/`Z` labels over the register, the crystal
+    /// momentum mesh and the Abelian point-symmetry labels it also conserves, the size of the
+    /// restricted basis (`dimension`), the size of the number sector it is a part of
+    /// (`number_dimension`), the noise cut of the sector's own generator search (`cut`: the
+    /// tolerance, the symmetry-breaking terms below it that the Hamiltonian lost, and their
+    /// 1-norm, in Hartree; `None` on a tapered problem, whose `taper["cut"]` holds it) and the
+    /// pool generators dropped as symmetry-changing.
+    #[getter]
+    fn symmetry_sector<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let (Some(sector), Some(z2)) = (&self.inner.symmetry_sector, self.inner.sector_z2_labels())
+        else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("z2", z2)?;
+        out.set_item(
+            "momentum_mesh",
+            sector.labels.momentum().map(|momentum| momentum.mesh),
+        )?;
+        out.set_item("point", sector.labels.point_labels().to_vec())?;
+        out.set_item("dimension", self.register("dimension")?.len())?;
+        out.set_item("number_dimension", sector.number_dimension)?;
+        match &sector.cut {
+            Some(report) => {
+                let cut = PyDict::new(py);
+                cut.set_item("tolerance", report.tolerance)?;
+                cut.set_item("dropped", report.dropped)?;
+                cut.set_item("norm", report.norm)?;
+                out.set_item("cut", cut)?;
+            }
+            None => out.set_item("cut", py.None())?,
+        }
         out.set_item(
             "dropped",
             self.inner
@@ -841,6 +924,22 @@ impl PyQuantumProblem {
     #[getter]
     fn dimension(&self) -> PyResult<usize> {
         Ok(self.register("dimension")?.len())
+    }
+    /// The Haar dimension of the problem's expressivity (`QuantumProblem::haar_dimension`): the
+    /// number sector's, or the restricted or tapered sector's size.
+    #[getter]
+    fn haar_dimension(&self, py: Python<'_>) -> PyResult<usize> {
+        py.detach(|| self.inner.haar_dimension()).map_err(error)
+    }
+    /// The name of the operator pool the problem was built from (`pool_capabilities` describes it).
+    #[getter]
+    fn pool_name(&self) -> String {
+        self.inner.pool_name.clone()
+    }
+    /// Why no circuit can run the problem's pool (so a circuit profile is skipped), or `None`.
+    #[getter]
+    fn circuit_unavailable(&self) -> Option<String> {
+        mandacaru_quantum::pools::circuit_refusal(&self.inner.pool_name)
     }
     #[getter]
     fn pool_labels(&self) -> Vec<String> {

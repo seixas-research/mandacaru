@@ -258,7 +258,7 @@ class CircuitExecutor:
                 "shots_per_energy": shots,
             }
             self._check_mps_job(driver._energy_measurement["bases_per_energy"])
-        if driver._shots and driver.method.endswith("adapt-vqe"):
+        if driver._shots and driver.method.endswith("adapt-vqe") and _native.pool_gradients_measured(driver._max_growth, driver._convergence):
             # The walk stops once the distinct strings pass the budget: an oversized pool is
             # refused after one batch of commutators, before the gradient plan is built.
             limit = driver._measurement_budget.get("observables")

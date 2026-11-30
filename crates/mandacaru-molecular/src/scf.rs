@@ -20,6 +20,11 @@ pub struct ScfOptions {
     pub tolerance: f64,
     pub diis: bool,
     pub guesses: usize,
+    /// Project the density onto the molecule's point group at every iteration (`symmetrize`; see
+    /// [`symmetrize`]). Off by default, so that every number of an unprojected run is unchanged;
+    /// a route that does not project (a method other than restricted Hartree-Fock, Kohn-Sham, a
+    /// supercell, a PAW molecule) refuses it by name rather than ignoring it.
+    pub symmetrize: bool,
 }
 impl Default for ScfOptions {
     fn default() -> Self {
@@ -28,7 +33,21 @@ impl Default for ScfOptions {
             tolerance: 1e-9,
             diis: true,
             guesses: 3,
+            symmetrize: false,
         }
+    }
+}
+impl ScfOptions {
+    /// An error naming `route` when `symmetrize` is set: the routes that never project call it,
+    /// so the option is refused where it cannot be honored.
+    pub(super) fn refuse_symmetrize(&self, route: &str) -> Result<()> {
+        if self.symmetrize {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "SCF symmetrization (scf_options symmetrize=True) is refused: {route} does not \
+                 project its density onto the point group"
+            )));
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug)]
@@ -75,6 +94,9 @@ pub struct MeanField {
     pub xc_energy: f64,
     pub hubbard_energy: Option<f64>,
     pub hubbard: Option<Vec<crate::hubbard::MolecularHubbardReport>>,
+    /// The point group the density was projected onto (`ScfOptions::symmetrize`); `None` when the
+    /// SCF did not project. The one record of the group, which the run log reports.
+    pub projection: Option<ProjectionGroup>,
     _memory: Reservation,
 }
 pub(super) fn density(c: &Matrix, n: usize) -> Matrix {
@@ -349,6 +371,24 @@ pub(super) fn stationarity(f: &[Matrix], d: &[Matrix]) -> f64 {
         .flat_map(|(f, d)| (f * d - d * f).iter().map(|v| v.norm()).collect::<Vec<_>>())
         .fold(0f64, f64::max)
 }
+/// [`stationarity`] within the subspace a `projector` keeps: the commutator of the density with the
+/// totally symmetric part of the Fock matrix. The Fock matrix of a projected density still breaks
+/// the group by about 2.5e-10 (measured, 0.35 Angstrom water; the two-body integrals are the
+/// suspect), a floor the full commutator of a projected density cannot go below; the symmetric part is what a symmetrized SCF is stationary in. Without a projector it
+/// is [`stationarity`].
+pub(super) fn stationarity_in(
+    projector: Option<&Arc<DensityProjector>>,
+    f: &[Matrix],
+    d: &[Matrix],
+) -> f64 {
+    match projector {
+        Some(projector) => {
+            let symmetric: Vec<Matrix> = f.iter().map(|f| projector.project(f)).collect();
+            stationarity(&symmetric, d)
+        }
+        None => stationarity(f, d),
+    }
+}
 /// Hartree by which an occupied RHF orbital may lie above an empty one (a degenerate shell at
 /// the Fermi level passes).
 pub const AUFBAU_TOLERANCE: f64 = 1e-6;
@@ -370,6 +410,11 @@ fn non_aufbau(f: &Matrix, c: &Matrix, occupied: usize) -> Option<(usize, usize)>
 }
 /// The SCF from the orbitals `c`. The first `settle` iterations take the level-shifted Fock
 /// without DIIS ([`SETTLE_SHIFT`]; a restart off a saddle); DIIS then starts from an empty history.
+/// With a `projector` every density the Fock matrix is built from is first projected onto the
+/// point group. The residual is the change of the projected density, the stationarity is taken on
+/// the totally symmetric part of the Fock matrix ([`stationarity_in`]), and a state whose own
+/// density is not symmetric to the gate's tolerance (a partly filled degenerate shell) does not
+/// converge. With `None` nothing changes.
 fn iterate(
     integrals: &MolecularIntegrals,
     method: SpinRep,
@@ -377,6 +422,7 @@ fn iterate(
     particles: [usize; 2],
     mut c: Vec<Matrix>,
     options: &ScfOptions,
+    projector: Option<&Arc<DensityProjector>>,
     settle: usize,
 ) -> Result<Candidate> {
     let occupations = if method == SpinRep::Spinor {
@@ -386,11 +432,18 @@ fn iterate(
     } else {
         particles.to_vec()
     };
-    let mut d: Vec<_> = c
-        .iter()
-        .zip(&occupations)
-        .map(|(c, &n)| density(c, n))
-        .collect();
+    let project = |d: Vec<Matrix>| -> Vec<Matrix> {
+        match projector {
+            Some(projector) => d.iter().map(|d| projector.project(d)).collect(),
+            None => d,
+        }
+    };
+    let mut d = project(
+        c.iter()
+            .zip(&occupations)
+            .map(|(c, &n)| density(c, n))
+            .collect(),
+    );
     let mut previous = None;
     let mut converged = false;
     let mut history = Vec::new();
@@ -411,7 +464,7 @@ fn iterate(
         if previous.is_some_and(|e| current > e + 1e-10) && shift == 0. {
             shift = 0.5;
         }
-        let gradient = stationarity(&f, &d);
+        let gradient = stationarity_in(projector, &f, &d);
         let mut effective = if options.diis && !settling {
             mixer.extrapolate(&f, &d)
         } else {
@@ -426,12 +479,22 @@ fn iterate(
             .into_iter()
             .map(|f| eigen(hermitian(f)).map(|(_, c)| c))
             .collect::<Result<_>>()?;
-        let next: Vec<_> = c
+        let raw: Vec<_> = c
             .iter()
             .zip(&occupations)
             .map(|(c, &n)| density(c, n))
             .collect();
+        let next = project(raw.clone());
         let residual = d
+            .iter()
+            .zip(&next)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).norm()))
+            .fold(0f64, f64::max);
+        // How far the orbitals' own density is from the group (zero without a projector): a state
+        // whose occupied space is not symmetric (a partly filled degenerate shell) is an ensemble
+        // after the projection and must not be called converged. The two-body integrals keep
+        // their symmetry only to about 1e-10 (measured), so the test is the gate's tolerance.
+        let asymmetry = raw
             .iter()
             .zip(&next)
             .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).norm()))
@@ -448,6 +511,7 @@ fn iterate(
         if delta.is_some_and(|de: f64| de.abs() < options.tolerance)
             && residual < options.tolerance
             && gradient < options.tolerance
+            && asymmetry < options.tolerance.max(symmetrize::SYMMETRIZE_TOLERANCE)
         {
             converged = true;
             break;
@@ -483,15 +547,21 @@ fn iterate(
     })
 }
 mod stability;
+mod symmetrize;
 use stability::{
     follow_instabilities, lowest_mode, second_order_descent, HESSIAN_TOLERANCE, SETTLE_ITERATIONS,
     SETTLE_SHIFT,
 };
 pub use stability::{OrbitalHessian, DENSE_HESSIAN_LIMIT, STABILITY_TOLERANCE};
+use symmetrize::DensityProjector;
+pub use symmetrize::{ProjectionGroup, SYMMETRIZE_TOLERANCE};
 
 impl MolecularIntegrals {
     /// The orbital Hessian ([`OrbitalHessian`]) of a Hartree-Fock `state` (RHF, UHF or GHF);
-    /// `None` for a Kohn-Sham state or a determinant without rotations.
+    /// `None` for a Kohn-Sham state or a determinant without rotations. The Hessian is never
+    /// constrained: for a state whose density was projected onto the point group
+    /// ([`MeanField::projection`]) it is the Hessian of the full space, whose lowest root can be
+    /// negative (the symmetric state is then a saddle that a mirror-breaking rotation lowers).
     pub fn orbital_hessian(&self, state: &MeanField) -> Result<Option<OrbitalHessian>> {
         if state.functional.is_some() {
             return Ok(None);
@@ -506,7 +576,8 @@ impl MolecularIntegrals {
     }
     /// The lowest root (Hartree) of the orbital Hessian of a Hartree-Fock `state`: negative for a
     /// saddle; `None` for a Kohn-Sham state or no rotation. Raises when the root solve is not
-    /// shown converged.
+    /// shown converged. As for [`Self::orbital_hessian`], a projected state reports the root of
+    /// the full space, which can be negative where the symmetric state is a saddle.
     pub fn stability(&self, state: &MeanField) -> Result<Option<f64>> {
         let Some(hessian) = self.orbital_hessian(state)? else {
             return Ok(None);
@@ -620,6 +691,7 @@ impl MolecularIntegrals {
                     .ok_or(mandacaru_math::Error::Overflow)?,
             )?;
             let h = Matrix::from_fn(m, m, |i, j| C64::new(self.one.as_slice()[i * m + j], 0.));
+            let projector = self.density_projector(method, options)?;
             let mut candidate = iterate(
                 self,
                 method,
@@ -627,6 +699,7 @@ impl MolecularIntegrals {
                 previous.particles,
                 previous.coefficients.clone(),
                 options,
+                projector.as_ref(),
                 0,
             )?;
             // The same state is followed, never left for another: a continuation that lands on a
@@ -638,11 +711,12 @@ impl MolecularIntegrals {
                     method,
                     &candidate.densities,
                     previous.particles,
+                    projector.as_ref(),
                 )?
                 .is_none_or(|(_, root)| root.converged && root.value >= -STABILITY_TOLERANCE);
                 candidate.converged = shown;
             }
-            self.finish(
+            let mut state = self.finish(
                 method,
                 previous.particles,
                 options,
@@ -650,7 +724,9 @@ impl MolecularIntegrals {
                 workspace,
                 None,
                 None,
-            )
+            )?;
+            state.projection = projector.map(|projector| projector.group.clone());
+            Ok(state)
         })
     }
     pub fn mean_field(
@@ -690,6 +766,10 @@ impl MolecularIntegrals {
                     .into(),
             ));
         }
+        // Refused (or built) before the integrals: a request the projection cannot serve costs
+        // nothing.
+        let projector = self.density_projector(method, options)?;
+        let projector = projector.as_ref();
         self.eri()?;
         let workspace = ctx.reserve(
             product(&[2 * m, 2 * m, 16, 160])?
@@ -762,7 +842,16 @@ impl MolecularIntegrals {
         let mut best: Option<Candidate> = None;
         let mut restarts = Vec::new();
         for start in &starts {
-            let candidate = iterate(self, method, &h, particles, start.clone(), options, 0)?;
+            let candidate = iterate(
+                self,
+                method,
+                &h,
+                particles,
+                start.clone(),
+                options,
+                projector,
+                0,
+            )?;
             // A non-aufbau RHF stationary point (held by the level shift) is a saddle: restart
             // once from it with the offending pair mixed, the same 0.3 rad the UHF start uses,
             // and the shift off. The selector keeps whichever is lower and converged.
@@ -774,7 +863,7 @@ impl MolecularIntegrals {
             }
         }
         for start in restarts {
-            let candidate = iterate(self, method, &h, particles, start, options, 0)?;
+            let candidate = iterate(self, method, &h, particles, start, options, projector, 0)?;
             if better(&candidate, best.as_ref()) {
                 best = Some(candidate);
             }
@@ -788,6 +877,7 @@ impl MolecularIntegrals {
                     particles,
                     start,
                     options,
+                    projector,
                     SETTLE_ITERATIONS,
                 )?;
                 if better(&candidate, best.as_ref()) {
@@ -804,6 +894,7 @@ impl MolecularIntegrals {
                     &h,
                     particles,
                     options,
+                    projector,
                     current.coefficients.clone(),
                 )?;
                 best = Some(if better(&second, Some(&current)) {
@@ -816,8 +907,10 @@ impl MolecularIntegrals {
             }
         }
         let best = best.ok_or_else(|| invalid("SCF requires at least one start"))?;
-        let best = follow_instabilities(self, method, &h, particles, options, best)?;
-        self.finish(method, particles, options, best, workspace, None, None)
+        let best = follow_instabilities(self, method, &h, particles, options, projector, best)?;
+        let mut state = self.finish(method, particles, options, best, workspace, None, None)?;
+        state.projection = projector.map(|projector| projector.group.clone());
+        Ok(state)
     }
     pub(super) fn finish(
         &self,
@@ -910,6 +1003,7 @@ impl MolecularIntegrals {
             xc_energy: xc.map_or(0., |v| v.2),
             hubbard_energy: hubbard.as_ref().map(|v| v.0),
             hubbard: hubbard.map(|v| v.1),
+            projection: None,
             _memory: workspace,
         };
         state.fix_frame(self)?;
@@ -1021,7 +1115,7 @@ impl MeanField {
         &self,
         integrals: &MolecularIntegrals,
         orbitals: &Matrix,
-    ) -> Result<(mandacaru_math::Buffer<C64>, mandacaru_math::Buffer<C64>)> {
+    ) -> Result<(mandacaru_math::Buffer<C64>, crate::two_body::TwoBody)> {
         let ctx = &integrals.context;
         let m = integrals.m();
         let n = orbitals.ncols();
@@ -1046,9 +1140,9 @@ impl MeanField {
                     }
                 }
             }
-            out
+            crate::two_body::TwoBody::from_dense(n, out)?
         } else {
-            transform::four(ctx, &eri, [orbitals; 4])?
+            transform::two_electron(ctx, &eri, orbitals)?
         };
         Ok((one, two))
     }
@@ -1065,7 +1159,7 @@ impl MeanField {
         } else {
             n
         };
-        let mut model = Model::new(
+        let mut model = Model::with_two(
             ctx,
             n_spatial,
             self.particles,

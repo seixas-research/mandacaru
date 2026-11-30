@@ -10,7 +10,8 @@ pub struct Mesh {
     pub mapping: Vec<usize>,
     _memory: Reservation,
 }
-fn key(v: [f64; 3]) -> [i64; 3] {
+/// The mesh point a fractional wave vector is, modulo a reciprocal vector, at 1e-10.
+pub(crate) fn key(v: [f64; 3]) -> [i64; 3] {
     v.map(|x| (((x - x.floor()) * 1e10).round() as i64).rem_euclid(10_000_000_000))
 }
 fn find(parent: &mut [usize], mut i: usize) -> usize {

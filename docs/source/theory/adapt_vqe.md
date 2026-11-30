@@ -114,8 +114,8 @@ non-zero.
 
 ## Pool choice and conserved quantities
 
-The `pool` option selects one of seven generator sets: `fermionic`, `qubit`, `qeb`,
-`ceo`, `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`. [The LiH tutorial](../tutorial/adapt_vqe_lih.md)
+The `pool` option selects one of eight generator sets: `fermionic`, `singlet`, `qubit`,
+`qeb`, `ceo`, `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`. [The LiH tutorial](../tutorial/adapt_vqe_lih.md)
 compares them on one molecule.
 
 Left out, the pool is `ceo` for the growing methods (`adapt-vqe`, `subspace-adapt-vqe`)
@@ -127,7 +127,7 @@ reach it. The price of `ceo` is a larger pool, with the same measurement cost pe
 An explicit `pool=` always wins, with one exception: on a spinor model (a molecule or a
 crystal supercell on a spin-orbit dataset, or a Hamiltonian that mixes alpha and beta spin
 orbitals) the default is `spin-orbit-generalized` for the growing methods and `spin-orbit`
-for the others, and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise, because their generators keep the spin of an excitation and a spinor
+for the others, and `fermionic`, `singlet`, `qeb`, `ceo` and `ceo-ovp` raise, because their generators keep the spin of an excitation and a spinor
 model has none to keep. On HBr the CEO pool stops 5.0e-4 Ha above the exact ground state of
 the spinor model, where the `spin-orbit` pool reaches it to better than $10^{-13}$ Ha.
 
@@ -158,6 +158,33 @@ shared ansatz stops 2.7e-3 Ha above the exact excited levels of HBr, while
 `subspace-adapt-vqe` with the generalized pool reaches the exact ground level and the
 excited Kramers pair to 2.5e-11 Ha. Both spin-orbit pools change the alpha and beta
 parities and need the untapered register.
+
+The `singlet` pool is the spin-adapted counterpart of `fermionic`: an $\alpha$ excitation
+and its $\beta$ partner share one parameter. Its generators are built from the spin-summed
+excitation $E_{ai}=a^\dagger_{a\alpha}a_{i\alpha}+a^\dagger_{a\beta}a_{i\beta}$ of an occupied
+spatial orbital $i$ into an empty one $a$: a single is $E_{ai}-E_{ai}^\dagger$, labeled
+`SS(i->a)`, and a double is $E_{ai}E_{bj}-\mathrm{h.c.}$, labeled `SD(i,j->a,b)`, both in
+spatial orbital indices. For two distinct occupied and two distinct empty orbitals,
+`SD(i,j->a,b)` and `SD(i,j->b,a)` are the two independent singlet couplings. Every generator
+commutes with the electron number, $S_z$ and $S^2$, so from a closed-shell reference the
+state stays a singlet. On a small test model (three
+sites, two electrons, a non-diagonal one-body part and an on-site repulsion) the `fermionic`
+pool, 8 operators, grew an ansatz of 9 parameters, and the `singlet` pool, 5 operators, one of
+7, to the same energy and with $\langle S^2\rangle\approx 0$. The pool has limits, each
+refused by name rather than run as another calculation. It needs a closed-shell reference
+(an open-shell one raises `NotImplementedError`), and a spinor model refuses it with the
+other pools that keep the spin of an excitation. It runs on the state
+vector only: a run that would execute circuits (`shots > 0`, a device other than the default
+or `execute_circuits=True`) raises `ValueError` when the calculator is built, because some
+doubles have Pauli terms that do not commute and a circuit cannot apply them as one rotation
+each. The subspace methods raise `ValueError` when the calculator is built, and
+`energy_levels()` raises `NotImplementedError` at the run: every state of a singlet ansatz
+is a singlet, so a triplet level between the singlets would be skipped and the next singlet
+reported in its place. The point group of an active space's
+`symmetry` prunes the pool by its labels, `taper=True` keeps it whole and
+`sector="symmetry"` accepts it. The pool cites Grimsley *et al.* (2019) and, for the
+spin-adapted generalized singles and doubles of a unitary coupled-cluster ansatz, Lee *et al.*
+(2019).
 
 The `ceo` pool follows Ramôa *et al.*, *npj Quantum Information* **11**, 86
 (2025). A set of four spin-orbitals admits more than one qubit excitation, and every

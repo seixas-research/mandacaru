@@ -14,6 +14,7 @@ mod growing_rows;
 pub mod hubbard;
 pub mod hubbard_response;
 pub mod integrals;
+pub mod irreps;
 pub mod kramers_frame;
 pub mod local_correlation;
 pub mod multipoles;
@@ -22,21 +23,24 @@ pub mod occupation;
 pub mod paw;
 pub mod paw_forces;
 pub mod periodic;
+pub mod point_group;
 pub mod realtime;
 pub mod scf;
 pub mod spectral;
 pub mod spinor_dft;
 pub mod spinor_factorized;
+mod spinor_irreps;
 mod spinor_terms;
 pub mod symmetry;
 mod terms;
 pub mod transform;
+pub mod two_body;
 pub mod variational_gradient;
 pub use exchange_pieces::ExchangePieces;
 pub use integrals::MolecularIntegrals;
 use mandacaru_math::Error;
 use mandacaru_math::SpatialGrid;
-pub use scf::{MeanField, ScfOptions};
+pub use scf::{MeanField, ProjectionGroup, ScfOptions};
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }

@@ -1,8 +1,7 @@
-//! Molecular and periodic crystal orbital symmetry representations and whole-multiplet selection.
+//! Molecular orbital symmetry representations and whole-multiplet selection. The crystal half
+//! (the supercell's space-group representations) is `periodic::symmetry`.
 use super::{invalid, MeanField, MolecularIntegrals};
-use mandacaru_algebra::CrystalPointSymmetry;
-use mandacaru_math::{angular, product, symmetry, Reservation, Result, C64};
-use mandacaru_periodic::{space_group::find, space_group::Cell};
+use mandacaru_math::{product, symmetry, Reservation, Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 pub struct OrbitalSymmetry {
     pub sets: Vec<Vec<usize>>,
@@ -10,18 +9,13 @@ pub struct OrbitalSymmetry {
     pub order: usize,
     _memory: Reservation,
 }
-pub struct PeriodicRepresentations {
-    pub labels: Vec<String>,
-    pub matrices: Vec<DMatrix<C64>>,
-    pub orbital_symmetry: OrbitalSymmetry,
-}
 fn root(parent: &[usize], mut i: usize) -> usize {
     while parent[i] != i {
         i = parent[i];
     }
     i
 }
-fn finalize_orbital_symmetry(
+pub(crate) fn finalize_orbital_symmetry(
     m: usize,
     representations: &[DMatrix<C64>],
     memory: Reservation,
@@ -69,437 +63,6 @@ fn finalize_orbital_symmetry(
         _memory: memory,
     }
 }
-fn operation_label(r: &Matrix3<f64>) -> String {
-    let det = r.determinant();
-    let tr = r.trace();
-    if (det - 1.).abs() < 1e-2 {
-        if (tr - 3.).abs() < 1e-2 {
-            "E".into()
-        } else if (tr + 1.).abs() < 1e-2 {
-            "C2".into()
-        } else if tr.abs() < 1e-2 {
-            "C3".into()
-        } else if (tr - 1.).abs() < 1e-2 {
-            "C4".into()
-        } else if (tr - 2.).abs() < 1e-2 {
-            "C6".into()
-        } else {
-            "R".into()
-        }
-    } else if (tr + 3.).abs() < 1e-2 {
-        "I".into()
-    } else if (tr - 1.).abs() < 1e-2 {
-        "sigma".into()
-    } else {
-        "S".into()
-    }
-}
-fn harmonic_rotation_block(
-    l: usize,
-    src_m: &[i32],
-    dst_m: &[i32],
-    r_cart: &Matrix3<f64>,
-) -> DMatrix<f64> {
-    let k = src_m.len();
-    if l == 0 && k == 1 {
-        return DMatrix::from_element(1, 1, 1.);
-    }
-    let n_dirs = (2 * l + 7).max(18);
-    let golden = std::f64::consts::PI * (3. - 5.0_f64.sqrt());
-    let dirs: Vec<[f64; 3]> = (0..n_dirs)
-        .map(|i| {
-            let y = 1. - (2. * i as f64 + 1.) / n_dirs as f64;
-            let radius = (1. - y * y).max(0.).sqrt();
-            let theta = golden * i as f64;
-            [radius * theta.cos(), y, radius * theta.sin()]
-        })
-        .collect();
-    let mut b = DMatrix::<f64>::zeros(n_dirs, k);
-    let mut a = DMatrix::<f64>::zeros(n_dirs, k);
-    let rt = r_cart.transpose();
-    for (p, &u) in dirs.iter().enumerate() {
-        let ru_v = rt * Vector3::from(u);
-        let ru = [ru_v[0], ru_v[1], ru_v[2]];
-        for c in 0..k {
-            b[(p, c)] = angular::normalized(l, dst_m[c], u);
-            a[(p, c)] = angular::normalized(l, src_m[c], ru);
-        }
-    }
-    let btb = b.transpose() * &b;
-    btb.try_inverse()
-        .map_or_else(|| DMatrix::identity(k, k), |inv| inv * b.transpose() * a)
-}
-fn group_atom_shells(
-    integrals: &MolecularIntegrals,
-    n_atoms: usize,
-) -> Vec<Vec<(usize, Vec<(usize, i32)>)>> {
-    let mut by_atom: Vec<Vec<(usize, Vec<(usize, i32)>)>> = vec![Vec::new(); n_atoms];
-    let mut per_atom: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
-    for (idx, orb) in integrals.basis.orbitals.iter().enumerate() {
-        per_atom[orb.atom].push(idx);
-    }
-    for (atom, indices) in per_atom.into_iter().enumerate() {
-        let mut i = 0;
-        while i < indices.len() {
-            let l = integrals.basis.orbitals[indices[i]].l;
-            let width = 2 * l + 1;
-            let take = if i + width <= indices.len()
-                && indices[i..i + width]
-                    .iter()
-                    .all(|&idx| integrals.basis.orbitals[idx].l == l)
-            {
-                width
-            } else {
-                1
-            };
-            let members: Vec<_> = indices[i..i + take]
-                .iter()
-                .map(|&idx| (idx, integrals.basis.orbitals[idx].m))
-                .collect();
-            by_atom[atom].push((l, members));
-            i += take;
-        }
-    }
-    by_atom
-}
-fn match_supercell_atoms(
-    lattice: &Matrix3<f64>,
-    lattice_inv: &Matrix3<f64>,
-    positions: &[[f64; 3]],
-    numbers: &[u8],
-    pbc: [bool; 3],
-    w: &Matrix3<i32>,
-    tau: [f64; 3],
-    r_cart: &Matrix3<f64>,
-) -> Option<Vec<usize>> {
-    let n_atoms = positions.len();
-    let frac: Vec<Vector3<f64>> = positions
-        .iter()
-        .map(|&p| lattice_inv * Vector3::from(p))
-        .collect();
-    let w_f = w.map(|v| v as f64);
-    let mut best_shifts: Vec<Vec<i32>> = vec![vec![0]; 3];
-    for axis in 0..3 {
-        if !pbc[axis] {
-            best_shifts[axis] = vec![-1, 0, 1];
-        }
-    }
-    for &s0 in &best_shifts[0] {
-        for &s1 in &best_shifts[1] {
-            for &s2 in &best_shifts[2] {
-                let shift = Vector3::new(s0 as f64, s1 as f64, s2 as f64);
-                let t_vec = Vector3::from(tau) + shift;
-                let mut map = vec![0usize; n_atoms];
-                let mut used = vec![false; n_atoms];
-                let mut ok = true;
-                for a in 0..n_atoms {
-                    let img_f = w_f * frac[a] + t_vec;
-                    let mut best = None;
-                    let mut best_d2 = f64::INFINITY;
-                    for b in 0..n_atoms {
-                        if used[b] || numbers[b] != numbers[a] {
-                            continue;
-                        }
-                        let mut df = img_f - frac[b];
-                        for ax in 0..3 {
-                            if pbc[ax] {
-                                df[ax] -= df[ax].round();
-                            }
-                        }
-                        let dc = lattice * df;
-                        let d2 = dc.norm_squared();
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best = Some(b);
-                        }
-                    }
-                    if let Some(b) = best.filter(|_| best_d2 < 1e-6) {
-                        map[a] = b;
-                        used[b] = true;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    let t_cart = lattice * t_vec;
-                    let _ = (r_cart, t_cart);
-                    return Some(map);
-                }
-            }
-        }
-    }
-    None
-}
-/// Compute space-group representation matrices in the orthonormal supercell MO basis `coefficients`
-/// (`m x ncols`, Lowdin AO representation) for periodic crystals (`integrals.supercell.is_some()`).
-pub fn periodic_representations(
-    integrals: &MolecularIntegrals,
-    coefficients: &DMatrix<C64>,
-) -> Result<PeriodicRepresentations> {
-    let ctx = &integrals.context;
-    let supercell = integrals
-        .supercell
-        .as_ref()
-        .ok_or_else(|| invalid("periodic orbital symmetry requires a supercell"))?;
-    let m = integrals.m();
-    let ncols = coefficients.ncols();
-    if coefficients.nrows() != m {
-        return Err(invalid(
-            "MO coefficients disagree with supercell orbital dimension",
-        ));
-    }
-    let geom = &integrals.geometry;
-    let cell_arr = geom.cell();
-    let lattice = Matrix3::from_fn(|r, axis| cell_arr[axis][r]);
-    let lattice_inv = lattice
-        .try_inverse()
-        .ok_or_else(|| invalid("singular supercell lattice matrix"))?;
-    let n_atoms = geom.positions().len();
-    let frac: Vec<[f64; 3]> = geom
-        .positions()
-        .iter()
-        .map(|&p| {
-            let f = lattice_inv * Vector3::from(p);
-            [
-                f[0] - f[0].floor(),
-                f[1] - f[1].floor(),
-                f[2] - f[2].floor(),
-            ]
-        })
-        .collect();
-    let labels: Vec<u32> = geom.numbers().iter().map(|&z| u32::from(z)).collect();
-    let ops = find(
-        &Cell {
-            lattice,
-            fractional: &frac,
-            labels: &labels,
-        },
-        1e-4,
-    )
-    .or_else(|_| {
-        find(
-            &Cell {
-                lattice,
-                fractional: &frac,
-                labels: &labels,
-            },
-            1e-3,
-        )
-    });
-    let pbc = supercell.primitive.pbc();
-    let shells = group_atom_shells(integrals, n_atoms);
-    let overlap_f = DMatrix::from_fn(m, m, |i, j| integrals.overlap.as_slice()[i * m + j]);
-    let lowdin_c = integrals.lowdin.map(|v| C64::new(v, 0.));
-    let ao_coeffs = &lowdin_c * coefficients;
-    let overlap_c = overlap_f.map(|v| C64::new(v, 0.));
-    let mut matrices = Vec::new();
-    let mut sym_labels = Vec::new();
-    if let Ok(ops) = ops {
-        for (w, &tau) in ops.rotations.iter().zip(&ops.translations) {
-            let mut axes_ok = true;
-            for i in 0..3 {
-                for j in 0..3 {
-                    if pbc[i] != pbc[j] && w[(i, j)] != 0 {
-                        axes_ok = false;
-                    }
-                }
-            }
-            if !axes_ok {
-                continue;
-            }
-            let r_cart = lattice * w.map(|v| v as f64) * lattice_inv;
-            if (r_cart.transpose() * r_cart - Matrix3::identity()).amax() > 1e-4 {
-                continue;
-            }
-            let Some(atom_map) = match_supercell_atoms(
-                &lattice,
-                &lattice_inv,
-                geom.positions(),
-                geom.numbers(),
-                pbc,
-                w,
-                tau,
-                &r_cart,
-            ) else {
-                continue;
-            };
-            let mut d_ao = DMatrix::<f64>::zeros(m, m);
-            let mut shell_ok = true;
-            for (a, &b) in atom_map.iter().enumerate() {
-                if shells[a].len() != shells[b].len() {
-                    shell_ok = false;
-                    break;
-                }
-                for ((l_a, src), (l_b, dst)) in shells[a].iter().zip(&shells[b]) {
-                    if l_a != l_b || src.len() != dst.len() {
-                        shell_ok = false;
-                        break;
-                    }
-                    let src_m: Vec<i32> = src.iter().map(|x| x.1).collect();
-                    let dst_m: Vec<i32> = dst.iter().map(|x| x.1).collect();
-                    let block = harmonic_rotation_block(*l_a, &src_m, &dst_m, &r_cart);
-                    for r in 0..dst.len() {
-                        for c in 0..src.len() {
-                            d_ao[(dst[r].0, src[c].0)] = block[(r, c)];
-                        }
-                    }
-                }
-                if !shell_ok {
-                    break;
-                }
-            }
-            if !shell_ok || (d_ao.transpose() * &overlap_f * &d_ao - &overlap_f).amax() > 1e-3 {
-                continue;
-            }
-            let u = ao_coeffs.adjoint() * &overlap_c * d_ao.map(|v| C64::new(v, 0.)) * &ao_coeffs;
-            if (&u * u.adjoint() - DMatrix::<C64>::identity(ncols, ncols))
-                .iter()
-                .map(|c| c.norm())
-                .fold(0., f64::max)
-                <= 1e-3
-            {
-                sym_labels.push(operation_label(&r_cart));
-                matrices.push(u);
-            }
-        }
-    }
-    if matrices.is_empty() {
-        sym_labels.push("E".into());
-        matrices.push(DMatrix::<C64>::identity(ncols, ncols));
-    }
-    let memory = ctx.reserve(product(&[matrices.len(), ncols, ncols, 16])?)?;
-    let orbital_symmetry = finalize_orbital_symmetry(ncols, &matrices, memory);
-    Ok(PeriodicRepresentations {
-        labels: sym_labels,
-        matrices,
-        orbital_symmetry,
-    })
-}
-/// Resolve degeneracies among MOs in `coefficients` (grouped by equal energy/value clusters) so
-/// each orbital becomes an eigenmode of commuting unitary symmetry operators in `matrices`.
-pub fn symmetrize_degenerate_blocks(
-    values: &[f64],
-    coefficients: &mut DMatrix<C64>,
-    matrices: &[DMatrix<C64>],
-) -> Result<()> {
-    let m = values.len();
-    if m == 0 || coefficients.ncols() != m || matrices.is_empty() {
-        return Ok(());
-    }
-    let mut start = 0;
-    while start < m {
-        let mut end = start + 1;
-        while end < m && (values[end] - values[start]).abs() <= 1e-8 {
-            end += 1;
-        }
-        let d = end - start;
-        if d > 1 {
-            let mut sub_ops: Vec<DMatrix<C64>> = Vec::new();
-            for op in matrices {
-                let block = op.view((start, start), (d, d)).into_owned();
-                let leak: f64 = (0..m)
-                    .flat_map(|r| (start..end).map(move |c| (r, c)))
-                    .filter(|&(r, _)| r < start || r >= end)
-                    .map(|(r, c)| op[(r, c)].norm())
-                    .fold(0., f64::max);
-                if leak > 1e-4 {
-                    continue;
-                }
-                let commutes = sub_ops.iter().all(|prev| {
-                    let diff = prev * &block - &block * prev;
-                    diff.iter().map(|c| c.norm()).fold(0., f64::max) < 1e-4
-                });
-                if commutes {
-                    sub_ops.push(block);
-                }
-            }
-            if !sub_ops.is_empty() {
-                let mut comb = DMatrix::<C64>::zeros(d, d);
-                for (k, op) in sub_ops.iter().enumerate() {
-                    let w1 = ((k + 1) as f64) * 0.618_033_988_7 + 0.13;
-                    let w2 = ((k + 1) as f64) * 0.381_966_011_3 + 0.07;
-                    let herm = (op + op.adjoint()) * C64::new(0.5 * w1, 0.);
-                    let skew = (op - op.adjoint()) * C64::new(0., 0.5 * w2);
-                    comb += herm + skew;
-                }
-                let comb = (&comb + comb.adjoint()) * C64::new(0.5, 0.);
-                let (_, vecs) = mandacaru_math::linalg::eigen(comb)?;
-                let old_block = coefficients.columns(start, d).into_owned();
-                let new_block = old_block * vecs;
-                for r in 0..coefficients.nrows() {
-                    for c in 0..d {
-                        coefficients[(r, start + c)] = new_block[(r, c)];
-                    }
-                }
-            }
-        }
-        start = end;
-    }
-    Ok(())
-}
-/// Extract non-trivial diagonal unit-modulus [`CrystalPointSymmetry`] characters verified against `model`.
-pub fn verified_point_symmetry(
-    labels: &[String],
-    matrices: &[DMatrix<C64>],
-    active: &[usize],
-    model: &super::transform::Model,
-) -> Result<Option<CrystalPointSymmetry>> {
-    let n = active.len();
-    if n == 0 || model.m != n {
-        return Ok(None);
-    }
-    let mut kept_labels: Vec<String> = Vec::new();
-    let mut kept_chars: Vec<Vec<C64>> = Vec::new();
-    for (label, mat) in labels.iter().zip(matrices) {
-        let mut is_diag = true;
-        let mut row = Vec::with_capacity(n);
-        for (a, &pa) in active.iter().enumerate() {
-            let d = mat[(pa, pa)];
-            if (d.norm() - 1.).abs() > 1e-4 {
-                is_diag = false;
-                break;
-            }
-            for (b, &pb) in active.iter().enumerate() {
-                if a != b && mat[(pa, pb)].norm() > 1e-4 {
-                    is_diag = false;
-                    break;
-                }
-            }
-            if !is_diag {
-                break;
-            }
-            row.push(d / d.norm());
-        }
-        if !is_diag {
-            continue;
-        }
-        let non_trivial = row.iter().any(|c| (*c - row[0]).norm() > 1e-4);
-        if !non_trivial || !model.conserves_point_characters(&row) {
-            continue;
-        }
-        let dup = kept_chars.iter().any(|existing: &Vec<C64>| {
-            let same = existing
-                .iter()
-                .zip(&row)
-                .all(|(x, y)| (x * y.conj() - existing[0] * row[0].conj()).norm() < 1e-4);
-            let conj = existing
-                .iter()
-                .zip(&row)
-                .all(|(x, y)| (x * y - existing[0] * row[0]).norm() < 1e-4);
-            same || conj
-        });
-        if !dup {
-            kept_labels.push(label.clone());
-            kept_chars.push(row);
-        }
-    }
-    if kept_chars.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(CrystalPointSymmetry::new(kept_labels, kept_chars)?))
-    }
-}
 pub fn orbitals(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
@@ -507,18 +70,72 @@ pub fn orbitals(
 ) -> Result<OrbitalSymmetry> {
     if integrals.supercell.is_some() {
         let c = &reference.model_orbitals * rotation;
-        return Ok(periodic_representations(integrals, &c)?.orbital_symmetry);
+        let detection = crate::periodic::symmetry::supercell_detection(integrals)?;
+        return Ok(
+            crate::periodic::symmetry::periodic_representations(integrals, &detection, &c)?
+                .orbital_symmetry,
+        );
     }
     let ctx = &integrals.context;
     let m = integrals.m();
-    let (center, operations) = symmetry::operations(
+    let max_l = integrals
+        .basis
+        .orbitals
+        .iter()
+        .map(|orbital| orbital.l)
+        .max()
+        .unwrap_or(0);
+    let found = FoundOperations::of_orbitals(
         integrals.geometry.positions(),
         integrals.geometry.numbers(),
-        0.02,
+        max_l,
     )?;
+    let memory = ctx.reserve(product(&[found.operations.len(), m, m, 16])?)?;
+    let sampler = ao_representations(integrals, reference, rotation)?;
+    let mut representations = Vec::new();
+    for operation in &found.operations {
+        representations.push(sampler.representation(&found.center, operation));
+    }
+    Ok(finalize_orbital_symmetry(m, &representations, memory))
+}
+
+/// The representation matrices of symmetry operations on the molecular orbitals
+/// `lowdin * reference.model_orbitals * rotation`, by Gaussian sampling of the basis around the
+/// atoms: the one place [`orbitals`] and the point-group irreps ([`super::irreps`]) take them from.
+/// Built once per orbital basis, it serves any number of operations.
+pub(crate) struct AoRepresentations<'a> {
+    integrals: &'a MolecularIntegrals,
+    samples: Vec<Vector3<f64>>,
+    inverse: DMatrix<f64>,
+    coefficients: DMatrix<C64>,
+    overlap: DMatrix<C64>,
+    _work: Reservation,
+}
+
+/// The sampler of the representations in the orbital basis `lowdin * reference.model_orbitals *
+/// rotation` (its transient memory is reserved from the context, and held until it is dropped).
+pub(crate) fn ao_representations<'a>(
+    integrals: &'a MolecularIntegrals,
+    reference: &MeanField,
+    rotation: &DMatrix<C64>,
+) -> Result<AoRepresentations<'a>> {
+    let coefficients =
+        integrals.lowdin.map(|v| C64::new(v, 0.)) * &reference.model_orbitals * rotation;
+    ao_representations_of(integrals, coefficients)
+}
+
+/// The sampler of the representations in the orbitals `coefficients` (columns over the atomic
+/// orbitals): [`ao_representations`] is this with the Loewdin frame times the reference orbitals,
+/// and the SCF's density projection ([`super::scf`]) is this with the Loewdin frame alone, the
+/// orthonormal frame the densities live in (`coefficients = lowdin`, so `U = L S A L`).
+pub(crate) fn ao_representations_of<'a>(
+    integrals: &'a MolecularIntegrals,
+    coefficients: DMatrix<C64>,
+) -> Result<AoRepresentations<'a>> {
+    let ctx = &integrals.context;
+    let m = integrals.m();
     let points = product(&[integrals.geometry.numbers().len(), 400])?;
-    let memory = ctx.reserve(product(&[operations.len(), m, m, 16])?)?;
-    let _work = ctx.reserve(
+    let work = ctx.reserve(
         product(&[points, m, 8, 5])?
             .checked_add(product(&[m, m, 16, 12])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
@@ -550,26 +167,43 @@ pub fn orbitals(
     let svd = phi.svd(true, true);
     let scale = svd.singular_values.amax();
     let inverse = svd.pseudo_inverse(1e-12 * scale).map_err(invalid)?;
-    let coefficients =
-        integrals.lowdin.map(|v| C64::new(v, 0.)) * &reference.model_orbitals * rotation;
     let overlap = DMatrix::from_fn(m, m, |i, j| {
         C64::new(integrals.overlap.as_slice()[i * m + j], 0.)
     });
-    let mut representations = Vec::new();
-    for operation in &operations {
-        let moved: Vec<_> = samples
+    Ok(AoRepresentations {
+        integrals,
+        samples,
+        inverse,
+        coefficients,
+        overlap,
+        _work: work,
+    })
+}
+
+impl AoRepresentations<'_> {
+    /// The matrix of `operation` (an orthogonal matrix acting on points about `center`) on the
+    /// orbitals: `U = C^+ S A C`, with `A` the atomic-orbital matrix of the moved basis.
+    pub(crate) fn representation(
+        &self,
+        center: &Vector3<f64>,
+        operation: &Matrix3<f64>,
+    ) -> DMatrix<C64> {
+        let m = self.integrals.m();
+        let points = self.samples.len();
+        let moved: Vec<_> = self
+            .samples
             .iter()
             .map(|p| center + operation.transpose() * (p - center))
             .collect();
         let transformed = DMatrix::from_fn(points, m, |i, j| {
-            integrals.basis.orbitals[j].evaluate(moved[i].into())
+            self.integrals.basis.orbitals[j].evaluate(moved[i].into())
         });
-        let ao = &inverse * transformed;
-        let representation =
-            coefficients.adjoint() * &overlap * ao.map(|v| C64::new(v, 0.)) * &coefficients;
-        representations.push(representation);
+        let ao = &self.inverse * transformed;
+        self.coefficients.adjoint()
+            * &self.overlap
+            * ao.map(|v| C64::new(v, 0.))
+            * &self.coefficients
     }
-    Ok(finalize_orbital_symmetry(m, &representations, memory))
 }
 impl OrbitalSymmetry {
     pub fn select(
@@ -641,83 +275,461 @@ impl OrbitalSymmetry {
     }
 }
 
-fn classify_molecular_point_group(
+/// Bohr: the distance from the axis below which a molecule is linear, and the matching tolerance
+/// of its symmetry operations. One value for the operations and the label. The looser
+/// [`ORBITAL_TOLERANCE`] is the other constant of this module: the label reports the group at the
+/// precision of the coordinates, that one the group the orbitals are represented with. Both are
+/// public so the tests (`tests/molecular/molecular_symmetry.rs`) name the tolerance they mean.
+pub const MOLECULE_TOLERANCE: f64 = 1e-4;
+
+/// The tolerance on a magnetic moment (its length, a component across an axis, the difference of
+/// two moments), read at the value of [`MOLECULE_TOLERANCE`]: a moment is not a length in bohr, so
+/// the name differs, and the value is the same so that a moment and a position are read at the one
+/// precision.
+const MOMENT_TOLERANCE: f64 = MOLECULE_TOLERANCE;
+
+/// Bohr: how far the image of an atom under a magnetic candidate operation may be from the atom it
+/// is matched with. It is ten times [`MOLECULE_TOLERANCE`], the value the check had as a literal
+/// (no behavior change); the operations are found at [`MOLECULE_TOLERANCE`] and held as matrices,
+/// and the matrix of an operation found on a molecule reaching `extent` is off by about
+/// `tolerance / extent` (see `Margins`), so the image of an atom at that reach is off by about the
+/// tolerance itself, which this margin exceeds.
+///
+/// `pub` because two crates above this one read it: the Python binding of the symmetry constraint
+/// holds a molecule's current positions to its group within this margin, and the integration
+/// tests of `mandacaru-core` do the same through `PointGroup::check_geometry`; an accessor on the
+/// group would not remove either reader.
+pub const ATOM_MATCH_TOLERANCE: f64 = 1e-3;
+const _: () = assert!(ATOM_MATCH_TOLERANCE > MOLECULE_TOLERANCE);
+
+/// Bohr: the tolerance of the operations [`orbitals`] represents the molecular orbitals with.
+///
+/// Looser than [`MOLECULE_TOLERANCE`] (the label's) on purpose. The label reports the group a geometry has at
+/// the precision of its coordinates; the orbitals keep a degenerate multiplet whole in a
+/// symmetry-selected active space, and the multiplet of a geometry that is symmetric only to the
+/// accuracy of its relaxation (forces of 1e-3 Ha/Bohr move atoms by about 1e-3 Bohr) is still a
+/// near-degenerate set. At 1e-4 Bohr such a geometry loses its operations, an `e` pair is no
+/// longer mixed by any of them and a selection can split it (see
+/// `a_relaxed_geometry_keeps_its_multiplet_group_at_the_orbital_tolerance`). The `[SYMMETRY]`
+/// block reports the group found at this tolerance as `orbital_symmetry_group`.
+pub const ORBITAL_TOLERANCE: f64 = 0.02;
+
+/// The symmetry operations of a geometry found at one tolerance, with the atoms about their
+/// center: the one place every molecular consumer (the orbital representations, the `[SYMMETRY]`
+/// lines and the exact point group of [`super::point_group`]) searches them, so that the
+/// tolerance that finds the operations is the tolerance that classifies them.
+///
+/// A linear molecule or an atom has a continuous group: `operations` is then the sampled list of
+/// [`mandacaru_math::symmetry::operations`] (not a group), and [`Self::is_atom`] or
+/// [`Self::is_linear`] says so; a consumer that needs a finite group writes its own (see
+/// [`super::point_group::PointGroup::of`]).
+pub(crate) struct FoundOperations {
+    /// The charge-weighted center the operations act about (bohr).
+    pub center: Vector3<f64>,
+    /// The atoms about `center`.
+    pub centered: Vec<Vector3<f64>>,
+    /// The operations found at `tolerance`.
+    pub operations: Vec<symmetry::Operation>,
+    /// Bohr: the tolerance the search ran at, and the classification reads the geometry at.
+    pub tolerance: f64,
+}
+
+impl FoundOperations {
+    /// The operations of the geometry at `tolerance`, for basis functions up to `max_l`.
+    pub(crate) fn search(
+        positions_bohr: &[[f64; 3]],
+        numbers: &[u8],
+        tolerance: f64,
+        max_l: usize,
+    ) -> Result<Self> {
+        let (center, operations) = symmetry::operations(positions_bohr, numbers, tolerance, max_l)?;
+        let centered = positions_bohr
+            .iter()
+            .map(|p| Vector3::from(*p) - center)
+            .collect();
+        Ok(Self {
+            center,
+            centered,
+            operations,
+            tolerance,
+        })
+    }
+
+    /// The operations at [`ORBITAL_TOLERANCE`]: the ones [`orbitals`] and the
+    /// `orbital_symmetry_group` line take.
+    pub(crate) fn of_orbitals(
+        positions_bohr: &[[f64; 3]],
+        numbers: &[u8],
+        max_l: usize,
+    ) -> Result<Self> {
+        Self::search(positions_bohr, numbers, ORBITAL_TOLERANCE, max_l)
+    }
+
+    /// The farthest atom from the center (bohr).
+    pub(crate) fn extent(&self) -> f64 {
+        self.centered.iter().map(|p| p.norm()).fold(0., f64::max)
+    }
+
+    /// Whether the atoms are all within the tolerance of the center: an atom, with a continuous
+    /// group.
+    pub(crate) fn is_atom(&self) -> bool {
+        self.extent() <= self.tolerance
+    }
+
+    /// Whether the atoms are on one line through the center, away from it: a continuous group,
+    /// `D*h` or `C*v`. The one linear test: [`Self::classify`] and the point group of
+    /// [`super::point_group`] take it from here.
+    pub(crate) fn is_linear(&self) -> bool {
+        !self.is_atom() && symmetry::is_linear(&self.centered, self.tolerance)
+    }
+
+    /// The Schoenflies symbol and the text of the order, at the tolerance of the search.
+    pub(crate) fn classify(&self) -> (String, String) {
+        classify_molecular_point_group(
+            &self.centered,
+            &self.operations,
+            self.is_linear(),
+            self.tolerance,
+        )
+    }
+}
+
+/// The atom each atom of `centered` (the atoms about the center of the operation) goes to under
+/// the orthogonal matrix `r`: the first atom of the same element within [`ATOM_MATCH_TOLERANCE`]
+/// of its image, or `None` when some atom has no such image. The one atom matcher of this module
+/// (the magnetic group and the force projector of [`super::point_group`] both read it).
+pub(crate) fn image_atoms(
+    centered: &[Vector3<f64>],
+    numbers: &[u8],
+    r: &Matrix3<f64>,
+) -> Option<Vec<usize>> {
+    let mut atom_map = Vec::with_capacity(centered.len());
+    for (i, p) in centered.iter().enumerate() {
+        let moved = r * p;
+        let (j, _) = centered.iter().enumerate().find(|&(j, q)| {
+            numbers[j] == numbers[i] && (moved - q).norm() < ATOM_MATCH_TOLERANCE
+        })?;
+        atom_map.push(j);
+    }
+    Some(atom_map)
+}
+
+/// The Schoenflies label of an atom (the group `K_h`); the run log writes it with
+/// [`ATOM_DESCRIPTION`] after it.
+pub(crate) const ATOM_GROUP: &str = "K_h";
+
+/// What the run log adds after [`ATOM_GROUP`] for a single atom.
+const ATOM_DESCRIPTION: &str = "spherical atom";
+
+/// Whether one of `operations` is the inversion, within `margin` on the entries.
+pub(crate) fn has_inversion(operations: &[symmetry::Operation], margin: f64) -> bool {
+    operations
+        .iter()
+        .any(|r| (r + Matrix3::identity()).amax() < margin)
+}
+
+/// The Schoenflies symbol of the molecule's group and the text of its order: the one place a
+/// point-group label is decided. `points` are the atoms about the group's center, `ops` the
+/// operations found for them at `tolerance`, and `linear` whether the molecule is linear: the
+/// answer of [`FoundOperations::is_linear`] for those points at that tolerance, never a test of
+/// its own. A single atom is the group `K_h`.
+pub(crate) fn classify_molecular_point_group(
     points: &[Vector3<f64>],
     ops: &[symmetry::Operation],
-    n_atoms: usize,
+    linear: bool,
+    tolerance: f64,
 ) -> (String, String) {
-    if n_atoms == 1 {
+    if points.len() == 1 {
         return (
-            "K_h (spherical atom)".into(),
+            format!("{ATOM_GROUP} ({ATOM_DESCRIPTION})"),
             "continuous SO(3) x C_i".into(),
         );
     }
-    let tol = 1e-3;
     let outer = points
         .iter()
         .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
         .copied()
         .unwrap_or_else(Vector3::zeros);
-    let has_inv = ops.iter().any(|r| (r + Matrix3::identity()).amax() < tol);
-    if outer.norm() > tol
-        && points
-            .iter()
-            .all(|p| outer.cross(p).norm() < tol * outer.norm())
-    {
-        let label = if has_inv { "D*h" } else { "C*v" };
+    let margins = Margins::new(tolerance, outer.norm());
+    if linear {
+        let label = if has_inversion(ops, margins.matrix) {
+            "D*h"
+        } else {
+            "C*v"
+        };
         return (label.into(), format!("continuous axial ({label})"));
     }
-    let order = ops.len();
-    let proper: Vec<_> = ops.iter().filter(|r| r.determinant() > 0.).collect();
-    let improper = order - proper.len();
-    let mut n_max = 1usize;
-    let mut c2_count = 0usize;
-    for r in &proper {
-        if (*r - Matrix3::identity()).amax() < tol {
-            continue;
+    (schoenflies(ops, &margins), ops.len().to_string())
+}
+
+/// The least tolerance on the matrix entries of an operation when its kind (identity, inversion,
+/// mirror) and its axis are read off: exact operations are far inside it.
+const GROUP_TOLERANCE: f64 = 1e-3;
+
+/// The finest fold the label tells apart: `C12` (in `D12`) and `S12` (in `D6d`), the finest
+/// rotations of the groups `schoenflies` names.
+const FINEST_FOLD: f64 = 12.;
+
+/// The most a margin on a matrix entry may widen to, whatever the tolerance and the reach: an
+/// operation must never be accepted as another one. Derived from the two smallest gaps the
+/// classifier has to separate, each taken at half so that a distorted operation still lands on
+/// its own side:
+///
+/// * the trace margin is `3 m`, and the trace of the finest improper rotation `S12` differs from
+///   that of a mirror (1) by `2 (1 - cos(2 pi / 12)) = 0.268`: `3 m <= 0.134`;
+/// * two axes are one when `|a . b| > 1 - 5 m^2`, and the nearest distinct half-turn axes of the
+///   groups named (`D12`) are `pi / 12 = 15 degrees` apart, `1 - cos = 0.034`: `5 m^2 <= 0.017`.
+///
+/// The first binds: 0.0447. A geometry that would need a wider margin (a tolerance that is large
+/// against its reach) is read at this one and, if its operations are further off, comes out as
+/// `order-N`.
+fn matrix_ceiling() -> f64 {
+    let angle = 2. * std::f64::consts::PI / FINEST_FOLD;
+    let trace_gap = 2. * (1. - angle.cos());
+    let axis_gap = 1. - (0.5 * angle).cos();
+    (trace_gap / 2. / 3.).min((axis_gap / 2. / 5.).sqrt())
+}
+
+/// How far from exact an operation may be and still be read as the symmetry it stands for. An
+/// operation found at `tolerance` on a molecule reaching `extent` from its center is a rotation
+/// of the frame spanned by two atoms, so its matrix is off by about `tolerance / extent`: at the
+/// label's 1e-4 bohr the floor `GROUP_TOLERANCE` rules, at the orbital tolerance of 0.02 bohr the
+/// margins widen with it (an inversion of a geometry relaxed to 5e-3 bohr is `-1` only to 5e-3).
+struct Margins {
+    /// Tolerance on the entries of a matrix (the identity, the inversion).
+    matrix: f64,
+    /// Two unit vectors are the same axis (up to sign) when `|a . b|` exceeds this.
+    same_axis: f64,
+    /// A unit vector is perpendicular to another below this `|a . b|`.
+    perpendicular: f64,
+    /// A rotation below this antisymmetric part (twice the sine) is a half turn.
+    half_turn: f64,
+    /// Tolerance on the trace of a mirror.
+    trace: f64,
+}
+
+/// The tolerance on the entries of an operation matrix of a geometry found at `tolerance` bohr and
+/// reaching `extent` bohr from its center ([`Margins::matrix`]): the one margin by which the
+/// products of a point group's operations ([`super::point_group`]) are matched.
+pub(crate) fn matrix_tolerance(tolerance: f64, extent: f64) -> f64 {
+    Margins::new(tolerance, extent).matrix
+}
+
+impl Margins {
+    fn new(tolerance: f64, extent: f64) -> Self {
+        let matrix = GROUP_TOLERANCE
+            .max(2. * tolerance / extent.max(f64::MIN_POSITIVE))
+            .min(matrix_ceiling());
+        Self {
+            matrix,
+            same_axis: (1. - 5. * matrix * matrix).min(1. - 1e-5),
+            perpendicular: (3. * matrix).max(1e-2),
+            half_turn: (4. * matrix).max(1e-2),
+            trace: 3. * matrix,
         }
-        let cos_theta = ((r.trace() - 1.) * 0.5).clamp(-1., 1.);
-        let angle = cos_theta.acos();
-        if angle > tol {
-            let fold = ((2. * std::f64::consts::PI) / angle).round() as usize;
-            if fold >= 2 {
-                n_max = n_max.max(fold);
+    }
+}
+
+/// A rotation axis of the group and the fold of its cyclic group.
+struct Axis {
+    direction: Vector3<f64>,
+    fold: usize,
+}
+
+/// The axis of a proper rotation `r`, or of the half turn `r = 2 n n^T - 1`.
+fn rotation_axis(r: &Matrix3<f64>, margins: &Margins) -> Vector3<f64> {
+    let sine = Vector3::new(
+        r[(2, 1)] - r[(1, 2)],
+        r[(0, 2)] - r[(2, 0)],
+        r[(1, 0)] - r[(0, 1)],
+    );
+    if sine.norm() > margins.half_turn {
+        return sine.normalize();
+    }
+    // A half turn has no antisymmetric part; `(r + 1) / 2 = n n^T`.
+    let outer = (r + Matrix3::identity()) * 0.5;
+    let column = (0..3)
+        .max_by(|&a, &b| outer.column(a).norm().total_cmp(&outer.column(b).norm()))
+        .unwrap_or(0);
+    outer.column(column).normalize()
+}
+
+/// The normal of a mirror `m = 1 - 2 n n^T`.
+fn mirror_normal(m: &Matrix3<f64>) -> Vector3<f64> {
+    let outer = (Matrix3::identity() - m) * 0.5;
+    let column = (0..3)
+        .max_by(|&a, &b| outer.column(a).norm().total_cmp(&outer.column(b).norm()))
+        .unwrap_or(0);
+    outer.column(column).normalize()
+}
+
+/// The Schoenflies symbol of a finite group of orthogonal operations, by the standard decision
+/// procedure. More than one axis of fold 3 or more is cubic or icosahedral, told apart by the
+/// number of proper operations, the inversion and the improper operations. Otherwise the highest
+/// axis is the principal one: with half turns perpendicular to it the group is `Dn`, `Dnh` (a mirror
+/// whose normal is the axis), `Dnd` (improper operations but no such mirror); without them `Cn`,
+/// `Cnh` (that mirror), `Cnv` (mirrors containing the axis), `S2n` (improper operations only), and
+/// with no axis `C1`, `Ci`, `Cs`. A mirror is an improper operation with trace `+1`: the inversion
+/// (trace `-3`) is not one. A rotation's fold is the number of rotations about its axis, so a
+/// power such as `C5^2` is counted with its axis and is never read as a threefold turn.
+fn schoenflies(ops: &[symmetry::Operation], margins: &Margins) -> String {
+    let order = ops.len();
+    let mut axes: Vec<Axis> = vec![];
+    let mut proper = 1;
+    let mut inversion = false;
+    let mut improper = 0;
+    let mut normals: Vec<Vector3<f64>> = vec![];
+    for r in ops {
+        if r.determinant() > 0. {
+            if (r - Matrix3::identity()).amax() < margins.matrix {
+                continue;
             }
-            if (angle - std::f64::consts::PI).abs() < 1e-2 {
-                c2_count += 1;
+            proper += 1;
+            let direction = rotation_axis(r, margins);
+            match axes
+                .iter_mut()
+                .find(|axis| axis.direction.dot(&direction).abs() > margins.same_axis)
+            {
+                // The identity and each rotation about the axis: the first rotation makes `fold`
+                // 2, and every further one adds one.
+                Some(axis) => axis.fold += 1,
+                None => axes.push(Axis { direction, fold: 2 }),
+            }
+        } else {
+            improper += 1;
+            if (r + Matrix3::identity()).amax() < margins.matrix {
+                inversion = true;
+            } else if (r.trace() - 1.).abs() < margins.trace {
+                normals.push(mirror_normal(r));
             }
         }
     }
-    let n_mirrors = ops
-        .iter()
-        .filter(|r| r.determinant() < 0. && (*r * *r - Matrix3::identity()).amax() < tol)
-        .count();
-    let label = match (order, improper > 0, has_inv) {
-        (1, _, _) => "C1".to_string(),
-        (2, true, true) => "Ci".to_string(),
-        (2, true, false) => "Cs".to_string(),
-        (120, true, true) => "Ih".to_string(),
-        (60, false, false) => "I".to_string(),
-        (48, true, true) => "Oh".to_string(),
-        (24, true, false) => "Td".to_string(),
-        (24, true, true) => "Th".to_string(),
-        (24, false, false) => "O".to_string(),
-        (12, false, false) if n_max == 3 => "T".to_string(),
-        _ if proper.len() == order => {
-            if c2_count >= n_max && order == 2 * n_max {
-                format!("D{n_max}")
-            } else {
-                format!("C{n_max}")
-            }
+    let unknown = || format!("order-{order}");
+    if axes.iter().filter(|axis| axis.fold >= 3).count() > 1 {
+        let icosahedral = axes.iter().any(|axis| axis.fold == 5);
+        return match (icosahedral, proper, order) {
+            (true, 60, 60) => "I",
+            (true, 60, 120) => "Ih",
+            (false, 12, 12) => "T",
+            (false, 12, 24) if inversion => "Th",
+            (false, 12, 24) => "Td",
+            (false, 24, 24) => "O",
+            (false, 24, 48) => "Oh",
+            _ => return unknown(),
         }
-        _ if order == 4 * n_max && has_inv && c2_count >= n_max => format!("D{n_max}h"),
-        _ if order == 4 * n_max => format!("D{n_max}d"),
-        _ if order == 2 * n_max && n_mirrors == 1 => format!("C{n_max}h"),
-        _ if order == 2 * n_max && n_mirrors == n_max => format!("C{n_max}v"),
-        _ if order == 2 * n_max => format!("S{}", 2 * n_max),
-        _ => format!("order-{order}"),
+        .into();
+    }
+    let Some(principal) = axes.iter().max_by_key(|axis| axis.fold) else {
+        return match (order, inversion) {
+            (1, _) => "C1",
+            (2, true) => "Ci",
+            (2, false) => "Cs",
+            _ => return unknown(),
+        }
+        .into();
     };
-    (label, order.to_string())
+    let (n, axis) = (principal.fold, principal.direction);
+    let perpendicular_half_turns = axes
+        .iter()
+        .filter(|other| other.direction.dot(&axis).abs() < margins.perpendicular)
+        .count();
+    let horizontal = normals
+        .iter()
+        .any(|m| m.dot(&axis).abs() > margins.same_axis);
+    let vertical = normals
+        .iter()
+        .any(|m| m.dot(&axis).abs() < margins.perpendicular);
+    let label = if perpendicular_half_turns > 0 {
+        if horizontal && order == 4 * n {
+            format!("D{n}h")
+        } else if !horizontal && improper > 0 && order == 4 * n {
+            format!("D{n}d")
+        } else if improper == 0 && order == 2 * n {
+            format!("D{n}")
+        } else {
+            return unknown();
+        }
+    } else if horizontal && order == 2 * n {
+        format!("C{n}h")
+    } else if vertical && order == 2 * n {
+        format!("C{n}v")
+    } else if improper > 0 && order == 2 * n {
+        format!("S{}", 2 * n)
+    } else if improper == 0 && order == n {
+        format!("C{n}")
+    } else {
+        return unknown();
+    };
+    label
+}
+
+/// Whether every moment lies along the axis of a linear molecule (`points` about its center), so
+/// the magnetic group keeps the molecule's continuous rotations about it; true for an atom, whose
+/// moment alone defines the axis. A moment across the axis breaks them, and the group is finite.
+fn moments_along_axis(points: &[Vector3<f64>], moments: &[[f64; 3]]) -> bool {
+    let outer = points
+        .iter()
+        .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
+        .copied()
+        .unwrap_or_else(Vector3::zeros);
+    if outer.norm() <= MOLECULE_TOLERANCE {
+        return true;
+    }
+    let axis = outer.normalize();
+    moments
+        .iter()
+        .all(|m| Vector3::from(*m).cross(&axis).norm() <= MOMENT_TOLERANCE)
+}
+
+/// The operations of the continuous group of a linear molecule (`D*h` with `inversion`, else
+/// `C*v`) that can keep, or reverse with time reversal, a moment across its axis, written exactly
+/// for the direction `t` of each atom's transverse moment, `u = axis x t`: the identity, the half
+/// turn about the axis, the vertical mirrors whose normal is `t` and `u`, and with the inversion
+/// also the inversion, the horizontal mirror and the half turns about `t` and `u`. A rotation about
+/// the axis by another angle turns a transverse moment into another direction, so none else can
+/// keep it; the operations kept follow from the atoms and moments, not from a sampling of angles.
+/// `points` are the atoms about the molecule's center.
+fn linear_magnetic_candidates(
+    points: &[Vector3<f64>],
+    moments: &[[f64; 3]],
+    inversion: bool,
+) -> Vec<Matrix3<f64>> {
+    let outer = points
+        .iter()
+        .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
+        .copied()
+        .unwrap_or_else(Vector3::zeros);
+    let axis = outer.normalize();
+    let identity = Matrix3::identity();
+    let mirror = |n: &Vector3<f64>| identity - 2. * n * n.transpose();
+    let half_turn = |n: &Vector3<f64>| 2. * n * n.transpose() - identity;
+    let mut found = vec![identity, half_turn(&axis)];
+    if inversion {
+        found.push(-identity);
+        found.push(mirror(&axis));
+    }
+    for moment in moments {
+        let moment = Vector3::from(*moment);
+        let across = moment - axis * axis.dot(&moment);
+        if across.norm() <= MOMENT_TOLERANCE {
+            continue;
+        }
+        let t = across.normalize();
+        let u = axis.cross(&t);
+        found.push(mirror(&t));
+        found.push(mirror(&u));
+        if inversion {
+            found.push(half_turn(&t));
+            found.push(half_turn(&u));
+        }
+    }
+    let mut unique: Vec<Matrix3<f64>> = Vec::with_capacity(found.len());
+    for r in found {
+        if !unique.iter().any(|x| (x - r).amax() < 1e-9) {
+            unique.push(r);
+        }
+    }
+    unique
 }
 
 /// Ordered key-value fields for the `[SYMMETRY]` log block of a finite molecular calculation.
@@ -729,16 +741,33 @@ pub fn molecular_symmetry_fields(
     spin_orbit: bool,
 ) -> Result<Vec<(String, String)>> {
     let n_atoms = positions_bohr.len();
-    let (center, ops) = symmetry::operations(positions_bohr, numbers, 1e-4)?;
-    let centered: Vec<Vector3<f64>> = positions_bohr
-        .iter()
-        .map(|p| Vector3::from(*p) - center)
-        .collect();
-    let (pg_symbol, order_text) = classify_molecular_point_group(&centered, &ops, n_atoms);
+    let found = FoundOperations::search(
+        positions_bohr,
+        numbers,
+        MOLECULE_TOLERANCE,
+        mandacaru_models::atom::MAX_L,
+    )?;
+    let (pg_symbol, order_text) = found.classify();
+    let linear = found.is_linear();
+    let FoundOperations {
+        operations: ops,
+        centered,
+        ..
+    } = found;
+    let (orbital_group, _) =
+        FoundOperations::of_orbitals(positions_bohr, numbers, mandacaru_models::atom::MAX_L)?
+            .classify();
     let mut fields = vec![
         ("system_kind".into(), "molecule".into()),
         ("point_group".into(), pg_symbol.clone()),
         ("point_group_operations".into(), order_text.clone()),
+        (
+            "orbital_symmetry_group".into(),
+            format!(
+                "{orbital_group} (operations within {ORBITAL_TOLERANCE} bohr; keeps degenerate \
+                 orbital multiplets whole in a symmetry-selected active space)"
+            ),
+        ),
         (
             "material_symmetry_discussion".into(),
             format!(
@@ -748,42 +777,42 @@ pub fn molecular_symmetry_fields(
         ),
     ];
 
-    let nonzero_moments = moments.is_some_and(|m| m.iter().flatten().any(|v| v.abs() > 1e-4));
+    let nonzero_moments =
+        moments.is_some_and(|m| m.iter().flatten().any(|v| v.abs() > MOMENT_TOLERANCE));
+    let continuous = n_atoms == 1 || pg_symbol.starts_with("D*") || pg_symbol.starts_with("C*");
+    // Whether the magnetic group is continuous too (the moments along the axis of a linear
+    // molecule): the operations sampled for it are then not a group order, so none is printed.
+    let mut continuous_magnetic = false;
+    let mut unitary_group = pg_symbol.clone();
     let mut n_unitary_mag = ops.len();
     let mut n_anti_mag = 0usize;
     if magnetic || nonzero_moments {
         let moment_vecs: Vec<[f64; 3]> = match moments {
-            Some(m) if m.iter().flatten().any(|v| v.abs() > 1e-4) => m.to_vec(),
+            Some(m) if m.iter().flatten().any(|v| v.abs() > MOMENT_TOLERANCE) => m.to_vec(),
             _ => vec![[0., 0., 1.]; n_atoms],
+        };
+        continuous_magnetic = continuous && moments_along_axis(&centered, &moment_vecs);
+        // A linear molecule with a moment across its axis has a finite magnetic group, and the
+        // sampled rotations of its continuous group would find it by chance of their angles: the
+        // operations that can keep such a moment are written down exactly instead.
+        let transverse_linear = continuous && n_atoms > 1 && !continuous_magnetic;
+        let candidates = if transverse_linear {
+            linear_magnetic_candidates(&centered, &moment_vecs, pg_symbol.starts_with("D*"))
+        } else {
+            ops.clone()
         };
         let mut unitary_ops = Vec::new();
         let mut anti_count = 0usize;
-        for r in &ops {
+        for r in &candidates {
             let det = r.determinant();
-            let mut atom_map = Vec::with_capacity(n_atoms);
-            let mut valid = true;
-            for (i, p) in centered.iter().enumerate() {
-                let moved = *r * *p;
-                let matched = centered
-                    .iter()
-                    .enumerate()
-                    .find(|&(j, q)| numbers[j] == numbers[i] && (moved - q).norm() < 1e-3);
-                match matched {
-                    Some((j, _)) => atom_map.push(j),
-                    None => {
-                        valid = false;
-                        break;
-                    }
-                }
-            }
-            if !valid {
+            let Some(atom_map) = image_atoms(&centered, numbers, r) else {
                 continue;
-            }
+            };
             let check = |sign: f64| -> bool {
                 (0..n_atoms).all(|a| {
                     let b = atom_map[a];
                     let turned = (*r * Vector3::from(moment_vecs[a])) * (det * sign);
-                    (turned - Vector3::from(moment_vecs[b])).norm() <= 1e-4
+                    (turned - Vector3::from(moment_vecs[b])).norm() <= MOMENT_TOLERANCE
                 })
             };
             if check(1.) {
@@ -794,11 +823,44 @@ pub fn molecular_symmetry_fields(
         }
         n_unitary_mag = unitary_ops.len().max(1);
         n_anti_mag = anti_count;
-        let (u_pg, _) = if unitary_ops.is_empty() {
-            ("C1".into(), "1".into())
+        // An axial moment along the axis is kept by the rotations about it and by the inversion
+        // and the horizontal mirror, and reversed by the vertical mirrors and the perpendicular
+        // half turns: the unitary subgroup of `D*h` is `C*h` and that of `C*v` (or of an atom's
+        // rotations about its moment, with the inversion of the atom) `C*`.
+        let u_pg: String = if continuous_magnetic {
+            if n_atoms == 1 || pg_symbol.starts_with("D*") {
+                "C*h".into()
+            } else {
+                "C*".into()
+            }
+        } else if unitary_ops.is_empty() {
+            "C1".into()
+        } else if transverse_linear {
+            // The linear classifier would answer `D*h` or `C*v` for the geometry: the group is
+            // the finite one of the operations kept.
+            let extent = centered.iter().map(|p| p.norm()).fold(0., f64::max);
+            schoenflies(&unitary_ops, &Margins::new(MOLECULE_TOLERANCE, extent))
         } else {
-            classify_molecular_point_group(&centered, &unitary_ops, n_atoms)
+            classify_molecular_point_group(&centered, &unitary_ops, linear, MOLECULE_TOLERANCE).0
         };
+        unitary_group = u_pg.clone();
+        // A count of the sampled operations of a continuous group depends on the sampling, so it
+        // is written as the group, as `point_group_operations` does.
+        let count = |n: usize| {
+            if continuous_magnetic {
+                "continuous axial".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        let (n_unitary_text, n_anti_text) = (
+            count(n_unitary_mag),
+            if n_anti_mag == 0 {
+                "0".to_string()
+            } else {
+                count(n_anti_mag)
+            },
+        );
         let (group_type, tr_text) = if n_anti_mag > 0 {
             (
                 "Type III black-white magnetic point group (anti-unitary T*g cosets preserved)",
@@ -815,15 +877,15 @@ pub fn molecular_symmetry_fields(
         fields.push(("magnetic_point_group".into(), u_pg.clone()));
         fields.push((
             "magnetic_operations".into(),
-            format!("{n_unitary_mag} unitary, {n_anti_mag} anti-unitary"),
+            format!("{n_unitary_text} unitary, {n_anti_text} anti-unitary"),
         ));
         fields.push(("time_reversal".into(), tr_text.into()));
         fields.push((
             "magnetic_symmetry_discussion".into(),
             format!(
                 "Spin polarization/magnetization lowers the molecular symmetry from {pg_symbol} to \
-                 {group_type} (unitary subgroup {u_pg}, {n_unitary_mag} unitary and {n_anti_mag} \
-                 anti-unitary operations; time reversal is {tr_text})."
+                 {group_type} (unitary subgroup {u_pg}, {n_unitary_text} unitary and \
+                 {n_anti_text} anti-unitary operations; time reversal is {tr_text})."
             ),
         ));
     } else {
@@ -834,15 +896,10 @@ pub fn molecular_symmetry_fields(
     }
 
     if spin_orbit {
-        let dg_u = if n_atoms == 1 || pg_symbol.starts_with("D*") || pg_symbol.starts_with("C*") {
-            if !magnetic && !nonzero_moments {
-                "continuous SU(2) double cover (bar_E present)".to_string()
-            } else {
-                format!(
-                    "axial magnetic double cover ({} unitary)",
-                    2 * n_unitary_mag
-                )
-            }
+        let dg_u = if continuous && !magnetic && !nonzero_moments {
+            "continuous SU(2) double cover (bar_E present)".to_string()
+        } else if continuous_magnetic {
+            format!("continuous axial magnetic double cover (unitary subgroup {unitary_group})")
         } else {
             let a_str = if !magnetic && !nonzero_moments {
                 format!("{}", 2 * n_unitary_mag)
@@ -869,4 +926,98 @@ pub fn molecular_symmetry_fields(
     }
 
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_margins_follow_the_tolerance_between_a_floor_and_a_ceiling() {
+        // The label's 1e-4 bohr on a molecule that reaches 3 bohr: the floor rules.
+        assert_eq!(Margins::new(MOLECULE_TOLERANCE, 3.).matrix, GROUP_TOLERANCE);
+        // The orbital tolerance widens them with the tolerance over the reach...
+        let wide = Margins::new(ORBITAL_TOLERANCE, 2.);
+        assert!((wide.matrix - 2. * ORBITAL_TOLERANCE / 2.).abs() < 1e-15);
+        // ...but never to where one operation could be read as another: a tolerance that is large
+        // against a tiny reach stops at the ceiling.
+        for extent in [1e-3, 1e-1, 0.0] {
+            let margins = Margins::new(ORBITAL_TOLERANCE, extent);
+            assert_eq!(margins.matrix, matrix_ceiling(), "extent {extent}");
+        }
+    }
+
+    fn rotation(axis: Vector3<f64>, angle: f64) -> Matrix3<f64> {
+        nalgebra::Rotation3::from_axis_angle(&nalgebra::Unit::new_normalize(axis), angle)
+            .into_inner()
+    }
+
+    /// Every product of the generators.
+    fn closure(generators: &[Matrix3<f64>]) -> Vec<Matrix3<f64>> {
+        let mut group = vec![Matrix3::identity()];
+        loop {
+            let size = group.len();
+            for a in group.clone() {
+                for g in generators {
+                    let product = g * a;
+                    if !group.iter().any(|x| (x - product).amax() < 1e-9) {
+                        group.push(product);
+                    }
+                }
+            }
+            if group.len() == size {
+                return group;
+            }
+        }
+    }
+
+    #[test]
+    fn the_ceiling_still_tells_the_finest_operations_apart() {
+        let margins = Margins::new(1., 1.);
+        assert_eq!(margins.matrix, matrix_ceiling());
+        let fold = FINEST_FOLD;
+        let z = Vector3::z();
+        let turn = rotation(z, 2. * std::f64::consts::PI / fold);
+        let horizontal = Matrix3::identity() - 2. * z * z.transpose();
+        let flip = rotation(Vector3::x(), std::f64::consts::PI);
+        // `S12` against a mirror: the trace gap the margin must stay inside.
+        let s12 = horizontal * turn;
+        let mirror_gap = (s12.trace() - 1.).abs();
+        assert!((mirror_gap - 0.268).abs() < 1e-3);
+        assert!(margins.trace < mirror_gap, "{} {mirror_gap}", margins.trace);
+        // The half-turn axes of `D12` are 15 degrees apart: two axes, never one.
+        let neighbor = turn * flip;
+        let between = rotation_axis(&flip, &margins).dot(&rotation_axis(&neighbor, &margins));
+        assert!(
+            between.abs() < margins.same_axis,
+            "{between} {}",
+            margins.same_axis
+        );
+        // And the classifier, at the ceiling, names the groups that carry them.
+        let d6d = closure(&[s12, flip]);
+        assert_eq!(
+            (d6d.len(), schoenflies(&d6d, &margins).as_str()),
+            (24, "D6d")
+        );
+        let d12 = closure(&[turn, flip]);
+        assert_eq!(
+            (d12.len(), schoenflies(&d12, &margins).as_str()),
+            (24, "D12")
+        );
+        let d10 = closure(&[rotation(z, 2. * std::f64::consts::PI / 10.), flip]);
+        assert_eq!(
+            (d10.len(), schoenflies(&d10, &margins).as_str()),
+            (20, "D10")
+        );
+        // The old ceiling of 0.1 read the `S12` as a mirror (trace margin 0.3 above the 0.268
+        // gap) and named `D6d` wrongly.
+        let loose = Margins {
+            matrix: 0.1,
+            same_axis: 0.95,
+            perpendicular: 0.3,
+            half_turn: 0.4,
+            trace: 0.3,
+        };
+        assert_ne!(schoenflies(&d6d, &loose), "D6d");
+    }
 }

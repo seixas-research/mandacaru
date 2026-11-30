@@ -169,17 +169,15 @@ def _write_active_space(log, driver, result):
 
 def _expressivity(driver, result, count):
     """The expressivity of the ansatz after ``count`` parameters, from native samples."""
-    from ..analysis.expressibility import active_space_dimension, calculate_kl_divergence
+    from ..analysis.expressibility import calculate_kl_divergence
 
-    # The sector lives on the spin-orbitals, however many qubits tapering took off.
-    modes = _native.spin_orbital_count(result.n_spatial_orbitals)
-    fidelities = result._problem.sample_fidelities(
+    # The Haar dimension is the sector the problem's states live in (the number sector, or its
+    # symmetry restriction or tapered image), which the problem owns.
+    problem = result._problem
+    fidelities = problem.sample_fidelities(
         result._raw["indices"][:count], pairs=EXPRESSIVITY_PAIRS, seed=0, product_form=True
     )
-    return calculate_kl_divergence(
-        fidelities, driver.n_qubits, num_bins=75,
-        dimension=active_space_dimension(modes, driver.num_particles),
-    )
+    return calculate_kl_divergence(fidelities, driver.n_qubits, num_bins=75, dimension=problem.haar_dimension)
 
 
 def _write_variational(log, driver, result, log_expressivity):
@@ -271,7 +269,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
             log.write_block("SYMMETRY", _native.symmetry_log_fields(
                 geometry.native(), result._raw, result._problem, crystal, method=result.method,
                 moments=geometry.magnetic_moments, moment_vectors=geometry.moment_vectors,
-                unrestricted=bool(driver._unrestricted), periodic_symmetry=bool(driver._periodic_symmetry),
+                unrestricted=bool(driver._unrestricted),
                 spin_orbit=bool(result._raw.get("spinor") or driver._has_spin_orbit_dataset(geometry)), context=driver.context))
         if geometry is not None and driver.native_reference is not None:
             _write_scf(log, driver, result)

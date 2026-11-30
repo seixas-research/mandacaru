@@ -1,7 +1,11 @@
 //! Crystal space group search, coset reduction, and point-group classification.
+//!
+//! [`find`] is the search primitive; every caller outside this module and the tests goes through
+//! [`detect::detect`], which owns the tolerances, the lattice convention and the moment filter.
 pub mod catalog;
 pub mod classify;
 pub mod closure;
+pub mod detect;
 pub mod double_group;
 pub mod matching;
 pub mod report;
@@ -12,6 +16,10 @@ pub mod standard;
 use super::invalid;
 pub use classify::{classify_point_group, CrystalSystem, PointGroupInfo};
 use closure::find_closed_cosets;
+pub use detect::{
+    detect, Detection, Magnetism, MagnetismKind, Structure, Tolerances, MOMENT_TOLERANCE,
+    POSITION_TOLERANCE,
+};
 use mandacaru_math::Result;
 use mandacaru_math::{
     lattice::lattice_rotations, lattice::selling_reduce, lattice::unimodular_inverse,
@@ -40,44 +48,6 @@ pub struct Operations {
     pub representative_maps: Vec<Vec<usize>>,
     pub pure_translation_maps: Vec<Vec<usize>>,
     pub op_factors: Vec<(usize, usize)>,
-}
-
-pub trait ContextSource {
-    fn get_context(&self) -> Result<&mandacaru_math::Context>;
-}
-
-impl ContextSource for mandacaru_math::Context {
-    fn get_context(&self) -> Result<&mandacaru_math::Context> {
-        Ok(self)
-    }
-}
-
-impl ContextSource for &mandacaru_math::Context {
-    fn get_context(&self) -> Result<&mandacaru_math::Context> {
-        Ok(*self)
-    }
-}
-
-impl ContextSource for mandacaru_math::Result<mandacaru_math::Context> {
-    fn get_context(&self) -> Result<&mandacaru_math::Context> {
-        self.as_ref().map_err(|e| e.clone())
-    }
-}
-
-impl ContextSource for &mandacaru_math::Result<mandacaru_math::Context> {
-    fn get_context(&self) -> Result<&mandacaru_math::Context> {
-        self.as_ref().map_err(|e| e.clone())
-    }
-}
-
-/// Find all symmetry operations of the periodic cell using context memory reservation.
-pub fn find_with_context<C: ContextSource>(ctx: C, cell: &Cell, tol: f64) -> Result<Operations> {
-    let ctx_ref = ctx.get_context()?;
-    let ops = find(cell, tol)?;
-    let bytes = (ops.n_distinct_rotations + ops.n_pure_translations) * cell.fractional.len() * 4
-        + ops.len() * 60;
-    let _guard = ctx_ref.reserve(bytes)?;
-    Ok(ops)
 }
 
 /// Identify the international space group number (1..=230) and Hermann-Mauguin symbol.

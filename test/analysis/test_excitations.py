@@ -7,6 +7,7 @@ import pytest
 from ase import Atoms
 
 from mandacaru import Mandacaru
+from mandacaru.utils import parse_output
 
 
 @pytest.fixture(scope="module")
@@ -35,6 +36,21 @@ def test_natural_transition_orbitals_are_weighted_pairs(excitations):
     assert excitations.nto_weights(0)[0] == pytest.approx(weights[0])
     density = excitations.transition_density_matrix(0)
     assert np.allclose(density, density.T)
+
+
+def test_roots_carry_the_irrep_of_their_excitation(tmp_path):
+    """H2 in HAO has two orbitals, sigma_g and sigma_u: one transition, of odd parity. The label is
+    the native one, once per root, and the roots are not solved by irrep (off by default); the run
+    log's ``[EXCITED STATES]`` block carries the same label and the one summary line."""
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
+    atoms.center()
+    atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35, txt=str(tmp_path / "run.log"))
+    found = atoms.calc.get_excitations(1)
+    assert len(found.irreps) == len(found) and found.irreps[0].endswith("u")
+    assert "not blocked" in found.irrep_blocking
+    block = parse_output(str(tmp_path / "run.log"))["excited_states"]
+    assert block["irreps"] == found.irrep_blocking
+    assert [root["irrep"] for root in block["roots"]] == found.irreps
 
 
 def test_transitions_name_reference_orbitals(excitations):

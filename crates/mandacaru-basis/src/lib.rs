@@ -1,5 +1,10 @@
 //! Analytic HAO and Mandacaru Gaussian recipes. Unit Slater fits are immutable
 //! generated data; scaling, shell selection and sampling are native operations.
+// The largest angular momentum a basis function may have is `MAX_L`, owned by
+// `mandacaru_models::atom` (the lowest crate that needs it) and imported from there by every
+// user: `Basis::from_orbitals`, the Gaussian recipes, the polarization shells of the NAO recipe
+// and `Basis::build` as a whole refuse more.
+use mandacaru_models::atom::MAX_L;
 pub mod confinement;
 pub mod diffuse;
 pub mod filter;
@@ -106,10 +111,27 @@ fn pairs(value: &Value) -> Result<Vec<(usize, usize)>> {
         .iter()
         .map(|v| {
             let a = integers(v)?;
-            if a.len() != 2 || a[0] > 8 || a[1] > 20 {
+            if a.len() != 2 || a[0] > MAX_L || a[1] > 20 {
                 return Err(invalid("invalid angular/count pair"));
             }
             Ok((a[0], a[1]))
+        })
+        .collect()
+}
+/// The polarization shells `(n, l, true)` of the NAO recipe: `count` shells from `l = max_l + 1`
+/// (the highest `l` of the valence configuration) upward, refused by name when one would pass
+/// [`MAX_L`].
+fn polarization_shells(max_l: usize, count: usize) -> Result<Vec<(usize, usize, bool)>> {
+    (0..count)
+        .map(|offset| {
+            let l = max_l + 1 + offset;
+            if l > MAX_L {
+                return Err(invalid(format!(
+                    "polarization shell l = {l} is above MAX_L = {MAX_L}, the largest angular \
+                     momentum a basis function may have"
+                )));
+            }
+            Ok((l + 1, l, true))
         })
         .collect()
 }
@@ -117,7 +139,7 @@ fn factorial(n: usize) -> f64 {
     (1..=n).fold(1., |a, n| a * n as f64)
 }
 fn gaussian(l: usize, exponents: Vec<f64>, coefficients: Vec<f64>) -> Result<Radial> {
-    if l > 8
+    if l > MAX_L
         || exponents.len() != coefficients.len()
         || exponents.is_empty()
         || exponents.iter().any(|a| !a.is_finite() || *a <= 0.)
@@ -320,7 +342,7 @@ impl Basis {
     pub fn from_orbitals(ctx: &Context, orbitals: Vec<Orbital>) -> Result<Self> {
         if orbitals.is_empty()
             || orbitals.iter().any(|o| {
-                o.l > 8
+                o.l > MAX_L
                     || o.m.unsigned_abs() as usize > o.l
                     || o.center.iter().any(|v| !v.is_finite())
             })
@@ -486,10 +508,7 @@ impl Basis {
                     .ok_or_else(|| invalid("empty valence shell list"))?;
                 let charge = effective_charge(z, fallback.0, fallback.1)?;
                 let max_l = shells.iter().map(|s| s.1).max().unwrap_or(0);
-                for offset in 0..polarization {
-                    let l = max_l + 1 + offset;
-                    shells.push((l + 1, l, true));
-                }
+                shells.extend(polarization_shells(max_l, polarization)?);
                 for (n, l, polar) in shells {
                     let z_eff = if polar {
                         effective_charge(z, n, l).unwrap_or(charge)
@@ -537,6 +556,12 @@ impl Basis {
                     "native molecular bases are HAO or a Gaussian recipe",
                 ));
             }
+        }
+        if let Some(o) = orbitals.iter().find(|o| o.l > MAX_L) {
+            return Err(invalid(format!(
+                "a basis function has l = {} above MAX_L = {MAX_L}",
+                o.l
+            )));
         }
         Ok(Self {
             orbitals,
@@ -839,4 +864,32 @@ fn tabulated(table: &mandacaru_math::spline::Cubic, l: usize, r: f64) -> (f64, f
         return (0., 0.);
     }
     table.value_slope_regular(r, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_polarization_shells_stop_at_the_largest_angular_momentum_a_basis_holds() {
+        // Every element's valence configuration tops out at f (l = 3), so four polarization shells
+        // reach l = 7.
+        let shells = polarization_shells(3, 4).unwrap();
+        assert_eq!(
+            shells,
+            vec![(5, 4, true), (6, 5, true), (7, 6, true), (8, 7, true)]
+        );
+        assert_eq!(
+            polarization_shells(4, 4).unwrap().last(),
+            Some(&(9, 8, true))
+        );
+        // l = 9 is refused, by the name of the bound, whichever shell reaches it.
+        for (max_l, count) in [(8, 1), (5, 4), (3, 7)] {
+            let message = polarization_shells(max_l, count).unwrap_err().to_string();
+            assert!(
+                message.contains("polarization shell l = 9 is above MAX_L = 8"),
+                "{max_l} {count}: {message}"
+            );
+        }
+    }
 }

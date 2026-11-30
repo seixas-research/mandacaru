@@ -356,6 +356,90 @@ fn captured_handover_releases_the_previous_frame_before_the_next_budgeted_build(
         assert!((seed.confidence - 1.).abs() < 1e-12);
         assert_eq!(seed.indices, [0]);
         assert_eq!(seed.parameters, [0.1]);
+        assert!(!seed.incompatible);
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn an_incompatible_system_is_told_apart_from_a_geometry_whose_overlaps_are_refused() {
+    use mandacaru_molecular::{transform::Model, MeanField};
+    use mandacaru_quantum::QuantumProblem;
+    use std::sync::Arc;
+    struct Calculation {
+        integrals: MolecularIntegrals,
+        reference: MeanField,
+        model: Arc<Model>,
+        problem: QuantumProblem,
+    }
+    fn build(ctx: &Context, positions: &[[f64; 3]]) -> Calculation {
+        let geometry = Geometry::new(
+            vec![1; positions.len()],
+            positions.to_vec(),
+            [[8., 0., 0.], [0., 8., 0.], [0., 0., 8.]],
+            [false; 3],
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
+        let integrals = MolecularIntegrals::new(
+            ctx,
+            geometry,
+            grid,
+            r#"{"name":"HAO"}"#,
+            "spectral",
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        // H2 and H3+ both hold two electrons.
+        let reference = integrals
+            .mean_field("rhf", [1, 1], &Default::default())
+            .unwrap();
+        let model = reference.model(&integrals).unwrap();
+        let problem = model
+            .problem(ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        Calculation {
+            integrals,
+            reference,
+            model,
+            problem,
+        }
+    }
+    fn frame(calculation: &Calculation) -> Frame<'_> {
+        Frame {
+            integrals: &calculation.integrals,
+            reference: &calculation.reference,
+            model: &calculation.model,
+            problem: &calculation.problem,
+        }
+    }
+    let context = Context::new(Some(1), 256 << 20).unwrap();
+    {
+        let bond = [[4., 4., 3.3], [4., 4., 4.7]];
+        let donor = build(&context, &bond);
+        let handover = transfer::capture(frame(&donor), &[0], &[0.1]).unwrap();
+        // Another atomic composition: the two systems cannot exchange an ansatz.
+        let triangle = build(&context, &[[4., 4., 2.6], [4., 4., 4.], [4., 4., 5.4]]);
+        let seed = transfer::carry(&handover, frame(&triangle), 0.9).unwrap();
+        assert!(!seed.accepted && seed.incompatible);
+        assert!(seed.indices.is_empty() && seed.parameters.is_empty());
+        assert!(
+            seed.reason.contains("atomic composition"),
+            "{}",
+            seed.reason
+        );
+        // The same atoms at a stretched bond, with a threshold the matched overlap cannot reach:
+        // refused, but a refusal of this geometry, not of the system.
+        let stretched = build(&context, &[[4., 4., 2.6], [4., 4., 5.4]]);
+        let seed = transfer::carry(&handover, frame(&stretched), 1.).unwrap();
+        assert!(!seed.accepted && !seed.incompatible);
+        assert!(seed.confidence > 0. && seed.confidence < 1.);
+        // The matching geometry is accepted and compatible.
+        let same = build(&context, &bond);
+        let seed = transfer::carry(&handover, frame(&same), 0.9).unwrap();
+        assert!(seed.accepted && !seed.incompatible);
+    }
+    assert_eq!(context.memory_used(), 0);
 }

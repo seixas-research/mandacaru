@@ -12,6 +12,47 @@ use nalgebra::{SMatrix, SVector};
 /// The number of insertion descriptors (`graph::Candidates::descriptors` columns).
 pub const DESCRIPTORS: usize = 9;
 
+/// The smallest spread a feature must have to be standardized, relative to its scale
+/// `max(1, |mean|)` (the descriptors are dimensionless and of order one by construction). A
+/// feature that varies less than this in the training data carries no signal, only noise: dividing
+/// by its spread would turn an out-of-sample value of order one into a standardized value of
+/// order `1 / spread` (a short chain's gradient feature, spread of order 1e-9, gave scores of
+/// order 1e7), so such a feature is left unscaled (`std = 1`) and its weight stays near zero.
+pub const MINIMUM_SPREAD: f64 = 1e-3;
+
+/// The largest magnitude a standardized feature takes when a model is applied. The spread floor
+/// bounds a feature's amplification by `1 / MINIMUM_SPREAD` (1e3) only for values of order one; a
+/// value far outside the training range (a descriptor of a state the model never saw) is clipped
+/// here so that it cannot dominate a score.
+pub const MAXIMUM_STANDARDIZED: f64 = 10.;
+
+/// The spread feature statistics are divided by: the measured spread of a column with mean `mean`
+/// when it exceeds [`MINIMUM_SPREAD`] relative to `max(1, |mean|)`, else `1` (left unscaled). The
+/// one rule of every standardization of the insertion descriptors (this ranker and the graph
+/// network's descriptor inputs). It assumes order-one columns: the curvature column is built from
+/// a quantity in Ha, not a dimensionless one, so the same absolute `1e-3` floor is not
+/// scale-aware for it.
+pub fn floored_spread(spread: f64, mean: f64) -> f64 {
+    if spread > MINIMUM_SPREAD * mean.abs().max(1.) {
+        spread
+    } else {
+        1.
+    }
+}
+
+/// `(value - mean) / std` with no clip: what a fit sees. The clip is a guard of applying a model,
+/// never part of what is fitted, so the ranker's fit and the graph network's training forward pass
+/// both standardize with this.
+pub fn standardized_unclipped(value: f64, mean: f64, std: f64) -> f64 {
+    (value - mean) / std
+}
+
+/// [`standardized_unclipped`] clipped to `|z| <= MAXIMUM_STANDARDIZED`: the one way a model
+/// applied to a descriptor standardizes it (`PairwiseRanker::score`, the graph network's scores).
+pub fn standardized(value: f64, mean: f64, std: f64) -> f64 {
+    standardized_unclipped(value, mean, std).clamp(-MAXIMUM_STANDARDIZED, MAXIMUM_STANDARDIZED)
+}
+
 /// A fitted pairwise ranker: weights on `F` features standardized by `mean` and `std`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairwiseRanker<const F: usize> {
@@ -56,7 +97,7 @@ impl<const F: usize> PairwiseRanker<F> {
     /// Higher means a larger predicted energy decrease.
     pub fn score(&self, descriptors: &[f64; F]) -> f64 {
         (0..F)
-            .map(|c| (descriptors[c] - self.mean[c]) / self.std[c] * self.weights[c])
+            .map(|c| standardized(descriptors[c], self.mean[c], self.std[c]) * self.weights[c])
             .sum()
     }
 
@@ -98,11 +139,12 @@ impl<const F: usize> PairwiseRanker<F> {
                 std[c] += (row[c] - mean[c]).powi(2) / count;
             }
         }
-        for s in &mut std {
-            *s = if s.sqrt() > 1e-12 { s.sqrt() } else { 1. };
+        for c in 0..F {
+            std[c] = floored_spread(std[c].sqrt(), mean[c]);
         }
-        let standard =
-            |row: &[f64; F]| SVector::<f64, F>::from_fn(|c, _| (row[c] - mean[c]) / std[c]);
+        let standard = |row: &[f64; F]| {
+            SVector::<f64, F>::from_fn(|c, _| standardized_unclipped(row[c], mean[c], std[c]))
+        };
         let mut differences = Vec::new();
         for sample in samples {
             for a in 0..sample.targets.len() {

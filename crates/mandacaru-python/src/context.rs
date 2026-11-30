@@ -27,6 +27,30 @@ pub(crate) use periodic_ops::setup_from_request;
 pub(crate) struct PyContext {
     pub(crate) inner: Context,
 }
+
+/// The memory budget of a binding call that is handed no `Context` of its own: one gigabyte, a
+/// ceiling and not an allocation (a call reserves only what it uses). Symmetry detection, the
+/// finite-size grid kernels and the Fourier spectrum share it. An address-space bound such as
+/// `usize::MAX` is refused by `Context::new`.
+pub(crate) const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
+
+/// The one context a binding call without a `Context` of its own runs in: `threads` (`None` for
+/// the hardware default, `Some(1)` for a call that is serial anyway) and
+/// [`DEFAULT_MEMORY_BYTES`].
+pub(crate) fn default_context(threads: Option<usize>) -> PyResult<Context> {
+    Context::new(threads, DEFAULT_MEMORY_BYTES).map_err(error)
+}
+
+/// The caller's context, or [`default_context`] when the call gives none.
+pub(crate) fn context_or(
+    given: Option<&Bound<'_, PyContext>>,
+    threads: Option<usize>,
+) -> PyResult<Context> {
+    match given {
+        Some(context) => Ok(context.borrow().inner.clone()),
+        None => default_context(threads),
+    }
+}
 #[pymethods]
 impl PyContext {
     /// Complete the PAW overlap and fixed matrices without Python products.
@@ -210,7 +234,7 @@ impl PyContext {
         })
         .map_err(error)
     }
-    #[pyo3(signature=(levels,weights,axis,*,width_ha=0.01,degeneracy=2.))]
+    #[pyo3(signature=(levels,weights,axis,*,width_ha=0.01,spinor=false))]
     fn density_of_states<'py>(
         &self,
         py: Python<'py>,
@@ -218,24 +242,28 @@ impl PyContext {
         weights: Option<PyReadonlyArray1<'py, f64>>,
         axis: PyReadonlyArray1<'py, f64>,
         width_ha: f64,
-        degeneracy: f64,
+        spinor: bool,
     ) -> PyResult<Array<'py, f64>> {
-        self.density_of_states_impl(py, levels, weights, axis, width_ha, degeneracy)
+        self.density_of_states_impl(py, levels, weights, axis, width_ha, spinor)
     }
 
-    /// Even energy axis (eV) over `levels_ha` (Hartree) widened by `margin * scale` eV.
-    #[pyo3(signature=(levels_ha,npoints,margin,*,scale=1.0))]
-    fn energy_axis<'py>(
+    /// The energy axis (eV) of a Gaussian density of states of standard deviation `width` eV: the
+    /// width is checked first (positive and finite, the rule of the broadening itself) whichever
+    /// axis is asked for; then the axis is `energies` as given, or an even one over `levels_ha`
+    /// (Hartree) widened by eight widths.
+    #[pyo3(signature=(levels_ha, npoints, width, energies=None))]
+    fn dos_energy_axis<'py>(
         &self,
         py: Python<'py>,
         levels_ha: PyReadonlyArrayDyn<'py, f64>,
         npoints: usize,
-        margin: f64,
-        scale: f64,
+        width: f64,
+        energies: Option<Vec<f64>>,
     ) -> PyResult<Array<'py, f64>> {
         let data: Vec<f64> = levels_ha.as_array().iter().copied().collect();
         let axis =
-            mandacaru_math::derived::energy_axis(&data, npoints, margin, scale).map_err(error)?;
+            mandacaru_math::derived::dos_energy_axis(&data, npoints, width, energies.as_deref())
+                .map_err(error)?;
         array(py, &[axis.len()], axis)
     }
 
@@ -275,7 +303,7 @@ impl PyContext {
         })
         .map_err(error)
     }
-    #[pyo3(signature=(operator,n_spatial_orbitals,num_particles,*,mapping="jordan_wigner",sector=true,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
+    #[pyo3(signature=(operator,n_spatial_orbitals,num_particles,*,mapping="jordan_wigner",sector=true,symmetry_sector=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
     fn quantum_problem(
         &self,
         py: Python<'_>,
@@ -284,6 +312,7 @@ impl PyContext {
         num_particles: [usize; 2],
         mapping: &str,
         sector: bool,
+        symmetry_sector: bool,
         include_singles: bool,
         sparse: bool,
         pool: &str,
@@ -298,6 +327,7 @@ impl PyContext {
             num_particles,
             mapping,
             sector,
+            symmetry_sector,
             include_singles,
             sparse,
             pool,
@@ -946,18 +976,28 @@ impl PyContext {
     ) -> PyResult<(usize, quantum::FermionTerms)> {
         quantum::fermion_spatial_terms(py, &self.inner, one, two, spin, tol)
     }
-    #[pyo3(signature=(path,*,sector=true,dense=false,include_singles=true,sparse=false,precision="float64"))]
+    #[pyo3(signature=(path,*,sector=true,symmetry_sector=false,dense=false,include_singles=true,sparse=false,precision="float64"))]
     fn load_hamiltonian(
         &self,
         py: Python<'_>,
         path: String,
         sector: bool,
+        symmetry_sector: bool,
         dense: bool,
         include_singles: bool,
         sparse: bool,
         precision: &str,
     ) -> PyResult<quantum::PyQuantumProblem> {
-        self.load_hamiltonian_impl(py, path, sector, dense, include_singles, sparse, precision)
+        self.load_hamiltonian_impl(
+            py,
+            path,
+            sector,
+            symmetry_sector,
+            dense,
+            include_singles,
+            sparse,
+            precision,
+        )
     }
     /// A calculation context of `kpts x bands x threads` processors (`threads=None`: the
     /// default worker count, `MANDACARU_NUM_THREADS`, then `OMP_NUM_THREADS`, then the hardware).

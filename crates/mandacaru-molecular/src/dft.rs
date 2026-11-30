@@ -896,6 +896,7 @@ impl MolecularIntegrals {
         (smearing, width): (&str, f64),
         (warm_start, shifts): (Option<(Vec<Matrix>, Vec<Vec<f64>>)>, Option<&[Matrix]>),
     ) -> Result<MeanField> {
+        options.refuse_symmetrize("Kohn-Sham")?;
         let scheme = mandacaru_math::smearing::Smearing::parse(smearing)?;
         if scheme != mandacaru_math::smearing::Smearing::FermiDirac {
             return Err(mandacaru_math::Error::Unsupported(format!(

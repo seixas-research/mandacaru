@@ -1,7 +1,7 @@
 //! Sequential variational deflation with analytic overlap-penalty gradients.
 use super::amplitude::{inner_wide, stack, Amplitude, State};
 use super::solver::by_precision;
-use super::{evolution, optimizer, QuantumProblem, SolveOptions, C64};
+use super::{evolution, optimizer, pools, QuantumProblem, SolveOptions, C64};
 use mandacaru_math::{Buffer, Error, Reservation, Result};
 use std::time::Instant;
 pub struct Levels {
@@ -24,6 +24,15 @@ impl QuantumProblem {
         beta: Option<f64>,
         seed: u64,
     ) -> Result<Levels> {
+        // A pool the table does not know cannot be shown to reach the levels: refused too.
+        if !pools::reaches_excited_levels(&self.pool_name).unwrap_or(false) {
+            return Err(Error::Unsupported(format!(
+                "deflation cannot use pool={:?}: every state of its ansatz has the spin of the \
+                 reference, so a level of another spin between them would be skipped and the next \
+                 one reported in its place; use pool='fermionic'",
+                self.pool_name
+            )));
+        }
         by_precision!(
             self.precision,
             A => self.energy_levels_as::<A>(options, count, restarts, beta, seed)

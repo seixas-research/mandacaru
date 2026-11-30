@@ -1,5 +1,6 @@
 //! Validated portable density-independent crystal data. No Python dependency.
 use super::invalid;
+use crate::node_map::NodeMap;
 use mandacaru_math::{archive::Archive, storage::ComplexSamples, storage::Precision};
 use mandacaru_math::{
     linalg::eigen, product, Buffer, Context, Reservation, Result, SpatialGrid, C64,
@@ -152,7 +153,9 @@ pub struct Crystal {
     pub time_reversal: bool,
     pub functional: String,
     pub relativistic: bool,
-    pub permutations: Vec<Vec<usize>>,
+    /// How each symmetry operation the density is averaged with moves the grid nodes (the images
+    /// are computed, never stored: the file holds them as one table per operation).
+    pub permutations: Vec<NodeMap>,
     pub qsym: Buffer<C64>,
     /// DFT+U shells, when the snapshot carries a `hubbard` object.
     pub hubbard: Option<super::hubbard::Spec>,
@@ -399,7 +402,7 @@ pub struct CrystalComponents {
     pub time_reversal: bool,
     pub functional: String,
     pub relativistic: bool,
-    pub permutations: Vec<Vec<usize>>,
+    pub permutations: Vec<NodeMap>,
     pub qsym: Buffer<C64>,
     pub hubbard: Option<super::hubbard::Spec>,
     pub hybrid: Option<super::hybrid_setup::Hybrid>,
@@ -463,9 +466,22 @@ impl Crystal {
         }
         let metadata = metadata.to_string();
         let source = Source::keep(ctx, &metadata)?;
+        let shape = c.grid.index.shape();
+        if c.permutations.iter().any(|map| map.grid() != shape) {
+            return Err(invalid(
+                "a symmetry node map acts on a grid other than the crystal's",
+            ));
+        }
         let memory = ctx.reserve(
             4096usize
                 .checked_add(source.resident_bytes())
+                .and_then(|n| {
+                    n.checked_add(
+                        c.permutations
+                            .len()
+                            .checked_mul(std::mem::size_of::<NodeMap>())?,
+                    )
+                })
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let crystal = Self {
@@ -577,9 +593,19 @@ impl Crystal {
             16,
         ])?;
         let kept = Source::keep(ctx, source)?;
+        // The matrices of every k-point, the node maps, the text kept for a save, and the record
+        // of each k-point (`points` holds `raw.len()` of them, bounded by the file's own array).
+        // What stays outside: the functional's name, the cause of an unavailable description (a
+        // string copied from the file, bounded by its text) and, for a spinor crystal, the
+        // `2m x 2m` spin-orbit matrix of each k-point (sized by the file, not reserved here).
+        let records = product(&[raw.len(), std::mem::size_of::<KPoint>()])?;
         let memory = ctx.reserve(
             matrices
-                .checked_add(product(&[permutation_count, n, 8])?)
+                .checked_add(product(&[
+                    permutation_count,
+                    std::mem::size_of::<NodeMap>(),
+                ])?)
+                .and_then(|n| n.checked_add(records))
                 .and_then(|n| n.checked_add(kept.resident_bytes()))
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
@@ -596,66 +622,60 @@ impl Crystal {
                 16
             },
         ])?);
-        let points = raw
-            .iter()
-            .map(|v| {
-                let mut point = kpoint_arrays(ctx, v, m, p, n, &mut arrays, precision)?;
-                if archive_psi && !point.psi.archived() {
-                    point.psi = std::mem::replace(
-                        &mut point.psi,
-                        ComplexSamples::Float64(ctx.allocate(0)?),
-                    )
-                    .into_archived(ctx)?;
-                }
-                Ok(point)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Sized to the reservation (`raw.len()` records), not grown by doubling.
+        let mut points = Vec::with_capacity(raw.len());
+        for v in raw {
+            let mut point = kpoint_arrays(ctx, v, m, p, n, &mut arrays, precision)?;
+            if archive_psi && !point.psi.archived() {
+                point.psi =
+                    std::mem::replace(&mut point.psi, ComplexSamples::Float64(ctx.allocate(0)?))
+                        .into_archived(ctx)?;
+            }
+            points.push(point);
+        }
         if points.iter().any(|p| p.weight <= 0.)
             || (points.iter().map(|p| p.weight).sum::<f64>() - 1.).abs() > 1e-10
         {
             return Err(invalid("k-point weights must be positive and sum to one"));
         }
-        let permutations: Vec<Vec<usize>> = if let Some(key) = v["permutations"].as_str() {
+        // The file lists the image of every node under every operation; the crystal keeps the
+        // affine map each table is (`NodeMap::from_table` checks every entry), one table at a time.
+        // The vector is sized to the reservation (`permutation_count` records), not grown by
+        // doubling, and only once the file's declared count is bounded by the arrays it holds.
+        let mut permutations: Vec<NodeMap> = Vec::new();
+        if let Some(key) = v["permutations"].as_str() {
             let Some(InputArray::Indices(indices)) = arrays.0.remove(key) else {
                 return Err(invalid("missing symmetry index array"));
             };
             if indices.as_slice().len() != product(&[permutation_count, n])? {
                 return Err(invalid("symmetry index array has wrong length"));
             }
-            indices
-                .as_slice()
-                .chunks(n)
-                .map(|row| {
-                    row.iter()
-                        .map(|&x| {
-                            usize::try_from(x).map_err(|_| invalid("symmetry index overflow"))
-                        })
-                        .collect()
-                })
-                .collect::<Result<_>>()?
+            permutations.reserve_exact(permutation_count);
+            for row in indices.as_slice().chunks(n) {
+                permutations.push(NodeMap::from_table(shape, |k| {
+                    usize::try_from(row[k]).map_err(|_| invalid("symmetry index overflow"))
+                })?);
+            }
         } else {
-            v["permutations"]
+            let tables = v["permutations"]
                 .as_array()
-                .ok_or_else(|| invalid("symmetry permutations must be supplied"))?
-                .iter()
-                .map(|perm| {
-                    perm.as_array()
-                        .filter(|p| p.len() == n)
-                        .ok_or_else(|| invalid("symmetry permutation has wrong length"))?
-                        .iter()
-                        .map(|i| count(i, "symmetry index"))
-                        .collect()
-                })
-                .collect::<Result<_>>()?
-        };
-        for perm in &permutations {
+                .ok_or_else(|| invalid("symmetry permutations must be supplied"))?;
+            permutations.reserve_exact(tables.len());
+            for perm in tables {
+                let row = perm
+                    .as_array()
+                    .filter(|p| p.len() == n)
+                    .ok_or_else(|| invalid("symmetry permutation has wrong length"))?;
+                permutations.push(NodeMap::from_table(shape, |k| {
+                    count(&row[k], "symmetry index")
+                })?);
+            }
+        }
+        for map in &permutations {
             let _scratch = ctx.reserve(n)?;
             let mut seen = vec![false; n];
-            for &i in perm {
-                if i >= n || seen[i] {
-                    return Err(invalid("symmetry indices must form a permutation"));
-                }
-                seen[i] = true;
+            if !map.is_permutation(&mut seen) {
+                return Err(invalid("symmetry indices must form a permutation"));
             }
         }
         let blocks = arrays.complex(
@@ -973,7 +993,18 @@ impl Crystal {
         ] {
             value[key] = serde_json::json!(buffer.as_slice());
         }
-        value["permutations"] = serde_json::json!(self.permutations);
+        // The file keeps one table of images per operation (the crystal holds only the affine
+        // maps): the rows are written out here, one operation at a time.
+        value["permutations"] = Value::Array(
+            self.permutations
+                .iter()
+                .map(|map| {
+                    let mut row = Vec::with_capacity(self.grid.index.points());
+                    map.for_each(|_, image| row.push(Value::from(image)));
+                    Value::Array(row)
+                })
+                .collect(),
+        );
         if let Some(hubbard) = &self.hubbard {
             value["hubbard"] = hubbard.to_json();
         }
@@ -1025,10 +1056,6 @@ impl Crystal {
         }
     }
     pub fn degeneracy(&self) -> f64 {
-        if self.spins == 1 && !self.spinor {
-            2.
-        } else {
-            1.
-        }
+        mandacaru_math::derived::level_degeneracy(self.spins, self.spinor)
     }
 }

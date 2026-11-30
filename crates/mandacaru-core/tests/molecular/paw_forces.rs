@@ -9,7 +9,9 @@
 use crate::paw_forces_support;
 
 use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit};
+use mandacaru_molecular::point_group::PointGroup;
 use mandacaru_molecular::{MeanField, MolecularIntegrals};
+use nalgebra::Vector3;
 use paw_forces_support::synthetic::{
     displaced, integrals, integrals_in, options, solve, Method, H2,
 };
@@ -248,4 +250,127 @@ fn the_analytic_gradient_is_bitwise_the_same_on_every_thread_count() {
         }
         assert_eq!(ctx.memory_used(), 0);
     }
+}
+
+/// What the exact point group of hydrogen atoms at `positions` does to the analytic force of the
+/// closed-shell two-electron state on the synthetic PAW-LCAO dataset (eV/A throughout).
+struct Symmetrization {
+    order: usize,
+    dimension: usize,
+    /// The largest component of the raw force.
+    size: f64,
+    /// The largest component of the symmetrized force minus the raw one.
+    difference: f64,
+    /// The largest miss of the symmetrized force against the operations' own action.
+    covariance: f64,
+}
+
+fn symmetrization(ctx: &Context, positions: &[[f64; 3]]) -> Symmetrization {
+    let numbers = vec![1u8; positions.len()];
+    let base = integrals(ctx, positions, "lda");
+    let state = solve(&base, Method::Hf("rhf"), [1, 1]);
+    let raw: Vec<[f64; 3]> = base
+        .gradient(&state)
+        .unwrap()
+        .total
+        .as_slice()
+        .chunks_exact(3)
+        .map(|g| [-g[0], -g[1], -g[2]])
+        .collect();
+    let projector = PointGroup::of(positions, &numbers, 1e-4, 1)
+        .unwrap()
+        .projector(positions, &numbers)
+        .unwrap();
+    let mut symmetrized = raw.clone();
+    projector.vectors(&mut symmetrized);
+    let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
+    let (mut difference, mut size): (f64, f64) = (0., 0.);
+    for (r, s) in raw.iter().zip(&symmetrized) {
+        for c in 0..3 {
+            difference = difference.max((r[c] - s[c]).abs() * to_ev);
+            size = size.max(r[c].abs() * to_ev);
+        }
+    }
+    // Covariance of the symmetrized force under every operation, from the operations alone.
+    let mut covariance: f64 = 0.;
+    for (r, map) in projector.rotations().iter().zip(projector.atom_maps()) {
+        for a in 0..positions.len() {
+            let moved = r * Vector3::from(symmetrized[a]);
+            covariance =
+                covariance.max((moved - Vector3::from(symmetrized[map[a]])).amax() * to_ev);
+        }
+    }
+    Symmetrization {
+        order: projector.len(),
+        dimension: projector.dimension(),
+        size,
+        difference,
+        covariance,
+    }
+}
+
+#[test]
+fn the_analytic_force_of_a_molecule_on_the_grids_nodes_is_its_own_symmetrization() {
+    // H2 on grid nodes (`ON_NODES`), on the synthetic PAW-LCAO dataset. The grid is symmetric
+    // about the centroid, so it carries every operation of the exact D2h subgroup of a linear
+    // molecule, and the group average of the analytic force is the force itself up to the
+    // convergence of the state.
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let h2 = symmetrization(&ctx, &ON_NODES);
+        // The exact finite subgroup of a linear molecule with an inversion center, and the one
+        // displacement that keeps it: the bond stretch.
+        assert_eq!(h2.order, 8, "D2h");
+        assert_eq!(h2.dimension, 1);
+        println!(
+            "H2 force {:.4} eV/A; symmetrized minus raw {:.3e} eV/A; covariance of the symmetrized force {:.3e} eV/A",
+            h2.size, h2.difference, h2.covariance
+        );
+        assert!(h2.covariance < 1e-12, "{:.3e} eV/A", h2.covariance);
+        assert!(h2.difference < 1e-6, "{:.3e} eV/A", h2.difference);
+        assert!(
+            h2.size > 1e-2,
+            "the force must be there to be symmetrized: {:.3e} eV/A",
+            h2.size
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn a_group_the_grid_does_not_carry_leaves_a_symmetry_breaking_force_the_projection_discards() {
+    // The grid is Cartesian, symmetric about the centroid: it carries the operations that
+    // permute and flip its axes and not a three-fold turn. Water-shaped H3+ (C2v: a half turn
+    // about z and the two mirrors, all axis flips) on nodes keeps its force symmetric to
+    // round-off; the equilateral triangle (D3h) does not, and the projection removes the part
+    // of the force the grid broke. The projected force is covariant in both: the projector is
+    // the orthogonal one onto the symmetric displacements, so it is the gradient of the energy
+    // restricted to them whether or not the raw force is symmetric.
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        // Centroid at the origin, spacing 0.5: apex at z = 1, base at x = +-1, z = -0.5.
+        let c2v = symmetrization(&ctx, &[[0., 0., 1.], [1., 0., -0.5], [-1., 0., -0.5]]);
+        assert_eq!(c2v.order, 4, "C2v");
+        // The symmetric displacements of a planar C2v triangle: three A1 coordinates.
+        assert_eq!(c2v.dimension, 3);
+        let height = 3f64.sqrt() / 2.;
+        let d3h = symmetrization(
+            &ctx,
+            &[[1., 0., 0.], [-0.5, height, 0.], [-0.5, -height, 0.]],
+        );
+        assert_eq!(d3h.order, 12, "D3h");
+        // The one symmetric displacement of the triangle: its breathing.
+        assert_eq!(d3h.dimension, 1);
+        println!(
+            "C2v H3+ on nodes: force {:.4} eV/A, symmetrized minus raw {:.3e}, covariance {:.3e}; \
+             D3h H3+: force {:.4} eV/A, symmetrized minus raw {:.3e}, covariance {:.3e}",
+            c2v.size, c2v.difference, c2v.covariance, d3h.size, d3h.difference, d3h.covariance
+        );
+        assert!(c2v.size > 1e-2, "{:.3e} eV/A", c2v.size);
+        assert!(c2v.difference < 1e-6, "{:.3e} eV/A", c2v.difference);
+        assert!(c2v.covariance < 1e-12, "{:.3e} eV/A", c2v.covariance);
+        assert!(d3h.difference > 1e-3, "{:.3e} eV/A", d3h.difference);
+        assert!(d3h.covariance < 1e-12, "{:.3e} eV/A", d3h.covariance);
+    }
+    assert_eq!(ctx.memory_used(), 0);
 }

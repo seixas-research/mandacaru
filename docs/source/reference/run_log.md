@@ -62,6 +62,7 @@ A periodic calculation (a crystal) writes `[SYSTEM]` (from a geometry), `[BASIS]
 | `[SYSTEM]` | runs from a geometry | Always for them; a run from a Hamiltonian has no geometry and writes none |
 | `[BASIS]` | every run | Always (a run from a Hamiltonian states only the precision) |
 | `[ELECTRONS]` | every run | Always |
+| `[SYMMETRY]` | runs from a geometry | After `[ELECTRONS]`: the point group of a molecule or the space group of a crystal, and how a crystal's k mesh was reduced ([below](#run-log-symmetry)) |
 | `[SCF SETUP]`, `[SCF ITERATIONS]` | runs from a geometry | After `[ELECTRONS]`: the mean-field reference of every molecular method, and a crystal's SCF |
 | `[ACTIVE SPACE]` | quantum methods | Only when `active_space=` reduced the register |
 | `[ENERGY MEASUREMENT]` | quantum methods | Only for a shot-based run (`shots > 0`) |
@@ -293,11 +294,37 @@ this order (`basis` is owned by `[BASIS]`):
 ```
 
 `Z2 tapering` is `none` unless `taper=True`. A tapered run states the qubits removed, the
-register they were removed from and the sector signs of the symmetry generators, and
-counts the pool generators dropped as symmetry-changing (`4 qubit(s) removed from a
-12-qubit register, sector signs (+ + - +); 62 pool generator(s) dropped as
-symmetry-changing`); a Hamiltonian with no symmetry to remove says `none found`. The
-`qubits` field is then the tapered width.
+register they were removed from, the sector signs of the symmetry generators, the noise
+cut of the search and what the cut dropped:
+
+```text
+    Z2 tapering: N qubit(s) removed from a M-qubit register, sector signs (+ ...); symmetry search ignores Hamiltonian terms below 2.721e-07 eV; dropped terms: K symmetry-breaking Hamiltonian term(s), 1-norm X eV
+```
+
+`N`, `M`, `K` and `X` stand for the run's numbers, with one sign per generator removed.
+The search reads only the Hamiltonian terms with `|c|` of at least 1e-8 Hartree, because a
+grid Hamiltonian carries its point group only to the accuracy of its integrals (the
+integrals a symmetry forbids are about 1e-10). The cut is written in the log's energy
+unit (`2.721e-07 eV` is 1e-8 Ha; `atomic_units=True` writes `1.000e-08 Ha`). `K` counts the
+terms below the cut that break a symmetry found, which tapering drops, and `X` is their
+1-norm, which bounds the shift of any eigenvalue: the energy error tapering can
+introduce. The cut and the count are written on every tapered run, zero included; a run
+whose dropped 1-norm exceeds 1e-6 Hartree is refused by name instead. The line adds the
+count of pool generators dropped as symmetry-changing (`; dropped generators: G
+symmetry-changing pool generator(s)`) only when there are any; "dropped terms" are always
+Hamiltonian terms and "dropped generators" always pool generators. For water in the `HAO` basis (frozen oxygen
+1s, six active orbitals, aligned with the grid), the count depends on the grid. On a
+0.20 Angstrom grid the engine finds four generators: `4 qubit(s) removed from a 12-qubit
+register`, the two particle-number parities and two spatial Z2s (the two mirrors), with no
+term dropped. On a 0.35 Angstrom grid it finds three: `3 qubit(s) removed from a 12-qubit
+register`, the two parities and one spatial Z2, with 788 terms dropped and a 1-norm of
+5.63e-9 Hartree, because the mean-field state there breaks both mirrors and keeps only
+the twofold axis. A
+spatial parity is found only when the orbitals carry the symmetry. A Hamiltonian with
+no symmetry to remove says `none found`. The `qubits` field is then the tapered width.
+`sector="symmetry"` without `taper=True` runs the same search with the same cut, but
+removes no qubit: it writes the cut clause on the `state_vector_backend` line instead
+(below), never on both ([the `sector` option](#options-reference)).
 `grid points` is what the cell turned the requested spacing into. `Hamiltonian` is the
 number of Pauli terms the native problem holds. A line
 `two-body integrals: Cholesky factors, tolerance ..., rank ..., largest residual
@@ -352,10 +379,136 @@ A crystal writes the cell instead:
     electrons per cell: 2
 ```
 
-`k-points` gives the mesh and the number of points left after symmetry. A crystal's
+`k-points` gives the mesh and the number of points left after symmetry; how the mesh came
+to that list (whole, halved by time reversal, reduced by the crystal's operations) is the
+`kmesh_symmetry` line of [`[SYMMETRY]`](#run-log-symmetry). A crystal's
 `[ELECTRONS]` has no per-spin particle counts and no multiplicity. Its occupations
 are smeared, and its moment need not be an integer. The moment is a result of the
 SCF, so it is the last column of the iteration table.
+
+(run-log-symmetry)=
+## `[SYMMETRY]`
+
+The symmetry of the structure the run started from: the point group of a molecule, the
+space group of a crystal, and what the run did with it. A run from a geometry writes it
+after `[ELECTRONS]`. A molecule:
+
+```text
+[SYMMETRY]
+    system_kind: molecule
+    point_group: C2v
+    point_group_operations: 4
+    orbital_symmetry_group: C2v (operations within 0.02 bohr; keeps degenerate orbital multiplets whole in a symmetry-selected active space)
+    material_symmetry_discussion: Molecule exhibits point group C2v (4 operations); molecular orbitals and degeneracies transform under its irreducible representations.
+    time_reversal: preserved (Type II nonmagnetic symmetry)
+```
+
+* `point_group` is the Schoenflies label of the group the atoms have to within 1e-4 bohr,
+  and `point_group_operations` is its order. The label is the true group: a polyhedral
+  group (`T`, `Td`, `Th`, `O`, `Oh`, `I`, `Ih`) is read from its axes of fold 3 or more,
+  any other from its principal axis, the half turns perpendicular to it, a mirror normal
+  to it, the mirrors containing it and its improper rotations, and the inversion is never
+  counted as a mirror. A log written before 2026-11-29 names eleven groups wrongly: C2h as
+  C2v, C4h as S8, C6h as S12, D3h as D3d, D5h as D5d, D6h as Th, D3d as D3h, D5d as D5h,
+  D6d as Td, S6 as C3h and D12 as O; its orders and the other labels are right.
+* A linear molecule is `C*v` or, with an inversion center, `D*h`, and its order reads
+  `continuous axial (C*v)`; an atom is `K_h (spherical atom)` with `continuous SO(3) x C_i`.
+  The continuous group has no finite list, so the operations the program applies
+  (the orbital multiplets of `active_space={"symmetry": True}`, and the moment and
+  double-group counts below) are a sample of it: `2 (2 l + 1)` operations for `C*v` and
+  `4 (2 l + 1)` for `D*h`, rotations about the axis with and without a mirror through it,
+  with `l` the largest angular momentum of the functions they act on. A `g` shell
+  (`l = 4`) is therefore mixed by the sample, which eight rotations never did. The active
+  space takes `l` from the basis in hand (20 operations for N2 in a basis with `l = 2`);
+  this block takes the largest `l` any basis can hold, 8, so the sample is 34 operations
+  for `C*v` and 68 for `D*h`. These counts do not reach the log, because a count of the
+  sample is not a group order. A magnetic linear molecule with its moments along the
+  axis has a continuous magnetic group too, and writes `continuous axial` in
+  `magnetic_operations` and `double_group_order`, as `point_group_operations` does; its
+  unitary subgroup is `C*h` for a `D*h` molecule and `C*` for a `C*v` one (an axial moment
+  is kept by the rotations about the axis, the inversion and the horizontal mirror, and
+  reversed by the vertical mirrors and the perpendicular half turns). With a moment across
+  the axis the group is finite and exact, whatever the direction across: only the
+  operations that fix that direction are unitary (`Cs` for `C*v`, `C2h` for `D*h`), and
+  `magnetic_operations` counts them (`2 unitary, 2 anti-unitary`, `4 unitary, 4
+  anti-unitary`).
+* `orbital_symmetry_group` is the group found at 0.02 bohr, the tolerance
+  `active_space={"symmetry": True}` builds its orbital multiplets with, and it can be
+  larger than `point_group`. The label reports the group at the precision of the
+  coordinates, 1e-4 bohr. The orbitals have to keep a multiplet whole that is degenerate
+  only to the accuracy of the geometry's relaxation (forces of 1e-3 Ha/Bohr leave atoms
+  about 1e-3 bohr off): a relaxed ammonia with one hydrogen 1.3e-3 Angstrom out of place
+  is `Cs` by `point_group` and `C3v` by `orbital_symmetry_group`, and its `e` pair stays
+  one set. At 1e-4 bohr that pair would be `a'` and `a''`, and a selection could split it.
+  Both lines use the same classifier; only the tolerance differs. A hydrogen moved by
+  more than 0.02 bohr loses the operations in both.
+* A run with spin polarization or initial moments adds `magnetic_symmetry`,
+  `magnetic_group_type`, `magnetic_point_group` (the unitary subgroup),
+  `magnetic_operations` (`n unitary, n anti-unitary`) and `magnetic_symmetry_discussion`
+  before `time_reversal`; without them `time_reversal` is `preserved`. A spin-orbit run
+  (`ghf`, a `-fr` dataset, noncollinear moments) adds `spin_orbit_double_group` and
+  `double_group_order` (a crystal also `double_group_irreps`) and `double_group_discussion`.
+
+A crystal writes the space group and one line for its k mesh:
+
+```text
+[SYMMETRY]
+    system_kind: periodic crystal
+    space_group: Fd-3m (No. 227)
+    ...
+    kmesh_symmetry: reduced by crystal symmetry (48 kept operations; time reversal alone would list 8 points)
+    ...
+```
+
+`space_group_operations` gives the total, the rotational cosets and the pure
+translations (a supercell has more than one). `kmesh_symmetry` says how the setup
+brought the mesh to the points `[ELECTRONS]` lists, so it reports what happened, not what
+`symmetry=` asked for. The number of listed points and the mesh are `[ELECTRONS]`' and are
+not repeated. The line begins with one of:
+
+| Wording | What the setup did |
+| --- | --- |
+| `whole mesh (...)` | Every point of the mesh is listed: a `symmetry=True` that keeps no operation on a crystal whose mesh time reversal does not halve (a magnetic crystal, a spinor crystal with two spin channels) reads `whole mesh (no operation kept)`, as does a 1 x 1 x 1 mesh. On a crystal whose mesh time reversal does halve, no operation kept reads `reduced by time reversal alone (no operation kept)` |
+| `reduced by time reversal alone (...)` | Time reversal halves the mesh and no operation reduces it further: `(no operation kept)` or `(n kept operations, none reducing it further)`; `symmetry=False` on a mesh that has points to pair is this |
+| `reduced by crystal symmetry (n kept operations; time reversal alone would list T points)` | The kept operations list fewer points than time reversal alone, `T` |
+| `reduced by the magnetic group (...)` | A crystal whose setup does not halve a mesh by time reversal (a magnetic crystal, or a spinor crystal with two spin channels) has a mesh below the whole one: its kept operations did it, never time reversal |
+| `unexplained reduction (...)` | No operation was kept, and the mesh is not whole: either it is not what time reversal alone leaves, or the setup halves nothing by time reversal (a magnetic crystal) and the mesh is reduced anyway. The setup cannot produce this, so the line marks a defect |
+| `explicit k points, no mesh to reduce (...)` | `kpts=` gave the points, so there is no mesh |
+| `not recorded (the crystal carries no setup)` | The crystal was loaded from a snapshot, which holds no record of the request |
+
+A crystal's block and its setup use one detection of the operations: the same function with
+the same structure, moments and tolerances. The block calls it again when it writes the log, and
+the result is the same by construction, so the log names the group the setup works with. The
+detection has one tolerance pair: positions to 1e-4 bohr
+(5.3e-5 Angstrom) and moments to 1e-4 Bohr magneton. `calc.symmetry()` and
+`calc.irreducible_zone()` run the same detection with the same pair and take no tolerance
+([the crystal guide](#bloch-symmetry)). `space_group` and `space_group_operations` name the
+space group the detection found for the species alone; `n kept operations` of
+`kmesh_symmetry` is the subset of those operations that the moments, the real-space grid and
+the k mesh also carry, so it can be smaller than `space_group_operations`. Because the
+search is the same, a cell distorted by less than the position tolerance reads as the same
+group in all of them (diamond silicon with one atom moved 2e-5 bohr is `Fd-3m`, 48
+operations, in the block and in the setup), and a distortion above it lowers the group the
+block names and the one the setup works with together (one atom moved 3e-4 bohr is `Imma`
+with 8 operations found by both). Collinear moments within 1e-4
+of each other are one class, whatever rounding boundary lies between them (moments 1.00004
+and 1.00006 are one class).
+
+The magnetic lines of a crystal report the operations the moments keep (before the grid and
+the mesh filter them), by the kind of moments the run was given:
+
+* A collinear start (moments along `z`, no spin-orbit dataset) keeps the operations that map
+  every atom onto an atom of its element and moment class, so no operation reverses a moment:
+  `magnetic_group_type` is the Type I unitary magnetic group and `magnetic_operations` reads
+  `N unitary, 0 anti-unitary`. A ferromagnetic two-atom bcc iron cell reads `96 unitary, 0
+  anti-unitary` and an antiferromagnetic one `48 unitary, 0 anti-unitary`. Operations that combine a spatial operation with the swap of the two spin
+  channels are not kept.
+* A spinor start (a spin-orbit dataset) treats the moments as axial vectors; its
+  `magnetic_operations` counts the unitary operations and the anti-unitary ones (a rotation
+  times time reversal) that leave them invariant.
+* A magnetic run with no initial moments (every moment within 1e-4 Bohr magneton of zero)
+  writes `magnetic_symmetry: no initial moments: the operations above act on the species
+  only`, and no group of moments: the log invents none.
 
 ## `[SCF SETUP]` and `[SCF ITERATIONS]`
 
@@ -375,6 +528,22 @@ The mean-field calculation every method starts from, in the unit of the log:
         1            -45.0904756509                     -       4.441e-16
         2            -45.0904756509         +0.0000000000       1.665e-16
 ```
+
+A restricted Hartree-Fock run with `scf_options={"symmetrize": True}` adds one line
+between `scf_acceleration` and `scf_history`, and only then (a default run's block is
+unchanged):
+
+```text
+    scf_symmetrization: density projected at every iteration onto the point group C2v, order 4
+```
+
+The line names the group the SCF found at 1e-4 bohr and the number of operations the
+projection averages over, so a nearly symmetric geometry that found only a subgroup is
+reported as that subgroup. A linear molecule or an atom has a continuous group; the
+projection then uses its exact finite subgroup, and the line says so
+(`... onto the point group D*h, order 8 (its exact finite subgroup)`). A molecule whose
+group is the identity writes no line: the option refuses it
+([the options reference](#options-reference)).
 
 A crystal states its own SCF: the method, the free-energy and density-residual
 tolerances, the mixing, the smearing and the eigensolver. Its table holds the free
@@ -440,6 +609,59 @@ the group that are frozen, active and deleted:
 
 Without a split the key is absent. `[ACTIVE SPACE]` owns this warning. A molecule on a restricted
 or unrestricted aufbau reference keeps the deterministic cut and never writes it.
+
+(run-log-orbital-irreps)=
+An `orbital_irreps` line follows `frozen_orbitals` (and the `warning`, when there is one)
+when the selection was made with `active_space={"symmetry": True}` on a molecule. It
+names the point-group irrep of each active orbital:
+
+```text
+    orbital_irreps: <n> x <irrep>, <irrep>, ... (subgroup <type>: <element>, <element>, ...)
+```
+
+The irreps are listed in the order they first occur among the active orbitals, each with
+the number of active orbitals that carry it (`n x`, left out for one); the frozen and the
+deleted orbitals are not counted. They are the irreps of an Abelian subgroup of the
+molecule's point group, found at the 0.02 bohr of `orbital_symmetry_group`, because a
+degenerate multiplet is not an eigenvector of the non-Abelian elements: the subgroup is a
+maximal one of exponent two (`D2h`, `C2v`, `D2`, `C2h`, `Cs`, `Ci`, `C2` or `C1`).
+One rule picks it: the one that splits the fewest multiplets into a non-integer number
+of irreps, then leaves the fewest orbitals sharing both a multiplet and an irrep, then
+the larger one. The parenthesis names the subgroup and its elements in the order of its
+character table (`C2v`: `E, C2, sigma_xz, sigma_yz`; `D2h`: `E, C2_z, C2_y, C2_x, i,
+sigma_xy, sigma_xz, sigma_yz`), and the irreps are the subgroup's own (`A1`, `A2`, `B1`,
+`B2` for `C2v`; `Ag`, `B1g`, ... for `D2h`; `A'` and `A''` for `Cs`), not the names of the
+full point group: a degenerate pair of a non-Abelian group shows as the irreps of the
+subgroup it splits into. A linear molecule or an atom gets `C2v` or `D2h` from its axis
+alone. Three other readings are possible:
+
+* An orbital that is not an eigenvector of every generator of the subgroup within 1e-6
+  (an arbitrary rotation inside a degenerate multiplet, a molecule symmetric only to a
+  tolerance) has no irrep. Its label is `<d>-fold (<c1>, <c2>, ...)`: the dimension of
+  its multiplet and the character of the multiplet on each class of the point group.
+* A label that cannot be read (an orbital with no irrep that no multiplet holds) is `?`.
+* A molecule whose symmetry operations at 0.02 bohr do not form a group says
+  `orbital_irreps: unavailable (<reason>)`.
+
+The key is absent without `symmetry` and for a periodic supercell. A spin-orbit molecule
+takes `symmetry` and writes the line with the labels of its double group
+([the spinor labels](#spinor-active-space-symmetry)); six active spinors of an HBr molecule
+give a line of this form (the irreps in the order they first occur):
+
+```text
+    orbital_irreps: 3 x 1E1/2, 3 x 2E1/2 (subgroup C2 double group: E, C2)
+```
+
+Its irreps are `1E1/2` and `2E1/2` (`g` or `u` appended when the subgroup holds the
+inversion), the subgroup reads `<type> double group` (`C2`, `Cs`, `Ci` or `C2h`: the
+Abelian ones, since the lifts of perpendicular half turns anticommute), and a spinor that
+is no eigenvector of the generators reads `<d>-fold, no signature`. The selection runs first and does not read the
+labels; afterwards the point group prunes the pool of an `adapt-vqe` run by them, and
+the `pool_point_group` line of `[OPTIMIZATION SETUP]` says what it dropped
+([the pool line](#run-log-pool-point-group)). `result.hamiltonian.orbital_irreps` is
+the same record as a dictionary (`group`, `subgroup`, `generators`, `elements`, `order`,
+`sets`, `decomposition`, `signatures`, `labels`, `irrep_names`, `violation`, `reason`),
+indexed by source orbital like `orbital_symmetry_sets`.
 
 ## `[ENERGY MEASUREMENT]`
 
@@ -522,7 +744,10 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
   in the unit of the log. The table below marks a value that meets its threshold with
   `*`, and so does `final_max_gradient` in the summary.
 - `pool` and `pool_size` name the operator pool and its size; `pool_class` is what the
-  native engine says that pool generates.
+  native engine says that pool generates (`pool: singlet` prints `pool_class:
+  singlet-adapted excitations, one parameter for both spins`, and its operator labels
+  start with `SS(` for a single and `SD(` for a double). `pool_size` counts what is left after the point
+  group has pruned the pool ([`pool_point_group`](#run-log-pool-point-group), below).
 - `growth`, `pruning` and `reoptimize_all_parameters` describe the ADAPT growth loop, so
   a `vasqa` or `valsqa` run does not write them; it writes the search lines below.
 - `growth` is `single (largest gradient)`, or `tetris (disjoint-support operators per step)`
@@ -531,7 +756,19 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
 - `reoptimize_all_parameters` is the `quenching` option: `True` (the default)
   re-optimizes every parameter after each growth step. `False` optimizes only the
   newly appended ones (ADAPT-VQE), or sweeps a fixed ansatz once, one parameter at a
-  time (VQE). `state_vector_backend` says how the state is held.
+  time (VQE).
+- `state_vector_backend` says how the state is held, with `D` the number of states of
+  the basis and `n` the qubits: `particle-number sector, D states of 2^n`, `full register,
+  D amplitudes of 2^n` and, for `sector="symmetry"`, `symmetry sector, D states of 2^n
+  (the number sector has N)`, with `N` the size of the number sector the basis is a part
+  of. On an untapered symmetry sector the line ends with the cut of the sector's own
+  search, `; symmetry search ignores Hamiltonian terms below C unit; dropped terms: K
+  symmetry-breaking Hamiltonian term(s), 1-norm X unit`, in the log's energy unit (eV, or
+  Ha with `atomic_units=True`); a tapered run writes it on the `Z2 tapering` line and not
+  here. A sparse matrix puts `sparse ` in front of each. A shot-based run holds no state
+  vector and writes `none (shots > 0: every expectation value is measured on the device,
+  no state vector)`. The symmetry-sector line is the only one that names two sizes; `D`
+  equals `N` when the labels the Hamiltonian shows remove no determinant.
 - `device`, `backend_provider`, `circuit_execution` and `shots` say where the energies
   came from (`backend_provider` is `none` without a provider). `shots` reads
   `0 (exact expectation values)` or `N (sampled expectation values)`.
@@ -543,6 +780,31 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
   and `resume_same_hamiltonian: True`. The native resume raises when the Hamiltonian
   differs, so `True` is a checked fact. The first `dE` of the table is measured from
   the restored energy.
+
+(run-log-pool-point-group)=
+**`pool_point_group`.** A run whose problem records what the point group did to its pool
+writes one line after `pool_size`, and none otherwise: a run without the active space's
+`symmetry`, write no line; a spin-orbit molecule with `symmetry` writes it like a spin-free
+one, its generators being those of the double group. It reads one of
+
+```text
+    pool_point_group: <dropped> of <built> operators dropped: they change a character of the point-group generator(s) <names>
+    pool_point_group: none dropped: <reason>
+```
+
+`<built>` is the pool before the pruning and `pool_size` counts what is left. The reasons
+are the method's, for `vqe` and the `subspace-*` methods (`the method can look for excited
+states, so every irrep must be reachable`), for `vasqa` and `valsqa` (`learned-proposal
+method: its trained model reads the whole pool`) and for any method that does not declare
+a point-group pool (`the method does not declare a point-group pool`: only `adapt-vqe`
+prunes, so a method not named as pruning keeps its pool whole), or the cause that left an
+`adapt-vqe` pool whole: an active orbital without an irrep, irreps that are unavailable,
+no generator that separates the orbitals, or integrals that break a generator
+([active spaces](#active-space-pool-pruning)); for a spinor model also an odd electron
+count (the half-filled Kramers pair has no label), a molecule with no half turn, mirror or
+inversion, or a double-factorized spinor model
+([the spinor labels](#spinor-active-space-symmetry)). A crystal whose
+pool its crystal momentum and point symmetry prune writes the same line.
 
 ### Search runs (`vasqa`, `valsqa`)
 
@@ -563,9 +825,11 @@ search itself runs in Hartree):
     move_weights: insert 1, delete 1, replace 1
     temperature_initial_eV: 0.1
     temperature_final_eV: 0.001
+    temperature_schedule: geometric
     length_penalty_eV: 0
     proposal: gradient
     proposal_temperature: 0.1
+    position_temperature: 0.5
     warm_start: True
     replace_start: zero
     screen_insertions: 0
@@ -590,11 +854,15 @@ search itself runs in Hartree):
   chain runs `transfer_steps` proposals instead (all `max_steps` when that option is unset).
 - `move_weights` is the relative frequency of each move; a move left out of the option has
   weight 0. `temperature_initial_<unit>` and `temperature_final_<unit>` are the acceptance
-  temperature at the first and the last proposal (equal for a constant temperature), and
+  temperature at the first and the last proposal (equal for a constant temperature),
+  `temperature_schedule` the curve between them (`geometric` or `logarithmic`), and
   `length_penalty_<unit>` is the cost added per operator. The `T` column of the table
-  is the temperature each proposal used.
+  is the temperature each proposal used; a kept transferred start runs its
+  `transfer_steps` on `transfer_temperature` when that is given, and the column shows it.
 - `proposal` is `gradient` or `uniform`, `proposal_temperature` the temperature of the
-  gradient-weighted distribution (a number, used as given), `warm_start` and `replace_start`
+  gradient-weighted operator draw (a number, used as given), `position_temperature` the
+  temperature of the positional importance that draws the position of an edit (a number,
+  used as given), `warm_start` and `replace_start`
   how a re-optimization starts, and `screen_insertions` the number of insertions screened
   before one is tried. `record_directory` appears only for a run that records its proposals.
 - `seed` is the seed the chain ran with: the one given, or the one the run drew when
@@ -603,7 +871,10 @@ search itself runs in Hartree):
   `not used (<reason>)` when the chain fell back to gradient proposals. With
   `update_between_geometries=True` it adds `proposal_model_update`.
 - `transfer_threshold` and `transfer_steps` are written only for a run with `transfer=True`
-  (`transfer_steps` only when set).
+  (`transfer_steps` only when set). When `transfer_temperature` is set, its curve follows
+  as `transfer_temperature_initial_<unit>`, `transfer_temperature_final_<unit>` and
+  `transfer_temperature_schedule`, in the unit of the log and with the same meaning as the
+  `temperature_*` lines, which they never repeat.
 - `replicas` and `replica_spacing` are written only for a run with `replicas > 1`. The summary
   of a run with several replicas adds `replica_swaps`, the accepted over the attempted replica
   exchanges.
@@ -613,7 +884,9 @@ only owner of that fact. A start from the previous geometry's ansatz writes the 
 `start: transferred ansatz (L operators)`, `transfer_confidence` (the overlap with the
 previous state in the new geometry, checked against `transfer_threshold`), `start_energy_<unit>`
 (the carried ansatz after its relaxation in the new geometry), and `start_operators`, its
-operator labels separated by spaces (the first eight, then `(+N more)`). A chain that starts
+operator labels separated by spaces (the first eight, then `(+N more)`). Whether the chain
+then changed the carried architecture is not part of the lineage: it is
+`architecture_changed` in `[VARIATIONAL QUANTUM SUMMARY]` ([below](#run-log-summary)). A chain that starts
 from the empty sequence writes `start: empty (<reason>)` instead, with the reason the
 transfer reports: no previous ansatz (the first geometry), an overlap below the threshold,
 or a carried state that did not improve the reference energy after its relaxation. It writes
@@ -680,6 +953,7 @@ current state, `current` the chain's energy after the decision, `T` the temperat
 `ln(a)` the log acceptance ratio, and `acc` the decision. `steps` is always `-`:
 the per-proposal optimizer steps are not written.
 
+(run-log-summary)=
 ## `[VARIATIONAL QUANTUM SUMMARY]`
 
 The converged state of a quantum run.
@@ -715,7 +989,18 @@ block says: `final_energy_<unit>` is the energy of the state the chain ended on 
 `optimal_energy` is the state with the lowest objective, the energy plus `length_penalty`
 per operator, wherever the chain met it), `acceptance_by_move` the accepted over the proposed
 count of each move (`insert 2/5, delete 0/3, replace 1/2`), and `num_architectures` the
-number of distinct ansatz sequences the chain evaluated.
+number of distinct ansatz sequences the chain evaluated. A search with `transfer=True`
+also writes `architecture_changed`, right after `num_architectures`: whether the canonical
+operator sequence the chain reported differs from the one carried in (one pass over the
+sequence: an operator with $|\theta| \le 10^{-14}$ is skipped, and one equal to the operator
+kept before it adds its angle to it, the pair vanishing when the sum falls to $|\theta| \le
+10^{-14}$), which is not necessarily a change of energy branch. It is `False` at the first geometry, `True` after a refused
+transfer or a carried state that was not kept, and for a kept start the comparison of the
+returned sequence with the carried one; the frozen-architecture recipe (`transfer_steps=0`)
+reads `False` at every kept geometry. Count its `True` lines over a trajectory to count the
+branch switches ([the VASQA tutorial](../tutorial/vasqa.md)).
+`result.transfer["architecture_changed"]` holds the same fact. An `adapt-vqe` run with
+`transfer=True` has the key in `result.transfer` and writes no such line.
 
 A run with `shots > 0` adds `energy_standard_error_<unit>` right after `optimal_energy`, the
 one line that states it (`result.energy_error`). It is computed in Rust from the device's
@@ -890,7 +1175,7 @@ Written each time `calc.get_excitations(...)` returns, to `txt=` and, with `trac
 to standard output. It is appended where the log ends, one block per request, so a
 script that asks for singlets and triplets leaves two blocks. It carries no `step:` line. It records the request, the solver's work and one row per root
 ([Excited states of molecules](../guide/excited_states.md)). The excerpt shows the
-layout; `<...>` stands for a number the run determines:
+layout; `<...>` stands for a value the run determines:
 
 ```text
 [EXCITED STATES]
@@ -903,12 +1188,13 @@ layout; `<...>` stands for a number the run determines:
     tolerance: 1.0e-05
     iterations: <n>
     operator_applications: <n>
+    irreps: <subgroup> (labels only); not blocked: irrep blocking is off for this request; transitions per irrep: <irrep> <n>, ...
     orbitals: 0-based indices of the reference in ascending energy
     one_center_eV: first-order shift of each root from the one-center Hartree kernel the linearized PAW one-center energy omits
     one_center_xc_eV: the same from its one-center exchange-correlation kernel, at the spherical reference atom
     roots:
-        root            energy_eV        wavelength_nm  oscillator_strength           f_velocity             residual         one_center_eV      one_center_xc_eV transitions
-           1             <number>             <number>             <number>             <number>             <number>              <number>              <number> <i>-><a>(<weight>),...
+        root            energy_eV        wavelength_nm  oscillator_strength           f_velocity             residual         one_center_eV      one_center_xc_eV                irrep transitions
+           1             <number>             <number>             <number>             <number>             <number>              <number>              <number>              <irrep> <i>-><a>(<weight>),...
 ========================================================================
 ```
 
@@ -927,8 +1213,8 @@ key after `orbitals` and a `spin_squared` column between `residual` and `one_cen
     reference_spin_squared: <number>
     ...
     roots:
-        root            energy_eV        wavelength_nm  oscillator_strength           f_velocity             residual         spin_squared         one_center_eV      one_center_xc_eV transitions
-           1             <number>             <number>             <number>             <number>             <number>              <number>              <number>              <number> <transitions>
+        root            energy_eV        wavelength_nm  oscillator_strength           f_velocity             residual         spin_squared         one_center_eV      one_center_xc_eV                irrep transitions
+           1             <number>             <number>             <number>             <number>             <number>              <number>              <number>              <number>              <irrep> <transitions>
 ========================================================================
 ```
 
@@ -957,6 +1243,18 @@ key after `orbitals` and a `spin_squared` column between `residual` and `one_cen
   doublet. They are absent on a closed shell, whose roots are pure singlets or triplets.
   `reference_spin_squared` is written by this block alone and is not repeated in
   `[SCF SUMMARY]`.
+- `irreps` is the one line of the point-group labels, written after `operator_applications`:
+  the Abelian subgroup the orbitals were labeled in, how the solve ran (`labels only; not
+  blocked: irrep blocking is off for this request`: one search over every transition, which
+  is what every request does), and the irreps that hold occupied-to-empty transitions with
+  their counts. The `irrep` column, before `transitions`, is each root's irrep in that
+  subgroup (`A1`, `B2`, ...), or `mixed` for a root with more than 1e-6 of its weight
+  outside one irrep. When there are no labels (an orbital with no irrep signature, symmetry
+  operations that are not a group at the orbital tolerance, a spinor reference) the line
+  reads `unavailable (<reason>)`, and the reason names the cause (for a coarse grid that
+  breaks a mirror it begins `3 of the 7 canonical orbitals have no irrep signature`); the
+  `irrep` column is left out. `parse_output` returns the line as
+  the string `irreps` and each root's label under `irrep`.
 - The energy unit is in the key names (`energy_eV`, `one_center_eV`, `one_center_xc_eV`;
   `Ha` with `atomic_units=True`). `wavelength_nm` is always nm. The `one_center_*` key and
   column appear only on a PAW-LCAO Kohn-Sham state; the key line describes the column, and
@@ -1103,15 +1401,17 @@ owner.
 | The basis that ran, its number of functions, the smallest eigenvalue of its overlap (`s_min`), the storage precision | `[BASIS]` |
 | The diffuse shells that were built, and whether the cell holds them | `[BASIS]` (`diffuse_shells`, `diffuse_box`) |
 | Grid, mapping, particle numbers, orbitals and qubits of the register | `[ELECTRONS]` |
+| The k mesh and the number of points the calculation lists | `[ELECTRONS]` (`k-points`) |
+| The point group or space group, the group the orbital multiplets used, how the k mesh was reduced, the magnetic and double-group lines | `[SYMMETRY]` |
 | What the mean-field reference stops on, and its iterations | `[SCF SETUP]`, `[SCF ITERATIONS]` |
 | Which orbitals were frozen, active or deleted, and a split degenerate group | `[ACTIVE SPACE]` |
 | Optimizer, thresholds, growth budget, pool, device, shots, reference energy, lineage of a resumed run | `[OPTIMIZATION SETUP]` |
-| A search's controls (`max_steps`, moves, temperatures, proposals, seed) and where its chain started | `[OPTIMIZATION SETUP]` |
+| A search's controls (`max_steps`, moves, temperatures and their schedule, the curve of a kept transferred start, proposals, position temperature, seed) and where its chain started | `[OPTIMIZATION SETUP]` |
 | Cost of measuring the pool gradients | `[GRADIENT MEASUREMENT]` |
 | Per-step energy, gradient and circuit cost | `[ITERATIONS]` |
 | Per-proposal energy and decision | `[MARKOV CHAIN]` |
 | Final variational energy, operator and parameter counts, termination reason | `[VARIATIONAL QUANTUM SUMMARY]` |
-| A search's final chain energy, acceptance by move, number of architectures | `[VARIATIONAL QUANTUM SUMMARY]` |
+| A search's final chain energy, acceptance by move, number of architectures, and whether it changed a carried architecture (`architecture_changed`) | `[VARIATIONAL QUANTUM SUMMARY]` |
 | Final mean-field energy (the excited state's with `excited_state=`) and convergence | `[SCF SUMMARY]` |
 | The DFT+U correction (`hubbard_u=`): its energy, and `U`, `J` and `U_eff` per element | `[SCF SUMMARY]` |
 | The state followed by `excited_state=`: its root, how it was picked, excitation energy, ground-state energy, distance to the nearest other root, solver residual | `[SCF SUMMARY]` |

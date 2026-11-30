@@ -7,6 +7,7 @@ use mandacaru_molecular::{
     MolecularIntegrals, ScfOptions,
 };
 use mandacaru_periodic::space_group::report::crystal_symmetry_fields;
+use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_quantum::ModelProblem;
 use mandacaru_quantum::SolveOptions;
 use std::collections::BTreeMap;
@@ -278,18 +279,17 @@ fn crystal_and_molecular_symmetry_reports_cover_magnetic_and_double_groups() {
     ];
     let positions = [[0.0, 0.0, 0.0], [0.25 * a, 0.25 * a, 0.25 * a]];
     let afm_moments = [[0.0, 0.0, 2.0], [0.0, 0.0, -2.0]];
+    let structure = Structure::from_positions(lattice, &positions, &[14, 14]).unwrap();
+    let magnetism = Magnetism::of(true, &afm_moments, &Tolerances::DEFAULT).unwrap();
+    let detection = detect(&ctx, &structure, &magnetism, Tolerances::DEFAULT).unwrap();
     let pairs = crystal_symmetry_fields(
-        &ctx,
-        lattice,
-        &positions,
-        &[14, 14],
-        Some(&afm_moments),
+        &detection,
+        &structure,
         mandacaru_periodic::space_group::report::SymmetryReportFlags {
             magnetic: true,
             spinor: true,
             time_reversal: false,
-            kmesh_reduced: false,
-            kept_operations: None,
+            kmesh: None,
         },
     )
     .unwrap();

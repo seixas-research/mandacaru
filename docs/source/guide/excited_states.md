@@ -30,7 +30,11 @@ the `subspace-*` methods give the many-body levels of a qubit Hamiltonian
 single-excitation responses of a mean-field state, with different fields
 (oscillator strengths, amplitudes, transition dipoles). The two views never convert
 into each other, and `get_excitations` on a calculator with a quantum method raises
-`ValueError`.
+`ValueError`. The point group does not confine those quantum levels: with the active
+space's `symmetry` on, `vqe` (whose `energy_levels()` deflates the problem the run
+built) and the `subspace-*` methods keep the whole operator pool instead of pruning it
+by the point group ([the pool pruning](#active-space-pool-pruning)). (`taper=True` and
+`sector="symmetry"` still keep a subspace run in the reference's $Z_2$ sector.)
 
 ## What is computed
 
@@ -100,6 +104,25 @@ which is solved densely up to 3000 real amplitudes ([spinor references](#excited
 reduction runs in a fixed order, so energies and strengths are bit-identical at
 every thread count.
 
+(excited-states-irreps)=
+### The irrep of a root
+
+Every root of a molecule carries the irrep of its excitation. The canonical orbitals of the
+response operator are labeled in an Abelian subgroup of the molecule's point group (`C2v` for
+water), and the irrep of a transition `i -> a` is the product of the irreps of the two
+orbitals. A root's label is the irrep its amplitudes live in, read from the weight
+(`X^2` in TDA, `X^2 - Y^2` in Casida) of the transitions of each irrep; a root with more than
+`1e-6` of its weight outside one irrep reads `"mixed"` (a degenerate multiplet whose frame the
+solver chose across irreps). The labels are data: no energy, strength or amplitude changes.
+There are no labels, and `irreps` is `None` with the reason in `irrep_blocking`, when an
+orbital has no irrep signature (a degenerate multiplet in an arbitrary frame, or a state that
+broke a mirror: a coarse grid can give `3 of the 7 canonical orbitals have no irrep
+signature`; one unlabeled orbital leaves every root unlabeled), when the molecule's symmetry
+operations are not a group at the orbital tolerance, when the memory budget has no room for
+the orbital representations, and on a spinor reference, whose roots are not blocked by the
+double group (its active-space labels do not reach them); the
+roots are the same whether or not the labels could be read.
+
 ## A first calculation
 
 ```python
@@ -167,6 +190,7 @@ in `max_iterations` raises `RuntimeError` instead of returning unconverged roots
 | `one_center_hartree` | PAW-LCAO Kohn-Sham only, else `None`: the first-order shift of each root from the one-center Hartree kernel, in the energy unit (see below) |
 | `one_center_xc` | PAW-LCAO Kohn-Sham with `lda` or `pbe` only, else `None`: the first-order shift of each root from the one-center exchange-correlation kernel, at the spherical reference atom, in the energy unit (see below) |
 | `spin_squared`, `reference_spin_squared` | Open shell only, else `None`: `<S^2>` of each root and of the reference determinant (see [open shells](#excited-states-open-shell)) |
+| `irreps`, `irrep_blocking` | `irreps` is the irrep of each root's excitation in an Abelian subgroup of the molecule's point group (`"A1"`, `"B2"`, ...), or `"mixed"` for a root that lies in more than one; `None` when the molecule has no labels. `irrep_blocking` is one line: the subgroup, how many transitions each irrep holds and how the solve ran, or why there are no labels (see [the irreps of the roots](#excited-states-irreps)) |
 | `approximation`, `spin`, `kernel`, `functional` | What was solved; `spin` reads `"singlet"` or `"triplet"` on a closed shell, `"unrestricted"` on an open one and `"spinor"` on a spinor reference; `functional` is `None` on a Hartree-Fock state |
 | `orbital_energies`, `occupied`, `virtual` | Tuples with one entry per spin channel (one for a closed shell; alpha, then beta, for an open one; one channel of spinors for a spinor reference): the reference's orbital energies (ascending) and the numbers of occupied and empty orbitals of that channel |
 | `requested`, `added`, `degenerate_tolerance` | The roots asked for, how many the multiplet rule added, and the tolerance (1e-4 Ha) below which roots count as one multiplet |
@@ -679,6 +703,12 @@ subshell is refused by name ([not yet available](#not-yet-available)).
   near-threshold states.
 - **The one-center response is omitted** (above); only its first-order shifts are estimated:
   the Hartree part, and with `lda` and `pbe` the exchange-correlation part.
+- **The irrep labels** are read in an eigenframe of the Abelian subgroup. A degenerate
+  multiplet that the eigensolver leaves in an arbitrary frame either leaves an orbital with no
+  signature (no labels at all) or gives a root that reads `"mixed"`. A spinor reference has no
+  labels on its roots: the double-group labels of its active-space spinors
+  ([the spinor labels](#spinor-active-space-symmetry)) do not block its excited states
+  ([the irreps of the roots](#excited-states-irreps)).
 - **Gauge.** The view carries two oscillator strengths: `oscillator_strengths` in the
   length gauge and `velocity_oscillator_strengths` in the velocity gauge. They agree
   only in a complete basis (and, for the velocity form, only for a local Hamiltonian:
@@ -766,7 +796,10 @@ request, the solver's record and one row per root; on a PAW-LCAO Kohn-Sham state
 `one_center_<unit>` column (the Hartree diagnostic) and, with `lda` or `pbe`, a
 `one_center_xc_<unit>` column next to it; on an open shell it adds the
 reference's `<S^2>` and a `spin_squared` column, and each transition carries its spin,
-as in `3a->5a` (alpha) or `2b->4b` (beta). It does not repeat the ground-state
+as in `3a->5a` (alpha) or `2b->4b` (beta). An `irreps:` line after `operator_applications`
+names the subgroup, the transitions each irrep holds and how the solve ran, or why there are
+no labels, and when there are labels an `irrep` column before `transitions` gives each
+root's irrep ([the irreps of the roots](#excited-states-irreps)). It does not repeat the ground-state
 energy or the orbital energies, which `[SCF SUMMARY]` and `[SCF SETUP]` own
 ([the run log](#run-log-excited-states)).
 

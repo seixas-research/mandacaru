@@ -1,8 +1,11 @@
 //! The quantum problem and the factorized measurement of a molecular [`Model`]. The molecular
 //! layer builds the second-quantized model; the quantum layer turns it into a problem, so the
 //! constructors live here, as an extension trait on `Model`.
-use super::{factorized_measurement::FactorizedMeasurement, QuantumProblem, Space};
-use mandacaru_algebra::{CrystalMomentum, Encoding};
+use super::{
+    factorized_measurement::FactorizedMeasurement, solver::Register, symmetries::PoolPruning,
+    QuantumProblem, Space,
+};
+use mandacaru_algebra::{CrystalMomentum, Encoding, PointGroupKind};
 use mandacaru_math::{storage::Precision, Context, Error, Result};
 use mandacaru_molecular::transform::Model;
 
@@ -30,7 +33,8 @@ pub trait ModelProblem {
     ) -> Result<QuantumProblem>;
     /// The quantum problem of the model as `options` ask for it, in this order: the space and
     /// precision, the pool, the factorized measurement, the crystal momentum (with the model's
-    /// point symmetry), the tapering and the sparse matrix.
+    /// point symmetry), the tapering, the symmetry sector (the basis, built last and counted
+    /// before it is listed: `ProblemOptions::symmetry_sector`) and the sparse matrix.
     fn problem_with(&self, ctx: &Context, options: &ProblemOptions) -> Result<QuantumProblem>;
 }
 
@@ -41,29 +45,33 @@ impl ModelProblem for Model {
     /// ([`FactorizedMeasurement::from_spinor`]); a spin-free one must have real integrals.
     fn factorized_measurement(&self, ctx: &Context) -> Result<FactorizedMeasurement> {
         if self.spinor {
-            let two = self.dense_two("measurement_scheme='double-factorized'")?;
+            let two = self.dense_two(ctx, "measurement_scheme='double-factorized'")?;
             return FactorizedMeasurement::from_spinor(
                 ctx,
                 2 * self.m,
                 self.one.as_slice(),
-                two,
+                &two,
                 self.constant,
             );
         }
         let (one, two) = (
             self.one.as_slice(),
-            self.dense_two("measurement_scheme='double-factorized'")?,
+            self.two_body("measurement_scheme='double-factorized'")?,
         );
-        let scale = one.iter().chain(two).fold(1., |a: f64, c| a.max(c.norm()));
-        if one.iter().chain(two).any(|c| c.im.abs() > 1e-10 * scale) {
+        let scale = one
+            .iter()
+            .fold(1., |a: f64, c| a.max(c.norm()))
+            .max(two.max_norm());
+        let imaginary = one.iter().fold(0f64, |a, c| a.max(c.im.abs()));
+        if imaginary.max(two.max_imaginary()) > 1e-10 * scale {
             return Err(Error::Invalid(
                 "the factorized measurement needs real integrals; this model has an imaginary part"
                     .into(),
             ));
         }
         let h: Vec<f64> = one.iter().map(|c| c.re).collect();
-        let eri: Vec<f64> = two.iter().map(|c| c.re).collect();
-        FactorizedMeasurement::from_integrals(ctx, self.m, &h, &eri, self.constant)
+        let eri = two.real_dense(ctx)?;
+        FactorizedMeasurement::from_integrals(ctx, self.m, &h, eri.as_slice(), self.constant)
     }
     fn problem(
         &self,
@@ -84,8 +92,9 @@ impl ModelProblem for Model {
     ///
     /// For two-component GHF / spinor models (`spinor = true`), occupies `n_e = particles[0] +
     /// particles[1]` lowest spinor orbitals in canonical `[0..n_a, m..m+n_b]` slots, builds the
-    /// total-electron-number sector (or register/Pauli space) with the `"spin-orbit"` pool, and
-    /// applies any double-group [`mandacaru_algebra::CrystalPointSymmetry`].
+    /// total-electron-number sector (or register/Pauli space) with the `"spin-orbit"` pool. The
+    /// double-group [`mandacaru_algebra::CrystalPointSymmetry`] of a spinor model prunes in
+    /// [`ModelProblem::problem_with`].
     fn problem_in(
         &self,
         ctx: &Context,
@@ -102,11 +111,10 @@ impl ModelProblem for Model {
             }
             let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
             let h = self.operator(ctx, mapping)?;
-            let mut prob = QuantumProblem::spinor_in(ctx, encoding, h, space, dense, singles)?;
-            if let Some(sym) = &self.crystal_point_symmetry {
-                prob = prob.with_point_symmetry(sym)?;
-            }
-            return Ok(prob);
+            // The characters of a spinor model, a molecule's or a crystal's, prune in
+            // `problem_with`, which asks the method whether its pool stays whole: pruning them
+            // here would prune the problem of every method, `problem` included.
+            return QuantumProblem::spinor_in(ctx, encoding, h, space, dense, singles);
         }
         let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
         let h = self.operator(ctx, mapping)?;
@@ -123,12 +131,19 @@ impl ModelProblem for Model {
                 "a dense or sparse Hamiltonian matrix needs a state-vector register; a register-free (shot-based) problem builds none".into(),
             ));
         }
+        // A symmetry sector is attached last, once the pool, the crystal momentum and the point
+        // characters are fixed: until then the problem holds Pauli operators only.
+        let space = Space::requested(
+            options.register_free,
+            options.sector,
+            options.symmetry_sector,
+        )?;
         let mut problem = self
             .problem_in(
                 ctx,
                 &options.mapping,
-                Space::of(options.register_free, options.sector),
-                options.dense,
+                space,
+                options.dense && !options.symmetry_sector,
                 options.include_singles,
             )?
             .with_precision(options.precision);
@@ -138,21 +153,79 @@ impl ModelProblem for Model {
         if options.pool != problem.pool_name {
             problem.use_pool(&options.pool, options.include_singles)?;
         }
+        // A molecule's point group prunes the pool in place, with the pool final and before the
+        // factorized measurement, the momentum, the taper and the sector read it. A method that
+        // keeps the whole pool (`options.whole_pool`, with its reason) is left alone.
+        prune_by_point_group(self, &mut problem, options.whole_pool.as_deref())?;
         if options.measurement == Measurement::DoubleFactorized {
             let plan = self.factorized_measurement(ctx)?;
             problem.factorize(plan)?;
         }
-        if let Some(momentum) = &options.bloch_momentum {
-            problem = problem
-                .with_crystal_symmetry(Some(momentum), self.crystal_point_symmetry.as_ref())?;
+        // A spinor crystal's characters are its double group's, labeled like a spinor molecule's:
+        // only a method whose pool the point group prunes uses them, and one that keeps the whole
+        // pool records why. A scalar crystal's characters prune with its momentum, for every
+        // method.
+        let labels = self.crystal_point_symmetry.as_ref();
+        let spinor_crystal =
+            self.spinor && labels.is_some_and(|l| l.kind == PointGroupKind::Crystal);
+        let labels = match (&options.whole_pool, spinor_crystal) {
+            (Some(reason), true) => {
+                problem.pool_pruning = Some(PoolPruning::Skipped(reason.clone()));
+                None
+            }
+            _ => labels,
+        };
+        if options.bloch_momentum.is_some() || (spinor_crystal && labels.is_some()) {
+            problem = problem.with_crystal_symmetry(options.bloch_momentum.as_ref(), labels)?;
         }
         if options.taper {
             problem.taper()?;
+        }
+        if options.symmetry_sector {
+            problem.attach_register(Register::Symmetry, options.dense)?;
         }
         if options.sparse {
             problem.attach_sparse()?;
         }
         Ok(problem)
+    }
+}
+
+/// Prune the pool of `problem` by the point group of a molecular `model` built with the active
+/// space's `symmetry` on (it then carries [`Model::orbital_irreps`]): an excitation whose irrep
+/// product is not totally symmetric has a zero gradient at a determinant, so it is dropped before
+/// the taper. Only orbitals with a signature give characters
+/// ([`mandacaru_molecular::irreps::OrbitalIrreps::point_characters`]): when any active orbital has
+/// none, the irreps are unavailable, or no generator separates the orbitals, nothing is pruned
+/// and the problem records why ([`crate::symmetries::PoolPruning::Skipped`]). A spinor model's
+/// irreps are those of its double group (`mandacaru_molecular::spinor_irreps`): the characters of a
+/// lifted half turn or mirror are `+-i`, and the same routine prunes. A model without irreps
+/// (symmetry off, a crystal) is left to its own routes. With `whole_pool` (the method's reason to
+/// keep the pool whole) the pool stays whole and the record says why.
+fn prune_by_point_group(
+    model: &Model,
+    problem: &mut QuantumProblem,
+    whole_pool: Option<&str>,
+) -> Result<()> {
+    let Some(irreps) = &model.orbital_irreps else {
+        return Ok(());
+    };
+    if let Some(reason) = whole_pool {
+        problem.pool_pruning = Some(PoolPruning::Skipped(reason.to_string()));
+        return Ok(());
+    }
+    // The characters the model carries, or the cause there are none (asked of the irreps again,
+    // which decides it in one place).
+    let characters = match &model.crystal_point_symmetry {
+        Some(characters) => Ok(characters.clone()),
+        None => irreps.point_characters(&model.orbital_indices, model)?,
+    };
+    match characters {
+        Ok(characters) => problem.prune_by_point_group(&characters),
+        Err(reason) => {
+            problem.pool_pruning = Some(PoolPruning::Skipped(reason));
+            Ok(())
+        }
     }
 }
 
@@ -186,6 +259,11 @@ impl Measurement {
 pub struct ProblemOptions {
     pub mapping: String,
     pub sector: bool,
+    /// Restrict the particle-number sector to the labels of the reference determinant (the Z2
+    /// parities of the Hamiltonian, the crystal momentum and the point characters): the
+    /// `sector="symmetry"` option. Needs `sector` and a state-vector register; with `taper` it is
+    /// the image of the same sector on the tapered register.
+    pub symmetry_sector: bool,
     pub dense: bool,
     pub include_singles: bool,
     pub sparse: bool,
@@ -195,4 +273,11 @@ pub struct ProblemOptions {
     pub register_free: bool,
     pub measurement: Measurement,
     pub bloch_momentum: Option<CrystalMomentum>,
+    /// Why the method keeps the operator pool of a molecule or a spinor crystal whole (`None`: the
+    /// point group prunes it): a run that can look for excited states (a pruned pool stays in the
+    /// reference's irrep and would skip a lower state of another) or a learned-proposal one (the
+    /// proposal graph has the pool as nodes). The text goes in the `pool_pruning` record.
+    /// `Capability::whole_pool_reason` in the engine decides it; the pruning of a scalar crystal
+    /// (`bloch_momentum`) does not read it.
+    pub whole_pool: Option<String>,
 }

@@ -81,6 +81,18 @@ class Excitations:
         ``None`` for a closed shell, whose roots are pure singlets or triplets.
     reference_spin_squared : float or None
         ``<S^2>`` of the unrestricted reference determinant.
+    irreps : list of str or None
+        The irrep of each root in an Abelian subgroup of the molecule's point
+        group (``"B2"``, ``"A1"``, ...; the product of the irreps of the two
+        orbitals of an ``i -> a`` excitation), or ``"mixed"`` for a root whose
+        amplitudes lie in more than one irrep (a degenerate multiplet in an
+        arbitrary frame). ``None`` when the orbitals have no irreps: a
+        degenerate multiplet in an arbitrary frame, a molecule that is not
+        symmetric to the tolerance, a spinor reference.
+    irrep_blocking : str
+        One line: the subgroup, how many transitions each irrep holds, and
+        whether the roots were solved one irrep at a time (the same roots, in
+        smaller searches) or why not.
     one_center_hartree : ndarray or None
         On a PAW-LCAO Kohn-Sham state: the first-order shift of each root from
         the one-center Hartree kernel that the linearized one-center energy
@@ -117,9 +129,9 @@ class Excitations:
         self.orbital_energies = tuple(self._energy(e) for e in values["orbital_energies_ha"])
         self.occupied = tuple(values["occupied"])
         self.virtual = tuple(values["virtual"])
-        squared = values["spin_squared"]
-        self.spin_squared = None if squared is None else np.asarray(squared)
+        self.spin_squared = values["spin_squared"]
         self.reference_spin_squared = values["reference_spin_squared"]
+        self.irreps, self.irrep_blocking = values["irreps"], values["irrep_blocking"]
         self.requested = values["requested"]
         self.added = values["added"]
         self.degenerate_tolerance = self._energy(values["degenerate_tolerance_ha"])

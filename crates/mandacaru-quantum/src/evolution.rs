@@ -560,7 +560,7 @@ fn can_tangent(ops: &[&Operator]) -> bool {
         .all(|g| g.single_mask().is_some() && g.terms.len() > 1 && g.rotation_frequency.is_some())
 }
 
-/// Threshold condition under which [`Forward::finish`] and [`importances`] switch from dense
+/// Threshold condition under which [`Forward::finish`] switches from dense
 /// `O(L D)` adjoint unwinding to the sparse `O(L^2 nnz)` tangent-vector formulation.
 fn use_sparse_tangent<A: Amplitude>(
     d: usize,
@@ -1236,7 +1236,3 @@ fn adjoint_sweep<A: Amplitude>(
     }
     Ok(gradient)
 }
-
-mod importance;
-pub(super) use importance::importances_from_row;
-pub use importance::{importances, importances_with_mode, Importances, Work};

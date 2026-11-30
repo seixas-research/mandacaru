@@ -2,6 +2,7 @@
 use super::{
     data::EditKind,
     graph::{BipartiteGraph, Candidates, Matrix},
+    ranker::{standardized, standardized_unclipped},
 };
 use mandacaru_math::{
     autodiff::Id, autodiff::Tape, product, random::Rng, Context, Error, Reservation, Result,
@@ -246,12 +247,38 @@ pub fn scores(
     head(tape, p, (zh, za), rows, features)
 }
 
+/// The scoring head of an applied model: the descriptors are standardized with the apply-time
+/// clip ([`standardized`]).
 pub fn head(
+    tape: &mut Tape,
+    p: &BTreeMap<String, Id>,
+    embeddings: (Id, Id),
+    rows: &Candidates,
+    features: ScoreFeatures<'_>,
+) -> Result<Id> {
+    head_with(tape, p, embeddings, rows, features, standardized)
+}
+
+/// The scoring head of a training forward pass: the same network, with the descriptors
+/// standardized unclipped ([`standardized_unclipped`]), as the ranker's fit does. The clip guards
+/// an applied model against a state it never saw; it is not part of what is trained.
+pub fn training_head(
+    tape: &mut Tape,
+    p: &BTreeMap<String, Id>,
+    embeddings: (Id, Id),
+    rows: &Candidates,
+    features: ScoreFeatures<'_>,
+) -> Result<Id> {
+    head_with(tape, p, embeddings, rows, features, standardized_unclipped)
+}
+
+fn head_with(
     tape: &mut Tape,
     p: &BTreeMap<String, Id>,
     (zh, za): (Id, Id),
     rows: &Candidates,
     features: ScoreFeatures<'_>,
+    standardize: fn(f64, f64, f64) -> f64,
 ) -> Result<Id> {
     let ScoreFeatures {
         mean,
@@ -279,7 +306,7 @@ pub fn head(
     let edit_rows = rows.edit_features(curvatures, positions);
     let descriptors = tape.constant(&Matrix::from_fn(count, 12, |r, c| {
         if c < 9 {
-            (edit_rows[r][c] - mean[c]) / std[c]
+            standardize(edit_rows[r][c], mean[c], std[c])
         } else {
             edit_rows[r][c]
         }

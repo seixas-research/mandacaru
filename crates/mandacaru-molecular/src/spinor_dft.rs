@@ -658,6 +658,7 @@ impl MolecularIntegrals {
         shift: Option<&Matrix>,
         width: Option<f64>,
     ) -> Result<super::scf::MeanField> {
+        options.refuse_symmetrize("spinor Kohn-Sham")?;
         if self.corrections.as_ref().is_some_and(|c| c.dft.is_none()) {
             return Err(invalid(
                 "native molecular PAW Kohn-Sham augmentation is not yet implemented",

@@ -417,15 +417,6 @@ class ASEProperties:
             raise RuntimeError("a cached quantum Hamiltonian has no molecular orbital spectrum")
         return calculation.native_reference.highest_occupied_ev()
 
-    def _molecular_occupations(self, levels):
-        calculation = self._calculation_owner()
-        particles = calculation.native_reference.num_particles
-        if calculation.native_reference.snapshot()["method"] == "ghf":  # a spinor reference: one channel
-            return (sum(particles),), 1.0
-        if levels.shape[0] == 1:
-            return (particles[0],), 2.0
-        return particles, 1.0
-
     def get_number_of_spins(self):
         return self._spectrum()[0].shape[0]
 
@@ -493,21 +484,51 @@ class ASEProperties:
             krylov=krylov, path=path, irreducible=irreducible, root=root,
         )
 
-    def symmetry(self, symprec=1e-5):
+    def symmetry(self):
         """The space group of the structure (:class:`~mandacaru.analysis.kspace.CrystalSymmetry`).
 
+        The group the calculation's setup finds: one detection, with the tolerances it uses (1e-4
+        bohr for positions, 1e-4 Bohr magneton for moments), and the initial moments are read.
         A cell with a non-periodic axis is read as the crystal that repeats along it.
         """
-        return _kspace.symmetry(self._calculation_owner(), symprec)
+        return _kspace.symmetry(self._calculation_owner())
 
-    def irreducible_zone(self, symprec=1e-5):
-        """The ``kpts`` mesh reduced by the crystal's point group and time reversal.
+    def irreducible_zone(self):
+        """The ``kpts`` mesh reduced as the setup reduces it with ``symmetry=True``.
 
         See :class:`~mandacaru.analysis.kspace.IrreducibleZone`: the irreducible points, their
         weights (adding up to 1) and the star of every mesh point. The group is the subgroup of
-        the space group's rotations that map the mesh onto itself.
+        the detected operations that map the mesh onto itself, with time reversal unless the moments
+        are axial vectors. The real-space grid, unknown before a run, filters nothing here.
         """
-        return _kspace.irreducible_zone(self._calculation_owner(), symprec)
+        return _kspace.irreducible_zone(self._calculation_owner())
+
+    def symmetry_constraint(self):
+        """An ASE constraint that keeps the structure in the symmetry group it has now.
+
+        Attach it with ``atoms.set_constraint(calc.symmetry_constraint())`` to the atoms the
+        calculator is attached to: a molecule's point group or a crystal's (magnetic) space group
+        is found once, with the detection tolerances of :meth:`symmetry`, and held. ASE then
+        projects the forces, the optimizer's steps and the dynamics' momenta onto the
+        displacements that keep it, and every call checks that the positions still hold the group.
+
+        The projection is exact on the symmetric displacements and discards the rest of the
+        force: a grid that does not carry the group (a Cartesian grid carries only the
+        operations that permute and flip its axes) leaves a symmetry-breaking part in the raw
+        force, and so does a state that breaks the symmetry; the relaxation then ends at a
+        stationary point of the constrained problem. The constraint's ``discarded_force`` is the
+        largest per-atom norm of the force part the last ``adjust_forces`` removed (eV/Angstrom):
+        near zero when the raw force holds the group, the symmetry-breaking part otherwise.
+        Raises ``NotImplementedError`` for a
+        structure with no symmetry, for a molecule with initial magnetic moments, for positions
+        that left the group, for a change of a crystal's cell and for a repeat into a supercell;
+        ``ValueError`` outside a PAW-LCAO or UPAW-LCAO basis and for a selection of the atoms.
+        """
+        calculation = self._calculation_owner()
+        if calculation._basis_spec is not None:
+            raise ValueError("a symmetry constraint needs a PAW-LCAO or UPAW-LCAO calculation: relaxation uses no other forces")
+        geometry, options = _kspace.detection_arguments(calculation)
+        return _native.SymmetryConstraint(geometry, context=calculation.context, **options)
 
     def band_path(self, path=None):
         """The mesh points of ``kpts`` on a band path (:class:`~mandacaru.analysis.kspace.KPath`).
@@ -582,20 +603,26 @@ class ASEProperties:
             reference=self.get_fermi_level(),
         )
 
-    def dos(self, width=0.1, npoints=2001, energies=None, kpts=None, integration="gaussian"):
+    def dos(self, width=0.1, npoints=2001, energies=None, kpts=None, integration="gaussian", irreducible=False):
         """Density of states ``(energies, values)`` in eV and states per eV per cell.
 
         ``integration="gaussian"`` broadens every level by a Gaussian of standard deviation
         ``width``; ``"tetrahedron"`` uses the linear tetrahedron method on the full
         Gamma-centered mesh ``kpts`` (the calculation's mesh by default) and ignores ``width``.
+        A DFT crystal is diagonalized at every point of the mesh. With ``irreducible=True`` (the
+        tetrahedron method of a crystal only) it is diagonalized at one point of each star of the
+        symmetry operations the calculation kept and the bands are unfolded; the density then
+        differs from the whole mesh's by the round-off of the independent diagonalizations. A
+        spinor or hybrid crystal, or one run with ``symmetry=False``, raises
+        ``NotImplementedError``.
         """
         calculation = self._calculation_owner()
         if integration not in ("gaussian", "tetrahedron"):
             raise ValueError("integration must be 'gaussian' or 'tetrahedron'")
+        if irreducible and integration != "tetrahedron":
+            raise ValueError("irreducible needs integration='tetrahedron'")
         if integration == "tetrahedron":
-            return self._tetrahedron(npoints, energies, kpts)[:2]
-        if not np.isfinite(width) or width <= 0:
-            raise ValueError("DOS width must be positive and finite")
+            return self._tetrahedron(npoints, energies, kpts, irreducible=irreducible)[:2]
         levels, weights = self._spectrum()
         if kpts is not None:
             if not _bloch.is_supercell(calculation):
@@ -607,84 +634,86 @@ class ASEProperties:
             fractional = mesh["full"]
             levels = self._bands_at(fractional)
             weights = None
-        axis = self._energy_axis(levels, npoints, energies, width, 8.0)
-        degeneracy = self._degeneracy(levels)
+        axis = calculation.context.dos_energy_axis(
+            np.ascontiguousarray(levels, dtype=float), int(npoints), float(width), energies)
         values = calculation.context.density_of_states(
             np.ascontiguousarray(levels, dtype=np.float64),
             None if weights is None else np.ascontiguousarray(weights, dtype=np.float64),
             _native.energy_to_hartree(np.ascontiguousarray(axis, dtype=float), "eV"),
             width_ha=_native.energy_to_hartree(float(width), "eV"),
-            degeneracy=degeneracy,
+            spinor=self._spinor(),
         )
         # States per Hartree to states per eV: the same division by the factor.
         return axis, _native.energy_to_hartree(np.ascontiguousarray(values, dtype=float), "eV")
 
-    def _energy_axis(self, levels, npoints, energies, margin, scale=1.0):
-        if energies is not None:
-            return np.asarray(energies, dtype=float)
-        return self._calculation_owner().context.energy_axis(
-            np.ascontiguousarray(levels, dtype=float), int(npoints),
-            float(margin), scale=float(scale))
+    def _spinor(self):
+        """Whether the levels are spinors (a spinor crystal, or a generalized Hartree-Fock reference).
 
-    def _degeneracy(self, levels):
+        How many electrons a level holds is the native rule ``derived::level_degeneracy`` of this
+        flag and the number of spin channels.
+        """
         calculation = self._calculation_owner()
-        degeneracy = 2.0 if levels.shape[0] == 1 else 1.0
-        if calculation.result.periodic is not None and self._periodic_snapshot()["spinor"]:
-            degeneracy = 1.0
-        if calculation.native_reference is not None and calculation.native_reference.snapshot()["method"] == "ghf":
-            degeneracy = 1.0
-        return degeneracy
+        crystal = calculation.result.periodic is not None and self._periodic_snapshot()["spinor"]
+        reference = calculation.native_reference is not None and calculation.native_reference.snapshot()["method"] == "ghf"
+        return bool(crystal or reference)
 
-    def _tetrahedron(self, npoints, energies, kpts, projected=False):
-        """Native linear-tetrahedron DOS on a full Gamma-centered mesh (eV, per eV per cell)."""
+    def _tetrahedron(self, npoints, energies, kpts, projected=False, irreducible=False):
+        """Native linear-tetrahedron DOS on a full Gamma-centered mesh (eV, per eV per cell).
+
+        Returns ``(axis, dos, projection, shells)``. A crystal is diagonalized on the whole mesh,
+        or on the irreducible zone of the operations its setup kept (``shells``: the ``(atom, l)``
+        of each projection column); the bands of an unfolded supercell are diagonalized on the
+        whole mesh and projected on its own orbitals (``shells`` is ``None``).
+        """
         calculation = self._calculation_owner()
         bloch = _bloch.is_supercell(calculation)
+        if bloch and irreducible:
+            raise NotImplementedError("the irreducible zone is not available for the bands of a supercell")
         if not bloch and calculation.result.periodic is None:
             raise ValueError("the tetrahedron method needs a crystal: a molecule has no k mesh")
-        if kpts is None:
-            size = tuple(_bloch.supercell(calculation)["mesh"]) if bloch else tuple(
-                calculation._kpts_spec["size"]
-            )
+        if isinstance(kpts, dict):
+            spec = kpts
         else:
-            spec = kpts if isinstance(kpts, dict) else {"size": kpts, "gamma": True}
-            if not spec.get("gamma", True) and any(n % 2 == 0 for n in spec["size"]):
-                raise ValueError("the tetrahedron method needs a Gamma-centered mesh")
-            size = tuple(spec["size"])
-        fractional = calculation.context.kmesh(list(size), gamma=True, time_reversal=False)["full"]
-        if bloch:
-            levels, weights = _bloch.bands_at(calculation, fractional)
-        else:
-            raw = calculation.result.periodic.bands_at([list(map(float, k)) for k in fractional])
-            levels = np.asarray(raw["eigenvalues"])
-            # (spins, nk, orbital, band) -> (spins, nk, band, orbital)
-            weights = np.swapaxes(np.asarray(raw["projections"]), 2, 3)
+            own = _bloch.supercell(calculation)["mesh"] if bloch else calculation._kpts_spec["size"]
+            spec = {"gamma": True, "size": own if kpts is None else kpts}
+        size, gamma = tuple(spec["size"]), spec.get("gamma", True)
+        if not bloch:
+            raw = calculation.result.periodic.tetrahedron_dos(
+                list(size), gamma=gamma, axis=None if energies is None else np.ascontiguousarray(energies, dtype=float),
+                npoints=int(npoints), projected=projected, irreducible=irreducible)
+            return raw["axis"], raw["dos"], raw.get("projected"), raw.get("groups")
+        # The mesh as requested: the native method refuses one that is not Gamma-centered.
+        fractional = calculation.context.kmesh(list(size), gamma=gamma, time_reversal=False)["full"]
+        levels, weights = _bloch.bands_at(calculation, fractional)
         atoms = calculation.atoms if calculation.atoms is not None else self.atoms
-        axis = self._energy_axis(levels, npoints, energies, 0.5)
         raw = _native.tetrahedron_dos(
             calculation.context,
             list(size),
             np.ascontiguousarray(atoms.cell.array, dtype=float),
             [list(map(float, k)) for k in fractional],
             np.ascontiguousarray(levels, dtype=np.float64),
-            _native.energy_to_hartree(np.ascontiguousarray(axis, dtype=float), "eV"),
+            None if energies is None else np.ascontiguousarray(energies, dtype=float),
+            npoints=int(npoints),
             projections=np.ascontiguousarray(weights, dtype=np.float64) if projected else None,
-            degeneracy=self._degeneracy(levels),
+            spinor=self._spinor(),
         )
-        per_ev = lambda a: _native.energy_to_hartree(np.ascontiguousarray(a, dtype=float), "eV")  # noqa: E731
-        values = per_ev(raw["dos"])
-        projection = per_ev(raw["projected"]) if projected else None
-        return axis, values, projection
+        return raw["axis"], raw["dos"], raw.get("projected"), None
 
-    def pdos(self, width=0.1, npoints=2001, energies=None, integration="gaussian", kpts=None):
+    def pdos(self, width=0.1, npoints=2001, energies=None, integration="gaussian", kpts=None, irreducible=False):
         """Projected density of states ``(energies, {(atom, l): values})`` in eV.
 
         The projections are the Lowdin weights of each band on the atomic orbitals, so the
-        channels add up to :meth:`dos`. ``integration`` is as in :meth:`dos`; a quantum method
-        on a crystal (unfolded supercell bands) takes ``"tetrahedron"`` only.
+        channels add up to :meth:`dos`. ``integration`` and ``irreducible`` are as in
+        :meth:`dos`; a quantum method on a crystal (unfolded supercell bands) takes
+        ``"tetrahedron"`` only. On the tetrahedron routes the weights of bands that are degenerate
+        are shared equally; the Gaussian route keeps them as the eigensolver returns them (the
+        shell sums of a degenerate set are fixed by the symmetry, the split inside it is not).
         """
         calculation = self._calculation_owner()
         if integration not in ("gaussian", "tetrahedron"):
             raise ValueError("integration must be 'gaussian' or 'tetrahedron'")
+        if irreducible and integration != "tetrahedron":
+            raise ValueError("irreducible needs integration='tetrahedron'")
         bloch = _bloch.is_supercell(calculation)
         if bloch:
             labels = _bloch.primitive_shells(calculation)
@@ -693,7 +722,9 @@ class ASEProperties:
         else:
             labels = calculation._orbital_groups
         if integration == "tetrahedron":
-            axis, _, values = self._tetrahedron(npoints, energies, kpts, projected=True)
+            axis, _, values, shells = self._tetrahedron(npoints, energies, kpts, True, irreducible)
+            if shells is not None:
+                return axis, {tuple(shell): values[:, i] for i, shell in enumerate(shells)}
         else:
             if bloch:
                 raise NotImplementedError(

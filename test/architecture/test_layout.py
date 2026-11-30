@@ -30,6 +30,26 @@ def test_rust_dependency_detection_handles_groups_and_ignores_text(source, expec
     assert CHECKS["rust_dependencies"](source) == expected
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("use p::space_group::{detect, Detection, Magnetism, Structure, Tolerances};", []),
+        ("use p::space_group::{detect::{detect, Detection}, Operations};", []),
+        ("use p::space_group::{detect, Detection}; use q::find;", []),
+        ("// use p::space_group::find;\n/* use p::space_group::Cell; */", []),
+        ("use p::space_group::find;", ["p::space_group::find"]),
+        ("use p::space_group::{detect, find as f};", ["p::space_group::find as f"]),
+        ("use p::space_group::{detect, nested::{x, Cell}, Cell};", ["p::space_group::Cell"]),
+        ("use p::{q::r, space_group::{self, find}};", ["p::space_group::find"]),
+        ("use p::space_group::*;", ["p::space_group::*"]),
+        ("use p::{space_group as sg, other};", ["p::space_group as sg"]),
+        ("use p::space_group::{self as sg, detect};", ["p::space_group::self as sg"]),
+    ],
+)
+def test_search_primitive_imports_see_groups_globs_aliases_and_nesting(source, expected):
+    assert [name for _, name in CHECKS["search_primitive_imports"](source)] == expected
+
+
 def test_crate_dependency_detection_includes_target_and_build_dependencies():
     manifest = {
         "dependencies": {"array": {"package": "numpy", "version": "0.30"}},

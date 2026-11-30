@@ -9,7 +9,7 @@ class Capability:
     """What a method can do (the engine's table, ``mandacaru_engine::methods``)."""
 
     quantum: bool; forces: bool; periodic: bool = False; default_pool: str | None = None
-    objective: str = "single"; solver: str = "mean-field"; learned: bool = False
+    objective: str = "single"; solver: str = "mean-field"; learned: bool = False; whole_pool: str | None = None
 
 from . import _native
 

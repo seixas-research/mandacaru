@@ -10,7 +10,7 @@ use mandacaru_molecular::{
     MolecularIntegrals, ScfOptions,
 };
 use mandacaru_quantum::{
-    lagrangian, lagrangian::Ansatz, lagrangian::Residual, properties, properties::SpatialRdms,
+    lagrangian, lagrangian::Ansatz, lagrangian::Residual, properties::SpatialRdms,
     response::match_orbitals, response::orbitals, response::Stationarity, QuantumProblem,
 };
 use nalgebra::DMatrix;
@@ -242,7 +242,16 @@ pub fn contracted_aligned(model: &Model, rdm: &SpatialRdms, alignment: &Alignmen
 /// support, `n^4` numbers).
 pub fn two_body_elements(model: &Model) -> Cow<'_, [C64]> {
     let Some(factorized) = &model.factorized else {
-        return Cow::Borrowed(model.two.as_slice());
+        let n = model.two.n();
+        return Cow::Owned(
+            (0..n * n * n * n)
+                .map(|i| {
+                    model
+                        .two
+                        .get(i / (n * n * n), i / (n * n) % n, i / n % n, i % n)
+                })
+                .collect(),
+        );
     };
     let n = factorized.n;
     let mut two = vec![C64::default(); n * n * n * n];
@@ -285,11 +294,6 @@ pub fn gradient(
             "variational forces difference the energy over a finite step and require float64 orbital samples",
         ));
     }
-    if problem.taper.is_some() {
-        return Err(invalid(
-            "variational forces are not implemented on a Z2-tapered register: its state is read through the untapered density matrices",
-        ));
-    }
     if !step.is_finite()
         || step <= 0.
         || reference.functional.is_some()
@@ -303,7 +307,8 @@ pub fn gradient(
     let basis = problem.register("variational geometry response")?;
     (|| {
         let ctx = &integrals.context;
-        let rdm = properties::spatial_rdms(ctx, &problem.encoding, basis, state)?;
+        // The densities go through the problem, which lifts the state of a tapered register.
+        let rdm = problem.transition_rdms(state, state)?;
         let old = orbitals(reference, model)?;
         let old_labels = degeneracy_labels(reference, model);
         let identity: Vec<_> = (0..model.m).collect();
@@ -326,10 +331,9 @@ pub fn gradient(
         // (a quadratic form; the constant cancels in the difference).
         let shifted = match &residual {
             Some(Residual::Corrected { z, .. }) => {
-                let plus =
-                    properties::spatial_rdms(ctx, &problem.encoding, basis, z.plus.complex128()?)?;
+                let plus = problem.transition_rdms(z.plus.complex128()?, z.plus.complex128()?)?;
                 let minus =
-                    properties::spatial_rdms(ctx, &problem.encoding, basis, z.minus.complex128()?)?;
+                    problem.transition_rdms(z.minus.complex128()?, z.minus.complex128()?)?;
                 let at_reference = (contracted(model, &plus, &identity, &unit)?
                     - contracted(model, &minus, &identity, &unit)?)
                     / (2. * z.scale);
@@ -397,6 +401,7 @@ pub fn gradient(
                         guesses: 1,
                         max_iterations: 500,
                         diis: true,
+                        ..ScfOptions::default()
                     },
                 )?;
                 if !scf.converged {

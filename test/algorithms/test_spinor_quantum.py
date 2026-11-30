@@ -61,7 +61,7 @@ def test_the_default_pool_of_every_quantum_method_is_spin_orbit(spinor_levels):
         assert hartree(calc) == pytest.approx(spinor_levels[0], abs=GROUND)
 
 
-@pytest.mark.parametrize("pool", ["fermionic", "qeb", "ceo", "ceo-ovp"])
+@pytest.mark.parametrize("pool", ["fermionic", "singlet", "qeb", "ceo", "ceo-ovp"])
 def test_a_pool_that_keeps_the_spin_of_an_excitation_is_refused_on_a_spinor(pool):
     with pytest.raises(NotImplementedError, match="spin-orbit"):
         solve("adapt-vqe", pool=pool)
@@ -130,17 +130,25 @@ def test_a_double_factorized_spinor_model_has_the_exact_ground_state_of_the_dens
 def test_a_spinor_model_is_measured_by_its_complex_basis_rotations():
     """``measurement_scheme="double-factorized"`` on a spinor model: complex Hermitian leaves, each
     basis a complex Givens network and a diagonal observable (gated in Rust as an operator
-    identity on any state); a circuit run's energy is the commuting groups' at the same point."""
-    model = solve("ghf").result.hamiltonian
+    identity on any state); a circuit run's energy is the commuting groups' at the same point.
+
+    The model is the HBr spinor model with three Kramers pairs frozen: 2 electrons in 4 spinors (4
+    qubits), every one of its 10 spin-orbit pool terms (the real and the imaginary spin-mixing
+    singles and the double) at a nonzero angle. The circuits run on Qiskit's dense state vector, and
+    the double-factorized run of the full 10-spinor model alone took 248 s (16 bases)."""
+    model = solve("ghf", active_space={"frozen": 3, "orbitals": 2}).result.hamiltonian
+    assert model.spinor and sum(model.num_particles) == 2
 
     def run(parameters=None, **options):
         calc = Mandacaru(method="vqe", native_model=model, execute_circuits=True, atomic_units=True,
                          trace=False, optimizer={"method": "COBYLA", "maxiter": 0}, **options)
         return calc, calc.run(initial_parameters=parameters)
 
-    probe, _ = run()
+    probe, reference = run()
     parameters = 0.08 * np.sin(np.arange(1, len(probe.problem.pool_terms) + 1))
     _, qwc = run(parameters)
+    # The angles carry the state off the reference, so the comparison below is not the trivial one.
+    assert abs(qwc.energy_hartree - reference.energy_hartree) > 1e-3
     factorized, plan = run(parameters, measurement_scheme="double-factorized")
     assert factorized.problem.factorized_measurement["bases"] > 1
     # Qiskit's ObservablesArray drops coefficients below 1e-8 (see test_measurement_scheme.py).

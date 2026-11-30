@@ -1,6 +1,6 @@
 //! Consolidated counting-allocator integration tests.
 //!
-//! All twelve memory-accounting test suites share one `#[global_allocator]` (`Counting`) that
+//! All fourteen memory-accounting test suites share one `#[global_allocator]` (`Counting`) that
 //! forwards every call unchanged to `System` and maintains both process-wide atomic counters (with
 //! an optional scoped hard limit) and thread-local counters. Every test acquires `gate()` so only
 //! one measurement runs at a time.
@@ -232,5 +232,7 @@ mod paw_record_memory;
 mod periodic_bloch_force;
 mod periodic_description_memory;
 mod periodic_load_memory;
+mod periodic_node_map_memory;
 mod periodic_pair_engine_memory;
+mod two_body_memory;
 mod variational_gradient_factor_memory;

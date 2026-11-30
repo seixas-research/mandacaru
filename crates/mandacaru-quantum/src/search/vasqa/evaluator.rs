@@ -1,10 +1,9 @@
 use super::{invalid, SearchOptions};
 use crate::{
-    amplitude::State, evolution, optimizer, search::kernel, search::kernel::Action,
-    search::kernel::Move, search::learning::graph::BipartiteGraph,
-    search::learning::graph::Candidates, search::learning::training,
-    search::learning::training::Model, solver, solver::Execution, subspace, Operator,
-    QuantumProblem, C64,
+    amplitude::State, optimizer, search::kernel, search::kernel::Action, search::kernel::Move,
+    search::learning::graph::BipartiteGraph, search::learning::graph::Candidates,
+    search::learning::training, search::learning::training::Model, solver, solver::Execution,
+    subspace, Operator, QuantumProblem, C64,
 };
 use mandacaru_math::{Buffer, Result};
 use std::{
@@ -14,21 +13,23 @@ use std::{
     sync::Arc,
 };
 
-/// The pool screen of a state and the operator proposal drawn from it. `gradients` is empty when
-/// nothing but the proposal reads them (a uniform chain that records nothing).
+/// The pool screen of a state and the insertion proposal drawn from it: the operator softmax and
+/// the slot weights. `gradients` is empty when nothing but the proposal reads them (a uniform
+/// chain that records nothing).
 #[derive(Clone)]
 pub(super) struct Screen {
     pub(super) gradients: Vec<f64>,
     pub(super) probabilities: Vec<f64>,
+    /// The insertion-slot weights $a_s(L)$, one per slot of the state ([`kernel::position_weights`]
+    /// of the length plus one).
+    pub(super) insertion: Vec<f64>,
     pub(super) curvatures: Option<Vec<f64>>,
 }
 /// The position weights of a state's deletions and replacements.
 #[derive(Clone)]
 pub(super) struct Weights {
-    /// Each operator's importance: the |gradient| it would have if re-inserted at its own position
-    /// (its angle zero, the other angles of this state).
-    pub(super) importances: Vec<f64>,
-    /// The deletion and replacement position weights of [`kernel::removal`].
+    /// The deletion and replacement position weights $r_i(L)$: [`kernel::position_weights`], or the
+    /// softmax of a ready learned model's delete head.
     pub(super) removal: Vec<f64>,
 }
 /// A relaxed state and, once something needs them, its two analyses. The relaxation is what the
@@ -125,8 +126,6 @@ pub(super) struct WorkerDelta {
     pub(super) history: Vec<f64>,
     pub(super) optimizer_steps: usize,
     pub(super) screenings: usize,
-    pub(super) importance_evaluations: usize,
-    pub(super) importance_work: evolution::Work,
     pub(super) gradient_evaluations: usize,
     pub(super) failures: Vec<(usize, String)>,
 }
@@ -146,8 +145,6 @@ pub(super) struct Evaluator<'a> {
     pub(super) history: Vec<f64>,
     pub(super) optimizer_steps: usize,
     pub(super) screenings: usize,
-    pub(super) importance_evaluations: usize,
-    pub(super) importance_work: evolution::Work,
     pub(super) gradient_evaluations: usize,
     pub(super) failures: Vec<(usize, String)>,
 }
@@ -175,8 +172,6 @@ impl<'a> Evaluator<'a> {
             history: vec![],
             optimizer_steps: 0,
             screenings: 0,
-            importance_evaluations: 0,
-            importance_work: evolution::Work::default(),
             gradient_evaluations: 0,
             failures: vec![],
         }
@@ -197,8 +192,6 @@ impl<'a> Evaluator<'a> {
             history: vec![],
             optimizer_steps: 0,
             screenings: 0,
-            importance_evaluations: 0,
-            importance_work: evolution::Work::default(),
             gradient_evaluations: 0,
             failures: vec![],
         }
@@ -211,8 +204,6 @@ impl<'a> Evaluator<'a> {
             history: self.history,
             optimizer_steps: self.optimizer_steps,
             screenings: self.screenings,
-            importance_evaluations: self.importance_evaluations,
-            importance_work: self.importance_work,
             gradient_evaluations: self.gradient_evaluations,
             failures: self.failures,
         }
@@ -228,8 +219,6 @@ impl<'a> Evaluator<'a> {
         self.history.extend(worker.history);
         self.optimizer_steps += worker.optimizer_steps;
         self.screenings += worker.screenings;
-        self.importance_evaluations += worker.importance_evaluations;
-        self.importance_work += worker.importance_work;
         self.gradient_evaluations += worker.gradient_evaluations;
         self.failures.extend(worker.failures);
     }
@@ -614,20 +603,25 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+        let insertion =
+            kernel::position_weights(state.sequence.len() + 1, self.options.position_temperature)?;
         state.screen = Some(Arc::new(Screen {
             gradients,
             probabilities,
+            insertion,
             curvatures,
         }));
         self.store(state, initial_bits);
         Ok(())
     }
-    /// The importances and removal weights of `state` (a no-op once computed).
+    /// The removal weights of `state` (a no-op once computed): the positional weights of its length,
+    /// which measure nothing, or, when a ready learned model has a delete head, that head's softmax
+    /// (a function of the state, which is why a reverse deletion needs them before the test).
     pub(super) fn weigh(
         &mut self,
         state: &mut Evaluated,
         initial_bits: Option<&[u64]>,
-        mut execution: Option<&mut (dyn Execution + '_)>,
+        execution: Option<&mut (dyn Execution + '_)>,
     ) -> Result<()> {
         if state.weights.is_some() {
             return Ok(());
@@ -636,53 +630,10 @@ impl<'a> Evaluator<'a> {
             && state.screen.is_none()
             && !state.sequence.is_empty()
         {
-            self.screen(state, None, initial_bits, execution.as_deref_mut())?;
+            self.screen(state, None, initial_bits, execution)?;
         }
-        let (importances, work, count) = if let Some(exec) = execution {
-            let mut importances = vec![0.; state.sequence.len()];
-            for i in 0..state.sequence.len() {
-                let mut zeroed = state.parameters.clone();
-                zeroed[i] = 0.;
-                let eval = exec.evaluate(self.problem, &state.sequence, &zeroed, true)?;
-                importances[i] = eval.gradient.get(i).copied().unwrap_or(0.).abs();
-            }
-            (
-                importances,
-                evolution::Work::default(),
-                state.sequence.len(),
-            )
-        } else {
-            match &self.ensemble {
-                Some(ens) => {
-                    let mut acc = vec![0.; state.sequence.len()];
-                    let mut total_work = evolution::Work::default();
-                    for (&w, &ref_row) in ens.weights.iter().zip(ens.ref_rows) {
-                        let measured = self.problem.importances_from_row(
-                            &state.sequence,
-                            &state.parameters,
-                            ref_row,
-                            self.options.sparse_kernels,
-                        )?;
-                        for (slot, v) in acc.iter_mut().zip(measured.values) {
-                            *slot += w * v;
-                        }
-                        total_work += measured.work;
-                    }
-                    (acc, total_work, ens.weights.len() * state.sequence.len())
-                }
-                None => {
-                    let measured = self.problem.importances_with_mode(
-                        &state.sequence,
-                        &state.parameters,
-                        self.options.sparse_kernels,
-                    )?;
-                    (measured.values, measured.work, state.sequence.len())
-                }
-            }
-        };
-        self.importance_evaluations += count;
-        self.importance_work += work;
-        let mut removal = kernel::removal(&importances, self.options.proposal_temperature)?;
+        let mut removal =
+            kernel::position_weights(state.sequence.len(), self.options.position_temperature)?;
         if let (Some(model), Some(graph), Some(screen)) =
             (self.learned, &self.graph, state.screen.as_ref())
         {
@@ -709,10 +660,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        state.weights = Some(Arc::new(Weights {
-            importances,
-            removal,
-        }));
+        state.weights = Some(Arc::new(Weights { removal }));
         self.store(state, initial_bits);
         Ok(())
     }

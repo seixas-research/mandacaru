@@ -172,14 +172,18 @@ pub struct SubspaceOptions<'a> {
     pub internal: bool,
 }
 
-fn validate_response_setup<'a>(
+/// The checks every variational force makes, on the problem's own register (the whole register, a
+/// sector, or either of them tapered: the densities are read through
+/// [`QuantumProblem::transition_rdms`], which lifts a tapered state). Returns whether the model
+/// is a supercell and the energy of `state`.
+fn validate_response_setup(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &'a QuantumProblem,
+    problem: &QuantumProblem,
     state: &[C64],
     internal: bool,
-) -> Result<(bool, &'a mandacaru_algebra::Basis, f64)> {
+) -> Result<(bool, f64)> {
     require_analytic_forces(integrals)?;
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
@@ -194,14 +198,10 @@ fn validate_response_setup<'a>(
                 .into(),
         ));
     }
-    if problem.taper.is_some() {
-        return Err(invalid(
-            "variational forces are not implemented on a Z2-tapered register: its state is read through the untapered density matrices",
-        ));
-    }
     // An exactly degenerate orbital group the active space splits, where no deterministic frame
     // fixes it, makes the force depend on the eigensolver's choice (`frame::split_groups`).
     reference.require_unsplit(integrals, model, "an analytic variational force")?;
+    reference.require_lab_frame(model, "an analytic variational force")?;
     if model.m * 2 != problem.encoding.modes || model.particles != problem.encoding.particles {
         return Err(invalid(
             "the variational state, its model and its reference disagree",
@@ -216,7 +216,7 @@ fn validate_response_setup<'a>(
         .hamiltonian
         .apply(&integrals.context, basis, state)?;
     let energy = crate::evolution::inner(state, action.as_slice()).re;
-    Ok((supercell, basis, energy))
+    Ok((supercell, energy))
 }
 
 /// The rows of the Bloch orbitals in the canonical frame (the canonical orbitals they have
@@ -573,6 +573,11 @@ fn finish_analytic_gradient(
             // A k-space spinor model: its densities over the Bloch spinors, rotated back to the
             // reference's spinors (the full space, a unitary turn), on the reference's own model.
             Some(bloch) => {
+                // The canonical model below is the reference's own, so the model's labels
+                // (a turned frame) would not reach the check of the spinor force.
+                model.require_reference_spinors(
+                    "the analytic variational force of a spinor crystal",
+                )?;
                 let (one, two) = spinor_rdms_in_reference(reference, bloch, &h1, &hermitian_two())?;
                 let canonical = reference.model(integrals)?;
                 variational_gradient::relaxed_spinor_densities(
@@ -658,7 +663,7 @@ pub fn gradient(
 ) -> Result<Gradient> {
     integrals.context.run(|| {
         let ctx = &integrals.context;
-        let (supercell, basis, energy) = validate_response_setup(
+        let (supercell, energy) = validate_response_setup(
             integrals,
             reference,
             model,
@@ -712,11 +717,13 @@ pub fn gradient(
         };
         let ket = chi.as_ref().map_or(state, |c| c.as_slice());
         // A spinor model's modes are not spin-blocked: the densities are over its `2m` spinors.
+        // A tapered problem is collinear (a spinor model's pool refuses the taper), so only the
+        // spin-summed densities lift a tapered state.
         let (rdm_modes, rdm_one, rdm_two) = if model.spinor {
             let rdm = properties::spin_orbital_transition_rdms(
                 ctx,
                 &problem.encoding,
-                basis,
+                problem.register("variational geometry response")?,
                 state,
                 ket,
             )?;
@@ -725,8 +732,7 @@ pub fn gradient(
                 .ok_or_else(|| invalid("the spinor transition densities have no two-body part"))?;
             (problem.encoding.modes, rdm.one, two)
         } else {
-            let rdm =
-                properties::spatial_transition_rdms(ctx, &problem.encoding, basis, state, ket)?;
+            let rdm = problem.transition_rdms(state, ket)?;
             (rdm.m, rdm.one, rdm.two)
         };
         drop(chi);
@@ -788,7 +794,7 @@ pub fn subspace_gradient(
     require_collinear_model(model, "the subspace variational force")?;
     integrals.context.run(|| {
         let ctx = &integrals.context;
-        let (supercell, basis, energy) = validate_response_setup(
+        let (supercell, energy) = validate_response_setup(
             integrals,
             reference,
             model,
@@ -823,13 +829,7 @@ pub fn subspace_gradient(
             ),
             (_, ansatz) => (eigenstate, energy, ansatz),
         };
-        let rdm = properties::spatial_transition_rdms(
-            ctx,
-            &problem.encoding,
-            basis,
-            eigenstate,
-            eigenstate,
-        )?;
+        let rdm = problem.transition_rdms(eigenstate, eigenstate)?;
         let m = rdm.m;
         let mut t1 = rdm.one.as_slice().to_vec();
         let mut t2 = rdm.two.as_slice().to_vec();
@@ -870,13 +870,7 @@ pub fn subspace_gradient(
                     for ((o, &p), &m_val) in ket.as_mut_slice().iter_mut().zip(plus).zip(minus) {
                         *o = (p - m_val) * factor;
                     }
-                    let corr = properties::spatial_transition_rdms(
-                        ctx,
-                        &problem.encoding,
-                        basis,
-                        term.state.complex128()?,
-                        ket.as_slice(),
-                    )?;
+                    let corr = problem.transition_rdms(term.state.complex128()?, ket.as_slice())?;
                     for (acc, &val) in t1.iter_mut().zip(corr.one.as_slice()) {
                         *acc += val;
                     }
@@ -994,6 +988,7 @@ pub fn device_gradient(
         }
     }
     reference.require_unsplit(integrals, model, "an analytic variational force")?;
+    reference.require_lab_frame(model, "an analytic variational force")?;
     let m = model.m;
     let (m2, m4) = (m * m, m.pow(4));
     let sized = |d: &MeasuredDensities<'_>| {

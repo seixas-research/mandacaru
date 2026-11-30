@@ -19,7 +19,11 @@ pub fn bessel(l: usize, x: f64) -> [f64; 4] {
     [value, first, second, third]
 }
 pub fn wavevectors(l: usize, radius: f64, count: usize) -> Result<Vec<f64>> {
-    if l > 8 || !radius.is_finite() || radius <= 0. || !(5..=32).contains(&count) {
+    if l > mandacaru_models::atom::MAX_L
+        || !radius.is_finite()
+        || radius <= 0.
+        || !(5..=32).contains(&count)
+    {
         return Err(invalid("invalid PAW Bessel basis"));
     }
     let mut roots = vec![];

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from mandacaru import Mandacaru
+from mandacaru import Mandacaru, _native
 
 
 @pytest.fixture(scope="module")
@@ -47,12 +47,66 @@ def test_the_projected_tetrahedron_density_adds_up_to_the_total(crystal):
     assert np.allclose(sum(pdos.values()), dos, atol=1e-12)
 
 
+def test_the_irreducible_zone_density_follows_the_whole_mesh_and_unmet_requests_raise(crystal):
+    calc = crystal.calc
+    axis = np.linspace(-30.0, 60.0, 2001)
+    request = {"energies": axis, "kpts": (8, 1, 1), "integration": "tetrahedron"}
+    _, whole = calc.dos(**request)
+    _, zone = calc.dos(irreducible=True, **request)
+    # The stars are diagonalized once: the miss is the round-off of independent diagonalizations.
+    assert np.allclose(zone, whole, rtol=0, atol=1e-8 * whole.max())
+    _, pdos_whole = calc.pdos(**request)
+    _, pdos_zone = calc.pdos(irreducible=True, **request)
+    assert sorted(pdos_zone) == sorted(pdos_whole)
+    for shell, values in pdos_whole.items():
+        assert np.allclose(pdos_zone[shell], values, rtol=0, atol=1e-8 * whole.max())
+    with pytest.raises(ValueError, match="irreducible"):
+        calc.dos(irreducible=True)
+    atoms = crystal.copy()
+    atoms.calc = Mandacaru(method="dft", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.3,
+                           kpts={"size": (4, 1, 1), "gamma": True}, symmetry=False, trace=False)
+    atoms.get_potential_energy()
+    with pytest.raises(NotImplementedError, match="symmetry operations"):
+        atoms.calc.dos(irreducible=True, **request)
+
+
 def test_bad_integration_requests_raise(crystal):
     calc = crystal.calc
     with pytest.raises(ValueError, match="integration"):
         calc.dos(integration="simpson")
     with pytest.raises(ValueError, match="Gamma-centered"):
         calc.dos(kpts={"size": (4, 1, 1), "gamma": False}, integration="tetrahedron")
+
+
+@pytest.mark.parametrize("width", [0.0, -0.1, float("nan"), float("inf")])
+def test_the_gaussian_density_refuses_a_width_that_is_not_positive_and_finite(width):
+    # The native broadening is the one place that refuses it (the width rule is shared with the
+    # axis a density is drawn on).
+    with pytest.raises(ValueError, match="DOS width"):
+        _native.Context(threads=1).density_of_states(
+            np.zeros((1, 1, 1)), None, np.linspace(-1.0, 1.0, 5), width_ha=width, spinor=False)
+
+
+@pytest.mark.parametrize("width", [float("nan"), float("inf")])
+def test_the_dos_route_checks_the_width_before_it_builds_the_axis(crystal, width):
+    # With no `energies` the axis is built from the width, so the width is the first thing
+    # checked, whichever route asks.
+    with pytest.raises(ValueError, match="DOS width"):
+        crystal.calc.dos(width=width)
+    with pytest.raises(ValueError, match="DOS width"):
+        crystal.calc.dos(width=width, energies=np.linspace(-1.0, 1.0, 5))
+
+
+def test_the_dos_route_returns_the_axis_it_is_given_and_builds_one_without(crystal):
+    # A valid width with `energies` returns that axis (an ndarray crosses into Rust and back);
+    # without them the axis spans the bands by eight widths on each side, so the density is
+    # nothing at both ends.
+    given = np.linspace(-30.0, 60.0, 11)
+    axis, values = crystal.calc.dos(width=0.2, energies=given)
+    assert np.array_equal(axis, given) and values.shape == given.shape
+    built, density = crystal.calc.dos(width=0.2, npoints=7)
+    assert built.shape == (7,) and np.all(np.diff(built) > 0)
+    assert density[0] < 1e-10 and density[-1] < 1e-10
 
 
 def test_a_polar_molecule_has_its_dipole_moment_and_a_crystal_raises(crystal):

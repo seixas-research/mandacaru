@@ -37,10 +37,7 @@ class CircuitMetrics:
     num_operators: int                # generators (parameters) in the ansatz
     num_1q_gates: int | None = None   # single-qubit (``u``) gates
     total_gates: int | None = None    # all gates in the native gate set
-
-    def __repr__(self) -> str:
-        return (f"CircuitMetrics(cnots={self.cnot_count}, depth={self.depth}, "
-                f"gates={self.total_gates}, n_ops={self.num_operators})")
+    reason: str | None = None         # why no circuit was profiled, when none was
 
 
 def _terms_key(generator: PauliSum, time: float = 1.0) -> tuple[tuple[str, float], ...]:

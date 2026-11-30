@@ -162,7 +162,7 @@ fn readers_of_the_dense_tensor_refuse_it_by_name() {
         .mean_field("rhf", [1, 1], &ScfOptions::default())
         .unwrap();
     let (_, factorized) = models(&integrals, &state, r#"{}"#, 1e-6);
-    assert!(factorized.two.as_slice().is_empty());
+    assert_eq!(factorized.two.stored_bytes(), 0);
     let message = |e: mandacaru_math::Error| {
         let text = e.to_string();
         assert!(text.contains("double-factorized"), "{text}");
@@ -171,7 +171,8 @@ fn readers_of_the_dense_tensor_refuse_it_by_name() {
     message(factorized.fermion_terms().unwrap_err());
     message(factorized.reduce(&ctx, &[], &[0]).err().unwrap());
     message(factorized.factorized_measurement(&ctx).err().unwrap());
-    message(factorized.dense_two("a reader").unwrap_err());
+    message(factorized.two_body("a reader").unwrap_err());
+    message(factorized.dense_two(&ctx, "a reader").err().unwrap());
 }
 
 #[test]

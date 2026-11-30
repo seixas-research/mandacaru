@@ -4,10 +4,12 @@
 pub mod amplitude;
 pub mod crystal;
 pub mod parallel;
+pub mod sector;
 pub mod sparse;
 
 pub use amplitude::{Amplitude, Floors, State};
-pub use crystal::{CrystalMomentum, CrystalPointSymmetry};
+pub use crystal::{CrystalMomentum, CrystalPointSymmetry, PointGroupKind};
+pub use sector::{Label, SectorLabels};
 
 use mandacaru_math::C64;
 use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
@@ -55,6 +57,20 @@ impl Term {
                 },
             )
             .collect()
+    }
+    /// The product `self * other` of two weighted Pauli strings, one string with the phase of
+    /// the pair: the rule [`Operator::compose`] applies to every pair of terms.
+    pub fn times(&self, other: &Term) -> Term {
+        let (x, z) = (self.x ^ other.x, self.z ^ other.z);
+        let exponent = (self.x & self.z).count_ones() as i32
+            + (other.x & other.z).count_ones() as i32
+            - (x & z).count_ones() as i32
+            + 2 * (self.z & other.x).count_ones() as i32;
+        Term {
+            x,
+            z,
+            coefficient: self.coefficient * other.coefficient * phase(exponent),
+        }
     }
     pub fn amplitude(&self, ket: u64) -> C64 {
         self.coefficient
@@ -242,15 +258,7 @@ impl Operator {
         let mut terms = Vec::new();
         for a in &self.terms {
             for b in &other.terms {
-                let (x, z) = (a.x ^ b.x, a.z ^ b.z);
-                let exponent = (a.x & a.z).count_ones() as i32 + (b.x & b.z).count_ones() as i32
-                    - (x & z).count_ones() as i32
-                    + 2 * (a.z & b.x).count_ones() as i32;
-                terms.push(Term {
-                    x,
-                    z,
-                    coefficient: a.coefficient * b.coefficient * phase(exponent),
-                });
+                terms.push(a.times(b));
             }
         }
         Self::from_masks(ctx, self.n, terms)
@@ -277,14 +285,10 @@ impl Operator {
                 if !anticommutes(a, b) {
                     continue;
                 }
-                let (x, z) = (a.x ^ b.x, a.z ^ b.z);
-                let exponent = (a.x & a.z).count_ones() as i32 + (b.x & b.z).count_ones() as i32
-                    - (x & z).count_ones() as i32
-                    + 2 * (a.z & b.x).count_ones() as i32;
+                let paired = a.times(b);
                 terms.push(Term {
-                    x,
-                    z,
-                    coefficient: 2. * a.coefficient * b.coefficient * phase(exponent),
+                    coefficient: 2. * paired.coefficient,
+                    ..paired
                 });
             }
         }
@@ -1353,11 +1357,8 @@ fn rotation_frequency(ctx: &Context, terms: &[Term]) -> Option<f64> {
     }
     let _memory = ctx.reserve(terms.len().pow(3) * 128).ok()?;
     let multiply = |a: &Term, b: &Term| {
-        let (x, z) = (a.x ^ b.x, a.z ^ b.z);
-        let power = (a.x & a.z).count_ones() as i32 + (b.x & b.z).count_ones() as i32
-            - (x & z).count_ones() as i32
-            + 2 * (a.z & b.x).count_ones() as i32;
-        ((x, z), a.coefficient * b.coefficient * phase(power))
+        let paired = a.times(b);
+        ((paired.x, paired.z), paired.coefficient)
     };
     let mut square = BTreeMap::<(u64, u64), C64>::new();
     for a in terms {

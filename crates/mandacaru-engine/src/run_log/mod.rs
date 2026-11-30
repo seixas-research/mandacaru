@@ -139,18 +139,47 @@ pub enum Tapering {
     /// Asked for, and no Z2 symmetry beyond the identity was found.
     NoneFound,
     /// `removed` qubits taken off a `qubits_before`-qubit register in the sector of `signs`;
-    /// `dropped` pool generators did not commute with the symmetries.
+    /// `dropped` pool generators did not commute with the symmetries. The generator search
+    /// ignored the Hamiltonian terms below `cut_ha` (Hartree), and `cut_terms` of them, with
+    /// 1-norm `cut_norm_ha` (the bound on the energy error), broke a generator and were dropped.
     Removed {
         removed: usize,
         qubits_before: usize,
         signs: Vec<i8>,
         dropped: usize,
+        cut_ha: f64,
+        cut_terms: usize,
+        cut_norm_ha: f64,
     },
 }
 
-/// The `Z2 tapering` line. The register width after it is the block's `qubits` line.
-pub fn tapering_text(tapering: &Tapering) -> String {
-    match tapering {
+/// What a Z2 symmetry search ignored and dropped (Hartree): the Hamiltonian terms below `cut_ha`
+/// are not read, and `terms` of them, with 1-norm `norm_ha` (the bound on the energy error), break
+/// a symmetry found and are removed. The `Z2 tapering` line writes it for a tapered run and the
+/// state-vector backend line for an untapered symmetry sector, never both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseCut {
+    pub cut_ha: f64,
+    pub terms: usize,
+    pub norm_ha: f64,
+}
+
+/// The cut as a clause of one line, in `unit` like every other energy of the log.
+fn cut_text(cut: &NoiseCut, unit: &str) -> Result<String> {
+    Ok(format!(
+        "symmetry search ignores Hamiltonian terms below {} {unit}; dropped terms: {} \
+         symmetry-breaking Hamiltonian term(s), 1-norm {} {unit}",
+        exponential(from_hartree(cut.cut_ha, unit)?, 3),
+        cut.terms,
+        exponential(from_hartree(cut.norm_ha, unit)?, 3)
+    ))
+}
+
+/// The `Z2 tapering` line. The register width after it is the block's `qubits` line. The cut and
+/// the dropped norm are Hamiltonian coefficients, energies: they are written in `unit` like every
+/// other energy of the log.
+pub fn tapering_text(tapering: &Tapering, unit: &str) -> Result<String> {
+    Ok(match tapering {
         Tapering::Off => "none".into(),
         Tapering::NoneFound => "none found (no Z2 symmetry beyond the identity)".into(),
         Tapering::Removed {
@@ -158,6 +187,9 @@ pub fn tapering_text(tapering: &Tapering) -> String {
             qubits_before,
             signs,
             dropped,
+            cut_ha,
+            cut_terms,
+            cut_norm_ha,
         } => {
             let signs = signs
                 .iter()
@@ -166,14 +198,23 @@ pub fn tapering_text(tapering: &Tapering) -> String {
                 .join(" ");
             let mut line = format!(
                 "{removed} qubit(s) removed from a {qubits_before}-qubit register, sector signs \
-                 ({signs})"
+                 ({signs}); {}",
+                cut_text(
+                    &NoiseCut {
+                        cut_ha: *cut_ha,
+                        terms: *cut_terms,
+                        norm_ha: *cut_norm_ha,
+                    },
+                    unit
+                )?
             );
             if *dropped > 0 {
-                line += &format!("; {dropped} pool generator(s) dropped as symmetry-changing");
+                line +=
+                    &format!("; dropped generators: {dropped} symmetry-changing pool generator(s)");
             }
             line
         }
-    }
+    })
 }
 
 /// The Cholesky factors of the integrals as their report states them: the tolerance they were
@@ -335,8 +376,9 @@ pub struct Electrons {
 
 /// The `[ELECTRONS]` block of a molecule: the discretization first, then the spin state, the
 /// register of a quantum run, the orbitals and electrons. A classical run writes no mapping,
-/// reference state, Z2 line, Hamiltonian size or register.
-pub fn electrons(e: &Electrons) -> Result<Fields> {
+/// reference state, Z2 line, Hamiltonian size or register. `unit` is the log's energy unit
+/// (`"eV"` or `"Ha"`), the one the Z2 tapering line writes its cut in.
+pub fn electrons(e: &Electrons, unit: &str) -> Result<Fields> {
     let mut fields = Fields::new();
     if let Some(d) = &e.discretization {
         push(
@@ -365,7 +407,11 @@ pub fn electrons(e: &Electrons) -> Result<Fields> {
     );
     if let Some(r) = &e.register {
         push(&mut fields, "reference state", "hartree-fock");
-        push(&mut fields, "Z2 tapering", tapering_text(&r.tapering));
+        push(
+            &mut fields,
+            "Z2 tapering",
+            tapering_text(&r.tapering, unit)?,
+        );
         push(&mut fields, "mapping", mapping_label(&r.mapping));
         push(
             &mut fields,
@@ -450,11 +496,14 @@ pub struct ScfOverrides {
 }
 
 /// The `[SCF SETUP]` block of a molecule: which SCF ran (`functional` for Kohn-Sham, else the
-/// Hartree-Fock `method`) and what it stops on.
+/// Hartree-Fock `method`) and what it stops on. `projection` is the point group the SCF projected
+/// its density onto (`ProjectionGroup::describe` of the state, the one record of it), or `None`
+/// when it did not project.
 pub fn scf_setup(
     functional: Option<&str>,
     method: &str,
     overrides: &ScfOverrides,
+    projection: Option<&str>,
 ) -> Result<Fields> {
     let label = match functional {
         Some(functional) => format!("Kohn-Sham DFT ({functional})"),
@@ -490,6 +539,14 @@ pub fn scf_setup(
         "scf_acceleration",
         if diis { "DIIS" } else { "none" },
     );
+    // Written only when the SCF projected: a default run's block is unchanged.
+    if let Some(group) = projection {
+        push(
+            &mut fields,
+            "scf_symmetrization",
+            format!("density projected at every iteration onto the point group {group}"),
+        );
+    }
     push(
         &mut fields,
         "scf_history",
@@ -711,13 +768,16 @@ pub type Table = (String, Vec<Vec<String>>);
 
 /// The `[ACTIVE SPACE]` block: the selector, the frozen-orbital count and, when the selection
 /// splits exactly degenerate orbital groups (`split`, one description each), the warning that the
-/// energy then depends on the eigensolver; and the table of every source orbital's role.
+/// energy then depends on the eigensolver; the `orbital_irreps` key (`irreps`, the text of the
+/// point-group irreps of the active orbitals) when the selection was made with `symmetry` on; and
+/// the table of every source orbital's role.
 pub fn active_space(
     method: &str,
     frozen: &[usize],
     active: &[usize],
     orbitals: usize,
     split: &[String],
+    irreps: Option<&str>,
 ) -> (Fields, Vec<Table>) {
     let mut fields = Fields::new();
     push(&mut fields, "method", method);
@@ -735,6 +795,9 @@ pub fn active_space(
                 split.join("; ")
             ),
         );
+    }
+    if let Some(text) = irreps {
+        push(&mut fields, "orbital_irreps", text);
     }
     let mut rows = vec![vec!["index".to_string(), "role".to_string()]];
     for i in 0..orbitals {
@@ -879,9 +942,12 @@ pub struct SearchSetup {
     pub move_weights: [f64; 3],
     /// Initial and final.
     pub temperatures_ha: [f64; 2],
+    /// The curve between them: `geometric` or `logarithmic`.
+    pub schedule: String,
     pub length_penalty_ha: f64,
     pub proposal: String,
     pub proposal_temperature: f64,
+    pub position_temperature: f64,
     /// `Some` for a learned search only.
     pub proposal_model: Option<ProposalModel>,
     pub warm_start: bool,
@@ -893,6 +959,9 @@ pub struct SearchSetup {
     pub replica_spacing: f64,
     /// `(transfer_threshold, transfer_steps)` of a run that asked for `transfer=True`.
     pub transfer: Option<(f64, Option<u64>)>,
+    /// The cooling curve of a kept transferred start (`transfer_temperature`): its initial and
+    /// final temperatures and its schedule's name; `None` when the run uses the main curve.
+    pub transfer_annealing: Option<([f64; 2], String)>,
 }
 
 /// The search lines of `[OPTIMIZATION SETUP]`, energies in `unit`. What the transfer did is the
@@ -919,6 +988,7 @@ pub fn search_setup(s: &SearchSetup, unit: &str) -> Result<Fields> {
         format!("temperature_final_{unit}"),
         energy(s.temperatures_ha[1])?,
     );
+    push(&mut fields, "temperature_schedule", s.schedule.clone());
     push(
         &mut fields,
         format!("length_penalty_{unit}"),
@@ -929,6 +999,11 @@ pub fn search_setup(s: &SearchSetup, unit: &str) -> Result<Fields> {
         &mut fields,
         "proposal_temperature",
         g(s.proposal_temperature),
+    );
+    push(
+        &mut fields,
+        "position_temperature",
+        g(s.position_temperature),
     );
     if let Some(model) = &s.proposal_model {
         push(
@@ -965,6 +1040,23 @@ pub fn search_setup(s: &SearchSetup, unit: &str) -> Result<Fields> {
             push(&mut fields, "transfer_steps", steps.to_string());
         }
     }
+    if let Some((temperatures, schedule)) = &s.transfer_annealing {
+        push(
+            &mut fields,
+            format!("transfer_temperature_initial_{unit}"),
+            energy(temperatures[0])?,
+        );
+        push(
+            &mut fields,
+            format!("transfer_temperature_final_{unit}"),
+            energy(temperatures[1])?,
+        );
+        push(
+            &mut fields,
+            "transfer_temperature_schedule",
+            schedule.clone(),
+        );
+    }
     Ok(fields)
 }
 
@@ -973,8 +1065,9 @@ pub fn search_setup(s: &SearchSetup, unit: &str) -> Result<Fields> {
 pub fn backend_text(
     shots: u64,
     sparse: bool,
-    sector: bool,
+    sector: StateSector,
     qubits: usize,
+    unit: &str,
     dimension: impl FnOnce() -> Result<usize>,
 ) -> Result<String> {
     if shots > 0 {
@@ -986,11 +1079,40 @@ pub fn backend_text(
     let register = format!("2^{qubits}");
     let kind = if sparse { "sparse " } else { "" };
     let dimension = dimension()?;
-    Ok(if sector {
-        format!("{kind}particle-number sector, {dimension} states of {register}")
-    } else {
-        format!("{kind}full register, {dimension} amplitudes of {register}")
+    Ok(match sector {
+        StateSector::Number => {
+            format!("{kind}particle-number sector, {dimension} states of {register}")
+        }
+        StateSector::Symmetry { number, cut } => {
+            let mut line = format!(
+                "{kind}symmetry sector, {dimension} states of {register} (the number sector has \
+                 {number})"
+            );
+            if let Some(cut) = cut {
+                line += &format!("; {}", cut_text(&cut, unit)?);
+            }
+            line
+        }
+        StateSector::Register => {
+            format!("{kind}full register, {dimension} amplitudes of {register}")
+        }
     })
+}
+
+/// Which basis a state vector lives in, for [`backend_text`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StateSector {
+    /// The whole `2^n` register.
+    Register,
+    /// The particle-number sector.
+    Number,
+    /// The number sector restricted to the reference's symmetry labels; `number` is the size of
+    /// the number sector it is a part of and `cut` what its own Z2 search ignored (`None` on a
+    /// tapered run, whose `Z2 tapering` line says it).
+    Symmetry {
+        number: usize,
+        cut: Option<NoiseCut>,
+    },
 }
 
 /// How the ansatz grows between the pool lines and the backend lines.
@@ -1013,6 +1135,9 @@ pub enum Growth {
 pub struct OptimizerSetup {
     pub pool: String,
     pub pool_size: usize,
+    /// What the point group did to the pool (`QuantumProblem::pool_pruning`), the one owner of the
+    /// pruned count; `None` writes no line.
+    pub pool_pruning: Option<mandacaru_quantum::symmetries::PoolPruning>,
     pub precision: String,
     /// The optimizer's `tol`, `None` when it has none.
     pub tolerance: Option<f64>,
@@ -1025,6 +1150,24 @@ pub struct OptimizerSetup {
     pub shots: u64,
 }
 
+/// The text of the `pool_point_group` line: how many pool generators the point group dropped and
+/// by which of its generators, or why it dropped none. `pool_size` already counts what is left.
+pub fn pool_pruning_text(pruning: &mandacaru_quantum::symmetries::PoolPruning) -> String {
+    use mandacaru_quantum::symmetries::PoolPruning;
+    match pruning {
+        PoolPruning::Pruned {
+            built,
+            dropped,
+            generators,
+        } => format!(
+            "{dropped} of {built} operators dropped: they change a character of the point-group \
+             generator(s) {}",
+            generators.join(", ")
+        ),
+        PoolPruning::Skipped(reason) => format!("none dropped: {reason}"),
+    }
+}
+
 /// The `[OPTIMIZATION SETUP]` lines of the driver, energies in `unit`.
 pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
     let mut fields = Fields::new();
@@ -1035,6 +1178,9 @@ pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
         mandacaru_quantum::pools::kind(&o.pool)?,
     );
     push(&mut fields, "pool_size", o.pool_size.to_string());
+    if let Some(pruning) = &o.pool_pruning {
+        push(&mut fields, "pool_point_group", pool_pruning_text(pruning));
+    }
     if o.precision == "float32" && !o.circuit_execution {
         if let Some(tolerance) = o.tolerance {
             push(
@@ -1106,6 +1252,10 @@ pub struct SearchSummary {
     pub acceptance: Vec<(String, u64, u64)>,
     pub architectures: u64,
     pub replica_swaps: Option<(u64, u64)>,
+    /// Whether the ansatz this geometry returned differs from the one it was handed (the
+    /// canonical operator sequences compare unequal, or the transfer was refused or not kept);
+    /// `None` for a run without `transfer=True`.
+    pub architecture_changed: Option<bool>,
 }
 
 /// The lines a search adds to the summary. `final_energy` is not the `optimal_energy` when the
@@ -1129,6 +1279,9 @@ pub fn search_summary(s: &SearchSummary, unit: &str) -> Fields {
         "num_architectures",
         s.architectures.to_string(),
     );
+    if let Some(changed) = s.architecture_changed {
+        push(&mut fields, "architecture_changed", boolean(changed));
+    }
     if let Some((taken, tried)) = s.replica_swaps {
         push(&mut fields, "replica_swaps", format!("{taken}/{tried}"));
     }

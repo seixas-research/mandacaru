@@ -371,3 +371,27 @@ pub fn classify_point_group(rotations: &[Matrix3<i32>]) -> Result<PointGroupInfo
         sorted_counts
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::POINT_GROUPS;
+
+    /// The classification is a table lookup, so it is right exactly when the 32 rows are: each
+    /// signature (the inversion `(-1, -3)` and a mirror `(-1, 1)` are separate keys) is sorted as
+    /// the lookup sorts it, sums to its group's order, and no two groups share one.
+    #[test]
+    fn the_32_signatures_are_sorted_distinct_and_sum_to_their_order() {
+        assert_eq!(POINT_GROUPS.len(), 32);
+        for (i, (symbol, _, _, order, signature)) in POINT_GROUPS.iter().enumerate() {
+            let total: usize = signature.iter().map(|(_, count)| count).sum();
+            assert_eq!(total, *order, "{symbol}: the counts sum to the order");
+            assert!(
+                signature.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{symbol}: keys sorted"
+            );
+            for (other, _, _, _, other_signature) in &POINT_GROUPS[..i] {
+                assert_ne!(signature, other_signature, "{symbol} and {other}");
+            }
+        }
+    }
+}

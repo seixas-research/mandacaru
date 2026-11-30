@@ -1,8 +1,8 @@
 //! Transition moments, oscillator strengths, dominant transitions, natural transition orbitals
 //! and the one-center diagnostic of the solved roots.
 use super::{
-    invalid, response::Response, unrestricted::Unrestricted, Channel, Excitations, Request, Solved,
-    Spin, Transition,
+    invalid, response::Response, unrestricted::Unrestricted, Channel, ExcitationSymmetry,
+    Excitations, Request, Solved, Spin, Transition,
 };
 use crate::{
     multipoles::gradient_integrals, multipoles::position_integrals, MeanField, MolecularIntegrals,
@@ -23,6 +23,7 @@ pub(super) fn assemble(
     request: &Request,
     solved: Solved,
     count: usize,
+    symmetry: ExcitationSymmetry,
 ) -> Result<Excitations> {
     let (o, v) = (response.occupied(), response.virtual_orbitals());
     let orbitals = response.orbitals();
@@ -92,6 +93,8 @@ pub(super) fn assemble(
         residuals: solved.residuals[..count].to_vec(),
         iterations: solved.iterations,
         applications: solved.applications,
+        products: solved.products,
+        symmetry,
         spinor: None,
     };
     for root in 0..count {
@@ -283,6 +286,7 @@ pub(super) fn assemble_unrestricted(
     request: &Request,
     solved: Solved,
     count: usize,
+    symmetry: ExcitationSymmetry,
 ) -> Result<Excitations> {
     let blocks = |m: &DMatrix<f64>, spin: usize| {
         let (o, v) = operator.channel(spin);
@@ -366,6 +370,8 @@ pub(super) fn assemble_unrestricted(
         residuals: solved.residuals[..count].to_vec(),
         iterations: solved.iterations,
         applications: solved.applications,
+        products: solved.products,
+        symmetry,
         spinor: None,
     };
     for root in 0..count {

@@ -114,8 +114,19 @@ What the HVA does not do:
 * It needs `method="vqe"` and the default `pool`; `method="subspace-vqe"` with
   `ansatz="hva"` is refused by the constructor.
 * An `ansatz` other than `"uccsd"` and `"hva"`, including a Python ansatz
-  object, is refused. `taper=True` is refused too: the groups are the untapered
-  Hamiltonian's. See [what is not yet available](#not-yet-available).
+  object, is refused. `sector=True` is refused with the HVA, tapered or not: its
+  Trotter stages leave the particle-number sector, so the ansatz runs on the whole
+  register (leave `sector` unset).
+* `taper=True` is not refused: the groups are tapered with the Hamiltonian and the
+  ansatz is built on the whole tapered register. The exact-group energy equals the
+  untapered one in the test (H2, 4 qubits to 1), and so does the Trotter form on that
+  one-qubit case. Elsewhere a Trotter energy may differ, since tapering may reorder
+  the stages of a product formula. See [the `taper` option](#options-reference).
+* `taper=True` with a crystal momentum or a point symmetry is refused by name
+  (`ValueError`). Without tapering the ansatz re-checks every group against those
+  labels, but the determinants of a tapered register are tapered bits, which carry
+  none, so the check would pass every group unchecked. With `taper=False` the check
+  stays.
 
 The checkpoint of an HVA run records its evolution policy. An exact-group
 checkpoint reproduces the state through its `state_vector()` and can initialize

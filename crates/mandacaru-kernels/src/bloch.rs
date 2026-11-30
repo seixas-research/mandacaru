@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const BLOCK: usize = 256;
 /// Point blocks per fixed group of [`bloch_project`]: 16 blocks, 4096 points. A smaller projection
@@ -789,6 +790,128 @@ pub unsafe fn bloch_shell_weighted(
                 continue;
             }
             crate::runtime::spawn(s, move || work(b_start, b_end));
+        }
+    });
+}
+
+/// The image-resolved shell: adds `phi_m(r_j - center - R_r)` (the value, or the Cartesian
+/// derivative along `derivative`) to `out[(r * nm + i) * npts + j]` for every image `r` and
+/// component `i`, with no phase and no sum over images. It is [`bloch_shell`] of one image at a
+/// time with the phase one, for all the images in a single call: the same arithmetic per image
+/// and point, so `out` holds the very bits the separate calls would have added (`out` starts at
+/// zero). One call forms one thread region and hands the point blocks out as the workers finish
+/// one, which a loop of calls over single images (each its own region, over the few blocks of a
+/// chunk of points) cannot do. An image that reaches no point of a block leaves it as it was.
+///
+/// # Safety
+///
+/// The caller upholds the pointer and length contract of this entry point in
+/// `crates/mandacaru-kernels/SAFETY.md`.
+pub unsafe fn bloch_images(
+    x: *const f64,
+    y: *const f64,
+    z: *const f64,
+    npts: i64,
+    center: *const f64,
+    translations: *const f64,
+    n_images: i32,
+    support: f64,
+    breaks: *const f64,
+    coeffs: *const f64,
+    nb: i32,
+    rc: f64,
+    l: i32,
+    derivative: i32,
+    ms: *const i32,
+    nm: i32,
+    out: *mut Complex64,
+) {
+    let support2 = support * support;
+    let npts_usize = npts as usize;
+    let nb_usize = nb as usize;
+    let nm_usize = nm as usize;
+    let n_images_usize = n_images as usize;
+
+    let x_slice = std::slice::from_raw_parts(x, npts_usize);
+    let y_slice = std::slice::from_raw_parts(y, npts_usize);
+    let z_slice = std::slice::from_raw_parts(z, npts_usize);
+    let center_slice = std::slice::from_raw_parts(center, 3);
+    let trans_slice = std::slice::from_raw_parts(translations, 3 * n_images_usize);
+    let breaks_slice = std::slice::from_raw_parts(breaks, nb_usize);
+    let coeffs_slice = std::slice::from_raw_parts(coeffs, (nb_usize - 1) * 4);
+    let ms_slice = std::slice::from_raw_parts(ms, nm_usize);
+
+    let n_blocks = npts_usize.div_ceil(BLOCK);
+    let n_threads = crate::runtime::thread_count().min(n_blocks.max(1));
+    let next_block = AtomicUsize::new(0);
+    let out_ptr = out as usize;
+
+    // Each block is formed whole by one worker and writes only its own points of every image's
+    // rows, so the output does not depend on which worker takes which block.
+    let work = || {
+        let out_raw = out_ptr as *mut Complex64;
+        let mut hits = vec![0usize; n_images_usize.max(1)];
+        let mut inside = [0usize; BLOCK];
+        let mut values = vec![Complex64::default(); nm_usize * BLOCK];
+        loop {
+            let b = next_block.fetch_add(1, Ordering::Relaxed);
+            if b >= n_blocks {
+                break;
+            }
+            let j0 = b * BLOCK;
+            let n = std::cmp::min(j0 + BLOCK, npts_usize) - j0;
+            let n_hits = block_hits(
+                x_slice,
+                y_slice,
+                z_slice,
+                j0,
+                n,
+                center_slice,
+                trans_slice,
+                n_images_usize,
+                support2,
+                &mut hits,
+            );
+            for &image in &hits[..n_hits] {
+                let shift = &trans_slice[3 * image..3 * image + 3];
+                image_values(
+                    x_slice,
+                    y_slice,
+                    z_slice,
+                    j0,
+                    n,
+                    center_slice,
+                    shift,
+                    support2,
+                    derivative,
+                    -1,
+                    l,
+                    ms_slice,
+                    breaks_slice,
+                    coeffs_slice,
+                    rc,
+                    &mut values,
+                    &mut inside,
+                );
+                for i in 0..nm_usize {
+                    let target = unsafe { out_raw.add((image * nm_usize + i) * npts_usize + j0) };
+                    for jj in 0..n {
+                        unsafe {
+                            let curr = *target.add(jj);
+                            *target.add(jj) = curr.add(values[i * BLOCK + jj]);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if n_threads <= 1 {
+        work();
+        return;
+    }
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            crate::runtime::spawn(s, work);
         }
     });
 }

@@ -11,6 +11,8 @@ pub struct ExcitationRoot {
     pub spin_squared: Option<f64>,
     pub one_center_hartree: Option<f64>,
     pub one_center_xc: Option<f64>,
+    /// The irrep of the root in an Abelian subgroup of the point group; `None` without labels.
+    pub irrep: Option<String>,
     pub transitions: String,
 }
 
@@ -27,6 +29,9 @@ pub struct ExcitationsBlock<'a> {
     pub tolerance: f64,
     pub iterations: i64,
     pub applications: i64,
+    /// The subgroup the roots are labeled in, the transitions per irrep, and whether the solve
+    /// ran by irrep or why not (`ExcitationSymmetry::summary`).
+    pub irreps: &'a str,
     pub reference_spin_squared: Option<f64>,
     pub has_spin_squared: bool,
     pub has_one_center_hartree: bool,
@@ -55,8 +60,10 @@ pub fn render_excitations(e: &ExcitationsBlock<'_>) -> Vec<String> {
         format!("tolerance: {}", exponential(e.tolerance, 1)),
         format!("iterations: {}", e.iterations),
         format!("operator_applications: {}", e.applications),
+        format!("irreps: {}", e.irreps),
         "orbitals: 0-based indices of the reference in ascending energy".to_string(),
     ];
+    let has_irreps = e.roots.iter().any(|r| r.irrep.is_some());
     if let Some(s2) = e.reference_spin_squared {
         keys.push(format!("reference_spin_squared: {}", fixed(s2, 6)));
     }
@@ -89,6 +96,9 @@ pub fn render_excitations(e: &ExcitationsBlock<'_>) -> Vec<String> {
     if e.has_one_center_xc {
         heading.push(format!("one_center_xc_{unit}"));
     }
+    if has_irreps {
+        heading.push("irrep".to_string());
+    }
     heading.push("transitions".to_string());
 
     let mut rows = vec![heading
@@ -115,6 +125,9 @@ pub fn render_excitations(e: &ExcitationsBlock<'_>) -> Vec<String> {
         }
         if e.has_one_center_xc {
             cells.push(rjust(&fixed(r.one_center_xc.unwrap_or(0.0), 8), 20));
+        }
+        if has_irreps {
+            cells.push(rjust(r.irrep.as_deref().unwrap_or("-"), 20));
         }
         cells.push(r.transitions.clone());
         rows.push(cells.join(" "));

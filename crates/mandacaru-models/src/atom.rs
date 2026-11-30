@@ -18,6 +18,15 @@ use super::{
 use mandacaru_math::{product, Buffer, Context, Reservation, Result};
 use std::{collections::HashMap, f64::consts::PI};
 
+/// The largest angular momentum a radial state or a basis function may have: the one owner of
+/// this bound, imported from here by every user (no crate re-exports it). The atom's occupied
+/// shells, the confined and NAO-AE radial states, `Basis::from_orbitals`, the Gaussian recipes,
+/// the PAW dataset's channels and shells refuse more, and the symmetry of a linear molecule
+/// samples enough axial rotations to resolve every shell up to it. Not the radial filter's own cap
+/// (`filter::MAX_L`, 6), the Hubbard shells' (`hubbard::MAX_L`, 3) or the PAW record parser's
+/// (`record::json::MAX_L`, 15, a file-format bound), which are different bounds.
+pub const MAX_L: usize = 8;
+
 /// Extra self-consistency rounds a relativistic atom takes with the Numerov shoot.
 pub const POLISH_ROUNDS: usize = 12;
 
@@ -226,7 +235,7 @@ pub fn solve_model(
         || occupations.iter().any(|(nn, l, q)| {
             *nn == 0
                 || *l >= *nn
-                || *l > 8
+                || *l > MAX_L
                 || nn - l > n
                 || !q.is_finite()
                 || *q <= 0.

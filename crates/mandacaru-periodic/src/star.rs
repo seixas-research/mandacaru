@@ -27,6 +27,7 @@
 //! same, so the weight of an image is `w / |star|`, and the weight per whole-mesh point must be the
 //! same for every listed point (a mesh that is not the group's reduction is refused).
 use super::{invalid, screened_augmentation::Augmentation, Crystal};
+use crate::node_map::NodeMap;
 use crate::setup::symmetry::rotation_tables;
 use mandacaru_math::{Buffer, Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -263,8 +264,7 @@ impl Reduction {
         for _ in 0..components {
             out.push(c.context.allocate::<C64>(n)?);
         }
-        for i in 0..n {
-            let at = node[i];
+        node.for_each(|i, at| {
             if components == 2 {
                 let v: [C64; 2] = std::array::from_fn(|s| {
                     (u[s][0] * input[0][i] + u[s][1] * input[1][i]) * phase
@@ -280,7 +280,7 @@ impl Reduction {
                 let v = input[0][i] * phase;
                 out[0].as_mut_slice()[at] = if image.reversed { v.conj() } else { v };
             }
-        }
+        });
         Ok(out)
     }
 
@@ -499,26 +499,9 @@ fn check_node_permutation(c: &Crystal, s: usize, w: &Matrix3<f64>, t: [f64; 3]) 
         }
     }
     let shift: [i64; 3] = std::array::from_fn(|i| (t[i] * shape[i] as f64).round() as i64);
-    let permutation = &c.permutations[s];
-    if permutation.len() as i64 != shape[0] * shape[1] * shape[2] {
-        return Err(wrong("has a node permutation of the wrong size"));
-    }
-    let mut flat = 0;
-    for a in 0..shape[0] {
-        for b in 0..shape[1] {
-            for d in 0..shape[2] {
-                let n = [a, b, d];
-                let image: [i64; 3] = std::array::from_fn(|i| {
-                    ((0..3).map(|j| scale[i][j] * n[j]).sum::<i64>() + shift[i])
-                        .rem_euclid(shape[i])
-                });
-                let want = (image[0] * shape[1] + image[1]) * shape[2] + image[2];
-                if permutation[flat] as i64 != want {
-                    return Err(wrong("does not reproduce its node permutation"));
-                }
-                flat += 1;
-            }
-        }
+    let expected = NodeMap::new(c.grid.index.shape(), scale, shift)?;
+    if c.permutations[s] != expected {
+        return Err(wrong("does not reproduce its node permutation"));
     }
     Ok(())
 }

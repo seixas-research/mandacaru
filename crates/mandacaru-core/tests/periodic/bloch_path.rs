@@ -10,6 +10,7 @@ use mandacaru_math::{linalg::eigen, Context, C64};
 use mandacaru_molecular::{
     periodic::BlochSpectral, spectral::lehmann, spectral::lorentzian, transform::Model,
 };
+use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::{
     kpath::irreducible_zone, kpath::select, kpath::BandPath, kpath::Metric, spectrum,
 };
@@ -154,7 +155,10 @@ fn an_interacting_state_has_the_point_group_and_time_reversal_symmetry_of_its_la
     let model = torus(&ctx, 1., 3.);
     let state = ground(&ctx, &model);
     let cell = Matrix3::from_diagonal(&Vector3::new(2.6, 2.6, 9.));
-    let zone = irreducible_zone(&ctx, &cell, &[[0.; 3]], &[1], [L, L, 1], false, 1e-5).unwrap();
+    let rows = std::array::from_fn(|i| std::array::from_fn(|j| cell[(i, j)]));
+    let structure = Structure::from_rows(rows, &[[0.; 3]], &[1]);
+    let detection = detect(&ctx, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap();
+    let zone = irreducible_zone(&ctx, &detection, [L, L, 1], false).unwrap();
     let full = zone.mesh.full.clone();
     let all = spectral(&ctx, &model, &state, &full);
     let axis: Vec<f64> = (0..600).map(|i| -14. + 0.04 * i as f64).collect();

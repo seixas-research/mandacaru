@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 use mandacaru_math::Context;
 use mandacaru_paw::record::PawDataset;
+use mandacaru_periodic::space_group::{Magnetism, Tolerances};
 use mandacaru_periodic::{
     setup::create_setup, setup::parse_input_json, setup::symmetry::Geometry,
     setup::symmetry::Symmetry, Crystal, Options, PeriodicResult,
@@ -304,11 +305,10 @@ pub fn group_of(cell: &Cell) -> mandacaru_periodic::point_group::PointGroup {
         lattice,
         fractional: &fractional,
         species: &species,
-        labels: &species,
         grid: cell.grid,
-        symprec: 1e-4,
+        tolerances: Tolerances::DEFAULT,
         max_l: 4,
     };
-    let symmetry = Symmetry::new(&geometry).unwrap();
+    let symmetry = Symmetry::new(&context(), &geometry, &Magnetism::None).unwrap();
     symmetry.to_point_group(fractional.len()).unwrap()
 }

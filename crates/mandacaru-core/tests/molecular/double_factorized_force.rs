@@ -330,7 +330,7 @@ fn replay_seam(base: &MolecularIntegrals, reference: &MeanField, spec: &str, tru
     );
     let tensor_gap = oracle::two_body_elements(&zero)
         .iter()
-        .zip(dense.two.as_slice())
+        .zip(oracle::two_body_elements(&dense).iter())
         .map(|(a, b)| (a - b).norm())
         .fold(0f64, f64::max);
     assert!(
@@ -384,6 +384,7 @@ fn replay_seam(base: &MolecularIntegrals, reference: &MeanField, spec: &str, tru
                 guesses: 1,
                 max_iterations: 500,
                 diis: true,
+                ..ScfOptions::default()
             },
         )
         .unwrap();

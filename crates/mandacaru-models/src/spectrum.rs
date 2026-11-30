@@ -1,6 +1,6 @@
 //! Spectral broadening shared by molecular and crystal observables.
 use super::invalid;
-use mandacaru_math::{finite, product, Buffer, Context, Result};
+use mandacaru_math::{derived::check_dos_width, finite, product, Buffer, Context, Result};
 
 pub struct DosInput<'a> {
     pub shape: [usize; 3],
@@ -16,19 +16,18 @@ pub fn gaussian_dos(
     degeneracy: f64,
 ) -> Result<Buffer<f64>> {
     let [spins, points, bands] = input.shape;
+    check_dos_width(width)?;
     if input.shape.contains(&0)
         || input.levels.len() != product(&input.shape)?
         || input.weights.len() != points
         || axis.is_empty()
-        || !width.is_finite()
-        || width <= 0.
         || !degeneracy.is_finite()
         || degeneracy <= 0.
         || input.weights.iter().any(|w| *w < 0.)
         || (input.weights.iter().sum::<f64>() - 1.).abs() > 1e-10
     {
         return Err(invalid(
-            "DOS needs matching spectral arrays, normalized weights and positive width/degeneracy",
+            "DOS needs matching spectral arrays, normalized weights and a positive degeneracy",
         ));
     }
     finite(input.levels, "spectral levels")?;

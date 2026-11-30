@@ -22,7 +22,7 @@ class AnsatzView:
 
     @property
     def circuit_serializable(self):
-        return self.product_form and not self.problem.exact_hva
+        return self.product_form and not self.problem.exact_hva and self.problem.circuit_unavailable is None
 
     def state(self, theta):
         return self.problem.state(
@@ -91,7 +91,7 @@ class SolverView:
         from ..circuits.profiling import CircuitMetrics, profile_ansatz
 
         if not self.ansatz.circuit_serializable:
-            return CircuitMetrics(None, None, self.ansatz.num_parameters)
+            return CircuitMetrics(None, None, self.ansatz.num_parameters, reason=self.problem.circuit_unavailable)
         generators = (
             self.checkpoint.generators
             if self.problem.exact_hva is False and self._checkpoint is not None

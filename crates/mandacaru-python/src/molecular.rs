@@ -8,7 +8,9 @@ use mandacaru_algebra::{Basis, Encoding};
 use mandacaru_core::persistence::ModelDocument;
 use mandacaru_math::{Context, C64};
 use mandacaru_models::spin::SpinRep;
-use mandacaru_molecular::{transform::Model, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_molecular::{
+    transform::Model, MeanField, MolecularIntegrals, ProjectionGroup, ScfOptions,
+};
 use mandacaru_quantum::model::{Measurement, ProblemOptions};
 use mandacaru_quantum::ModelProblem;
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -270,6 +272,7 @@ impl PyMeanField {
         out.set_item("accepted", seed.accepted)?;
         out.set_item("confidence", seed.confidence)?;
         out.set_item("reason", seed.reason)?;
+        out.set_item("incompatible", seed.incompatible)?;
         Ok(out)
     }
 
@@ -913,16 +916,20 @@ impl PyMeanField {
         out.set_item("smearing_width", value.smearing_width)?;
         out.set_item("free_energy", value.total_free_energy(&self.integrals))?;
         out.set_item("aufbau_inversion", value.aufbau_inversion)?;
+        out.set_item(
+            "projection_group",
+            value.projection.as_ref().map(ProjectionGroup::describe),
+        )?;
         if let Some(excited) = &self.excited {
             snapshot_excited(&out, excited)?;
         }
         if include_hamiltonian {
             let model = py.detach(|| value.model(&self.integrals)).map_err(error)?;
             out.set_item("h_mo", array(py, &[n, n], model.one.as_slice().to_vec())?)?;
-            out.set_item(
-                "eri_mo",
-                array(py, &[n, n, n, n], model.two.as_slice().to_vec())?,
-            )?;
+            let two = model
+                .dense_two(&self.integrals.context, "the eri_mo snapshot")
+                .map_err(error)?;
+            out.set_item("eri_mo", array(py, &[n, n, n, n], two.to_vec())?)?;
         }
         out.set_item("has_model", value.has_model())?;
         out.set_item("has_eri", self.integrals.has_eri())?;
@@ -1005,6 +1012,12 @@ impl PyMeanField {
                     "choose a native orbital model or explicit active/frozen indices",
                 ));
             }
+            // The spinors of such a model are turned inside the reference's degenerate clusters:
+            // lifting its reduced density with the reference's columns would be the wrong frame.
+            model
+                .inner()
+                .require_reference_spinors("a density of its state in the reference's orbitals")
+                .map_err(error)?;
             (
                 model.inner().orbital_indices.clone(),
                 model.inner().frozen_indices.clone(),

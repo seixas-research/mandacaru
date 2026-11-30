@@ -121,7 +121,11 @@ fn a_hybrid_with_a_symmetry_table_and_no_operations_is_refused() {
     let mut data = Data::load("lih_hse06");
     assert_eq!(data.crystal.points.len(), 1, "a Gamma-only mesh");
     scope::forces(&data.crystal).expect("the plain hybrid is differentiated");
-    data.crystal.permutations = vec![vec![0]];
+    data.crystal.permutations =
+        vec![
+            mandacaru_periodic::node_map::NodeMap::identity(data.crystal.grid.index.shape())
+                .unwrap(),
+        ];
     let forces_cause = refusal(scope::forces(&data.crystal)).to_string();
     let stress_cause = refusal(scope::stress(&data.crystal)).to_string();
     for message in [&forces_cause, &stress_cause] {

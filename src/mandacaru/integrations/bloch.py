@@ -1,12 +1,14 @@
 """The calculator side of the quantum methods on a crystal: option checks and native views.
 
-``vqe``, ``adapt-vqe``, ``vasqa`` and ``valsqa`` on a structure with a periodic axis solve the
+``vqe``, ``adapt-vqe``, ``vasqa``, ``valsqa``, ``subspace-vasqa`` and ``subspace-valsqa`` (the
+methods marked periodic in ``mandacaru-engine/src/methods.rs``; ``subspace-vqe`` and
+``subspace-adapt-vqe`` are not) on a structure with a periodic axis solve the
 Born-von Karman supercell of a Gamma-centered ``kpts`` mesh (Gamma alone by default), on the
 hydrogen-like or Gaussian basis (``molecular::periodic``) or on PAW-LCAO, built from the crystal
 setup (``molecular::periodic::paw``); the Hamiltonian, the unfolded mean-field bands, the spectral
 function and the tetrahedron density of states are computed in Rust (``molecular::spectral``,
-``periodic::tetrahedron``). This module validates options, hands arrays
-across and wraps the results; it computes nothing.
+``periodic::tetrahedron``). This module validates options, hands arrays across and wraps the
+results; it computes nothing.
 """
 
 from __future__ import annotations
@@ -190,7 +192,7 @@ def bands_at(calculation, fractional):
 
 
 def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, krylov=200,
-                      path=None, irreducible=False, symprec=1e-5, root=0):
+                      path=None, irreducible=False, root=0):
     """The Lehmann spectral function of the correlated supercell state at mesh k-points,
     or along a band path (``path``): the mesh points on it, in path order."""
     from ..analysis.bloch import SpectralFunction
@@ -233,12 +235,12 @@ def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, kryl
             calculation.native_reference, reference.hamiltonian, problem, state,
             [list(map(float, k)) for k in points], eta_ha=eta_ha, axis_ha=axis_ha, krylov=krylov)
     else:
-        lattice, pbc, positions, numbers = kspace.structure(calculation)
+        lattice, pbc, _, _ = kspace.structure(calculation)
         text, explicit = kspace.path_arguments(path)
         raw = _native.bloch_path_spectral_function(
             calculation.native_reference, reference.hamiltonian, problem, state, lattice, list(pbc),
             eta_ha=eta_ha, path=text, path_points=explicit, irreducible=bool(irreducible),
-            positions=positions, numbers=numbers, symprec=float(symprec), axis_ha=axis_ha, krylov=krylov)
+            axis_ha=axis_ha, krylov=krylov)
     kpath = None if path is None else KPath.from_native(raw["kpath"])
     audit = raw.get("audit")
     if kpath is not None and not kpath.complete:

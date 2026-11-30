@@ -279,7 +279,10 @@ A periodic structure (`pbc=True` on the atoms) runs the periodic engine: `lda`,
 `smearing` for metals, and spectral observables (`band_structure()`, `dos()`,
 `pdos()`, `get_fermi_level()` on the calculator; `dos` and `pdos` take
 `integration="tetrahedron"` for the linear tetrahedron method on a full Gamma-centered mesh,
-see [the crystal guide](bloch.md)). Screened hybrid calculations
+which diagonalizes the whole mesh unless `irreducible=True` asks for one point per star of the
+operations the setup kept (a crystal that is neither a hybrid nor a spinor, with `symmetry=True`);
+on the tetrahedron routes the shell weights of degenerate bands are shared equally, and the
+default Gaussian `pdos` keeps them as the eigensolver returns them; see [the crystal guide](bloch.md)). Screened hybrid calculations
 (`xc="hse06"`) evaluate the non-singular reciprocal screened exchange operator across the
 Brillouin zone in Rust (self-consistent crystal SCF, band structures, DOS/PDOS, and
 two-component spinor calculations with spin-orbit coupling). The exact exchange sums over
@@ -288,12 +291,16 @@ the setup reduces a hybrid crystal's mesh by the space-group operations that kee
 they reduce it beyond time reversal. Otherwise a crystal without initial magnetic moments has
 its mesh halved by time reversal alone, with or without spin-orbit coupling: each listed point
 stands for itself and $-k$, whose states the exchange builds from those at $k$ (their complex
-conjugates, or the Kramers partners of a spinor). The mesh of a crystal with initial magnetic
-moments is never halved by time reversal. A spinor crystal with initial magnetic moments (a
+conjugates, or the Kramers partners of a spinor). With `symmetry=False` the mesh of a crystal
+with initial magnetic moments is never halved by time reversal; with `symmetry=True` a collinear
+crystal's mesh is reduced by the operations that keep every atom's moment together with time
+reversal, and a spinor crystal's by its magnetic group (next sentence). A spinor crystal with initial magnetic moments (a
 magnetic, non-time-reversal crystal) runs, with a semilocal functional or a hybrid, on the
 whole mesh or on the mesh reduced by its magnetic group: the space-group operations that keep
 every atom's moment and the anti-unitary ones (an operation times time reversal) that reverse
-it; with `symmetry=False` it keeps the whole mesh. The crystal
+it; with `symmetry=False` it keeps the whole mesh. The `kmesh_symmetry` line of the run log's
+`[SYMMETRY]` block says which of these the setup did, as an outcome and not as the request
+([the run log](#run-log-symmetry)). The crystal
 setup (PAW geometry and dataset assembly) is built in Rust. Forces and stress of crystals are computed via `atoms.get_forces()` and
 `atoms.get_stress()` as analytic Rust gradients of the converged Kohn–Sham state: forces for LDA,
 PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling, and stress

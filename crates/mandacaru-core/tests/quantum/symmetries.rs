@@ -7,14 +7,16 @@
 use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
-use mandacaru_quantum::{optimizer::Method, optimizer::Options, QuantumProblem, SolveOptions};
+use mandacaru_quantum::{
+    optimizer::Method, optimizer::Options, tapering::GeneratorKind, QuantumProblem, SolveOptions,
+};
 
 /// `(hamiltonian, encoding)` of a molecule under `mapping`: H2 at 0.74 Angstrom (2 orbitals),
 /// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen
 /// oxygen 1s, 6 active orbitals, 4 + 4 electrons), each centered on the grid so the point-group
 /// symmetry is exact on it.
 fn molecule_operator(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
-    let centre = 4.2;
+    let center = 4.2;
     let (numbers, positions, electrons, frozen, active): (
         Vec<u8>,
         Vec<[f64; 3]>,
@@ -25,8 +27,8 @@ fn molecule_operator(ctx: &Context, name: &str, mapping: &str) -> (Operator, Enc
         "H2" => (
             vec![1, 1],
             vec![
-                [centre, centre, centre - 0.37],
-                [centre, centre, centre + 0.37],
+                [center, center, center - 0.37],
+                [center, center, center + 0.37],
             ],
             1,
             vec![],
@@ -35,8 +37,8 @@ fn molecule_operator(ctx: &Context, name: &str, mapping: &str) -> (Operator, Enc
         "LiH" => (
             vec![3, 1],
             vec![
-                [centre, centre, centre - 0.7975],
-                [centre, centre, centre + 0.7975],
+                [center, center, center - 0.7975],
+                [center, center, center + 0.7975],
             ],
             2,
             vec![0],
@@ -45,9 +47,9 @@ fn molecule_operator(ctx: &Context, name: &str, mapping: &str) -> (Operator, Enc
         _ => (
             vec![8, 1, 1],
             vec![
-                [centre, centre, centre],
-                [centre - 0.7569, centre, centre + 0.5859],
-                [centre + 0.7569, centre, centre + 0.5859],
+                [center, center, center],
+                [center - 0.7569, center, center + 0.5859],
+                [center + 0.7569, center, center + 0.5859],
             ],
             5,
             vec![0],
@@ -142,6 +144,23 @@ fn a_tapered_problem_reproduces_the_untapered_energy_gradient_and_density_matric
         let (plain, tapered) = pair(&ctx, molecule, mapping, "fermionic");
         let taper = tapered.taper.as_ref().unwrap();
         let name = format!("{molecule} {mapping}");
+        if mapping == "parity_reduced" {
+            // The register fixes both number parities, so none is an operator (its mask is
+            // zero) and `kinds` has no parity to name: every generator reads "spatial", the
+            // folded ones too, and `spatial_count` is the number of generators.
+            assert_eq!(tapered.encoding.number_parities(), [0, 0, 0], "{name}");
+            let kinds = taper.kinds(&tapered.encoding).unwrap();
+            assert_eq!(
+                kinds,
+                vec![GeneratorKind::Spatial; removed],
+                "{name}: kinds"
+            );
+            assert_eq!(
+                taper.spatial_count(&tapered.encoding).unwrap(),
+                removed,
+                "{name}: spatial count"
+            );
+        }
         assert_eq!(taper.anchors.len(), removed, "{name}: the qubits removed");
         assert_eq!(
             tapered.n_qubits(),
@@ -364,12 +383,12 @@ fn the_subspace_references_stay_in_the_symmetry_sector() {
     assert!(two.energies[0] <= two.energies[1]);
 }
 
-/// The hardware rule (no `2^n` object on the path of a wide register) against the whole-register
-/// decision: a tapered problem simulates the whole tapered register, so on fifty qubits it is
-/// refused by the `Context` before anything is allocated, and the untapered problem (a particle
-/// sector of 625 determinants) is untouched.
+/// The hardware rule (no `2^n` object on the path of a wide register): a problem on the particle
+/// sector of fifty qubits (625 determinants) tapers into the image of that sector (SY-3.2), so
+/// the tapered register's `2^48` kets are never built, the state is the sector's size and its
+/// reference energy is the untapered one.
 #[test]
-fn a_fifty_qubit_register_refuses_to_taper_and_builds_no_exponential_object() {
+fn a_fifty_qubit_sector_tapers_into_its_image_and_builds_no_exponential_object() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     let n = 50;
     let string = |hot: &[(usize, char)]| -> String {
@@ -397,21 +416,27 @@ fn a_fifty_qubit_register_refuses_to_taper_and_builds_no_exponential_object() {
     )
     .unwrap();
     assert_eq!(problem.register("test").unwrap().len(), 625);
+    let reference = problem.evaluate(&[], &[], true).unwrap().energy;
     let before = ctx.memory_used();
-    let error = problem.taper().unwrap_err().to_string();
-    println!("tapering 50 qubits: {error}");
-    assert!(
-        problem.taper.is_none()
-            && problem.n_qubits() == n
-            && problem.register("test").unwrap().len() == 625
+    problem.taper().unwrap();
+    let taper = problem.taper.as_ref().expect("the two spin-block parities");
+    let basis = problem.register("test").unwrap();
+    println!(
+        "tapering 50 qubits: {} removed, 625 -> {} determinants on a {}-qubit register",
+        taper.anchors.len(),
+        basis.len(),
+        problem.n_qubits()
     );
+    assert!(basis.len() <= 625 && !basis.is_register());
+    assert_eq!(problem.n_qubits(), n - taper.anchors.len());
     assert!(
         ctx.memory_used() <= before + (8 << 20),
-        "the refusal leaves nothing allocated"
+        "the tapered sector is the sector's size, no 2^(n-k) object"
     );
+    let tapered = problem.evaluate(&[], &[], true).unwrap().energy;
     assert!(
-        problem.evaluate(&[], &[], true).is_ok(),
-        "the untapered problem still runs"
+        (tapered - reference).abs() < 1e-10,
+        "the tapered reference energy {tapered} against {reference}"
     );
 }
 

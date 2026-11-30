@@ -346,6 +346,7 @@ pub fn relaxed_spinor_densities(
                 .into(),
         ));
     }
+    model.require_reference_spinors("the analytic variational force of a spinor model")?;
     // An untruncated double factorization (only roundoff pairs dropped) is the dense Hamiltonian:
     // its state takes the dense route on the reference's own model. A truncated one also needs the
     // derivative of the dropped leaf pairs, which no spinor engine gives.
@@ -398,10 +399,11 @@ pub fn relaxed_spinor_densities(
     let virtuals: Vec<usize> = (0..n).filter(|&j| source(j) >= electrons).collect();
     let is_occupied = |j: usize| source(j) < electrons;
     let eps: Vec<f64> = (0..n).map(|j| reference.energies[0][source(j)]).collect();
+    let g = model.dense_two(&integrals.context, "the analytic spinor variational force")?;
     let tensors = Tensors {
         n,
         h: Matrix::from_row_slice(n, n, model.one.as_slice()),
-        g: model.two.as_slice(),
+        g: &g,
     };
     // The reference's Fock matrix in the model frame: stationary and canonical.
     let mut fock = tensors.h.clone();

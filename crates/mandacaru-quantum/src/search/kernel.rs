@@ -1,11 +1,13 @@
 //! Reversible bounded architecture edits, including duplicate action masses.
 //!
-//! Three moves: insert, delete and replace (no swap). An insertion draws its operator from the
-//! proposal softmax and its position uniformly. A deletion or a replacement draws its POSITION by
-//! importance: operator `i`'s importance is the |gradient| it would have if re-inserted at its own
-//! position into the current sequence (its angle set to zero, the others relaxed), and a less
-//! important operator is more likely to be removed or replaced ([`removal`]). The importances are a
-//! function of the evaluated state, so the reverse move's probability is computed exactly and the
+//! Three moves: insert, delete and replace (no swap). An insertion or a replacement draws its
+//! operator from the proposal softmax. Every move draws its POSITION by positional importance: the
+//! operator at position `i` of a sequence of length `L` has importance `(L - i + 1) / L`, so the
+//! first operator is the most important and the last the least, and a less important position is
+//! more likely to be removed, replaced or inserted at ([`position_weights`]). A deletion or a
+//! replacement reads the removal weights of the source sequence, an insertion its insertion-slot
+//! weights; both are taken explicitly, so a learned proposal can supply them. The weights of the
+//! positional prior depend on the length alone, so the reverse move's probability is exact and the
 //! Metropolis-Hastings test stays exact.
 use mandacaru_math::{product, random::Rng, Context, Error, Reservation, Result};
 fn invalid(message: &str) -> Error {
@@ -105,16 +107,17 @@ pub struct Actions {
 /// # Examples
 ///
 /// ```
-/// use mandacaru_core::{
-///     quantum::search::kernel::{self, Kernel},
-///     Context,
-/// };
+/// use mandacaru_math::Context;
+/// use mandacaru_quantum::search::kernel::{self, Kernel};
 ///
 /// let ctx = Context::new(Some(1), 16 << 20).unwrap();
 /// let kernel = Kernel::new(3, 4, [1.0, 1.0, 1.0]).unwrap();
 /// let probs = kernel::softmax(&[1.0, 0.2, 0.1], 0.1).unwrap();
-/// let rem = kernel::removal(&[0.8, 0.2], 0.1).unwrap();
-/// let log_q = kernel.log_q(&ctx, &[0, 1, 2], &[0, 2], &probs, &rem).unwrap();
+/// let slots = kernel::position_weights(3, 0.5).unwrap();
+/// let rem = kernel::position_weights(2, 0.5).unwrap();
+/// let log_q = kernel
+///     .log_q(&ctx, &[0, 1, 2], &[0, 2], &probs, &slots, &rem)
+///     .unwrap();
 /// assert!(log_q.is_finite());
 /// ```
 pub struct Kernel {
@@ -175,6 +178,17 @@ impl Kernel {
         }
         Ok(())
     }
+    fn check_insertion(&self, length: usize, insertion: &[f64]) -> Result<()> {
+        if insertion.len() != length + 1
+            || insertion.iter().any(|p| !p.is_finite() || *p <= 0.)
+            || (insertion.iter().sum::<f64>() - 1.).abs() > 1e-9
+        {
+            return Err(invalid(
+                "insertion weights must be positive, normalized and one per slot",
+            ));
+        }
+        Ok(())
+    }
     fn check_sequence(&self, source: &[usize]) -> Result<()> {
         if source.len() > self.max_length || source.iter().any(|i| *i >= self.pool) {
             return Err(invalid(
@@ -199,9 +213,11 @@ impl Kernel {
         context: &Context,
         source: &[usize],
         probabilities: &[f64],
+        insertion: &[f64],
         removal: &[f64],
     ) -> Result<Actions> {
         let length = source.len();
+        self.check_insertion(length, insertion)?;
         self.check_removal(length, removal)?;
         self.check_sequence(source)?;
         self.check_probabilities(probabilities)?;
@@ -221,7 +237,7 @@ impl Kernel {
                             position,
                             operator,
                         },
-                        mass(Move::Insert) * p / (length + 1) as f64,
+                        mass(Move::Insert) * p * insertion[position],
                     ));
                 }
             }
@@ -272,10 +288,11 @@ impl Kernel {
         context: &Context,
         source: &[usize],
         probabilities: &[f64],
+        insertion: &[f64],
         removal: &[f64],
         random: &mut Rng,
     ) -> Result<Action> {
-        let actions = self.actions(context, source, probabilities, removal)?;
+        let actions = self.actions(context, source, probabilities, insertion, removal)?;
         let mut draw = random.uniform();
         for (action, p) in &actions.items {
             draw -= p;
@@ -295,10 +312,11 @@ impl Kernel {
         target: &[usize],
         source: &[usize],
         probabilities: &[f64],
+        insertion: &[f64],
         removal: &[f64],
     ) -> Result<f64> {
         Ok(self
-            .actions(context, source, probabilities, removal)?
+            .actions(context, source, probabilities, insertion, removal)?
             .items
             .iter()
             .filter(|(a, _)| a.matches(source, target))
@@ -307,16 +325,18 @@ impl Kernel {
             .ln())
     }
     /// [`Self::log_q`] for the one move kind that connects `source` to `target`, reading only the
-    /// weights of that kind: an insertion reads the operator `probabilities`, a deletion the
-    /// position `removal` weights, a replacement both. A weight the kind does not read may be
-    /// `None`, so a caller need not compute it. The result is bit-equal to [`Self::log_q`]: the
-    /// same mass, the same per-action expression and the same ascending-position sum over the
-    /// actions that match. Sequences that no single edit connects have probability zero.
+    /// weights of that kind: an insertion reads the operator `probabilities` and the `insertion`
+    /// slot weights, a deletion the `removal` weights, a replacement the `probabilities` and the
+    /// `removal` weights. A weight the kind does not read may be `None`, so a caller need not
+    /// compute it. The result is bit-equal to [`Self::log_q`]: the same mass, the same per-action
+    /// expression and the same ascending-position sum over the actions that match. Sequences that
+    /// no single edit connects have probability zero.
     pub fn log_q_matched(
         &self,
         target: &[usize],
         source: &[usize],
         probabilities: Option<&[f64]>,
+        insertion: Option<&[f64]>,
         removal: Option<&[f64]>,
     ) -> Result<f64> {
         let length = source.len();
@@ -330,7 +350,9 @@ impl Kernel {
         let mut terms = Vec::new();
         if target.len() == length + 1 {
             let probabilities = probabilities.ok_or_else(|| missing("operator"))?;
+            let insertion = insertion.ok_or_else(|| missing("insertion"))?;
             self.check_probabilities(probabilities)?;
+            self.check_insertion(length, insertion)?;
             for position in 0..=length {
                 if let Some(&operator) = target.get(position) {
                     let action = Action {
@@ -339,7 +361,7 @@ impl Kernel {
                         operator,
                     };
                     if masses[0] > 0. && operator < self.pool && action.matches(source, target) {
-                        terms.push(masses[0] * probabilities[operator] / (length + 1) as f64);
+                        terms.push(masses[0] * probabilities[operator] * insertion[position]);
                     }
                 }
             }
@@ -386,30 +408,29 @@ impl Kernel {
         Ok(terms.iter().sum::<f64>().ln())
     }
 }
-/// The position weights of a deletion or a replacement:
-/// $w_i \propto \exp\!\big(-(|g_i| / \max_j |g_j|) / \tau\big)$ over the operators' importances
-/// $g_i$ (uniform when every importance is zero), so the least important operator is the most
-/// likely to be removed or replaced.
-pub fn removal(importances: &[f64], temperature: f64) -> Result<Vec<f64>> {
-    if !temperature.is_finite() || temperature <= 0. || importances.iter().any(|g| !g.is_finite()) {
+/// The positional weights of a sequence of `length` operators. Position $i = 1, \dots, L$ has
+/// importance $I_i = (L - i + 1) / L$ (the first operator the most important, the last the least),
+/// and
+/// $r_i(L) = \exp(-I_i / \tau_p) \big/ \sum_j \exp(-I_j / \tau_p)$,
+/// so a less important position is more likely to be removed or replaced. The insertion slots
+/// $s = 1, \dots, L + 1$ of a sequence of length $L$ weigh $a_s(L) = r_s(L + 1)$, which is
+/// `position_weights(L + 1, tau_p)`: one function gives both weight sets. The weights are
+/// computed as $\exp(-(I_i - I_L) / \tau_p)$ over their sum, the same ratios without the
+/// underflow of a small $\tau_p$. An empty sequence has no weights; a weight that underflows to
+/// zero is an error, since the reverse move would lose its support.
+pub fn position_weights(length: usize, position_temperature: f64) -> Result<Vec<f64>> {
+    if !position_temperature.is_finite() || position_temperature <= 0. {
         return Err(invalid(
-            "removal weights need finite importances and a positive temperature",
+            "position weights need a positive finite position temperature",
         ));
     }
-    if importances.is_empty() {
-        return Ok(vec![]);
-    }
-    let scale = importances.iter().map(|g| g.abs()).fold(0., f64::max);
-    if scale == 0. {
-        return Ok(vec![1. / importances.len() as f64; importances.len()]);
-    }
-    let mut weights: Vec<_> = importances
-        .iter()
-        .map(|g| (-(g.abs() / scale) / temperature).exp())
+    let length_f = length as f64;
+    let mut weights: Vec<f64> = (1..=length)
+        .map(|i| (-((length - i) as f64 / length_f) / position_temperature).exp())
         .collect();
     if weights.contains(&0.) {
         return Err(invalid(
-            "proposal temperature loses representable reverse support",
+            "position temperature loses representable reverse support",
         ));
     }
     let total = weights.iter().sum::<f64>();

@@ -4,6 +4,7 @@ mod paw_forces_support;
 mod paw_molecular_support;
 #[path = "../common/paw_supercell_support/mod.rs"]
 mod paw_supercell_support;
+mod point_group_support;
 #[path = "../common/setup_shells_support/mod.rs"]
 mod setup_shells_support;
 #[path = "../common/setup_support/mod.rs"]
@@ -44,7 +45,9 @@ mod molecular_spinor_realtime;
 mod molecular_spinor_response;
 mod molecular_spinor_variational_force;
 mod molecular_stability;
+mod molecular_symmetry;
 mod molecular_terms;
+mod orbital_irreps;
 mod paw_audit;
 mod paw_core_exchange;
 mod paw_forces;
@@ -60,5 +63,11 @@ mod paw_supercell_columns;
 mod paw_supercell_memory;
 mod paw_supercell_tolerance;
 mod periodic_variational_forces;
+mod point_group;
+mod point_group_pruning;
+mod pruned_pool_checkpoint;
+mod scf_symmetrize;
+mod spinor_irreps;
+mod two_body_packing;
 mod variational_forces;
 mod variational_gradient_forms;

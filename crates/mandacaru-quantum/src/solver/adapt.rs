@@ -410,6 +410,15 @@ impl QuantumProblem {
                 }
                 if !indices.is_empty() {
                     if let Some(device) = execution.as_mut() {
+                        if growth == options.max_growth && options.gradient_tolerance.is_none() {
+                            // The growth cap ends the run at this ansatz and the gradient test is
+                            // off, so nothing would read a gradient measured here: a processor
+                            // is not asked for the whole pool's commutators (the step that costs
+                            // more than every energy of the optimization put together). The
+                            // final gradient is unknown, as for a fixed ansatz.
+                            final_gradient = f64::NAN;
+                            break;
+                        }
                         gradients = match device.pool_gradients(self, &indices, &parameters) {
                             Err(Error::Interrupted(m)) => {
                                 stopped = Some(m);

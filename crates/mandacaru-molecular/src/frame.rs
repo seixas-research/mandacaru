@@ -15,6 +15,7 @@
 //! the incoming rotation of the cluster. The helper is pure over the orbitals, labels,
 //! occupation domains and a moment provider; [`lab_moments`] is the provider that integrates
 //! the operators on the molecular grid.
+use super::irreps::OrbitalIrreps;
 use super::{invalid, MeanField, MolecularIntegrals};
 
 /// Two orbitals whose labels (orbital energies, or natural occupations) differ by less than this
@@ -23,7 +24,7 @@ pub const DEGENERACY_TOLERANCE: f64 = 1e-8;
 use mandacaru_math::{linalg::real_eigen, storage::Precision, storage::SampleBlocks};
 use mandacaru_math::{product, Result, C64};
 use mandacaru_models::spin::SpinRep;
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, Matrix3};
 
 /// The operator matrices and orbital functionals of a block of orbitals, in the block's own
 /// basis (the `k` columns handed to the provider).
@@ -76,6 +77,13 @@ impl std::fmt::Display for SplitGroup {
 
 /// Which of two orbitals' functionals counts as nonzero, relative to the norm of the functional.
 const SIGN_THRESHOLD: f64 = 1e-6;
+
+/// The largest amount a point-group generator may move a degenerate cluster out of itself for the
+/// cluster to count as invariant under it ([`MeanField::adapted_orbitals`]): the representation
+/// matrices are exact to roundoff for a molecule symmetric to roundoff, and a molecule symmetric
+/// only to a tolerance (the quadrature error of a grid it is not aligned with, about 1e-5) leaks
+/// by about that much, so the bound sits well above it and well below a real asymmetry.
+const CLUSTER_INVARIANCE: f64 = 1e-4;
 
 /// The clusters of `labels`: inside each occupation domain (a range of orbital indices that
 /// the model keeps apart), the orbitals whose labels all lie within [`DEGENERACY_TOLERANCE`]
@@ -191,7 +199,7 @@ fn resolve(moments: &Moments) -> Result<DMatrix<f64>> {
     Ok(u)
 }
 
-/// Put every cluster of `orbitals` (columns over the orthonormal frame, labelled by `labels`,
+/// Put every cluster of `orbitals` (columns over the orthonormal frame, labeled by `labels`,
 /// kept apart by `domains`) into its deterministic frame and give every other orbital of the
 /// domains its deterministic sign, in place; return the number of clusters changed. `moments`
 /// is asked for operators only when a cluster exists (`operators` true), and once for the
@@ -537,12 +545,28 @@ fn functionals(u: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// The moment provider of a molecule: [`operators`] and [`functionals`] about the nuclear
-/// charge centroid, integrated on the grid of `integrals` over the cluster's functions (the
-/// orthonormal samples times the cluster's coefficients, streamed in point blocks).
+/// The moment provider of a molecule in the lab frame: [`frame_moments`] with the identity axes,
+/// the provider of [`MeanField::fix_frame`] and of the analytic frame response.
 pub fn lab_moments(
     integrals: &MolecularIntegrals,
 ) -> impl FnMut(&DMatrix<f64>, bool) -> Result<Moments> + '_ {
+    frame_moments(integrals, &Matrix3::identity())
+}
+
+/// The moment provider of a molecule: [`operators`] and [`functionals`] of the position about the
+/// nuclear charge centroid expressed in the frame of `axes` (its columns, orthonormal: the
+/// coordinates are `axes^T (r - c)`), integrated on the grid of `integrals` over the cluster's
+/// functions (the orthonormal samples times the cluster's coefficients, streamed in point
+/// blocks). With the identity axes the coordinates are untouched (no arithmetic is applied to
+/// them), so this is bit for bit the lab-frame provider; the axes of a point-group subgroup
+/// ([`super::point_group::AbelianSubgroup::axes`]) make every operator invariant under the
+/// subgroup, so that its eigenvectors inside a degenerate cluster can be signature eigenvectors.
+pub fn frame_moments<'a>(
+    integrals: &'a MolecularIntegrals,
+    axes: &Matrix3<f64>,
+) -> impl FnMut(&DMatrix<f64>, bool) -> Result<Moments> + 'a {
+    let axes = *axes;
+    let rotated = axes != Matrix3::identity();
     let charge: f64 = integrals
         .geometry
         .numbers()
@@ -596,7 +620,11 @@ pub fn lab_moments(
             let psi: DMatrix<f64> = samples * orbitals;
             for i in 0..count {
                 let p = integrals.grid.point(start + i);
-                let u = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                let mut u = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                if rotated {
+                    let v = axes.transpose() * nalgebra::Vector3::from(u);
+                    u = [v[0], v[1], v[2]];
+                }
                 let (o, f) = (
                     if with_operators {
                         operators(u)
@@ -691,6 +719,107 @@ impl MeanField {
             Ok(_) => {}
             Err(mandacaru_math::Error::Unsupported(reason)) => self.frame_error = Some(reason),
             Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+    /// The model orbitals in the frame adapted to the point group of `irreps`, returned and
+    /// never stored: no model, selection or force reads it yet (`fix_frame` is untouched).
+    ///
+    /// Each exactly degenerate cluster ([`Self::frame_labels`], [`clusters`]) is put into the
+    /// frame of [`fix_cluster_gauge`] with the operators of [`frame_moments`] in the axes of the
+    /// subgroup, and with the signature operator of the subgroup's generators tried right after the
+    /// first moment, so that every orbital of a cluster that the subgroup can resolve is an
+    /// eigenvector of the generators (a signature) and the order and signs follow the group
+    /// frame. A frame that already is the group frame (the lab frame of an aligned molecule,
+    /// where the subgroup's axes are the lab axes) is returned unchanged to the accuracy of the
+    /// grid integrals, because the same operators, order and sign functionals decide it.
+    ///
+    /// Raises [`mandacaru_math::Error::Unsupported`], naming the cluster and the subgroup, when a
+    /// frame this does not cover (see [`Self::frame_covered`]) is asked for, when `irreps` is
+    /// unavailable, when a cluster is not invariant under the subgroup, or when orbitals of a
+    /// cluster stay degenerate under every operator tried (a tie the group frame does not break).
+    pub fn adapted_orbitals(
+        &self,
+        integrals: &MolecularIntegrals,
+        irreps: &OrbitalIrreps,
+    ) -> Result<DMatrix<C64>> {
+        let unsupported = |reason: String| mandacaru_math::Error::Unsupported(reason);
+        if let Some(reason) = &irreps.reason {
+            return Err(unsupported(format!(
+                "an adapted frame needs the point-group irreps, which are unavailable: {reason}"
+            )));
+        }
+        if !self.frame_covered(integrals) {
+            return Err(unsupported(
+                "an adapted frame is defined only where the deterministic cluster frame is: a \
+                 collinear determinant of real orbitals on an isolated grid"
+                    .into(),
+            ));
+        }
+        let (labels, domains) = self.frame_labels()?;
+        let mut orbitals = self.model_orbitals.clone();
+        let m = orbitals.ncols();
+        let sampler =
+            super::symmetry::ao_representations(integrals, self, &DMatrix::<C64>::identity(m, m))?;
+        // The generators in the basis of the model orbitals, and the axes weights that make the
+        // signature operator tell every sign pattern apart.
+        let generators: Vec<DMatrix<C64>> = irreps
+            .generator_operations
+            .iter()
+            .map(|operation| sampler.representation(&irreps.center, operation))
+            .collect();
+        drop(sampler);
+        let basis = self.model_orbitals.clone();
+        let mut base = frame_moments(integrals, &irreps.axes);
+        let mut provider = |block: &DMatrix<f64>, with_operators: bool| -> Result<Moments> {
+            let mut moments = base(block, with_operators)?;
+            if with_operators {
+                // Square roots of primes: two sign patterns of three generators never share a sum.
+                let weights = [2f64.sqrt(), 3f64.sqrt(), 5f64.sqrt()];
+                let k = block.ncols();
+                let w = basis.adjoint() * block.map(|v| C64::new(v, 0.));
+                let mut signature = DMatrix::<f64>::zeros(k, k);
+                for (j, u) in generators.iter().enumerate() {
+                    let u_block = w.adjoint() * u * &w;
+                    let leak = (u * &w - &w * &u_block)
+                        .iter()
+                        .map(|v| v.norm())
+                        .fold(0., f64::max);
+                    if leak > CLUSTER_INVARIANCE {
+                        return Err(mandacaru_math::Error::Unsupported(format!(
+                            "a degenerate cluster of {k} orbitals is not invariant under the \
+                             generator {} of the subgroup {} of {} (it leaks {leak:.1e}): the \
+                             molecule is symmetric only to a tolerance, and no adapted frame is \
+                             built",
+                            irreps.generators[j], irreps.subgroup, irreps.group
+                        )));
+                    }
+                    let real = u_block.map(|v| v.re);
+                    signature += (&real + real.transpose()) * (0.5 * weights[j % weights.len()]);
+                }
+                moments.operators.insert(1, signature);
+            }
+            Ok(moments)
+        };
+        match fix_cluster_gauge(&mut orbitals, &labels, &domains, &mut provider) {
+            Ok(_) => Ok(orbitals),
+            Err(mandacaru_math::Error::Unsupported(reason)) => Err(unsupported(format!(
+                "{reason}; the operators were taken in the axes of the subgroup {} of {}",
+                irreps.subgroup, irreps.group
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+    /// Refuse `what` (a force) on a model whose orbitals are in the point-group frame
+    /// ([`super::transform::Model::frame_adapted`]): the analytic frame response
+    /// ([`frame_response`]) differentiates the lab-frame operators only, so the force of the
+    /// adapted frame would miss its own frame term.
+    pub fn require_lab_frame(&self, model: &super::transform::Model, what: &str) -> Result<()> {
+        if model.frame_adapted {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "{what} is refused: the model's orbitals are in the point-group frame, and the \
+                 analytic frame response differentiates the lab-frame operators only"
+            )));
         }
         Ok(())
     }

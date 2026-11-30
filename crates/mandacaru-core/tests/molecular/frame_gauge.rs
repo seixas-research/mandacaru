@@ -454,9 +454,14 @@ fn the_unrestricted_empty_block_has_a_deterministic_frame() {
 /// on the all-electron (HAO) basis: its `+-k` states are exactly degenerate pairs, and a
 /// periodic grid has no deterministic frame for them.
 fn lih_supercell(ctx: &Context) -> MolecularIntegrals {
+    lih_supercell_with_hydrogen_at(ctx, 1.45)
+}
+
+/// [`lih_supercell`] with the hydrogen at `x` Angstrom along the chain.
+fn lih_supercell_with_hydrogen_at(ctx: &Context, x: f64) -> MolecularIntegrals {
     let primitive = mandacaru_math::Geometry::new(
         vec![3, 1],
-        vec![[0.; 3], [1.45, 0.05, 0.]],
+        vec![[0.; 3], [x, 0.05, 0.]],
         [[3.2, 0., 0.], [0., 6., 0.], [0., 0., 6.]],
         [true, false, false],
         mandacaru_math::LengthUnit::Angstrom,
@@ -472,6 +477,51 @@ fn lih_supercell(ctx: &Context) -> MolecularIntegrals {
         mandacaru_math::storage::Precision::Float64,
     )
     .unwrap()
+}
+
+/// The supercell's representations come from the one detection: the operations they are built
+/// from are the detection's (`found`), and a perturbation of 3e-5 bohr, inside the position
+/// tolerance (1e-4 bohr), leaves their number unchanged.
+#[test]
+fn the_supercell_finds_its_operations_from_the_one_detection() {
+    use mandacaru_molecular::periodic::symmetry::{periodic_representations, supercell_detection};
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let base = lih_supercell(&ctx);
+    let detection = supercell_detection(&base).unwrap();
+    let m = base.m();
+    let reps =
+        periodic_representations(&base, &detection, &DMatrix::<C64>::identity(m, m)).unwrap();
+    assert_eq!(reps.found, detection.operations.len());
+    assert!(reps.kept >= 1 && reps.kept <= reps.found, "{}", reps.kept);
+    // Hydrogen moved 3e-5 bohr along the chain.
+    let moved = lih_supercell_with_hydrogen_at(&ctx, 1.45 + 3e-5 * 0.529177210903);
+    let again = supercell_detection(&moved).unwrap();
+    assert_eq!(again.operations.len(), detection.operations.len());
+}
+
+/// A supercell whose structure the search refuses (every atom on one point: closer than the
+/// tolerance) raises, naming the supercell and the search's reason. It does not run on the
+/// identity with nothing recorded, which would hide a defective geometry behind "no symmetry".
+#[test]
+fn a_supercell_the_detection_refuses_raises_instead_of_running_without_symmetry() {
+    use mandacaru_molecular::periodic::symmetry::supercell_detection;
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let mut base = lih_supercell(&ctx);
+    let geometry = &base.geometry;
+    let overlapping = vec![geometry.positions()[0]; geometry.positions().len()];
+    base.geometry = mandacaru_math::Geometry::new(
+        geometry.numbers().to_vec(),
+        overlapping,
+        *geometry.cell(),
+        geometry.pbc(),
+        mandacaru_math::LengthUnit::Bohr,
+    )
+    .unwrap();
+    let error = supercell_detection(&base).map(|_| ()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the supercell's symmetry detection failed: too close distance between atoms"
+    );
 }
 
 #[test]

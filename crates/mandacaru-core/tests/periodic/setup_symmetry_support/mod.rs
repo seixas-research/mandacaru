@@ -2,10 +2,10 @@
 #![allow(dead_code)]
 
 use mandacaru_math::units::BOHR_TO_ANGSTROM;
+use mandacaru_periodic::space_group::{Magnetism, Tolerances};
 use mandacaru_periodic::{setup::symmetry::Geometry, setup::symmetry::Symmetry};
 use nalgebra::Matrix3;
 
-pub const SYMPREC: f64 = 1e-5 / BOHR_TO_ANGSTROM;
 pub const T2: f64 = 1e-12;
 
 /// A cell with its atoms; `rows` are ASE-style lattice rows in Angstrom.
@@ -13,9 +13,10 @@ pub struct Cell {
     pub lattice: Matrix3<f64>,
     pub fractional: Vec<[f64; 3]>,
     pub species: Vec<u32>,
-    pub labels: Vec<u32>,
+    /// Initial collinear moment of each atom (Bohr magneton, along z); all zero by default.
+    pub moments: Vec<f64>,
     pub grid: [usize; 3],
-    pub symprec: f64,
+    pub tolerances: Tolerances,
     pub max_l: usize,
 }
 impl Cell {
@@ -30,9 +31,9 @@ impl Cell {
             lattice: rows.transpose(),
             fractional: fractional.to_vec(),
             species: vec![species; fractional.len()],
-            labels: vec![species; fractional.len()],
+            moments: vec![0.; fractional.len()],
             grid,
-            symprec: SYMPREC,
+            tolerances: Tolerances::DEFAULT,
             max_l: 4,
         }
     }
@@ -41,14 +42,19 @@ impl Cell {
             lattice: self.lattice,
             fractional: &self.fractional,
             species: &self.species,
-            labels: &self.labels,
             grid: self.grid,
-            symprec: self.symprec,
+            tolerances: self.tolerances,
             max_l: self.max_l,
         }
     }
+    /// The collinear magnetism of the moments (none when they are all zero).
+    pub fn magnetism(&self) -> Magnetism {
+        let vectors: Vec<[f64; 3]> = self.moments.iter().map(|&m| [0., 0., m]).collect();
+        Magnetism::of(false, &vectors, &self.tolerances).unwrap()
+    }
     pub fn symmetry(&self) -> Symmetry {
-        Symmetry::new(&self.geometry()).unwrap()
+        let ctx = mandacaru_math::Context::new(Some(1), 256 << 20).unwrap();
+        Symmetry::new(&ctx, &self.geometry(), &self.magnetism()).unwrap()
     }
 }
 pub fn fcc(a: f64) -> [[f64; 3]; 3] {
@@ -76,6 +82,41 @@ pub fn magnesium(n: usize) -> Cell {
     )
 }
 
+/// The `[SYMMETRY]` fields the run log writes for `cell` (a scalar run with its collinear
+/// moments), by the log's own path: the Cartesian positions and the row lattice of the geometry,
+/// then `Structure::from_positions`, `detect` and the report. The report the setup's own
+/// operations are compared with.
+pub fn logged(cell: &Cell) -> std::collections::HashMap<String, String> {
+    use mandacaru_periodic::space_group::report::{crystal_symmetry_fields, SymmetryReportFlags};
+    use mandacaru_periodic::space_group::{detect, Structure};
+    let ctx = mandacaru_math::Context::new(Some(1), 64 << 20).unwrap();
+    let rows = cell.lattice.transpose();
+    let rows = std::array::from_fn(|i| std::array::from_fn(|j| rows[(i, j)]));
+    let positions: Vec<[f64; 3]> = cell
+        .fractional
+        .iter()
+        .map(|f| {
+            let p = cell.lattice * nalgebra::Vector3::from(*f);
+            [p[0], p[1], p[2]]
+        })
+        .collect();
+    let structure = Structure::from_positions(rows, &positions, &cell.species).unwrap();
+    let detection = detect(&ctx, &structure, &cell.magnetism(), cell.tolerances).unwrap();
+    crystal_symmetry_fields(
+        &detection,
+        &structure,
+        SymmetryReportFlags {
+            magnetic: cell.moments.iter().any(|&m| m != 0.),
+            spinor: false,
+            time_reversal: true,
+            kmesh: None,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
 pub fn key(w: &Matrix3<i32>, t: [f64; 3]) -> ([i32; 9], [i64; 3]) {
     let t = t.map(|x| ((x * 1e6).round() as i64).rem_euclid(1_000_000));
     (std::array::from_fn(|i| w[(i / 3, i % 3)]), t)
@@ -90,9 +131,8 @@ pub fn cartesian(cell: &Cell, sym: &Symmetry, k: usize) -> Matrix3<f64> {
 pub fn closed_under_composition(sym: &Symmetry, nodes: usize) {
     let perms: Vec<Vec<usize>> = (0..sym.len())
         .map(|k| {
-            let mut p = vec![0; nodes];
-            sym.permutation(k, &mut p);
-            p
+            let map = sym.node_map(k).unwrap();
+            (0..nodes).map(|flat| map.image_flat(flat)).collect()
         })
         .collect();
     let set: std::collections::HashSet<_> = perms.iter().collect();

@@ -36,8 +36,8 @@ fn the_kept_operations_atom_maps_and_permutations_form_a_group() {
         // The first operation is the identity, and the permutations close under composition.
         assert_eq!(*sym.rotation(0), Matrix3::<i32>::identity(), "{name}");
         let nodes: usize = cell.grid.iter().product();
-        let mut identity = vec![0; nodes];
-        sym.permutation(0, &mut identity);
+        let map = sym.node_map(0).unwrap();
+        let identity: Vec<usize> = (0..nodes).map(|flat| map.image_flat(flat)).collect();
         assert_eq!(identity, (0..nodes).collect::<Vec<_>>(), "{name}");
         closed_under_composition(&sym, nodes);
     }

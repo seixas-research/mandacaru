@@ -11,18 +11,18 @@ do not carry.
 
 | Method | What it is | Quantum | Forces | Periodic | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `rhf` | Restricted Hartree-Fock on the real-space grid | no | yes | no | Needs equal alpha and beta populations; an open-shell system raises `ValueError`. |
+| `rhf` | Restricted Hartree-Fock on the real-space grid | no | yes | no | Needs equal alpha and beta populations; an open-shell system raises `ValueError`. `scf_options={"symmetrize": True}` projects its density onto the point group (a constraint; [below](#methods-scf-symmetrize)). |
 | `uhf` | Unrestricted Hartree-Fock | no | yes | no | Spin populations come from the electron count and the initial magnetic moments. |
 | `ghf` | Generalized (complex spinor) Hartree-Fock | no | yes | no | Analytic forces on a PAW-LCAO molecule, with or without a spin-orbit dataset; an all-electron basis raises `NotImplementedError` at `get_forces()`. |
 | `dft` | Kohn-Sham density functional theory | no | yes | yes | Functionals are `lda`, `pbe`, `r2scan`, `hse06`, `pbe+rvv10` and `r2scan+rvv10`. A geometry with a periodic axis runs the crystal solver (see below); `spin=True` or `unrestricted=True` separates the spin channels at equal populations. `hubbard_u=` adds the on-site DFT+U correction to a crystal or to a molecule on a PAW-LCAO basis, energy and analytic forces ([DFT+U](../guide/dft_u.md); [molecules](#dft-u-molecules)). |
-| `vqe` | Variational quantum eigensolver with a fixed ansatz | yes | yes | yes | UCCSD by default, or `ansatz={"name": "hva", ...}`. The only method with `energy_levels()`. On a crystal, see "Periodic" below. |
-| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `qubit`, `qeb`, `ceo` (the default), `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`; on a spinor model (a spin-orbit dataset) the default is `spin-orbit-generalized` and `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise. |
-| `subspace-vqe` | Shared-unitary VQE for the lowest `num_states` states | yes | no | no | Levels are bare expectations, not Ritz values of the final subspace. |
-| `subspace-adapt-vqe` | ADAPT-VQE over the same shared subspace | yes | no | no | The pool gradient is the weighted sum over all references. |
-| `vasqa` | VASQA (Variational Adaptive Stochastic Quantum Algorithm): Markov-chain search over ansatz architectures | yes | yes | yes | The search controls are `max_steps` (default 200), `max_length`, `seed`, `temperature` and `move_weights`; `replicas` (with `replica_spacing`) is opt-in ([the VASQA tutorial](../tutorial/vasqa.md)). Supports local state-vector simulation, circuit execution (`execute_circuits=True`, `shots`), and chain checkpointing/resumption (`checkpoint=`, `resume=`). |
-| `valsqa` | VALSQA (Variational Adaptive Learnable Stochastic Quantum Algorithm): the same chain with learned proposals (a pairwise ranker or a graph model) | yes | yes | yes | Uses a trained `proposal_model` when one is supplied and ready; otherwise it falls back to gradient proposals and says so (`result.proposal_reason`). |
-| `subspace-vasqa` | Subspace-VASQA: Markov-chain architecture search over shared weighted subspace states and Rayleigh–Ritz eigenstate diagonalization | yes | no | yes | Returns ground and excited states (`num_states`, `weights`); supports molecules and periodic crystals (`crystal_orbitals="real-space"`). Local state-vector simulation only. |
-| `subspace-valsqa` | Subspace-VALSQA: Subspace-VASQA with learned proposal models | yes | no | yes | Combines Subspace-VASQA with a trained `proposal_model` and Rayleigh–Ritz diagonalization. |
+| `vqe` | Variational quantum eigensolver with a fixed ansatz | yes | yes | yes | UCCSD by default, or `ansatz={"name": "hva", ...}`. The only method with `energy_levels()`, which deflates the problem the run built; so it keeps the whole operator pool under an active space's `symmetry`. On a crystal, see "Periodic" below. |
+| `adapt-vqe` | ADAPT-VQE: the ansatz grows from an operator pool | yes | yes | yes | The default method. Pools are `fermionic`, `singlet` (one parameter for an alpha excitation and its beta partner; closed-shell reference, state vector only), `qubit`, `qeb`, `ceo` (the default), `ceo-ovp`, `spin-orbit` and `spin-orbit-generalized`; on a spinor model (a spin-orbit dataset) the default is `spin-orbit-generalized` and `fermionic`, `singlet`, `qeb`, `ceo` and `ceo-ovp` raise. With an active space's `symmetry` on a molecule, the point group prunes its pool (the only method that does; [below](#methods-pool-pruning)). |
+| `subspace-vqe` | Shared-unitary VQE for the lowest `num_states` states | yes | no | no | Levels are bare expectations, not Ritz values of the final subspace. Keeps the whole pool under an active space's `symmetry` ([below](#methods-pool-pruning)). |
+| `subspace-adapt-vqe` | ADAPT-VQE over the same shared subspace | yes | no | no | The pool gradient is the weighted sum over all references. Keeps the whole pool under an active space's `symmetry`. |
+| `vasqa` | VASQA (Variational Adaptive Stochastic Quantum Algorithm): Markov-chain search over ansatz architectures | yes | yes | yes | The search controls are `max_steps` (default 200), `max_length`, `seed`, `temperature` (a number, or `initial`/`final` with a `"geometric"` or `"logarithmic"` `schedule`), `move_weights` and `position_temperature` (positions are drawn by their importance, which falls along the sequence); `replicas` (with `replica_spacing`) is opt-in. Along a trajectory, `transfer`, `transfer_steps`, `transfer_temperature` and `transfer_from` carry the ansatz between geometries or calculators ([the VASQA tutorial](../tutorial/vasqa.md)). Supports local state-vector simulation, circuit execution (`execute_circuits=True`, `shots`), and chain checkpointing/resumption (`checkpoint=`, `resume=`; a chain records its pool and is refused on another one, [checkpoints](../guide/checkpoints_qpe.md)). Keeps the whole pool of a molecule under an active space's `symmetry`. |
+| `valsqa` | VALSQA (Variational Adaptive Learnable Stochastic Quantum Algorithm): the same chain with learned proposals (a pairwise ranker or a graph model) | yes | yes | yes | Uses a trained `proposal_model` when one is supplied and ready; otherwise it falls back to gradient proposals and says so (`result.proposal_reason`). Keeps the whole pool of a molecule under an active space's `symmetry`: its trained model reads the whole pool. |
+| `subspace-vasqa` | Subspace-VASQA: Markov-chain architecture search over shared weighted subspace states and Rayleigh–Ritz eigenstate diagonalization | yes | no | yes | Returns ground and excited states (`num_states`, `weights`); supports molecules and periodic crystals (`crystal_orbitals="real-space"`). Local state-vector simulation only. Keeps the whole pool of a molecule under an active space's `symmetry`. |
+| `subspace-valsqa` | Subspace-VALSQA: Subspace-VASQA with learned proposal models | yes | no | yes | Combines Subspace-VASQA with a trained `proposal_model` and Rayleigh–Ritz diagonalization. Keeps the whole pool of a molecule under an active space's `symmetry`. |
 
 ## The functionals
 
@@ -63,7 +63,7 @@ dynamics](#forces-available) owns the full list; the conditions per family:
   a complex generalized-orbital model from the spinor reference. `vqe`,
   `adapt-vqe`, `vasqa` and `valsqa` run there, with the `"spin-orbit-generalized"` pool
   by default for `adapt-vqe` and the `"spin-orbit"` pool for the others (the pools that
-  keep the spin of an excitation, `fermionic`, `qeb`, `ceo` and `ceo-ovp`, raise
+  keep the spin of an excitation, `fermionic`, `singlet`, `qeb`, `ceo` and `ceo-ovp`, raise
   `NotImplementedError` naming `spin-orbit`, `spin-orbit-generalized` and `qubit`);
   `subspace-adapt-vqe` runs on its default `"spin-orbit-generalized"` pool, and
   `subspace-vqe`, `subspace-vasqa` and `subspace-valsqa` raise `NotImplementedError` with
@@ -171,12 +171,21 @@ on another method, so nothing is silently ignored:
 | Options | Used by |
 | --- | --- |
 | `xc`, `smearing`, `periodic_scf_options`, `hubbard_u`, `exxdiv_treatment`, `gygi_baldereschi` | `dft` |
-| `kpts` | `dft`, `vqe`, `adapt-vqe`, `vasqa` and `valsqa` |
-| `crystal_orbitals` | `vqe`, `adapt-vqe`, `vasqa` and `valsqa` (a value other than the default on a molecule also raises, at `run()`) |
+| `kpts` | `dft`, `vqe`, `adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa` |
+| `crystal_orbitals` | `vqe`, `adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa` (a value other than the default on a molecule also raises, at `run()`) |
 | `spin`, `unrestricted` | `dft` and `uhf` |
 | `pool` | the quantum methods |
 | `taper` | `vqe`, `adapt-vqe`, `subspace-vqe` and `subspace-adapt-vqe` |
-| `seed`, `min_length`, `max_length`, `move_weights`, `temperature`, `length_penalty`, `warm_start`, `replace_start`, `proposal_temperature`, `proposal`, `replicas`, `replica_spacing` | `vasqa` and `valsqa` |
+| `seed`, `min_length`, `max_length`, `move_weights`, `temperature`, `length_penalty`, `warm_start`, `replace_start`, `proposal_temperature`, `position_temperature`, `proposal`, `replicas`, `replica_spacing`, `early_reject`, `screen_hamiltonian_terms`, `strip_zero_operators`, `carry_hessian` | the architecture searches: `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa` |
+| `transfer_steps`, `transfer_temperature`, `transfer_from` | the architecture searches (with `transfer=True`) |
+
+Of the search options, `early_reject` skips the reverse pool screening of a delete or
+replace proposal already rejected against the transition bound,
+`screen_hamiltonian_terms` caps the Hamiltonian Pauli terms used to screen pool
+gradients, `strip_zero_operators` removes near-zero angles from the reported circuits
+after the chain ends, and `carry_hessian` carries the optimizer's Hessian
+approximation across warm-started architecture proposals instead of restarting from
+the identity.
 
 A few more conditions are checked against the method:
 
@@ -188,26 +197,70 @@ A few more conditions are checked against the method:
   Hamiltonian) it is `"spin-orbit-generalized"` for `adapt-vqe` and `subspace-adapt-vqe` and
   `"spin-orbit"` for the other quantum methods, written back so the log's
   `pool:` line states the one that ran. An explicit
-  `pool=` always wins, except that `fermionic`, `qeb`, `ceo` and `ceo-ovp` raise on a
+  `pool=` always wins, except that `fermionic`, `singlet`, `qeb`, `ceo` and `ceo-ovp` raise on a
   spinor model, and `subspace-vqe`, `subspace-vasqa` and `subspace-valsqa` there raise with their default
   `"spin-orbit"` and are accepted with `pool="spin-orbit-generalized"`.
+- `pool="singlet"` is refused where it cannot run: a run that would execute circuits raises
+  `ValueError` at construction, so do the four `subspace-*` methods, and `energy_levels()` raises
+  `NotImplementedError` at the call
+  (every state of a singlet ansatz is a singlet, so the levels would skip the triplets); an open-shell
+  reference raises `NotImplementedError` ([the `pool` option](#options-reference)).
 - `energy_levels()` raises `ValueError` unless the calculator is `vqe`.
 - Architecture-search controls (`max_steps`, `record`, `screen_insertions`,
-  `proposal_model`, `replicas`, `replica_spacing`) are accepted only by `vasqa` and `valsqa`; `proposal_model`
-  only by `valsqa`.
-- The `subspace-*` methods refuse circuit execution and `checkpoint=`/`resume=`
-  (`NotImplementedError`).
+  `proposal_model`, `replicas`, `replica_spacing`) are accepted only by the architecture searches (`vasqa`,
+  `valsqa`, `subspace-vasqa` and `subspace-valsqa`); `proposal_model` only by the learned ones, `valsqa`
+  and `subspace-valsqa`.
+- The `subspace-*` methods refuse circuit execution (`NotImplementedError`); they
+  accept `checkpoint=` and `resume=` ([checkpoints](../guide/checkpoints_qpe.md)).
 
 **Z2 tapering.** `taper=True` removes one qubit per independent Z2 symmetry of the
 qubit Hamiltonian, found in Rust on the Hamiltonian as the mapping wrote it. The
-particle-number parities that `mapping="parity_reduced"` removes are among them; the
-spatial symmetries of the molecule come on top (water in a minimal basis goes from 12
-qubits to 8). The sector is the one that holds the reference determinant, so the
-energy equals the untapered one to the optimizer's tolerance. What changes:
+particle-number parities that `mapping="parity_reduced"` removes are among them. A
+spatial symmetry of the molecule comes on top only when the orbitals carry it. A
+Hamiltonian built on a grid carries the point group to the accuracy of its integrals:
+the integrals a symmetry forbids are about 1e-10, not zero. The search therefore reads
+only the Hamiltonian terms with `|c|` of at least 1e-8 Hartree (the noise cut), and it
+does not hide what the cut ignores: the terms below it that break a symmetry found are
+dropped, counted, and their 1-norm, which bounds the shift of any eigenvalue, is written
+on the run log's `Z2 tapering` line and held in `calc.problem.taper["cut"]`. A run whose
+dropped 1-norm exceeds 1e-6 Hartree is refused by name. H2 goes from 4 qubits to 1.
+Water in the `HAO` basis (frozen oxygen 1s, six active orbitals, aligned with the grid)
+depends on the grid. At a `grid_spacing` of 0.20 Angstrom the restricted Hartree-Fock
+state keeps the C2v symmetry and the register goes from 12 qubits to 8: the two number
+parities plus two spatial Z2s (the two mirrors), with no term dropped. At 0.35 Angstrom
+the state breaks both mirrors and keeps only the twofold axis, and the register goes from
+12 qubits to 9: the two number parities plus one spatial Z2 (the cut drops 788 of the
+1707 Pauli terms, with a 1-norm of 5.63e-9 Hartree). On the 0.35 Angstrom
+grid the one-body operators are invariant under both mirrors to 3e-13, while the
+converged Fock matrix is broken by 0.62: the self-consistent state broke a symmetry the
+one-body operators keep (why that grid lets it happen is not established). A spatial Z2
+is found only when the mean-field orbitals carry the symmetry. The sector is the one that holds the reference
+determinant, so the tapered energy equals the untapered Hamiltonian's lowest energy
+within that sector, up to the dropped terms, which shift it by at most their 1-norm. That
+is a property of tapering: the register holds the reference's symmetry sector, not
+necessarily the global ground state. On the 0.20 Angstrom water the lowest state of the
+whole number sector (-39.9118 Ha) lies outside the reference's sector, and the tapered
+register reaches -39.8403 Ha. What changes:
 
-- The simulation is on the whole tapered register, so `sector=True` raises
-  `ValueError` (the default `sector=None` resolves to `False`). `ansatz="hva"`,
-  `transfer=True` and `save_hamiltonian` raise `ValueError` too.
+- The default simulation keeps the number sector: its basis is the image of the number
+  sector's determinants in the reference's Z2 sector, so the state vector has the
+  sector's size and not the $2^{n-k}$ of the whole tapered register (`sector=False`
+  simulates that register). `sector="symmetry"` restricts it further: with
+  `taper=True` its Z2 labels are the generators the tapering removed (so the noise cut
+  above applies), plus the crystal momentum and point characters the problem carries.
+  Without `taper=True`, `sector="symmetry"` runs the same search with the same noise cut:
+  it finds the same generators (the same masks) as `taper=True` and, like it, drops the
+  symmetry-breaking terms below the cut, counts them and refuses a dropped 1-norm above
+  1e-6 Hartree by name ("Z2 symmetry search refused"). The sector does not taper, so the
+  register keeps its width; it simulates the Hamiltonian without the dropped terms, and
+  reports the count and norm in `calc.problem.symmetry_sector["cut"]` and on the run log's
+  `state_vector_backend` line. Water on a 0.35 Angstrom grid has three generators on both
+  routes, and `sector="symmetry"` keeps 117 of the number sector's 225 determinants (its
+  ground state equals the tapered one, -35.116057796849 Ha, and the Hamiltonian goes from
+  1707 to 919 terms). The Hamiltonian-variational ansatz runs on the whole tapered register (`sector=True` with
+  `ansatz="hva"` raises `ValueError`, tapered or not, and a tapered problem with a crystal
+  momentum or a point symmetry refuses the ansatz by name); `transfer=True` and
+  `save_hamiltonian` raise `ValueError`.
 - A pool generator that does not commute with the symmetries connects different sectors
   and cannot act in the reference's; it is dropped and counted on the run log's
   `Z2 tapering` line. The `spin-orbit`, `spin-orbit-generalized` and `qubit` pools need the
@@ -215,11 +268,63 @@ energy equals the untapered one to the optimizer's tolerance. What changes:
 - The `subspace-*` methods taper their reference determinants too: the excited states
   are the ones in the reference's symmetry sector.
 - Reduced density matrices (natural orbitals, volumetric fields) are read from the
-  tapered state lifted back to the fermionic register, which has `2**n` amplitudes:
-  they are state-vector only and raise on a shot-based run. Forces are not available on
-  a tapered register (`get_forces()` raises).
-- `result.state()` is the state of the tapered register, and `calc.n_qubits` its
-  width. A Hamiltonian with no symmetry beyond the identity runs untapered and the run
-  log says `none found`.
+  tapered state lifted back to the fermionic register: they are state-vector only and
+  raise on a shot-based run. The analytic force of a tapered register on the local
+  state vector (`vqe`, `adapt-vqe` and the `subspace-*` roots) runs and equals the
+  untapered register's, the double-factorized model included; `measured_rdms()` and the
+  device force of a tapered register raise `NotImplementedError`.
+- The state the solver holds has one amplitude per determinant of the tapered basis,
+  and `calc.n_qubits` is the tapered width. A Hamiltonian with no symmetry beyond the
+  identity runs untapered and the run log says `none found`.
+
+**The symmetry sector.** `sector="symmetry"` spends the same symmetries on the local
+state vector instead of on qubits. The basis is the particle-number sector restricted to
+the determinants that share the reference's labels (the $Z_2$ parities of the Hamiltonian
+found by the search `taper=True` uses, with its noise cut, the total crystal momentum and
+the Abelian point characters of a problem that carries them). The register keeps its qubits and its mapping; only the
+number of basis states falls, and the run log's `state_vector_backend` line gives both
+sizes. It is a state-vector option: `shots > 0`, `ansatz="hva"`, `pool="qubit"`, a
+spin-orbit pool on a collinear model and `transfer=True` raise `ValueError` naming the
+combination (`taper=True` is allowed: the restriction is then attached to the tapered
+register). The spin-orbit pool is accepted on a spinor model (a spin-orbit dataset); on a
+collinear model it is refused when the solver is built, so the error comes after the mean
+field has run and not in the constructor. And the default `sector=None` never selects it. What it saves depends on what the Hamiltonian
+shows: in the measured case, H2 goes from 4 determinants to 2 and water (`HAO` basis,
+0.35 Angstrom grid) from 225 to 117; the further reduction on larger molecules needs
+orbitals that carry the point-group classes. With the active space's `symmetry` an
+`adapt-vqe` run takes the point characters of its orbitals as labels (water on a 0.20
+Angstrom grid: 225 to 65), and the methods that keep the whole pool do not (below). The
+[options reference](#options-reference) has the counts and what the restricted basis does
+not hold.
+
+(methods-pool-pruning)=
+**The point group and the pool.** An active space built with `"symmetry": True` prunes the
+operator pool of a molecule by its point group, with no option of its own: the operators
+whose irrep product is not totally symmetric have a zero gradient at a determinant and are
+dropped. Only a ground-state method is pruned, `adapt-vqe`. The methods that look for more
+than the lowest state keep the whole pool, so that every irrep stays reachable: `vqe`, whose
+`energy_levels()` deflates the problem the run built, and the four `subspace-*` methods.
+`vasqa` and `valsqa` keep it whole because their trained model reads the whole pool (their
+proposal graph has the pool as nodes). The `subspace-*` excited states still sit in the reference's
+$Z_2$ sector under `taper=True` or `sector="symmetry"`; that is the taper's and the
+sector's restriction, not the pool's. A spin-orbit molecule is pruned by its double group
+(the labels of an Abelian subgroup, `1E1/2` and `2E1/2`; an odd electron count or an
+unlabeled spinor prunes nothing; [the spinor labels](#spinor-active-space-symmetry)), and a
+crystal keeps its own momentum and point-symmetry pruning. The
+count and the reason are in the run log's `pool_point_group` line
+([the run log](#run-log-pool-point-group); [active spaces](#active-space-pool-pruning)).
+
+(methods-scf-symmetrize)=
+**The symmetrized SCF.** `scf_options={"symmetrize": True}` projects the density of a
+restricted Hartree-Fock molecule on the real-space grid onto its point group at every
+iteration. It is a constraint, not a noise filter: the projected state is the best state
+inside the group, and where the symmetric state is a saddle of the unconstrained problem it
+lies above the plain one. The 0.35 Angstrom `HAO` water breaks both mirrors in the plain SCF
+(-44.153501 Ha); the symmetrized one reaches -44.137097 Ha, 16.4 mHa higher. On a 0.20
+Angstrom grid, where the plain state is already symmetric, the two agree to 1.4e-14 Ha. It
+is off by default and refused by name for `uhf`, `ghf`, Kohn-Sham, PAW molecules,
+supercells, an unaligned molecule and a geometry with only the identity (there is no point
+group to project onto) ([the options reference](#options-reference)). The run log names the
+group and its order ([the run log](#run-log-reference)).
 
 Every option and its default is in [the options reference](#options-reference).

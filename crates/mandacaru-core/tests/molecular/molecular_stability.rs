@@ -99,15 +99,13 @@ fn stretched_nitrogen_is_not_returned_converged_on_a_saddle() {
     // The minimum's lowest root is a soft rotation of the pi shells (9.1e-5), so the quartic term
     // of the 2e-3 rad difference shows at 1e-3 of it (UHF pins the factor on a stiff mode).
     assert!((ratio - 4.).abs() < 1e-2, "{ratio}");
-    // The saddle the unit-vector search accepted lies 5.4e-2 Ha above.
+    // The saddle the unit-vector search accepted lies 5.4e-2 Ha above; the followed state is a
+    // stable stationary point (the lowest root above) below it. No absolute pin of the minimum: it
+    // follows the N and H datasets (the library of 2026-11-13 gives -26.3925378507, the one
+    // regenerated on 2026-11-16 gives -26.3925337067, same root 9.088e-5), and a 4e-6 Ha shift
+    // says nothing about the physics this test guards.
     assert!(
         rhf.electronic_energy < -26.3386383731 - 4e-2,
-        "{:.10}",
-        rhf.electronic_energy
-    );
-    // vera's dense-root emulation reached -26.3925378507.
-    assert!(
-        (rhf.electronic_energy + 26.3925378507).abs() < 1e-8,
         "{:.10}",
         rhf.electronic_energy
     );
@@ -211,7 +209,7 @@ fn a_continued_state_is_never_a_converged_saddle() {
     let continued = far.continue_mean_field(&start, &options()).unwrap();
     let (dense, _) = roots(&far, &continued);
     println!(
-        "N2 2.08 -> 3.4 continued: {:.10} converged {}; lowest root {dense:.6e} (the followed minimum -26.3925378507)",
+        "N2 2.08 -> 3.4 continued: {:.10} converged {}; lowest root {dense:.6e}",
         continued.electronic_energy, continued.converged
     );
     assert!(start.converged);

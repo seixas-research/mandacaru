@@ -9,10 +9,12 @@ use crate::molecular::{PyIntegrals, PyMeanField, PyModel};
 use crate::quantum::PyQuantumProblem;
 use crate::request::{entries, raise};
 use mandacaru_math::storage::Precision;
+use mandacaru_math::units::HARTREE_TO_EV;
 use mandacaru_molecular::bloch_path::bloch_path_spectral;
 use mandacaru_molecular::spectral::Poles;
 use mandacaru_molecular::MolecularIntegrals;
 use mandacaru_molecular::{periodic::bloch_spectral, periodic::mean_field_bands};
+use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::tetrahedron::TetrahedronMesh;
 use numpy::{
     Complex64, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4,
@@ -331,7 +333,7 @@ pub fn bloch_spectral_function<'py>(
 /// star and the symmetry of the state is audited. The result is the dictionary of
 /// `bloch_spectral_function` over the path's k-points, plus `kpath` (the selection) and `audit`.
 #[pyfunction]
-#[pyo3(signature=(mean_field, model, problem, state, cell, pbc, *, eta_ha, path=None, path_points=None, irreducible=false, positions=None, numbers=None, symprec=1e-5, axis_ha=None, points=2001, krylov=200))]
+#[pyo3(signature=(mean_field, model, problem, state, cell, pbc, *, eta_ha, path=None, path_points=None, irreducible=false, axis_ha=None, points=2001, krylov=200))]
 #[allow(clippy::too_many_arguments)]
 pub fn bloch_path_spectral_function<'py>(
     py: Python<'py>,
@@ -345,9 +347,6 @@ pub fn bloch_path_spectral_function<'py>(
     path: Option<&str>,
     path_points: Option<Vec<(String, [f64; 3])>>,
     irreducible: bool,
-    positions: Option<PyReadonlyArray2<'py, f64>>,
-    numbers: Option<PyReadonlyArray1<'py, i64>>,
-    symprec: f64,
     axis_ha: Option<PyReadonlyArray1<'py, f64>>,
     points: usize,
     krylov: usize,
@@ -366,45 +365,26 @@ pub fn bloch_path_spectral_function<'py>(
         Some(a) => Some(copy(ctx, a)?),
         None => None,
     };
-    let reduction = if irreducible {
-        let (Some(positions), Some(numbers)) = (&positions, &numbers) else {
-            return Err(PyValueError::new_err(
-                "an irreducible reduction needs the atoms' positions and numbers",
-            ));
-        };
-        let (flat, _flat) = copy(ctx, positions)?;
-        let (numbers, _numbers) = copy(ctx, numbers)?;
-        let labels = numbers
-            .iter()
-            .map(|&z| {
-                u32::try_from(z)
-                    .map_err(|_| PyValueError::new_err("atomic numbers must be positive"))
-            })
-            .collect::<PyResult<Vec<u32>>>()?;
-        Some((
-            flat.chunks_exact(3)
-                .map(|c| [c[0], c[1], c[2]])
-                .collect::<Vec<_>>(),
-            labels,
-        ))
-    } else {
-        None
-    };
     let (selected, spectral, axis, values, audit) = py
         .detach(|| -> mandacaru_math::Result<_> {
             let mesh = supercell.kpoints();
             let selected = mandacaru_periodic::kpath::select(&band, &metric, &mesh)?;
-            let zone = match &reduction {
-                Some((fractional, labels)) => Some(mandacaru_periodic::kpath::irreducible_zone(
+            // The reduction reads the primitive structure the supercell was built from (Bohr),
+            // by the one detection (`space_group::detect`); the Bloch state carries no moments.
+            let zone = if irreducible {
+                let primitive = &supercell.primitive;
+                let species: Vec<u32> = primitive.numbers().iter().map(|&z| u32::from(z)).collect();
+                let structure =
+                    Structure::from_positions(*primitive.cell(), primitive.positions(), &species)?;
+                let detection = detect(ctx, &structure, &Magnetism::None, Tolerances::DEFAULT)?;
+                Some(mandacaru_periodic::kpath::irreducible_zone(
                     ctx,
-                    &lattice,
-                    fractional,
-                    labels,
+                    &detection,
                     supercell.mesh,
                     true,
-                    symprec,
-                )?),
-                None => None,
+                )?)
+            } else {
+                None
             };
             let result = bloch_path_spectral(
                 ctx,
@@ -503,11 +483,14 @@ fn spectral_dict<'py>(
 /// Linear-tetrahedron density of states on the full Gamma-centered `shape` mesh of the crystal
 /// whose lattice vectors are the rows of `cell` (any length unit; the mesh needs the reciprocal
 /// vectors, `inverse(cell)` as columns, without `2 pi`).
-/// `eigenvalues`: `(spins, nk, bands)` at `kpoints` (any order); `projections`: optional
-/// `(spins, nk, bands, channels)`. Returns `{"dos", "integrated"}` and, with projections,
-/// `"projected"` `(axis, channels)`, each summed over spins and times `degeneracy`.
+/// `eigenvalues`: `(spins, nk, bands)` (Hartree) at `kpoints` (any order); `projections`:
+/// optional `(spins, nk, bands, channels)`. The energy axis is `axis` (eV) as given or, without
+/// it, `npoints` over the bands widened by `margin_ev`. Returns `{"axis", "dos", "integrated"}` and,
+/// with projections, `"projected"` `(axis, channels)`: the densities in states per eV, each summed
+/// over spins and times the electrons a level holds (`derived::level_degeneracy` of the `spins`
+/// channels and `spinor`).
 #[pyfunction]
-#[pyo3(signature=(context, shape, cell, kpoints, eigenvalues, axis, *, projections=None, degeneracy=1.0))]
+#[pyo3(signature=(context, shape, cell, kpoints, eigenvalues, axis=None, *, npoints=2001, margin_ev=0.5, projections=None, spinor=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn tetrahedron_dos<'py>(
     py: Python<'py>,
@@ -516,9 +499,11 @@ pub fn tetrahedron_dos<'py>(
     cell: PyReadonlyArray2<'py, f64>,
     kpoints: Vec<[f64; 3]>,
     eigenvalues: PyReadonlyArray3<'py, f64>,
-    axis: PyReadonlyArray1<'py, f64>,
+    axis: Option<PyReadonlyArray1<'py, f64>>,
+    npoints: usize,
+    margin_ev: f64,
     projections: Option<PyReadonlyArray4<'py, f64>>,
-    degeneracy: f64,
+    spinor: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     if cell.shape() != [3, 3] {
         return Err(PyValueError::new_err(
@@ -529,10 +514,14 @@ pub fn tetrahedron_dos<'py>(
         .shape()
         .try_into()
         .map_err(|_| PyValueError::new_err("eigenvalues must be 3-dimensional"))?;
+    let degeneracy = mandacaru_math::derived::level_degeneracy(spins, spinor);
     let ctx = &context.inner;
     let (rows, _rows) = copy(ctx, &cell)?;
     let (levels, _levels) = copy(ctx, &eigenvalues)?;
-    let (x, _x) = copy(ctx, &axis)?;
+    let given = match &axis {
+        Some(values) => Some(copy(ctx, values)?),
+        None => None,
+    };
     let projected = match &projections {
         Some(p) => {
             let s = p.shape();
@@ -548,9 +537,14 @@ pub fn tetrahedron_dos<'py>(
     let rows: [f64; 9] = rows[..]
         .try_into()
         .map_err(|_| PyValueError::new_err("cell must be 3 x 3 (lattice vectors as rows)"))?;
-    let result = py
+    let (axis_ev, result) = py
         .detach(|| {
-            TetrahedronMesh::from_cell_rows(shape, &rows)?.spin_summed(
+            let axis_ev = match &given {
+                Some((energies, _)) => energies.clone(),
+                None => mandacaru_math::derived::energy_axis(&levels, npoints, margin_ev, 1.)?,
+            };
+            let axis_ha: Vec<f64> = axis_ev.iter().map(|e| e / HARTREE_TO_EV).collect();
+            let result = TetrahedronMesh::from_cell_rows(shape, &rows)?.spin_summed(
                 &kpoints,
                 &levels,
                 spins,
@@ -559,15 +553,21 @@ pub fn tetrahedron_dos<'py>(
                     .as_ref()
                     .map(|((weights, _), channels)| (&weights[..], *channels)),
                 degeneracy,
-                &x,
-            )
+                &axis_ha,
+            )?;
+            Ok::<_, mandacaru_math::Error>((axis_ev, result))
         })
         .map_err(error)?;
+    // States per Hartree to states per eV: the same division by the factor.
+    let per_ev =
+        |values: Vec<f64>| -> Vec<f64> { values.into_iter().map(|v| v / HARTREE_TO_EV).collect() };
+    let points = axis_ev.len();
     let out = PyDict::new(py);
-    out.set_item("dos", array(py, &[x.len()], result.0)?)?;
-    out.set_item("integrated", array(py, &[x.len()], result.1)?)?;
+    out.set_item("axis", array(py, &[points], axis_ev)?)?;
+    out.set_item("dos", array(py, &[points], per_ev(result.0))?)?;
+    out.set_item("integrated", array(py, &[points], result.1)?)?;
     if let (Some(p), Some((_, c))) = (result.2, projected) {
-        out.set_item("projected", array(py, &[x.len(), c], p)?)?;
+        out.set_item("projected", array(py, &[points, c], per_ev(p))?)?;
     }
     Ok(out)
 }

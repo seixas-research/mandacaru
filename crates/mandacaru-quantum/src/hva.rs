@@ -30,11 +30,51 @@ impl QuantumProblem {
     /// The same Hamiltonian with the Hamiltonian-variational ansatz of `options` in place of the
     /// pool: rebuilt from the untapered encoding on the same space and precision, restricted to
     /// the same crystal momentum and point symmetry, with the sparse matrix when this problem
-    /// holds one. A tapered problem is refused.
+    /// holds one.
+    ///
+    /// A tapered problem is copied ([`QuantumProblem::copy`]: the groups of its decomposition
+    /// were tapered with the Hamiltonian, and each commutes with the symmetries, so every stage
+    /// stays in the sector) and given the ansatz on its register, which must be the whole tapered
+    /// one: a stage of a product formula is a single Pauli term, which leaves the particle-number
+    /// sector.
     pub fn with_hva(&self, options: &HvaOptions) -> Result<QuantumProblem> {
         if self.taper.is_some() {
+            if self.basis.as_ref().is_some_and(|b| !b.is_register()) {
+                return Err(Error::Invalid(
+                    "the Hamiltonian-variational ansatz simulates the whole tapered register: its \
+                     Trotter stages leave the particle-number sector, so it does not combine with \
+                     a tapered sector (sector=False or unset)"
+                        .into(),
+                ));
+            }
+            // The untapered branch re-checks every group against the crystal momentum and the
+            // point symmetry (`restrict_momentum`, `restrict_point_symmetry`), which reads the
+            // charge of each determinant. A tapered problem's determinants are tapered bits, so
+            // that check reads none and would pass every group unchecked: refuse instead.
+            if self.momentum.is_some() || self.point_symmetry.is_some() {
+                return Err(Error::Invalid(
+                    "the Hamiltonian-variational ansatz does not combine with taper=True and a \
+                     crystal momentum or point symmetry: the groups of a tapered register cannot \
+                     be checked against those labels (taper=False keeps the check)"
+                        .into(),
+                ));
+            }
+            let mut problem = self.copy()?;
+            problem.use_hva(
+                options.layers,
+                &options.evolution,
+                options.order,
+                options.steps,
+                options.seed_angle,
+            )?;
+            return Ok(problem);
+        }
+        if self.symmetry_sector.is_some() {
             return Err(Error::Invalid(
-                "the Hamiltonian-variational ansatz is built from the untapered Hamiltonian groups and cannot be tapered".into(),
+                "the Hamiltonian-variational ansatz is rebuilt on the whole register, and its \
+                 Trotter stages leave the number sector: it does not combine with the symmetry \
+                 sector"
+                    .into(),
             ));
         }
         let encoding = Encoding::new(
@@ -143,9 +183,11 @@ impl QuantumProblem {
         {
             return Err(Error::Invalid("HVA needs positive layers/steps, exact or trotter evolution, order 1 or 2 and a finite seed angle".into()));
         }
-        if self.taper.is_some() {
+        if self.symmetry_sector.is_some() {
             return Err(Error::Invalid(
-                "the Hamiltonian-variational ansatz is built from the untapered Hamiltonian groups and cannot be tapered".into(),
+                "the Hamiltonian-variational ansatz does not combine with the symmetry sector: \
+                 its Trotter stages leave the sector the basis was restricted to"
+                    .into(),
             ));
         }
         if self.hamiltonian.decomposition.is_empty() {

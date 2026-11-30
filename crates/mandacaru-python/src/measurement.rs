@@ -48,6 +48,16 @@ pub fn budget_check(
     ))
 }
 
+/// Whether a shot-based ADAPT run measures the pool's gradients on the device, from its growth
+/// cap and its `convergence` dict (`measurement::pool_gradients_measured`).
+#[pyfunction]
+pub fn pool_gradients_measured(
+    max_growth: usize,
+    convergence: std::collections::HashMap<String, Option<f64>>,
+) -> bool {
+    measurement::pool_gradients_measured(max_growth, convergence.get("gradient").copied().flatten())
+}
+
 /// `1 / sqrt(shots)`, zero without shots (`measurement::estimator_precision`).
 #[pyfunction]
 pub fn estimator_precision(shots: u64) -> f64 {

@@ -138,6 +138,85 @@ def foreign_residue(package):
     return failures
 
 
+# The crystal's operations are detected once, by `space_group::detect` (one pair of tolerances, one
+# lattice convention, one moment filter). `find` and `Cell` are the search's primitives: outside
+# `space_group/` (and the tests) they would reopen the disagreement between the setup, the log, the
+# views and the supercell that `detect` closed.
+SEARCH_PRIMITIVES = re.compile(r"\bspace_group\s*::\s*(?:find|Cell)\b")
+USE_DECLARATION = re.compile(r"\buse\s+([^;]*);")
+
+
+def use_leaves(tree):
+    """The leaves of a Rust `use` tree as ``(path, alias)``, nested groups expanded.
+
+    ``a::{b as c, d::{e, *}}`` gives ``(("a", "b"), "c")``, ``(("a", "d", "e"), None)`` and
+    ``(("a", "d", "*"), None)``: the whole path of a name, so a group, a glob, an `as` alias and a
+    nested group are all read the way the compiler reads them.
+    """
+    tree = " ".join(tree.split())
+    brace = tree.find("{")
+    if brace < 0:
+        path, _, alias = tree.partition(" as ")
+        return [(tuple(p.strip() for p in path.split("::") if p.strip()), alias.strip() or None)]
+    prefix = tuple(p.strip() for p in tree[:brace].split("::") if p.strip())
+    inner, parts, depth, start = tree[brace + 1 : tree.rindex("}")], [], 0, 0
+    for index, char in enumerate(inner):
+        depth += (char == "{") - (char == "}")
+        if char == "," and depth == 0:
+            parts.append(inner[start:index])
+            start = index + 1
+    parts.append(inner[start:])
+    return [
+        (prefix + path, alias)
+        for part in parts
+        if part.strip()
+        for path, alias in use_leaves(part)
+    ]
+
+
+def search_primitive_imports(source):
+    """The `use` leaves of ``source`` that reach the search's primitives outside their module.
+
+    A leaf is one when it names `space_group::find` or `space_group::Cell`, glob-imports
+    `space_group::*`, or renames the module itself (`space_group as sg`, `space_group::{self as
+    sg}`), which would hide the path from the direct check. Comments and strings are stripped first.
+    """
+    source = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', "", source, flags=re.S)
+    found = []
+    for match in USE_DECLARATION.finditer(source):
+        for path, alias in use_leaves(match.group(1)):
+            if "space_group" not in path:
+                continue
+            tail = path[path.index("space_group") + 1 :]
+            direct = bool(tail) and tail[0] in ("find", "Cell", "*")
+            renamed = alias is not None and tail in ((), ("self",))
+            if direct or renamed:
+                line = source.count("\n", 0, match.start()) + 1
+                found.append((line, "::".join(path) + (f" as {alias}" if alias else "")))
+    return found
+
+
+def check_detection_owner():
+    failures = []
+    owner = ROOT / "crates/mandacaru-periodic/src/space_group"
+    for path in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
+        if owner in path.parents:
+            continue
+        text = path.read_text()
+        source = re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', "", text, flags=re.S)
+        hits = [
+            (source.count("\n", 0, match.start()) + 1, match.group(0))
+            for match in SEARCH_PRIMITIVES.finditer(source)
+        ]
+        for line, name in sorted(hits + search_primitive_imports(text)):
+            failures.append(
+                f"{path.relative_to(ROOT)}:{line}: `{name}` reaches the search primitives "
+                "(`find`, `Cell`) outside space_group/: detect the operations with "
+                "`space_group::detect`"
+            )
+    return failures
+
+
 def check(dates=False):
     failures = []
     failures.extend(foreign_residue(PACKAGE))
@@ -311,6 +390,7 @@ def check(dates=False):
             failures.append(
                 f"calculator contains process-global or compiler operation: {forbidden}"
             )
+    failures.extend(check_detection_owner())
     failures.extend(check_numerics())
     if dates:
         failures.extend(check_numerics_dates())

@@ -119,7 +119,10 @@ impl Atom {
         for entry in entries {
             let l = data::count(&entry["l"])?;
             let radius = data::number(&entry["radius"])?;
-            if l > 8 || radius <= 0. || radius > radial.as_slice()[n - 1] {
+            if l > mandacaru_models::atom::MAX_L
+                || radius <= 0.
+                || radius > radial.as_slice()[n - 1]
+            {
                 return Err(invalid("invalid PAW augmentation radial channel"));
             }
             let qkeys = entry["wavevectors"]

@@ -1,6 +1,7 @@
 //! Checked uniform-grid radial eigensolves and not-a-knot cubic interpolation.
 use super::invalid;
 use mandacaru_math::{kernels, product, spline::Cubic, Buffer, Context, Result};
+use mandacaru_models::atom::MAX_L;
 
 #[derive(Debug)]
 pub struct Table {
@@ -135,7 +136,7 @@ pub fn confined(
         || n >= intervals
         || intervals > i32::MAX as usize
         || l >= n
-        || l > 8
+        || l > MAX_L
         || !z.is_finite()
         || z <= 0.
         || !radius.is_finite()

@@ -9,7 +9,7 @@ use super::{
     data::{Dataset, EditDataset, EditKind, EditState, State},
     graph::{BipartiteGraph, Candidates, Matrix},
     network::{self, Parameters},
-    ranker::{PairwiseRanker, PairwiseSample, Ranker, Sample, DESCRIPTORS},
+    ranker::{floored_spread, PairwiseRanker, PairwiseSample, Ranker, Sample, DESCRIPTORS},
 };
 use mandacaru_math::{autodiff::Tape, product, random::Rng, Context, Error, Result};
 use serde_json::{json, Value};
@@ -515,11 +515,8 @@ fn normalized(states: &[&State]) -> ([f64; 9], [f64; 9], f64) {
             }
         }
     }
-    for v in &mut std {
-        *v = v.sqrt();
-        if *v <= 1e-12 {
-            *v = 1.;
-        }
+    for (v, m) in std.iter_mut().zip(&mean) {
+        *v = floored_spread(v.sqrt(), *m);
     }
     (mean, std, if variance > 0. { variance.sqrt() } else { 1. })
 }
@@ -623,7 +620,7 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
                     embeddings.insert(identity, pair);
                     pair
                 };
-                let output = network::head(
+                let output = network::training_head(
                     &mut tape,
                     &variables,
                     (zh, za),
@@ -984,7 +981,7 @@ fn train_edit_gnn(
                 embeddings.insert(id_ptr, pair);
                 pair
             };
-            let output = network::head(
+            let output = network::training_head(
                 &mut tape,
                 &variables,
                 (zh, za),

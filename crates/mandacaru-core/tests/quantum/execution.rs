@@ -339,6 +339,91 @@ fn adapt_stop_during_pool_gradient_measurement_keeps_the_accepted_ansatz() {
 }
 
 #[test]
+fn a_capped_run_without_a_gradient_test_measures_no_pool_gradient() {
+    let ctx = context();
+    let problem = h2(&ctx);
+    // The cap is one growth step and the gradient test is off: the first operator is chosen
+    // from the exact gradients at the reference, so no later call may ask the device for the
+    // pool's commutators. Those calls are the ones whose observables differ from the energy's.
+    let executor = Executor::new(&problem, 0);
+    let pool_calls = Cell::new(0);
+    let mut call = |requests: &[Request]| {
+        if requests[0].observables.len() != executor.measured_labels {
+            pool_calls.set(pool_calls.get() + 1);
+        }
+        Ok(executor.call(requests))
+    };
+    let mut execution = CircuitExecution::new(&mut call);
+    let mut capped = options(true, Method::NelderMead, true);
+    capped.max_growth = 1;
+    capped.gradient_tolerance = None;
+    capped.energy_tolerance = Some(1e-6);
+    let result = problem
+        .solve_executed(&capped, None, None, &mut execution)
+        .unwrap();
+    assert_eq!(pool_calls.get(), 0);
+    assert_eq!(result.indices.len(), 1);
+    assert!(result.final_gradient.is_nan() && !result.budget_stopped);
+    assert_eq!(result.energy, *executor.energies.borrow().last().unwrap());
+
+    // With the test on, the same run measures the pool once, at the cap, and reports the gradient.
+    let executor = Executor::new(&problem, 0);
+    let pool_calls = Cell::new(0);
+    let mut call = |requests: &[Request]| {
+        if requests[0].observables.len() != executor.measured_labels {
+            pool_calls.set(pool_calls.get() + 1);
+        }
+        Ok(executor.call(requests))
+    };
+    let mut execution = CircuitExecution::new(&mut call);
+    capped.gradient_tolerance = Some(1e-7);
+    capped.energy_tolerance = None;
+    let result = problem
+        .solve_executed(&capped, None, None, &mut execution)
+        .unwrap();
+    assert_eq!(pool_calls.get(), 1);
+    assert!(result.final_gradient.is_finite());
+}
+
+#[test]
+fn the_pool_is_measured_before_the_cap_and_at_it_only_with_a_gradient_test() {
+    use mandacaru_quantum::measurement::pool_gradients_measured;
+    assert!(pool_gradients_measured(2, None));
+    assert!(pool_gradients_measured(50, None));
+    assert!(pool_gradients_measured(1, Some(1e-3)));
+    assert!(!pool_gradients_measured(1, None));
+    assert!(!pool_gradients_measured(0, None));
+}
+
+#[test]
+fn mitigated_expectations_may_pass_one_but_never_be_non_finite() {
+    let ctx = context();
+    let problem = h2(&ctx);
+    // Zero-noise extrapolation returns values outside [-1, 1] (a fit through noisy points); the
+    // executor takes every finite one and refuses the first that is not (a diverged fit gives NaN).
+    let mut solve = |value: f64| {
+        let mut call = |requests: &[Request]| {
+            Ok(Response::Expectations(
+                requests
+                    .iter()
+                    .map(|r| vec![value; r.observables.len()])
+                    .collect(),
+            ))
+        };
+        let mut execution = CircuitExecution::new(&mut call);
+        let mut reference = options(true, Method::NelderMead, true);
+        reference.max_growth = 0;
+        problem.solve_executed(&reference, None, None, &mut execution)
+    };
+    assert!(solve(1.7).is_ok());
+    assert!(solve(-250.0).is_ok());
+    for bad in [f64::NAN, f64::INFINITY] {
+        let error = solve(bad).err().expect("a non-finite expectation is refused");
+        assert!(error.to_string().contains("invalid Pauli expectations"));
+    }
+}
+
+#[test]
 fn an_uninterrupted_executed_run_is_not_flagged() {
     let ctx = context();
     let problem = h2(&ctx);

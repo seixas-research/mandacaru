@@ -5,10 +5,7 @@ pub(crate) fn sym_field(c: &Crystal, field: &[f64], out: &mut [f64]) {
         out.copy_from_slice(field);
         return;
     }
-    for k in 0..field.len() {
-        out[k] =
-            c.permutations.iter().map(|p| field[p[k]]).sum::<f64>() / c.permutations.len() as f64;
-    }
+    crate::node_map::average(c.grid.index.shape(), &c.permutations, field, out);
 }
 
 /// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
@@ -59,10 +56,9 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
         .map(|m| m.transpose())
         .collect();
     let inv_n = 1. / c.permutations.len() as f64;
-    for k in 0..n {
+    crate::node_map::walk(c.grid.index.shape(), &c.permutations, |k, images| {
         let mut sum = nalgebra::Vector3::<f64>::zeros();
-        for (perm, m_t) in c.permutations.iter().zip(&axial_t) {
-            let p = perm[k];
+        for (&p, m_t) in images.iter().zip(&axial_t) {
             sum +=
                 m_t * nalgebra::Vector3::new(fields[n + p], fields[2 * n + p], fields[3 * n + p]);
         }
@@ -70,7 +66,7 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
         out[n + k] = avg[0];
         out[2 * n + k] = avg[1];
         out[3 * n + k] = avg[2];
-    }
+    });
     Ok(())
 }
 pub(crate) fn reciprocal(c: &Crystal, fft: &mut Fft3, input: &[f64]) -> Result<Buffer<C64>> {

@@ -22,6 +22,10 @@
 //! The grid passes run on the calculator's lanes, one trial vector per task, each serial and in
 //! a fixed order, so the result is the same for every thread count.
 use super::lane::{GridLane, Kernels};
+use super::restricted::{
+    columns, contract, exchange_products, local_elements_on, pair_density_on, spread, Products,
+    Selection,
+};
 use super::{invalid, Spin};
 use crate::{dft, integrals::Eri, MeanField, MolecularIntegrals};
 use mandacaru_math::{
@@ -215,6 +219,8 @@ pub struct Response<'a> {
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density, so on the singlet only.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
+    /// The orbital-pair products applied so far (`super::restricted`).
+    products: Products,
 }
 
 /// What a collinear reference needs to be for this module, or the reason it is refused.
@@ -368,6 +374,7 @@ impl<'a> Response<'a> {
             meta: None,
             hubbard: None,
             nonlocal: None,
+            products: Products::default(),
         };
         if coupling == realtime::Kernel::Independent {
             return Ok(response);
@@ -561,6 +568,24 @@ impl<'a> Response<'a> {
                 *k -= co.transpose() * up * cv * self.exchange;
             }
         }
+        let pairs = self.o * self.v;
+        if self.samples.is_some() && self.meta.is_none() {
+            self.products
+                .add(count * 2 * pairs * self.integrals.grid.index.points());
+        }
+        if singlet {
+            self.products.add(count * 2 * pairs * self.pairs.len());
+        }
+        if let Some(factors) = &self.factors {
+            let factor_count = factors.weights.len();
+            if singlet && self.factor_coulomb {
+                self.products.add(count * 2 * pairs * factor_count);
+            }
+            if self.exchange != 0. {
+                self.products
+                    .add(count * exchange_products(factor_count, pairs, self.o, self.v));
+            }
+        }
         for (c, k) in kernels.iter().enumerate() {
             out.set_column(c, &nalgebra::DVector::from_vec(self.flat(k)));
         }
@@ -580,6 +605,10 @@ impl<'a> Response<'a> {
                 let k = factors.exchange(&y, -1.) * -self.exchange;
                 out.set_column(c, &nalgebra::DVector::from_vec(self.flat(&k)));
             }
+            self.products.add(
+                block.ncols()
+                    * exchange_products(factors.weights.len(), self.o * self.v, self.o, self.v),
+            );
         }
         if let Some(hubbard) = &self.hubbard {
             for c in 0..block.ncols() {
@@ -792,6 +821,226 @@ impl super::Operator for Response<'_> {
     }
     fn spin(&self) -> Spin {
         self.spin
+    }
+    fn frames(&self) -> Vec<super::blocks::Frame<'_>> {
+        vec![super::blocks::Frame {
+            orbitals: &self.orbitals,
+            occupied: self.o,
+            empty: self.v,
+        }]
+    }
+    fn products(&self) -> u64 {
+        self.products.get()
+    }
+}
+
+impl<'a> super::Restrict for Response<'a> {
+    type On<'s>
+        = RestrictedResponse<'s, 'a>
+    where
+        Self: 's;
+    fn restrict<'s>(&'s self, members: &[usize]) -> Result<Self::On<'s>> {
+        let refuse = |term: &str| {
+            Err(mandacaru_math::Error::Unsupported(format!(
+                "the response operator has a {term} term with no pair-restricted form, so it \
+                 cannot be solved by irrep"
+            )))
+        };
+        if self.meta.is_some() {
+            return refuse("meta-GGA");
+        }
+        if self.hubbard.is_some() {
+            return refuse("+U");
+        }
+        if self.polarization.is_some() {
+            return refuse("spin-polarization of a screened hybrid");
+        }
+        if members.iter().any(|&t| t >= self.dimension()) {
+            return Err(invalid("an irrep block names a transition out of range"));
+        }
+        Ok(RestrictedResponse {
+            parent: self,
+            delta: members.iter().map(|&t| self.delta[t]).collect(),
+            selection: Selection::new(self.o, self.v, members.iter().copied()),
+        })
+    }
+}
+
+/// The closed-shell response operator over the orbital pairs of one irrep's block: the same
+/// kernel as [`Response`], each pass over only the block's pairs (`super::restricted`), on vectors
+/// of the block's length.
+pub struct RestrictedResponse<'s, 'a> {
+    parent: &'s Response<'a>,
+    delta: Vec<f64>,
+    selection: Selection,
+}
+
+impl Response<'_> {
+    /// The grid part of the kernel of one trial vector over the pairs of `selection` (`y` at
+    /// those pairs): Hartree and XC, the shared pipeline on the spin changes `(d, +-d)`.
+    fn grid_kernel_on(
+        &self,
+        selection: &Selection,
+        y: &[f64],
+        lane: &mut GridLane,
+    ) -> Result<Vec<f64>> {
+        let samples = self
+            .samples
+            .as_ref()
+            .ok_or_else(|| invalid("this response has no orbital samples"))?
+            .as_slice();
+        let grid = &self.integrals.grid.index;
+        let n = grid.points();
+        let sign = self.sign();
+        let (up, down) = lane.densities.as_mut_slice().split_at_mut(n);
+        pair_density_on(samples, n, self.o, selection, y, up)?;
+        for (d, u) in down.iter_mut().zip(up.iter()) {
+            *d = sign * u;
+        }
+        lane.potential(self.integrals, &self.kernels())?;
+        local_elements_on(
+            samples,
+            n,
+            self.o,
+            selection,
+            &lane.potentials.as_slice()[..n],
+            grid.dv(),
+        )
+    }
+}
+
+impl RestrictedResponse<'_, '_> {
+    /// `<i| F1[dD_sym(y)] |a>` at the pairs of the block, of every column.
+    fn symmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        let (p, selection) = (self.parent, &self.selection);
+        let size = self.delta.len();
+        if block.nrows() != size {
+            return Err(invalid(
+                "a trial block does not match the irrep's dimension",
+            ));
+        }
+        let count = block.ncols();
+        let singlet = p.spin == Spin::Singlet;
+        let ys = columns(block);
+        let mut kernels: Vec<Vec<f64>> = vec![vec![0.; size]; count];
+        if p.samples.is_some() {
+            let grid =
+                GridLane::columns(p.integrals, p.poisson, &p.kernels(), count, |lane, c| {
+                    p.grid_kernel_on(selection, ys[c], lane)
+                })?;
+            for (k, g) in kernels.iter_mut().zip(grid) {
+                for (x, y) in k.iter_mut().zip(g) {
+                    *x += y;
+                }
+            }
+            p.products
+                .add(count * 2 * size * p.integrals.grid.index.points());
+        }
+        for (k, &y) in kernels.iter_mut().zip(&ys) {
+            if singlet {
+                for (w, b) in &p.pairs {
+                    let moment = contract(b, selection, y);
+                    spread(b, selection, 4. * w * moment, k);
+                }
+            }
+            if let Some(factors) = &p.factors {
+                if singlet && p.factor_coulomb {
+                    for (l, &w) in factors.ov.iter().zip(&factors.weights) {
+                        spread(l, selection, 4. * w * contract(l, selection, y), k);
+                    }
+                }
+                if p.exchange != 0. {
+                    for (x, e) in k.iter_mut().zip(factors.exchange_on(selection, y, 1.)) {
+                        *x -= e * p.exchange;
+                    }
+                }
+            }
+        }
+        if singlet {
+            p.products.add(count * 2 * size * p.pairs.len());
+        }
+        if let Some(factors) = &p.factors {
+            let factor_count = factors.weights.len();
+            if singlet && p.factor_coulomb {
+                p.products.add(count * 2 * size * factor_count);
+            }
+            if p.exchange != 0. {
+                p.products.add(
+                    count
+                        * exchange_products(
+                            factor_count,
+                            size,
+                            selection.rows.len(),
+                            selection.cols.len(),
+                        ),
+                );
+            }
+        }
+        Ok(DMatrix::from_fn(size, count, |r, c| kernels[c][r]))
+    }
+    /// `<i| F1[dD_anti(y)] |a>` at the pairs of the block, of every column (the exchange).
+    fn antisymmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        let (p, selection) = (self.parent, &self.selection);
+        let size = self.delta.len();
+        if block.nrows() != size {
+            return Err(invalid(
+                "a trial block does not match the irrep's dimension",
+            ));
+        }
+        let mut out = DMatrix::zeros(size, block.ncols());
+        if let (Some(factors), true) = (&p.factors, p.exchange != 0.) {
+            for (c, y) in columns(block).into_iter().enumerate() {
+                let k = factors.exchange_on(selection, y, -1.);
+                for (r, e) in k.into_iter().enumerate() {
+                    out[(r, c)] = e * -p.exchange;
+                }
+            }
+            p.products.add(
+                block.ncols()
+                    * exchange_products(
+                        factors.weights.len(),
+                        size,
+                        selection.rows.len(),
+                        selection.cols.len(),
+                    ),
+            );
+        }
+        Ok(out)
+    }
+}
+
+impl super::Operator for RestrictedResponse<'_, '_> {
+    fn dimension(&self) -> usize {
+        self.delta.len()
+    }
+    fn delta(&self) -> &[f64] {
+        &self.delta
+    }
+    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        Ok(super::with_gaps(
+            &self.delta,
+            block,
+            self.symmetric_kernel(block)?,
+        ))
+    }
+    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        Ok(super::with_gaps(
+            &self.delta,
+            block,
+            self.antisymmetric_kernel(block)?,
+        ))
+    }
+    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+        let symmetric = self.symmetric_kernel(block)?;
+        let antisymmetric = self.antisymmetric_kernel(block)?;
+        Ok(super::with_gaps(
+            &self.delta,
+            block,
+            (symmetric + antisymmetric) * 0.5,
+        ))
+    }
+    fn spin(&self) -> Spin {
+        self.parent.spin
     }
 }
 

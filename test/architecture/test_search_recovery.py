@@ -54,11 +54,13 @@ def test_native_search_preserves_state_energy_checkpoint_and_records(tmp_path, m
         assert (tmp_path / "store" / "problems" / f"{row['problem_id']}.json").exists()
         assert sum(row["source_probabilities"]) == pytest.approx(1.)
         assert row["delta_energy"] == pytest.approx(row["energy"] - row["source_energy"])
-        # Each operator of the source carries its importance and its removal weight.
-        assert len(row["source_importances"]) == len(row["source"]) == len(row["source_removal"])
-        assert all(value >= 0 for value in row["source_importances"])
+        # Each operator of the source carries its removal weight: positional, so it rises
+        # strictly toward the end of the sequence (the last operator is the least important).
+        assert len(row["source"]) == len(row["source_removal"])
+        assert not any("importance" in key for key in row)
         if row["source"]:
             assert sum(row["source_removal"]) == pytest.approx(1.)
+            assert all(a < b for a, b in zip(row["source_removal"], row["source_removal"][1:]))
 
 
 def test_architecture_search_rejects_invalid_controls():
@@ -68,6 +70,9 @@ def test_architecture_search_rejects_invalid_controls():
                     {"replicas": 0}, {"replicas": 1.5}, {"replicas": 2, "replica_spacing": 0.5},
                     {"replicas": 2, "replica_spacing": float("inf")},
                     {"replica_spacing": 3.0},
+                    {"position_temperature": 0.0}, {"position_temperature": -0.5},
+                    {"position_temperature": float("inf")}, {"position_temperature": float("nan")},
+                    {"position_temperature": True}, {"position_temperature": "0.5"},
                     {"replicas": 2, "temperature": 0.0}):
         with pytest.raises((TypeError, ValueError)):
             with calculator(**options) as calc:

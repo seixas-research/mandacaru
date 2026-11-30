@@ -157,7 +157,7 @@ def test_classical_options_cannot_silently_request_quantum_work(option):
 @pytest.mark.parametrize("option", [
     {"seed": 3}, {"max_length": 5}, {"min_length": 1}, {"temperature": 0.05},
     {"length_penalty": 0.01}, {"warm_start": False}, {"replace_start": "inherit"},
-    {"proposal_temperature": 0.5}, {"proposal": "uniform"},
+    {"proposal_temperature": 0.5}, {"position_temperature": 0.25}, {"proposal": "uniform"},
     {"move_weights": {"insert": 1.0}}, {"replicas": 2}, {"replica_spacing": 3.0}])
 def test_search_controls_are_refused_outside_the_search_methods(method, option):
     """These steer the architecture search of vasqa and valsqa only."""
@@ -193,6 +193,35 @@ def test_options_a_method_uses_are_accepted():
     Mandacaru(method="vqe", pool="qeb", trace=False)
     # a default value is never "given": naming it changes nothing
     Mandacaru(method="rhf", xc=None, spin=False, pool=None, seed=None, trace=False)
+
+
+def test_scf_symmetrize_is_a_flag_validated_at_construction():
+    """scf_options["symmetrize"] is True or False; any other value raises ValueError naming it."""
+    Mandacaru(method="rhf", scf_options={"symmetrize": True}, trace=False)
+    with pytest.raises(ValueError, match="symmetrize"):
+        Mandacaru(method="rhf", scf_options={"symmetrize": "yes"}, trace=False)
+
+
+def test_a_projected_scf_names_its_point_group_in_the_run_log(tmp_path):
+    """The ``scf_symmetrization`` line names the group the density was projected onto and its order;
+    a run that did not project writes no such line."""
+    from mandacaru.utils.logging import reset_log
+
+    def water():
+        return Atoms("OH2", cell=[8.4] * 3,
+                     positions=[[4.2, 4.2, 4.2], [4.2 - 0.7569, 4.2, 4.2 + 0.5859], [4.2 + 0.7569, 4.2, 4.2 + 0.5859]])
+
+    texts = {}
+    for symmetrize in (True, False):
+        path = str(tmp_path / f"water_{symmetrize}.txt")
+        atoms = water()
+        atoms.calc = Mandacaru(method="rhf", grid_spacing=0.35, scf_options={"symmetrize": symmetrize}, txt=path)
+        atoms.get_potential_energy()
+        reset_log(path)
+        with open(path, encoding="utf-8") as fh:
+            texts[symmetrize] = fh.read()
+    assert "scf_symmetrization: density projected at every iteration onto the point group C2v, order 4" in texts[True]
+    assert "scf_symmetrization" not in texts[False]
 
 
 def test_the_hamiltonian_export_controls_stay_available_to_classical_methods():

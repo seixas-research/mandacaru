@@ -213,12 +213,20 @@ fn decade(x: f64) -> i32 {
 struct Bins {
     all: f64,
     skipped: usize,
+    /// Points on the local-density correlation's kink ([`on_correlation_kink`]), not differenced:
+    /// a function of where the density draw falls, not a stencil that failed to be smooth. They
+    /// are not in `total`, so they never widen the denominator of the `skipped` cap.
+    kinked: usize,
+    /// The points that were differenced (smooth or not), the kinked ones excluded.
     total: usize,
     mu: BTreeMap<i32, f64>,
     om: BTreeMap<i32, f64>,
     worst: Option<(f64, Fields)>,
 }
 impl Bins {
+    fn exclude_kink(&mut self) {
+        self.kinked += 1;
+    }
     fn add(&mut self, fields: &Fields, err: Option<f64>) {
         self.total += 1;
         let Some(err) = err else {
@@ -237,8 +245,8 @@ impl Bins {
     }
     fn report(&self, label: &str) {
         println!(
-            "{label}: max {:.3e}, {} points, {} skipped (stencil not smooth)",
-            self.all, self.total, self.skipped
+            "{label}: max {:.3e}, {} points differenced, {} skipped (stencil not smooth), {} more on the correlation kink (not differenced)",
+            self.all, self.total, self.skipped, self.kinked
         );
         let fmt = |m: &BTreeMap<i32, f64>| {
             m.iter()
@@ -343,11 +351,41 @@ fn fd_noise(name: &str) -> f64 {
     }
 }
 
+/// The range the density `n` of every generated state is drawn from, log-uniformly
+/// (`Rng::log_between` in `noncollinear`).
+const DENSITY_RANGE: (f64, f64) = (1e-4, 20.);
+
+/// The density of the local-density correlation's branch switch, `r_s = 1`: `n = 3 / (4 pi)`.
+const KINK_DENSITY: f64 = 0.75 / std::f64::consts::PI;
+
+/// A point is on the kink when its density is within this fraction of [`KINK_DENSITY`].
+const KINK_WINDOW: f64 = 0.02;
+
+/// The share of a log-uniform draw over [`DENSITY_RANGE`] that falls in the window of the kink:
+/// `ln((1 + w) / (1 - w)) / ln(hi / lo)`, 0.33 percent for the present constants.
+fn kink_share() -> f64 {
+    ((1. + KINK_WINDOW) / (1. - KINK_WINDOW)).ln() / (DENSITY_RANGE.1 / DENSITY_RANGE.0).ln()
+}
+
+/// The most points of `drawn` that may sit on the kink: the mean `kink_share() * drawn` plus five
+/// standard deviations and one (a Poisson tail below 1e-6). 0.4 of the 126 points of a
+/// componentwise class (the cap is then 4), 17 of the 5263 of a random-direction one. The seeds
+/// are fixed; a larger count means the window or the draw changed. Applied to each class and to
+/// the points of all the classes of a test together: a defect that doubled the density near the
+/// kink would be inside one class's scatter and outside the pooled one.
+fn max_kinked(drawn: usize) -> usize {
+    let mean = kink_share() * drawn as f64;
+    (mean + 5. * mean.sqrt() + 1.) as usize
+}
+
 /// The local-density correlation switches branch at `r_s = 1`, `n = 3 / (4 pi)`, where its second
 /// derivative jumps: a central difference of a first derivative across it is not a derivative of
-/// a smooth function. Points within two percent of it are not differenced (counted as skipped).
+/// a smooth function. Points within [`KINK_WINDOW`] of it are not differenced; they are counted
+/// apart from the stencils that were not smooth (`Bins::kinked`), since how many a class draws is
+/// a matter of where its densities fall (three of 126 in the weak-gradient class
+/// `mu/n 1e-6..1e-2`, all at `n` near 0.2387).
 fn on_correlation_kink(name: &str, f: &Fields) -> bool {
-    name == "lda" && (f.n / (0.75 / std::f64::consts::PI) - 1.).abs() < 0.02
+    name == "lda" && (f.n / KINK_DENSITY - 1.).abs() < KINK_WINDOW
 }
 
 /// Step scale of each of the 16 fields.
@@ -667,7 +705,9 @@ fn gate_directions(fd: Fd, f: &Fields, mut probe: Rng) -> Vec<[f64; 16]> {
 /// function, on one of the two branch curves of the same line, shows a miss a tenth of the layer's
 /// or a kink of its own. Every such point is counted by kind (dropped by the gap, above the gate with a
 /// smooth gap) with the largest miss, per class and in total; any point it does not explain fails.
-/// The semilocal functionals keep the plain 2 percent cap on dropped stencils.
+/// The semilocal functionals keep the plain 2 percent cap on dropped stencils; the points of the
+/// local-density correlation's kink are counted apart (outside that cap's denominator), with their
+/// own cap per class ([`max_kinked`]).
 fn gate<F: Fn(&Semilocal, &Fields, &mut Rng) -> Option<Stencil> + Sync>(
     label: &str,
     name: &str,
@@ -686,12 +726,13 @@ fn gate<F: Fn(&Semilocal, &Fields, &mut Rng) -> Option<Stencil> + Sync>(
     let (mut passed, mut dropped_total, mut above_total, mut points) =
         (0usize, 0usize, 0usize, 0usize);
     let mut worst_attributed = 0.0f64;
+    let (mut pooled_kinked, mut pooled_drawn) = (0usize, 0usize);
     for (ci, class) in all.iter().enumerate() {
         let dropped = AtomicUsize::new(0);
         let above = AtomicUsize::new(0);
         let results = run(per_class, |i| {
             let mut rng = Rng(0xA5A5_0000 + (ci as u64) * 1_000_003 + i as u64);
-            let f = noncollinear(&mut rng, class.mu, class.om, (1e-4, 20.));
+            let f = noncollinear(&mut rng, class.mu, class.om, DENSITY_RANGE);
             if on_correlation_kink(name, &f) {
                 return (f, None, 0.);
             }
@@ -724,7 +765,11 @@ fn gate<F: Fn(&Semilocal, &Fields, &mut Rng) -> Option<Stencil> + Sync>(
         });
         let mut bins = Bins::default();
         for (f, e, _) in &results {
-            bins.add(f, *e);
+            if on_correlation_kink(name, f) {
+                bins.exclude_kink();
+            } else {
+                bins.add(f, *e);
+            }
         }
         bins.report(&format!("{label} [{name}] {}", class.name));
         let (dropped, above) = (
@@ -752,6 +797,17 @@ fn gate<F: Fn(&Semilocal, &Fields, &mut Rng) -> Option<Stencil> + Sync>(
             bins.skipped,
             bins.total
         );
+        // the kink exclusion is a window of 2 percent of the density on each side of one value:
+        // the draw's own scatter, never the bulk of a class (see `max_kinked`)
+        let cap = max_kinked(bins.total + bins.kinked);
+        assert!(
+            bins.kinked <= cap,
+            "{label} [{name}] {}: {} points sit on the correlation kink (at most {cap})",
+            class.name,
+            bins.kinked
+        );
+        pooled_kinked += bins.kinked;
+        pooled_drawn += bins.total + bins.kinked;
         assert!(
             bins.all < tolerance,
             "{label} [{name}] {}: {:.3e} >= {tolerance:.0e}",
@@ -759,6 +815,14 @@ fn gate<F: Fn(&Semilocal, &Fields, &mut Rng) -> Option<Stencil> + Sync>(
             bins.all
         );
     }
+    // The classes together: each is inside its own scatter, a defect that raised the density of
+    // the draw near the kink in all of them is not inside the pooled one.
+    assert!(
+        pooled_kinked <= max_kinked(pooled_drawn),
+        "{label} [{name}]: {pooled_kinked} of {pooled_drawn} points sit on the correlation kink \
+         (at most {})",
+        max_kinked(pooled_drawn)
+    );
     if hybrid {
         println!(
             "{label} [{name}] in total: {passed} of {points} stencils agree within the gate, {dropped_total} dropped by the gap and {above_total} above the gate with a smooth gap (all explained by the engine's own function), largest explained miss {worst_attributed:.2e}"
@@ -1132,7 +1196,7 @@ fn rotation_gate(name: &str, relativistic: bool) {
     for (ci, class) in all.iter().enumerate() {
         let results = run(per_class, |i| {
             let mut rng = Rng(0xB0B0_0000 + (ci as u64) * 555_557 + i as u64);
-            let f = noncollinear(&mut rng, class.mu, class.om, (1e-4, 20.));
+            let f = noncollinear(&mut rng, class.mu, class.om, DENSITY_RANGE);
             let (spin, space) = (rotation(&mut rng), rotation(&mut rng));
             let r = rotated(&f, &spin, &space);
             let (a, b) = (evaluate(&p, &f).unwrap(), evaluate(&p, &r).unwrap());
@@ -1480,7 +1544,7 @@ fn noether_gate(name: &str, relativistic: bool) {
     for (ci, class) in all.iter().enumerate() {
         let results = run(per_class, |i| {
             let mut rng = Rng(0xD00D_0000 + (ci as u64) * 444_443 + i as u64);
-            let f = noncollinear(&mut rng, class.mu, class.om, (1e-4, 20.));
+            let f = noncollinear(&mut rng, class.mu, class.om, DENSITY_RANGE);
             let out = evaluate(&p, &f).unwrap();
             let mut sum = cross3(f.m, out.m);
             let mut scale = dot(f.m, f.m).sqrt() * dot(out.m, out.m).sqrt();

@@ -2,7 +2,10 @@
 //! three-pass channel Gram–Schmidt. No precomputed atomic orbital tables.
 use super::{invalid, radial::Table};
 use mandacaru_math::{kernels, Buffer, Context, Result};
-use mandacaru_models::{atom, atom::AtomOptions};
+use mandacaru_models::{
+    atom,
+    atom::{AtomOptions, MAX_L},
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 struct Function {
@@ -37,7 +40,7 @@ fn radial_state(
 ) -> Result<(Buffer<f64>, f64)> {
     let keep = r.partition_point(|&v| v < radius);
     let h = r[1] - r[0];
-    if keep < 3 || n <= l || n - l > keep || l > 8 {
+    if keep < 3 || n <= l || n - l > keep || l > MAX_L {
         return Err(invalid(
             "radial state is not resolved inside the NAO-AE wall",
         ));

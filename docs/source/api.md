@@ -19,6 +19,11 @@ implemented is in [the not-yet-available table](#not-yet-available).
    :inherited-members: Calculator, BaseCalculator, GetPropertiesMixin, object
 ```
 
+`calc.symmetry_constraint()` returns an ASE constraint that keeps the point group
+of a molecule or the space group of a crystal through a relaxation or a dynamics
+run; attach it with `atoms.set_constraint(...)`
+([Keeping the symmetry](#forces-symmetry-constraint)).
+
 ## Qubit counts without a calculation
 
 ```{eval-rst}

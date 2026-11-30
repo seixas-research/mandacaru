@@ -16,6 +16,45 @@ impl PyModel {
     fn orbital_symmetry_sets(&self) -> Vec<Vec<usize>> {
         self.inner().orbital_symmetry_sets.clone()
     }
+    /// The point-group irreps of the source orbitals of a selection made with `symmetry`
+    /// (`molecular::irreps`), or `None`: `group`, `subgroup`, `generators`, `elements`, `order`,
+    /// `sets` with their `decomposition` (`(signature, count)` pairs; empty when the multiplet is
+    /// not adapted), per orbital `signatures` (`None` without one) and `labels`, `irrep_names`
+    /// by signature bits, `violation`, and `reason` for a molecule whose irreps are unavailable.
+    #[getter]
+    fn orbital_irreps<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(irreps) = &self.inner().orbital_irreps else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("group", &irreps.group)?;
+        out.set_item("subgroup", &irreps.subgroup)?;
+        out.set_item("generators", &irreps.generators)?;
+        out.set_item("elements", &irreps.elements)?;
+        out.set_item("order", irreps.order)?;
+        out.set_item("sets", &irreps.sets)?;
+        let decomposition: Vec<Vec<(Vec<i8>, usize)>> = irreps
+            .decomposition
+            .iter()
+            .map(|set| {
+                set.iter()
+                    .map(|(signature, count)| (signature.0.clone(), *count))
+                    .collect()
+            })
+            .collect();
+        out.set_item("decomposition", decomposition)?;
+        let signatures: Vec<Option<Vec<i8>>> = irreps
+            .orbital
+            .iter()
+            .map(|signature| signature.as_ref().map(|s| s.0.clone()))
+            .collect();
+        out.set_item("signatures", signatures)?;
+        out.set_item("labels", &irreps.labels)?;
+        out.set_item("irrep_names", &irreps.irrep_names)?;
+        out.set_item("violation", irreps.violation)?;
+        out.set_item("reason", &irreps.reason)?;
+        Ok(Some(out))
+    }
     #[getter]
     fn crystal_point_symmetry(&self) -> Option<PointSymmetryTuple> {
         self.inner().crystal_point_symmetry.as_ref().map(|s| {
@@ -44,7 +83,10 @@ impl PyModel {
         } else {
             self.inner().m
         };
-        let two = self.inner().dense_two("two_body").map_err(error)?;
+        let two = self
+            .inner()
+            .dense_two(&self.context, "two_body")
+            .map_err(error)?;
         array(py, &[n, n, n, n], two.to_vec())
     }
     /// The two-body representation and, when double-factorized, its truncation and size.
@@ -112,14 +154,16 @@ impl PyModel {
                 "native MP2 requires a closed-shell spatial model",
             ));
         }
-        let two = model.dense_two("mp2_natural_orbitals").map_err(error)?;
+        let two = model
+            .dense_two(&self.context, "mp2_natural_orbitals")
+            .map_err(error)?;
         let out = py
             .detach(|| {
                 mandacaru_molecular::correlation::natural_orbitals(
                     &self.context,
                     model.m,
                     model.one.as_slice(),
-                    two,
+                    &two,
                     model.particles[0],
                     model.exchange_madelung,
                 )
@@ -212,13 +256,14 @@ impl PyModel {
             inner,
         })
     }
-    #[pyo3(signature=(*,mapping="jordan_wigner",sector=true,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false,measurement="qwc",bloch_momentum=None))]
+    #[pyo3(signature=(*,mapping="jordan_wigner",sector=true,symmetry_sector=false,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false,measurement="qwc",bloch_momentum=None,whole_pool=None))]
     #[allow(clippy::too_many_arguments)]
     fn problem(
         &self,
         py: Python<'_>,
         mapping: &str,
         sector: bool,
+        symmetry_sector: bool,
         dense: bool,
         include_singles: bool,
         sparse: bool,
@@ -228,6 +273,7 @@ impl PyModel {
         register_free: bool,
         measurement: &str,
         bloch_momentum: Option<BlochMomentumSpec>,
+        whole_pool: Option<String>,
     ) -> PyResult<PyQuantumProblem> {
         let measurement = Measurement::parse(measurement).map_err(error)?;
         let precision = crate::quantum::parse_precision(precision)?;
@@ -236,6 +282,7 @@ impl PyModel {
                 let options = ProblemOptions {
                     mapping: mapping.to_string(),
                     sector,
+                    symmetry_sector,
                     dense,
                     include_singles,
                     sparse,
@@ -249,6 +296,7 @@ impl PyModel {
                             mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)
                         })
                         .transpose()?,
+                    whole_pool,
                 };
                 self.inner().problem_with(&self.context, &options)
             })

@@ -1,5 +1,5 @@
 //! A Hubbard chain with a product ansatz of coupled-exchange operators, shared by the tests of the
-//! shared-prefix importances and of the deferred gradient.
+//! deferred gradient.
 use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{storage::Precision, Context, C64};
 use mandacaru_quantum::QuantumProblem;

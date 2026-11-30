@@ -2,8 +2,9 @@
 //! standardization, the pair count and the weights. The weights are checked to be the minimizer
 //! to round-off independently: the gradient of the objective vanishes at them.
 use mandacaru_quantum::{
-    search::learning::ranker::Ranker, search::learning::ranker::Sample,
-    search::learning::ranker::DESCRIPTORS,
+    search::learning::ranker::Ranker,
+    search::learning::ranker::Sample,
+    search::learning::ranker::{floored_spread, DESCRIPTORS, MAXIMUM_STANDARDIZED},
 };
 
 /// Deterministic pseudo-random numbers in [-1, 1).
@@ -146,4 +147,77 @@ fn a_ranker_needs_a_pair() {
     assert!(Ranker::fit(&tied, 1e-2).unwrap().is_none());
     assert!(Ranker::fit(&[], 1e-2).unwrap().is_none());
     assert!(Ranker::fit(&tied, 0.).is_err());
+}
+
+#[test]
+fn the_spread_floor_leaves_a_flat_feature_unscaled_and_the_clip_bounds_a_score() {
+    // The floor is relative to the feature's scale `max(1, |mean|)`.
+    assert_eq!(floored_spread(1e-9, 1.), 1.);
+    assert_eq!(floored_spread(0.1, 1.), 0.1);
+    assert_eq!(floored_spread(5e-3, 10.), 1.);
+    assert_eq!(floored_spread(2e-2, 10.), 2e-2);
+    // Column 0 varies by 1e-9 (below the floor), column 1 by 0.1 (a real feature), column 2 is
+    // random and carries the rest of the target; the others are constant.
+    let mut rng = Lcg(77);
+    let states: Vec<State> = (0..4)
+        .map(|_| {
+            let rows: Vec<[f64; DESCRIPTORS]> = (0..8)
+                .map(|k| {
+                    let sign = if k % 2 == 0 { 1. } else { -1. };
+                    let mut row = [0.; DESCRIPTORS];
+                    row[0] = 1. + 1e-9 * sign;
+                    row[1] = 0.5 + 0.1 * sign;
+                    row[2] = rng.next();
+                    row
+                })
+                .collect();
+            let targets = rows
+                .iter()
+                .map(|r| -(r[1] + r[2]) + 0.1 * rng.next())
+                .collect();
+            (rows, targets)
+        })
+        .collect();
+    let samples: Vec<Sample> = states
+        .iter()
+        .map(|(d, t)| Sample {
+            descriptors: d,
+            targets: t,
+        })
+        .collect();
+    let ranker = Ranker::fit(&samples, 1e-2).unwrap().unwrap();
+    assert_eq!(
+        ranker.std[0], 1.,
+        "a 1e-9 spread is below the floor: unscaled"
+    );
+    assert!(
+        (ranker.std[1] - 0.1).abs() <= 1e-12,
+        "a 0.1 spread is standardized: {}",
+        ranker.std[1]
+    );
+    assert!(
+        ranker.weights[1].abs() > 0.1,
+        "the real feature carries weight"
+    );
+    // An out-of-sample value of the flat feature enters unscaled, not amplified by 1e9.
+    let center = ranker.mean;
+    let score_at = |column: usize, value: f64| {
+        let mut row = center;
+        row[column] = value;
+        ranker.score(&row)
+    };
+    let base = ranker.score(&center);
+    assert_eq!(base, 0.);
+    let flat = score_at(0, center[0] + 0.5) - base;
+    assert!((flat - ranker.weights[0] * 0.5).abs() <= 1e-12, "{flat}");
+    // The standardized value is clipped at apply time: 5 sigma passes, 1e6 sigma is 10.
+    let five = score_at(1, center[1] + 0.5) - base;
+    assert!((five - ranker.weights[1] * 5.).abs() <= 1e-12, "{five}");
+    for sign in [1., -1.] {
+        let far = score_at(1, center[1] + sign * 1e5) - base;
+        assert!(
+            (far - sign * ranker.weights[1] * MAXIMUM_STANDARDIZED).abs() <= 1e-12,
+            "{far}"
+        );
+    }
 }

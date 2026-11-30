@@ -429,7 +429,9 @@ fn semilocal_scf_and_snapshots_do_not_construct_a_hamiltonian() {
     let model = state.model(&integrals).unwrap();
     assert!(state.has_model());
     assert!(integrals.has_eri());
-    assert_eq!(model.two.as_slice().len(), 16);
+    // Two real orbitals: three pairs, six numbers of 8 bytes (the dense tensor has 16 of 16).
+    assert_eq!(model.two.n(), 2);
+    assert_eq!(model.two.stored_bytes(), 6 * 8);
     assert!(std::sync::Arc::ptr_eq(
         &model,
         &state.model(&integrals).unwrap()

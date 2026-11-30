@@ -93,7 +93,7 @@ On a molecule the option is refused.
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
 | `charge` | `0` only: a charged cell would need a background correction. |
-| `transfer` | As on a molecule: `adapt-vqe`, `vasqa` and `valsqa` accept it, `vqe` refuses it. |
+| `transfer` | `adapt-vqe`, `vasqa` and `valsqa` accept it, `vqe` refuses it. It is verified on molecules only: it is declined (`accepted` is `False` in `result.transfer`, and the chain starts empty) where the matched orbital phases are complex, which covers `crystal_orbitals="k-space"`. |
 
 `bloch-vqe` and `bloch-adapt-vqe` are not method names: passing one raises `ValueError` naming the
 plain method. `subspace-vqe` and `subspace-adapt-vqe` raise on a periodic geometry.
@@ -158,7 +158,8 @@ functions), the reference is generalized Hartree-Fock (the run log's `reference`
 cannot carry the term), and the quantum model is a spinor one: only the total electron number is
 conserved, so the default pool is `spin-orbit-generalized` for `adapt-vqe` and `spin-orbit` for the
 other methods, and the sector is the total-number one, as for a spin-orbit molecule. The two-body integrals are the spin-free Coulomb ones of the scalar supercell.
-It has the analytic force: the generalized Hartree-Fock
+It has the analytic force (except a model built with the double-group labels below, whose
+force raises by name): the generalized Hartree-Fock
 force of the reference and the variational force of the quantum state run through the crystal's
 spinor force engine at the mesh points, the derivative of the folded spin-orbit term included.
 Both values of `crystal_orbitals` run. Under `"k-space"` (the default) the supercell spinors are
@@ -168,7 +169,13 @@ each block gives `2n` Bloch spinors (`n` primitive orbitals). Both energy-ordere
 `active_space` selections (`frozen`, `orbitals`) and `two_body` double-factorized
 (`SpinorFactorized`) representations run under `"k-space"` as well as `"real-space"`. The crystal
 point symmetry is not attached to
-the spinor model (its double group is not built for the quantum model). The unfolded bands and the
+the spinor model, except that `active_space={"symmetry": True}` labels the spinors by the
+double group at one k-point (mesh 1 x 1 x 1, dense two-body tensor) and prunes the
+`adapt-vqe` pool, as for a spinor molecule (every other method keeps the whole pool and the run
+log says why; [the labels](#spinor-active-space-symmetry)); the pool of a spin-free crystal is
+pruned by its momentum and point symmetry for every method. A labeled model is not in the
+reference's frame, so its analytic force and a density of its state in the reference's orbitals
+raise. The unfolded bands and the
 density of states are those of the generalized Hartree-Fock reference and the spectral function at
 the mesh points is that of the correlated spinor state ([below](#bloch-spin-orbit-bands)); `finite_size_correction()` raises `NotImplementedError` (it
 reads spin-free density matrices). `subspace-vasqa` and
@@ -232,7 +239,37 @@ energies, pdos = chain.calc.pdos(kpts=(48, 1, 1), integration="tetrahedron")
 `pdos` returns `{(atom, l): values}`. The projections are the Lowdin weights of each band on the
 orbitals, so the channels add up to `dos`. The projected density of a Bloch run is computed with
 the tetrahedron method only. The same keyword works for a DFT crystal, whose bands are diagonalized
-at every mesh point.
+at every mesh point by default.
+
+`irreducible=True` (the tetrahedron method of a DFT crystal only) diagonalizes one point of each
+star of the mesh and unfolds the bands to the whole mesh before the integration:
+
+```python
+energies, dos = crystal.calc.dos(kpts=(4, 4, 4), integration="tetrahedron", irreducible=True)
+energies, pdos = crystal.calc.pdos(kpts=(4, 4, 4), integration="tetrahedron", irreducible=True)
+```
+
+The stars come from the operations the calculation's setup kept, filtered to those that map the
+requested mesh onto itself (it need not be the SCF mesh), with time reversal counted as the setup
+counts it. The `pdos` shell weights `(atom, l)` of a representative are moved to the other points of
+its star by the atom map of the operation. On a 4×4×4 mesh (64 points) silicon takes 8
+diagonalizations, three hydrogens on a threefold axis 13, an antiferromagnetic hydrogen pair 10 and a
+cell with no symmetry beyond time reversal 36. The option is off by default, which diagonalizes the
+whole mesh: the density from the zone equals the whole mesh's to about 1e-12 of its peak on most
+cells, but silicon agrees to 1.3e-9 of the peak, because the round-off of independent
+diagonalizations of the points of a star is amplified by the tetrahedron formula. A request that the
+zone cannot serve raises by name and is never answered from the whole mesh: a hybrid, spinor or
+operation-free (`symmetry=False`) crystal and the unfolded bands of a supercell raise
+`NotImplementedError`, and Gaussian integration with `irreducible=True` raises `ValueError`.
+
+The `pdos` of a DFT crystal with `integration="tetrahedron"` shares the weight of bands that are
+degenerate (within 1e-8 Ha) equally among the set, on the whole mesh and on the zone alike: the
+weight of one band inside a degenerate set depends on the arbitrary basis the eigensolver picks in
+that space, and the mean does not. The tetrahedron projected density at degenerate points is
+therefore not the number earlier versions returned, which carried that arbitrary split; the
+channels still add up to `dos`. The default Gaussian `pdos` does not average: it keeps the weights
+as the eigensolver returns them, so the split inside a degenerate set is arbitrary there (the sums
+over the shells of the set are fixed by the symmetry).
 
 **Berry phase and polarization.** The Berry phase, Berry curvature, Chern number, polarization
 and anomalous Hall conductivity of a crystal are [a guide of their own](berry.md). They are
@@ -288,6 +325,7 @@ summed over its two spin components, and `dos` counts one electron per spinor ba
 correlated spinor state at the mesh points, per orbital and spin component, and the sum rule
 holds for every channel.
 
+(bloch-symmetry)=
 ## Symmetry, the irreducible zone and band paths
 
 All three are computed in Rust (`periodic::space_group`, `periodic::kpath`) and read the structure
@@ -299,14 +337,30 @@ calc.irreducible_zone()  # IrreducibleZone: irreducible k-points, weights, star 
 calc.band_path("GXMG")   # KPath: the mesh points on the path
 ```
 
-**Symmetry.** `symmetry(symprec=1e-5)` is the space group of the structure (number, Hermann-Mauguin
+**Symmetry.** `symmetry()` is the space group of the structure (number, Hermann-Mauguin
 symbol, point group, and the operations `x -> W x + t` in fractional coordinates). A cell with a
 non-periodic axis is read as the crystal that repeats along it: one H atom in a 2.6 x 2.6 x 9.0 A cell
 is P4/mmm (No. 123) with 16 operations.
 
+`symmetry()` and `irreducible_zone()` take no tolerance: they run the one detection the
+calculation's setup runs, with its two tolerances, 1e-4 bohr for positions and 1e-4 Bohr
+magneton for moments. The run log's `[SYMMETRY]` block reports the same detection
+([the run log](#run-log-symmetry)), so the operations these views find are the ones the
+calculation's setup found (the setup then keeps those the real-space grid and the mesh also
+carry). The initial magnetic moments of the atoms are read, and so is whether the calculation is a
+spinor one (a spin-orbit dataset). `CrystalSymmetry` carries `tolerance` (bohr),
+`moment_tolerance`, `magnetism` (`"none"`, `"collinear"` or `"axial"`), `n_unitary` and
+`n_anti_unitary`; `n_operations` counts the space group of the species alone, before the moments
+keep or drop operations.
+
 **Irreducible zone.** The mesh is reduced by the rotation parts of the space group that map the
 mesh onto itself, and by time reversal (the Hamiltonians of a Bloch run are real). A mesh the
-lattice does not fit (a 2 x 1 mesh of a square lattice) keeps the subgroup that does. The weights
+lattice does not fit (a 2 x 1 mesh of a square lattice) keeps the subgroup that does. The
+operations are those the detection keeps for the initial moments, and time reversal is added
+unless the moments are axial vectors of a spinor crystal, where the anti-unitary operations
+carry it. `IrreducibleZone.time_reversal` is a required field that says which of the two
+happened, and `summary()` prints it after the count of rotations that preserve the mesh. The one difference from the mesh the setup lists for `symmetry=True` is the real-space
+grid, unknown before a run, which filters no operation here. The weights
 add up to 1. The 2 x 2 x 1 Gamma-centered mesh of the square lattice reduces to Gamma, X and M
 with weights 1/4, 1/2 and 1/4; the 4 x 4 x 4 cubic mesh to the 10 points of the standard
 reduction. Every star equals the orbit of its representative under the group, which the Rust
@@ -381,7 +435,8 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
   (each raises; the PAW-LCAO supercell with the other options runs);
 - on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): `finite_size_correction()`
   (`NotImplementedError`: spin-free density matrices) and the crystal point symmetry of the spinor
-  model (not attached); the energy, the analytic forces, the quantum methods under either
+  model (not attached, but for the double-group labels of the active space at one k-point,
+  [the labels](#spinor-active-space-symmetry)); the energy, the analytic forces, the quantum methods under either
   `crystal_orbitals` (including `active_space` and double-factorized `two_body`),
   the unfolded bands and DOS and the spectral function at the mesh points run, see
   [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a

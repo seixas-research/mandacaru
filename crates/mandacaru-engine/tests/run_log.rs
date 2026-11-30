@@ -92,27 +92,46 @@ fn the_tapering_line_reads_what_rust_removed() {
         qubits_before: 4,
         signs: vec![1, -1, 1],
         dropped: 2,
+        cut_ha: 1e-8,
+        cut_terms: 5,
+        cut_norm_ha: 2.5e-9,
     };
     assert_eq!(
-        tapering_text(&removed),
-        "3 qubit(s) removed from a 4-qubit register, sector signs (+ - +); \
-         2 pool generator(s) dropped as symmetry-changing"
+        tapering_text(&removed, "Ha").unwrap(),
+        "3 qubit(s) removed from a 4-qubit register, sector signs (+ - +); symmetry search \
+         ignores Hamiltonian terms below 1.000e-08 Ha; dropped terms: 5 symmetry-breaking \
+         Hamiltonian term(s), 1-norm 2.500e-09 Ha; dropped generators: 2 symmetry-changing pool \
+         generator(s)"
     );
+    // The cut and the norm are energies: in the log's unit like every other one.
+    assert_eq!(
+        tapering_text(&removed, "eV").unwrap(),
+        "3 qubit(s) removed from a 4-qubit register, sector signs (+ - +); symmetry search \
+         ignores Hamiltonian terms below 2.721e-07 eV; dropped terms: 5 symmetry-breaking \
+         Hamiltonian term(s), 1-norm 6.803e-08 eV; dropped generators: 2 symmetry-changing pool \
+         generator(s)"
+    );
+    assert!(tapering_text(&removed, "not-a-unit").is_err());
     let kept_pool = Tapering::Removed {
         removed: 1,
         qubits_before: 4,
         signs: vec![-1],
         dropped: 0,
+        cut_ha: 1e-8,
+        cut_terms: 0,
+        cut_norm_ha: 0.,
     };
     assert_eq!(
-        tapering_text(&kept_pool),
-        "1 qubit(s) removed from a 4-qubit register, sector signs (-)"
+        tapering_text(&kept_pool, "Ha").unwrap(),
+        "1 qubit(s) removed from a 4-qubit register, sector signs (-); symmetry search ignores \
+         Hamiltonian terms below 1.000e-08 Ha; dropped terms: 0 symmetry-breaking Hamiltonian \
+         term(s), 1-norm 0.000e+00 Ha"
     );
     assert_eq!(
-        tapering_text(&Tapering::NoneFound),
+        tapering_text(&Tapering::NoneFound, "eV").unwrap(),
         "none found (no Z2 symmetry beyond the identity)"
     );
-    assert_eq!(tapering_text(&Tapering::Off), "none");
+    assert_eq!(tapering_text(&Tapering::Off, "eV").unwrap(), "none");
 }
 
 // ---- the two-body line
@@ -281,7 +300,7 @@ fn molecule(particles: [u64; 2], quantum: bool) -> Electrons {
 
 #[test]
 fn a_quantum_run_from_a_geometry_writes_its_fields_in_order() {
-    let block = electrons(&molecule([1, 1], true)).unwrap();
+    let block = electrons(&molecule([1, 1], true), "eV").unwrap();
     assert_eq!(
         keys(&block),
         [
@@ -317,7 +336,7 @@ fn a_quantum_run_from_a_geometry_writes_its_fields_in_order() {
 fn the_two_body_line_follows_the_kinetic_operator() {
     let mut run = molecule([1, 1], true);
     run.discretization.as_mut().unwrap().two_body = Some("Cholesky factors".into());
-    let block = electrons(&run).unwrap();
+    let block = electrons(&run, "eV").unwrap();
     let order = keys(&block);
     let kinetic = order.iter().position(|k| *k == "kinetic operator").unwrap();
     assert_eq!(order[kinetic + 1], "two-body integrals");
@@ -325,7 +344,7 @@ fn the_two_body_line_follows_the_kinetic_operator() {
 
 #[test]
 fn a_classical_run_describes_no_register_it_did_not_build() {
-    let block = electrons(&molecule([1, 1], false)).unwrap();
+    let block = electrons(&molecule([1, 1], false), "eV").unwrap();
     for key in [
         "mapping",
         "reference state",
@@ -343,7 +362,7 @@ fn a_hamiltonian_without_a_geometry_has_no_discretization() {
     let mut run = molecule([1, 1], true);
     run.discretization = None;
     run.register.as_mut().unwrap().terms = 7;
-    let block = electrons(&run).unwrap();
+    let block = electrons(&run, "eV").unwrap();
     for key in [
         "grid spacing",
         "grid points",
@@ -355,7 +374,10 @@ fn a_hamiltonian_without_a_geometry_has_no_discretization() {
     }
     assert_eq!(value(&block, "Hamiltonian"), "7 Pauli terms");
     run.loaded_two_body = Some("double-factorized active-space tensor".into());
-    assert_eq!(keys(&electrons(&run).unwrap())[0], "two-body integrals");
+    assert_eq!(
+        keys(&electrons(&run, "eV").unwrap())[0],
+        "two-body integrals"
+    );
 }
 
 #[test]
@@ -366,7 +388,7 @@ fn the_spin_state_is_read_from_the_particle_numbers() {
         ([3, 1], "True (multiplicity 3)"),
         ([1, 3], "True (multiplicity 3)"),
     ] {
-        let block = electrons(&molecule(particles, false)).unwrap();
+        let block = electrons(&molecule(particles, false), "eV").unwrap();
         assert_eq!(value(&block, "spin-polarized"), text);
     }
 }
@@ -412,7 +434,7 @@ fn a_crystal_states_its_cell_not_a_multiplicity() {
 
 #[test]
 fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
-    let block = scf_setup(None, "rhf", &ScfOverrides::default()).unwrap();
+    let block = scf_setup(None, "rhf", &ScfOverrides::default(), None).unwrap();
     assert_eq!(
         block,
         [
@@ -432,7 +454,11 @@ fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
         tolerance: Some(1e-6),
         diis: Some(false),
     };
-    let block = scf_setup(None, "uhf", &set).unwrap();
+    let block = scf_setup(None, "uhf", &set, None).unwrap();
+    assert!(
+        block.iter().all(|(key, _)| key != "scf_symmetrization"),
+        "a run that did not project writes no symmetrization line"
+    );
     assert_eq!(value(&block, "scf_method"), "unrestricted Hartree-Fock");
     assert_eq!(value(&block, "scf_max_iterations"), "12");
     assert_eq!(
@@ -440,20 +466,38 @@ fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
         "1e-06 (energy change and residual)"
     );
     assert_eq!(value(&block, "scf_acceleration"), "none");
+    // The line names the group the SCF recorded, with its order, and nothing else decides it.
+    let block = scf_setup(None, "rhf", &set, Some("C2v, order 4")).unwrap();
+    assert_eq!(
+        value(&block, "scf_symmetrization"),
+        "density projected at every iteration onto the point group C2v, order 4"
+    );
+    let block = scf_setup(
+        None,
+        "rhf",
+        &set,
+        Some("D*h, order 8 (its exact finite subgroup)"),
+    )
+    .unwrap();
+    assert_eq!(
+        value(&block, "scf_symmetrization"),
+        "density projected at every iteration onto the point group D*h, order 8 (its exact \
+         finite subgroup)"
+    );
 }
 
 #[test]
 fn a_functional_names_the_kohn_sham_method_and_an_unknown_method_is_refused() {
-    let block = scf_setup(Some("pbe"), "rks", &ScfOverrides::default()).unwrap();
+    let block = scf_setup(Some("pbe"), "rks", &ScfOverrides::default(), None).unwrap();
     assert_eq!(value(&block, "scf_method"), "Kohn-Sham DFT (pbe)");
     assert_eq!(
         value(
-            &scf_setup(None, "ghf", &ScfOverrides::default()).unwrap(),
+            &scf_setup(None, "ghf", &ScfOverrides::default(), None).unwrap(),
             "scf_method"
         ),
         "generalized (spinor) Hartree-Fock"
     );
-    assert!(scf_setup(None, "rks", &ScfOverrides::default()).is_err());
+    assert!(scf_setup(None, "rks", &ScfOverrides::default(), None).is_err());
 }
 
 #[test]
@@ -577,7 +621,7 @@ fn an_element_with_several_atoms_is_written_once() {
 
 #[test]
 fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
-    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[]);
+    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[], None);
     assert_eq!(
         fields,
         [("method", "energy"), ("frozen_orbitals", "1")].map(|(k, v)| (k.into(), v.into()))
@@ -596,14 +640,27 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         ]
         .map(|r| r.map(String::from).to_vec())
     );
-    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()]);
+    // The point-group irreps of the active orbitals are one key, written only when given.
+    let (fields, _) = active_space(
+        "energy",
+        &[0],
+        &[1, 2],
+        4,
+        &[],
+        Some("2 x A1 (subgroup C2v: E, C2, sigma_xz, sigma_yz)"),
+    );
+    assert_eq!(
+        value(&fields, "orbital_irreps"),
+        "2 x A1 (subgroup C2v: E, C2, sigma_xz, sigma_yz)"
+    );
+    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()], None);
     assert_eq!(
         value(&fields, "warning"),
         "the active space splits 1 exactly degenerate orbital group (p group); orbitals inside a \
          group are the eigensolver's choice here, so this energy depends on it and forces are \
          refused; keep each group whole"
     );
-    let (fields, _) = active_space("energy", &[], &[0], 3, &["a".into(), "b".into()]);
+    let (fields, _) = active_space("energy", &[], &[0], 3, &["a".into(), "b".into()], None);
     assert!(value(&fields, "warning")
         .starts_with("the active space splits 2 exactly degenerate orbital groups (a; b); "));
 }
@@ -718,9 +775,11 @@ fn search() -> SearchSetup {
         max_length: 6,
         move_weights: [1.0, 0.2, 3.0],
         temperatures_ha: [0.1 / HARTREE_TO_EV, 0.001 / HARTREE_TO_EV],
+        schedule: "geometric".into(),
         length_penalty_ha: 0.5 / HARTREE_TO_EV,
         proposal: "gradient".into(),
         proposal_temperature: 0.1,
+        position_temperature: 0.5,
         proposal_model: None,
         warm_start: true,
         replace_start: "zero".into(),
@@ -730,6 +789,7 @@ fn search() -> SearchSetup {
         replicas: 1,
         replica_spacing: 2.0,
         transfer: None,
+        transfer_annealing: None,
     }
 }
 
@@ -743,9 +803,11 @@ fn the_search_controls_are_written_in_the_log_unit() {
             ("move_weights", "insert 1, delete 0.2, replace 3"),
             ("temperature_initial_eV", "0.1"),
             ("temperature_final_eV", "0.001"),
+            ("temperature_schedule", "geometric"),
             ("length_penalty_eV", "0.5"),
             ("proposal", "gradient"),
             ("proposal_temperature", "0.1"),
+            ("position_temperature", "0.5"),
             ("warm_start", "True"),
             ("replace_start", "zero"),
             ("screen_insertions", "0"),
@@ -774,7 +836,7 @@ fn the_learned_record_replica_and_transfer_lines_are_written_only_when_asked() {
     });
     let block = search_setup(&asked, "eV").unwrap();
     assert_eq!(
-        keys(&block)[8..],
+        keys(&block)[10..],
         [
             "proposal_model",
             "proposal_model_update",
@@ -800,6 +862,43 @@ fn the_learned_record_replica_and_transfer_lines_are_written_only_when_asked() {
     let block = search_setup(&asked, "eV").unwrap();
     assert!(!keys(&block).contains(&"transfer_steps"));
     assert_eq!(value(&block, "proposal_model"), "not used (none)");
+    asked.schedule = "logarithmic".into();
+    assert_eq!(
+        value(&search_setup(&asked, "eV").unwrap(), "temperature_schedule"),
+        "logarithmic"
+    );
+}
+
+#[test]
+fn the_transfer_curve_is_written_only_when_it_is_set_and_apart_from_the_main_one() {
+    let mut asked = search();
+    asked.transfer = Some((0.9, Some(5)));
+    let main = search_setup(&asked, "eV").unwrap();
+    assert!(keys(&main)
+        .iter()
+        .all(|key| !key.starts_with("transfer_temperature")));
+    asked.transfer_annealing = Some((
+        [0.004 / HARTREE_TO_EV, 0.001 / HARTREE_TO_EV],
+        "logarithmic".into(),
+    ));
+    let block = search_setup(&asked, "eV").unwrap();
+    assert_eq!(
+        keys(&block)[keys(&block).len() - 3..],
+        [
+            "transfer_temperature_initial_eV",
+            "transfer_temperature_final_eV",
+            "transfer_temperature_schedule"
+        ]
+    );
+    assert_eq!(value(&block, "transfer_temperature_initial_eV"), "0.004");
+    assert_eq!(value(&block, "transfer_temperature_final_eV"), "0.001");
+    assert_eq!(
+        value(&block, "transfer_temperature_schedule"),
+        "logarithmic"
+    );
+    // The main curve keeps its own three lines.
+    assert_eq!(value(&block, "temperature_schedule"), "geometric");
+    assert_eq!(value(&block, "temperature_initial_eV"), "0.1");
 }
 
 #[test]
@@ -813,6 +912,7 @@ fn the_summary_lines_are_the_chains_outcome() {
         ],
         architectures: 9,
         replica_swaps: None,
+        architecture_changed: None,
     };
     assert_eq!(
         search_summary(&summary, "eV"),
@@ -828,6 +928,23 @@ fn the_summary_lines_are_the_chains_outcome() {
         value(&search_summary(&summary, "eV"), "replica_swaps"),
         "7/40"
     );
+    // The branch fact follows the architectures and is written only for a transfer run.
+    for changed in [false, true] {
+        summary.architecture_changed = Some(changed);
+        let block = search_summary(&summary, "eV");
+        assert_eq!(
+            value(&block, "architecture_changed"),
+            if changed { "True" } else { "False" }
+        );
+        let names = keys(&block);
+        assert_eq!(
+            names.iter().position(|k| *k == "architecture_changed"),
+            names
+                .iter()
+                .position(|k| *k == "num_architectures")
+                .map(|i| i + 1)
+        );
+    }
 }
 
 // ---- the backend and the driver lines of [OPTIMIZATION SETUP]
@@ -836,15 +953,42 @@ fn the_summary_lines_are_the_chains_outcome() {
 fn the_state_vector_backend_names_what_holds_the_state() {
     let four = || Ok(4);
     assert_eq!(
-        backend_text(0, false, true, 4, four).unwrap(),
+        backend_text(0, false, StateSector::Number, 4, "Ha", four).unwrap(),
         "particle-number sector, 4 states of 2^4"
     );
     assert_eq!(
-        backend_text(0, true, false, 4, || Ok(16)).unwrap(),
+        backend_text(0, true, StateSector::Register, 4, "Ha", || Ok(16)).unwrap(),
         "sparse full register, 16 amplitudes of 2^4"
     );
+    let tapered = StateSector::Symmetry {
+        number: 4,
+        cut: None,
+    };
+    assert_eq!(
+        backend_text(0, false, tapered, 4, "Ha", || Ok(2)).unwrap(),
+        "symmetry sector, 2 states of 2^4 (the number sector has 4)"
+    );
+    // An untapered sector owns the cut of its own Z2 search, written in the log's unit like the
+    // tapering line's.
+    let untapered = StateSector::Symmetry {
+        number: 4,
+        cut: Some(NoiseCut {
+            cut_ha: 1e-8,
+            terms: 5,
+            norm_ha: 2.5e-9,
+        }),
+    };
+    assert_eq!(
+        backend_text(0, false, untapered, 4, "eV", || Ok(2)).unwrap(),
+        "symmetry sector, 2 states of 2^4 (the number sector has 4); symmetry search ignores \
+         Hamiltonian terms below 2.721e-07 eV; dropped terms: 5 symmetry-breaking Hamiltonian \
+         term(s), 1-norm 6.803e-08 eV"
+    );
     // A measured run holds no state vector, and its size is never asked for.
-    let text = backend_text(100, false, true, 4, || panic!("no state vector")).unwrap();
+    let text = backend_text(100, false, StateSector::Number, 4, "Ha", || {
+        panic!("no state vector")
+    })
+    .unwrap();
     assert!(text.starts_with("none (shots > 0"));
 }
 
@@ -852,6 +996,7 @@ fn setup(growth: Growth) -> OptimizerSetup {
     OptimizerSetup {
         pool: "fermionic".into(),
         pool_size: 4,
+        pool_pruning: None,
         precision: "float64".into(),
         tolerance: Some(1e-6),
         circuit_execution: false,
@@ -914,6 +1059,34 @@ fn an_adapt_setup_writes_its_growth_and_device_lines() {
     // A circuit run has no float32 state vector whose tolerance the line would qualify.
     measured.circuit_execution = true;
     assert!(!keys(&optimizer_setup(&measured, "eV").unwrap()).contains(&"optimizer_tolerance"));
+
+    // The point group's pruning of the pool: no record, no line; a count and the generators that
+    // did it; or why nothing was dropped. The line follows `pool_size`.
+    assert!(!keys(&block).contains(&"pool_point_group"));
+    measured.pool_pruning = Some(mandacaru_quantum::symmetries::PoolPruning::Pruned {
+        built: 30,
+        dropped: 12,
+        generators: vec!["sigma_xz".into(), "sigma_yz".into()],
+    });
+    let block = optimizer_setup(&measured, "eV").unwrap();
+    assert_eq!(
+        value(&block, "pool_point_group"),
+        "12 of 30 operators dropped: they change a character of the point-group generator(s) \
+         sigma_xz, sigma_yz"
+    );
+    let order = keys(&block);
+    let size = order.iter().position(|k| *k == "pool_size").unwrap();
+    assert_eq!(order[size + 1], "pool_point_group");
+    measured.pool_pruning = Some(mandacaru_quantum::symmetries::PoolPruning::Skipped(
+        "source orbital(s) 2 have no irrep signature".into(),
+    ));
+    assert_eq!(
+        value(
+            &optimizer_setup(&measured, "eV").unwrap(),
+            "pool_point_group"
+        ),
+        "none dropped: source orbital(s) 2 have no irrep signature"
+    );
 }
 
 #[test]
@@ -954,8 +1127,7 @@ fn symmetry_flags_decide_magnetic_spin_orbit_and_time_reversal() {
         has_noncollinear: false,
         unrestricted: false,
         spin_orbit: false,
-        periodic_symmetry: false,
-        kept_operations: None,
+        kmesh: None,
     };
     let closed = symmetry_flags(&base);
     assert_eq!(
@@ -964,7 +1136,6 @@ fn symmetry_flags_decide_magnetic_spin_orbit_and_time_reversal() {
             magnetic: false,
             spin_orbit: false,
             time_reversal: true,
-            kmesh_reduced: false,
         }
     );
 
@@ -980,17 +1151,135 @@ fn symmetry_flags_decide_magnetic_spin_orbit_and_time_reversal() {
     let vecs = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]];
     noncol.moments = Some(&vecs);
     noncol.has_noncollinear = true;
-    noncol.kept_operations = Some(4);
     let flags = symmetry_flags(&noncol);
     assert!(flags.magnetic);
     assert!(flags.spin_orbit);
     assert!(!flags.time_reversal);
-    assert!(flags.kmesh_reduced);
 
     let ctx = mandacaru_math::Context::new(Some(1), 1024 * 1024 * 1024).unwrap();
     let mol_fields = symmetry_fields(&ctx, &base).unwrap();
     assert!(!mol_fields.is_empty());
     assert!(keys(&mol_fields).contains(&"point_group"));
+}
+
+/// The `kmesh_symmetry` line comes from what the setup did (the points it lists against the whole
+/// mesh), never from the request: a `symmetry=True` run that kept no operation says so.
+#[test]
+fn the_kmesh_line_reports_what_the_setup_did() {
+    use mandacaru_periodic::setup::kmesh::KMeshReport;
+    let a = 10.26;
+    let lattice_rows = [
+        [0., 0.5 * a, 0.5 * a],
+        [0.5 * a, 0., 0.5 * a],
+        [0.5 * a, 0.5 * a, 0.],
+    ];
+    let positions = [[0.; 3], [0.25 * a, 0.25 * a, 0.25 * a]];
+    let ctx = mandacaru_math::Context::new(Some(1), 64 << 20).unwrap();
+    let moments = [[0., 0., 1.], [0., 0., -1.]];
+    let with = |kmesh: Option<KMeshReport>, spin_orbit: bool, moments: Option<&[[f64; 3]]>| {
+        let input = SymmetryLogInput {
+            lattice_rows,
+            positions_bohr: &positions,
+            numbers: &[14, 14],
+            pbc: [true; 3],
+            method: "dft",
+            spins: 1,
+            num_particles: None,
+            magnetization: None,
+            moments,
+            has_noncollinear: false,
+            unrestricted: false,
+            spin_orbit,
+            kmesh,
+        };
+        value(&symmetry_fields(&ctx, &input).unwrap(), "kmesh_symmetry").to_string()
+    };
+    let line = |kmesh: Option<KMeshReport>| with(kmesh, false, None);
+    let report_with = |listed, mesh, time_reversal_listed, kept_operations, time_reversal| {
+        Some(KMeshReport {
+            listed,
+            mesh,
+            time_reversal_listed,
+            kept_operations,
+            time_reversal,
+        })
+    };
+    let report = |listed, mesh, time_reversal_listed, kept_operations| {
+        report_with(listed, mesh, time_reversal_listed, kept_operations, true)
+    };
+    // A hybrid on explicit points, or a mesh the operations do not reduce: nothing was reduced.
+    // The listed count and the mesh belong to `[ELECTRONS]`; this line says how the mesh got there.
+    assert_eq!(
+        line(report(4, None, None, None)),
+        "explicit k points, no mesh to reduce (no operation kept)"
+    );
+    assert_eq!(
+        line(report(8, Some([2, 2, 2]), Some(8), None)),
+        "whole mesh (no operation kept)"
+    );
+    assert_eq!(
+        line(report(8, Some([2, 2, 2]), Some(8), Some(48))),
+        "whole mesh (48 kept operations)"
+    );
+    // Time reversal alone reduced the mesh; the kept operations (if any) reduced nothing more.
+    assert_eq!(
+        line(report(32, Some([4, 4, 4]), Some(32), None)),
+        "reduced by time reversal alone (no operation kept)"
+    );
+    assert_eq!(
+        line(report(32, Some([4, 4, 4]), Some(32), Some(2))),
+        "reduced by time reversal alone (2 kept operations, none reducing it further)"
+    );
+    // The operations reduced it beyond time reversal.
+    assert_eq!(
+        line(report(8, Some([4, 4, 4]), Some(32), Some(48))),
+        "reduced by crystal symmetry (48 kept operations; time reversal alone would list 32 \
+         points)"
+    );
+    assert_eq!(line(None), "not recorded (the crystal carries no setup)");
+    // A setup that does not halve the mesh by time reversal (a magnetic crystal, a spinor crystal
+    // with two spin channels): a count equal to the time-reversal one is not credited to it.
+    assert_eq!(
+        with(
+            report_with(32, Some([4, 4, 4]), Some(32), Some(8), false),
+            true,
+            Some(&moments)
+        ),
+        "reduced by the magnetic group (8 kept operations)"
+    );
+    // The flag is the setup's, not the request's: a collinear magnetic crystal (no spin-orbit
+    // coupling, so the run keeps time reversal) whose setup did not halve the mesh is credited to
+    // its operations, and a request that reads as magnetic spin-orbit (no run time reversal) on a
+    // mesh the setup did halve is credited to time reversal.
+    assert_eq!(
+        with(
+            report_with(8, Some([4, 4, 4]), Some(32), Some(16), false),
+            false,
+            Some(&moments)
+        ),
+        "reduced by the magnetic group (16 kept operations)"
+    );
+    assert_eq!(
+        with(
+            report_with(32, Some([4, 4, 4]), Some(32), None, true),
+            true,
+            Some(&moments)
+        ),
+        "reduced by time reversal alone (no operation kept)"
+    );
+    // Without time reversal a list below the whole mesh needs a kept operation: none is a defect,
+    // not "reduced by the magnetic group".
+    assert_eq!(
+        line(report_with(8, Some([4, 4, 4]), Some(32), None, false)),
+        "unexplained reduction (no operation kept; the setup halves nothing by time reversal \
+         here, yet the mesh is not whole)"
+    );
+    // Without operations a mesh is whole or halved: any other list is a defect, named as such.
+    assert_eq!(
+        line(report(20, Some([4, 4, 4]), Some(32), None)),
+        "unexplained reduction (no operation kept; the list is neither the whole mesh nor what \
+         time reversal alone leaves)"
+    );
 }
 
 #[test]

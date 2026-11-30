@@ -5,7 +5,10 @@ from mandacaru import Mandacaru
 atoms = molecule("LiH")
 atoms.center(vacuum=3.0)
 
-for pool in ("fermionic", "qubit", "qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"):
+# "singlet" runs on the state vector only: no circuit applies its generators, so the circuit
+# profile this run writes by default (at most 12 qubits) is skipped for it, with the reason in
+# `result.metrics.reason`.
+for pool in ("fermionic", "singlet", "qubit","qeb", "ceo", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"):
     atoms.calc = Mandacaru(method="adapt-vqe",
                            basis={"name": "PAW-LCAO", "size": "DZ"},
                            grid_spacing=0.25,

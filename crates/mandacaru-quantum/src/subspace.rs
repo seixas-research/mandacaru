@@ -1,7 +1,7 @@
 //! Weighted shared-unitary VQE/ADAPT; bare expectations, sorted with their states.
 use super::amplitude::{inner_wide, stack, Amplitude, State};
 use super::solver::by_precision;
-use super::{evolution, optimizer, QuantumProblem, SolveOptions};
+use super::{evolution, optimizer, pools, QuantumProblem, SolveOptions};
 use mandacaru_math::C64;
 use mandacaru_math::{product, Buffer, Error, Reservation, Result};
 use nalgebra::DMatrix;
@@ -60,6 +60,15 @@ pub(super) fn validate_subspace_weights(weights: &[f64]) -> Result<()> {
 
 impl QuantumProblem {
     pub fn subspace_ref_rows(&self, count: usize) -> Result<Vec<usize>> {
+        // A pool the table does not know cannot be shown to reach the levels: refused too.
+        if !pools::reaches_excited_levels(&self.pool_name).unwrap_or(false) {
+            return Err(Error::Unsupported(format!(
+                "a subspace calculation cannot use pool={:?}: its references are determinants of \
+                 every spin pattern, and its generators keep the spin of the state they act on, \
+                 so the levels would be those of a mixed-spin ansatz; use pool='fermionic'",
+                self.pool_name
+            )));
+        }
         if self.total_number && self.pool_name != "spin-orbit-generalized" {
             return Err(Error::Unsupported(format!(
                 "a subspace calculation on a spinor model needs pool='spin-orbit-generalized' \

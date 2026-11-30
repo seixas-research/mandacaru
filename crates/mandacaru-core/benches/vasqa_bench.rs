@@ -6,8 +6,8 @@
 use mandacaru_algebra::{Encoding, Operator};
 use mandacaru_math::{Context, C64};
 use mandacaru_quantum::{
-    evolution, evolution::evaluate, evolution::evaluate_from, evolution::forward_from_with_mode,
-    optimizer, search::vasqa::SearchOptions, QuantumProblem, SolveOptions,
+    evolution::evaluate, evolution::evaluate_from, evolution::forward_from_with_mode, optimizer,
+    search::vasqa::SearchOptions, QuantumProblem, SolveOptions,
 };
 use std::time::Instant;
 
@@ -116,68 +116,8 @@ fn bench_eval_scaling() {
     }
 }
 
-fn bench_importances_scaling() {
-    println!("\n=== 2. Importances Scaling (Sparse 0-D vs Dense 1-Thr & 4-Thr) ===");
-    println!(
-        "{:>6} {:>9} {:>5} {:>11} {:>11} {:>11} {:>9} {:>10}",
-        "Qubits",
-        "Dim(D)",
-        "Depth",
-        "Sp1-Thr(ms)",
-        "Sp4-Thr(ms)",
-        "Dn4-Thr(ms)",
-        "Sp/Dn4",
-        "Peak(MiB)"
-    );
-    let configs = [
-        (12usize, [3usize, 3], 12usize),
-        (16, [3, 3], 12),
-        (20, [4, 4], 16),
-    ];
-    for (modes, particles, depth) in configs {
-        let p1 = build_problem(1, modes, particles, "fermionic");
-        let p4 = build_problem(4, modes, particles, "fermionic");
-        let d = p1.register("bench").unwrap().len();
-        let len = depth.min(p1.pool.len());
-        let indices: Vec<usize> = (0..len)
-            .map(|k| (k * (p1.pool.len() / len).max(1)) % p1.pool.len())
-            .collect();
-        let theta: Vec<f64> = (0..len)
-            .map(|k| 0.05 * if k % 2 == 0 { 1. } else { -1. })
-            .collect();
-
-        let _ = p1.importances_with_mode(&indices, &theta, true).unwrap();
-        let _ = p4.importances_with_mode(&indices, &theta, true).unwrap();
-
-        let iters = if d >= 30_000 { 2 } else { 5 };
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            let _ = p1.importances_with_mode(&indices, &theta, true).unwrap();
-        }
-        let sp1_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            let _ = p4.importances_with_mode(&indices, &theta, true).unwrap();
-        }
-        let sp4_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        let peak_mib = p4.context.memory_peak() as f64 / (1024. * 1024.);
-
-        let _ = p4.importances_with_mode(&indices, &theta, false).unwrap();
-        let t2 = Instant::now();
-        for _ in 0..iters {
-            let _ = p4.importances_with_mode(&indices, &theta, false).unwrap();
-        }
-        let dn4_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        println!(
-            "{modes:>6} {d:>9} {len:>5} {sp1_ms:>11.3} {sp4_ms:>11.3} {dn4_ms:>11.3} {:>8.2}x {peak_mib:>10.2}",
-            dn4_ms / sp4_ms.max(1e-9)
-        );
-    }
-}
-
 fn bench_forward_energy_scaling() {
-    println!("\n=== 1b. Energy-Only Forward Trial Scaling (Sparse Forward vs Dense Buffer) ===");
+    println!("\n=== 2. Energy-Only Forward Trial Scaling (Sparse Forward vs Dense Buffer) ===");
     println!(
         "{:>6} {:>9} {:>5} {:>12} {:>12} {:>9} {:>12} {:>12}",
         "Qubits",
@@ -360,16 +300,8 @@ fn bench_vqe_and_adapt() {
 fn bench_search_options() {
     println!("\n=== 4. End-to-End VASQA Search Ablation ===");
     println!(
-        "{:>6} {:>9} {:>20} {:>9} {:>8} {:>8} {:>7} {:>7} {:>14}",
-        "Qubits",
-        "Dim(D)",
-        "Mode",
-        "Time(ms)",
-        "OptEval",
-        "GrdEval",
-        "Screen",
-        "Impt",
-        "BestEnergy"
+        "{:>6} {:>9} {:>20} {:>9} {:>8} {:>8} {:>7} {:>14}",
+        "Qubits", "Dim(D)", "Mode", "Time(ms)", "OptEval", "GrdEval", "Screen", "BestEnergy"
     );
     for (modes, particles, steps, max_len) in
         [(8, [2, 2], 40, 6), (12, [3, 3], 30, 8), (16, [3, 3], 15, 5)]
@@ -436,11 +368,10 @@ fn bench_search_options() {
             let res = problem.search(&opts, &[], &[]).unwrap();
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             println!(
-                "{modes:>6} {d:>9} {name:>20} {ms:>9.2} {:>8} {:>8} {:>7} {:>7} {:>14.8}",
+                "{modes:>6} {d:>9} {name:>20} {ms:>9.2} {:>8} {:>8} {:>7} {:>14.8}",
                 res.solution.history.len(),
                 res.num_gradient_evaluations,
                 res.num_screenings,
-                res.num_importance_evaluations,
                 res.best_energy
             );
         }
@@ -479,7 +410,6 @@ fn bench_search_options() {
     let p = build_problem(1, 4, [1, 1], "fermionic");
     let b = p.register("ref").unwrap();
     let _ = evaluate::<C64>(&p.context, b, &p.hamiltonian, None, None, &[], &[], true).unwrap();
-    let _ = evolution::Work::default();
 }
 
 fn bench_subspace_scaling() {
@@ -550,7 +480,6 @@ fn bench_subspace_scaling() {
 fn main() {
     bench_eval_scaling();
     bench_forward_energy_scaling();
-    bench_importances_scaling();
     bench_vqe_and_adapt();
     bench_search_options();
     bench_subspace_scaling();

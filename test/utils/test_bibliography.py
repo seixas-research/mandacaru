@@ -31,7 +31,7 @@ from mandacaru.utils.citations import (_ANALYSIS_KEYS, _ANSATZ_KEYS,
                                        _EXXDIV_KEYS,
                                        _FAMILY_KEYS, _HUBBARD_KEYS,
                                        _MAPPING_KEYS, _METHOD_KEYS,
-                                       _OPTIMIZER_KEYS, _POOL_KEYS,
+                                       _OPTIMIZER_KEYS,
                                        _PROVENANCE_KEYS, _ACTIVE_METHOD_KEYS,
                                        _MEASUREMENT_SCHEME_KEYS, _TWO_BODY_KEYS,
                                        _FORCE_KEYS, _PARAMETER_SHIFT_KEYS,
@@ -120,7 +120,8 @@ class TestEveryRegisteredChoiceIsCitable:
     def test_every_pool(self):
         for pool in OPERATOR_POOLS:
             assert _native.pool_kind(pool), pool
-            assert _POOL_KEYS.get(pool), pool
+            assert _native.pool_citations(pool), pool
+            bib.resolve(_native.pool_citations(pool))   # raises on an unknown key
             assert citation_keys(pool=pool) != citation_keys()
 
     def test_every_mapping(self):
@@ -172,9 +173,11 @@ class TestEveryRegisteredChoiceIsCitable:
         assert cited != citation_keys()
 
     def test_every_stable_method(self):
+        from mandacaru import _native
         from mandacaru.calculation import STABLE_METHODS
         for method in STABLE_METHODS:
-            assert _METHOD_KEYS.get(method), method
+            own = _native.search_citations(method) or _METHOD_KEYS.get(method)
+            assert own and set(own) <= set(citation_keys(method=method)), method
 
     def test_a_crystal_cites_its_supercell_sampling_and_ewald_sum(self):
         """The variational methods solve a crystal as a Born-von Karman supercell."""
@@ -219,7 +222,7 @@ class TestEveryRegisteredChoiceIsCitable:
                                       "linear-response"}
 
     def test_every_key_in_every_table_exists(self):
-        tables = (_POOL_KEYS, _MAPPING_KEYS, _METHOD_KEYS, _ANSATZ_KEYS,
+        tables = (_MAPPING_KEYS, _METHOD_KEYS, _ANSATZ_KEYS,
                   _OPTIMIZER_KEYS,
                   _FAMILY_KEYS, _PROVENANCE_KEYS, _ACTIVE_METHOD_KEYS,
                   _MEASUREMENT_SCHEME_KEYS, _FORCE_KEYS, _XC_KEYS, _VDW_KEYS,
@@ -319,6 +322,27 @@ class TestTheSelector:
         assert "VaqueroSabater2025" not in citation_keys(method="adapt-vqe")
         assert "VaqueroSabater2025" in citation_keys(method="adapt-vqe",
                                                      prune=True)
+
+    @pytest.mark.parametrize("method", ["vasqa", "valsqa", "subspace-vasqa", "subspace-valsqa"])
+    def test_a_logarithmic_schedule_cites_its_convergence_theory(self, method):
+        theory = {"Geman1984", "Hajek1988"}
+        assert not theory & set(citation_keys(method=method))
+        assert not theory & set(citation_keys(method=method, schedule="geometric"))
+        cited = citation_keys(method=method, schedule="logarithmic")
+        assert theory <= set(cited) and "Kirkpatrick1983" in cited
+        bib.resolve(cited)
+        assert cited == [key for key in bib.REFERENCES if key in set(cited)]
+
+    def test_a_schedule_only_matters_to_a_search_method_and_an_unknown_one_raises(self):
+        assert citation_keys(method="vqe", schedule="logarithmic") == citation_keys(method="vqe")
+        with pytest.raises(ValueError, match="schedule"):
+            citation_keys(method="vasqa", schedule="linear")
+
+    def test_the_search_methods_keep_their_own_papers(self):
+        assert "Nakanishi2019" in citation_keys(method="subspace-vasqa")
+        assert "Nakanishi2019" not in citation_keys(method="vasqa")
+        assert {"Gilmer2017", "Nakanishi2019"} <= set(citation_keys(method="subspace-valsqa"))
+        assert {"Metropolis1953", "Hastings1970", "Kirkpatrick1983"} <= set(citation_keys(method="valsqa"))
 
     def test_the_taper_adds_a_reference_to_the_parity_mapping(self):
         parity = citation_keys(mapping="parity")

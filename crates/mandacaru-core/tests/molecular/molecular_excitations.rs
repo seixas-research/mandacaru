@@ -13,12 +13,14 @@
 //! - V12: results are bit-identical across thread counts;
 //! - V16(i): the Hartree kernel of the grid equals the Coulomb pair factors.
 use crate::paw_molecular_support;
+use crate::point_group_support::aligned_water;
 
 use mandacaru_math::{linalg::real_eigen, Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_molecular::{
     excitations::excitations, excitations::reference_fock, excitations::Approximation,
-    excitations::Request, excitations::Response, excitations::Spin, excitations::Unrestricted,
+    excitations::Blocking, excitations::Excitations, excitations::Request, excitations::Response,
+    excitations::Spin, excitations::Unrestricted, excitations::IRREP_PURITY,
     multipoles::position_integrals, MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::{DMatrix, DVector};
@@ -271,6 +273,7 @@ fn davidson_roots_equal_the_dense_matrices() {
                 &request(k, Approximation::TammDancoff, spin),
             )
             .unwrap();
+            println!("{method} {spin:?} tda: {}", found.symmetry.summary());
             for (r, e) in found.energies.iter().enumerate() {
                 assert!((e - tda[r]).abs() < 1e-10, "{method} {spin:?} TDA root {r}");
             }
@@ -553,6 +556,7 @@ fn a_request_that_cuts_a_multiplet_is_completed() {
         &request(cut + 1, Approximation::TammDancoff, Spin::Singlet),
     )
     .unwrap();
+    println!("multiplet: {}", found.symmetry.summary());
     assert!(found.added >= 1, "the multiplet is completed");
     assert_eq!(found.energies.len(), found.requested + found.added);
     let pair: f64 = found.oscillator_strengths[cut..cut + 2].iter().sum();
@@ -812,6 +816,7 @@ fn an_unstable_restricted_reference_raises_in_both_approximations() {
     for approximation in [Approximation::TammDancoff, Approximation::Casida] {
         let found = excitations(&bound, &state, &request(1, approximation, Spin::Triplet)).unwrap();
         assert!(found.energies[0] > 0.);
+        println!("bound H2 {approximation:?}: {}", found.symmetry.summary());
     }
     let apart = stretched(5.0);
     let state = reference(&apart, "lda");
@@ -822,6 +827,7 @@ fn an_unstable_restricted_reference_raises_in_both_approximations() {
     )
     .err()
     .expect("a negative TDA triplet is refused");
+    println!("unstable tda: {error}");
     assert!(
         error.to_string().contains("non-positive root")
             && error.to_string().contains("unrestricted"),
@@ -834,6 +840,7 @@ fn an_unstable_restricted_reference_raises_in_both_approximations() {
     )
     .err()
     .expect("an imaginary Casida triplet is refused");
+    println!("unstable casida: {error}");
     assert!(
         error.to_string().contains("no real root") && !error.to_string().contains("tda"),
         "{error}"
@@ -1738,4 +1745,265 @@ fn one_electron_cis_and_tdhf_roots_are_the_one_electron_spectrum() {
             assert!(worst < 1e-8, "{label} {approximation:?}: {worst:e}");
         }
     }
+}
+
+/// The state of the aligned HAO water (C2v) on the grid of `spacing` Angstrom: closed-shell
+/// Hartree-Fock (`"rhf"`) or LDA (`"lda"`), or the spin-polarized LDA cation (`"ulda"`).
+fn aligned_water_state(
+    ctx: &Context,
+    spacing: f64,
+    method: &str,
+) -> (MolecularIntegrals, MeanField) {
+    let base = aligned_water(ctx, spacing);
+    let state = if method == "lda" {
+        base.kohn_sham(method, [5, 5], false, &options())
+    } else if method == "ulda" {
+        // The doublet cation (5 alpha and 4 beta electrons) from the symmetric starts: the closed
+        // shell is unstable to a spin-flipped solution in this minimal basis (its unrestricted
+        // Tamm-Dancoff problem has a negative root), and the third guess of an unrestricted run
+        // (HOMO and LUMO mixed by 0.3 rad, opposite in the spins) breaks the mirrors.
+        let scf = ScfOptions {
+            guesses: 2,
+            ..options()
+        };
+        base.kohn_sham("lda", [5, 4], true, &scf)
+    } else {
+        base.mean_field(method, [5, 5], &options())
+    }
+    .unwrap();
+    assert!(state.converged);
+    (base, state)
+}
+
+/// The same request solved by irrep and over every transition.
+fn both_ways(
+    base: &MolecularIntegrals,
+    state: &MeanField,
+    mut request: Request,
+) -> (Excitations, Excitations) {
+    request.irrep_blocks = Blocking::Required;
+    let blocked = excitations(base, state, &request).unwrap();
+    request.irrep_blocks = Blocking::Off;
+    let whole = excitations(base, state, &request).unwrap();
+    (blocked, whole)
+}
+
+/// The deterministic work of the two solves: the blocked one forms fewer orbital-pair products
+/// than the whole one (`Excitations::products`), by the factor printed. The applications are
+/// printed beside them: the Hartree and exchange-correlation grid passes cost the same per trial
+/// vector whatever the block, so the applications do not fall.
+fn assert_less_work(label: &str, blocked: &Excitations, whole: &Excitations) {
+    let factor = whole.products as f64 / blocked.products as f64;
+    println!(
+        "{label}: pair products blocked {} whole {} (factor {factor:.2}); applications blocked {} whole {}",
+        blocked.products, whole.products, blocked.applications, whole.applications
+    );
+    assert!(blocked.products > 0 && whole.products > 0, "{label}");
+    assert!(blocked.products < whole.products, "{label}");
+}
+
+fn report(label: &str, found: &Excitations) {
+    let s = &found.symmetry;
+    println!(
+        "{label}: blocked {} | {} | applications {} iterations {} | labels {:?} | impurity max {:.2e}\n    roots {:?}",
+        s.blocked,
+        s.summary(),
+        found.applications,
+        found.iterations,
+        s.labels,
+        s.impurity.iter().copied().fold(0f64, f64::max),
+        found.energies
+    );
+}
+
+/// The roots of the C2v water solved one irrep at a time are the roots of the solve over every
+/// transition, the lowest `n` overall as before, for the Tamm-Dancoff and the Casida problem; every
+/// root carries the irrep its amplitudes live in. On the HAO water the ten transitions fall in
+/// blocks of 4, 4, 1 and 1, so the 1 + 1 blocks and the cut of the merged roots are exercised.
+#[test]
+fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    {
+        // The Hartree-Fock water has a negative `A - B` in this minimal basis (its Casida problem
+        // has no real root and raises), so the Casida problem runs on the LDA reference.
+        for (approximation, method) in [
+            (Approximation::TammDancoff, "rhf"),
+            (Approximation::Casida, "lda"),
+        ] {
+            let (base, state) = aligned_water_state(&ctx, 0.20, method);
+            for wanted in [6, 2] {
+                let tag = format!("{} {method} n={wanted}", approximation.name());
+                let (blocked, whole) =
+                    both_ways(&base, &state, request(wanted, approximation, Spin::Singlet));
+                report(&format!("{tag} blocked"), &blocked);
+                report(&format!("{tag} whole  "), &whole);
+                assert_less_work(&tag, &blocked, &whole);
+                if wanted == 6 {
+                    // The default request does not block (the total cost of blocking is not
+                    // measured), and `Auto` blocks when it can: the same solve as the required
+                    // one.
+                    let mut asked = request(wanted, approximation, Spin::Singlet);
+                    assert_eq!(asked.irrep_blocks, Blocking::Off, "{tag}");
+                    asked.irrep_blocks = Blocking::Auto;
+                    let auto = excitations(&base, &state, &asked).unwrap();
+                    assert!(auto.symmetry.blocked, "{tag}: {}", auto.symmetry.summary());
+                    assert_eq!(auto.products, blocked.products, "{tag}");
+                    assert_eq!(auto.energies, blocked.energies, "{tag}");
+                }
+                let (b, w) = (&blocked.symmetry, &whole.symmetry);
+                assert!(b.blocked && b.reason.is_none(), "{tag}: {}", b.summary());
+                assert!(!w.blocked && w.labeled(), "{tag}: {}", w.summary());
+                assert_eq!(b.subgroup, "C2v");
+                // The lowest n overall, completed to multiplets, as the solve over every
+                // transition.
+                assert_eq!(blocked.energies.len(), whole.energies.len(), "{tag}");
+                assert_eq!(
+                    (blocked.requested, blocked.added),
+                    (whole.requested, whole.added)
+                );
+                assert!(blocked.energies.len() >= wanted);
+                for (k, (x, y)) in blocked.energies.iter().zip(&whole.energies).enumerate() {
+                    assert!((x - y).abs() < 1e-10, "{tag} root {k}: {x} against {y}");
+                }
+                assert!(blocked.energies.windows(2).all(|p| p[0] <= p[1]));
+                // The ten transitions of 5 occupied x 2 empty orbitals, by irrep.
+                let mut sizes: Vec<usize> = b.transitions.iter().map(|(_, n)| *n).collect();
+                sizes.sort_unstable();
+                assert_eq!(
+                    sizes.iter().sum::<usize>(),
+                    10,
+                    "{tag}: {:?}",
+                    b.transitions
+                );
+                assert!(sizes.len() >= 2, "{tag}: {:?}", b.transitions);
+                if method == "rhf" {
+                    assert_eq!(sizes, [1, 1, 4, 4], "{tag}: {:?}", b.transitions);
+                }
+                assert_eq!(b.transitions, w.transitions);
+                // Labels: one per root, an irrep of C2v, pure whichever way the root was solved,
+                // and the same irrep from either solve.
+                assert_eq!(b.labels.len(), blocked.energies.len());
+                for (k, (x, y)) in b.labels.iter().zip(&w.labels).enumerate() {
+                    assert!(["A1", "A2", "B1", "B2"].contains(&x.as_str()), "{tag}: {x}");
+                    assert_eq!(x, y, "{tag} root {k}");
+                    assert!(b.impurity[k] < 1e-12, "{tag} root {k}: {:e}", b.impurity[k]);
+                    assert!(
+                        w.impurity[k] < IRREP_PURITY,
+                        "{tag} root {k}: {:e}",
+                        w.impurity[k]
+                    );
+                }
+                // A2 is not a dipole irrep of C2v: no root of it is bright.
+                for (k, label) in b.labels.iter().enumerate() {
+                    if label == "A2" {
+                        assert!(blocked.oscillator_strengths[k] < 1e-8, "{tag} root {k}");
+                    }
+                }
+            }
+            if method == "rhf" {
+                // The Hartree-Fock Casida problem of this water raises, by irrep and over every
+                // transition alike: blocking turns no working request into a failing one.
+                for irrep_blocks in [Blocking::Required, Blocking::Off] {
+                    let mut asked = request(2, Approximation::Casida, Spin::Singlet);
+                    asked.irrep_blocks = irrep_blocks;
+                    let error = excitations(&base, &state, &asked)
+                        .err()
+                        .expect("the Hartree-Fock water has no real Casida root");
+                    println!("hartree-fock casida, irrep_blocks {irrep_blocks:?}: {error}");
+                    assert!(error.to_string().contains("no real root"), "{error}");
+                }
+            }
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// A molecule whose orbitals have no irrep signature (the coarse 0.35 Angstrom grid breaks both
+/// mirrors of the water in its SCF state) is solved over every transition, with the reason in the
+/// record and no labels; asking for blocking is refused by name, never answered by the unblocked
+/// solve.
+#[test]
+fn a_water_without_orbital_signatures_is_solved_whole_and_says_why() {
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    {
+        let (base, state) = aligned_water_state(&ctx, 0.35, "rhf");
+        {
+            let mut blocked = request(4, Approximation::TammDancoff, Spin::Singlet);
+            blocked.irrep_blocks = Blocking::Required;
+            let error = excitations(&base, &state, &blocked)
+                .err()
+                .expect("blocking was requested and the orbitals have no signatures");
+            println!("coarse tda, blocking required: {error}");
+            let message = error.to_string();
+            assert!(
+                message.contains("irrep blocking was requested")
+                    && message.contains("no irrep signature"),
+                "{message}"
+            );
+            let asked = excitations(
+                &base,
+                &state,
+                &request(4, Approximation::TammDancoff, Spin::Singlet),
+            )
+            .unwrap();
+            report("coarse tda whole", &asked);
+            let s = &asked.symmetry;
+            assert!(
+                !s.labeled() && !s.blocked && s.labels.is_empty(),
+                "{}",
+                s.summary()
+            );
+            let reason = s.reason.as_deref().unwrap();
+            assert!(reason.contains("no irrep signature"), "{reason}");
+            assert!(s.summary().starts_with("unavailable ("), "{}", s.summary());
+            // The roots are checked against the dense eigenvalues of the assembled operator.
+            let response = Response::new(&base, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
+            let (sum, difference) = dense(&response);
+            let (levels, _) = real_eigen((&sum + &difference) * 0.5).unwrap();
+            for (k, x) in asked.energies.iter().enumerate() {
+                assert!(
+                    (x - levels[k]).abs() < 1e-9,
+                    "root {k}: {x} against {}",
+                    levels[k]
+                );
+            }
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The unrestricted operator labels and blocks its two spin channels in one subgroup: the water
+/// cation (spin-polarized LDA, 5 alpha and 4 beta electrons, from the symmetric starts) gives the
+/// same roots by irrep and over every transition.
+#[test]
+fn irrep_blocked_unrestricted_roots_equal_the_unblocked_roots() {
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    {
+        let (base, state) = aligned_water_state(&ctx, 0.20, "ulda");
+        assert!(state.method == mandacaru_models::spin::SpinRep::Unrestricted);
+        let (blocked, whole) = both_ways(
+            &base,
+            &state,
+            unrestricted_request(4, Approximation::TammDancoff),
+        );
+        report("ulda tda blocked", &blocked);
+        report("ulda tda whole  ", &whole);
+        assert_less_work("ulda tda", &blocked, &whole);
+        let (b, w) = (&blocked.symmetry, &whole.symmetry);
+        assert!(b.blocked && !w.blocked, "{} | {}", b.summary(), w.summary());
+        assert_eq!(b.subgroup, "C2v");
+        assert_eq!(blocked.energies.len(), whole.energies.len());
+        for (x, y) in blocked.energies.iter().zip(&whole.energies) {
+            assert!((x - y).abs() < 1e-10, "{x} against {y}");
+        }
+        assert_eq!(b.labels.len(), blocked.energies.len());
+        assert!(b.impurity.iter().all(|&e| e < 1e-12));
+        assert!(
+            w.impurity.iter().all(|&e| e < IRREP_PURITY),
+            "{:?}",
+            w.impurity
+        );
+        assert_eq!(b.labels, w.labels);
+    }
+    assert_eq!(ctx.memory_used(), 0);
 }

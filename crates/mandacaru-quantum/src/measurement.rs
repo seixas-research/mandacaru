@@ -505,6 +505,14 @@ pub fn batch_size(ctx: &Context, requests: &[Vec<String>]) -> Result<(u64, u64)>
     Ok((strings, bases))
 }
 
+/// Whether a shot-based ADAPT run ever asks the device for the pool's gradients: at every growth
+/// step before the cap, and at the cap only while the gradient test is on (the solver does not
+/// measure at the cap what nothing would read; `QuantumProblem::solve`). A run that does not
+/// has no gradient plan to make or to price.
+pub fn pool_gradients_measured(max_growth: usize, gradient_tolerance: Option<f64>) -> bool {
+    max_growth > 1 || gradient_tolerance.is_some()
+}
+
 /// The run-budget check of `times` submissions of `per = (jobs, shots)` each after `used`:
 /// `(after, exceeded)`, `after` the totals once they are queued and `exceeded` every limit they
 /// pass as `(name, total, limit)` with the names `"jobs"` and `"total_shots"`. Nothing is

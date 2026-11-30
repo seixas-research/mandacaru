@@ -124,30 +124,34 @@ impl SphereTable {
             let mut phi: Vec<Buffer<Complex64>> = (0..4)
                 .map(|_| ctx.allocate::<Complex64>(product(&[count, n])?))
                 .collect::<Result<_>>()?;
+            // One call per shell and sample, over all its images: the images of a shell are
+            // consecutive `(image, component, point)` rows of `phi`, which is the layout of
+            // `bloch_images`. (One call per image formed a thread region each, over the few
+            // point blocks of a chunk.)
             for (shell, block) in reached.shells.shells().iter().zip(&blocks) {
                 let spline = shell.radial.spline(shell.l)?;
-                let components = shell.ms.len();
-                let local: Vec<i64> = (0..components as i64).collect();
-                for (r, image) in block.images.vectors().iter().enumerate() {
-                    for (slot, buffer) in phi.iter_mut().enumerate() {
-                        let start = (block.base + r * components) * n;
-                        kernels::bloch_shell(
-                            ctx,
-                            &ShellImages {
-                                xyz: points,
-                                center: shell.center,
-                                images: std::slice::from_ref(image),
-                                phases: &[Complex64::new(1., 0.)],
-                                support: shell.radial.support(),
-                                spline: &spline,
-                                ms: &shell.ms,
-                                derivative: slot as i32 - 1,
-                            },
-                            &local,
-                            components,
-                            &mut buffer.as_mut_slice()[start..start + components * n],
-                        )?;
-                    }
+                let images = block.images.vectors();
+                if images.is_empty() {
+                    continue;
+                }
+                let ones = vec![Complex64::new(1., 0.); images.len()];
+                let start = block.base * n;
+                let length = images.len() * shell.ms.len() * n;
+                for (slot, buffer) in phi.iter_mut().enumerate() {
+                    kernels::bloch_images(
+                        ctx,
+                        &ShellImages {
+                            xyz: points,
+                            center: shell.center,
+                            images,
+                            phases: &ones,
+                            support: shell.radial.support(),
+                            spline: &spline,
+                            ms: &shell.ms,
+                            derivative: slot as i32 - 1,
+                        },
+                        &mut buffer.as_mut_slice()[start..start + length],
+                    )?;
                 }
             }
             // Only the image functions that are nonzero somewhere on this chunk take part: the

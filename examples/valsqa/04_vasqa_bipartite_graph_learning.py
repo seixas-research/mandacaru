@@ -61,8 +61,8 @@ def run_vasqa_simulation_set(store: Path) -> None:
             atoms = linear_chain(symbols, [r] * n_bonds)
             atoms.calc = Mandacaru(
                 method="vasqa",
-                basis="HAO",
-                grid_spacing=0.35,
+                basis={"name": "PAW-LCAO", "size": "SZ"},
+                grid_spacing=0.20,
                 pool="qeb",
                 max_steps=16,
                 max_length=8,
@@ -81,8 +81,8 @@ def run_vasqa_simulation_set(store: Path) -> None:
     h2_sub = linear_chain("H2", [0.85])
     h2_sub.calc = Mandacaru(
         method="subspace-vasqa",
-        basis="HAO",
-        grid_spacing=0.35,
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+        grid_spacing=0.20,
         pool="qeb",
         num_states=2,
         weights=[0.7, 0.3],
@@ -103,8 +103,8 @@ def run_vasqa_simulation_set(store: Path) -> None:
     )
     h2_crystal.calc = Mandacaru(
         method="vasqa",
-        basis="HAO",
-        grid_spacing=0.45,
+        basis={"name": "PAW-LCAO", "size": "SZ"},
+        grid_spacing=0.20,
         kpts={"size": (2, 1, 1), "gamma": True},
         max_steps=12,
         max_length=4,
@@ -200,8 +200,8 @@ def compare_held_out_search(store: Path) -> None:
     ):
         atoms.calc = Mandacaru(
             method=method,
-            basis="HAO",
-            grid_spacing=0.35,
+            basis={"name": "PAW-LCAO", "size": "SZ"},
+            grid_spacing=0.20,
             pool="qeb",
             active_space={"orbitals": {"occupied": 2, "virtual": 2}},
             max_steps=15,

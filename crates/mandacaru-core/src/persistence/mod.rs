@@ -594,6 +594,12 @@ impl Document {
         {
             return Err(invalid("checkpoint mapping/register differs from problem"));
         }
+        if p["metadata"].get("sector").unwrap_or(&Value::Null) != &sector_record(problem) {
+            return Err(invalid(
+                "checkpoint symmetry sector differs from the problem's: resume with the same \
+                 sector option",
+            ));
+        }
         let n = problem.n_qubits();
         let h = Self::embedded(&problem.context, &p["hamiltonian"], n)?;
         if !same_operator(&h, &problem.hamiltonian) {
@@ -633,7 +639,14 @@ impl Document {
                     .pool
                     .iter()
                     .position(|p| same_operator(&g, &p.operator))
-                    .ok_or_else(|| invalid("checkpoint generator is absent from native pool"))?,
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "checkpoint generator {} is absent from native pool: the pool \
+                             differs from the one the checkpoint was written on (a point-group \
+                             pruning, the pool name or the singles); resume with the same options",
+                            op["label"]
+                        ))
+                    })?,
             );
             parameters.push(number(&op["parameter"], "parameter")?);
         }
@@ -835,6 +848,23 @@ fn taper_record(problem: &QuantumProblem) -> Value {
         |t| json!({"anchors": t.anchors, "signs": t.signs, "generators": t.labels()}),
     )
 }
+/// The symmetry sector a checkpoint was written in (`null` for the number sector or the whole
+/// register): the Z2 generators, the momentum mesh, the point-symmetry labels, the size of the
+/// restricted basis and the pool generators dropped as symmetry-changing. A resume in another
+/// sector would read the state in another basis, so it is refused.
+fn sector_record(problem: &QuantumProblem) -> Value {
+    let (Some(sector), Some(z2)) = (&problem.symmetry_sector, problem.sector_z2_labels()) else {
+        return Value::Null;
+    };
+    json!({
+        "kind": "symmetry",
+        "z2": z2,
+        "momentum_mesh": sector.labels.momentum().map(|k| k.mesh),
+        "point": sector.labels.point_labels(),
+        "dimension": problem.basis.as_ref().map(|b| b.len()),
+        "dropped": problem.dropped.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>(),
+    })
+}
 fn same_operator(a: &Operator, b: &Operator) -> bool {
     a.n == b.n
         && a.terms.len() == b.terms.len()
@@ -971,6 +1001,9 @@ pub fn checkpoint(
     let mut metadata = metadata;
     if problem.taper.is_some() {
         metadata["taper"] = taper_record(problem);
+    }
+    if problem.symmetry_sector.is_some() {
+        metadata["sector"] = sector_record(problem);
     }
     let payload = json!({"format":CHECKPOINT,"version":3,"energy_unit":"Ha","n_qubits":n,"mapping":problem.encoding.mapping,"num_particles":problem.encoding.particles,"n_spatial_orbitals":problem.encoding.modes/2,"reference_qubits":(0..n).filter(|q| reference & (1<<(n-1-q))!=0).collect::<Vec<_>>(),"preparation":if problem.hva.is_some() || product_form {"product"} else {"sum"},"method":method,"energy":energy,"operators":operators,"hamiltonian":pauli_payload(&problem.hamiltonian),"status":status,"metadata":metadata});
     Document::parse(ctx, &payload.to_string(), CHECKPOINT)

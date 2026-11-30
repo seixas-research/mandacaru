@@ -637,9 +637,11 @@ class TestThePawLcaoSupercell:
 
     def test_finite_shot_device_forces_run_cleanly_on_paw_supercell(self):
         """Stage 6c: finite-shot PAW-LCAO crystal forces on a (2, 1, 1) supercell run without
-        raising and return finite primitive-cell forces with device force_details."""
+        raising and return finite primitive-cell forces with device force_details. The
+        transverse cell is 8 A: the force costs 22 s in a 4.5 A box and 13 s from 6 A on
+        (grid spacing, shots and threads leave it unchanged)."""
         atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]],
-                      cell=np.diag([2.2, 4.5, 4.5]), pbc=[True, False, False])
+                      cell=np.diag([2.2, 8.0, 8.0]), pbc=[True, False, False])
         atoms.calc = Mandacaru(
             method="adapt-vqe",
             pool="qubit",
@@ -702,19 +704,29 @@ class TestTheSpinOrbitPawSupercell:
     spin-orbit term and its reference is generalized Hartree-Fock. Its Rust gates (the fold against
     the crystal's own term at every mesh point, the Born-von Karman identity of the spinor energy,
     ADAPT-VQE against exact diagonalization, the term against the molecule's) are in
-    ``crates/mandacaru-core/tests/molecular_paw_supercell_spinor.rs``."""
+    ``crates/mandacaru-core/tests/molecular/molecular_paw_supercell_spinor.rs``."""
 
     def test_adapt_vqe_reaches_the_exact_level_of_the_spinor_model(self):
         """The default pool of ``adapt-vqe`` is ``spin-orbit-generalized`` and the model is a
         spinor one; the energy (Hartree) is the lowest level of the same operator in the
-        total-electron-number sector."""
-        atoms = spin_orbit_chain(convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80)
+        total-electron-number sector. The active space is the highest occupied and the lowest
+        empty Kramers pair (four qubits, three core pairs frozen): the exact level of the full
+        ten-qubit model costs 30 s of dense diagonalization in the test, and the Rust gate
+        ``adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level`` of
+        ``crates/mandacaru-core/tests/molecular/molecular_paw_supercell_spinor.rs`` checks that
+        one, for both spin-orbit pools. ADAPT-VQE must also leave the reference determinant."""
+        atoms = spin_orbit_chain(
+            convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80,
+            active_space={"frozen": [0, 1, 2], "orbitals": 2})
         atoms.get_potential_energy()
         calc = atoms.calc
         model = calc.result.hamiltonian
         assert model.spinor and calc._pool == "spin-orbit-generalized"
+        assert calc.problem.num_qubits == 4
         exact = exact_per_cell(calc, sum(model.num_particles), 1)
         assert calc.results["energy"] == pytest.approx(exact, abs=1e-6 * HARTREE_TO_EV)
+        # The reference determinant is above the exact level: the run moved off it.
+        assert calc.result.reference_energy > exact + 1e-6 * HARTREE_TO_EV
 
     def test_the_k_space_orbitals_give_the_real_space_energy(self):
         """``crystal_orbitals="k-space"`` on a spin-orbit crystal: the Bloch spinors (one crystal

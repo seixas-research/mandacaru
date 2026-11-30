@@ -44,6 +44,28 @@ def test_shot_gradients_are_measured_commutators_and_budget_precedes_submission(
             calc.run()
 
 
+def test_a_capped_run_without_a_gradient_test_neither_plans_nor_measures_the_pool():
+    context = _native.Context(threads=1)
+    operator = context.pauli_operator(4, [("ZIII", .3, 0.), ("XXII", .2, 0.), ("YYII", .2, 0.)])
+
+    def capped(convergence):
+        with Mandacaru(method="adapt-vqe", hamiltonian=operator, n_spatial_orbitals=2,
+                       num_particles=(1, 0), backend_provider="qiskit", shots=4096,
+                       optimizer={"method": "COBYLA", "maxiter": 4}, max_iterations=1,
+                       convergence=convergence) as calc:
+            result = calc.run()
+            return (calc.provider.run_usage()["jobs"], calc._gradient_measurement,
+                    result.final_max_gradient, len(calc.solver.ansatz.pauli_generators))
+
+    jobs, plan, gradient, operators = capped({"gradient": None, "energy": 1e-3})
+    tested_jobs, tested_plan, tested_gradient, _ = capped({"gradient": 1e-3, "energy": 1e-3})
+    assert operators == 1 and plan is None and np.isnan(gradient)
+    # With the gradient test on, the same run plans the pool and measures it once more, at the cap
+    # (the pool's job, and the energy it displaced from the executor's memory, measured again).
+    assert tested_plan is not None and np.isfinite(tested_gradient)
+    assert jobs == tested_jobs - 2
+
+
 def test_native_solver_uses_sdk_measurements_instead_of_replacing_them():
     context = _native.Context(threads=1)
     problem = context.quantum_problem(

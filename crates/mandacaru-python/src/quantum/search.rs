@@ -1,5 +1,73 @@
 use super::*;
 
+/// A real number argument that is not a `bool` (Python would read `True` as 1.0); every other
+/// value is the binding's own float conversion. A `bool` or a value that is not a number is a
+/// `TypeError`; its range is the search's to validate (`ValueError`).
+pub struct Real(pub f64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Real {
+    type Error = PyErr;
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if value.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(PyTypeError::new_err("a number is required, not a bool"));
+        }
+        value.extract::<f64>().map(Self)
+    }
+}
+
+/// The cooling curve `value` of the option `name` (`temperature` or `transfer_temperature`) in
+/// `unit`: a number is a constant temperature, a dict has exactly `initial` and `final` and an
+/// optional `schedule`; the result is the endpoints in Hartree and the schedule's name. `None`
+/// is the default of `temperature` (0.1 to 0.001 eV, geometric, whatever `unit` is). A missing
+/// or stray key is a `ValueError`, a value that is not a number (a `bool` included) or a schedule
+/// that is not a string a `TypeError`, and an unknown schedule name a `ValueError`; the range of
+/// the numbers is the search's to validate ([`validate_search`], when the calculator is built).
+#[pyfunction]
+pub fn search_temperature(
+    value: Option<&Bound<'_, PyAny>>,
+    unit: &str,
+    name: &str,
+) -> PyResult<([f64; 2], &'static str)> {
+    use mandacaru_quantum::search::vasqa::{Schedule, SearchOptions};
+    let Some(value) = value else {
+        let default = SearchOptions::default();
+        return Ok((default.temperatures, default.schedule.name()));
+    };
+    let to_hartree = mandacaru_math::units::EnergyConversion::between(unit, "Ha").map_err(error)?;
+    let number = |item: &Bound<'_, PyAny>| -> PyResult<f64> {
+        if item.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(PyTypeError::new_err(format!(
+                "{name} takes numbers, not a bool"
+            )));
+        }
+        Ok(to_hartree.apply(item.extract::<f64>()?))
+    };
+    let Ok(dict) = value.cast::<PyDict>() else {
+        let constant = number(value)?;
+        return Ok(([constant; 2], Schedule::default().name()));
+    };
+    let shape = || {
+        PyValueError::new_err(format!(
+            "an annealed {name} takes initial and final values and an optional schedule"
+        ))
+    };
+    let (mut ends, mut schedule) = ([None; 2], Schedule::default());
+    for (key, item) in dict.iter() {
+        match key.extract::<String>().map_err(|_| shape())?.as_str() {
+            "initial" => ends[0] = Some(number(&item)?),
+            "final" => ends[1] = Some(number(&item)?),
+            "schedule" => {
+                schedule = Schedule::parse(&item.extract::<String>()?).map_err(error)?;
+            }
+            _ => return Err(shape()),
+        }
+    }
+    match ends {
+        [Some(initial), Some(last)] => Ok(([initial, last], schedule.name())),
+        _ => Err(shape()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_search_options(
     max_steps: usize,
@@ -7,8 +75,10 @@ fn build_search_options(
     max_length: usize,
     move_weights: [f64; 3],
     temperatures: [f64; 2],
+    schedule: &str,
     length_penalty: f64,
     proposal_temperature: f64,
+    position_temperature: f64,
     proposal: &str,
     warm_start: bool,
     replace_start: &str,
@@ -26,10 +96,11 @@ fn build_search_options(
     memoize_warm: bool,
     early_reject: bool,
     strip_zero_operators: bool,
-    seeded_temperatures: Option<[f64; 2]>,
+    transfer_annealing: Option<([f64; 2], String)>,
     sparse_kernels: bool,
     screen_hamiltonian_terms: Option<usize>,
 ) -> PyResult<mandacaru_quantum::search::vasqa::SearchOptions> {
+    use mandacaru_quantum::search::vasqa::{Annealing, Schedule};
     if !["gradient", "uniform"].contains(&proposal) || !["zero", "inherit"].contains(&replace_start)
     {
         return Err(PyValueError::new_err(
@@ -42,8 +113,10 @@ fn build_search_options(
         max_length,
         move_weights,
         temperatures,
+        schedule: Schedule::parse(schedule).map_err(error)?,
         length_penalty,
         proposal_temperature,
+        position_temperature,
         uniform: proposal == "uniform",
         warm_start,
         replace_inherit: replace_start == "inherit",
@@ -66,10 +139,85 @@ fn build_search_options(
         sparse_kernels,
         early_reject,
         strip_zero_operators,
-        seeded_temperatures,
+        seeded: transfer_annealing
+            .map(|(temperatures, schedule)| {
+                Schedule::parse(&schedule).map(|schedule| Annealing {
+                    temperatures,
+                    schedule,
+                })
+            })
+            .transpose()
+            .map_err(error)?,
         screen_hamiltonian_terms,
         record_curvatures: false,
     })
+}
+
+/// Refuse, when the calculator is built, the search controls the search would refuse when it
+/// runs: the same `SearchOptions::validate` on the options `search` would build from them. The
+/// optimizer, which the calculator validates on its own, is left at its default. `ValueError`
+/// for a number or name outside what the search accepts, `TypeError` for a `bool`
+/// `position_temperature`.
+#[pyfunction]
+#[pyo3(signature=(*,max_steps,max_length,move_weights,temperatures,schedule,length_penalty,proposal_temperature,position_temperature,proposal,warm_start,replace_start,screen_insertions,record,seed,replicas,replica_spacing,carry_hessian,early_reject,strip_zero_operators,transfer_annealing,screen_hamiltonian_terms))]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_search(
+    max_steps: usize,
+    max_length: usize,
+    move_weights: [f64; 3],
+    temperatures: [f64; 2],
+    schedule: &str,
+    length_penalty: f64,
+    proposal_temperature: f64,
+    position_temperature: Real,
+    proposal: &str,
+    warm_start: bool,
+    replace_start: &str,
+    screen_insertions: usize,
+    record: bool,
+    seed: u64,
+    replicas: usize,
+    replica_spacing: f64,
+    carry_hessian: bool,
+    early_reject: bool,
+    strip_zero_operators: bool,
+    transfer_annealing: Option<([f64; 2], String)>,
+    screen_hamiltonian_terms: Option<usize>,
+) -> PyResult<()> {
+    let defaults = mandacaru_quantum::search::vasqa::SearchOptions::default();
+    build_search_options(
+        max_steps,
+        None,
+        max_length,
+        move_weights,
+        temperatures,
+        schedule,
+        length_penalty,
+        proposal_temperature,
+        position_temperature.0,
+        proposal,
+        warm_start,
+        replace_start,
+        screen_insertions,
+        record,
+        seed,
+        "BFGS",
+        defaults.optimizer.max_iterations,
+        defaults.optimizer.max_evaluations,
+        defaults.optimizer.tolerance,
+        defaults.optimizer.track_best,
+        replicas,
+        replica_spacing,
+        carry_hessian,
+        defaults.memoize_warm,
+        early_reject,
+        strip_zero_operators,
+        transfer_annealing,
+        defaults.sparse_kernels,
+        screen_hamiltonian_terms,
+    )?
+    .validate()
+    .map_err(error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,7 +234,6 @@ fn search_details_json(
     num_screenings: usize,
     failures: &[(usize, String)],
     seed: u64,
-    num_importance_evaluations: usize,
     num_gradient_evaluations: usize,
     replicas: usize,
     swap_acceptance: (usize, usize),
@@ -109,7 +256,6 @@ fn search_details_json(
         "optimizer_failures": failures,
         "seed": seed,
         "completed": true,
-        "num_importance_evaluations": num_importance_evaluations,
         "num_gradient_evaluations": num_gradient_evaluations,
         "search_chain": checkpoint.to_json(),
     });
@@ -130,8 +276,10 @@ impl PyQuantumProblem {
         max_length: usize,
         move_weights: [f64; 3],
         temperatures: [f64; 2],
+        schedule: &str,
         length_penalty: f64,
         proposal_temperature: f64,
+        position_temperature: f64,
         proposal: &str,
         warm_start: bool,
         replace_start: &str,
@@ -153,7 +301,7 @@ impl PyQuantumProblem {
         memoize_warm: bool,
         early_reject: bool,
         strip_zero_operators: bool,
-        seeded_temperatures: Option<[f64; 2]>,
+        transfer_annealing: Option<([f64; 2], String)>,
         sparse_kernels: bool,
         screen_hamiltonian_terms: Option<usize>,
         executor: Option<Py<PyAny>>,
@@ -171,8 +319,10 @@ impl PyQuantumProblem {
             max_length,
             move_weights,
             temperatures,
+            schedule,
             length_penalty,
             proposal_temperature,
+            position_temperature,
             proposal,
             warm_start,
             replace_start,
@@ -190,7 +340,7 @@ impl PyQuantumProblem {
             memoize_warm,
             early_reject,
             strip_zero_operators,
-            seeded_temperatures,
+            transfer_annealing,
             sparse_kernels,
             screen_hamiltonian_terms,
         )?;
@@ -264,7 +414,6 @@ impl PyQuantumProblem {
             result.num_screenings,
             &result.failures,
             seed,
-            result.num_importance_evaluations,
             result.num_gradient_evaluations,
             replicas,
             result.swap_acceptance,
@@ -286,8 +435,10 @@ impl PyQuantumProblem {
         max_length: usize,
         move_weights: [f64; 3],
         temperatures: [f64; 2],
+        schedule: &str,
         length_penalty: f64,
         proposal_temperature: f64,
+        position_temperature: f64,
         proposal: &str,
         warm_start: bool,
         replace_start: &str,
@@ -309,7 +460,7 @@ impl PyQuantumProblem {
         memoize_warm: bool,
         early_reject: bool,
         strip_zero_operators: bool,
-        seeded_temperatures: Option<[f64; 2]>,
+        transfer_annealing: Option<([f64; 2], String)>,
         sparse_kernels: bool,
         screen_hamiltonian_terms: Option<usize>,
         resume_json: Option<&str>,
@@ -325,8 +476,10 @@ impl PyQuantumProblem {
             max_length,
             move_weights,
             temperatures,
+            schedule,
             length_penalty,
             proposal_temperature,
+            position_temperature,
             proposal,
             warm_start,
             replace_start,
@@ -344,7 +497,7 @@ impl PyQuantumProblem {
             memoize_warm,
             early_reject,
             strip_zero_operators,
-            seeded_temperatures,
+            transfer_annealing,
             sparse_kernels,
             screen_hamiltonian_terms,
         )?;
@@ -398,7 +551,6 @@ impl PyQuantumProblem {
             result.num_screenings,
             &result.failures,
             seed,
-            result.num_importance_evaluations,
             result.num_gradient_evaluations,
             replicas,
             result.swap_acceptance,

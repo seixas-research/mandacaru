@@ -569,6 +569,48 @@ pub fn bloch_project(
     Ok(output)
 }
 
+/// Adds `phi_m(r_j - center - R)` (or its derivative along `call.derivative`) to
+/// `out[(image * nm + m) * points + j]` for every image `R` of `call` and component `m`: the
+/// images one by one, with no phase and no sum over them (`call.phases` is not read; pass the
+/// images alone as one row of ones, as for [`bloch_project`]). The same bits as [`bloch_shell`]
+/// called on each image alone with a phase of one, in one call, so the work is one thread region
+/// and not one per image; `out` holds `images * nm * points` entries and starts at zero.
+pub fn bloch_images(ctx: &Context, call: &ShellImages<'_>, out: &mut [C64]) -> Result<()> {
+    let (_, points) = call.check()?;
+    length(
+        out.len(),
+        product(&[call.images.len(), call.ms.len(), points])?,
+        "image-resolved Bloch values",
+    )?;
+    let spline = call.spline;
+    let points_i = i64::try_from(points).map_err(|_| Error::Overflow)?;
+    // SAFETY: coordinates, images, spline and angular indices are checked above; `out` holds
+    // `images * nm * points` entries and cannot alias the read-only inputs; every write of the
+    // kernel is at `(image * nm + i) * points + j` with `image < images`, `i < nm`, `j < points`.
+    ctx.run(|| unsafe {
+        bloch::bloch_images(
+            call.xyz[0].as_ptr(),
+            call.xyz[1].as_ptr(),
+            call.xyz[2].as_ptr(),
+            points_i,
+            call.center.as_ptr(),
+            call.images.as_ptr().cast::<f64>(),
+            call.images.len() as i32,
+            call.support,
+            spline.breaks.as_ptr(),
+            spline.coefficients.as_ptr(),
+            spline.breaks.len() as i32,
+            spline.cutoff,
+            spline.l,
+            call.derivative,
+            call.ms.as_ptr(),
+            call.ms.len() as i32,
+            out.as_mut_ptr().cast::<Complex64>(),
+        )
+    });
+    c64_finite(out, "image-resolved Bloch values")
+}
+
 /// [`bloch_shell`] with the derivative of every image multiplied by one component of that image's
 /// own argument: adds `sum_R phase(k, R) (d_axis phi_m)(y) y_weight`, `y = r - center - R`, to
 /// `out[(k * m_dim + rows[m]) * points + j]`, with `axis = call.derivative` in `0..=2` and

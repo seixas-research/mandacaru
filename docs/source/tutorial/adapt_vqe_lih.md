@@ -30,9 +30,11 @@ add two operators, so the selected-operator count can exceed it.
 ## Pools
 
 `pool=` chooses the operator pool: `"ceo"` (the default of `adapt-vqe`), `"fermionic"`,
-`"qubit"`, `"qeb"`, `"ceo-ovp"`, `"spin-orbit"` or `"spin-orbit-generalized"` (a molecule on a
+`"singlet"` (one parameter for an alpha excitation and its beta partner, closed-shell and
+state-vector only; [the pool](../theory/adapt_vqe.md)), `"qubit"`, `"qeb"`, `"ceo-ovp"`,
+`"spin-orbit"` or `"spin-orbit-generalized"` (a molecule on a
 spin-orbit dataset has no spin to keep, so `"spin-orbit-generalized"`, the spinor counterpart of
-`"ceo"`, is its default and `"fermionic"`, `"qeb"`, `"ceo"` and
+`"ceo"`, is its default and `"fermionic"`, `"singlet"`, `"qeb"`, `"ceo"` and
 `"ceo-ovp"` raise: [quantum methods on a spin-orbit dataset](#spinor-quantum-model)). The pools differ in circuit depth and in
 how many gradients each step measures, and they are not alternate spellings of
 one another. Because the Hamiltonian is cached, comparing pools costs only the

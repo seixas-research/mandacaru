@@ -2,15 +2,57 @@ use super::invalid;
 use crate::{optimizer, search::kernel::Kernel};
 use mandacaru_math::Result;
 
+/// How the temperature of an annealed chain falls from its initial value $T_0$ to its final value
+/// $T_1$ over the chain's $N$ steps ($k = 0, \dots, N-1$).
+///
+/// With $N \le 1$ or $T_0 = T_1$ both schedules are the constant $T_0$.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Schedule {
+    /// $T_k = T_0 (T_1 / T_0)^{k/(N-1)}$ (Kirkpatrick, Gelatt and Vecchi 1983).
+    #[default]
+    Geometric,
+    /// $T_k = T_0 / (1 + a \ln(1 + k))$ with $a = (T_0/T_1 - 1)/\ln N$: it hits both endpoints and
+    /// is the inverse-logarithmic form $c / \ln(k_0 (1 + k))$ of Geman and Geman 1984 and Hajek
+    /// 1988, with $c = T_0 / a$ and $k_0 = e^{1/a}$.
+    Logarithmic,
+}
+impl Schedule {
+    pub const NAMES: [&'static str; 2] = ["geometric", "logarithmic"];
+    /// The schedule named `name`; any other spelling is refused, with no alias.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "geometric" => Ok(Self::Geometric),
+            "logarithmic" => Ok(Self::Logarithmic),
+            _ => Err(invalid(&format!(
+                "the temperature schedule is one of {:?}, not {name:?}",
+                Self::NAMES
+            ))),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Geometric => Self::NAMES[0],
+            Self::Logarithmic => Self::NAMES[1],
+        }
+    }
+}
+
+/// One cooling curve: the temperatures $T_0$ and $T_1$ (Hartree) it runs between and the
+/// [`Schedule`] that joins them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Annealing {
+    pub temperatures: [f64; 2],
+    pub schedule: Schedule,
+}
+
 /// Configuration for a VASQA [`crate::QuantumProblem::search`] run.
 ///
 /// # Examples
 ///
 /// ```
-/// use mandacaru_core::{
-///     math::C64, algebra::{Encoding, Operator}, quantum::{search::vasqa::SearchOptions, QuantumProblem},
-///     Context,
-/// };
+/// use mandacaru_algebra::{Encoding, Operator};
+/// use mandacaru_math::{Context, C64};
+/// use mandacaru_quantum::{search::vasqa::SearchOptions, QuantumProblem};
 ///
 /// let ctx = Context::new(Some(1), 64 << 20).unwrap();
 /// let h = Operator::new(
@@ -44,12 +86,25 @@ use mandacaru_math::Result;
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
     pub max_steps: usize,
+    /// The chain length of a kept transferred or seeded start (`None` runs `max_steps`). With
+    /// zero the carried ansatz only re-relaxes its angles and no operator is proposed, the frozen
+    /// architecture of a molecular dynamics run. A start that is refused, or not kept (strict
+    /// improvement of the cost), runs the full `max_steps` chain from the empty sequence, so keep
+    /// `max_steps` modest where a refusal can happen.
     pub transfer_steps: Option<usize>,
     pub max_length: usize,
     pub move_weights: [f64; 3],
     pub temperatures: [f64; 2],
+    /// The curve that takes `temperatures` from their initial to their final value; replica `r`
+    /// runs at `replica_spacing^r` times it.
+    pub schedule: Schedule,
     pub length_penalty: f64,
+    /// The softness of the operator softmax; it never touches a position.
     pub proposal_temperature: f64,
+    /// $\tau_p$, the dimensionless temperature of the positional importance
+    /// ([`crate::search::kernel::position_weights`]): the smaller it is, the more the edits
+    /// concentrate on the end of the sequence. Positive and finite.
+    pub position_temperature: f64,
     pub uniform: bool,
     pub warm_start: bool,
     pub replace_inherit: bool,
@@ -89,10 +144,12 @@ pub struct SearchOptions {
     /// search completes (`false`, default). Preserves state and energy up to roundoff while
     /// removing redundant zero-angle identity gates from stochastic search sequences.
     pub strip_zero_operators: bool,
-    /// Optional colder annealing schedule `[initial, final]` (in Hartree) used when a transferred
-    /// or seeded starting ansatz is kept (`Plan row B2`, default `None` uses [`Self::temperatures`]).
-    /// Prevents reheating an already relaxed seed while exploring local edits.
-    pub seeded_temperatures: Option<[f64; 2]>,
+    /// Optional colder cooling curve (temperatures in Hartree and its own schedule) used when a
+    /// transferred or seeded starting ansatz is kept (default `None` runs the curve of
+    /// [`Self::temperatures`] and [`Self::schedule`]). Prevents reheating an already relaxed seed
+    /// while exploring local edits; it has no effect when the seed is refused or not kept, or when
+    /// `transfer_steps` is zero (the chain then runs no step).
+    pub seeded: Option<Annealing>,
     /// Optional cap on the number of largest-magnitude Hamiltonian Pauli terms used to screen
     /// candidate pool gradients for operator proposals (`None`, default, uses the exact
     /// Hamiltonian). Exact energies are always used during relaxation and Metropolis acceptance.
@@ -109,8 +166,10 @@ impl Default for SearchOptions {
             max_length: 20,
             move_weights: [1.; 3],
             temperatures: [0.1 / 27.211386245988, 0.001 / 27.211386245988],
+            schedule: Schedule::Geometric,
             length_penalty: 0.,
             proposal_temperature: 0.1,
+            position_temperature: 0.5,
             uniform: false,
             warm_start: true,
             replace_inherit: false,
@@ -125,14 +184,14 @@ impl Default for SearchOptions {
             sparse_kernels: true,
             early_reject: false,
             strip_zero_operators: false,
-            seeded_temperatures: None,
+            seeded: None,
             screen_hamiltonian_terms: None,
             record_curvatures: false,
         }
     }
 }
 impl SearchOptions {
-    fn validate_schedule(&self, temperatures: [f64; 2]) -> Result<()> {
+    fn validate_endpoints(&self, temperatures: [f64; 2]) -> Result<()> {
         if temperatures.iter().any(|v| !v.is_finite() || *v < 0.)
             || (temperatures[0] != temperatures[1] && temperatures.contains(&0.))
         {
@@ -151,6 +210,22 @@ impl SearchOptions {
     pub fn validate(&self) -> Result<()> {
         self.optimizer.validate()?;
         Kernel::new(2, self.max_length, self.move_weights)?;
+        if !self.position_temperature.is_finite() || self.position_temperature <= 0. {
+            return Err(invalid(&format!(
+                "position_temperature must be a positive finite number, not {}",
+                self.position_temperature
+            )));
+        }
+        // The weight of the first position of the longest sequence, relative to the last, is
+        // exp(-(1 - 1/L) / tau_p): below the smallest normal number the reverse move of an edit
+        // would lose its support (or its precision), so such a temperature is refused here.
+        let longest = self.max_length as f64;
+        if (-(1. - 1. / longest) / self.position_temperature).exp() < f64::MIN_POSITIVE {
+            return Err(invalid(&format!(
+                "position_temperature {} is too small for max_length {}: the weights of the first positions underflow",
+                self.position_temperature, self.max_length
+            )));
+        }
         if !self.length_penalty.is_finite()
             || self.length_penalty < 0.
             || !self.proposal_temperature.is_finite()
@@ -166,9 +241,9 @@ impl SearchOptions {
         {
             return Err(invalid("replica exchange needs at least one replica, a finite temperature spacing of at least 1, positive temperatures and no screened insertions"));
         }
-        self.validate_schedule(self.temperatures)?;
-        if let Some(seeded) = self.seeded_temperatures {
-            self.validate_schedule(seeded)?;
+        self.validate_endpoints(self.temperatures)?;
+        if let Some(seeded) = self.seeded {
+            self.validate_endpoints(seeded.temperatures)?;
         }
         if self.screen_hamiltonian_terms == Some(0) {
             return Err(invalid(
@@ -177,22 +252,34 @@ impl SearchOptions {
         }
         Ok(())
     }
-    pub(super) fn active_temperatures(&self, seeded_kept: bool) -> [f64; 2] {
-        self.seeded_temperatures
-            .filter(|_| seeded_kept)
-            .unwrap_or(self.temperatures)
+    /// The curve a chain runs on: the seeded one when the seed was kept and one is set, the main
+    /// one otherwise.
+    pub(super) fn active(&self, seeded_kept: bool) -> Annealing {
+        self.seeded.filter(|_| seeded_kept).unwrap_or(Annealing {
+            temperatures: self.temperatures,
+            schedule: self.schedule,
+        })
     }
+    /// The temperature of `replica` at `step` of a chain of `steps`, along `curve`: the one place
+    /// a schedule is evaluated.
     pub(super) fn replica_temperature_on(
         &self,
-        schedule: [f64; 2],
+        curve: Annealing,
         step: usize,
         steps: usize,
         replica: usize,
     ) -> f64 {
-        let base = if steps <= 1 || schedule[0] == schedule[1] {
-            schedule[0]
+        let [hot, cold] = curve.temperatures;
+        let base = if steps <= 1 || hot == cold {
+            hot
         } else {
-            schedule[0] * (schedule[1] / schedule[0]).powf(step as f64 / (steps - 1) as f64)
+            match curve.schedule {
+                Schedule::Geometric => hot * (cold / hot).powf(step as f64 / (steps - 1) as f64),
+                Schedule::Logarithmic => {
+                    let rate = (hot / cold - 1.) / (steps as f64).ln();
+                    hot / (1. + rate * ((step + 1) as f64).ln())
+                }
+            }
         };
         if replica == 0 {
             base

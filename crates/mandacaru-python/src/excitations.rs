@@ -74,7 +74,11 @@ impl PyExcitations {
     /// references; else `None`), the request and the solver's counters. `plus` and `minus` are a
     /// list over the channels of `(n, occupied, virtual)` arrays, and each transition is
     /// `(channel, occupied, virtual, weight)`. A spinor reference has one channel of spinors and
-    /// complex moments and amplitudes (`Excitations::spinor`).
+    /// complex moments and amplitudes (`Excitations::spinor`). `irreps` is the irrep of each root
+    /// in an Abelian subgroup of the point group (`"mixed"` for a root in more than one; `None`
+    /// when the orbitals have no irreps) and `irrep_blocking` the line that says which subgroup,
+    /// how many transitions each irrep holds, and whether the solve ran by irrep or why not
+    /// (`ExcitationSymmetry::summary`).
     fn data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let e = &self.inner;
         let n = e.energies.len();
@@ -166,8 +170,19 @@ impl PyExcitations {
                 .map(|c| c.orbital_energies.clone())
                 .collect::<Vec<_>>(),
         )?;
-        out.set_item("spin_squared", e.spin_squared.clone())?;
+        out.set_item(
+            "spin_squared",
+            e.spin_squared
+                .as_ref()
+                .map(|s| array(py, &[s.len()], s.clone()))
+                .transpose()?,
+        )?;
         out.set_item("reference_spin_squared", e.reference_spin_squared)?;
+        out.set_item(
+            "irreps",
+            e.symmetry.labeled().then(|| e.symmetry.labels.clone()),
+        )?;
+        out.set_item("irrep_blocking", e.symmetry.summary())?;
         out.set_item("requested", e.requested)?;
         out.set_item("added", e.added)?;
         out.set_item("degenerate_tolerance_ha", excitations::DEGENERATE_ROOTS)?;
@@ -352,6 +367,7 @@ pub fn molecular_excitations(
         coupling: Kernel::parse(kernel).map_err(error)?,
         tolerance,
         max_iterations,
+        ..Request::new(num_states)
     };
     let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
     let inner = py
@@ -461,6 +477,7 @@ pub fn excited_state_options<'py>(
         coupling: Kernel::Adiabatic,
         tolerance: 1e-9,
         max_iterations: 400,
+        ..Request::new(root + 1)
     };
     let target = PyExcitedStateTarget {
         request,

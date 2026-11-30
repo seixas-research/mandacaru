@@ -1,4 +1,5 @@
 use super::evaluator::{adapt_hessian, parameter_bits, Ensemble, Evaluated, Evaluator};
+use super::invalid;
 use crate::{
     search::kernel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
     solver::Execution, QuantumProblem,
@@ -48,13 +49,44 @@ pub(super) fn record(
         let (screen, weights) = (source.screened()?, source.weighed()?);
         row["source_gradients"] = json!(screen.gradients);
         row["source_probabilities"] = json!(screen.probabilities);
-        row["source_importances"] = json!(weights.importances);
         row["source_removal"] = json!(weights.removal);
         if let Some(curvs) = &screen.curvatures {
             row["source_curvatures"] = json!(curvs);
         }
     }
     Ok(row)
+}
+/// An operator whose angle has a magnitude at or below this is the identity: `strip_zero_operators`
+/// and [`canonical_architecture`] both drop it.
+const ZERO_ANGLE: f64 = 1e-14;
+/// The architecture of a product ansatz $\prod_k e^{\theta_k G_{\mu_k}}$ in canonical form, by one
+/// pass over a stack: an identity (a zero angle) is skipped on arrival; an operator equal to the
+/// top of the stack adds its angle into it (exact, since $e^{aG} e^{bG} = e^{(a+b)G}$), and a top
+/// whose angle becomes an identity is popped, so $(+t, -t)$ cancels and an identity between two
+/// equal operators does not separate them. Two equal operators with a real operator between them
+/// are an edit and stay. `parameters` pairs with `indices` one for one, else an error.
+pub fn canonical_architecture(indices: &[usize], parameters: &[f64]) -> Result<Vec<usize>> {
+    if indices.len() != parameters.len() {
+        return Err(invalid(
+            "an architecture pairs one angle with each operator",
+        ));
+    }
+    let mut stack: Vec<(usize, f64)> = Vec::with_capacity(indices.len());
+    for (&index, &angle) in indices.iter().zip(parameters) {
+        if angle.abs() <= ZERO_ANGLE {
+            continue;
+        }
+        match stack.last_mut() {
+            Some((top, total)) if *top == index => {
+                *total += angle;
+                if total.abs() <= ZERO_ANGLE {
+                    stack.pop();
+                }
+            }
+            _ => stack.push((index, angle)),
+        }
+    }
+    Ok(stack.into_iter().map(|(index, _)| index).collect())
 }
 pub(super) fn strip_zeros_from(
     problem: &QuantumProblem,
@@ -68,7 +100,7 @@ pub(super) fn strip_zeros_from(
         .parameters
         .iter()
         .enumerate()
-        .filter(|&(_, &p)| p.abs() > 1e-14)
+        .filter(|&(_, &p)| p.abs() > ZERO_ANGLE)
         .map(|(i, _)| i)
         .collect();
     if keep.len() == state.sequence.len() {
@@ -133,6 +165,7 @@ pub(super) fn step_replica(
         ctx,
         &current.sequence,
         &screen.probabilities,
+        &screen.insertion,
         &weights.removal,
         random,
     )?;
@@ -168,6 +201,7 @@ pub(super) fn step_replica(
         &proposed.sequence,
         &current.sequence,
         &screen.probabilities,
+        &screen.insertion,
         &weights.removal,
     )?;
     let mut drawn_log_u = None;
@@ -206,6 +240,7 @@ pub(super) fn step_replica(
             &current.sequence,
             &proposed.sequence,
             proposed.screen.as_ref().map(|s| &s.probabilities[..]),
+            proposed.screen.as_ref().map(|s| &s.insertion[..]),
             proposed.weights.as_ref().map(|w| &w.removal[..]),
         )?;
         let ratio =

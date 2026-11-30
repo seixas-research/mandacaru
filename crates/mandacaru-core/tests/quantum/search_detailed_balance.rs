@@ -2,11 +2,12 @@
 //!
 //! A small model (six qubits, one alpha and one beta electron in three orbitals, the eight
 //! operators of the fermionic pool with singles, `max_length = 2`) has exactly 73 sequences. With
-//! `warm_start = false` the driver's cost, gradient proposal and removal weights are functions of the
-//! sequence alone, and a long recorded chain at a fixed scalar temperature visits every sequence as a
-//! source. The test collects those per-state data from the driver's own records, builds the
-//! transition matrix of the whole chain from the kernel's own `log_q` and `log_acceptance` (the
-//! functions the driver calls), and asserts `pi_i P_ij = pi_j P_ji` and `pi P = pi` for
+//! `warm_start = false` the driver's cost, gradient proposal and removal weights are functions of
+//! the sequence alone (the insertion-slot weights, positional, of its length alone), and a long
+//! recorded chain at a fixed scalar temperature visits every sequence as a source. The test
+//! collects those per-state data from the driver's own records, builds the transition matrix of
+//! the whole chain from the kernel's own `log_q` and `log_acceptance` (the functions the driver
+//! calls), and asserts `pi_i P_ij = pi_j P_ji` and `pi P = pi` for
 //! `pi_i ~ exp(-F_i / T)` to rounding. No frequency statistic is involved: a statistic on a finite
 //! chain cannot tell an exact kernel from a biased one that is close, the algebra can.
 //!
@@ -20,7 +21,7 @@
 //! swap's log acceptance reproduced from the per-sequence costs.
 //!
 //! Not a test, on purpose: `warm_start = true` (the default). Its relaxation starts from the
-//! current angles, so a sequence's cost, probabilities and importances depend on the path that
+//! current angles, so a sequence's cost and probabilities depend on the path that
 //! reached it, there is no fixed target, and the balance does not hold (on H2 with a flat double
 //! excitation manifold the visit frequency of one sequence was 60 percent above `pi`). The default
 //! chain is an optimizer, not a sampler; the tutorial says so.
@@ -39,6 +40,7 @@ const LENGTH_PENALTY: f64 = 0.02;
 struct State {
     cost: f64,
     probabilities: Vec<f64>,
+    insertion: Vec<f64>,
     removal: Vec<f64>,
 }
 
@@ -79,7 +81,14 @@ fn transition(
                 continue;
             }
             let forward = kernel
-                .log_q(context, target, source, &from.probabilities, &from.removal)
+                .log_q(
+                    context,
+                    target,
+                    source,
+                    &from.probabilities,
+                    &from.insertion,
+                    &from.removal,
+                )
                 .unwrap();
             if forward == f64::NEG_INFINITY {
                 continue;
@@ -87,7 +96,14 @@ fn transition(
             let to = &data[target];
             let reverse = if with_ratio {
                 kernel
-                    .log_q(context, source, target, &to.probabilities, &to.removal)
+                    .log_q(
+                        context,
+                        source,
+                        target,
+                        &to.probabilities,
+                        &to.insertion,
+                        &to.removal,
+                    )
                     .unwrap()
             } else {
                 forward
@@ -172,6 +188,11 @@ fn check_with(
             .or_insert_with(|| State {
                 cost: row["source_cost"].as_f64().unwrap(),
                 probabilities: floats(&row["source_probabilities"]),
+                insertion: kernel::position_weights(
+                    indices(&row["source"]).len() + 1,
+                    options.position_temperature,
+                )
+                .unwrap(),
                 removal: floats(&row["source_removal"]),
             });
     }
@@ -205,11 +226,19 @@ fn check_with(
                 &target,
                 &source,
                 &from.probabilities,
+                &from.insertion,
                 &from.removal,
             )
             .unwrap();
         let reverse = kernel
-            .log_q(&context, &source, &target, &to.probabilities, &to.removal)
+            .log_q(
+                &context,
+                &source,
+                &target,
+                &to.probabilities,
+                &to.insertion,
+                &to.removal,
+            )
             .unwrap();
         let ratio = kernel::log_acceptance(TEMPERATURE, from.cost, to.cost, forward, reverse);
         assert!((row["log_q_forward"].as_f64().unwrap() - forward).abs() < 1e-12);
@@ -323,6 +352,11 @@ fn two_replicas_keep_their_targets_and_the_swap_balances_the_product() {
             .or_insert_with(|| State {
                 cost: row["source_cost"].as_f64().unwrap(),
                 probabilities: floats(&row["source_probabilities"]),
+                insertion: kernel::position_weights(
+                    indices(&row["source"]).len() + 1,
+                    options.position_temperature,
+                )
+                .unwrap(),
                 removal: floats(&row["source_removal"]),
             });
     }
@@ -348,11 +382,19 @@ fn two_replicas_keep_their_targets_and_the_swap_balances_the_product() {
                 &target,
                 &source,
                 &from.probabilities,
+                &from.insertion,
                 &from.removal,
             )
             .unwrap();
         let reverse = kernel
-            .log_q(&context, &source, &target, &to.probabilities, &to.removal)
+            .log_q(
+                &context,
+                &source,
+                &target,
+                &to.probabilities,
+                &to.insertion,
+                &to.removal,
+            )
             .unwrap();
         let ratio = kernel::log_acceptance(temperature, from.cost, to.cost, forward, reverse);
         assert!((row["log_acceptance"].as_f64().unwrap() - ratio).abs() < 1e-12);

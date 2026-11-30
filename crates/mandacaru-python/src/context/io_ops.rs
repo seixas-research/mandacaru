@@ -8,12 +8,13 @@ impl PyContext {
         weights: Option<PyReadonlyArray1<'py, f64>>,
         axis: PyReadonlyArray1<'py, f64>,
         width_ha: f64,
-        degeneracy: f64,
+        spinor: bool,
     ) -> PyResult<Array<'py, f64>> {
         let shape: [usize; 3] = levels
             .shape()
             .try_into()
             .map_err(|_| PyValueError::new_err("levels must be 3-dimensional"))?;
+        let degeneracy = mandacaru_math::derived::level_degeneracy(shape[0], spinor);
         let (levels, _levels) = copy(&self.inner, &levels)?;
         let (weights_vec, _weights_res) = match weights {
             Some(w) => {
@@ -52,6 +53,7 @@ impl PyContext {
         num_particles: [usize; 2],
         mapping: &str,
         sector: bool,
+        symmetry_sector: bool,
         include_singles: bool,
         sparse: bool,
         pool: &str,
@@ -74,7 +76,7 @@ impl PyContext {
                     &self.inner,
                     encoding,
                     operator,
-                    mandacaru_quantum::Space::of(register_free, sector),
+                    mandacaru_quantum::Space::requested(register_free, sector, symmetry_sector)?,
                     false,
                     include_singles,
                 )?
@@ -87,6 +89,9 @@ impl PyContext {
                 }
                 if taper {
                     problem.taper()?;
+                }
+                if symmetry_sector {
+                    problem.attach_register(mandacaru_quantum::Register::Symmetry, false)?;
                 }
                 Ok::<_, Error>(problem)
             })
@@ -452,6 +457,7 @@ impl PyContext {
         py: Python<'_>,
         path: String,
         sector: bool,
+        symmetry_sector: bool,
         dense: bool,
         include_singles: bool,
         sparse: bool,
@@ -470,8 +476,19 @@ impl PyContext {
                     std::path::Path::new(&path),
                     mandacaru_core::persistence::HAMILTONIAN,
                 )?
-                .problem(&self.inner, sector, dense, include_singles)
+                .problem_in(
+                    &self.inner,
+                    mandacaru_quantum::Space::requested(false, sector, symmetry_sector)?,
+                    dense && !symmetry_sector,
+                    include_singles,
+                )
                 .map(|problem| problem.with_precision(precision))
+                .and_then(|mut problem| {
+                    if symmetry_sector {
+                        problem.attach_register(mandacaru_quantum::Register::Symmetry, dense)?;
+                    }
+                    Ok(problem)
+                })
             })
             .map_err(error)?;
         if sparse {

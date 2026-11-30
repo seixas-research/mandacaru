@@ -1,5 +1,7 @@
+use crate::sector::{Label, SectorLabels};
 use crate::{amplitude, bit, invalid, width, Amplitude, Encoding, Operator, Term};
-use mandacaru_math::{product, Buffer, Context, Error, Result, C64};
+use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result, C64};
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub struct Basis {
@@ -32,6 +34,49 @@ fn combinations(n: usize, k: usize) -> Vec<u64> {
     visit(n, k, 0, 0, &mut out);
     out
 }
+/// Every `bits`-bit word with `ones` bits set, in increasing order (Gosper's hack), streamed.
+fn subsets(bits: usize, ones: usize) -> impl Iterator<Item = u64> {
+    let mut next = (ones <= bits).then(|| (1u64 << ones) - 1);
+    std::iter::from_fn(move || {
+        let current = next?;
+        next = (current != 0)
+            .then(|| {
+                let lowest = current & current.wrapping_neg();
+                let ripple = current + lowest;
+                (((ripple ^ current) >> 2) / lowest) | ripple
+            })
+            .filter(|&following| following >> bits == 0);
+        Some(current)
+    })
+}
+
+/// The distinct labels met while sorting strings into classes, each charged to the context as
+/// it appears.
+struct Classes<'a> {
+    ctx: &'a Context,
+    ids: HashMap<Label, u32>,
+    labels: Vec<Label>,
+    held: Vec<Reservation>,
+}
+impl Classes<'_> {
+    /// Bytes charged per class: its label (with the heap of its point exponents) twice, in the
+    /// map and in the table of labels, and the table's slack.
+    const BYTES: usize = 192;
+    fn id(&mut self, label: &Label) -> Result<u32> {
+        if let Some(&id) = self.ids.get(label) {
+            return Ok(id);
+        }
+        self.held.push(self.ctx.reserve(Self::BYTES)?);
+        let id = u32::try_from(self.ids.len()).map_err(|_| Error::Overflow)?;
+        self.ids.insert(label.clone(), id);
+        self.labels.push(label.clone());
+        Ok(id)
+    }
+    fn label(&self, id: u32) -> &Label {
+        &self.labels[id as usize]
+    }
+}
+
 impl Basis {
     /// Embed a compact sector state into the user-visible qubit register.
     pub fn expand_state<A: Amplitude>(&self, ctx: &Context, state: &[A]) -> Result<Buffer<A>> {
@@ -153,9 +198,23 @@ impl Basis {
                 *v = k as u64;
             }
         }
+        Self::assemble(ctx, n, indices, encoding.reference(), sector)
+    }
+
+    /// The basis of the sorted kets `indices` on `n` qubits: the row of `reference` and, when the
+    /// register is small against the sector, the lookup table. `sector` is `false` only for the
+    /// whole register.
+    fn assemble(
+        ctx: &Context,
+        n: usize,
+        indices: Buffer<u64>,
+        reference: u64,
+        sector: bool,
+    ) -> Result<Self> {
+        let d = indices.as_slice().len();
         let reference = indices
             .as_slice()
-            .binary_search(&encoding.reference())
+            .binary_search(&reference)
             .map_err(|_| invalid("reference absent from basis"))?;
         let register = 1usize.checked_shl(n as u32).unwrap_or(usize::MAX);
         let lookup = if sector
@@ -182,6 +241,128 @@ impl Basis {
             full_register: !sector,
             lookup,
         })
+    }
+
+    /// Whether this basis is the whole `2^n` register (not a particle or symmetry sector).
+    pub fn is_register(&self) -> bool {
+        self.full_register
+    }
+
+    /// The kets of the symmetry sector `labels` (the number sector, or the total-number one when
+    /// `spinor_total`, restricted to the reference's labels), sorted, without ever listing the
+    /// number sector.
+    ///
+    /// Collinear: the encoding is linear over GF(2) and `(alpha << m) | beta` joins disjoint
+    /// modes, so the labels add. The alpha and beta strings are sorted into classes by label, an
+    /// alpha class is joined with the beta class that completes the target, and the size
+    /// `sum |A_c| |B_needed(c)|` is known before the kets are allocated. Spinor: the determinants
+    /// are streamed (Gosper's hack), counted, and written on a second pass.
+    pub fn sector_kets(
+        ctx: &Context,
+        encoding: &Encoding,
+        labels: &SectorLabels,
+        spinor_total: bool,
+    ) -> Result<Buffer<u64>> {
+        let [na, nb] = encoding.particles;
+        let mut scratch = Label::default();
+        let mut kets;
+        if spinor_total {
+            let modes = encoding.modes;
+            let mut count = 0usize;
+            for occupation in subsets(modes, na + nb) {
+                if labels.contains(encoding, occupation, &mut scratch) {
+                    count += 1;
+                }
+            }
+            kets = ctx.allocate::<u64>(count)?;
+            let mut row = 0;
+            for occupation in subsets(modes, na + nb) {
+                if labels.contains(encoding, occupation, &mut scratch) {
+                    kets.as_mut_slice()[row] = encoding.encode(occupation);
+                    row += 1;
+                }
+            }
+        } else {
+            let m = encoding.modes / 2;
+            let strings = choose(m, na)?
+                .checked_add(choose(m, nb)?)
+                .ok_or(Error::Overflow)?;
+            let _lists = ctx.reserve(product(&[strings, 16])?)?;
+            let mut classes = Classes {
+                ctx,
+                ids: HashMap::new(),
+                labels: Vec::new(),
+                held: Vec::new(),
+            };
+            let mut alpha = Vec::with_capacity(choose(m, na)?);
+            for a in subsets(m, na) {
+                labels.label_into(encoding, a << m, &mut scratch);
+                alpha.push((classes.id(&scratch)?, a));
+            }
+            let mut beta = Vec::with_capacity(choose(m, nb)?);
+            for b in subsets(m, nb) {
+                labels.label_into(encoding, b, &mut scratch);
+                beta.push((classes.id(&scratch)?, b));
+            }
+            alpha.sort_unstable();
+            beta.sort_unstable();
+            // The runs of one class in the sorted strings, and the beta run that completes it.
+            let run = |list: &[(u32, u64)], id: u32| {
+                let start = list.partition_point(|&(c, _)| c < id);
+                start..list.partition_point(|&(c, _)| c <= id)
+            };
+            let mut pairs = Vec::new();
+            let mut count = 0usize;
+            let mut start = 0;
+            while start < alpha.len() {
+                let id = alpha[start].0;
+                let end = start + run(&alpha[start..], id).end;
+                let needed = labels.needed(classes.label(id));
+                if let Some(&other) = classes.ids.get(&needed) {
+                    let partner = run(&beta, other);
+                    count = product(&[end - start, partner.len()])
+                        .and_then(|n| count.checked_add(n).ok_or(Error::Overflow))?;
+                    pairs.push((start..end, partner));
+                }
+                start = end;
+            }
+            kets = ctx.allocate::<u64>(count)?;
+            let mut row = 0;
+            for (alphas, betas) in pairs {
+                for &(_, a) in &alpha[alphas] {
+                    for &(_, b) in &beta[betas.clone()] {
+                        kets.as_mut_slice()[row] = encoding.encode((a << m) | b);
+                        row += 1;
+                    }
+                }
+            }
+        }
+        kets.as_mut_slice().sort_unstable();
+        Ok(kets)
+    }
+
+    /// The basis of the symmetry sector `labels` ([`Basis::sector_kets`]).
+    pub fn in_sector(
+        ctx: &Context,
+        encoding: &Encoding,
+        labels: &SectorLabels,
+        spinor_total: bool,
+    ) -> Result<Self> {
+        let kets = Self::sector_kets(ctx, encoding, labels, spinor_total)?;
+        Self::assemble(ctx, encoding.n_qubits(), kets, encoding.reference(), true)
+    }
+
+    /// The sector basis of `kets` on `n` qubits: strictly increasing, below `2^n`, with
+    /// `reference` among them.
+    pub fn from_kets(ctx: &Context, n: usize, kets: Buffer<u64>, reference: u64) -> Result<Self> {
+        width(n)?;
+        let sorted = kets.as_slice().windows(2).all(|w| w[0] < w[1]);
+        if !sorted || kets.as_slice().last().is_some_and(|&k| k >> n != 0) {
+            return Err(invalid(
+                "the kets of a basis must be strictly increasing and fit the register",
+            ));
+        }
+        Self::assemble(ctx, n, kets, reference, true)
     }
     #[inline]
     pub fn index(&self, ket: u64) -> Option<usize> {

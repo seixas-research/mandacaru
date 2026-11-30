@@ -3,6 +3,7 @@
 //! readout / collapsed state / exact comparison, energy-level differences, state scaling, and
 //! real Pauli terms. Validated copies in, owned arrays out.
 use crate::arrays::{array, error, layout};
+use crate::context::default_context;
 use mandacaru_engine::workflows as engine_workflows;
 use mandacaru_math::{derived, numpy_rules, C64};
 use mandacaru_quantum::{dynamics, term_lists};
@@ -51,7 +52,7 @@ pub fn fourier_spectrum<'py>(
     };
     layout(&signal)?;
     let signal = signal.as_slice()?.to_vec();
-    let ctx = mandacaru_math::Context::new(Some(1), 1 << 28).map_err(error)?;
+    let ctx = default_context(Some(1))?;
     let view = py
         .detach(|| engine_workflows::fourier_spectrum_view(&ctx, &signal, dt, elastic, hann))
         .map_err(error)?;

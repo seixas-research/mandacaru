@@ -1,13 +1,20 @@
-//! The space-group operations the grid and the k-mesh carry. The search
-//! (`space_group::find`) runs on the species; here an operation is kept when it
-//! maps every atom onto an atom of the same `(species, moment)` label, maps grid
-//! nodes onto grid nodes, and, for the k-reduction, maps the mesh onto itself.
+//! The space-group operations the grid and the k-mesh carry. The detection
+//! (`space_group::detect`, the one owner of the tolerances, the lattice convention and the moment
+//! filter) runs on the species and the moments; here an operation is kept when the detection keeps
+//! it, maps grid nodes onto grid nodes, and, for the k-reduction, maps the mesh onto itself.
 //! Kept operations stay in the factored form of `Operations` (one atom map per
-//! distinct rotation and per pure translation), so nothing here is an
-//! `n_ops x n_atoms` or `n_ops x n_nodes` table. Atomic units.
+//! distinct rotation and per pure translation), so no `n_ops x n_atoms` table is
+//! built here. The grid is no exception: an operation moves the grid nodes by the affine
+//! [`NodeMap`] of `Symmetry::node_map` (a 120-byte record), and the setup that assembles the
+//! crystal keeps one per kept operation; the images are computed where a field is symmetrized.
+//! Atomic units.
 use super::shapes::Channel;
 use crate::{
-    invalid, space_group::find, space_group::Cell, space_group::Operations, spectrum,
+    invalid,
+    node_map::NodeMap,
+    space_group::detect::{detect, Detection, Magnetism, MagnetismKind, Structure, Tolerances},
+    space_group::Operations,
+    spectrum,
     spectrum::Mesh,
 };
 use mandacaru_math::{Buffer, Context, Result};
@@ -23,30 +30,29 @@ pub struct Geometry<'a> {
     pub fractional: &'a [[f64; 3]],
     /// What the space-group search distinguishes atoms by (the atomic number).
     pub species: &'a [u32],
-    /// The finer label an operation must also preserve (species and initial moment).
-    pub labels: &'a [u32],
     pub grid: [usize; 3],
-    /// Cartesian tolerance (Bohr) of the search and of the grid-shift rule.
-    pub symprec: f64,
+    /// The detection's tolerances: Cartesian (Bohr) for the search and the grid-shift rule, Bohr
+    /// magneton for the moments.
+    pub tolerances: Tolerances,
     /// Harmonic rotations are tabulated for `L <= max_l`.
     pub max_l: usize,
 }
 
-/// How an operation moves grid nodes: `n'_i = sum_j matrix[i][j] n_j + shift[i]` (mod `N_i`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NodeMap {
-    pub matrix: [[i64; 3]; 3],
-    pub shift: [i64; 3],
+impl Geometry<'_> {
+    /// The structure the detection reads (the one place the setup's column lattice enters it).
+    pub fn structure(&self) -> Structure<'_> {
+        Structure::from_columns(self.lattice, self.fractional, self.species)
+    }
 }
 
 #[derive(Clone)]
 pub struct Symmetry {
-    ops: Operations,
+    detection: Detection,
     lattice: Matrix3<f64>,
     grid: [usize; 3],
     /// Operations of the space group before any filter.
     pub n_space_group: usize,
-    /// Indices into `ops` of the kept operations, ascending.
+    /// Indices into the detection's operations of the kept operations, ascending.
     kept: Vec<usize>,
     shifts: Vec<[i64; 3]>,
     /// For a magnetic spinor crystal: whether each kept operation includes time reversal `T`.
@@ -57,82 +63,20 @@ pub struct Symmetry {
     harmonics: Vec<Vec<DMatrix<Complex64>>>,
 }
 
-/// Classifies an operation `r = L W L^-1` against the initial axial moment vectors `moments` (one
-/// per atom; a collinear start has them along `+-z`): returns `Some(false)` if unitary `(det R) R`
-/// maps `m_a` onto `m[s(a)]`, `Some(true)` if anti-unitary `- (det R) R` does, or `None` if neither
-/// preserves `(species, moments)`.
-fn classify_magnetic_spinor(
-    r: &Matrix3<f64>,
-    image: &[usize],
-    species: &[u32],
-    moments: &[[f64; 3]],
-) -> Option<bool> {
-    const MOMENT_TOL: f64 = 1e-6;
-    for (a, &b) in image.iter().enumerate() {
-        if species[b] != species[a] {
-            return None;
-        }
-    }
-    if moments
-        .iter()
-        .all(|m| Vector3::from(*m).norm() <= MOMENT_TOL)
-    {
-        return None;
-    }
-    // The axial image of a moment: `(det R) R m`.
-    let axial = r * r.determinant();
-    let preserves = |sign: f64| {
-        image.iter().enumerate().all(|(a, &b)| {
-            (Vector3::from(moments[b]) - axial * Vector3::from(moments[a]) * sign).norm()
-                <= MOMENT_TOL
-        })
-    };
-    if preserves(1.) {
-        return Some(false);
-    }
-    preserves(-1.).then_some(true)
-}
-
 impl Symmetry {
-    /// Search the space group of `geometry` and filter it.
-    pub fn new(geometry: &Geometry) -> Result<Self> {
+    /// Detect the space group of `geometry` for `magnetism` (`space_group::detect`) and keep the
+    /// operations the grid carries.
+    pub fn new(ctx: &Context, geometry: &Geometry, magnetism: &Magnetism) -> Result<Self> {
         check(geometry)?;
-        let cell = Cell {
-            lattice: geometry.lattice.transpose(),
-            fractional: geometry.fractional,
-            labels: geometry.species,
-        };
-        Self::from_operations(find(&cell, geometry.symprec)?, geometry)
+        let detection = detect(ctx, &geometry.structure(), magnetism, geometry.tolerances)?;
+        Self::from_detection(detection, geometry)
     }
 
-    /// Search the space group of `geometry` and filter it for a magnetic spinor crystal with
-    /// initial axial `moments` (vectors, one per atom), classifying each kept operation as unitary
-    /// (`anti_unitary = false`) or anti-unitary (`T * g`, `anti_unitary = true`).
-    pub fn new_magnetic_spinor(geometry: &Geometry, moments: &[[f64; 3]]) -> Result<Self> {
+    /// Keep, of an already made detection (of the same structure), the operations the grid
+    /// carries: the grid-shift rule reads the geometry's position tolerance.
+    pub fn from_detection(detection: Detection, geometry: &Geometry) -> Result<Self> {
         check(geometry)?;
-        if moments.len() != geometry.fractional.len() {
-            return Err(invalid("moments and atoms must have the same length"));
-        }
-        let cell = Cell {
-            lattice: geometry.lattice.transpose(),
-            fractional: geometry.fractional,
-            labels: geometry.species,
-        };
-        Self::build(find(&cell, geometry.symprec)?, geometry, Some(moments))
-    }
-
-    /// Filter already found operations (found for the same cell).
-    pub fn from_operations(ops: Operations, geometry: &Geometry) -> Result<Self> {
-        Self::build(ops, geometry, None)
-    }
-
-    fn build(
-        ops: Operations,
-        geometry: &Geometry,
-        magnetic_moments: Option<&[[f64; 3]]>,
-    ) -> Result<Self> {
-        check(geometry)?;
-        let n = geometry.fractional.len();
+        let ops = &detection.operations;
         let grid = geometry.grid.map(|v| v as i64);
         let mut rep_rotation = vec![Matrix3::identity(); ops.representative_maps.len()];
         for (s, &(r, _)) in ops.op_factors.iter().enumerate() {
@@ -144,33 +88,19 @@ impl Symmetry {
             .try_inverse()
             .ok_or_else(|| invalid("the lattice must be nonsingular"))?;
         let cartesian_of = |w: &Matrix3<i32>| geometry.lattice * w.map(f64::from) * inv_lattice;
+        let spinor = detection.magnetism == MagnetismKind::Axial;
         let mut kept = vec![];
         let mut shifts = vec![];
-        let mut anti_flags = magnetic_moments.map(|_| Vec::new());
-        let mut image = vec![0; n];
-        for s in 0..ops.len() {
+        let mut anti_flags = spinor.then(Vec::new);
+        for (s, anti) in detection.kept() {
             if scales[ops.op_factors[s].0].is_none() {
                 continue;
             }
             let Some(shift) = grid_shift(&ops.translations[s], geometry) else {
                 continue;
             };
-            ops.atom_map(s, &mut image);
-            if let Some(moments) = magnetic_moments {
-                let r = cartesian_of(&ops.rotations[s]);
-                let Some(anti) = classify_magnetic_spinor(&r, &image, geometry.species, moments)
-                else {
-                    continue;
-                };
-                if let Some(flags) = &mut anti_flags {
-                    flags.push(anti);
-                }
-            } else if image
-                .iter()
-                .enumerate()
-                .any(|(a, &b)| geometry.labels[b] != geometry.labels[a])
-            {
-                continue;
+            if let Some(flags) = &mut anti_flags {
+                flags.push(anti);
             }
             kept.push(s);
             shifts.push(shift);
@@ -183,7 +113,7 @@ impl Symmetry {
             let r = ops.op_factors[s].0;
             if harmonics[r].is_empty() {
                 let cartesian = cartesian_of(&rep_rotation[r]);
-                let bound = 10. * geometry.symprec / shortest + 1e-12;
+                let bound = 10. * geometry.tolerances.position / shortest + 1e-12;
                 harmonics[r] = rotation_tables(&cartesian, geometry.max_l, bound)?;
             }
         }
@@ -191,13 +121,22 @@ impl Symmetry {
             n_space_group: ops.len(),
             lattice: geometry.lattice,
             grid: geometry.grid,
-            ops,
+            detection,
             kept,
             shifts,
             anti_unitary: anti_flags,
             scales,
             harmonics,
         })
+    }
+
+    /// The detection the kept operations were drawn from: the log and the views read this one.
+    pub fn detection(&self) -> &Detection {
+        &self.detection
+    }
+
+    fn ops(&self) -> &Operations {
+        &self.detection.operations
     }
 
     /// For a magnetic spinor symmetry: per kept operation flag (`true` if `T * g`, `false` if `g`).
@@ -217,46 +156,23 @@ impl Symmetry {
         self.kept.len() <= 1
     }
     pub fn rotation(&self, k: usize) -> &Matrix3<i32> {
-        &self.ops.rotations[self.kept[k]]
+        &self.ops().rotations[self.kept[k]]
     }
     pub fn translation(&self, k: usize) -> [f64; 3] {
-        self.ops.translations[self.kept[k]]
+        self.ops().translations[self.kept[k]]
     }
     /// The atom at which operation `k` sends each atom.
     pub fn atom_map(&self, k: usize, out: &mut [usize]) {
-        self.ops.atom_map(self.kept[k], out)
+        self.ops().atom_map(self.kept[k], out)
     }
     /// `T^L` of operation `k`: `Y_LM(R u) = sum_M' Y_LM'(u) T[(M' + L, M + L)]`.
     pub fn harmonic(&self, k: usize, l: usize) -> &DMatrix<Complex64> {
-        &self.harmonics[self.ops.op_factors[self.kept[k]].0][l]
+        &self.harmonics[self.ops().op_factors[self.kept[k]].0][l]
     }
-    pub fn node_map(&self, k: usize) -> NodeMap {
-        let scale = self.scales[self.ops.op_factors[self.kept[k]].0].unwrap_or_default();
-        NodeMap {
-            matrix: scale,
-            shift: self.shifts[k],
-        }
-    }
-    /// Flat (C order) node that operation `k` sends each node to.
-    pub fn permutation(&self, k: usize, out: &mut [usize]) {
-        let map = self.node_map(k);
-        let [n0, n1, n2] = self.grid;
-        assert_eq!(out.len(), n0 * n1 * n2);
-        let size = self.grid.map(|v| v as i64);
-        let mut flat = 0;
-        for a in 0..n0 as i64 {
-            for b in 0..n1 as i64 {
-                for c in 0..n2 as i64 {
-                    let n = [a, b, c];
-                    let image: [i64; 3] = std::array::from_fn(|i| {
-                        let sum: i64 = (0..3).map(|j| map.matrix[i][j] * n[j]).sum();
-                        (sum + map.shift[i]).rem_euclid(size[i])
-                    });
-                    out[flat] = ((image[0] * size[1] + image[1]) * size[2] + image[2]) as usize;
-                    flat += 1;
-                }
-            }
-        }
+    /// How operation `k` moves the grid nodes.
+    pub fn node_map(&self, k: usize) -> Result<NodeMap> {
+        let scale = self.scales[self.ops().op_factors[self.kept[k]].0].unwrap_or_default();
+        NodeMap::new(self.grid, scale, self.shifts[k])
     }
     /// The distinct rotations of the kept operations, row-major `W`, in
     /// ascending order of the first operation that has them.
@@ -264,8 +180,8 @@ impl Symmetry {
         let mut seen = HashSet::new();
         let mut out = vec![];
         for &s in &self.kept {
-            if seen.insert(self.ops.op_factors[s].0) {
-                let w = &self.ops.rotations[s];
+            if seen.insert(self.ops().op_factors[s].0) {
+                let w = &self.ops().rotations[s];
                 out.push(std::array::from_fn(|i| w[(i / 3, i % 3)]));
             }
         }
@@ -280,11 +196,11 @@ impl Symmetry {
         let (mut kept, mut shifts) = (vec![], vec![]);
         let mut kept_flags = self.anti_unitary.as_ref().map(|_| vec![]);
         for (index, &s) in self.kept.iter().enumerate() {
-            let r = self.ops.op_factors[s].0;
+            let r = self.ops().op_factors[s].0;
             let anti = self.anti_unitary.as_ref().is_some_and(|flags| flags[index]);
             let keep = *verdict
                 .entry((r, anti))
-                .or_insert_with(|| points.preserved_by_signed(&self.ops.rotations[s], anti));
+                .or_insert_with(|| points.preserved_by_signed(&self.ops().rotations[s], anti));
             if keep {
                 kept.push(s);
                 shifts.push(self.shifts[index]);
@@ -308,8 +224,8 @@ impl Symmetry {
                 let mut ops = Vec::new();
                 for (index, &s) in self.kept.iter().enumerate() {
                     let anti = flags[index];
-                    if seen.insert((self.ops.op_factors[s].0, anti)) {
-                        let w = &self.ops.rotations[s];
+                    if seen.insert((self.ops().op_factors[s].0, anti)) {
+                        let w = &self.ops().rotations[s];
                         let mat = std::array::from_fn(|i| w[(i / 3, i % 3)]);
                         ops.push((mat, anti));
                     }
@@ -352,7 +268,7 @@ impl Symmetry {
                 .or_insert_with(|| vec![None; 2 * l + 1])[(m + l as i32) as usize] = Some(i);
         }
         let weight = 1. / self.len() as f64;
-        let mut image = vec![0; self.ops.representative_maps.first().map_or(0, Vec::len)];
+        let mut image = vec![0; self.ops().representative_maps.first().map_or(0, Vec::len)];
         for k in 0..self.len() {
             self.atom_map(k, &mut image);
             for (a, &(atom, l, m)) in channels.iter().enumerate() {
@@ -384,46 +300,22 @@ impl Symmetry {
 
     /// Convert the kept symmetry operations to a [`PointGroup`](crate::point_group::PointGroup).
     pub fn to_point_group(&self, n_atoms: usize) -> Result<crate::point_group::PointGroup> {
-        let n = self.len();
-        let inv_lattice = self
-            .lattice
-            .try_inverse()
-            .ok_or_else(|| crate::invalid("singular lattice in symmetry"))?;
-        let mut cartesian = Vec::with_capacity(n);
-        let mut atom_maps = Vec::with_capacity(n);
-        for k in 0..n {
-            let w_i32 = self.rotation(k);
-            let w = Matrix3::new(
-                w_i32[(0, 0)] as f64,
-                w_i32[(0, 1)] as f64,
-                w_i32[(0, 2)] as f64,
-                w_i32[(1, 0)] as f64,
-                w_i32[(1, 1)] as f64,
-                w_i32[(1, 2)] as f64,
-                w_i32[(2, 0)] as f64,
-                w_i32[(2, 1)] as f64,
-                w_i32[(2, 2)] as f64,
-            );
-            let r = self.lattice * w * inv_lattice;
-            cartesian.push(r);
-            let mut map = vec![0; n_atoms];
-            self.atom_map(k, &mut map);
-            atom_maps.push(map);
-        }
-        Ok(crate::point_group::PointGroup::from_parts(
-            cartesian, atom_maps,
-        ))
+        crate::point_group::PointGroup::from_kept(
+            &self.lattice,
+            self.ops(),
+            self.kept.iter().copied(),
+            n_atoms,
+        )
     }
 }
 
 fn check(geometry: &Geometry) -> Result<()> {
     let n = geometry.fractional.len();
-    if n == 0 || geometry.species.len() != n || geometry.labels.len() != n {
-        return Err(invalid(
-            "atoms, species and labels must have the same length",
-        ));
+    if n == 0 || geometry.species.len() != n {
+        return Err(invalid("atoms and species must have the same length"));
     }
-    if geometry.grid.contains(&0) || !(geometry.symprec.is_finite() && geometry.symprec > 0.) {
+    let position = geometry.tolerances.position;
+    if geometry.grid.contains(&0) || !(position.is_finite() && position > 0.) {
         return Err(invalid(
             "the grid and the symmetry tolerance must be positive",
         ));
@@ -446,7 +338,7 @@ fn grid_matrix(w: &Matrix3<i32>, grid: [i64; 3]) -> Option<[[i64; 3]; 3]> {
     Some(out)
 }
 
-/// `round(N t)` when the translation is a grid shift to within `symprec`: the
+/// `round(N t)` when the translation is a grid shift to within the position tolerance: the
 /// Cartesian length of the fractional miss `(N t - round(N t)) / N`.
 fn grid_shift(t: &[f64; 3], geometry: &Geometry) -> Option<[i64; 3]> {
     let mut shift = [0; 3];
@@ -456,7 +348,7 @@ fn grid_shift(t: &[f64; 3], geometry: &Geometry) -> Option<[i64; 3]> {
         shift[i] = node.round() as i64;
         miss[i] = (node - node.round()) / geometry.grid[i] as f64;
     }
-    ((geometry.lattice * miss).norm() <= geometry.symprec).then_some(shift)
+    ((geometry.lattice * miss).norm() <= geometry.tolerances.position).then_some(shift)
 }
 
 /// Integers `q` with `k = q / (2 N)` of the mesh points of `spectrum::mesh`.
@@ -483,11 +375,6 @@ impl MeshIntegers {
         }
         Ok(Self { size: n, points })
     }
-    /// Whether `k -> k W` sends every mesh point to a mesh point (modulo a reciprocal vector).
-    pub(crate) fn preserved_by(&self, w: &Matrix3<i32>) -> bool {
-        self.preserved_by_signed(w, false)
-    }
-
     /// Whether `k -> +- k W` sends every mesh point to a mesh point (modulo a reciprocal vector).
     pub(crate) fn preserved_by_signed(&self, w: &Matrix3<i32>, anti_unitary: bool) -> bool {
         let n = self.size;

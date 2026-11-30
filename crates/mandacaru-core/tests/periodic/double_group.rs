@@ -3,7 +3,7 @@
 //! and live PAW spinor crystal band classification.
 
 use mandacaru_algebra::CrystalPointSymmetry;
-use mandacaru_math::{linalg::eigen, Context, C64};
+use mandacaru_math::{linalg::eigen, storage::Precision, Context, C64};
 use mandacaru_models::spin_orbit;
 use mandacaru_molecular::transform::Model;
 use mandacaru_periodic::{
@@ -13,9 +13,13 @@ use mandacaru_periodic::{
 };
 use mandacaru_quantum::ModelProblem;
 use mandacaru_quantum::{
-    search::learning::data::EditDataset, search::learning::data::EditKind,
+    model::{Measurement, ProblemOptions},
+    search::learning::data::EditDataset,
+    search::learning::data::EditKind,
     search::learning::training::fit_edit_model,
-    search::learning::training::Model as SearchProposalModel, search::vasqa::SearchOptions,
+    search::learning::training::Model as SearchProposalModel,
+    search::vasqa::SearchOptions,
+    symmetries::PoolPruning,
     SolveOptions, Space,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -533,9 +537,28 @@ fn dg4_relativistic_spinor_ghf_model_runs_vqe_adapt_vasqa_valsqa_with_double_gro
     model.crystal_point_symmetry =
         Some(CrystalPointSymmetry::new(vec!["dg_mirror".into()], vec![dg_chars]).unwrap());
 
-    let sym_prob = model
+    // A spinor crystal's characters prune in `problem_with`, for a method whose pool the point
+    // group prunes (`whole_pool: None`); `problem_in` builds the whole pool.
+    let options = |whole_pool: Option<&str>| ProblemOptions {
+        mapping: "jordan_wigner".into(),
+        sector: true,
+        symmetry_sector: false,
+        dense: true,
+        include_singles: true,
+        sparse: false,
+        pool: "spin-orbit".into(),
+        precision: Precision::Float64,
+        taper: false,
+        register_free: false,
+        measurement: Measurement::Qwc,
+        bloch_momentum: None,
+        whole_pool: whole_pool.map(str::to_string),
+    };
+    let sym_prob = model.problem_with(&ctx, &options(None)).unwrap();
+    let whole_pool = model
         .problem_in(&ctx, "jordan_wigner", Space::Sector, true, true)
         .unwrap();
+    assert!(whole_pool.pool_pruning.is_none() && whole_pool.point_symmetry.is_none());
     // Total number sector C(4, 2) = 6 states (wider than S_z=0 C(2,1)^2 = 4!)
     assert_eq!(sym_prob.register("spinor").unwrap().len(), 6);
 
@@ -550,9 +573,8 @@ fn dg4_relativistic_spinor_ghf_model_runs_vqe_adapt_vasqa_valsqa_with_double_gro
             b
         },
         {
-            let mut b = ctx.allocate::<C64>(model.two.as_slice().len()).unwrap();
-            b.as_mut_slice().copy_from_slice(model.two.as_slice());
-            b
+            let two = model.dense_two(&ctx, "the copy").unwrap();
+            ctx.copy_slice(&two).unwrap()
         },
         0.2,
         true,
@@ -568,6 +590,44 @@ fn dg4_relativistic_spinor_ghf_model_runs_vqe_adapt_vasqa_valsqa_with_double_gro
         sym_prob.pool.len(),
         unfiltered.pool.len()
     );
+    assert_eq!(whole_pool.pool.len(), unfiltered.pool.len());
+    assert!(matches!(
+        &sym_prob.pool_pruning,
+        Some(PoolPruning::Pruned { built, dropped, .. })
+            if *built == unfiltered.pool.len() && built - dropped == sym_prob.pool.len()
+    ));
+    // A method that keeps the whole pool (it can look for excited states) records why, and the
+    // characters stay off the problem.
+    let kept = model
+        .problem_with(
+            &ctx,
+            &options(Some("the method can look for excited states")),
+        )
+        .unwrap();
+    assert_eq!(kept.pool.len(), unfiltered.pool.len());
+    assert!(kept.point_symmetry.is_none());
+    assert!(matches!(
+        &kept.pool_pruning,
+        Some(PoolPruning::Skipped(reason)) if reason.contains("excited states")
+    ));
+    // A labeled spinor crystal is not in the reference's frame: the analytic force and a density
+    // in the reference's orbitals refuse it by name. A model without labels, or one labeled as a
+    // molecule's (which carries its turned frame in its irreps), is not refused here.
+    let refused = model
+        .require_reference_spinors("the analytic variational force of a spinor model")
+        .unwrap_err();
+    assert!(
+        matches!(&refused, mandacaru_math::Error::Unsupported(why)
+            if why.starts_with("the analytic variational force of a spinor model is refused")
+                && why.contains("double-group")),
+        "{refused}"
+    );
+    assert!(no_sym_model.require_reference_spinors("a density").is_ok());
+    no_sym_model.crystal_point_symmetry = model
+        .crystal_point_symmetry
+        .clone()
+        .map(|symmetry| symmetry.with_kind(mandacaru_algebra::PointGroupKind::Molecule));
+    assert!(no_sym_model.require_reference_spinors("a density").is_ok());
 
     // Exact diagonalization of the 6-state total-number spinor Hamiltonian
     let basis = sym_prob.register("fci").unwrap();

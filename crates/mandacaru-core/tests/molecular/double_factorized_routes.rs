@@ -36,8 +36,14 @@ use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 /// The truncation-0 gate against the dense force, Hartree per Bohr.
 const GATE_ZERO: f64 = 1e-9;
 
+/// The largest entrywise miss of `a` against `b`. Every entry of both must be finite: `f64::max`
+/// drops a NaN, so a NaN gradient would otherwise read as a miss of zero and pass any gate.
 fn worst(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
+    assert!(
+        a.iter().chain(b).all(|x| x.is_finite()),
+        "a gradient entry is not finite: {a:?} against {b:?}"
+    );
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
@@ -374,64 +380,47 @@ fn a_packed_coulomb_table_has_no_double_factorization_and_no_pivots() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// G-F5, a spinor reference: a spatial active space, hence a double-factorized model, does not
-/// exist for a generalized (spinor) Hartree-Fock reference; the request is refused by name before
-/// any force is asked, and so a force on a double-factorized spinor model cannot be reached.
+/// A Z2-tapered register (SY-3.5): the force reads the state through the problem's density
+/// matrices (`QuantumProblem::transition_rdms`, which lifts a tapered state to the fermionic
+/// register), so the state-vector and the subspace force of a double-factorized H2 on the tapered
+/// sector equal the untapered ones at the same state to 1e-8 Ha/Bohr. The state is a correlated
+/// one, not the Hartree-Fock determinant: the double excitation of each problem's own pool at
+/// 0.12 rad, which a single determinant's densities could not tell from a wrong relative sign of
+/// the lift. Every force entry must be finite and the untapered force nonzero, so a NaN or a zero
+/// force cannot pass the gate. The device route reads measured densities and has no register.
 #[test]
-fn a_spinor_reference_has_no_double_factorized_model() {
-    let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    {
-        let base = integrals(&ctx, &H2, "lda");
-        let reference = solve(&base, Method::Hf("ghf"), [1, 1]);
-        let error = reference
-            .active_model_with(
-                &base,
-                r#"{"orbitals": 4}"#,
-                Representation::DoubleFactorized { truncation: 1e-3 },
-            )
-            .err()
-            .expect("a spinor reference has no spatial active space");
-        println!("[G-F5 refusal] double-factorized model on a spinor reference: {error}");
-        assert!(error.to_string().contains("GHF spinors"), "{error}");
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-/// G-F5, a Z2-tapered register: the force reads the state through the untapered density matrices,
-/// so a tapered problem of a double-factorized model is refused by name (an `Invalid` error naming
-/// the tapered register) on the state-vector and the subspace route; the device route reads
-/// measured densities and has no register.
-#[test]
-fn a_z2_tapered_register_is_refused_for_a_double_factorized_force() {
+fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "lda");
         let reference = solve(&base, Method::Hf("rhf"), [1, 1]);
         let (_, df) = pair(&base, &reference, r#"{"orbitals": 2}"#, 1e-3);
-        let mut problem = problem_of(&base, &df);
-        problem.taper().unwrap();
-        assert!(problem.taper.is_some());
-        let prepared = problem.prepare_state(&[], &[], true).unwrap();
-        let psi = prepared.complex128().unwrap();
-        let invalid = |what: &str, result: Result<response::Gradient, Error>| {
-            let error = result
-                .err()
-                .unwrap_or_else(|| panic!("{what} must be refused"));
-            println!("[G-F5 refusal] {what}: {error}");
-            assert!(matches!(error, Error::Invalid(_)), "{what}: {error}");
-            assert!(error.to_string().contains("Z2-tapered"), "{what}: {error}");
+        let plain = problem_of(&base, &df);
+        let mut tapered = problem_of(&base, &df);
+        tapered.taper().unwrap();
+        assert!(tapered.taper.is_some());
+        assert!(tapered.n_qubits() < plain.n_qubits());
+        // A correlated state: the double excitation at a nonzero angle, in each problem's own
+        // pool (a single determinant's densities cannot see a wrong relative sign of the lift).
+        let double = |problem: &QuantumProblem| {
+            problem
+                .pool
+                .iter()
+                .position(|g| g.label.starts_with('D'))
+                .expect("a double excitation survives")
         };
-        invalid(
-            "gradient",
-            response::gradient(&base, &reference, &df, &problem, psi, &Default::default()),
-        );
-        invalid(
-            "subspace_gradient",
+        let prepared = plain
+            .prepare_state(&[double(&plain)], &[0.12], true)
+            .unwrap();
+        let tapered_state = tapered
+            .prepare_state(&[double(&tapered)], &[0.12], true)
+            .unwrap();
+        let subspace = |problem: &QuantumProblem, psi: &[C64]| {
             response::subspace_gradient(
                 &base,
                 &reference,
                 &df,
-                &problem,
+                problem,
                 psi,
                 &SubspaceOptions {
                     weights: &[1.],
@@ -439,7 +428,54 @@ fn a_z2_tapered_register_is_refused_for_a_double_factorized_force() {
                     lagrangian: Default::default(),
                     internal: false,
                 },
-            ),
+            )
+            .unwrap()
+        };
+        let want = response::gradient(
+            &base,
+            &reference,
+            &df,
+            &plain,
+            prepared.complex128().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        let got = response::gradient(
+            &base,
+            &reference,
+            &df,
+            &tapered,
+            tapered_state.complex128().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        let largest = |force: &[f64]| force.iter().map(|x| x.abs()).fold(0f64, f64::max);
+        assert!(
+            largest(want.gradient.as_slice()) > 1e-6,
+            "the untapered state-vector force is zero: {:?}",
+            want.gradient.as_slice()
+        );
+        let state_vector = worst(want.gradient.as_slice(), got.gradient.as_slice());
+        let want = subspace(&plain, prepared.complex128().unwrap());
+        let got = subspace(&tapered, tapered_state.complex128().unwrap());
+        assert!(
+            largest(want.gradient.as_slice()) > 1e-6,
+            "the untapered subspace force is zero: {:?}",
+            want.gradient.as_slice()
+        );
+        let subspace_miss = worst(want.gradient.as_slice(), got.gradient.as_slice());
+        println!(
+            "tapered {} -> {} qubits: force miss {state_vector:.1e} (state vector), {subspace_miss:.1e} (subspace) Ha/Bohr",
+            plain.n_qubits(),
+            tapered.n_qubits()
+        );
+        assert!(
+            state_vector <= 1e-8,
+            "state-vector force miss {state_vector:e}"
+        );
+        assert!(
+            subspace_miss <= 1e-8,
+            "subspace force miss {subspace_miss:e}"
         );
     }
     assert_eq!(ctx.memory_used(), 0);

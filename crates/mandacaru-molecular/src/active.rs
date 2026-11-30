@@ -535,11 +535,21 @@ impl MeanField {
             }
         }
         let mut symmetry_sets = Vec::new();
+        let mut orbital_irreps = None;
         if symmetry {
             let symmetry = super::symmetry::orbitals(integrals, self, &rotation)?;
             active =
                 symmetry.select(occupied, doubly, &frozen, &active, &occupations, threshold)?;
             symmetry_sets = symmetry.sets.clone();
+            // The irreps are data about the selection, never an input to it. Operations that are
+            // not a group (`Error::Unsupported`) make the record `OrbitalIrreps::unavailable`,
+            // carrying the reason, so the selection goes on without irreps (the group search is
+            // the one place on this path that raises `Unsupported`). Any other error (a
+            // memory budget the representations do not fit, an invalid input) is real and
+            // propagates through `?`: a failure is never swallowed into a missing record.
+            orbital_irreps =
+                super::irreps::OrbitalIrreps::of_molecule(integrals, self, &rotation, &symmetry)?
+                    .map(Arc::new);
             if active.is_empty() {
                 return Err(invalid(
                     "symmetry and occupation thresholds leave an empty active space",
@@ -578,8 +588,8 @@ impl MeanField {
         ];
         let mut model = match representation {
             Representation::Dense => {
-                let two = transform::four(ctx, &eri, [&c; 4])?;
-                transform::Model::new(ctx, n, particles, one, two, constant, false)?
+                let two = transform::two_electron(ctx, &eri, &c)?;
+                transform::Model::with_two(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
                 let factorized = DoubleFactorized::from_eri(ctx, &eri, &c, truncation, replay)?;
@@ -590,6 +600,10 @@ impl MeanField {
         model.frozen_indices = frozen;
         model.exchange_madelung = integrals.exchange_madelung()?;
         model.orbital_symmetry_sets = symmetry_sets;
+        if let Some(irreps) = orbital_irreps {
+            model.crystal_point_symmetry = irreps.point_symmetry(&model.orbital_indices, &model)?;
+            model.orbital_irreps = Some(irreps);
+        }
         if let Some(energy) = correlation_energy {
             model.orbital_rotation = Some(Arc::new(transform::OrbitalRotation {
                 matrix: rotation,

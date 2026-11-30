@@ -1,8 +1,16 @@
-use super::invalid;
-use crate::{evolution, solver::SolveResult};
-use mandacaru_algebra::amplitude::State;
-use mandacaru_math::{Reservation, Result};
+use super::{invalid, Schedule};
+use crate::solver::SolveResult;
+use mandacaru_algebra::{amplitude::State, Generator};
+use mandacaru_math::{sha256::sha256, Reservation, Result};
 use serde_json::{json, Value};
+
+/// The record of an operator pool a chain was written on: the pool size and the SHA-256 of its
+/// generator labels in order. A chain holds raw pool indices, so a pool of another order or
+/// content (a point-group pruning, another pool name) would read them as other operators.
+pub(super) fn pool_record(pool: &[Generator]) -> String {
+    let labels: Vec<&str> = pool.iter().map(|g| g.label.as_str()).collect();
+    format!("{}:{}", pool.len(), sha256(labels.join("\n").as_bytes()))
+}
 
 #[derive(Clone, Debug)]
 pub struct ReplicaState {
@@ -15,6 +23,14 @@ pub struct SearchCheckpoint {
     pub step: usize,
     pub total_steps: usize,
     pub seeded_kept: bool,
+    /// The pool the sequences index ([`pool_record`]): a resume on another pool raises.
+    pub(super) pool: String,
+    /// The $\tau_p$ the chain ran at: a resume at another value would continue a different
+    /// kernel, so it raises.
+    pub position_temperature: f64,
+    /// The temperature schedule the chain ran on: a resume on another curve would continue a
+    /// different anneal, so it raises.
+    pub schedule: Schedule,
     pub replicas: Vec<ReplicaState>,
     pub best_sequence: Vec<usize>,
     pub best_parameters: Vec<f64>,
@@ -26,6 +42,20 @@ pub struct SearchCheckpoint {
     pub swap_acceptance: (usize, usize),
 }
 impl SearchCheckpoint {
+    /// Refuses a resume on a pool other than the one the chain was written on, naming both
+    /// records: its sequences are raw indices into that pool.
+    pub fn require_pool(&self, pool: &[Generator]) -> Result<()> {
+        let current = pool_record(pool);
+        if self.pool != current {
+            return Err(invalid(&format!(
+                "search checkpoint pool differs from the problem's (written on {}, resumed on \
+                 {current}; size:digest of the generator labels): resume with the same pool \
+                 option, active space and mapping (and, for a crystal, the same point group)",
+                self.pool
+            )));
+        }
+        Ok(())
+    }
     pub fn to_json(&self) -> Value {
         let replicas: Vec<Value> = self
             .replicas
@@ -43,6 +73,9 @@ impl SearchCheckpoint {
             "step": self.step,
             "total_steps": self.total_steps,
             "seeded_kept": self.seeded_kept,
+            "pool": self.pool,
+            "position_temperature": self.position_temperature,
+            "schedule": self.schedule.name(),
             "replicas": replicas,
             "best_sequence": self.best_sequence,
             "best_parameters": self.best_parameters,
@@ -94,6 +127,23 @@ impl SearchCheckpoint {
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| invalid("missing search checkpoint total_steps"))?;
         let seeded_kept = value["seeded_kept"].as_bool().unwrap_or(false);
+        let pool = value["pool"]
+            .as_str()
+            .ok_or_else(|| {
+                invalid(
+                    "search checkpoint records no pool: it was written before the pool was \
+                     recorded, and its operator indices cannot be checked against this one",
+                )
+            })?
+            .to_string();
+        let position_temperature = value["position_temperature"]
+            .as_f64()
+            .filter(|t| t.is_finite() && *t > 0.)
+            .ok_or_else(|| invalid("missing or invalid search checkpoint position_temperature"))?;
+        let schedule = value["schedule"]
+            .as_str()
+            .ok_or_else(|| invalid("missing search checkpoint schedule"))
+            .and_then(Schedule::parse)?;
         let raw_replicas = value["replicas"]
             .as_array()
             .filter(|a| !a.is_empty())
@@ -126,6 +176,9 @@ impl SearchCheckpoint {
             step,
             total_steps,
             seeded_kept,
+            pool,
+            position_temperature,
+            schedule,
             replicas,
             best_sequence,
             best_parameters,
@@ -152,14 +205,6 @@ pub struct SearchResult {
     pub final_parameters: Vec<f64>,
     pub num_architectures: usize,
     pub num_screenings: usize,
-    /// Operator importances computed (one per position of a weighed state), not in `history`.
-    /// Each is the gradient entry of one evaluation with that angle zeroed, taken from the
-    /// shared prefix and the truncated sweep of [`evolution::importances`], not from a full
-    /// evaluation.
-    pub num_importance_evaluations: usize,
-    /// What the importances did in whole-state actions, against
-    /// [`evolution::Work::separate_evaluations`] per weighed state (one full evaluation each).
-    pub importance_work: evolution::Work,
     /// Gradients the optimizer asked for: the others of the `history` entries (one energy per
     /// objective call) were trial points its line search rejected on the energy alone.
     pub num_gradient_evaluations: usize,
@@ -204,8 +249,6 @@ pub struct SubspaceSearchResult {
     pub final_parameters: Vec<f64>,
     pub num_architectures: usize,
     pub num_screenings: usize,
-    pub num_importance_evaluations: usize,
-    pub importance_work: evolution::Work,
     pub num_gradient_evaluations: usize,
     pub failures: Vec<(usize, String)>,
     pub swaps: Vec<Value>,

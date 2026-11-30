@@ -336,7 +336,7 @@ fn weights_parts<'a>(
 /// `R = <p|psi><psi|p>` over the shell's projectors ordered `m` (from `-l` to `l`)
 /// and then radial index, `p = weights.len()`; the result is the `(2l+1) x (2l+1)`
 /// Hermitian occupation matrix (the caller halves `R` for a restricted run). The output
-/// is `(2l+1)^2` complex numbers, at most `17^2 * 16` bytes = 4.6 KB for `l <= 8`; it is
+/// is `(2l+1)^2` complex numbers, at most `17^2 * 16` bytes = 4.6 KB for `l <= MAX_L = 8`; it is
 /// small, bounded and returned to the caller, so it is not charged to a `Context`.
 pub fn occupation(
     l: usize,
@@ -345,10 +345,11 @@ pub fn occupation(
 ) -> Result<DMatrix<Complex64>> {
     let p = weights.len();
     let m = 2 * l + 1;
-    if p == 0 || p > MAX_WAVES || l > 8 || weights.iter().any(|w| !w.is_finite()) {
-        return Err(invalid(
-            "PAW shell: the weights must be one to eight finite numbers and l <= 8",
-        ));
+    let max_l = mandacaru_models::atom::MAX_L;
+    if p == 0 || p > MAX_WAVES || l > max_l || weights.iter().any(|w| !w.is_finite()) {
+        return Err(invalid(format!(
+            "PAW shell: the weights must be one to eight finite numbers and l <= {max_l}"
+        )));
     }
     if projected.nrows() != m * p || projected.ncols() != m * p {
         return Err(invalid(format!(

@@ -59,7 +59,9 @@ fn branch_map(value: Value) -> Result<BTreeMap<String, f64>> {
     map.into_iter()
         .map(|(key, v)| {
             let valid = key.split_once(':').is_some_and(|(l, kappa)| {
-                l.parse::<u8>().is_ok_and(|l| l <= 8) && kappa.parse::<i8>().is_ok_and(|k| k != 0)
+                l.parse::<usize>()
+                    .is_ok_and(|l| l <= mandacaru_models::atom::MAX_L)
+                    && kappa.parse::<i8>().is_ok_and(|k| k != 0)
             });
             if !valid {
                 return Err(fail(what, format!("{key:?} is not an \"l:kappa\" key")));

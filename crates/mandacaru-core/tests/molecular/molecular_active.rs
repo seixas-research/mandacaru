@@ -50,9 +50,7 @@ fn the_partners_are_the_maximum_weight_assignment() {
         // Independent weights from the model's own integrals: F_pp of the closed shell and the
         // exchange integral <ii|aa>.
         let h = |p: usize, q: usize| model.one.as_slice()[p * m + q].re;
-        let g = |p: usize, q: usize, r: usize, s: usize| {
-            model.two.as_slice()[((p * m + q) * m + r) * m + s].re
-        };
+        let g = |p: usize, q: usize, r: usize, s: usize| model.two.get(p, q, r, s).re;
         let fock = |p: usize| {
             h(p, p)
                 + (0..2)
