@@ -12,8 +12,9 @@ own. The references that run are `method="dft"` with `xc="lda"`, `"pbe"`, `"r2sc
 `"hse06"`, and `method="rhf"` or `"uhf"`, each closed shell or open shell; `hubbard_u` goes
 with the first three of those functionals, and `xc="hse06"` with `hubbard_u` raises
 (its SCF and forces run, its propagation does not: [DFT+U on a hybrid](#dft-u-hybrid)).
-A spinor Kohn-Sham reference (a spin-orbit dataset) also propagates, with `xc="lda"`
-or `"pbe"`, with or without `hubbard_u`, or with `xc="hse06"` (without `hubbard_u`); another
+A spinor Kohn-Sham reference (a spin-orbit dataset) also propagates, with `xc="lda"`,
+`"pbe"`, `"pbe+rvv10"`, `"r2scan"` or `"r2scan+rvv10"`, with or without `hubbard_u`, or with
+`xc="hse06"` (without `hubbard_u`); another
 functional raises, and every other check of
 [what raises](#real-time-refusals) applies to it as to any reference. The spinor HSE06
 run (gated on a synthetic H2 and H3 molecule without spin-orbit coupling; a spin-orbit dataset has
@@ -337,6 +338,60 @@ close match there (xenon and LiH show one) is not evidence that the two agree. O
 remainder, the difference is the truncation alone, and it falls as $3.6\times10^{-3}$,
 $9.3\times10^{-4}$, $2.3\times10^{-4}$ and $7.3\times10^{-5}$ at a cutoff of 3, 4, 5 and 6 per Bohr
 (6 per Bohr is about 11.3 per Angstrom). Converge `cutoff` before you compare the two.
+
+**The k-points of a crystal run.** A kick along `e` leaves the Hamiltonian invariant under the
+unitary space-group operations that keep `e` fixed, so a crystal run propagates one k-point of
+each star of that little group of `e`, and completes the momentum sum by the group average. This
+is on by default; time reversal is not used, because it turns the evolution backward. On silicon
+with a kick along `z`, a 2 x 2 x 2 mesh goes from 8 to 4 k-points and a 3 x 3 x 3 mesh from 27 to
+9, and the current and the energy equal those of the whole-mesh run to below 1e-14. A crystal
+propagates the whole mesh instead (and the run log says why, [the run log](#run-log-real-time))
+when its SCF used no symmetry, when `kpts` is not the SCF's mesh, for a spinor crystal with
+`hubbard_u` or a meta-GGA, and for the engine's `moved` formulation with `hubbard_u`. A spinor
+crystal is reduced like a collinear one: its charge (a scalar) and, for a magnetic crystal, its
+magnetization (an axial vector, mapped by `det(R) R`) are completed by the unitary operations of
+the little group, and the anti-unitary operations of a magnetic group are dropped like time
+reversal. A crystal of hydrogen molecules on a spin-orbit dataset, kicked along its bond,
+goes from 4 to 3 k-points, and ferromagnetic hydrogen (a magnetic spinor insulator, 12 points)
+from 12 to 8 for a kick across its moment, each equal to the whole-mesh run to below 1e-16 in
+the current and 1e-14 in the energy. The engine's `moved` formulation (the bands moved to
+`k + A e`) lists the same stars shifted by the field, because an operation that fixes `e` maps
+`k + A e` to `R k + A e`; silicon goes from 8 to 4 k-points, and from 27 to 18 for a field in a
+mirror plane, to the same agreement; the spinor hydrogen crystal gives the same count in this
+formulation, and ferromagnetic hydrogen goes from 3 to 2 on the three points along its moment.
+`hubbard_u` and a meta-GGA of a collinear crystal are reduced too: the shell
+occupations of DFT+U (complex Hermitian, because the kick drives a current through
+the shell) are completed by the same operations, with no time reversal, and so is the current
+density that r2SCAN's gauge-invariant kinetic density reads at each point; the static response
+`N_dia e` that both measure at a fixed field is then the whole mesh's. The band sum of the
+diamagnetic balance is still taken on the whole mesh. The saving is a count of k-points: on
+the short runs of the tests the time is not proportional to the points.
+
+**The k-points of the dielectric function.** `get_dielectric_function` diagonalizes the crystal
+at one k-point of each star of the space-group operations the SCF kept (with time reversal), sums
+the transitions of those points weighted by the stars, and completes the polarizability by the
+average over the operations: the head, the wings and the local-field block together, before the
+local-field equation, which is not linear in it (symmetrizing the 3 x 3 tensor alone would be
+right for `kernel="independent"` only). This is on by default, and `kpoints_diagonalized` of the
+view counts the points. On silicon (48 operations) a 3 x 3 x 3 mesh goes from 27 to 4 k-points, and the tensor, the static
+tensor, the first moment and the onset equal the whole mesh's to 1.4e-11 of the largest value (a
+distorted silicon without inversion goes from 27 to 10 points, a hexagonal H$_2$ crystal from 27
+to 6, both to 4e-14 or better); no wall time was measured. The whole mesh is visited instead, and the `symmetry`
+line of the `[DIELECTRIC FUNCTION]` block says why, for `kernel="bse"` (the direct term of the
+Bethe-Salpeter equation couples every pair of mesh points through their own states, and the
+rotation of a state between the points of a star is not built), for `get_excitations`, whose
+operator is always built on the whole mesh (its `[EXCITED STATES]` block says why), for a spinor
+crystal, for `hubbard_u`, for a meta-GGA, and when the SCF kept no operation. A collinear magnet
+uses the operations that keep every moment; the ones that exchange the two spin channels are not
+used here. A `bands=` window that cuts a degenerate set at some k-point holds states that depend
+on the gauge of each point's diagonalization (on silicon the stars' sum would miss the whole
+mesh's by 8e-2 to 2e-1), so such a run visits the whole mesh and says why; so does a run whose
+local-field cutoff leaves a shell of reciprocal vectors open under the operations (the cutoff takes
+a whole shell or none, so this needs a lattice whose shells split by more than 1e-5 of the
+cutoff). The default window (`bands=None`) is chosen on the same stars, from the totals of whole
+degenerate sets so that the gauge of a diagonalization cannot move it: it is the window the whole
+mesh gives, with the reduction on or off. It can still be a window that cuts a set, and then the
+run visits the whole mesh with that window.
 
 The velocity-gauge run has a second formulation in the engine, which `get_real_time` does not expose
 (the Python call runs the default, with the vector potential in the Hamiltonian at a fixed $\mathbf{k}$;

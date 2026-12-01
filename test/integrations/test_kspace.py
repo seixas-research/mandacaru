@@ -112,6 +112,12 @@ class TestTheStructureBeforeAnyRun:
         with pytest.raises(ValueError, match="not periodic"):
             atoms.calc.irreducible_zone()
 
+    def test_the_space_group_does_not_read_a_mesh_it_would_refuse(self):
+        """``symmetry()`` is the group of the structure: a ``kpts`` the run would refuse is no reason to raise there."""
+        atoms = square(size=(2, 2, 2))
+        symmetry = atoms.calc.symmetry()
+        assert (symmetry.number, symmetry.n_operations) == (123, 16)
+
 
 class TestTheSpectralFunctionAlongAPath:
     @pytest.fixture(scope="class")

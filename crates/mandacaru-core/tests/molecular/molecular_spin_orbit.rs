@@ -1,4 +1,4 @@
-//! MG-F2b: the molecular PAW spin-orbit term (`models::spin_orbit` with real harmonics).
+//! The molecular PAW spin-orbit term (`models::spin_orbit` with real harmonics).
 //!
 //! The molecule's projectors carry the real harmonics of `math::angular::cartesian`; the L.S
 //! operator of `models::spin_orbit::angular(l, real = true)` must be written in exactly that basis.

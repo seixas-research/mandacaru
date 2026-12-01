@@ -1,4 +1,4 @@
-//! The irreps of excitations, and the solve of a response problem one irrep at a time.
+//! The irreps of excitations, and the application of a response operator one irrep at a time.
 //!
 //! The canonical orbitals of a response operator are labeled in an Abelian subgroup of the
 //! molecule's point group ([`OrbitalIrreps::of_frames`]); the irrep of the excitation `i -> a` is
@@ -12,28 +12,24 @@
 //!   a root whose weight outside its dominant irrep exceeds [`IRREP_PURITY`] is `"mixed"` (a
 //!   degenerate multiplet whose frame the solver chose arbitrarily across irreps, or an operator
 //!   that does not conserve the group);
-//! * the **blocked solve** runs the same Davidson solver on each irrep's transitions, on an
-//!   operator built from only that irrep's orbital pairs ([`Restrict`]: the grid passes, the PAW
-//!   and Coulomb factor contractions and the exchange run over the block's pairs, never over a
-//!   vector of the full dimension), and merges the roots by energy. It is the same calculation: it
-//!   needs the orbitals to have signatures and the operator to keep every vector in the block of
-//!   its input, which it measures before the solve ([`BLOCK_LEAKAGE`]).
+//! * the **packed application** runs the same search on an operator that takes each trial vector
+//!   apart by irrep ([`Packed`]): the orbital-pair passes run over each irrep's own pairs, and one
+//!   whole-grid pass (the Hartree solve and the exchange-correlation kernel, both linear in the
+//!   density change) carries one slice of every irrep. It is the same calculation: it needs the
+//!   orbitals to have signatures and the grid passes not to couple the irreps, which it measures
+//!   before the search ([`PACK_LEAKAGE`]).
 //!
-//! What blocking does not shrink is stated, not hidden: the Hartree potential and the
-//! exchange-correlation kernel are one pass over the whole grid per trial vector, and the
-//! operators that have a term with no pair-restricted form (a meta-GGA kernel, +U, the spin
-//! polarization of a screened hybrid) are not blocked.
+//! The operators that have a term with no pair-restricted form (a meta-GGA kernel, +U, the spin
+//! polarization and the short-range exchange of a screened hybrid) are not packed.
 //!
-//! [`Blocking`] decides what a molecule that cannot be blocked gets: `Auto` solves every
-//! transition at once and says why in the record, `Required` refuses by name, `Off` never blocks.
-//! The labels do not fail a request for being unreadable: a memory budget with no room for them and
-//! a refusal of the geometry come back as unlabeled roots, with the reason in the record. An
-//! interruption, an allocation failure or a kernel fault is not a property of the labels and
-//! propagates ([`partition`]).
-use super::restricted::{apply, Part};
-use super::{
-    check_count, invalid, solve, Blocking, Operator, Request, Restrict, Solved, DEGENERATE_ROOTS,
-};
+//! [`Blocking`] decides what a molecule that cannot be packed gets: `Auto` searches the whole
+//! operator and says why in the record, `Off` never packs. The labels do not fail a request for
+//! being unreadable: a memory budget with no room for them and a refusal of the geometry come
+//! back as unlabeled roots, with the reason in the record. An interruption, an allocation failure
+//! or a kernel fault is not a property of the labels and propagates ([`partition`]).
+use super::packed::{Group, Packed, PACK_LEAKAGE};
+use super::restricted::Part;
+use super::{check_count, Blocking, Operator, Request, Solved};
 use crate::{irreps::OrbitalIrreps, MolecularIntegrals};
 use mandacaru_math::{Error, Result};
 use nalgebra::DMatrix;
@@ -45,17 +41,11 @@ use nalgebra::DMatrix;
 /// irreps by a degenerate multiplet carries order one.
 pub const IRREP_PURITY: f64 = 1e-6;
 
-/// The largest difference between the whole operator and its restricted blocks, on a probe vector
-/// that has weight in every block, relative to the whole operator's output, at which a blocked
-/// solve is still the unblocked calculation. An off-block part `e` moves a root by about `e^2`
-/// over the gap, below `1e-10` Ha for this value.
-pub const BLOCK_LEAKAGE: f64 = 1e-6;
-
 /// The label of a root whose amplitudes lie in more than one irrep.
 pub const MIXED: &str = "mixed";
 
 /// What an excitation request found out about the point group: the irreps of the roots, and
-/// whether the solve ran by irrep.
+/// whether the operator was applied by irrep.
 #[derive(Clone, Debug)]
 pub struct ExcitationSymmetry {
     /// The Abelian subgroup the orbitals were labeled in (`"C2v"`, `"D2h"`, ...); empty when
@@ -67,12 +57,20 @@ pub struct ExcitationSymmetry {
     /// there are no labels.
     pub labels: Vec<String>,
     /// For each root, the weight of its amplitudes outside its dominant irrep, relative to the
-    /// whole (zero for a blocked solve).
+    /// whole. A root is labeled only when it is at most [`IRREP_PURITY`] (1e-6); the search of an
+    /// operator applied by irrep clears the part of a correction vector outside its irrep once it
+    /// is below [`PACK_CLEAN`] (1e-8) of the vector's weight, so a blocked root's impurity is
+    /// rounding noise, well under that gate, not an exact zero.
     pub impurity: Vec<f64>,
-    /// Whether the roots were solved one irrep at a time.
+    /// Whether the operator was applied by irrep ([`Packed`]).
     pub blocked: bool,
-    /// Why there are no labels, or why the solve was not blocked.
+    /// Why there are no labels, or why the operator was not applied by irrep.
     pub reason: Option<String>,
+    /// The measured difference between the packed operator and the whole one, relative to the
+    /// whole operator's output ([`PACK_LEAKAGE`] is the largest accepted); `None` when it was not
+    /// measured (blocking off, no labels, one irrep, a term that cannot be packed). The summary
+    /// line of the run log reports it.
+    pub leakage: Option<f64>,
 }
 
 impl ExcitationSymmetry {
@@ -85,6 +83,7 @@ impl ExcitationSymmetry {
             impurity: Vec::new(),
             blocked: false,
             reason: Some(reason.into()),
+            leakage: None,
         }
     }
 
@@ -94,7 +93,8 @@ impl ExcitationSymmetry {
     }
 
     /// The one line of the run log and the result view: the subgroup, the irreps that hold
-    /// transitions with their counts, and how the solve ran.
+    /// transitions with their counts, and how the operator was applied (by irrep with the
+    /// measured leakage of the packed operator, or whole with the reason).
     pub fn summary(&self) -> String {
         if !self.labeled() {
             return format!(
@@ -108,7 +108,10 @@ impl ExcitationSymmetry {
             .map(|(name, count)| format!("{name} {count}"))
             .collect();
         let how = match (self.blocked, &self.reason) {
-            (true, _) => "solved by irrep".to_string(),
+            (true, _) => match self.leakage {
+                Some(leakage) => format!("applied by irrep (leakage {leakage:.1e})"),
+                None => "applied by irrep".to_string(),
+            },
             (false, Some(reason)) => format!("not blocked: {reason}"),
             (false, None) => "not blocked".to_string(),
         };
@@ -243,187 +246,6 @@ pub(super) fn partition<O: Operator>(
     }))
 }
 
-/// The relative difference between `part` of the whole operator and the blocks' restricted
-/// applications, on one probe vector with weight in every block: the whole operator is applied
-/// once, each block's operator to its slice of the probe, and what the blocks do not reproduce
-/// (the part of the output that leaves a block, or a restricted pass that differs from the whole
-/// one) is measured against the whole output. One whole application, counted in the operator's
-/// products.
-fn leakage<O: Restrict>(
-    operator: &O,
-    restricted: &[O::On<'_>],
-    groups: &[(usize, Vec<usize>)],
-    part: Part,
-) -> Result<f64> {
-    let n = operator.dimension();
-    let probe = DMatrix::from_fn(n, 1, |t, _| {
-        2. * ((t as f64 + 1.) * 0.618_033_988_749_895).fract() - 1.
-    });
-    let mut difference = apply(operator, part, &probe)?;
-    let total = difference.norm();
-    for ((_, members), block) in groups.iter().zip(restricted) {
-        let slice = DMatrix::from_fn(members.len(), 1, |r, _| probe[(members[r], 0)]);
-        let out = apply(block, part, &slice)?;
-        for (r, &t) in members.iter().enumerate() {
-            difference[(t, 0)] -= out[(r, 0)];
-        }
-    }
-    Ok(if total > 0. {
-        difference.norm() / total
-    } else {
-        0.
-    })
-}
-
-/// The operators of each irrep's block, restricted to its pairs, or the reason the operator
-/// cannot be blocked (a term with no pair-restricted form, or blocks that do not reproduce the
-/// whole operator: it couples the irreps). A failure that is not a reason (the budget, a kernel)
-/// is an error.
-fn prepare<'o, O: Restrict>(
-    operator: &'o O,
-    request: &Request,
-    groups: &[(usize, Vec<usize>)],
-) -> Result<std::result::Result<Vec<O::On<'o>>, String>> {
-    let mut restricted = Vec::with_capacity(groups.len());
-    for (_, members) in groups {
-        match operator.restrict(members) {
-            Ok(block) => restricted.push(block),
-            Err(Error::Unsupported(reason)) => return Ok(Err(reason)),
-            Err(other) => return Err(other),
-        }
-    }
-    let parts: &[Part] = match request.approximation {
-        super::Approximation::TammDancoff => &[Part::Resonant],
-        super::Approximation::Casida => &[Part::Sum, Part::Difference],
-    };
-    for &part in parts {
-        let leak = leakage(operator, &restricted, groups, part)?;
-        if leak > BLOCK_LEAKAGE {
-            return Ok(Err(format!(
-                "the response operator couples the irreps: its blocks differ from the whole \
-                 operator by {leak:.1e} of its norm (above {BLOCK_LEAKAGE:.0e})"
-            )));
-        }
-    }
-    Ok(Ok(restricted))
-}
-
-/// The lowest roots of `operator` for `request`, completed to whole multiplets, solved one irrep
-/// at a time on the `restricted` operators of the `groups` of `partition` and merged by energy:
-/// what [`super::roots`] returns.
-///
-/// The lowest `n` roots overall need not be the lowest `n` of each irrep, so a block holds as many
-/// roots as the lowest transitions put there, and one more; a block is complete for a merged cut
-/// when its highest root is not below the cut (or it holds every transition), and a block that is
-/// not is solved again for twice the roots. The counters are those of every solve made. A
-/// non-positive root of a block is the instability error of [`solve`], which names the irrep (a
-/// root of a block is counted from the block's own lowest).
-fn blocked_roots<O: Operator>(
-    operator: &O,
-    request: &Request,
-    partition: &Partition,
-    groups: &[(usize, Vec<usize>)],
-    restricted: &[impl Operator],
-) -> Result<(Solved, usize)> {
-    let n = operator.dimension();
-    check_count(n, request)?;
-    let mut block_of = vec![0usize; n];
-    for (b, (_, members)) in groups.iter().enumerate() {
-        for &t in members {
-            block_of[t] = b;
-        }
-    }
-    let mut ascending: Vec<usize> = (0..n).collect();
-    ascending.sort_by(|&a, &b| {
-        operator.delta()[a]
-            .total_cmp(&operator.delta()[b])
-            .then(a.cmp(&b))
-    });
-    let mut held: Vec<Option<Solved>> = (0..restricted.len()).map(|_| None).collect();
-    let (mut iterations, mut applications) = (0usize, 0usize);
-    let mut extra = 3;
-    loop {
-        let target = (request.num_states + extra).min(n);
-        let mut wanted = vec![0usize; restricted.len()];
-        for &t in ascending.iter().take(target) {
-            wanted[block_of[t]] += 1;
-        }
-        // One root more than the lowest transitions put in a block: the highest root of a block
-        // must lie above the cut for the block to be complete.
-        for (b, want) in wanted.iter_mut().enumerate() {
-            *want = (*want + 1).min(groups[b].1.len());
-        }
-        let merged = loop {
-            for (b, block) in restricted.iter().enumerate() {
-                let have = held[b].as_ref().map_or(0, |s| s.values.len());
-                if wanted[b] > have {
-                    let name = &partition.names[groups[b].0];
-                    let solved = solve(block, request, wanted[b]).map_err(|error| match error {
-                        Error::Invalid(message) => invalid(format!(
-                            "{message} (in the {name} block, whose roots are counted from its \
-                             own lowest)"
-                        )),
-                        other => other,
-                    })?;
-                    iterations += solved.iterations;
-                    applications += solved.applications;
-                    held[b] = Some(solved);
-                }
-            }
-            let mut all: Vec<(f64, usize, usize)> = Vec::new();
-            for (b, solved) in held.iter().enumerate() {
-                if let Some(solved) = solved {
-                    all.extend(solved.values.iter().enumerate().map(|(c, &v)| (v, b, c)));
-                }
-            }
-            all.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
-            let cut = all[target - 1].0;
-            let mut grew = false;
-            for (b, group) in groups.iter().enumerate() {
-                let Some(values) = held[b].as_ref().map(|s| &s.values) else {
-                    continue;
-                };
-                let size = group.1.len();
-                if values.len() < size && values.last().is_some_and(|&top| top < cut) {
-                    wanted[b] = (2 * values.len()).min(size);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break all;
-            }
-        };
-        let mut solved = Solved {
-            values: Vec::with_capacity(target),
-            plus: DMatrix::zeros(n, target),
-            minus: DMatrix::zeros(n, target),
-            residuals: Vec::with_capacity(target),
-            iterations,
-            applications,
-            products: 0,
-        };
-        for (column, &(value, b, c)) in merged.iter().take(target).enumerate() {
-            let roots = held[b]
-                .as_ref()
-                .ok_or_else(|| invalid("an irrep block has no roots"))?;
-            for (row, &t) in groups[b].1.iter().enumerate() {
-                solved.plus[(t, column)] = roots.plus[(row, c)];
-                solved.minus[(t, column)] = roots.minus[(row, c)];
-            }
-            solved.values.push(value);
-            solved.residuals.push(roots.residuals[c]);
-        }
-        let mut count = request.num_states;
-        while count < target && solved.values[count] - solved.values[count - 1] < DEGENERATE_ROOTS {
-            count += 1;
-        }
-        if count < target || target == n {
-            return Ok((solved, count));
-        }
-        extra += 4;
-    }
-}
-
 /// The record of a solve: the labels of the first `count` roots of `solved` over the irreps of
 /// `partition`, and `not_blocked`, the reason the solve was not by irrep (`None` when it was).
 fn record(
@@ -474,46 +296,38 @@ fn record(
         impurity,
         blocked: not_blocked.is_none(),
         reason: not_blocked,
+        leakage: None,
     }
 }
 
 /// The roots of `operator` for `request` and their record, given the `plan` (the irreps of the
 /// transitions, or why there are none).
 ///
-/// With [`Blocking::Off`] the roots are [`super::roots`]'s. With [`Blocking::Auto`] the solve runs
-/// by irrep when it can, and otherwise (no irreps, one irrep holding transitions, a term with no
-/// pair-restricted form, an operator that couples the irreps) is [`super::roots`]'s with the
-/// reason in the record. With [`Blocking::Required`] a solve that cannot run by irrep is refused
-/// by name, never answered by the whole solve. A refusal to read the labels is a reason in the
-/// record, not a failure of the request, unless blocking is required (an interruption or a kernel
-/// fault is an error: [`partition`]). `Solved::products` is the operator's products over the
-/// whole of it, the preparation of the blocks included.
-pub(super) fn resolve<O: Restrict>(
+/// With [`Blocking::Off`] the roots are [`super::roots`]'s. With [`Blocking::Auto`] the search runs
+/// on the operator applied by irrep ([`Packed`]) when it can, and otherwise (no irreps, one irrep
+/// holding transitions, a term with no pair-restricted form, an operator that couples the irreps)
+/// is [`super::roots`]'s on the whole operator with the reason in the record. A refusal to read
+/// the labels is a reason in the record, not a failure of the request (an interruption or a
+/// kernel fault is an error: [`partition`]). `Solved::products` and `Solved::work` are the
+/// operator's over the whole of it, the probes that measure the coupling included.
+pub(super) fn resolve<O: Group>(
     operator: &O,
     request: &Request,
     plan: std::result::Result<Partition, String>,
 ) -> Result<(Solved, usize, ExcitationSymmetry)> {
     let start = operator.products();
+    let work_start = operator.work();
     let whole =
         |plan: Option<&Partition>, why: String| -> Result<(Solved, usize, ExcitationSymmetry)> {
             let (mut solved, count) = super::roots(operator, request)?;
             solved.products = operator.products() - start;
+            solved.work = operator.work().since(work_start);
+            operator.release();
             let symmetry = match plan {
                 Some(plan) => record(plan, &solved, count, Some(why)),
                 None => ExcitationSymmetry::unavailable(why),
             };
             Ok((solved, count, symmetry))
-        };
-    let required = request.irrep_blocks == Blocking::Required;
-    let decline =
-        |plan: Option<&Partition>, why: String| -> Result<(Solved, usize, ExcitationSymmetry)> {
-            if required {
-                Err(Error::Unsupported(format!(
-                    "irrep blocking was requested but {why}"
-                )))
-            } else {
-                whole(plan, why)
-            }
         };
     if request.irrep_blocks == Blocking::Off {
         return match &plan {
@@ -523,32 +337,46 @@ pub(super) fn resolve<O: Restrict>(
     }
     let plan = match plan {
         Ok(plan) => plan,
-        Err(reason) if required => {
-            return decline(None, format!("the irreps are unavailable: {reason}"))
-        }
         Err(reason) => return whole(None, reason),
     };
     let groups = plan.groups();
     if groups.len() < 2 {
-        return decline(
+        return whole(
             Some(&plan),
             "only one irrep holds transitions: there is nothing to block".into(),
         );
     }
     check_count(operator.dimension(), request)?;
-    let restricted = match prepare(operator, request, &groups)? {
-        Ok(restricted) => restricted,
-        Err(reason) => return decline(Some(&plan), reason),
+    let packed = match Packed::new(operator, &groups)? {
+        Ok(packed) => packed,
+        Err(reason) => return whole(Some(&plan), reason),
     };
-    let (mut solved, count) = blocked_roots(operator, request, &plan, &groups, &restricted)?;
+    let parts: &[Part] = match request.approximation {
+        super::Approximation::TammDancoff => &[Part::Resonant],
+        super::Approximation::Casida => &[Part::Sum, Part::Difference],
+    };
+    let leak = packed.leakage(parts)?;
+    if leak > PACK_LEAKAGE {
+        return whole(
+            Some(&plan),
+            format!(
+                "the response operator couples the irreps: its applications by irrep differ from \
+                 the whole operator's by {leak:.1e} of its norm (above {PACK_LEAKAGE:.0e})"
+            ),
+        );
+    }
+    let (mut solved, count) = super::roots(&packed, request)?;
     solved.products = operator.products() - start;
-    let symmetry = record(&plan, &solved, count, None);
+    solved.work = operator.work().since(work_start);
+    operator.release();
+    let mut symmetry = record(&plan, &solved, count, None);
+    symmetry.leakage = Some(leak);
     Ok((solved, count, symmetry))
 }
 
 /// The roots of `operator` for `request` and their record: the irreps of its transitions
 /// ([`partition`]) and [`resolve`].
-pub(super) fn roots_by_irrep<O: Restrict>(
+pub(super) fn roots_by_irrep<O: Group>(
     integrals: &MolecularIntegrals,
     operator: &O,
     request: &Request,
@@ -559,6 +387,7 @@ pub(super) fn roots_by_irrep<O: Restrict>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::excitations::packed::View;
     use crate::excitations::{Approximation, Spin};
     use mandacaru_math::linalg::real_eigen;
 
@@ -609,46 +438,48 @@ mod tests {
         }
     }
 
-    /// The submatrix of a [`Synthetic`] operator over some transitions: the restriction a block
-    /// takes, written the direct way (the rows and columns of the block).
+    /// The kernel of a [`Synthetic`] operator over some transitions (its submatrix without the
+    /// gaps on the diagonal), written the direct way (the rows and columns of the irrep).
     struct Submatrix {
-        matrix: DMatrix<f64>,
-        delta: Vec<f64>,
+        kernel: DMatrix<f64>,
     }
 
-    impl Operator for Submatrix {
-        fn dimension(&self) -> usize {
-            self.delta.len()
+    impl View for Submatrix {
+        fn symmetric(&self, y: &[f64]) -> Vec<f64> {
+            (&self.kernel * DMatrix::from_column_slice(y.len(), 1, y))
+                .iter()
+                .copied()
+                .collect()
         }
-        fn delta(&self) -> &[f64] {
-            &self.delta
+        fn antisymmetric(&self, y: &[f64]) -> Vec<f64> {
+            self.symmetric(y)
         }
-        fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-            Ok(&self.matrix * block)
+        fn put_density(&self, _: &[f64], _: &mut [f64]) -> Result<()> {
+            Ok(())
         }
-        fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-            Ok(&self.matrix * block)
-        }
-        fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-            Ok(&self.matrix * block)
-        }
-        fn spin(&self) -> Spin {
-            Spin::Singlet
+        fn take_elements(&self, _: &[f64]) -> Result<Vec<f64>> {
+            Ok(Vec::new())
         }
     }
 
-    impl Restrict for Synthetic {
-        type On<'s>
+    impl Group for Synthetic {
+        type View<'s>
             = Submatrix
         where
             Self: 's;
-        fn restrict<'s>(&'s self, members: &[usize]) -> Result<Self::On<'s>> {
+        fn view<'s>(&'s self, members: &[usize]) -> Result<Self::View<'s>> {
             Ok(Submatrix {
-                matrix: DMatrix::from_fn(members.len(), members.len(), |r, c| {
-                    self.matrix[(members[r], members[c])]
+                kernel: DMatrix::from_fn(members.len(), members.len(), |r, c| {
+                    if r == c {
+                        0.
+                    } else {
+                        self.matrix[(members[r], members[c])]
+                    }
                 }),
-                delta: members.iter().map(|&t| self.delta[t]).collect(),
             })
+        }
+        fn grid(&self) -> Option<crate::excitations::packed::GridUse<'_>> {
+            None
         }
     }
 
@@ -668,22 +499,19 @@ mod tests {
     }
 
     #[test]
-    fn the_merged_blocks_are_the_lowest_roots_of_the_whole_operator() {
-        // Blocks of 100 transitions, asked for a handful of roots: each block runs the iterative
-        // solver and holds a different number of the lowest roots. Both approximations (the paired
-        // one with `B = 0`, whose roots are those of `A`).
+    fn the_packed_search_finds_the_lowest_roots_of_the_whole_operator() {
+        // Three irreps of 100 transitions, asked for a handful of roots: the search runs on the
+        // packed operator and finds the roots of the whole one, in both approximations (the paired
+        // one with `B = 0`, whose roots are those of `A`), with pure labels and the measured
+        // leakage of a block-diagonal operator.
         let operator = Synthetic::new(0.);
-        let plan = partition_of(&operator);
         let (dense, _) = real_eigen(operator.matrix.clone()).unwrap();
         for approximation in [Approximation::TammDancoff, Approximation::Casida] {
             for wanted in [1, 5, 9] {
                 let request = precise(wanted, approximation);
-                let groups = plan.groups();
-                let restricted = prepare(&operator, &request, &groups)
-                    .unwrap()
-                    .expect("a block-diagonal operator is blocked");
-                let (solved, count) =
-                    blocked_roots(&operator, &request, &plan, &groups, &restricted).unwrap();
+                assert_eq!(request.irrep_blocks, Blocking::Auto);
+                let (solved, count, symmetry) =
+                    resolve(&operator, &request, Ok(partition_of(&operator))).unwrap();
                 assert!(count >= wanted && solved.values.len() >= count);
                 for (k, (x, y)) in solved.values.iter().zip(&dense).enumerate() {
                     assert!(
@@ -691,14 +519,28 @@ mod tests {
                         "{approximation:?} n={wanted} root {k}: {x} against {y}"
                     );
                 }
-                let symmetry = record(&plan, &solved, count, None);
-                assert!(symmetry.blocked && symmetry.impurity.iter().all(|&e| e < 1e-12));
+                assert!(symmetry.blocked && symmetry.impurity.iter().all(|&e| e < 1e-6));
+                assert!(symmetry.leakage.is_some_and(|e| e < 1e-14), "{symmetry:?}");
                 assert!(symmetry
                     .labels
                     .iter()
                     .all(|l| ["A1", "A2", "B1"].contains(&l.as_str())));
             }
         }
+    }
+
+    #[test]
+    fn a_vector_noise_outside_its_irrep_is_cleared_and_a_mixture_is_kept() {
+        let operator = Synthetic::new(0.);
+        let plan = partition_of(&operator);
+        let groups = plan.groups();
+        let packed = Packed::new(&operator, &groups).unwrap().expect("packs");
+        let mut noisy = nalgebra::DVector::from_fn(300, |t, _| if t % 3 == 1 { 1. } else { 1e-6 });
+        packed.clean(&mut noisy);
+        assert!((0..300).all(|t| (t % 3 == 1) == (noisy[t] != 0.)));
+        let mut mixed = nalgebra::DVector::from_fn(300, |t, _| if t % 3 == 1 { 1. } else { 0.5 });
+        packed.clean(&mut mixed);
+        assert!((0..300).all(|t| mixed[t] != 0.));
     }
 
     #[test]
@@ -729,24 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn an_operator_that_couples_the_irreps_is_refused_by_name_when_blocking_is_required() {
-        let operator = Synthetic::new(0.05);
-        let mut request = Request::new(3);
-        request.irrep_blocks = Blocking::Required;
-        let Err(error) = resolve(&operator, &request, Ok(partition_of(&operator))) else {
-            panic!("a coupled operator is not blocked when blocking is required");
-        };
-        assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
-        let message = error.to_string();
-        assert!(
-            message.contains("irrep blocking was requested")
-                && message.contains("couples the irreps"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn a_coupled_operator_is_solved_whole_with_the_reason_unless_blocking_is_required() {
+    fn a_coupled_operator_is_solved_whole_with_the_reason() {
         let operator = Synthetic::new(0.05);
         let (dense, _) = real_eigen(operator.matrix.clone()).unwrap();
         for blocking in [Blocking::Auto, Blocking::Off] {
@@ -754,7 +579,7 @@ mod tests {
             request.irrep_blocks = blocking;
             let (solved, count, symmetry) =
                 resolve(&operator, &request, Ok(partition_of(&operator)))
-                    .expect("a request that does not require blocking is solved");
+                    .expect("an operator that cannot be blocked is solved whole");
             assert!(!symmetry.blocked, "{blocking:?}");
             let reason = symmetry.reason.as_deref().expect("the reason is recorded");
             assert_eq!(
@@ -769,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn a_molecule_without_irreps_is_solved_whole_unless_blocking_is_required() {
+    fn a_molecule_without_irreps_is_solved_whole() {
         let operator = Synthetic::new(0.);
         let why = "3 of the 7 canonical orbitals have no irrep signature".to_string();
         let mut request = precise(2, Approximation::TammDancoff);
@@ -779,15 +604,17 @@ mod tests {
             assert!(!symmetry.labeled() && !symmetry.blocked);
             assert_eq!(symmetry.reason.as_deref(), Some(why.as_str()));
         }
-        request.irrep_blocks = Blocking::Required;
-        let Err(error) = resolve(&operator, &request, Err(why.clone())) else {
-            panic!("required blocking is refused without irreps");
-        };
-        let message = error.to_string();
+    }
+
+    #[test]
+    fn the_summary_reports_the_measured_leakage_of_a_blocked_operator() {
+        let operator = Synthetic::new(0.);
+        let request = precise(3, Approximation::TammDancoff);
+        let (_, _, symmetry) = resolve(&operator, &request, Ok(partition_of(&operator))).unwrap();
+        let summary = symmetry.summary();
         assert!(
-            message.contains("irrep blocking was requested")
-                && message.contains("no irrep signature"),
-            "{message}"
+            summary.contains("applied by irrep (leakage ") && symmetry.leakage.is_some(),
+            "{summary}"
         );
     }
 }

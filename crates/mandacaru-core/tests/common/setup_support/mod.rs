@@ -183,6 +183,7 @@ impl Spec {
             spinor: self.spinor,
             spin: self.spin,
             symmetry: self.reduce,
+            collinear: Default::default(),
             filter_cutoff: None,
             sigma: None,
             dataset_files: Some(files),

@@ -17,7 +17,15 @@
 //! real (their imaginary parts are measured and refused above [`REAL_TOLERANCE`]). The
 //! projectors carry complex harmonics (`C(-k) = C(k)^* Pi^T`, `Pi` the signed permutation
 //! `m -> -m`), so the folded projections stay complex, in the projector layout of the crystal's
-//! moment blocks. [`PawSupercell::unfold`] is the inverse at a mesh point,
+//! moment blocks.
+//!
+//! The crystal's per-k blocks (the Bloch samples, the overlap, `fixed`, the projections, the
+//! Lowdin matrix and the bare operator) are built at one point of each pair `{k, -k}` and at
+//! each self-conjugate point, and the partner's are their conjugates
+//! ([`mandacaru_periodic::pairing`]; in the crystal's complex-harmonic rows the conjugation
+//! carries the signed permutation of `m -> -m`). A spin-orbit, a magnetic or a hybrid crystal
+//! builds every point, [`PawSupercell::pairing`] says why. [`PawSupercell::unfold`] is the
+//! inverse at a mesh point,
 //! `X(k) = sum_{R'} e^{-ik.(R - R')} X_{R mu, R' nu}` for any `R` (the blocks depend on `R - R'`
 //! only), the gate S4-2 of the plan: the crystal's `S(k)` and `fixed(k)` recovered from the
 //! supercell blocks to 1e-12.
@@ -58,6 +66,7 @@ use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Geometry, LengthUnit, Result};
 use mandacaru_math::{storage::Precision, storage::RealSamples};
 use mandacaru_models::spin::SpinRep;
+use mandacaru_periodic::pairing::{Conjugation, Pairing};
 use mandacaru_periodic::setup::PeriodicSetup;
 use mandacaru_periodic::wannier::downfold::SupercellEngine;
 use mandacaru_periodic::{solver::bare_hamiltonian, Crystal, KPoint};
@@ -138,6 +147,9 @@ pub struct PawSupercell {
     pub cells: Vec<[usize; 3]>,
     /// The mesh points, fractional, in the order of `cells` (`j_i / n_i`).
     pub kpoints: Vec<[f64; 3]>,
+    /// Which mesh points the crystal's blocks were built at and which are the conjugates of a
+    /// partner's ([`Pairing::reason`] says why a mesh that could be paired was built whole).
+    pub pairing: Pairing,
     /// Basis functions and projectors of the primitive cell.
     pub m: usize,
     pub p: usize,
@@ -175,9 +187,7 @@ impl PawSupercell {
     /// blocks are formed at the Gamma-centered mesh). A spin-orbit setup also folds the crystal's
     /// spin-orbit term ([`Self::spin_orbit`]). Refused: a zero mesh size.
     pub fn new(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<Self> {
-        if mesh.contains(&0) {
-            return Err(invalid("every mesh size must be a positive integer"));
-        }
+        let pairing = mesh_pairing(ctx, setup, mesh)?;
         let (cells, kpoints) = mesh_points(&mesh)?;
         let count = cells.len();
         if setup.hubbard.is_some() {
@@ -191,28 +201,52 @@ impl PawSupercell {
             ));
         }
         let crystal = setup.build(ctx)?;
-        let mut points = setup.matrices_at(ctx, &kpoints, &vec![1. / count as f64; count])?;
-        let (m, p) = match points.first() {
-            Some(point) => (point.overlap.nrows(), point.projections.ncols()),
-            None => return Err(invalid("the mesh has no point")),
-        };
         // The crystal's basis carries complex harmonics; the supercell's functions are real.
         let description = setup.description.as_ref().ok_or_else(|| {
             invalid("the PAW-LCAO supercell needs the description of the crystal's basis")
         })?;
+        let computed = pairing.computed();
+        let at: Vec<[f64; 3]> = computed.iter().map(|&index| kpoints[index]).collect();
+        let weights = vec![1. / count as f64; at.len()];
+        let built = setup.matrices_at(ctx, &at, &weights)?;
+        let (m, p) = match built.first() {
+            Some(point) => (point.overlap.nrows(), point.projections.ncols()),
+            None => return Err(invalid("the mesh has no point")),
+        };
         let harmonics = real_harmonics(description, m)?;
         // The bare operator of the crystal's rows, with the one-center Hartree-Fock operator in
         // place of the reference atom's screening (and the frozen cores' exchange with the
-        // valence), then every block in the real rows.
+        // valence), formed at the computed points; every other point's is the conjugate of its
+        // partner's. Then every block in the real rows.
         let onsite = hartree_fock_onsite(&crystal)?;
+        let mut operators = Vec::with_capacity(built.len());
+        for point in built {
+            let h = bare_hamiltonian(&crystal, &point)?
+                + &point.projections * &onsite * point.projections.adjoint();
+            operators.push((point, h));
+        }
+        let conjugation = Conjugation::of(description)?;
+        let cartesian = setup.cartesian_kpoints(&kpoints)?;
+        let listed = pairing.expand(operators, |(source, h), index| {
+            Ok((
+                conjugation.point(
+                    ctx,
+                    source,
+                    kpoints[index],
+                    cartesian[index],
+                    1. / count as f64,
+                )?,
+                conjugation.operator(h)?,
+            ))
+        })?;
+        let (mut points, crystal_rows): (Vec<KPoint>, Vec<DMatrix<C64>>) =
+            listed.into_iter().unzip();
         let mut bare = Vec::with_capacity(count);
         // A spin-orbit crystal: `bare_hamiltonian` is the scalar operator (the same on both spins);
         // its spin-orbit term, `2m x 2m` in the crystal's rows, is carried apart as four blocks in
         // the real rows.
         let mut spin_blocks: Vec<[DMatrix<C64>; 4]> = Vec::new();
-        for point in &mut points {
-            let h = bare_hamiltonian(&crystal, point)?
-                + &point.projections * &onsite * point.projections.adjoint();
+        for (point, h) in points.iter_mut().zip(crystal_rows) {
             bare.push(harmonics.adjoint() * h * &harmonics);
             point.overlap = harmonics.adjoint() * &point.overlap * &harmonics;
             point.fixed = harmonics.adjoint() * &point.fixed * &harmonics;
@@ -314,6 +348,7 @@ impl PawSupercell {
             mesh,
             cells,
             kpoints,
+            pairing,
             m,
             p,
             overlap,
@@ -1208,6 +1243,10 @@ fn check_frame(crystal: &Crystal, cells: usize, frame: &DMatrix<f64>) -> Result<
 type MeshCrystal = (Crystal, Vec<[usize; 3]>, Vec<[f64; 3]>, DMatrix<C64>);
 
 /// mesh's order, no symmetry), the cells and points of the mesh, and the real harmonics `U`.
+///
+/// The crystal is built at the points the pairing computes ([`mesh_pairing`]) with the weights of
+/// their pairs, then lists every mesh point, each partner the conjugate of its source, with the
+/// weight `1 / N` of a mesh point.
 fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<MeshCrystal> {
     if mesh.contains(&0) {
         return Err(invalid("every mesh size must be a positive integer"));
@@ -1217,11 +1256,34 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
             "the PAW-LCAO supercell is built in float64 only: use precision='float64'",
         ));
     }
+    let pairing = mesh_pairing(ctx, setup, mesh)?;
     let (cells, kpoints) = mesh_points(&mesh)?;
     let count = cells.len();
-    let crystal = setup
-        .with_kpoints(ctx, &kpoints, &vec![1. / count as f64; count])?
+    let at: Vec<[f64; 3]> = pairing
+        .computed()
+        .into_iter()
+        .map(|index| kpoints[index])
+        .collect();
+    let mut crystal = setup
+        .with_kpoints(ctx, &at, &pairing.weights())?
         .build(ctx)?;
+    let conjugation = Conjugation::of(crystal.description.as_ref().ok_or_else(|| {
+        invalid("the PAW-LCAO supercell needs the description of the crystal's basis")
+    })?)?;
+    let cartesian = setup.cartesian_kpoints(&kpoints)?;
+    let mut built = std::mem::take(&mut crystal.points);
+    for point in &mut built {
+        point.weight = 1. / count as f64;
+    }
+    crystal.points = pairing.expand(built, |source, index| {
+        conjugation.point(
+            ctx,
+            source,
+            kpoints[index],
+            cartesian[index],
+            1. / count as f64,
+        )
+    })?;
     let placed = crystal.points.len() == count
         && crystal
             .points
@@ -1238,6 +1300,16 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
     })?;
     let harmonics = real_harmonics(description, crystal.m)?;
     Ok((crystal, cells, kpoints, harmonics))
+}
+
+/// The points of the supercell's mesh the crystal's blocks are built at and the points that are
+/// the conjugates of a partner's ([`Pairing::for_setup`]).
+fn mesh_pairing(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<Pairing> {
+    if mesh.contains(&0) {
+        return Err(invalid("every mesh size must be a positive integer"));
+    }
+    let (_, kpoints) = mesh_points(&mesh)?;
+    Pairing::for_setup(ctx, setup, mesh, &kpoints)
 }
 
 /// The pivoted Cholesky tolerance (Hartree, the largest unused pair integral) of a PAW-LCAO

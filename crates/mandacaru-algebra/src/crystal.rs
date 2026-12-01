@@ -36,8 +36,11 @@ impl CrystalMomentum {
         sum
     }
 
-    /// Return `true` iff exciting `annihilate -> create` conserves total crystal momentum modulo `mesh`.
-    pub fn conserves_modes(&self, annihilate: &[usize], create: &[usize]) -> bool {
+    /// The crystal momentum `sum(create) - sum(annihilate)` that exciting `annihilate -> create`
+    /// gives the state, each axis reduced into `0..mesh`. The one place the momentum rule is
+    /// written: [`Self::conserves_modes`] (the pools) and [`crate::MomentumBlocks`] (the
+    /// two-body tensor of Bloch orbitals) both read it.
+    pub fn net_modes(&self, annihilate: &[usize], create: &[usize]) -> [i64; 3] {
         let m = self.orbital_k.len();
         let mut delta = [0i64; 3];
         for &q in create {
@@ -52,10 +55,12 @@ impl CrystalMomentum {
                 *d -= v;
             }
         }
-        delta
-            .iter()
-            .zip(&self.mesh)
-            .all(|(&d, &m)| d.rem_euclid(m as i64) == 0)
+        std::array::from_fn(|axis| delta[axis].rem_euclid(self.mesh[axis] as i64))
+    }
+
+    /// Return `true` iff exciting `annihilate -> create` conserves total crystal momentum modulo `mesh`.
+    pub fn conserves_modes(&self, annihilate: &[usize], create: &[usize]) -> bool {
+        self.net_modes(annihilate, create) == [0; 3]
     }
 }
 

@@ -154,6 +154,7 @@ pub fn cells_with_basis(
         spinor,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: Some(std::f64::consts::PI / spacing),
         sigma: Some(1.4 * spacing),
         dataset_files: Some(files),

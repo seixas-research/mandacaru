@@ -621,7 +621,7 @@ fn an_element_with_several_atoms_is_written_once() {
 
 #[test]
 fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
-    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[], None);
+    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[], None, None);
     assert_eq!(
         fields,
         [("method", "energy"), ("frozen_orbitals", "1")].map(|(k, v)| (k.into(), v.into()))
@@ -648,19 +648,35 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         4,
         &[],
         Some("2 x A1 (subgroup C2v: E, C2, sigma_xz, sigma_yz)"),
+        Some("not used (the active orbitals carry one irrep, so every element is allowed)"),
     );
     assert_eq!(
         value(&fields, "orbital_irreps"),
         "2 x A1 (subgroup C2v: E, C2, sigma_xz, sigma_yz)"
     );
-    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()], None);
+    // What the build did about storing the two-body tensor per irrep is one key beside it, with the
+    // reason when the tensor was not blocked.
+    assert_eq!(
+        value(&fields, "two_body_blocks"),
+        "not used (the active orbitals carry one irrep, so every element is allowed)"
+    );
+    assert!(keys(&fields).ends_with(&["orbital_irreps", "two_body_blocks"]));
+    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()], None, None);
     assert_eq!(
         value(&fields, "warning"),
         "the active space splits 1 exactly degenerate orbital group (p group); orbitals inside a \
          group are the eigensolver's choice here, so this energy depends on it and forces are \
          refused; keep each group whole"
     );
-    let (fields, _) = active_space("energy", &[], &[0], 3, &["a".into(), "b".into()], None);
+    let (fields, _) = active_space(
+        "energy",
+        &[],
+        &[0],
+        3,
+        &["a".into(), "b".into()],
+        None,
+        None,
+    );
     assert!(value(&fields, "warning")
         .starts_with("the active space splits 2 exactly degenerate orbital groups (a; b); "));
 }
@@ -1005,6 +1021,7 @@ fn setup(growth: Growth) -> OptimizerSetup {
         device: Some("AER_simulator".into()),
         provider: None,
         shots: 0,
+        symmetry_verification: None,
     }
 }
 
@@ -1128,6 +1145,7 @@ fn symmetry_flags_decide_magnetic_spin_orbit_and_time_reversal() {
         unrestricted: false,
         spin_orbit: false,
         kmesh: None,
+        flipped_operations: 0,
     };
     let closed = symmetry_flags(&base);
     assert_eq!(
@@ -1176,7 +1194,10 @@ fn the_kmesh_line_reports_what_the_setup_did() {
     let positions = [[0.; 3], [0.25 * a, 0.25 * a, 0.25 * a]];
     let ctx = mandacaru_math::Context::new(Some(1), 64 << 20).unwrap();
     let moments = [[0., 0., 1.], [0., 0., -1.]];
-    let with = |kmesh: Option<KMeshReport>, spin_orbit: bool, moments: Option<&[[f64; 3]]>| {
+    let fields_with = |kmesh: Option<KMeshReport>,
+                       spin_orbit: bool,
+                       moments: Option<&[[f64; 3]]>,
+                       flipped_operations: usize| {
         let input = SymmetryLogInput {
             lattice_rows,
             positions_bohr: &positions,
@@ -1191,8 +1212,16 @@ fn the_kmesh_line_reports_what_the_setup_did() {
             unrestricted: false,
             spin_orbit,
             kmesh,
+            flipped_operations,
         };
-        value(&symmetry_fields(&ctx, &input).unwrap(), "kmesh_symmetry").to_string()
+        symmetry_fields(&ctx, &input).unwrap()
+    };
+    let with = |kmesh: Option<KMeshReport>, spin_orbit: bool, moments: Option<&[[f64; 3]]>| {
+        value(
+            &fields_with(kmesh, spin_orbit, moments, 0),
+            "kmesh_symmetry",
+        )
+        .to_string()
     };
     let line = |kmesh: Option<KMeshReport>| with(kmesh, false, None);
     let report_with = |listed, mesh, time_reversal_listed, kept_operations, time_reversal| {
@@ -1202,6 +1231,7 @@ fn the_kmesh_line_reports_what_the_setup_did() {
             time_reversal_listed,
             kept_operations,
             time_reversal,
+            spin_flip_declined: None,
         })
     };
     let report = |listed, mesh, time_reversal_listed, kept_operations| {
@@ -1279,6 +1309,74 @@ fn the_kmesh_line_reports_what_the_setup_did() {
         line(report(20, Some([4, 4, 4]), Some(32), None)),
         "unexplained reduction (no operation kept; the list is neither the whole mesh nor what \
          time reversal alone leaves)"
+    );
+    // The operations that exchange the two spin channels of a collinear magnet: said when the
+    // crystal averages with them (its own count), and when the setup declined them, with the
+    // reason.
+    let with_flips = |declined: Option<&'static str>, flipped: usize| {
+        let mut kmesh = report_with(8, Some([4, 4, 4]), Some(32), Some(96), true).unwrap();
+        kmesh.spin_flip_declined = declined;
+        value(
+            &fields_with(Some(kmesh), false, Some(&moments), flipped),
+            "kmesh_symmetry",
+        )
+        .to_string()
+    };
+    assert_eq!(
+        with_flips(None, 48),
+        "reduced by crystal symmetry (96 kept operations; time reversal alone would list 32 \
+         points); 48 of the kept operations exchange the spin channels"
+    );
+    assert_eq!(
+        with_flips(None, 0),
+        "reduced by crystal symmetry (96 kept operations; time reversal alone would list 32 \
+         points)"
+    );
+    assert_eq!(
+        with_flips(Some("the occupations are not exchanged"), 0),
+        "reduced by crystal symmetry (96 kept operations; time reversal alone would list 32 \
+         points); the operations that exchange the spin channels are not used (the occupations \
+         are not exchanged)"
+    );
+    // A crystal loaded from a snapshot has no setup record, but it averages with the same
+    // operations, and the block names that group: the exchanging operations are in the count of
+    // the magnetic group, and the line says so.
+    let loaded = fields_with(None, false, Some(&moments), 48);
+    assert_eq!(
+        value(&loaded, "kmesh_symmetry"),
+        "not recorded (the crystal carries no setup); 48 of the kept operations exchange the \
+         spin channels"
+    );
+    let operations = |fields: &Fields| value(fields, "magnetic_operations").to_string();
+    assert!(
+        operations(&loaded).contains("exchanging the spin channels"),
+        "{}",
+        operations(&loaded)
+    );
+    let moment_preserving = fields_with(None, false, Some(&moments), 0);
+    assert!(
+        !operations(&moment_preserving).contains("exchanging"),
+        "{}",
+        operations(&moment_preserving)
+    );
+    // One owner of the count: a crystal that averages with fewer exchanging operations than the
+    // detection holds (the real-space grid dropped some) prints its own number in every line.
+    let fewer = fields_with(None, false, Some(&moments), 3);
+    assert!(
+        value(&fewer, "kmesh_symmetry").contains("; 3 of the kept operations exchange"),
+        "{}",
+        value(&fewer, "kmesh_symmetry")
+    );
+    assert!(
+        operations(&fewer).contains("(3 exchanging the spin channels)"),
+        "{}",
+        operations(&fewer)
+    );
+    assert!(
+        value(&fewer, "magnetic_symmetry_discussion")
+            .contains("3 of them only after the exchange of the two spin channels"),
+        "{}",
+        value(&fewer, "magnetic_symmetry_discussion")
     );
 }
 

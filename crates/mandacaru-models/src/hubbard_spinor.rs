@@ -611,7 +611,7 @@ fn evaluate_liechtenstein_core(
     })
 }
 
-/// Smallest and largest eigenvalue of the Hermitian `n` (the report SO-4 gates on).
+/// Smallest and largest eigenvalue of the Hermitian `n`.
 pub fn eigenvalue_range(ctx: &Context, n: &Occupation) -> Result<(f64, f64)> {
     let d = n.layout.size();
     let _work = ctx.reserve(product(&[2 * d, 2 * d, size_of::<f64>(), 4])?)?;

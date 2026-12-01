@@ -21,9 +21,20 @@
 //!   elimination order, and a circuit given `[g_1, ..., g_K]` applies `g_1` first, so it realizes
 //!   `exp(g_K) ... exp(g_1)`. Reversing the list once more is silently wrong (0.15 Ha low on LiH);
 //!   `tests/factorized_measurement.rs` pins the single-particle matrix the circuit induces.
+//!
+//! Two sources give the plan its leaves. A model that holds the dense two-body tensor is factorized
+//! here ([`FactorizedMeasurement::from_integrals`], [`FactorizedMeasurement::from_spinor`]): the
+//! plan has its own leaf cutoff. A model that already holds a double factorization is not
+//! factorized again: its plan reads the model's own leaves, in the parts the model's operator
+//! pairs ([`FactorizedMeasurement::from_pairings`], [`FactorizedMeasurement::from_spinor_pairings`]),
+//! so the measured operator and the classical one are the same operator by construction, the
+//! truncation is the model's (the plan applies no cutoff of its own) and, over Bloch orbitals, the
+//! parts are the momentum-conserving ones. Each part is a Hermitian one-body matrix `P`, measured
+//! as `(sum_k c_k n_k)^2` after the orbital rotation that diagonalizes `P`.
 use super::factorization::{spatial_double_factorization, DoubleFactorizationData};
 use super::{Operator, C64};
 use mandacaru_math::{product, Context, Error, Result};
+use nalgebra::DMatrix;
 
 /// Leaves whose weight is below this fraction of the largest are dropped.
 pub const LEAF_TOLERANCE: f64 = 1e-8;
@@ -302,12 +313,113 @@ pub struct FactorizedBasis {
     pub observable: Operator,
 }
 
+/// The basis of the real Givens network of `orbitals` (`n x n`, orthogonal, one eigenvector per
+/// column) with the diagonal observable `weight * (sum_k coefficients_k n_k)`, or its square.
+fn real_basis(
+    ctx: &Context,
+    orbitals: &DMatrix<f64>,
+    coefficients: &[f64],
+    weight: f64,
+    square: bool,
+) -> Result<FactorizedBasis> {
+    let n = orbitals.nrows();
+    let row_major: Vec<f64> = (0..n)
+        .flat_map(|r| (0..n).map(move |c| (r, c)))
+        .map(|(r, c)| orbitals[(r, c)])
+        .collect();
+    let terms: Vec<_> = diagonal_observable(coefficients, weight, square)
+        .into_iter()
+        .map(|(label, c)| (label, C64::new(c, 0.)))
+        .collect();
+    Ok(FactorizedBasis {
+        rotation: basis_rotation(&row_major, n)?,
+        observable: Operator::new(ctx, n, &terms)?,
+    })
+}
+
+/// The basis of a real symmetric `m x m` one-body matrix of a spin-free model, over `2m` modes:
+/// the eigenvectors of `matrix` rotate each spin block alike and every eigenvalue is the
+/// coefficient of both its modes. The eigensolver checks its own residual
+/// ([`mandacaru_math::linalg::checked_symmetric`]); no coefficient is cut.
+fn spin_free_basis(
+    ctx: &Context,
+    matrix: &DMatrix<f64>,
+    weight: f64,
+    square: bool,
+) -> Result<FactorizedBasis> {
+    let m = matrix.nrows();
+    let (values, vectors) = mandacaru_math::linalg::checked_symmetric(matrix.clone())?;
+    let orbitals = DMatrix::from_fn(2 * m, 2 * m, |r, c| {
+        if (r < m) == (c < m) {
+            vectors[(r % m, c % m)]
+        } else {
+            0.
+        }
+    });
+    let coefficients: Vec<f64> = values.iter().chain(values.iter()).copied().collect();
+    real_basis(ctx, &orbitals, &coefficients, weight, square)
+}
+
+/// The basis of a Hermitian `n x n` one-body matrix over `n` modes: the complex Givens network of
+/// its eigenvectors, and the diagonal observable of its eigenvalues, those at or below `tolerance`
+/// in magnitude taken as zero.
+fn complex_basis(
+    ctx: &Context,
+    matrix: DMatrix<C64>,
+    weight: f64,
+    square: bool,
+    tolerance: f64,
+) -> Result<FactorizedBasis> {
+    let n = matrix.nrows();
+    let (coefficients, orbitals) = mandacaru_math::linalg::eigen(matrix)?;
+    let coefficients: Vec<f64> = coefficients
+        .iter()
+        .map(|&c| if c.abs() > tolerance { c } else { 0. })
+        .collect();
+    let row_major: Vec<C64> = (0..n)
+        .flat_map(|r| (0..n).map(move |c| (r, c)))
+        .map(|(r, c)| orbitals[(r, c)])
+        .collect();
+    let terms: Vec<_> = diagonal_observable(&coefficients, weight, square)
+        .into_iter()
+        .map(|(label, c)| (label, C64::new(c, 0.)))
+        .collect();
+    Ok(FactorizedBasis {
+        rotation: complex_basis_rotation(&row_major, n)?,
+        observable: Operator::new(ctx, n, &terms)?,
+    })
+}
+
+/// The real symmetric `m x m` matrix whose element `(r, c)` is `at(r, c)`, refused by name when an
+/// element has an imaginary part above `1e-10 * scale` or the matrix is not symmetric: the
+/// spin-free plan rotates real orbitals only (`what` names the matrix).
+fn real_part(
+    m: usize,
+    scale: f64,
+    what: &str,
+    at: impl Fn(usize, usize) -> C64,
+) -> Result<DMatrix<f64>> {
+    if (0..m).any(|r| (0..m).any(|c| at(r, c).im.abs() > 1e-10 * scale)) {
+        return Err(invalid(format!(
+            "the factorized measurement of a spin-free model needs real integrals, and {what} has \
+             an imaginary part (complex Bloch orbitals): use the spinor model"
+        )));
+    }
+    let matrix = DMatrix::from_fn(m, m, |r, c| at(r, c).re);
+    if (&matrix - matrix.transpose()).amax() > 1e-9 * scale {
+        return Err(invalid(format!("{what} is not symmetric")));
+    }
+    Ok(matrix)
+}
+
 /// The factorized measurement plan of a molecular Hamiltonian: a constant and `L + 1` bases, the
 /// one-body term first and then one per leaf. `<H> = constant + sum_b <observable_b>_b`.
 pub struct FactorizedMeasurement {
     pub constant: f64,
     pub bases: Vec<FactorizedBasis>,
-    /// Frobenius norm of the two-body tensor the leaf cutoff discarded.
+    /// Frobenius norm of the two-body tensor the plan's own leaf cutoff discarded. Zero for a plan
+    /// read from the leaves of a double-factorized model: it cuts nothing, and the model's
+    /// truncation is that model's (`DoubleFactorized::error_bound`).
     pub truncation_error: f64,
 }
 
@@ -385,8 +497,7 @@ impl FactorizedMeasurement {
         g: &[C64],
         constant: f64,
     ) -> Result<Self> {
-        use mandacaru_math::linalg::{eigen, real_eigen};
-        use nalgebra::DMatrix;
+        use mandacaru_math::linalg::real_eigen;
         if h.len() != n * n || g.len() != product(&[n, n, n, n])? || n == 0 {
             return Err(invalid("the spinor integrals have the wrong size"));
         }
@@ -457,37 +568,22 @@ impl FactorizedMeasurement {
             leaves.push((weight, leaf));
         }
         let effective = (&effective + effective.adjoint()) * C64::new(0.5, 0.);
-        let row_major = |matrix: &DMatrix<C64>| {
-            (0..n)
-                .flat_map(|r| (0..n).map(move |c| (r, c)))
-                .map(|(r, c)| matrix[(r, c)])
-                .collect::<Vec<_>>()
-        };
-        let basis = |matrix: DMatrix<C64>, weight: f64, square: bool| -> Result<FactorizedBasis> {
-            let (coefficients, orbitals) = eigen(matrix)?;
-            let coefficients: Vec<f64> = coefficients
-                .iter()
-                .map(|&c| {
-                    if c.abs() > COEFFICIENT_TOLERANCE {
-                        c
-                    } else {
-                        0.
-                    }
-                })
-                .collect();
-            let terms: Vec<_> = diagonal_observable(&coefficients, weight, square)
-                .into_iter()
-                .map(|(label, c)| (label, C64::new(c, 0.)))
-                .collect();
-            Ok(FactorizedBasis {
-                rotation: complex_basis_rotation(&row_major(&orbitals), n)?,
-                observable: Operator::new(ctx, n, &terms)?,
-            })
-        };
         let mut bases = Vec::with_capacity(leaves.len() + 1);
-        bases.push(basis(effective, 1., false)?);
+        bases.push(complex_basis(
+            ctx,
+            effective,
+            1.,
+            false,
+            COEFFICIENT_TOLERANCE,
+        )?);
         for (weight, leaf) in leaves {
-            bases.push(basis(leaf, 0.5 * weight, true)?);
+            bases.push(complex_basis(
+                ctx,
+                leaf,
+                0.5 * weight,
+                true,
+                COEFFICIENT_TOLERANCE,
+            )?);
         }
         Ok(Self {
             constant,
@@ -496,41 +592,124 @@ impl FactorizedMeasurement {
         })
     }
 
+    /// The plan of a spin-free model that holds its own double factorization, from the parts its
+    /// operator pairs (`DoubleFactorized::pairings`, as `(sign, matrix)`): the `m x m` one-body
+    /// matrix `h` (the model's, complex storage), the parts `P` (Hermitian, over the `m` spatial
+    /// orbitals) and the scalar `constant`. The model's Hamiltonian is
+    /// `constant + sum_pr h_pr E_pr + (1/2) sum_P s_P (O_P^2 - Q_P)` with `O_P = sum_sigma sum_pr
+    /// P_pr a^+_{p sigma} a_{r sigma}` and `Q_P` the one-body operator of `P^2`; the plan measures
+    /// `O_P^2` as `(sum_k lambda_k (n_{k up} + n_{k down}))^2` in the eigenorbitals of `P`, and
+    /// folds `-(1/2) sum_P s_P P^2` into the one-body basis, so `<H>` is the model's energy exactly,
+    /// whatever its truncation (the plan cuts nothing: [`Self::truncation_error`] is zero).
+    ///
+    /// The rotations are the real Givens networks of `P`'s eigenvectors, block diagonal in spin:
+    /// a part or a one-body matrix with an imaginary element (complex Bloch orbitals) is refused by
+    /// name, and the spinor route ([`Self::from_spinor_pairings`]) takes it.
+    pub fn from_pairings(
+        ctx: &Context,
+        m: usize,
+        h: &[C64],
+        pairings: impl IntoIterator<Item = (f64, DMatrix<C64>)>,
+        constant: f64,
+    ) -> Result<Self> {
+        if m == 0 || h.len() != m * m {
+            return Err(invalid("the integrals have the wrong size"));
+        }
+        let scale = h.iter().fold(1., |a: f64, v| a.max(v.norm()));
+        let _memory = ctx.reserve(product(&[m, m, 8 * 16])?)?;
+        let mut effective = real_part(m, scale, "the one-body matrix", |r, c| h[r * m + c])?;
+        let mut bases = Vec::new();
+        for (sign, part) in pairings {
+            if part.shape() != (m, m) {
+                return Err(invalid("a pairing does not match the model's orbitals"));
+            }
+            let part = real_part(m, scale, "a pairing of the leaves", |r, c| part[(r, c)])?;
+            effective -= &part * &part * (0.5 * sign);
+            let basis = spin_free_basis(ctx, &part, 0.5 * sign, true)?;
+            // A part whose square has no coefficient above the observable's floor measures
+            // nothing: its one-body piece is folded above all the same.
+            if !basis.observable.terms.is_empty() {
+                bases.push(basis);
+            }
+        }
+        let symmetric = (&effective + effective.transpose()) * 0.5;
+        bases.insert(0, spin_free_basis(ctx, &symmetric, 1., false)?);
+        Ok(Self {
+            constant,
+            bases,
+            truncation_error: 0.,
+        })
+    }
+
+    /// The plan of a spinor model that holds its own double factorization, from the parts its
+    /// operator pairs (`SpinorFactorized::pairings`, as `(sign, matrix)`), over its `n` spinor
+    /// modes (qubit `j` is mode `j`): the Hermitian one-body matrix `h` (`n x n`), the Hermitian
+    /// parts `P` and the constant. As [`Self::from_pairings`] with no spin sum, `O_P = sum_pr P_pr
+    /// a^+_p a_r`, and the complex Givens network of each part's eigenvectors
+    /// ([`complex_basis_rotation`]): the combinations `(L^Q + L^-Q) / sqrt 2` and `i (L^Q - L^-Q) /
+    /// sqrt 2` a momentum split gives are complex Hermitian, which that network takes. The plan
+    /// applies no cutoff of its own.
+    pub fn from_spinor_pairings(
+        ctx: &Context,
+        n: usize,
+        h: &[C64],
+        pairings: impl IntoIterator<Item = (f64, DMatrix<C64>)>,
+        constant: f64,
+    ) -> Result<Self> {
+        if n == 0 || h.len() != n * n {
+            return Err(invalid("the spinor integrals have the wrong size"));
+        }
+        let scale = h.iter().fold(1., |a: f64, v| a.max(v.norm()));
+        let _memory = ctx.reserve(product(&[n, n, 16 * 16])?)?;
+        let mut effective = DMatrix::from_row_slice(n, n, h);
+        if (&effective - effective.adjoint())
+            .iter()
+            .any(|v| v.norm() > 1e-9 * scale)
+        {
+            return Err(invalid("the spinor one-body matrix is not Hermitian"));
+        }
+        let mut bases = Vec::new();
+        for (sign, part) in pairings {
+            if part.shape() != (n, n)
+                || (&part - part.adjoint())
+                    .iter()
+                    .any(|v| v.norm() > 1e-9 * scale)
+            {
+                return Err(invalid(
+                    "a pairing of the leaves is not a Hermitian matrix over the model's spinors",
+                ));
+            }
+            effective -= &part * &part * C64::new(0.5 * sign, 0.);
+            let basis = complex_basis(ctx, part, 0.5 * sign, true, 0.)?;
+            if !basis.observable.terms.is_empty() {
+                bases.push(basis);
+            }
+        }
+        let hermitian = (&effective + effective.adjoint()) * C64::new(0.5, 0.);
+        bases.insert(0, complex_basis(ctx, hermitian, 1., false, 0.)?);
+        Ok(Self {
+            constant,
+            bases,
+            truncation_error: 0.,
+        })
+    }
+
     /// The plan of an existing factorization (see [`Self::from_integrals`] for the conventions).
     pub fn from_factorization(
         ctx: &Context,
         factorization: &DoubleFactorizationData,
     ) -> Result<Self> {
-        let n = factorization.n_modes;
-        let row_major = |matrix: &nalgebra::DMatrix<f64>| {
-            (0..n)
-                .flat_map(|r| (0..n).map(move |c| (r, c)))
-                .map(|(r, c)| matrix[(r, c)])
-                .collect::<Vec<_>>()
-        };
-        let basis = |orbitals: &nalgebra::DMatrix<f64>,
-                     coefficients: &[f64],
-                     weight: f64,
-                     square: bool|
-         -> Result<FactorizedBasis> {
-            let terms: Vec<_> = diagonal_observable(coefficients, weight, square)
-                .into_iter()
-                .map(|(label, c)| (label, C64::new(c, 0.)))
-                .collect();
-            Ok(FactorizedBasis {
-                rotation: basis_rotation(&row_major(orbitals), n)?,
-                observable: Operator::new(ctx, n, &terms)?,
-            })
-        };
         let mut bases = Vec::with_capacity(factorization.leaves.len() + 1);
-        bases.push(basis(
+        bases.push(real_basis(
+            ctx,
             &factorization.one_body_orbitals,
             factorization.one_body_energies.as_slice(),
             1.,
             false,
         )?);
         for leaf in &factorization.leaves {
-            bases.push(basis(
+            bases.push(real_basis(
+                ctx,
                 &leaf.orbitals,
                 leaf.coefficients.as_slice(),
                 0.5 * leaf.weight,
@@ -541,6 +720,24 @@ impl FactorizedMeasurement {
             constant: factorization.constant,
             bases,
             truncation_error: factorization.truncation_error,
+        })
+    }
+
+    /// An independent copy of the plan in `ctx`: the rotations are cloned and the observables
+    /// copied (and charged to `ctx`). A derived problem that measures the same Hamiltonian
+    /// carries its plan this way.
+    pub fn copy_into(&self, ctx: &Context) -> Result<Self> {
+        let mut bases = Vec::with_capacity(self.bases.len());
+        for basis in &self.bases {
+            bases.push(FactorizedBasis {
+                rotation: basis.rotation.clone(),
+                observable: basis.observable.copy_into(ctx)?,
+            });
+        }
+        Ok(Self {
+            constant: self.constant,
+            bases,
+            truncation_error: self.truncation_error,
         })
     }
 

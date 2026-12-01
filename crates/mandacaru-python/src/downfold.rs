@@ -3,7 +3,7 @@
 use super::{array, error, Array};
 use mandacaru_math::C64;
 use mandacaru_periodic::{wannier::downfold::problem::Matrix, wannier::downfold::Downfolded};
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyDict};
 
 #[pyclass(name = "Downfolded", module = "mandacaru._native", frozen)]
 pub struct PyDownfolded {
@@ -62,6 +62,22 @@ impl PyDownfolded {
     #[getter]
     fn screening(&self) -> Option<String> {
         self.screening.clone()
+    }
+    /// What the screening computed of its mesh vectors: `mesh`, `paired` (what time reversal
+    /// alone leaves), `computed`, `operations` (of the space group, 0: none used) and `declined`
+    /// (why the space group was not used, `None` when it was); `None` without a screening.
+    #[getter]
+    fn q_reduction<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(reduction) = &self.inner.q_reduction else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("mesh", reduction.mesh)?;
+        out.set_item("paired", reduction.paired)?;
+        out.set_item("computed", reduction.computed)?;
+        out.set_item("operations", reduction.operations)?;
+        out.set_item("declined", reduction.declined.clone())?;
+        Ok(Some(out))
     }
     #[getter]
     fn coulomb(&self) -> String {

@@ -17,7 +17,7 @@ use mandacaru_quantum::{
 };
 use std::cell::Cell;
 
-fn rotate(
+pub(crate) fn rotate(
     ctx: &Context,
     basis: &Basis,
     n: usize,
@@ -35,7 +35,13 @@ fn rotate(
 }
 
 /// The state each request prepares, on the full register.
-fn prepared(ctx: &Context, basis: &Basis, n: usize, reference: u64, request: &Request) -> Vec<C64> {
+pub(crate) fn prepared(
+    ctx: &Context,
+    basis: &Basis,
+    n: usize,
+    reference: u64,
+    request: &Request,
+) -> Vec<C64> {
     let mut state = vec![C64::default(); basis.len()];
     state[basis.index(reference).unwrap()] = C64::new(1., 0.);
     for (label, angle) in request.labels.iter().zip(&request.angles) {
@@ -46,7 +52,7 @@ fn prepared(ctx: &Context, basis: &Basis, n: usize, reference: u64, request: &Re
 
 /// The qubit-Hamiltonian document of H2 (0.74 Angstrom, HAO, jordan_wigner), built from its
 /// integrals.
-fn h2_document(ctx: &Context) -> Document {
+pub(crate) fn h2_document(ctx: &Context) -> Document {
     let geometry = Geometry::new(
         vec![1, 1],
         vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
@@ -243,6 +249,7 @@ fn a_basis_past_the_product_limit_leaves_the_energy_without_an_error() {
         .iter()
         .map(|(labels, _, _)| vec![0.5; labels.len()])
         .collect();
-    let (energy, error) = plan.energy(&positions, &values, 1000).unwrap();
+    let shots = vec![1000.; positions.len()];
+    let (energy, error) = plan.energy(&positions, &values, &shots).unwrap();
     assert!(energy.is_finite() && error.is_none());
 }

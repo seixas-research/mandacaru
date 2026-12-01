@@ -8,6 +8,7 @@
 //! and says so.
 use crate::alloc_harness::{self, ScopedGate};
 
+use mandacaru_algebra::IrrepBlocks;
 use mandacaru_math::{Context, C64};
 use mandacaru_molecular::{integrals::Eri, transform, two_body::TwoBody};
 use nalgebra::DMatrix;
@@ -86,5 +87,63 @@ fn the_packed_active_tensor_allocates_inside_its_reservation() {
     assert_eq!(alloc_harness::global_live() - live, dense_bytes);
     drop(view);
     assert_eq!(ctx.memory_used(), before);
+    assert_eq!(alloc_harness::global_live(), live);
+}
+
+#[test]
+fn the_blocked_active_tensor_allocates_inside_its_reservation() {
+    let _gate = gate();
+    let (m, n, rank) = (6usize, 6usize, 8usize);
+    let pairs = m * (m + 1) / 2;
+    let mut rng = Rng(3);
+    let source = Context::new(Some(1), 16 << 20).unwrap();
+    let mut factors = source.allocate::<f64>(pairs * rank).unwrap();
+    factors
+        .as_mut_slice()
+        .iter_mut()
+        .for_each(|v| *v = rng.next());
+    let eri = Eri::Cholesky {
+        m,
+        rank,
+        factors,
+        residual: None,
+        pivots: source.allocate::<usize>(rank).unwrap(),
+    };
+    let c = DMatrix::from_fn(m, n, |_, _| C64::new(rng.next(), 0.));
+    // Three orbitals of one irrep, two of a second and one of a third: 85 of the 231 packed
+    // numbers are stored, and the index tables of the pair classes are reserved with them.
+    let rule = IrrepBlocks::new(vec![0, 0, 0, 1, 1, 2], 2).unwrap();
+    let ctx = Context::new(Some(1), 16 << 20).unwrap();
+    // The first print of the process allocates a few bytes that stay: do it before the baseline.
+    eprintln!("{n} orbitals: blocked build");
+    let live = alloc_harness::global_live();
+    let ((two, cut), peak) = alloc_harness::measured_global(|| {
+        transform::two_electron_blocked(&ctx, &eri, &c, &rule).unwrap()
+    });
+    let kept = alloc_harness::global_live() - live;
+    let packed_bytes = 8 * TwoBody::packed_len(n).unwrap();
+    let dense_bytes = 16 * n * n * n * n;
+    eprintln!(
+        "{n} orbitals: stored {} bytes ({} numbers of {}; dense {dense_bytes}, packed \
+         {packed_bytes}); reserved {}, reserved peak {}; allocated: kept {kept}, peak {peak}",
+        two.stored_bytes(),
+        cut.stored,
+        cut.packed,
+        ctx.memory_used(),
+        ctx.memory_peak()
+    );
+    assert!(two.is_blocked());
+    assert_eq!(cut.stored, 85);
+    // What stays alive is the reserved tensor, the index tables included, byte for byte, and it
+    // is smaller than the packed tensor it replaces.
+    assert_eq!(ctx.memory_used(), two.stored_bytes());
+    assert_eq!(kept, two.stored_bytes());
+    assert!(two.stored_bytes() < packed_bytes);
+    // The whole build, transients included, allocates no more than the transform reserved, and
+    // less than the dense tensor alone.
+    assert!(peak <= ctx.memory_peak(), "{peak} > {}", ctx.memory_peak());
+    assert!(peak < dense_bytes, "{peak} >= {dense_bytes}");
+    drop(two);
+    assert_eq!(ctx.memory_used(), 0);
     assert_eq!(alloc_harness::global_live(), live);
 }

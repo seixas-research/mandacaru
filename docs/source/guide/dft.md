@@ -292,9 +292,15 @@ they reduce it beyond time reversal. Otherwise a crystal without initial magneti
 its mesh halved by time reversal alone, with or without spin-orbit coupling: each listed point
 stands for itself and $-k$, whose states the exchange builds from those at $k$ (their complex
 conjugates, or the Kramers partners of a spinor). With `symmetry=False` the mesh of a crystal
-with initial magnetic moments is never halved by time reversal; with `symmetry=True` a collinear
+with initial magnetic moments is never halved by time reversal (`symmetry="time_reversal"` halves
+a collinear one anyway: it keeps no operation but pairs `k` with `-k`, which is exact for a scalar
+collinear Hamiltonian); with `symmetry=True` a collinear
 crystal's mesh is reduced by the operations that keep every atom's moment together with time
-reversal, and a spinor crystal's by its magnetic group (next sentence). A spinor crystal with initial magnetic moments (a
+reversal, and by the operations that map each atom onto one of the opposite moment with the up
+and down channels exchanged (an antiferromagnet keeps twice the operations where they list fewer
+points of the mesh; DFT+U, a meta-GGA, an rVV10 correlation and a hybrid keep the first set only
+and the run log says so), and a spinor crystal's by its
+magnetic group (next sentence). A spinor crystal with initial magnetic moments (a
 magnetic, non-time-reversal crystal) runs, with a semilocal functional or a hybrid, on the
 whole mesh or on the mesh reduced by its magnetic group: the space-group operations that keep
 every atom's moment and the anti-unitary ones (an operation times time reversal) that reverse
@@ -310,6 +316,42 @@ kernel's wave numbers to the semilocal terms). The forces and stress of a DFT+U 
 with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the
 whole mesh, its time-reversal half or a mesh the space group reduces ([DFT+U on a hybrid crystal](#dft-u-hybrid-crystals));
 a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` naming the cause.
+
+(dft-irrep-blocks)=
+**Diagonalization by irrep.** A crystal that kept symmetry operations (`symmetry=True`)
+diagonalizes its Bloch Hamiltonian, at every k-point whose little group is larger than the
+identity, one irrep of that little group at a time. The little group holds the operations that
+keep that point up to a reciprocal vector and keep every atom's moment, so the operations that
+exchange the two spin channels never enter a channel's blocks. A scalar crystal does this by
+default and there is no option; a spin-orbit crystal already did, with the irreps of its double
+group. Each block holds the states of one irrep, so the eigenproblem of size $n$ becomes several
+smaller ones, and the saving is the count of block sizes: $\sum_i n_i^3$ against $n^3$ (no wall
+time was measured, and the transformation into the blocks costs about $n^3$ again). Silicon with
+LDA on a $2\times2\times2$ Gamma mesh has 56, 32 and 80 of 512 at $\Gamma$, L and X; hcp neon has
+438 of 3072 summed over its six points; a spin-orbit silicon cell has 160 of 4096 at $\Gamma$ and
+a single block of 16 at X (nothing saved there). Against the whole diagonalization (both with the
+direct eigensolver) the free energy agrees to $9\times10^{-16}$ Ha for LDA and PBE silicon, to
+$1.8\times10^{-15}$ Ha for a distorted silicon cell (whose forces and stress are equal to the last
+bit), exactly for neon and to $3.5\times10^{-13}$ Ha for an antiferromagnetic hydrogen plaquette.
+
+A point is diagonalized whole when:
+
+- the crystal kept no operation (`symmetry=False`), or the little group of the point is the
+  identity, as at a general k-point;
+- the little group has more than 96 operations (a non-primitive cell lists its pure
+  translations among them);
+- the crystal is a hybrid (`xc="hse06"`), whose points are always solved whole;
+- the operations do not map the Bloch basis onto itself, or an irrep projector fails its checks
+  (both to $10^{-8}$);
+- the Hamiltonian at the point couples the blocks by more than $10^{-11}$ Ha at that solve, which
+  is checked every iteration: an operator that does not carry the group (DFT+U, a meta-GGA
+  potential) is caught by this check. LDA, PBE and the antiferromagnet with the exchange of the
+  spin channels were shown blocked; DFT+U, meta-GGA and rVV10 crystals are protected by the
+  check and were not shown blocked.
+
+The run log does not say which points were blocked or why one was not. A blocked point is
+diagonalized densely whatever `eigensolver` says ([the options reference](#options-reference)).
+Time reversal, which pairs irreps of $k$ and $-k$ and does not block, is not used here.
 
 The converged Bloch states of an insulating crystal also give its Berry phase, Berry curvature,
 Chern number, electric polarization and anomalous Hall conductivity, for every functional above,

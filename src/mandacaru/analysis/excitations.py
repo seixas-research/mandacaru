@@ -91,8 +91,15 @@ class Excitations:
         symmetric to the tolerance, a spinor reference.
     irrep_blocking : str
         One line: the subgroup, how many transitions each irrep holds, and
-        whether the roots were solved one irrep at a time (the same roots, in
-        smaller searches) or why not.
+        whether the operator was applied by irrep (the same search and roots,
+        with each whole-grid pass carrying one trial vector of every irrep, and
+        the measured difference between that operator and the whole one) or
+        why not.
+    work : dict
+        What the solve did, counted and not timed: ``pair_products`` (the
+        orbital-pair multiply-adds), ``grid_lanes`` built, ``grid_passes``,
+        ``poisson_solves`` and ``xc_evaluations``. All zero for a spinor
+        reference; the grid counts are zero for Hartree-Fock.
     one_center_hartree : ndarray or None
         On a PAW-LCAO Kohn-Sham state: the first-order shift of each root from
         the one-center Hartree kernel that the linearized one-center energy
@@ -136,8 +143,8 @@ class Excitations:
         self.added = values["added"]
         self.degenerate_tolerance = self._energy(values["degenerate_tolerance_ha"])
         self.residuals = tuple(values["residuals"])
-        self.iterations = values["iterations"]
-        self.applications = values["applications"]
+        self.iterations, self.applications = values["iterations"], values["applications"]
+        self.work = dict(values["work"])
         self._transitions, self._nto_weights, self._plus, self._minus = (
             values[key] for key in ("transitions", "nto_weights", "plus", "minus"))
 

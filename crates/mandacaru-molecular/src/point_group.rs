@@ -16,6 +16,7 @@
 use super::symmetry::{
     has_inversion, image_atoms, matrix_tolerance, FoundOperations, ATOM_GROUP, ATOM_MATCH_TOLERANCE,
 };
+use mandacaru_math::symmetry::product_table;
 use mandacaru_math::{Error, Result};
 use mandacaru_periodic::point_group::PointGroup as AtomGroup;
 use nalgebra::{Matrix3, Vector3};
@@ -136,7 +137,9 @@ impl PointGroup {
     /// ignores it, and a linear molecule's exact subgroup does not depend on it).
     ///
     /// Raises [`Error::Unsupported`], naming the pair, when a product of two operations matches
-    /// none of them: the operations found at this tolerance are not a group.
+    /// none of them, or when the operations found are tilted off a group by noise and closing them
+    /// to one would take an atom off its image (`FoundOperations::resolved`, the label's
+    /// `unresolved`): the operations found at this tolerance are not a group.
     pub fn of(
         positions_bohr: &[[f64; 3]],
         numbers: &[u8],
@@ -147,6 +150,13 @@ impl PointGroup {
         // continuous. Only the linear and spherical cases differ below: the sampled operations
         // of a continuous group are not a group, so they are replaced by the exact subgroup.
         let found = FoundOperations::search(positions_bohr, numbers, tolerance, max_l)?;
+        if !found.resolved {
+            return Err(Error::Unsupported(format!(
+                "the symmetry operations found at {tolerance} bohr are not a group: they close \
+                 to one only by moving an atom of the molecule more than {tolerance} bohr off \
+                 the atoms of its element"
+            )));
+        }
         let center = found.center;
         let extent = found.extent();
         let (label, _) = found.classify();
@@ -249,30 +259,13 @@ impl PointGroup {
                  not a group"
             )));
         }
-        let mut table = vec![vec![0usize; n]; n];
-        for a in 0..n {
-            for b in 0..n {
-                let product = operations[a] * operations[b];
-                let (c, distance) = (0..n).map(|c| (c, (product - operations[c]).amax())).fold(
-                    (0, f64::INFINITY),
-                    |best, here| {
-                        if here.1 < best.1 {
-                            here
-                        } else {
-                            best
-                        }
-                    },
-                );
-                if distance > margin {
-                    return Err(Error::Unsupported(format!(
-                        "the symmetry operations found at {tolerance} bohr are not a group: the \
-                         product of operation {a} and operation {b} (of {n}) matches none of them \
-                         within {margin:.3e}"
-                    )));
-                }
-                table[a][b] = c;
-            }
-        }
+        let table = product_table(&operations, margin).map_err(|(a, b)| {
+            Error::Unsupported(format!(
+                "the symmetry operations found at {tolerance} bohr are not a group: the product \
+                 of operation {a} and operation {b} (of {n}) matches none of them within \
+                 {margin:.3e}"
+            ))
+        })?;
         let mut inverse = vec![0usize; n];
         for a in 0..n {
             inverse[a] = (0..n).find(|&b| table[a][b] == 0).ok_or_else(|| {

@@ -19,6 +19,26 @@
 //!   carries a `Z` or `Y` in `P` ([`Taper::map_term`]), so tapering holds the operator and its
 //!   image and nothing of the size of a product.
 //!
+//! # Why only Z-type strings
+//!
+//! The Pauli strings that commute with every term of a Hamiltonian are the symplectic complement
+//! of its terms' `(x|z)` span, and they hold a string with an X part only when the terms with no X
+//! part fail to span the register's `n` single-qubit Z strings. The molecular, Bloch and spinor
+//! Hamiltonians measured (H2, LiH, water, two Bloch chains and a spinor, under the Jordan-Wigner,
+//! parity, reduced parity and Bravyi-Kitaev encodings) all span them, through their orbital
+//! energies and Coulomb terms, so their commuting Pauli group is exactly this Z kernel
+//! (`tests/quantum/tapering_pauli.rs`). A lattice model with no site term does have such strings,
+//! but this search could not use them: the reference determinant is not an eigenstate of a string
+//! with an X part, so it fixes no sector sign, and the tapered basis (`bits`, `expand_bits`,
+//! `lift_phase`) maps determinants to determinants only for Z-type generators.
+//!
+//! * The spin flip is a permutation of modes, a Clifford and not a Pauli string. It exchanges the
+//!   two spin parities, so it does not commute with either, and the largest commuting set stays
+//!   two. It commutes with the Hamiltonian and splits the number sector in two, which makes it a
+//!   sector symmetry (a basis of flipped pairs, with flip-symmetric pools), not a qubit.
+//! * Complex conjugation is antiunitary and cannot be tapered. A Hamiltonian with no term of odd Y
+//!   count is a real matrix, so its eigenvectors can be taken real.
+//!
 //! Tapering an operator that does not commute with the symmetries would replace it by its
 //! projection, and `exp(PAP) != P exp(A) P`: an ansatz built from projected generators explores
 //! the wrong manifold. [`Taper::operator`] therefore refuses a leaking operator;
@@ -27,7 +47,7 @@
 //! # The noise cut of the Hamiltonian
 //!
 //! A molecular Hamiltonian on a grid carries the point group only to the accuracy of its
-//! integrals: the integrals a symmetry forbids are not zero but about 1e-10 (SD-9). One such term
+//! integrals: the integrals a symmetry forbids are not zero but about 1e-10. One such term
 //! with an X support that overlaps a spatial generator removes it from the kernel, so the search
 //! reads only the terms at or above [`TAPER_CUT`]. That is a named, bounded choice, never a silent
 //! one:
@@ -55,7 +75,7 @@ pub const TAPER_TOLERANCE: f64 = 1e-12;
 
 /// The generator search of [`Taper::find`] ignores the Hamiltonian terms with `|c|` below this.
 ///
-/// Evidence (SD-9, aligned HAO water, `grid_spacing` 0.35 Angstrom, 6 active orbitals, 12
+/// Evidence (aligned HAO water, `grid_spacing` 0.35 Angstrom, 6 active orbitals, 12
 /// qubits): 788 of the 1707 Pauli terms lie below 1e-9 (down to 2.3e-14) and none lies between
 /// 1e-9 and 1e-7, while the 919 physical terms are above it. The integrals a point group forbids
 /// leak at about 1e-10 between symmetry blocks, so any cut inside that gap separates noise from
@@ -172,7 +192,7 @@ fn reduced_echelon(n: usize, mut rows: Vec<u64>) -> (Vec<u64>, Vec<usize>) {
 
 /// A basis of the GF(2) null space of `rows` (each a mask over `n` columns), one vector per free
 /// column in increasing order.
-fn kernel(n: usize, rows: Vec<u64>) -> Vec<u64> {
+pub(crate) fn kernel(n: usize, rows: Vec<u64>) -> Vec<u64> {
     let (reduced, pivots) = reduced_echelon(n, rows);
     (0..n)
         .filter(|c| !pivots.contains(c))
@@ -385,24 +405,6 @@ impl Taper {
             )));
         }
         Ok(encoding.number_parities())
-    }
-
-    /// An observable projected into the sector (its symmetry-changing terms have zero
-    /// expectation there) and then tapered.
-    pub fn observable(&self, ctx: &Context, operator: &Operator) -> Result<Operator> {
-        let kept: Vec<Term> = operator
-            .terms
-            .iter()
-            .filter(|t| !self.leaks(t.x))
-            .copied()
-            .collect();
-        Ok(self
-            .reduce(
-                ctx,
-                &Operator::from_terms(ctx, operator.n, kept)?,
-                Leaks::Refuse,
-            )?
-            .0)
     }
 
     /// The occupation bits of a determinant on the tapered register: the anchors deleted. Exact for
@@ -693,7 +695,7 @@ impl Taper {
             }
         };
         // The groups of the decomposition have no consumer yet: they are carried for the
-        // Hamiltonian-variational ansatz on a tapered register (SY-3.2), which builds its stages
+        // Hamiltonian-variational ansatz on a tapered register, which builds its stages
         // from them. The same rule of `leaks` applies to each, and its count is not added.
         for group in &operator.decomposition {
             out.decomposition.push(self.reduce(ctx, group, leaks)?.0);

@@ -217,7 +217,7 @@ def test_a_hybrid_crystal_with_hubbard_u_refuses_its_linear_response_by_name(hyb
         hybrid_crystal_calculated.calc.hubbard_response()
 
 
-def test_a_hybrid_crystal_with_hubbard_u_takes_two_spin_channels():
+def test_an_hse06_crystal_with_hubbard_u_takes_two_spin_channels():
     """A moment on Cu gives the crystal two spin channels, and the correction adds to HSE06 in both
     (the numbers are gated in ``periodic_hubbard_hybrid_polarized.rs``)."""
     polarized = hybrid_crystal()

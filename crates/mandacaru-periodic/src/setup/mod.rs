@@ -82,6 +82,10 @@ pub struct PeriodicSetup {
     pub centers: Vec<[f64; 3]>,
     pub channels: Vec<shapes::Channel>,
     pub symmetry: Option<Symmetry>,
+    /// Why a collinear magnet with an operation that exchanges the spin channels keeps only the
+    /// operations that preserve each moment, `None` when it keeps the exchanging ones or has none
+    /// to decline: the setup's record of its own decision, which the run log prints.
+    pub spin_flip_declined: Option<&'static str>,
     pub functional: String,
     pub precision: Precision,
     pub relativistic: bool,
@@ -432,6 +436,11 @@ impl PeriodicSetup {
             functional: self.functional.clone(),
             relativistic: self.relativistic,
             permutations,
+            spin_flip: self
+                .symmetry
+                .as_ref()
+                .and_then(|sym| sym.spin_flips())
+                .map(<[bool]>::to_vec),
             qsym,
             hubbard: self.hubbard.clone(),
             hybrid,
@@ -449,13 +458,9 @@ impl PeriodicSetup {
         Crystal::from_components(ctx, components)
     }
 
-    /// Compute k-point matrices at arbitrary fractional k-points (off-mesh band structures).
-    pub fn matrices_at(
-        &self,
-        ctx: &Context,
-        fractional_k: &[[f64; 3]],
-        weights: &[f64],
-    ) -> Result<Vec<KPoint>> {
+    /// The Cartesian wave vectors (1/Bohr) of fractional ones, `k = 2 pi L^-T f`: the vectors
+    /// [`PeriodicSetup::matrices_at`] builds its blocks at.
+    pub fn cartesian_kpoints(&self, fractional_k: &[[f64; 3]]) -> Result<Vec<[f64; 3]>> {
         let inv_lattice = self
             .lattice
             .try_inverse()
@@ -468,6 +473,17 @@ impl PeriodicSetup {
             let k = rec_lattice * f_vec;
             cart.push([k[0], k[1], k[2]]);
         }
+        Ok(cart)
+    }
+
+    /// Compute k-point matrices at arbitrary fractional k-points (off-mesh band structures).
+    pub fn matrices_at(
+        &self,
+        ctx: &Context,
+        fractional_k: &[[f64; 3]],
+        weights: &[f64],
+    ) -> Result<Vec<KPoint>> {
+        let cart = self.cartesian_kpoints(fractional_k)?;
 
         let ops = self.operators()?;
 
@@ -595,6 +611,7 @@ impl PeriodicSetup {
             centers: new_centers,
             channels: self.channels.clone(),
             symmetry: self.symmetry.clone(),
+            spin_flip_declined: self.spin_flip_declined,
             functional: self.functional.clone(),
             precision: self.precision,
             relativistic: self.relativistic,
@@ -668,6 +685,8 @@ impl PeriodicSetup {
         input.kpoints_frac = kpoints.to_vec();
         input.weights = weights.to_vec();
         input.symmetry = false;
+        // The points are listed as given: there is no mesh to pair `k` with `-k` on.
+        input.collinear.time_reversal = false;
         input.grid_shape = self.pins.grid_shape;
         input.filter_cutoff = Some(self.pins.filter_cutoff);
         input.sigma = Some(self.pins.sigma);

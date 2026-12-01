@@ -45,9 +45,13 @@ def state_vector_gradient(calc):
     return out["gradient"], out
 
 
-def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force():
-    atoms = h2(execute_circuits=True)
+@pytest.mark.parametrize("taper", [False, True])
+def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force(taper):
+    """With ``taper=True`` the circuits, the Hessian job and the measured RDMs all live on the
+    tapered register: the force is still the state-vector force of the same state."""
+    atoms = h2(execute_circuits=True, taper=taper)
     calc = atoms.calc
+    assert (calc.problem.taper is not None) == taper
     force = atoms.get_forces()
     details = calc.result.force_details
     assert details["density_matrices"] == "measured on the device"

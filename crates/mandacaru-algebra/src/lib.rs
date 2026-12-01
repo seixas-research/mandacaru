@@ -2,13 +2,17 @@
 //! determinant bases, state amplitudes and the crystal symmetry labels of orbitals. It sits
 //! below both the molecular models that build operators and the quantum solvers that use them.
 pub mod amplitude;
+pub mod block_rule;
 pub mod crystal;
+pub mod momentum_blocks;
 pub mod parallel;
 pub mod sector;
 pub mod sparse;
 
 pub use amplitude::{Amplitude, Floors, State};
+pub use block_rule::{BlockRule, IrrepBlocks};
 pub use crystal::{CrystalMomentum, CrystalPointSymmetry, PointGroupKind};
+pub use momentum_blocks::MomentumBlocks;
 pub use sector::{Label, SectorLabels};
 
 use mandacaru_math::C64;

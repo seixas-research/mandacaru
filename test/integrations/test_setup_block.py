@@ -62,7 +62,7 @@ def test_a_reduced_mesh_lists_its_operations_with_their_atom_maps(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# The Rust crystal basis honors the confinement options as the molecular builder does (MG-3).
+# The Rust crystal basis honors the confinement options as the molecular builder does.
 # --------------------------------------------------------------------------- #
 
 

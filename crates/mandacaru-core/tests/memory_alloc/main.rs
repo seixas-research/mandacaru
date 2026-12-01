@@ -1,6 +1,6 @@
 //! Consolidated counting-allocator integration tests.
 //!
-//! All fourteen memory-accounting test suites share one `#[global_allocator]` (`Counting`) that
+//! All fifteen memory-accounting test suites share one `#[global_allocator]` (`Counting`) that
 //! forwards every call unchanged to `System` and maintains both process-wide atomic counters (with
 //! an optional scoped hard limit) and thread-local counters. Every test acquires `gate()` so only
 //! one measurement runs at a time.
@@ -19,6 +19,8 @@ mod paw_record_support;
 mod paw_supercell_support;
 #[path = "../common/periodic_gradient_crystals_support/mod.rs"]
 mod periodic_gradient_crystals_support;
+#[path = "../periodic/periodic_reduced_mesh_support/mod.rs"]
+mod periodic_reduced_mesh_support;
 #[path = "../common/periodic_response_support/mod.rs"]
 mod periodic_response_support;
 #[path = "../common/setup_shells_support/mod.rs"]
@@ -231,6 +233,7 @@ mod paw_onecenter_memory;
 mod paw_record_memory;
 mod periodic_bloch_force;
 mod periodic_description_memory;
+mod periodic_irrep_blocks_memory;
 mod periodic_load_memory;
 mod periodic_node_map_memory;
 mod periodic_pair_engine_memory;

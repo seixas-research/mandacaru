@@ -23,6 +23,11 @@ use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex64;
 use std::collections::{HashMap, HashSet};
 
+/// How far `R e` may miss `e` for an operation to belong to the little group of a field along
+/// `e`: the Cartesian rotation `L W L^-1` of an integer `W` is orthogonal to round-off, so this
+/// separates the operations that fix `e` from those that move it (which miss by order one).
+const FIELD_TOLERANCE: f64 = 1e-8;
+
 /// The cell and the grid the operations must respect.
 pub struct Geometry<'a> {
     /// Lattice vectors as COLUMNS (Bohr), as `shapes::Sites`.
@@ -55,21 +60,32 @@ pub struct Symmetry {
     /// Indices into the detection's operations of the kept operations, ascending.
     kept: Vec<usize>,
     shifts: Vec<[i64; 3]>,
+    /// Per kept operation: whether it exchanges the two spin channels (a collinear magnet's
+    /// spin flip, [`Detection::flips`]); all false unless the detection kept the flips.
+    flips: Vec<bool>,
     /// For a magnetic spinor crystal: whether each kept operation includes time reversal `T`.
     anti_unitary: Option<Vec<bool>>,
     /// Grid matrix of each distinct rotation, `None` when the grid does not carry it.
     scales: Vec<Option<[[i64; 3]; 3]>>,
     /// `T^L` of each distinct rotation that has a kept operation, `L = 0..=max_l`.
     harmonics: Vec<Vec<DMatrix<Complex64>>>,
+    /// Whether time reversal pairs `k` with `-k` when the mesh is reduced: true until
+    /// [`Self::keeping_field`] (a uniform vector potential breaks it).
+    time_reversal: bool,
 }
 
 impl Symmetry {
     /// Detect the space group of `geometry` for `magnetism` (`space_group::detect`) and keep the
     /// operations the grid carries.
     pub fn new(ctx: &Context, geometry: &Geometry, magnetism: &Magnetism) -> Result<Self> {
+        Self::from_detection(Self::detect(ctx, geometry, magnetism)?, geometry)
+    }
+
+    /// The detection [`Self::new`] keeps operations of, for a caller that chooses which of them
+    /// to keep (the setup decides on the spin flips).
+    pub fn detect(ctx: &Context, geometry: &Geometry, magnetism: &Magnetism) -> Result<Detection> {
         check(geometry)?;
-        let detection = detect(ctx, &geometry.structure(), magnetism, geometry.tolerances)?;
-        Self::from_detection(detection, geometry)
+        detect(ctx, &geometry.structure(), magnetism, geometry.tolerances)
     }
 
     /// Keep, of an already made detection (of the same structure), the operations the grid
@@ -91,6 +107,7 @@ impl Symmetry {
         let spinor = detection.magnetism == MagnetismKind::Axial;
         let mut kept = vec![];
         let mut shifts = vec![];
+        let mut flips = vec![];
         let mut anti_flags = spinor.then(Vec::new);
         for (s, anti) in detection.kept() {
             if scales[ops.op_factors[s].0].is_none() {
@@ -104,6 +121,7 @@ impl Symmetry {
             }
             kept.push(s);
             shifts.push(shift);
+            flips.push(detection.flips[s]);
         }
         let mut harmonics: Vec<Vec<DMatrix<Complex64>>> = vec![Vec::new(); scales.len()];
         let shortest = (0..3)
@@ -124,9 +142,11 @@ impl Symmetry {
             detection,
             kept,
             shifts,
+            flips,
             anti_unitary: anti_flags,
             scales,
             harmonics,
+            time_reversal: true,
         })
     }
 
@@ -142,6 +162,20 @@ impl Symmetry {
     /// For a magnetic spinor symmetry: per kept operation flag (`true` if `T * g`, `false` if `g`).
     pub fn anti_unitary_flags(&self) -> Option<&[bool]> {
         self.anti_unitary.as_deref()
+    }
+
+    /// Per kept operation, whether it exchanges the two spin channels; `None` when no kept
+    /// operation does (every field is then symmetrized channel by channel).
+    pub fn spin_flips(&self) -> Option<&[bool]> {
+        self.flips
+            .iter()
+            .any(|&f| f)
+            .then_some(self.flips.as_slice())
+    }
+
+    /// How many kept operations exchange the two spin channels.
+    pub fn flipped_operations(&self) -> usize {
+        self.flips.iter().filter(|&&f| f).count()
     }
 
     /// Number of kept operations.
@@ -177,10 +211,16 @@ impl Symmetry {
     /// The distinct rotations of the kept operations, row-major `W`, in
     /// ascending order of the first operation that has them.
     pub fn distinct_rotations(&self) -> Vec<[i32; 9]> {
+        self.rotations_where(|_| true)
+    }
+
+    /// The distinct rotations of the kept operations `keep` accepts (by index into the kept
+    /// list), in ascending order of the first operation that has them.
+    fn rotations_where(&self, keep: impl Fn(usize) -> bool) -> Vec<[i32; 9]> {
         let mut seen = HashSet::new();
         let mut out = vec![];
-        for &s in &self.kept {
-            if seen.insert(self.ops().op_factors[s].0) {
+        for (index, &s) in self.kept.iter().enumerate() {
+            if keep(index) && seen.insert(self.ops().op_factors[s].0) {
                 let w = &self.ops().rotations[s];
                 out.push(std::array::from_fn(|i| w[(i / 3, i % 3)]));
             }
@@ -193,7 +233,7 @@ impl Symmetry {
     pub fn keeping_mesh(mut self, size: [usize; 3], gamma: bool) -> Result<Self> {
         let points = MeshIntegers::new(size, gamma)?;
         let mut verdict: HashMap<(usize, bool), bool> = HashMap::new();
-        let (mut kept, mut shifts) = (vec![], vec![]);
+        let (mut kept, mut shifts, mut flips) = (vec![], vec![], vec![]);
         let mut kept_flags = self.anti_unitary.as_ref().map(|_| vec![]);
         for (index, &s) in self.kept.iter().enumerate() {
             let r = self.ops().op_factors[s].0;
@@ -204,6 +244,7 @@ impl Symmetry {
             if keep {
                 kept.push(s);
                 shifts.push(self.shifts[index]);
+                flips.push(self.flips[index]);
                 if let Some(flags) = &mut kept_flags {
                     flags.push(anti);
                 }
@@ -211,12 +252,49 @@ impl Symmetry {
         }
         self.kept = kept;
         self.shifts = shifts;
+        self.flips = flips;
         self.anti_unitary = kept_flags;
         Ok(self)
     }
 
-    /// The irreducible mesh under the kept operations (and time reversal when nonmagnetic):
-    /// a pure translation moves no k. Call [`Self::keeping_mesh`] first.
+    /// The little group of a uniform vector potential along `axis` (any nonzero vector): the
+    /// unitary operations whose Cartesian rotation leaves `axis` fixed, `R e = e`. An operation
+    /// with time reversal is dropped, and so is the time-reversal pairing of the mesh
+    /// ([`Self::mesh`]): a real-time field breaks time reversal, which turns the evolution
+    /// backward, so `T g` is no symmetry of the kicked state whatever `R e` is. Call before
+    /// [`Self::keeping_mesh`]. An operation that exchanges the spin channels is dropped too: the
+    /// propagation symmetrizes no spin-resolved field with a channel swap, so it keeps the
+    /// operations that preserve each moment.
+    pub fn keeping_field(mut self, axis: [f64; 3]) -> Result<Self> {
+        let norm = axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(norm.is_finite() && norm > 0.) {
+            return Err(invalid("the field direction must be finite and nonzero"));
+        }
+        let e = Vector3::from(axis) / norm;
+        let inverse = self
+            .lattice
+            .try_inverse()
+            .ok_or_else(|| invalid("the lattice must be nonsingular"))?;
+        let (mut kept, mut shifts) = (vec![], vec![]);
+        for (index, &s) in self.kept.iter().enumerate() {
+            let unitary = self.anti_unitary.as_ref().is_none_or(|flags| !flags[index]);
+            let rotation = self.lattice * self.ops().rotations[s].map(f64::from) * inverse;
+            if unitary && !self.flips[index] && (rotation * e - e).norm() < FIELD_TOLERANCE {
+                kept.push(s);
+                shifts.push(self.shifts[index]);
+            }
+        }
+        self.anti_unitary = self.anti_unitary.map(|_| vec![false; kept.len()]);
+        self.flips = vec![false; kept.len()];
+        self.kept = kept;
+        self.shifts = shifts;
+        self.time_reversal = false;
+        Ok(self)
+    }
+
+    /// The irreducible mesh under the kept operations (and time reversal when nonmagnetic and
+    /// not [`Self::keeping_field`]): a pure translation moves no k. Call [`Self::keeping_mesh`]
+    /// first.
     pub fn mesh(&self, ctx: &Context, size: [usize; 3], gamma: bool) -> Result<Mesh> {
         match &self.anti_unitary {
             Some(flags) => {
@@ -232,8 +310,26 @@ impl Symmetry {
                 }
                 spectrum::magnetic_mesh(ctx, size, gamma, &ops)
             }
-            None => spectrum::mesh(ctx, size, gamma, &self.distinct_rotations(), true),
+            None => spectrum::mesh(
+                ctx,
+                size,
+                gamma,
+                &self.distinct_rotations(),
+                self.time_reversal,
+            ),
         }
+    }
+
+    /// The irreducible mesh the kept operations that keep every moment leave, the ones that
+    /// exchange the spin channels set aside: what [`Self::mesh`] would list without the exchange,
+    /// the baseline the flips are measured against. Call after [`Self::keeping_mesh`]; a magnetic
+    /// spinor symmetry has no flip, so it is [`Self::mesh`] itself.
+    pub fn mesh_without_flips(&self, ctx: &Context, size: [usize; 3], gamma: bool) -> Result<Mesh> {
+        if self.anti_unitary.is_some() {
+            return self.mesh(ctx, size, gamma);
+        }
+        let rotations = self.rotations_where(|index| !self.flips[index]);
+        spectrum::mesh(ctx, size, gamma, &rotations, self.time_reversal)
     }
 
     /// `1/n_ops sum_s T^L(s)` over the channels: the average that sends the

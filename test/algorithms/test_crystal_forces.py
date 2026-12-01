@@ -147,7 +147,7 @@ def test_a_crystal_file_without_the_setup_block_has_an_energy_and_no_forces(tmp_
 
 @pytest.mark.parametrize("xc", ["r2scan", "pbe+rvv10"])
 def test_r2scan_and_rvv10_crystals_have_analytic_forces(xc):
-    """MG-F5/F6: the meta-GGA and rVV10 crystal forces are analytic in Rust (their
+    """The meta-GGA and rVV10 crystal forces are analytic in Rust (their
     finite-difference gates are in ``crates/mandacaru-core/tests/periodic_gradient_xc.rs``);
     here they reach the calculator."""
     atoms = lih()
@@ -158,7 +158,7 @@ def test_r2scan_and_rvv10_crystals_have_analytic_forces(xc):
 
 
 def test_an_r2scan_crystal_has_an_analytic_stress():
-    """MG-F5b: the meta-GGA crystal stress is analytic in Rust (its reconverged strain gates are in
+    """The meta-GGA crystal stress is analytic in Rust (its reconverged strain gates are in
     ``crates/mandacaru-core/tests/periodic_stress_meta.rs``); here it reaches the calculator."""
     atoms = lih()
     atoms.calc = calculator(xc="r2scan")
@@ -210,7 +210,7 @@ def test_dft_plus_u_forces_and_stress_semilocal():
 def test_a_hybrid_with_symmetry_on_keeps_the_whole_mesh_and_differentiates_the_same_crystal():
     """A hybrid sums its exchange over the listed k-points (each point without its -k standing
     for both), so the setup never reduces its mesh by the space group, whatever ``symmetry``
-    says (MG-F3 part 1, owner decision Q11; only time reversal halves it, Q11/SH-5):
+    says (only time reversal halves it):
     ``symmetry=True`` reduces nothing, and the forces and the stress are those of
     ``symmetry=False``. (The engines still refuse a hybrid crystal that does list a space-group
     reduction, from another source: ``periodic_response_refusals.rs``.) H2 in a cubic box at

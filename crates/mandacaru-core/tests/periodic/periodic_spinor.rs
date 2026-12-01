@@ -87,7 +87,7 @@ fn spinor_zero_soc_recovers_scalar_energy_without_double_counting_states() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The Pauli lift of a collinear state is the collinear functional (RD3.24 NC-6): with
+/// The Pauli lift of a collinear state is the collinear functional: with
 /// `m = s e_z`, `s` changing sign across the cell, the spinor XC energy is the spin-polarized one
 /// of `n_up/dn = (n +- s) / 2`, the Pauli potentials are `v_0 = (v_up + v_dn) / 2` and
 /// `v_z = (v_up - v_dn) / 2` (`v_x = v_y = 0`), and the stress's spectral-gradient term (X-3) of the
@@ -342,7 +342,7 @@ fn spinor_meta_gga_xc_is_the_derivative_in_every_density_and_kinetic_component()
 }
 
 /// The partial core of a spinor meta-GGA sits in the charge and its kinetic density in `tau_0`
-/// (the four-branch lift, RD3.24 NC-5, has no frame to turn): the Pauli charge channel of the
+/// (the four-branch lift has no frame to turn): the Pauli charge channel of the
 /// potential and the `tau_0` channel of the kinetic potential are the exact derivatives of the
 /// energy in the core and in its kinetic density, and no separate core source is returned.
 #[test]

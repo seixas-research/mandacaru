@@ -502,7 +502,7 @@ impl MolecularIntegrals {
 
     /// The explicit derivative of a screened hybrid's exact exchange (`omega`, `fraction`) of a
     /// spinor state of unit occupations, `spinors[i] = [c_i,up, c_i,dn]` in the atomic-orbital
-    /// basis (MG-F2c): [`crate::paw::Setup::spinor_hybrid`] on the four real
+    /// basis: [`crate::paw::Setup::spinor_hybrid`] on the four real
     /// pseudo-orbitals of each spinor, its grid actions contracted here with the basis derivative.
     pub(crate) fn spinor_exchange_terms(
         &self,

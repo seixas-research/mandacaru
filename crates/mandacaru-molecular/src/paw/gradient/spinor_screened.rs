@@ -1,4 +1,4 @@
-//! The screened exact exchange of a spinor state in the gradient (MG-F2c).
+//! The screened exact exchange of a spinor state in the gradient.
 //!
 //! A spinor state of unit occupations, `D = sum_i psi_i psi_i^+` with two-component spinors
 //! `psi_i = (psi_i,up, psi_i,dn)`, has the exchange form of the scalar hybrid

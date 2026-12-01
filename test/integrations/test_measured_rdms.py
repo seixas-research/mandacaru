@@ -50,6 +50,28 @@ def test_on_an_exact_circuit_device_the_rdms_give_the_run_energy():
     assert contracted_energy(calc, one, two) == pytest.approx(calc.result.in_units("Ha"), abs=1e-8)
 
 
+def test_a_tapered_register_measures_rdms_that_contract_to_the_run_energy():
+    """The RDM strings are mapped to the tapered register with the Hamiltonian's own signs, and the
+    strings that anticommute with a generator (zero in the sector) are dropped. Contracted with the
+    model's integrals the measured RDMs give the energy of the circuit that prepared the state, and
+    the element between orbitals of different symmetry is the exact zero. Two optimizations end at
+    two circuits, and the untapered one is free to leak into the symmetry the tapered register
+    cannot hold (its forbidden element is about 1e-3 after 40 COBYLA steps), so the two runs'
+    RDMs agree to 5e-3; the same state's RDMs agree to 1e-15 in
+    ``crates/mandacaru-core/tests/quantum/tapered_measurement.rs``."""
+    plain, tapered = h2(execute_circuits=True), h2(execute_circuits=True, taper=True)
+    assert tapered.problem.taper is not None
+    assert tapered.problem.num_qubits < plain.problem.num_qubits
+    rdms = tapered.measured_rdms()
+    one, two = rdms["one"], rdms["two"]
+    assert np.trace(one) == pytest.approx(2.0, abs=1e-10)
+    assert contracted_energy(tapered, one, two) == pytest.approx(tapered.result.in_units("Ha"), abs=1e-8)
+    assert one[0, 1] == 0.0 and one[1, 0] == 0.0
+    reference = plain.measured_rdms()
+    assert np.allclose(one, reference["one"], atol=5e-3)
+    assert np.allclose(two, reference["two"], atol=5e-3)
+
+
 def test_on_a_sampled_device_the_reported_error_is_the_observed_scatter():
     """Local shots are sampled on noiseless Aer. Re-measuring one optimized circuit with 16
     seeds, the scatter of the excited orbital's occupation ``gamma_11`` matches the reported

@@ -252,6 +252,7 @@ fn dim_setup_input(
         spinor,
         spin,
         symmetry,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),
@@ -376,7 +377,7 @@ fn cf5_anisotropic_dft_plus_u_crystal_stress_and_forces_match_finite_differences
     );
 }
 
-/// Wave E4-1 (`SO-3a`..`SO-6`) & spinor Liechtenstein: spinor periodic DFT+U SCF, time-reversal and
+/// Spinor Dudarev and Liechtenstein DFT+U on a crystal: spinor periodic DFT+U SCF, time-reversal and
 /// magnetic/double-group symmetry completion on reduced k meshes, and spinor +U analytic forces &
 /// stress vs finite differences for both Dudarev and Liechtenstein forms.
 #[test]

@@ -2,7 +2,8 @@
 //! arrays come back; the numerics are in `mandacaru_periodic::kpath`.
 use crate::arrays::{array, error};
 use crate::context::PyContext;
-use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
+use mandacaru_periodic::kpath::{detect_used, SpinFlipRequest};
+use mandacaru_periodic::space_group::{Magnetism, Structure, Tolerances};
 use mandacaru_periodic::spectrum;
 use mandacaru_periodic::{
     kpath::interpolate, kpath::irreducible_zone as reduce, kpath::select, kpath::BandPath,
@@ -71,7 +72,8 @@ pub(crate) fn path_dict<'py>(
     Ok(out)
 }
 
-/// The mesh points on a band path of the cell (`cell` rows, `pbc`), for the `size` mesh.
+/// The mesh points on a band path of the cell (`cell` rows, `pbc`), for the `size` mesh (more than
+/// one point along an axis the cell is not periodic along raises `ValueError`).
 #[pyfunction]
 #[pyo3(signature=(context, cell, pbc, size, *, gamma=false, path=None, points=None))]
 #[allow(clippy::too_many_arguments)]
@@ -86,6 +88,7 @@ pub fn band_path<'py>(
     points: Option<Vec<(String, [f64; 3])>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let lattice = lattice(&cell)?;
+    mandacaru_periodic::kpath::require_periodic_axes(pbc, size).map_err(error)?;
     let (band, metric) = band_path_of(&lattice, pbc, path, points)?;
     let selected = py
         .detach(|| {
@@ -163,9 +166,25 @@ pub fn ase_band_path<'py>(
 
 /// The irreducible zone of the `size` mesh under the operations the setup would keep for
 /// `geometry` (the native geometry, Bohr) and its initial moments: the one detection
-/// (`space_group::detect`) of the calculation.
+/// (`space_group::detect`) of the calculation, with the operations that exchange the spin
+/// channels where the setup would keep them (`detect_used`: the `functional` can average with the
+/// exchange, no DFT+U, and they list fewer irreducible points than the operations without them),
+/// or as the calculation's `crystal` says once it has one. A `size` with more than one point along
+/// an axis `geometry` is not periodic along raises `ValueError`.
 #[pyfunction]
-#[pyo3(signature=(context, geometry, size, *, gamma=false, moments=None, moment_vectors=None, spinor=false))]
+#[pyo3(signature=(
+    context,
+    geometry,
+    size,
+    *,
+    gamma=false,
+    moments=None,
+    moment_vectors=None,
+    spinor=false,
+    functional="lda",
+    hubbard_u=None,
+    crystal=None,
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn irreducible_zone<'py>(
     py: Python<'py>,
@@ -176,9 +195,13 @@ pub fn irreducible_zone<'py>(
     moments: Option<Bound<'py, PyAny>>,
     moment_vectors: Option<Bound<'py, PyAny>>,
     spinor: bool,
+    functional: &str,
+    hubbard_u: Option<&str>,
+    crystal: Option<PyRef<'py, crate::periodic::PyCrystal>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let geometry = &geometry.inner;
+    mandacaru_periodic::kpath::require_periodic_axes(geometry.pbc(), size).map_err(error)?;
     let vectors = crate::symmetry::parse_moments(
         moments.as_ref(),
         moment_vectors.as_ref(),
@@ -186,12 +209,19 @@ pub fn irreducible_zone<'py>(
     )?;
     let species: Vec<u32> = geometry.numbers().iter().map(|&z| u32::from(z)).collect();
     let tolerances = Tolerances::DEFAULT;
+    let used = crate::symmetry::used_by(crystal.as_deref());
     let zone = py
         .detach(|| -> mandacaru_math::Result<_> {
             let structure =
                 Structure::from_positions(*geometry.cell(), geometry.positions(), &species)?;
             let magnetism = Magnetism::of(spinor, vectors.as_deref().unwrap_or(&[]), &tolerances)?;
-            let detection = detect(ctx, &structure, &magnetism, tolerances)?;
+            let request = SpinFlipRequest {
+                functional,
+                hubbard: hubbard_u.is_some(),
+                mesh: Some((size, gamma)),
+                used,
+            };
+            let detection = detect_used(ctx, &structure, magnetism, tolerances, &request)?;
             reduce(ctx, &detection, size, gamma)
         })
         .map_err(error)?;

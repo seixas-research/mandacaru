@@ -136,26 +136,20 @@ def test_every_relative_page_link_exists(pages):
 # The manual describes the program that exists.
 #
 # The links above cannot tell a correct page from a stale one.  These checks
-# compare what the manual says with the code: a stale option, a module that was
-# deleted in the migration to Rust, a method that is not in the table, or a
-# constructor parameter nobody documented.
+# compare what the manual says with the code: a stale option, a module that no
+# longer exists, a method that is not in the table, or a constructor parameter
+# nobody documented.
 # --------------------------------------------------------------------------- #
 
-#: Pages whose prose names removed modules on purpose (what was removed, and
-#: when).  Everything else must describe the code that exists now.
-HISTORICAL_PAGES = {os.path.join("development", "history.md"),
-                    os.path.join("development", "native_cutover.md")}
 FENCED_PYTHON = re.compile(r"^```(?:python|py)\n(.*?)^```", re.M | re.S)
 URL = re.compile(r"https?://\S+")
 DOTTED_NAME = re.compile(r"\bmandacaru(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 EXAMPLE_PATH = re.compile(r"\bexamples/[A-Za-z0-9_./-]+\.py\b")
 
 
-def _manual_pages(historical=False):
+def _manual_pages():
     for path in markdown_pages():
-        relative = os.path.relpath(path, DOCS)
-        if historical or relative not in HISTORICAL_PAGES:
-            yield relative, open(path, encoding="utf-8").read()
+        yield os.path.relpath(path, DOCS), open(path, encoding="utf-8").read()
 
 
 def _constructor():
@@ -254,7 +248,7 @@ def test_every_constructor_parameter_is_documented():
 
 def test_example_files_named_in_the_manual_exist():
     missing = []
-    for relative, text in _manual_pages(historical=True):
+    for relative, text in _manual_pages():
         for name in sorted(set(EXAMPLE_PATH.findall(text))):
             if not os.path.isfile(os.path.join(REPO, name)):
                 missing.append(f"{relative}: {name}")

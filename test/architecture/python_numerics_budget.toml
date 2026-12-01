@@ -39,7 +39,7 @@ zero_sloc = 3103
 "backends/__init__.py" = { sloc = 27 }
 "backends/hardware.py" = { sloc = 153 }
 "backends/measurement.py" = { bi = 6, cmp = 5, tern = 3, sloc = 133 }
-"backends/providers.py" = { dyn = 1, bi = 10, imp = 24, aloops = 2, arith = 3, arithmax = 2, cmp = 5, sloc = 739 }
+"backends/providers.py" = { dyn = 1, bi = 8, imp = 24, aloops = 2, arith = 3, arithmax = 2, cmp = 5, sloc = 737 }
 "basis/__init__.py" = { sloc = 29, category = "hand-off" }
 "basis/atomic_solver.py" = { cmp = 1, tern = 1, nloops = 1, sloc = 85, category = "hand-off" }
 "basis/base.py" = { sloc = 12, category = "hand-off" }
@@ -67,11 +67,11 @@ zero_sloc = 3103
 "integrations/basis_report.py" = { bi = 7, sloc = 152 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 194 }
 "integrations/bloch.py" = { cmp = 4, sloc = 199 }
-"integrations/circuits.py" = { cmp = 6, nloops = 2, sloc = 256 }
+"integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 252 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/excitations.py" = { sloc = 41 }
 "integrations/history.py" = { addsub = 4, cmp = 8, nloops = 1, sloc = 92 }
-"integrations/kspace.py" = { cmp = 3, nloops = 2, sloc = 83 }
+"integrations/kspace.py" = { cmp = 2, nloops = 1, sloc = 79 }
 "integrations/measurement_scheme.py" = { sloc = 50 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 78, category = "hand-off" }
@@ -316,13 +316,6 @@ dloops = 1
 bi = 2
 category = "hand-off"
 reason = "the exit status is the largest status over the library families"
-
-[[exception]]
-module = "backends/providers.py"
-function = "QiskitProvider._submission_key"
-dcomp = 1
-category = "hand-off"
-reason = "hashes the sorted generator terms into the submission cache key"
 
 [[exception]]
 module = "backends/providers.py"

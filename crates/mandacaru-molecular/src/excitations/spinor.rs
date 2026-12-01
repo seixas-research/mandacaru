@@ -5,7 +5,7 @@
 //! screened hybrid, the exchange of the four spin blocks on the screened pair factors and the
 //! spheres' polarization kernel (at a Kramers-unpolarized reference), or, for two-component
 //! Hartree-Fock (`ghf` without a functional), the Coulomb and exchange of the SCF's own pair
-//! factors. r2SCAN takes the kernel of its four-branch lift ([`SpinorMetaKernel`], RD3.24 NC-5)
+//! factors. r2SCAN takes the kernel of its four-branch lift ([`SpinorMetaKernel`])
 //! on the kinetic channels and product-rule gradients of the change.
 //!
 //! The response is over the complex amplitudes `k` (occupied x empty) of the Hermitian change
@@ -152,7 +152,7 @@ pub struct Spinor<'a> {
     /// meta-GGA).
     kernel: Option<NoncollinearKernel>,
     /// A meta-GGA's kernel of the twenty quantities, its orbital gradients, and its paramagnetic
-    /// spin-current weights (RD3.24 NC-5).
+    /// spin-current weights.
     meta: Option<SpinorMeta>,
     /// The exact exchange of a Hartree-Fock or screened-hybrid reference.
     exchange: Option<Exchange>,
@@ -1218,6 +1218,7 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
             iterations: 0,
             applications: 2 * n,
             products: 0,
+            work: super::GridWork::default(),
         },
         count,
     ))
@@ -1402,6 +1403,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
                     iterations,
                     applications,
                     products: 0,
+                    work: super::GridWork::default(),
                 },
                 count,
             ));
@@ -1561,6 +1563,7 @@ pub(super) fn spinor_excitations(
         iterations: solved.iterations,
         applications: solved.applications,
         products: solved.products,
+        work: solved.work,
         symmetry: super::ExcitationSymmetry::unavailable(
             "a spinor reference needs the double group, which is not available",
         ),

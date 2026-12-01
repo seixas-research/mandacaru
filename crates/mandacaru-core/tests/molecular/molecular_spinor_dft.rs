@@ -1,4 +1,4 @@
-//! MG-F2a: spinor (noncollinear) Kohn-Sham for molecules (`molecular::spinor_dft`).
+//! Spinor (noncollinear) Kohn-Sham for molecules (`molecular::spinor_dft`).
 //!
 //! - The Fock of a spinor density is the derivative of its energy, `dE = Re tr(F dD)`, in every
 //!   Pauli channel, for a noncollinear state (two spinors with different spatial parts, so the

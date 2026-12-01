@@ -1,9 +1,9 @@
 # Quantum echoes and dipole response
 
-Time propagation runs natively, but the echo and response orchestration around
-it is listed as open work in the [native coverage](../development/native_cutover.md).
-Treat the tools below as research instruments, check them against a small exact
-calculation, and read their status there before building on them.
+Time propagation, the echo and the nested OTOC run natively. Treat the tools below
+as research instruments and check them against a small exact calculation before
+building on them: the dipole potential takes position matrices that you supply, and
+it describes molecules and finite clusters, not a bulk response.
 
 `QuantumEchoes` applies a weak potential pulse between forward and backward time
 evolution of a prepared state:

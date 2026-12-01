@@ -200,6 +200,19 @@ class TestEstimatorEnergies:
         assert provider.precision == 0.0
         assert _measured_energy(h2_run, provider) == pytest.approx(exact, abs=1e-9)
 
+    def test_energy_batch_is_one_job_of_the_reference_energies(self, h2_run):
+        n_qubits, occupied, _generators, _thetas, hamiltonian = _ansatz_problem(h2_run)
+        doubled = PauliSum({label: 2 * c for label, c in hamiltonian.terms.items()}, num_qubits=n_qubits)
+        provider = build_provider("qiskit")
+        submitted = []
+        run_pubs = provider._run_pubs
+        provider._run_pubs = lambda pubs, bases=None: (submitted.append(len(pubs)), run_pubs(pubs, bases=bases))[1]
+        (first, spread), (second, _) = provider.energy_batch(n_qubits, occupied, [hamiltonian, doubled])
+        assert submitted == [2]                               # both Hamiltonians ride in one job
+        assert spread == 0.0                                  # exact device: no sampling error
+        assert first * HARTREE_TO_EV == pytest.approx(h2_run.result.reference_energy, abs=1e-8)
+        assert second == pytest.approx(2 * first, abs=1e-12)
+
     def test_sampled_estimator_converges(self, h2_run):
         provider = build_provider("qiskit", shots=4096)
         energy = _measured_energy(h2_run, provider)

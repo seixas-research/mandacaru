@@ -26,6 +26,8 @@ contacts AWS or costs money.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from mandacaru import Mandacaru
@@ -167,6 +169,13 @@ class TestBraketProvider:
         b = build_provider("braket", shots=200)
         assert a is not b and a.shots == 100 and b.shots == 200
 
+    @braket_only
+    def test_the_local_simulator_counts_are_read_in_rust(self):
+        """A determinant is read exactly from its counts: ``<Z>`` is -1 on the occupied qubit."""
+        provider = build_provider("braket", device="braket_sv", shots=50)
+        values, errors = provider.expectation_values(2, [0], [], [], ["ZI", "IZ"])
+        assert values == {"ZI": -1.0, "IZ": 1.0} and errors == {"ZI": 0.0, "IZ": 0.0}
+
 
     def test_braket_itself_rejects_statevector_with_shots(self):
         """The upstream constraint the message above reports, pinned directly."""
@@ -197,6 +206,27 @@ class TestDriverOnBraket:
         driver = Mandacaru(method="adapt-vqe", device="braket-sv1")
         assert driver.provider.device_spec == device_arn("braket-sv1")
         assert driver.provider.is_aws_device is True
+
+    def test_a_verified_run_on_the_local_simulator_reads_every_basis_through_the_verifier(self, tmp_path):
+        """The key the Braket provider reads a basis under is the key the executor settles it by.
+
+        Several executor calls run on Braket's local simulator with ``symmetry_verification=True``.
+        The executor refuses to price an energy basis the verifier has no count for, so a run that
+        finishes read every basis it priced under the circuit it asked for; the noiseless simulator
+        returns only strings of the reference's symmetry, so every shot is kept."""
+        from ase import Atoms
+
+        out = tmp_path / "output.txt"
+        atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
+        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, atomic_units=True,
+                               device="braket-local", shots=200, symmetry_verification=True,
+                               optimizer={"method": "COBYLA", "maxiter": 3}, txt=str(out))
+        atoms.get_potential_energy()
+        line = next(row for row in out.read_text().splitlines() if "symmetry_verification:" in row)
+        kept, shots, verified, read = (int(n) for n in re.search(
+            r"kept (\d+) of (\d+) shots .* in (\d+) of (\d+) bases read", line).groups())
+        assert kept == shots and verified > 0 and read >= verified
+        assert atoms.calc.result.energy_error > 0
 
     def test_qpu_without_shots_is_refused_up_front(self):
         with pytest.raises(ValueError, match="shots > 0"):

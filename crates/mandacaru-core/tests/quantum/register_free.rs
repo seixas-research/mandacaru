@@ -39,7 +39,7 @@ fn hamiltonian(ctx: &Context, with_leak: bool) -> Operator {
     }
     Operator::new(ctx, N, &terms).unwrap()
 }
-fn problem(ctx: &Context, number_conserving: bool) -> QuantumProblem {
+pub(crate) fn problem(ctx: &Context, number_conserving: bool) -> QuantumProblem {
     QuantumProblem::new_in(
         ctx,
         Encoding::new("jordan_wigner", N, [1, 1]).unwrap(),
@@ -169,7 +169,7 @@ fn tapering_keeps_the_problem_register_free() {
 /// two-body groups together hold its terms once more).
 ///
 /// The counter is the `Context` reservation, the engine's own measure of its allocations; the
-/// peak RSS of a fresh process is measured separately (`VASQA_LOG.md`, SY-3.4 E1).
+/// peak RSS of a fresh process is measured separately (`VASQA_LOG.md`, tapering without a register).
 #[test]
 fn tapering_memory_per_term_at_fifty_qubits() {
     let ctx = context();

@@ -1,4 +1,4 @@
-//! The noncollinear gradient functional: the (b2) reduction layer (RD3.24, NC-1).
+//! The noncollinear gradient functional: the (b2) reduction layer.
 //!
 //! A magnetic spinor state has the Pauli fields `n` and `m = (m_x, m_y, m_z)` and their gradients.
 //! The engine's collinear (unrestricted) functionals are a point function
@@ -93,7 +93,7 @@
 //!   whole sweep stays within `1.2e-14` at the switch. A function with a slope kink inside a spin
 //!   channel ([`CollinearPoint::kink`]: the hybrid's hole model at `t = 1`) has its rule applied
 //!   piece by piece between the kinks that fall inside the interval, since a Gauss rule is exact
-//!   for a smooth integrand and not across a kink (NC-3b: the canted H2 Fock of the hybrid missed
+//!   for a smooth integrand and not across a kink (the canted H2 Fock of the hybrid missed
 //!   its energy by 4.1e-8 with the rule across the kink, 1.9e-10 with the pieces). The kink's
 //!   position moves with the fields, so it is carried in the layer's arithmetic (two Newton steps
 //!   of its equation from the root on the values): the kernel and the second change are the
@@ -114,7 +114,7 @@
 //! one): there the branch values `h_+` and `h_-` differ by `omega f_beta`, far below their own
 //! round-off, and the mixture quotient `(h_+ - h_-) / (2 mu omega)` has no digits (it multiplied
 //! `m_a d_i n` in the flux of `m_a`, and the first-order Fock of a magnetized H2 with PBE missed by
-//! 7e-3 of its scale, RD3.24 NC-2c). The regime is therefore chosen by `omega~` **as the branch
+//! 7e-3 of its scale). The regime is therefore chosen by `omega~` **as the branch
 //! values and partials resolve it**: the largest same-slot relative separation of `h`, `f3`, `f4`
 //! and `f5` between the two branches, `|a_+ - a_-| / (|a_+| + |a_-|)`, over `mu~`. The values alone
 //! would read `omega~` times the share of the energy that depends on the gradient contraction, which
@@ -275,7 +275,7 @@ impl CollinearPoint for Semilocal {
     fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
         point_hessian(self.kind, x, self.relativistic)
     }
-    /// The hybrid's hole model bends its reduced gradient at `t = 1` with a slope jump (RD3.25);
+    /// The hybrid's hole model bends its reduced gradient at `t = 1` with a slope jump;
     /// LDA and PBE are smooth.
     fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
         if self.kind != crate::Semilocal::Hse06 {

@@ -1,10 +1,10 @@
-//! SY-3.4 E1: the Pauli-direct tapering map (`Taper::map_term`, `Taper::operator`) against the
+//! The Pauli-direct tapering map (`Taper::map_term`, `Taper::operator`) against the
 //! per-generator Clifford composition `U_j (.) U_j` it replaced. The reference below is that
 //! composition, written out with the public algebra only (it is the test's oracle, not a path of
 //! the engine): on the H2, LiH and H2O Hamiltonians and on their fermionic, qubit-excitation and
 //! coupled-exchange pools, both give the same Pauli strings and coefficients to 2e-15 (relative to
 //! the coefficient, at least one). The Hamiltonian is tapered through `Taper::hamiltonian`, which
-//! drops the noise terms the tapering report counts (SY-3.3a): the composition runs on the
+//! drops the noise terms the tapering report counts: the composition runs on the
 //! Hamiltonian less those terms.
 use mandacaru_algebra::{Basis, Encoding, Operator, Term};
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};

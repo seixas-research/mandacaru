@@ -235,7 +235,7 @@ def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, kryl
             calculation.native_reference, reference.hamiltonian, problem, state,
             [list(map(float, k)) for k in points], eta_ha=eta_ha, axis_ha=axis_ha, krylov=krylov)
     else:
-        lattice, pbc, _, _ = kspace.structure(calculation)
+        lattice, pbc = kspace.structure(calculation)
         text, explicit = kspace.path_arguments(path)
         raw = _native.bloch_path_spectral_function(
             calculation.native_reference, reference.hamiltonian, problem, state, lattice, list(pbc),

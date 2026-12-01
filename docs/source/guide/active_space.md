@@ -327,6 +327,18 @@ demand, and the Pauli coefficients move only at the transform's round-off (1e-17
 this is the stored size of the tensor, not a lower peak memory of the run
 ([the scalability guide](scalability.md)).
 
+With `"symmetry": True` a molecule's tensor is stored once more reduced: an element
+`<pq|rs>` of real orbitals is nonzero only when the point-group irreps of its four orbitals
+multiply to the totally symmetric one, so the tensor keeps one packed block per irrep of an
+orbital pair and reads the other elements as zero (85 of 231 numbers for the six active
+orbitals of water in `C2v`, 1444 of 9316 for the 16 orbitals of a linear H4 chain in `D2h`).
+Every stored number is the number of the unblocked tensor, bit for bit. It is done only when
+the point group's operations are unitary on the orbitals to 1e-8 and the left-out elements,
+all of them when there are few and a sample otherwise, are measured below 1e-8 Ha; a molecule
+turned off the grid axes, an orbital with no irrep or a packed integral table keep the whole
+packed tensor, and the `two_body_blocks` line of the
+[run log](#run-log-two-body-blocks) says which and why.
+
 Densities, cube files and natural orbitals work with a truncated space: frozen
 occupied orbitals are included, deleted virtual ones are not, and the electron
 count is exact. Variational forces of `vqe` and `adapt-vqe` include the response
@@ -365,10 +377,10 @@ Pauli coefficients, a few 1e-12 Ha on 16 spinors) and stays inside its error bou
 `(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it is the dense force at a
 truncation of 0 and raises `NotImplementedError` at a truncation above 0 (the derivative
 of the dropped leaf pairs is not implemented). `measurement_scheme="double-factorized"`
-on a spinor model measures with complex Givens networks when the two-body representation
-is dense, and raises `NotImplementedError` on a double-factorized spinor model (it needs
-the dense representation); the memory of the representation is in
-[the scalability guide](scalability.md).
+on a spinor model measures with complex Givens networks: from the tensor's own
+factorization when the two-body representation is dense, and from the model's own leaves
+(its operator, truncation included) when it is double-factorized; the memory of the
+representation is in [the scalability guide](scalability.md).
 A partition that cuts an exactly degenerate group of spinors (levels within
 1e-8 Ha, more than one pair) raises `NotImplementedError` naming the group:
 choose the counts or indices so that the cut falls between groups.
@@ -423,10 +435,9 @@ and an empty spinor, which is not turned, so its spinors have no label. So does 
 unlabeled spinor, and the `pool_point_group` line gives the reason.
 
 A spinor crystal takes the same key at one k-point only. With `crystal_orbitals="k-space"`
-the labels need a 1 x 1 x 1 mesh and the dense two-body representation; a larger mesh (a
-degenerate cluster of several momenta, turned into eigenvectors of the point group, would
-mix their labels) and a double-factorized spinor model raise `NotImplementedError` naming
-the reason. On an HCl crystal at Gamma (generators C2 and C4) the `spin-orbit` pool goes
+the labels need a 1 x 1 x 1 mesh and the dense two-body representation; a larger mesh (the
+characters at several momenta are not verified) and a double-factorized spinor model raise
+`NotImplementedError` naming the reason. On an HCl crystal at Gamma (generators C2 and C4) the `spin-orbit` pool goes
 from 88 to 32 operators and the `spin-orbit-generalized` pool from 1350 to 340.
 
 What a model with labels does not offer:

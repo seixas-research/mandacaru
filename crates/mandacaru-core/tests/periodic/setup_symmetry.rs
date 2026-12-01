@@ -92,8 +92,9 @@ fn wedge_cell(name: &str) -> Cell {
     }
 }
 
-/// Orbit labels of a mesh under `k -> k W` and `k -> -k`, by brute force.
-fn orbits(mesh: &[f64], rotations: &[[i32; 9]]) -> Vec<usize> {
+/// Orbit labels of a mesh under `k -> s k W` for the `signs` `s` (`[1, -1]`: with time reversal),
+/// by brute force.
+fn orbits(mesh: &[f64], rotations: &[[i32; 9]], signs: &[f64]) -> Vec<usize> {
     let n = mesh.len() / 3;
     let mut label = vec![usize::MAX; n];
     for i in 0..n {
@@ -105,7 +106,7 @@ fn orbits(mesh: &[f64], rotations: &[[i32; 9]]) -> Vec<usize> {
         while let Some(j) = stack.pop() {
             let k = [mesh[3 * j], mesh[3 * j + 1], mesh[3 * j + 2]];
             for w in rotations {
-                for sign in [1., -1.] {
+                for &sign in signs {
                     let image: [f64; 3] = std::array::from_fn(|a| {
                         sign * (0..3).map(|b| k[b] * f64::from(w[3 * b + a])).sum::<f64>()
                     });
@@ -142,7 +143,11 @@ fn the_mesh_wedges_are_the_orbits_of_the_full_mesh() {
             .unwrap();
         let wedge = sym.mesh(&ctx, size, gamma).unwrap();
         // Orbit sizes by brute force, weight x N_k = orbit size.
-        let label = orbits(&points_of(&wedge.full), &sym.distinct_rotations());
+        let label = orbits(
+            &points_of(&wedge.full),
+            &sym.distinct_rotations(),
+            &[1., -1.],
+        );
         let mut sizes: Vec<usize> = (0..label.len())
             .filter(|&i| label[i] == i)
             .map(|i| label.iter().filter(|&&l| l == i).count())
@@ -182,6 +187,70 @@ fn the_mesh_wedges_are_the_orbits_of_the_full_mesh() {
 }
 fn points_of(full: &[[f64; 3]]) -> Vec<f64> {
     full.iter().flatten().copied().collect()
+}
+
+#[test]
+fn the_little_group_of_a_field_is_the_stabilizer_of_its_direction() {
+    // A kick along `e` keeps the unitary operations with `R e = e`: C4v (8) for a cubic axis,
+    // C3v (6) for a body diagonal, C2v (4) for a face diagonal, one mirror (2) for a direction
+    // in a mirror plane and the identity for a generic one; Al and Si (nonsymmorphic, with
+    // translations of 1/4) alike. The mesh is reduced by those operations without time reversal.
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    for (name, cell) in [("al", aluminum()), ("si", silicon(12))] {
+        let whole = cell.symmetry();
+        assert_eq!(whole.len(), 48, "{name}");
+        let inverse = cell.lattice.try_inverse().unwrap();
+        for (axis, order) in [
+            ([0., 0., 1.], 8),
+            ([1., 1., 1.], 6),
+            ([1., 1., 0.], 4),
+            ([1., 0.3, 0.], 2),
+            ([1., 0.37, 0.11], 1),
+        ] {
+            let little = whole.clone().keeping_field(axis).unwrap();
+            assert_eq!(little.len(), order, "{name} {axis:?}");
+            let e = nalgebra::Vector3::from(axis).normalize();
+            for k in 0..little.len() {
+                let rotation = cell.lattice * little.rotation(k).map(f64::from) * inverse;
+                assert!((rotation * e - e).norm() < 1e-8, "{name} {axis:?} {k}");
+            }
+            for (size, gamma) in [([4, 4, 4], true), ([3, 3, 3], true)] {
+                let kept = little.clone().keeping_mesh(size, gamma).unwrap();
+                let wedge = kept.mesh(&ctx, size, gamma).unwrap();
+                // The orbits of the little group alone, without `k -> -k`.
+                let label = orbits(&points_of(&wedge.full), &kept.distinct_rotations(), &[1.]);
+                let mut sizes: Vec<usize> = (0..label.len())
+                    .filter(|&i| label[i] == i)
+                    .map(|i| label.iter().filter(|&&l| l == i).count())
+                    .collect();
+                let mut got: Vec<usize> = wedge
+                    .weights
+                    .iter()
+                    .map(|w| (w * label.len() as f64).round() as usize)
+                    .collect();
+                sizes.sort();
+                got.sort();
+                assert_eq!(sizes, got, "{name} {axis:?} {size:?}");
+                let all = whole.clone().keeping_mesh(size, gamma).unwrap();
+                let full = all.mesh(&ctx, size, gamma).unwrap();
+                println!(
+                    "{name} e = {axis:?} on {size:?}: {} operations, {} k-points (the whole \
+                     group with time reversal: {} of {})",
+                    little.len(),
+                    wedge.points.len(),
+                    full.points.len(),
+                    wedge.full.len()
+                );
+                if order == 1 {
+                    // No time-reversal pairing: a generic field keeps the whole mesh.
+                    assert_eq!(wedge.points.len(), wedge.full.len(), "{name} {size:?}");
+                } else {
+                    assert!(wedge.points.len() < wedge.full.len(), "{name} {size:?}");
+                }
+                assert!(wedge.points.len() >= full.points.len(), "{name} {size:?}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -24,7 +24,7 @@ fn state(n: usize, seed: u64, complex: bool) -> Vec<C64> {
 
 /// The value of every measured string, products included, read as a device reads it: the
 /// rotated `Z` string after the basis's rotations, `<psi|U^dag Z U|psi>`.
-fn measured_values(
+pub(crate) fn measured_values(
     ctx: &Context,
     basis: &Basis,
     n: usize,
@@ -87,7 +87,7 @@ fn measured_rdms_are_the_state_rdms_in_every_mapping() {
             let encoding = Encoding::new(mapping, 8, [2, 1]).unwrap();
             let basis = Basis::new(&ctx, &encoding, true).unwrap();
             let psi = state(basis.len(), 17, complex);
-            let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+            let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
             let labels = plan.observables();
             let values = measured_values(&ctx, &basis, encoding.n_qubits(), &plan, &psi);
             // The rotated reading of each string is its unrotated expectation.
@@ -141,10 +141,10 @@ fn measured_rdms_are_the_state_rdms_in_every_mapping() {
 fn the_plan_refuses_a_budget_it_would_exceed_and_wrong_values() {
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let encoding = Encoding::new("jordan_wigner", 8, [2, 1]).unwrap();
-    let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+    let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
     let count = plan.observables().len();
-    assert!(RdmMeasurement::new(&ctx, &encoding, Some(count)).is_ok());
-    let refused = RdmMeasurement::new(&ctx, &encoding, Some(count / 2))
+    assert!(RdmMeasurement::new(&ctx, &encoding, None, Some(count)).is_ok());
+    let refused = RdmMeasurement::new(&ctx, &encoding, None, Some(count / 2))
         .err()
         .unwrap();
     assert!(
@@ -169,7 +169,7 @@ fn the_plan_refuses_a_budget_it_would_exceed_and_wrong_values() {
 fn a_fifty_qubit_plan_is_polynomial() {
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", 50, [5, 5]).unwrap();
-    let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+    let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
     let count = plan.observables().len();
     eprintln!(
         "50 qubits: {count} strings, native peak {} MB",
@@ -200,7 +200,7 @@ fn each_basis_rotates_its_strings_to_z_exactly() {
     for mapping in ["jordan_wigner", "bravyi_kitaev"] {
         let encoding = Encoding::new(mapping, 8, [2, 1]).unwrap();
         let n = encoding.n_qubits();
-        let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+        let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
         let labels = plan.observables();
         let requests = plan.requests();
         assert_eq!(requests.len(), plan.bases());
@@ -252,7 +252,7 @@ fn a_fifty_qubit_grouping_finishes() {
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", 50, [5, 5]).unwrap();
     let start = std::time::Instant::now();
-    let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+    let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
     eprintln!(
         "50 qubits: {} strings in {} bases, {:.1} s",
         plan.observables().len(),
@@ -268,7 +268,7 @@ fn a_fifty_qubit_grouping_finishes() {
 fn the_structured_grouping_is_close_to_first_fit() {
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", 24, [3, 3]).unwrap();
-    let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+    let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
     let labels = plan.observables();
     let start = std::time::Instant::now();
     let first_fit = mandacaru_quantum::measurement::qwc(&ctx, &labels, None)
@@ -292,7 +292,7 @@ fn paired_occupations_double_the_variance_of_their_sum() {
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let encoding = Encoding::new("jordan_wigner", 4, [1, 1]).unwrap();
     let basis = Basis::new(&ctx, &encoding, true).unwrap();
-    let plan = RdmMeasurement::new(&ctx, &encoding, None).unwrap();
+    let plan = RdmMeasurement::new(&ctx, &encoding, None, None).unwrap();
     // The sector holds |a0 b0>, |a0 b1>, |a1 b0>, |a1 b1>; keep only the paired two.
     let mut psi = vec![C64::default(); basis.len()];
     let (paired, excited) = (0.95f64, (1. - 0.95f64 * 0.95).sqrt());

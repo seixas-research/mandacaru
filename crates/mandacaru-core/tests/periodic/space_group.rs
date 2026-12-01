@@ -318,6 +318,202 @@ fn detect_refuses_a_moment_list_that_does_not_match_the_atoms() {
     assert!(kept.counts().0 >= 1);
 }
 
+/// A collinear detection keeps the operations that map each atom onto an atom of its moment; with
+/// the spin flips asked for it also keeps those that map it onto the opposite moment, flagged. A
+/// ferromagnet and a moment-free list keep no flip, and the two detections then agree.
+#[test]
+fn a_collinear_detection_keeps_the_spin_flips_only_when_asked() {
+    use mandacaru_math::Context;
+    use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
+
+    let rows = [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 12.0]];
+    let frac = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]];
+    let species = [1, 1];
+    let structure = Structure::from_rows(rows, &frac, &species);
+    let ctx = Context::new(Some(1), 10_000_000).unwrap();
+    let run = |magnetism: Magnetism| detect(&ctx, &structure, &magnetism, Tolerances::DEFAULT);
+
+    let moments = vec![1., -1.];
+    let plain = run(Magnetism::Collinear(moments.clone())).unwrap();
+    let flipping = run(Magnetism::Collinear(moments.clone()).with_spin_flips()).unwrap();
+    assert!(Magnetism::Collinear(moments).with_spin_flips().flips_spin());
+    // Every kept operation of the plain detection is kept, unflipped, by the flipping one.
+    for (s, anti) in plain.kept() {
+        assert!(!anti && !plain.flips[s]);
+        assert!(flipping.kept().any(|(t, _)| t == s) && !flipping.flips[s]);
+    }
+    assert_eq!(plain.flipped_count(), 0);
+    assert_eq!(flipping.flipped_count(), plain.counts().0);
+    assert_eq!(flipping.counts().0, 2 * plain.counts().0);
+    assert_eq!(flipping.magnetism.name(), "collinear");
+    // Setting the flips aside gives the detection that was never asked for them, whole: the
+    // setup keeps the flips only where they pay and falls back to this one.
+    let stripped = flipping.clone().without_flips();
+    assert_eq!(stripped.filter, plain.filter);
+    assert_eq!(stripped.flips, plain.flips);
+    assert_eq!(stripped.flipped_count(), 0);
+    assert_eq!(stripped.counts(), plain.counts());
+
+    // Moments of one sign (or the same within the tolerance): nothing exchanges the channels.
+    for moments in [vec![1., 1.], vec![1., 1.00005], vec![1., 0.]] {
+        let plain = run(Magnetism::Collinear(moments.clone())).unwrap();
+        let flipping = run(Magnetism::Collinear(moments).with_spin_flips()).unwrap();
+        assert_eq!(flipping.flipped_count(), 0);
+        assert_eq!(flipping.counts(), plain.counts());
+        assert_eq!(flipping.flips, vec![false; flipping.flips.len()]);
+    }
+    // A moment within the tolerance of its opposite is one class: the two atoms exchange.
+    let nearly = run(Magnetism::Collinear(vec![1., -1.00005]).with_spin_flips()).unwrap();
+    assert_eq!(nearly.counts(), flipping.counts());
+    // A spinor moment keeps its anti-unitary operations and no flip.
+    let axial = run(Magnetism::Axial(vec![[0., 0., 1.], [0., 0., -1.]]).with_spin_flips()).unwrap();
+    assert_eq!(axial.flipped_count(), 0);
+}
+
+/// Type-II NiO in its four-atom rhombohedral cell (the cell of `test_magnetic_symmetry.py`): the
+/// moments keep 12 of the 24 operations of the species, and the exchange of the spin channels
+/// keeps all 24 (the detection's count; the grid may carry fewer, which the setup then drops).
+#[test]
+fn type_ii_nickel_oxide_has_24_operations_with_the_spin_flips_and_12_without() {
+    use mandacaru_math::Context;
+    use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
+
+    let a = 4.17 * 1.889_726_124_565_062;
+    let rows = [
+        [a, a / 2., a / 2.],
+        [a / 2., a, a / 2.],
+        [a / 2., a / 2., a],
+    ];
+    let positions = [
+        [0., 0., 0.],
+        [0., a / 2., a / 2.],
+        [a / 2., 0., 0.],
+        [a / 2., a / 2., a / 2.],
+    ];
+    let structure = Structure::from_positions(rows, &positions, &[28, 28, 8, 8]).unwrap();
+    let ctx = Context::new(Some(1), 100_000_000).unwrap();
+    let moments = vec![2., -2., 0., 0.];
+    let species = detect(&ctx, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap();
+    let plain = detect(
+        &ctx,
+        &structure,
+        &Magnetism::Collinear(moments.clone()),
+        Tolerances::DEFAULT,
+    )
+    .unwrap();
+    let flipping = detect(
+        &ctx,
+        &structure,
+        &Magnetism::Collinear(moments).with_spin_flips(),
+        Tolerances::DEFAULT,
+    )
+    .unwrap();
+    println!(
+        "NiO type II: {} operations of the species, {} keep the moments, {} with the flips ({} \
+         exchanging the channels)",
+        species.counts().0,
+        plain.counts().0,
+        flipping.counts().0,
+        flipping.flipped_count()
+    );
+    assert_eq!(species.counts().0, 24);
+    assert_eq!(plain.counts().0, 12);
+    assert_eq!(flipping.counts().0, 24);
+    assert_eq!(flipping.flipped_count(), 12);
+
+    // The setup keeps the 24 only where the flips list fewer points of the mesh than the 12 do
+    // (`detect_used`, the rule the views and the setup share): a doubled cell's flip is a
+    // translation, whose rotation the 12 already have.
+    use mandacaru_periodic::kpath::{detect_used, irreducible_zone, SpinFlipRequest};
+    let (size, gamma) = ([2, 2, 2], true);
+    let with = irreducible_zone(&ctx, &flipping, size, gamma)
+        .unwrap()
+        .mesh
+        .points
+        .len();
+    let without = irreducible_zone(&ctx, &plain, size, gamma)
+        .unwrap()
+        .mesh
+        .points
+        .len();
+    let request = |hubbard, used| SpinFlipRequest {
+        functional: "lda",
+        hubbard,
+        mesh: Some((size, gamma)),
+        used,
+    };
+    let moments = Magnetism::Collinear(vec![2., -2., 0., 0.]);
+    let tolerances = Tolerances::DEFAULT;
+    let kept = |request: &SpinFlipRequest| {
+        detect_used(&ctx, &structure, moments.clone(), tolerances, request)
+            .unwrap()
+            .counts()
+            .0
+    };
+    println!("NiO type II on the 2x2x2 mesh: {with} points with the flips, {without} without");
+    assert_eq!(
+        kept(&request(false, None)),
+        if with < without { 24 } else { 12 }
+    );
+    // DFT+U cannot average with the exchange; a crystal's own answer replaces the rule.
+    assert_eq!(kept(&request(true, None)), 12);
+    assert_eq!(kept(&request(false, Some(true))), 24);
+    assert_eq!(kept(&request(false, Some(false))), 12);
+}
+
+/// The rule the setup and the views share for the operations that exchange the spin channels, on
+/// four H atoms of a plaquette (up on `+-x`, down on `+-y`: the swap is a quarter turn, a rotation
+/// the 8 operations that keep the moments do not have, so it reduces the 3 x 3 x 3 mesh): the 16
+/// operations are kept for a plain model, the 8 for DFT+U, a meta-GGA, an rVV10 correlation and a
+/// hybrid, which cannot average with the exchange, and for a run with no mesh to reduce; a
+/// crystal's own answer replaces the rule.
+#[test]
+fn the_views_keep_the_swap_of_a_plaquette_for_a_plain_model_only() {
+    use mandacaru_math::Context;
+    use mandacaru_periodic::kpath::{detect_used, SpinFlipRequest};
+    use mandacaru_periodic::space_group::{Magnetism, Structure, Tolerances};
+
+    let side = 7.;
+    let rows = [[side, 0., 0.], [0., side, 0.], [0., 0., side]];
+    let u = 1.75;
+    let positions = [[u, 0., 0.], [-u, 0., 0.], [0., u, 0.], [0., -u, 0.]];
+    let structure = Structure::from_positions(rows, &positions, &[1; 4]).unwrap();
+    let ctx = Context::new(Some(1), 100_000_000).unwrap();
+    let moments = Magnetism::Collinear(vec![0.8, 0.8, -0.8, -0.8]);
+    let kept = |functional: &str, hubbard, mesh, used| {
+        let request = SpinFlipRequest {
+            functional,
+            hubbard,
+            mesh,
+            used,
+        };
+        detect_used(
+            &ctx,
+            &structure,
+            moments.clone(),
+            Tolerances::DEFAULT,
+            &request,
+        )
+        .unwrap()
+        .counts()
+        .0
+    };
+    let mesh = Some(([3, 3, 3], true));
+    assert_eq!(kept("lda", false, mesh, None), 16);
+    assert_eq!(kept("pbe", false, mesh, None), 16);
+    for (what, count) in [
+        ("DFT+U", kept("lda", true, mesh, None)),
+        ("meta-GGA", kept("r2scan", false, mesh, None)),
+        ("rVV10", kept("pbe+rvv10", false, mesh, None)),
+        ("hybrid", kept("hse06", false, mesh, None)),
+        ("no mesh", kept("lda", false, None, None)),
+    ] {
+        assert_eq!(count, 8, "{what}");
+    }
+    assert_eq!(kept("lda", false, None, Some(true)), 16);
+    assert_eq!(kept("lda", false, mesh, Some(false)), 8);
+}
+
 /// Hexagonal hcp Mg is `P6_3/mmc` (No. 194, 24 operations) however it enters: the log's report
 /// and the setup's operations read one structure. A cubic cell cannot show a lattice read as
 /// columns where rows are meant (its matrix is symmetric); a hexagonal one gets the wrong metric.

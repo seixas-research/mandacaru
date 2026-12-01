@@ -129,14 +129,15 @@ pub(super) fn gauge_invariant_kinetic(
             }
         }
     }
+    // A mesh reduced to the stars of a group lists one point of each: the current is completed
+    // by the group like `tau` below, before `tau~` and the Fock matrix read it point by point.
+    let mut current = {
+        let mut complete = vec![0f64; current.len()];
+        sym_polar_fields(c, &current, &mut complete)?;
+        complete
+    };
     let mut tau = c.context.allocate::<f64>(c.spins * n)?;
-    for s in 0..c.spins {
-        sym_field(
-            c,
-            &raw[s * n..(s + 1) * n],
-            &mut tau.as_mut_slice()[s * n..(s + 1) * n],
-        );
-    }
+    sym_spin_fields(c, &raw, tau.as_mut_slice())?;
     for value in tau.as_mut_slice() {
         *value = value.max(0.);
     }

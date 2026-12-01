@@ -3,6 +3,7 @@ use crate::arrays::{array, error, layout};
 use crate::context::{context_or, PyContext};
 use mandacaru_math::LengthUnit;
 use mandacaru_molecular::symmetry::{ATOM_MATCH_TOLERANCE, MOLECULE_TOLERANCE};
+use mandacaru_periodic::kpath::{detect_used, SpinFlipRequest};
 use mandacaru_periodic::point_group::PointGroup;
 use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use nalgebra::Matrix3;
@@ -12,15 +13,37 @@ use pyo3::types::{PyDict, PySlice};
 use std::sync::Mutex;
 
 /// The space group of `geometry` (the native geometry, Bohr) for the initial moments and the
-/// spinor kind: the one detection (`space_group::detect`) the calculation's setup runs.
+/// spinor kind: the one detection (`space_group::detect`) the calculation's setup runs, with the
+/// operations that exchange the spin channels where the setup would keep them (`detect_used`: the
+/// model can average with the exchange and they reduce the `mesh`, `(size, gamma)`; without a
+/// mesh none can), or as the calculation's `crystal` says once it has one. The real-space grid,
+/// unknown before a run, filters nothing. A `mesh` with more than one point along an axis the
+/// geometry is not periodic along (a `kpts` the run would refuse) counts as no mesh: the view
+/// does not raise, and shows the group of the operations that keep every moment.
 #[pyfunction]
-#[pyo3(signature = (geometry, *, moments=None, moment_vectors=None, spinor=false, context=None))]
+#[pyo3(signature = (
+    geometry,
+    *,
+    moments=None,
+    moment_vectors=None,
+    spinor=false,
+    functional="lda",
+    hubbard_u=None,
+    mesh=None,
+    crystal=None,
+    context=None,
+))]
+#[allow(clippy::too_many_arguments)]
 pub fn crystal_symmetry<'py>(
     py: Python<'py>,
     geometry: PyRef<'py, crate::geometry::PyGeometry>,
     moments: Option<Bound<'py, PyAny>>,
     moment_vectors: Option<Bound<'py, PyAny>>,
     spinor: bool,
+    functional: &str,
+    hubbard_u: Option<&str>,
+    mesh: Option<([usize; 3], bool)>,
+    crystal: Option<PyRef<'py, crate::periodic::PyCrystal>>,
     context: Option<&Bound<'py, PyContext>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let geometry = &geometry.inner;
@@ -31,12 +54,22 @@ pub fn crystal_symmetry<'py>(
     // detections here hold a few atom maps and nothing else.
     let ctx = context_or(context, Some(1))?;
     let tolerances = Tolerances::DEFAULT;
+    let used = used_by(crystal.as_deref());
+    let mesh = mesh.filter(|(size, _)| {
+        mandacaru_periodic::kpath::require_periodic_axes(geometry.pbc(), *size).is_ok()
+    });
     let (detection, id) = py
         .detach(|| {
             let structure =
                 Structure::from_positions(*geometry.cell(), geometry.positions(), &species)?;
             let magnetism = Magnetism::of(spinor, vectors.as_deref().unwrap_or(&[]), &tolerances)?;
-            let detection = detect(&ctx, &structure, &magnetism, tolerances)?;
+            let request = SpinFlipRequest {
+                functional,
+                hubbard: hubbard_u.is_some(),
+                mesh,
+                used,
+            };
+            let detection = detect_used(&ctx, &structure, magnetism, tolerances, &request)?;
             let id = detection.identify(&structure)?;
             Ok::<_, mandacaru_math::Error>((detection, id))
         })
@@ -84,6 +117,16 @@ pub fn crystal_symmetry<'py>(
     dict.set_item("n_anti_unitary", n_anti_unitary)?;
 
     Ok(dict)
+}
+
+/// What the calculation's `crystal` says about the operations that exchange the spin channels:
+/// whether it averages with them, `None` when it has no operation at all (a `symmetry=False` run
+/// reduces nothing, so it says nothing of the group `symmetry=True` would keep) or there is no
+/// crystal yet.
+pub(crate) fn used_by(crystal: Option<&crate::periodic::PyCrystal>) -> Option<bool> {
+    crystal
+        .filter(|crystal| !crystal.inner.permutations.is_empty())
+        .map(|crystal| crystal.inner.flipped_operations() > 0)
 }
 
 pub(crate) fn parse_moments<'py>(
@@ -197,6 +240,7 @@ pub fn symmetry_log_fields<'py>(
         Some(setup) => py.detach(|| setup.kmesh_report(&ctx)).map_err(error)?,
         None => None,
     };
+    let flipped_operations = crystal.as_ref().map_or(0, |c| c.inner.flipped_operations());
 
     let pairs = py
         .detach(|| {
@@ -214,6 +258,7 @@ pub fn symmetry_log_fields<'py>(
                 unrestricted,
                 spin_orbit,
                 kmesh,
+                flipped_operations,
             };
             mandacaru_engine::run_log::symmetry_fields(&ctx, &input)
         })

@@ -1,4 +1,4 @@
-"""MG-F4: every cell of the forces table reaches the Rust analytic route.
+"""Every cell of the forces table reaches the Rust analytic route.
 
 The 30 cells are {molecule, crystal} x {LDA, PBE, r2SCAN, rVV10, HSE06} x {unpolarized,
 spin-polarized, spin-orbit}. Their accuracy is gated in Rust (``dev_plan/STATUS.md`` section 2a
@@ -59,11 +59,11 @@ def test_a_molecular_force_is_the_analytic_gradient(xc, spin):
 
 
 def test_a_magnetic_spinor_hybrid_crystal_force_comes_from_the_periodic_engine():
-    """F2b: HSE06 on a spin-orbit dataset with nonzero moments is a magnetic spinor hybrid (not
+    """HSE06 on a spin-orbit dataset with nonzero moments is a magnetic spinor hybrid (not
     time-reversal symmetric); its force is analytic (gated in Rust by
     ``periodic_gradient_spinor_hybrid_magnetic``). The moments start antiparallel: this stretched
     H2 is antiferromagnetic, and from parallel moments the spinor SCF turns them through the
-    unpolarized saddle (NC-6, the smooth noncollinear functional lets them turn)."""
+    unpolarized saddle (the smooth noncollinear functional lets them turn)."""
     atoms = _crystal("spin-polarized")
     atoms.set_initial_magnetic_moments([1.0, -1.0])
     atoms.calc = Mandacaru(method="dft", xc="hse06", paw_dataset="pbe-fr", grid_spacing=0.45,

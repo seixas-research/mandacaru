@@ -40,7 +40,7 @@ pub use exchange_pieces::ExchangePieces;
 pub use integrals::MolecularIntegrals;
 use mandacaru_math::Error;
 use mandacaru_math::SpatialGrid;
-pub use scf::{MeanField, ProjectionGroup, ScfOptions};
+pub use scf::{FockBlocking, MeanField, ProjectionGroup, ScfOptions};
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }

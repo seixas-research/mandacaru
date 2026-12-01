@@ -76,6 +76,9 @@ impl QuantumProblem {
         Ok(dropped)
     }
 
+    /// The problem a symmetry step restricts, copied: the same Hamiltonian, register kind, pool,
+    /// symmetry records and factorized measurement plan, so that no restriction changes what the
+    /// problem measures or silently loses how. Refused after a taper, a symmetry sector or an HVA.
     fn clone_for_symmetry(&self, what: &str) -> Result<Self> {
         if self.taper.is_some() {
             return Err(invalid(&format!(
@@ -135,6 +138,12 @@ impl QuantumProblem {
         out.point_symmetry = self.point_symmetry.clone();
         out.pool_pruning = self.pool_pruning.clone();
         out._pool_metadata = ctx.reserve(product(&[out.pool.len(), 256])?)?;
+        // The restrictions built on this copy filter the pool and record the symmetry; none of
+        // them touches the Hamiltonian, so the plan that measures it stays the plan of the copy.
+        // `taper` refuses a plan by name (the plan reads the untapered register), as `copy` does.
+        if let Some(plan) = &self.factorized {
+            out.factorize(plan.copy_into(ctx)?)?;
+        }
         if self.sparse.is_some() {
             out.sparse = Some(super::sparse::SparseMatrix::new(
                 &out.context,
@@ -490,7 +499,7 @@ impl QuantumProblem {
     /// the generators it was tapered by (its Hamiltonian is on the tapered register, where
     /// nothing is left to find), in the untapered register's bit order.
     ///
-    /// The search is the tapering's (SY-3.3b): it ignores the terms below `TAPER_CUT`, so the
+    /// The search is the tapering's: it ignores the terms below `TAPER_CUT`, so the
     /// sector and `taper=True` find the same generators. The terms it ignored that break a label
     /// are removed by [`Self::attach_register`] ([`Self::symmetry_search`] returns them).
     pub fn symmetry_labels(&self) -> Result<Option<SectorLabels>> {

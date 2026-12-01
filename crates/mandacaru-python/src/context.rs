@@ -497,15 +497,24 @@ impl PyContext {
     ) -> PyResult<Vec<f64>> {
         self.count_expectations_impl(py, labels, counts)
     }
-    /// `(values, standard errors)` of `labels` read off bit-string counts
+    /// `(values, standard errors)` of `labels` read off the bit-string `counts` of `basis`,
+    /// measured after the Pauli rotations `circuit` at `angles`. With a `verifier`, the counts
+    /// that violate a symmetry diagonal in that frame are discarded first
+    /// (`verification::Verifier::read`); without one the frame is not read
     /// (`measurement::count_statistics`).
+    #[pyo3(signature=(labels,counts,circuit,angles,basis,verifier=None))]
+    #[allow(clippy::too_many_arguments)]
     fn count_statistics(
         &self,
         py: Python<'_>,
         labels: Vec<String>,
-        counts: Vec<(String, f64)>,
+        counts: std::collections::HashMap<String, f64>,
+        circuit: Vec<String>,
+        angles: Vec<f64>,
+        basis: &str,
+        verifier: Option<PyRef<'_, crate::verification::PyVerifier>>,
     ) -> PyResult<(Vec<f64>, Vec<f64>)> {
-        self.count_statistics_impl(py, labels, counts)
+        self.count_statistics_impl(py, labels, counts, (circuit, angles, basis), verifier)
     }
     /// `(groups, identity)`: the qubit-wise-commuting measurement groups of a Hamiltonian's
     /// strings above `atol`, `[(basis, [(label, re, im)])]`, and its identity coefficient

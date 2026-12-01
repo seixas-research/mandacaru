@@ -97,7 +97,7 @@ fn first_order_gap_at(
 /// has `zeta = 1` where the potential is not differentiable, so no finite difference follows its
 /// kernel. The bond midpoint of H2 is a symmetry point: its gradients are round-off (`1e-14`) with
 /// `omega~` of order one, and PBE's first-order Fock missed the builder by 7.4e-3 of its scale there
-/// (RD3.24 NC-2c: the layer's mixture quotient had no digits at a point whose gradients carry no
+/// (the layer's mixture quotient had no digits at a point whose gradients carry no
 /// information).
 #[test]
 fn the_spinor_first_order_fock_of_a_magnetized_reference_is_the_derivative_of_the_builder() {
@@ -249,7 +249,7 @@ fn the_spinor_first_order_fock_of_bent_h3_is_the_derivative_of_the_builder() {
 }
 
 /// The PBE kernel at a magnetized reference, on the fixture that missed the finite difference of
-/// the builder by 7.6e-4 of 1.0e-1 at every step from 1e-3 to 4e-5 (RD3.24 NC-2c: the bond
+/// the builder by 7.6e-4 of 1.0e-1 at every step from 1e-3 to 4e-5 (the bond
 /// midpoint's round-off gradients, where the layer's mixture quotient had no digits). Its miss at
 /// the amplitudes 1 and 0.01 (a linear term keeps its relative size) is asserted below 1e-6 of
 /// the scale, and so are the spin-conserving roots of the spinor response, which are the

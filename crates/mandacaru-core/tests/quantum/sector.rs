@@ -1,4 +1,4 @@
-//! SY-3.1: the symmetry-sector basis (`sector="symmetry"`): the number sector restricted to the
+//! The symmetry-sector basis (`sector="symmetry"`): the number sector restricted to the
 //! labels of the reference determinant (the Z2 parities of the Hamiltonian, the crystal momentum
 //! and the Abelian point characters), built without listing the number sector.
 //!
@@ -141,7 +141,7 @@ fn pair(ctx: &Context, model: &Model) -> (QuantumProblem, QuantumProblem) {
 /// the interaction `a+_p(alpha) a+_q(beta) a_s(beta) a_r(alpha)` for the quadruples whose
 /// characters multiply to one, so the Hamiltonian conserves the two particle numbers and the
 /// total character of both mirrors. The real water Hamiltonian carries integral noise below the
-/// cut (about 1e-10, SD-9), so its classes are not known by hand: the counts the symmetry sector
+/// cut (about 1e-10), so its classes are not known by hand: the counts the symmetry sector
 /// makes are pinned on this Hamiltonian, where the classes are known, and the real water is
 /// pinned against an enumeration (`z2_loop`) and in `tapering.rs`.
 ///
@@ -416,7 +416,7 @@ fn compare_at_equal_parameters(case: &str, number: &QuantumProblem, restricted: 
     }
     // A dropped generator appended at zero: its gradient on the state of the kept ones.
     // The number problem keeps the integral noise the sector removed, which a dropped generator
-    // can couple: its gradient is zero up to `2 |noise|_1 |G|_1` (SY-3.3b), the report's norm.
+    // can couple: its gradient is zero up to `2 |noise|_1 |G|_1`, the report's norm.
     let noise = restricted
         .symmetry_sector
         .as_ref()
@@ -458,7 +458,11 @@ fn compare_at_equal_parameters(case: &str, number: &QuantumProblem, restricted: 
 /// The hopping and interaction Hamiltonian of four Bloch orbitals with momenta `orbital_k` on
 /// `mesh` (8 qubits, two alpha and two beta electrons), and its number-sector problem in the
 /// Pauli space with the momentum and point characters attached.
-fn chain(ctx: &Context, mesh: [usize; 3], orbital_k: &[[i64; 3]]) -> (Encoding, Operator) {
+pub(crate) fn chain(
+    ctx: &Context,
+    mesh: [usize; 3],
+    orbital_k: &[[i64; 3]],
+) -> (Encoding, Operator) {
     let encoding = Encoding::new("jordan_wigner", 8, [2, 2]).unwrap();
     let eps = [-2.0, -0.8, 0.4, 0.9];
     let m = 4;

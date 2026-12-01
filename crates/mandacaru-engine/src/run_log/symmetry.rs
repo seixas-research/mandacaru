@@ -41,6 +41,11 @@ pub struct SymmetryLogInput<'a> {
     /// What the crystal's setup did with its k mesh (the counts it holds), `None` when there is no
     /// setup record. The request for symmetry is not an input: the block reports the outcome.
     pub kmesh: Option<KMeshReport>,
+    /// How many of the crystal's operations exchange the two spin channels
+    /// (`Crystal::flipped_operations`; 0 without a crystal): the crystal, not its setup, owns the
+    /// fact, so a crystal loaded from a snapshot reports the group it averages with. The block
+    /// names that group.
+    pub flipped_operations: usize,
 }
 
 /// The derived symmetry flags that govern point/space, magnetic and double-group reporting.
@@ -86,7 +91,14 @@ pub fn symmetry_fields(ctx: &Context, input: &SymmetryLogInput<'_>) -> Result<Fi
         let structure =
             Structure::from_positions(input.lattice_rows, input.positions_bohr, &species)?;
         let tolerances = Tolerances::DEFAULT;
-        let magnetism = Magnetism::of(flags.spin_orbit, input.moments.unwrap_or(&[]), &tolerances)?;
+        let mut magnetism =
+            Magnetism::of(flags.spin_orbit, input.moments.unwrap_or(&[]), &tolerances)?;
+        // The crystal says whether it averages with the operations that exchange the spin
+        // channels (a setup's crystal and a snapshot's alike): the block names the group the
+        // calculation used.
+        if input.flipped_operations > 0 {
+            magnetism = magnetism.with_spin_flips();
+        }
         let detection = detect(ctx, &structure, &magnetism, tolerances)?;
         return mandacaru_periodic::space_group::report::crystal_symmetry_fields(
             &detection,
@@ -96,6 +108,7 @@ pub fn symmetry_fields(ctx: &Context, input: &SymmetryLogInput<'_>) -> Result<Fi
                 spinor: flags.spin_orbit,
                 time_reversal: flags.time_reversal,
                 kmesh: input.kmesh,
+                flipped_operations: input.flipped_operations,
             },
         );
     }

@@ -110,6 +110,7 @@ pub fn logged(cell: &Cell) -> std::collections::HashMap<String, String> {
             spinor: false,
             time_reversal: true,
             kmesh: None,
+            flipped_operations: 0,
         },
     )
     .unwrap()

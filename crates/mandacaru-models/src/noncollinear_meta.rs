@@ -1,5 +1,5 @@
-//! The noncollinear meta-GGA (r2SCAN) on the Pauli fields: the four-branch reduction of RD3.24
-//! NC-5.
+//! The noncollinear meta-GGA (r2SCAN) on the Pauli fields: the four-branch extension of the
+//! noncollinear gradient reduction.
 //!
 //! A spinor state's meta-GGA sees the charge `n`, the magnetization `m`, their gradients, the
 //! kinetic density `tau_0` and the spin kinetic density `T = tau_vec`: twenty quantities a point.

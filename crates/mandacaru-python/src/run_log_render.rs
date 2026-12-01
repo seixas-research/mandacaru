@@ -693,6 +693,7 @@ impl PyRunLogRenderer {
         tolerance: f64,
         iterations: i64,
         applications: i64,
+        work: &Bound<'_, PyDict>,
         irreps: Option<Vec<String>>,
         irrep_blocking: &str,
         reference_spin_squared: Option<f64>,
@@ -710,7 +711,12 @@ impl PyRunLogRenderer {
             Option<f64>,
             String,
         )>,
-    ) -> Vec<String> {
+    ) -> PyResult<Vec<String>> {
+        let count = |key: &str| -> PyResult<i64> {
+            work.get_item(key)?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(key.to_string()))?
+                .extract()
+        };
         let root_items: Vec<ExcitationRoot> = roots
             .into_iter()
             .enumerate()
@@ -738,6 +744,11 @@ impl PyRunLogRenderer {
             tolerance,
             iterations,
             applications,
+            pair_products: count("pair_products")?,
+            grid_lanes: count("grid_lanes")?,
+            grid_passes: count("grid_passes")?,
+            poisson_solves: count("poisson_solves")?,
+            xc_evaluations: count("xc_evaluations")?,
             irreps: irrep_blocking,
             reference_spin_squared,
             has_spin_squared,
@@ -745,7 +756,7 @@ impl PyRunLogRenderer {
             has_one_center_xc,
             roots: &root_items,
         };
-        run_log::render_excitations(&block)
+        Ok(run_log::render_excitations(&block))
     }
 
     #[staticmethod]
@@ -775,7 +786,17 @@ impl PyRunLogRenderer {
         energy_drift: f64,
         max_energy_drift: &str,
         worst_norm_error: f64,
-        periodic: Option<(String, Vec<i64>, i64, f64, Vec<f64>, Vec<f64>, String, f64)>,
+        periodic: Option<(
+            String,
+            Vec<i64>,
+            i64,
+            f64,
+            Vec<f64>,
+            Vec<f64>,
+            String,
+            f64,
+            String,
+        )>,
         seconds: f64,
     ) -> Vec<String> {
         let periodic_ref = periodic.as_ref().map(|p| RealTimePeriodic {
@@ -787,6 +808,7 @@ impl PyRunLogRenderer {
             deficit: &p.5,
             diamagnetic_source: &p.6,
             momentum_residual: p.7,
+            symmetry: &p.8,
         });
         let block = RealTimeBlock {
             energy_unit,

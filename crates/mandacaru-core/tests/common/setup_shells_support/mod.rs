@@ -531,6 +531,7 @@ pub fn triangle_input(
         spinor: true,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: Some(std::f64::consts::PI / spacing),
         sigma: Some(1.4 * spacing),
         dataset_files: Some(files),
@@ -596,7 +597,7 @@ pub fn restart(crystal: &mut mandacaru_periodic::Crystal, density: &[f64]) {
 /// hydrogen of [`triangle_species`]: `PEAK exp(-(r / WIDTH)^2)`, 0.22 electrons in all. Measured
 /// 2026-11-16: with it the textured triangle converges in 281 iterations to net moment 0.838 and a
 /// magnetization axis that turns by 1.535 rad, and the Pauli-charge-channel expression of the core
-/// term (the one before MG-F8 5a) misses the reconverged finite difference by 5.7e-6, 3.6e-6 and
+/// term (the earlier formulation) misses the reconverged finite difference by 5.7e-6, 3.6e-6 and
 /// 2.7e-6 Ha/Bohr in the three gated force components (2.7 to 5.7 gates) and by 2.6e-6 to
 /// 3.1e-5 Ha in the six stress entries, where the exact term misses by 6e-10 to 2.4e-7 and 6e-10 to
 /// 1.5e-7. At a peak of 0.05 the displaced SCFs of the force gate no longer converge in 1000

@@ -8,6 +8,101 @@ pub(crate) fn sym_field(c: &Crystal, field: &[f64], out: &mut [f64]) {
     crate::node_map::average(c.grid.index.shape(), &c.permutations, field, out);
 }
 
+/// The operations of the crystal that exchange the two spin channels (a collinear magnet's spin
+/// flips, one flag per kept operation), `None` when none does. Both lists come from the same kept
+/// operations (the setup, or a snapshot the loader checked against its permutations); flags that
+/// do not fit them would average the channels wrongly, so a crystal built by hand with such flags
+/// is an error, not a panic.
+pub(crate) fn spin_flips(c: &Crystal) -> Result<Option<&[bool]>> {
+    let Some(flags) = c.spin_flip.as_deref() else {
+        return Ok(None);
+    };
+    if flags.len() != c.permutations.len() {
+        return Err(invalid(format!(
+            "the crystal lists {} spin-flip flags for {} symmetry operations: they are one list",
+            flags.len(),
+            c.permutations.len()
+        )));
+    }
+    Ok(flags.iter().any(|&f| f).then_some(flags))
+}
+
+/// The group average of a set of spin-resolved fields (`fields` and `out` hold `spins` blocks of
+/// one value per node, channel after channel): the one rule that symmetrizes the density, the
+/// kinetic-energy density and the potentials of a collinear run.
+///
+/// An operation that keeps every moment maps channel `s` onto channel `s` at the image node. An
+/// operation that exchanges the channels (a spin flip, [`spin_flips`]) maps `n_up(r)` onto
+/// `n_down(g r)` and the other way round, so channel `s` of the average sums channel `1 - s` at
+/// the image nodes of those operations. Without a flip every channel is [`sym_field`]'s average
+/// (the same additions in the same order).
+pub(crate) fn sym_spin_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+    let n = c.grid.index.points();
+    debug_assert!(fields.len() == out.len() && fields.len() % n == 0);
+    let Some(flips) = spin_flips(c)? else {
+        for (field, out) in fields.chunks(n).zip(out.chunks_mut(n)) {
+            sym_field(c, field, out);
+        }
+        return Ok(());
+    };
+    // A crystal with flips has two collinear channels, and every caller hands both.
+    if fields.len() != 2 * n || out.len() != 2 * n {
+        return Err(invalid(
+            "a crystal that exchanges the spin channels symmetrizes exactly two fields",
+        ));
+    }
+    let count = c.permutations.len() as f64;
+    crate::node_map::walk(c.grid.index.shape(), &c.permutations, |k, images| {
+        for s in 0..2 {
+            out[s * n + k] = images
+                .iter()
+                .zip(flips)
+                .map(|(&p, &flip)| fields[(s ^ usize::from(flip)) * n + p])
+                .sum::<f64>()
+                / count;
+        }
+    });
+    Ok(())
+}
+
+/// The sum over the whole k-mesh of a polar vector, from its sum over the stars' representatives
+/// (each at its star's weight): `(1 / |G|) sum_g R_g v`, because the contribution of `g k` is
+/// `R_g` times that of `k`. The identity without kept operations (a whole mesh); the part along
+/// a vector every `R_g` fixes is unchanged, so a reduction by the little group of a field `e`
+/// keeps `e . v` as it is and brings the rest to the group's invariant part. A reduced crystal
+/// whose point group is missing or does not list its kept operations is an error, as for
+/// `sym_polar_fields`: the stars' sum alone is not the whole mesh's.
+pub(crate) fn sym_vector(c: &Crystal, vector: [f64; 3]) -> Result<[f64; 3]> {
+    Ok(match star_average(c)? {
+        Some(average) => (average * nalgebra::Vector3::from(vector)).into(),
+        None => vector,
+    })
+}
+
+/// The matrix `(1 / |G|) sum_g R_g` that [`sym_vector`] applies, `None` for a whole mesh (no kept
+/// operation). A caller that sums vectors where it cannot fail takes it once, up front.
+pub(crate) fn star_average(c: &Crystal) -> Result<Option<nalgebra::Matrix3<f64>>> {
+    if c.permutations.is_empty() {
+        return Ok(None);
+    }
+    let group = c
+        .description
+        .as_ref()
+        .and_then(|d| d.point_group.as_ref())
+        .filter(|g| g.len() == c.permutations.len())
+        .ok_or_else(|| {
+            invalid(
+                "completing a vector summed over the k stars needs the point group of the kept \
+                 operations",
+            )
+        })?;
+    let sum = group
+        .rotations()
+        .iter()
+        .fold(nalgebra::Matrix3::zeros(), |t, r| t + r);
+    Ok(Some(sum / group.len() as f64))
+}
+
 /// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
 /// nonempty (each entry maps axial vectors `m`, `v_spin`, `tau_vec`, `d_k` from the crystal
 /// frame to its star image).
@@ -55,18 +150,13 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
         .into_iter()
         .map(|m| m.transpose())
         .collect();
-    let inv_n = 1. / c.permutations.len() as f64;
-    crate::node_map::walk(c.grid.index.shape(), &c.permutations, |k, images| {
-        let mut sum = nalgebra::Vector3::<f64>::zeros();
-        for (&p, m_t) in images.iter().zip(&axial_t) {
-            sum +=
-                m_t * nalgebra::Vector3::new(fields[n + p], fields[2 * n + p], fields[3 * n + p]);
-        }
-        let avg = sum * inv_n;
-        out[n + k] = avg[0];
-        out[2 * n + k] = avg[1];
-        out[3 * n + k] = avg[2];
-    });
+    crate::node_map::average_vectors(
+        c.grid.index.shape(),
+        &c.permutations,
+        &axial_t,
+        &fields[n..],
+        &mut out[n..],
+    );
     Ok(())
 }
 pub(crate) fn reciprocal(c: &Crystal, fft: &mut Fft3, input: &[f64]) -> Result<Buffer<C64>> {
@@ -279,30 +369,24 @@ pub(crate) fn local_potential_with(
             sym_pauli_fields(c, work.as_slice(), v.as_mut_slice())?;
         }
     } else {
-        let mut work = c.context.allocate::<f64>(n)?;
-        for s in 0..c.field_channels() {
+        // Every channel's potential is complete before any is averaged: a spin flip averages
+        // the two channels with each other.
+        let channels = c.field_channels();
+        let mut work = c.context.allocate::<f64>(channels * n)?;
+        for s in 0..channels {
             for k in 0..n {
-                work.as_mut_slice()[k] = xc.as_slice()[s * n + k]
+                work.as_mut_slice()[s * n + k] = xc.as_slice()[s * n + k]
                     + if !c.spinor || s == 0 {
                         electro.potential.as_slice()[k]
                     } else {
                         0.
                     };
             }
-            sym_field(
-                c,
-                work.as_slice(),
-                &mut xc.as_mut_slice()[s * n..(s + 1) * n],
-            );
-            if let Some(v) = &mut kinetic {
-                work.as_mut_slice()
-                    .copy_from_slice(&v.as_slice()[s * n..(s + 1) * n]);
-                sym_field(
-                    c,
-                    work.as_slice(),
-                    &mut v.as_mut_slice()[s * n..(s + 1) * n],
-                );
-            }
+        }
+        sym_spin_fields(c, work.as_slice(), xc.as_mut_slice())?;
+        if let Some(v) = &mut kinetic {
+            work.as_mut_slice().copy_from_slice(v.as_slice());
+            sym_spin_fields(c, work.as_slice(), v.as_mut_slice())?;
         }
     }
     Ok(LocalPotential {

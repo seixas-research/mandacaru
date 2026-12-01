@@ -286,8 +286,8 @@ pub(in crate::excitations) fn state_gradient(
             // The third derivative of the reduction layer is exact (its second change is the
             // derivative of its kernel). The bent H3 (two up, one down) follows reconverged
             // energies to 4e-10 Ha/Bohr and its first-order Fock the builder to 5e-7 of its scale;
-            // H2 with three electrons, since RD3.24 NC-2c, its Fock to 5e-11 (3.6e-12 of 8.0e-2,
-            // 2026-11-29, after the noncollinear GGA layer's regime fix). A fully polarized
+            // H2 with three electrons, since the noncollinear GGA layer's regime fix, its Fock to
+            // 5e-11 (3.6e-12 of 8.0e-2, 2026-11-29). A fully polarized
             // reference (no minority spin anywhere, `zeta = 1` everywhere) is refused: the
             // spin-flip gradient of H2+ misses reconverged energies by 4e-2 to 1.2e-1 Ha/Bohr,
             // because PBE's correlation scales with `phi(zeta)`, whose derivatives diverge at

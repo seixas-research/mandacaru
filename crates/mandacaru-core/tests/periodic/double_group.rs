@@ -7,8 +7,8 @@ use mandacaru_math::{linalg::eigen, storage::Precision, Context, C64};
 use mandacaru_models::spin_orbit;
 use mandacaru_molecular::transform::Model;
 use mandacaru_periodic::{
-    irreps::classify_bloch_bands, irreps::dipole_selection_mask, irreps::irrep_blocked_diagonalize,
-    irreps::track_band_connectivity, space_group::double_group::CorepKind,
+    irreps::classify_bloch_bands, irreps::dipole_selection_mask, irreps::track_band_connectivity,
+    irreps::IrrepProjectors, irreps::COUPLING_TOLERANCE, space_group::double_group::CorepKind,
     space_group::double_group::DoubleGroup, space_group::find, space_group::Cell,
 };
 use mandacaru_quantum::ModelProblem;
@@ -397,8 +397,19 @@ fn dg2_dg3_spinor_bloch_irrep_classification_blocked_diagonalization_and_optics_
         })
         .collect();
 
-    // 1. DG-3: Irrep-blocked generalized diagonalization matches full unblocked solve to < 1e-11.
-    let blocked = irrep_blocked_diagonalize(&dg, &h, &s, &d_ao).unwrap();
+    // 1. Irrep-blocked generalized diagonalization matches the full unblocked solve to < 1e-11,
+    //    with no coupling between the blocks (the projectors are the production ones, built from
+    //    the matrix of each element on demand).
+    let blocked = IrrepProjectors::from_source(&ctx, dg.clone(), &s, |_, g| Ok(d_ao[g].clone()))
+        .unwrap()
+        .expect("the Bloch basis is mapped onto itself")
+        .solve_hamiltonian(&h)
+        .unwrap();
+    assert!(
+        blocked.coupling < COUPLING_TOLERANCE,
+        "the Hamiltonian couples the blocks by {:e}",
+        blocked.coupling
+    );
     let inv_s_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
         8,
         (0..8).map(|i| C64::new(1. / s[(i, i)].re.sqrt(), 0.)),

@@ -1,4 +1,4 @@
-//! SY-0.4: a scalar (no spin-orbit) crystal on the k mesh the setup reduces by its space group is
+//! A scalar (no spin-orbit) crystal on the k mesh the setup reduces by its space group is
 //! the whole mesh, listed point by point with `symmetry = false`: the free energy, `E_U`, the shell
 //! occupations, the moments, the forces and the stress. Semilocal functionals only (LDA, PBE; SZ
 //! basis, coarse grids, small meshes).
@@ -9,8 +9,11 @@
 //! not restored here.
 //!
 //! * `antiferromagnetic_hydrogen_pair_*`: two H atoms with opposite moments in a cubic cell. The
-//!   translation that swaps them flips the moments, so the setup drops it; the witness that the
-//!   state is magnetic is `integral |rho_up - rho_down|`, since the cell moment is zero.
+//!   translation that swaps them flips the moments, and would be kept with the exchange of the up
+//!   and down channels, but it lists no k-point fewer, so the setup keeps the operations that
+//!   preserve each moment (`periodic_spin_flip_symmetry.rs` is the gate of the rule on a cell
+//!   where the flip also reduces the mesh); the witness that the state is magnetic is
+//!   `integral |rho_up - rho_down|`, since the cell moment is zero.
 //! * `plus_u_*`: semilocal Dudarev +U (PBE) on CuH (energy, `E_U`, occupations, forces, stress)
 //!   and on a Cu pair, ferromagnetic (the (1/2, 1/2, 0) translation is kept and permutes the two
 //!   shells) and antiferromagnetic (it is dropped): energy, `E_U`, occupations, shell moments.
@@ -32,6 +35,7 @@ use crate::periodic_reduced_mesh_support;
 use mandacaru_math::C64;
 use mandacaru_periodic::{
     response::{forces_with_group, Response},
+    setup::parse::SPIN_FLIP_NO_REDUCTION,
     Crystal, Options, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
@@ -303,8 +307,10 @@ fn gate_hydrogen_pair(lift: f64, operations: usize) -> Misses {
 
 #[test]
 fn antiferromagnetic_hydrogen_pair_reduced_mesh_matches_whole_mesh() {
-    // The (1/2, 1/2, 1/2) translation flips the moments and is dropped: the 48 operations of O_h
-    // about each atom stay. The forces are zero by symmetry, the stress is not.
+    // The 48 operations of O_h about each atom keep the moments; the (1/2, 1/2, 1/2) translation
+    // flips them, and with the exchange of the channels it would make 96 operations, but its
+    // rotation is the identity, so no k-point goes (4 of 27 either way) and the setup keeps the
+    // 48 (it was 96 when every flip was kept). The forces are zero by symmetry, the stress is not.
     let m = gate_hydrogen_pair(0., 48);
     assert!(m.forces.as_ref().unwrap().peak < FORCE_GATE);
     gate(&m, false, true);
@@ -312,7 +318,9 @@ fn antiferromagnetic_hydrogen_pair_reduced_mesh_matches_whole_mesh() {
 
 #[test]
 fn lifted_antiferromagnetic_hydrogen_pair_reduced_mesh_matches_whole_mesh() {
-    // The second atom lifted along z: C4v, 8 operations, a force along z on each atom.
+    // The second atom lifted along z: C4v, 8 operations, a force along z on each atom. The
+    // inversion about the midpoint of the pair would exchange the channels, but its translation
+    // (1/2, 1/2, 0.54) is not a node of the 12-point grid, so the grid does not carry it.
     let m = gate_hydrogen_pair(0.04, 8);
     gate(&m, true, true);
 }
@@ -474,6 +482,63 @@ fn plus_u_ferromagnetic_copper_pair_reduced_mesh_matches_whole_mesh() {
         4,
         NOTHING,
     );
+}
+
+/// The Cu pair with opposite moments has a flip-capable structure: the translation that swaps the
+/// two Cu maps each moment onto its opposite (16 operations with the exchange, 8 without). With
+/// +U the shell occupations are not averaged with that exchange, so the setup keeps the 8 that
+/// preserve each moment and says it is the DFT+U that keeps it so (a pair of 48 and 96 is the H
+/// pair of `antiferromagnetic_hydrogen_pair_*`, which has no +U). The same pair without +U would
+/// be free to use the flips, and still keeps the 8, now because the translation lists no point
+/// fewer. Setup only: no SCF.
+#[test]
+fn plus_u_antiferromagnet_keeps_the_operations_that_preserve_each_moment() {
+    let ctx = context();
+    let cell = cu_pair_cell(Order::Anti, 0.);
+    let build = |cell: &Cell| {
+        let (setup, crystal) = periodic_reduced_mesh_support::build_with_setup(
+            &ctx,
+            &cell.lattice,
+            cell,
+            Points::Reduced { symmetry: true },
+        );
+        let operations = crystal
+            .description
+            .as_ref()
+            .and_then(|d| d.operations.as_ref())
+            .expect("a reduced crystal carries its operations")
+            .rotations
+            .len();
+        let declined = setup
+            .kmesh_report(&ctx)
+            .unwrap()
+            .expect("a setup built from a request reports its mesh")
+            .spin_flip_declined;
+        (operations, crystal.flipped_operations(), declined)
+    };
+    let (operations, flipped, declined) = build(&cell);
+    println!("Cu pair with +U: {operations} operations, {flipped} exchanging; {declined:?}");
+    assert_eq!((operations, flipped), (8, 0));
+    assert!(
+        declined.is_some_and(|why| why.contains("DFT+U")),
+        "{declined:?}"
+    );
+    // Without +U the same cell has the same flip-capable translation, and the reason it is not
+    // used is the mesh (it lists no point fewer), not the model.
+    let mut plain = cell.clone();
+    plain.hubbard_u = None;
+    plain.charge = None;
+    let (operations, flipped, declined) = build(&plain);
+    println!("Cu pair without +U: {operations} operations, {flipped} exchanging; {declined:?}");
+    assert_eq!((operations, flipped), (8, 0));
+    assert_eq!(declined, Some(SPIN_FLIP_NO_REDUCTION));
+    // Opposite moments of different size (+1 and -0.5): no operation maps an atom onto one of
+    // the opposite moment, so there is nothing to decline, DFT+U or not, and the setup is silent.
+    let mut uneven = cell.clone();
+    uneven.moments = Some(vec![1., -0.5, 0., 0.]);
+    let (operations, flipped, declined) = build(&uneven);
+    println!("Cu pair with +U, moments +1 and -0.5: {operations} operations; {declined:?}");
+    assert_eq!((operations, flipped, declined), (8, 0, None));
 }
 
 #[test]

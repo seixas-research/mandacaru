@@ -420,8 +420,18 @@ fn representations_of(
 }
 /// Resolve degeneracies among MOs in `coefficients` (grouped by equal energy/value clusters) so
 /// each orbital becomes an eigenmode of commuting unitary symmetry operators in `matrices`.
+///
+/// `momenta` is the crystal momentum of each column, or `None` for orbitals that have none
+/// (a molecule, a single k-point). A degenerate cluster is then rotated one momentum at a time,
+/// with the operations that keep every momentum of the cluster (the little group of `k`: their
+/// matrix has no element between two momenta). An operation that sends `k` to another momentum,
+/// such as the inversion on a `+k`, `-k` pair, is left out: turning it into eigenvectors would
+/// make standing waves of both momenta, whose label names one of the two. Every orbital keeps
+/// the momentum it was taken at, so its label is true, and the characters it can carry are those
+/// of the little group.
 pub fn symmetrize_degenerate_blocks(
     values: &[f64],
+    momenta: Option<&[[i64; 3]]>,
     coefficients: &mut DMatrix<C64>,
     matrices: &[DMatrix<C64>],
 ) -> Result<()> {
@@ -429,6 +439,10 @@ pub fn symmetrize_degenerate_blocks(
     if m == 0 || coefficients.ncols() != m || matrices.is_empty() {
         return Ok(());
     }
+    if momenta.is_some_and(|k| k.len() != m) {
+        return Err(invalid("one crystal momentum per orbital is needed"));
+    }
+    let momentum_of = |column: usize| momenta.map_or([0; 3], |k| k[column]);
     let mut start = 0;
     while start < m {
         let mut end = start + 1;
@@ -446,6 +460,15 @@ pub fn symmetrize_degenerate_blocks(
                     .map(|(r, c)| op[(r, c)].norm())
                     .fold(0., f64::max);
                 if leak > 1e-4 {
+                    continue;
+                }
+                let moves_momentum = (0..d).any(|r| {
+                    (0..d).any(|c| {
+                        momentum_of(start + r) != momentum_of(start + c)
+                            && block[(r, c)].norm() > 1e-4
+                    })
+                });
+                if moves_momentum {
                     continue;
                 }
                 let commutes = sub_ops.iter().all(|prev| {
@@ -466,12 +489,30 @@ pub fn symmetrize_degenerate_blocks(
                     comb += herm + skew;
                 }
                 let comb = (&comb + comb.adjoint()) * C64::new(0.5, 0.);
-                let (_, vecs) = mandacaru_math::linalg::eigen(comb)?;
-                let old_block = coefficients.columns(start, d).into_owned();
-                let new_block = old_block * vecs;
-                for r in 0..coefficients.nrows() {
-                    for c in 0..d {
-                        coefficients[(r, start + c)] = new_block[(r, c)];
+                // The kept operations send each momentum to itself, so `comb` has no element
+                // between two momenta: each momentum is diagonalized in its own block. (One
+                // matrix for all of them could mix two momenta of equal eigenvalues.) The columns
+                // of one momentum need not be adjacent: the cluster is sorted by energy.
+                let mut groups: Vec<([i64; 3], Vec<usize>)> = Vec::new();
+                for c in 0..d {
+                    let key = momentum_of(start + c);
+                    match groups.iter_mut().find(|(known, _)| *known == key) {
+                        Some((_, columns)) => columns.push(c),
+                        None => groups.push((key, vec![c])),
+                    }
+                }
+                for (_, columns) in groups.iter().filter(|(_, columns)| columns.len() > 1) {
+                    let block = comb.select_rows(columns).select_columns(columns);
+                    let (_, vecs) = mandacaru_math::linalg::eigen(block)?;
+                    let old_block =
+                        DMatrix::from_fn(coefficients.nrows(), columns.len(), |r, c| {
+                            coefficients[(r, start + columns[c])]
+                        });
+                    let new_block = old_block * vecs;
+                    for (c, &column) in columns.iter().enumerate() {
+                        for r in 0..coefficients.nrows() {
+                            coefficients[(r, start + column)] = new_block[(r, c)];
+                        }
                     }
                 }
             }
@@ -481,10 +522,9 @@ pub fn symmetrize_degenerate_blocks(
     Ok(())
 }
 /// The scope of the double-group labels of a spinor Bloch model (`symmetry` in the active space):
-/// one k-point (a mesh of `1 x 1 x 1`: a degenerate band cluster of several momenta turned into
-/// eigenvectors of the point group would mix their labels) and the dense two-body tensor (a
-/// double-factorized spinor model has none to test the characters on). Anything else raises
-/// `Unsupported` by name.
+/// one k-point (a mesh of `1 x 1 x 1`; the characters of the double group's little group at
+/// several momenta are not verified) and the dense two-body tensor (a double-factorized spinor
+/// model has none to test the characters on). Anything else raises `Unsupported` by name.
 pub fn require_spinor_label_scope(mesh_points: usize, dense: bool) -> Result<()> {
     if !dense {
         return Err(mandacaru_math::Error::Unsupported(
@@ -497,8 +537,7 @@ pub fn require_spinor_label_scope(mesh_points: usize, dense: bool) -> Result<()>
     if mesh_points != 1 {
         return Err(mandacaru_math::Error::Unsupported(
             "the double-group labels of a spinor Bloch model are available at one k-point \
-             (mesh 1 x 1 x 1): a degenerate band cluster of several momenta is turned into \
-             eigenvectors of the point group, which would mix their labels"
+             (mesh 1 x 1 x 1): the characters at several momenta are not verified"
                 .into(),
         ));
     }

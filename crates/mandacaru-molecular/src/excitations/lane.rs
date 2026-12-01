@@ -8,6 +8,55 @@ use super::invalid;
 use crate::MolecularIntegrals;
 use mandacaru_math::{fft::Poisson, Buffer, Level, Result, C64};
 use mandacaru_models::{nonlocal, xc_kernel, xc_kernel::Kernel};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, PoisonError,
+};
+
+/// The whole-grid work of a response operator, counted where it is done: the lanes built (each a
+/// Poisson solver, so one kernel construction and one transform), the grid passes (one per
+/// `potential` call), and within them the Hartree solves and the exchange-correlation kernel
+/// evaluations. The counts are deterministic; they are not timings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridWork {
+    pub lanes: u64,
+    pub passes: u64,
+    pub poisson: u64,
+    pub xc: u64,
+}
+
+impl GridWork {
+    /// The work done since `start`.
+    pub fn since(self, start: GridWork) -> GridWork {
+        GridWork {
+            lanes: self.lanes - start.lanes,
+            passes: self.passes - start.passes,
+            poisson: self.poisson - start.poisson,
+            xc: self.xc - start.xc,
+        }
+    }
+}
+
+/// The running count behind [`GridWork`], shared by the lanes of one operator (atomic: the lanes
+/// run on the context's threads).
+#[derive(Default)]
+pub(super) struct Work {
+    lanes: AtomicU64,
+    passes: AtomicU64,
+    poisson: AtomicU64,
+    xc: AtomicU64,
+}
+
+impl Work {
+    pub(super) fn get(&self) -> GridWork {
+        GridWork {
+            lanes: self.lanes.load(Ordering::Relaxed),
+            passes: self.passes.load(Ordering::Relaxed),
+            poisson: self.poisson.load(Ordering::Relaxed),
+            xc: self.xc.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// The adiabatic semilocal XC kernel of a collinear ground state with valence densities `valence`
 /// (`[spin][point]`): on the densities with the smooth core added half to each spin, the
@@ -91,6 +140,7 @@ pub(super) struct GridLane {
     /// Meta-GGA work arrays: the changes of the gradient (`6 n`) and kinetic density (`2 n`) of
     /// both spins, and the kernel's changes of `v_tau` (`2 n`) and the flux (`6 n`).
     pub(super) meta: Option<[Buffer<f64>; 4]>,
+    work: Arc<Work>,
 }
 
 /// The kernel terms of an operator.
@@ -100,10 +150,28 @@ pub(super) struct Kernels<'k> {
     pub(super) nonlocal: Option<&'k nonlocal::Reference>,
 }
 
-impl GridLane {
-    /// `kernel` of each of `count` trial columns on the context's threads, one lane per thread
+/// The lanes of one operator, built when an application first needs them and kept for the next:
+/// a lane holds a Poisson solver whose kernel is built and transformed once, so building lanes
+/// anew for every application would cost more than the Hartree solves they serve. They are given
+/// back when the search ends (`Lanes::release`, called by `blocks::resolve` on both of its routes)
+/// or, for an operator that is only applied (the gradient's Z-vector Hessian, dropped right after
+/// its solve), when the operator is dropped with them.
+#[derive(Default)]
+pub(super) struct Lanes {
+    pool: Mutex<Vec<GridLane>>,
+    work: Arc<Work>,
+}
+
+impl Lanes {
+    /// The whole-grid work done so far.
+    pub(super) fn work(&self) -> GridWork {
+        self.work.get()
+    }
+
+    /// `kernel` of each of `count` tasks on the context's threads, one lane per thread
     /// (`poisson`: whether the operator has a Hartree kernel on the grid).
     pub(super) fn columns<T: Send>(
+        &self,
         integrals: &MolecularIntegrals,
         poisson: bool,
         kernels: &Kernels,
@@ -111,22 +179,45 @@ impl GridLane {
         kernel: impl Fn(&mut GridLane, usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let ctx = &integrals.context;
-        let lanes = ctx.lanes(Level::Threads, count);
-        let mut states = (0..lanes)
-            .map(|_| Self::new(integrals, poisson, kernels))
-            .collect::<Result<Vec<_>>>()?;
-        ctx.map_tasks(Level::Threads, &mut states, count, kernel)
+        let wanted = ctx.lanes(Level::Threads, count);
+        let mut states = {
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            let keep = pool.len().saturating_sub(wanted);
+            pool.split_off(keep)
+        };
+        while states.len() < wanted {
+            states.push(GridLane::new(integrals, poisson, kernels, &self.work)?);
+        }
+        let out = ctx.map_tasks(Level::Threads, &mut states, count, kernel);
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(states);
+        out
     }
 
+    /// Gives the lanes' memory back: the next application builds them again.
+    pub(super) fn release(&self) {
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+impl GridLane {
     /// `poisson`: whether the operator has a Hartree kernel on the grid.
     pub(super) fn new(
         integrals: &MolecularIntegrals,
         poisson: bool,
         kernels: &Kernels,
+        work: &Arc<Work>,
     ) -> Result<Self> {
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
+        work.lanes.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            work: Arc::clone(work),
             poisson: if poisson {
                 Some(Poisson::isolated(ctx, &integrals.grid)?)
             } else {
@@ -158,6 +249,13 @@ impl GridLane {
     ) -> Result<()> {
         let grid = &integrals.grid;
         let n = grid.index.points();
+        self.work.passes.fetch_add(1, Ordering::Relaxed);
+        if kernels.xc.is_some() || kernels.meta.is_some() {
+            self.work.xc.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.poisson.is_some() {
+            self.work.poisson.fetch_add(1, Ordering::Relaxed);
+        }
         let potential = self.potentials.as_mut_slice();
         if let Some(kernel) = kernels.meta {
             let [d_gradient, d_tau, tau_out, flux] = self

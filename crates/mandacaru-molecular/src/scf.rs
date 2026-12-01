@@ -1,4 +1,5 @@
 //! RHF, UHF and complex spinor GHF with bounded Pulay DIIS and level shifting.
+use super::periodic::momentum::BlochBasis;
 use super::{
     invalid,
     transform::{self, Model},
@@ -22,8 +23,9 @@ pub struct ScfOptions {
     pub guesses: usize,
     /// Project the density onto the molecule's point group at every iteration (`symmetrize`; see
     /// [`symmetrize`]). Off by default, so that every number of an unprojected run is unchanged;
-    /// a route that does not project (a method other than restricted Hartree-Fock, Kohn-Sham, a
-    /// supercell, a PAW molecule) refuses it by name rather than ignoring it.
+    /// a route that does not project (a spinor or generalized state, a hybrid functional, a
+    /// supercell, a PAW molecule) refuses it by name rather than ignoring it. The projected Fock
+    /// matrix is diagonalized irrep by irrep ([`symmetrize::FockBlocking`]).
     pub symmetrize: bool,
 }
 impl Default for ScfOptions {
@@ -432,12 +434,7 @@ fn iterate(
     } else {
         particles.to_vec()
     };
-    let project = |d: Vec<Matrix>| -> Vec<Matrix> {
-        match projector {
-            Some(projector) => d.iter().map(|d| projector.project(d)).collect(),
-            None => d,
-        }
-    };
+    let project = |d: Vec<Matrix>| DensityProjector::project_all(projector, d);
     let mut d = project(
         c.iter()
             .zip(&occupations)
@@ -477,7 +474,7 @@ fn iterate(
         }
         c = effective
             .into_iter()
-            .map(|f| eigen(hermitian(f)).map(|(_, c)| c))
+            .map(|f| DensityProjector::diagonalize(projector, hermitian(f)).map(|(_, c)| c))
             .collect::<Result<_>>()?;
         let raw: Vec<_> = c
             .iter()
@@ -494,11 +491,7 @@ fn iterate(
         // whose occupied space is not symmetric (a partly filled degenerate shell) is an ensemble
         // after the projection and must not be called converged. The two-body integrals keep
         // their symmetry only to about 1e-10 (measured), so the test is the gate's tolerance.
-        let asymmetry = raw
-            .iter()
-            .zip(&next)
-            .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).norm()))
-            .fold(0f64, f64::max);
+        let asymmetry = DensityProjector::asymmetry(&raw, &next);
         let delta = previous.map(|energy| current - energy);
         history.push(Iteration {
             iteration,
@@ -527,7 +520,7 @@ fn iterate(
     converged &= unstable_pair.is_none();
     let mut energies = Vec::new();
     for (spin, f) in final_f.into_iter().enumerate() {
-        let (eps, canonical) = eigen(f)?;
+        let (eps, canonical) = DensityProjector::diagonalize(projector, f)?;
         energies.push(eps);
         if method != SpinRep::Restricted {
             c[spin] = canonical;
@@ -553,8 +546,8 @@ use stability::{
     SETTLE_SHIFT,
 };
 pub use stability::{OrbitalHessian, DENSE_HESSIAN_LIMIT, STABILITY_TOLERANCE};
-use symmetrize::DensityProjector;
-pub use symmetrize::{ProjectionGroup, SYMMETRIZE_TOLERANCE};
+pub(crate) use symmetrize::DensityProjector;
+pub use symmetrize::{FockBlocking, ProjectionGroup, SYMMETRIZE_TOLERANCE};
 
 impl MolecularIntegrals {
     /// The orbital Hessian ([`OrbitalHessian`]) of a Hartree-Fock `state` (RHF, UHF or GHF);
@@ -716,7 +709,7 @@ impl MolecularIntegrals {
                 .is_none_or(|(_, root)| root.converged && root.value >= -STABILITY_TOLERANCE);
                 candidate.converged = shown;
             }
-            let mut state = self.finish(
+            self.finish(
                 method,
                 previous.particles,
                 options,
@@ -724,9 +717,8 @@ impl MolecularIntegrals {
                 workspace,
                 None,
                 None,
-            )?;
-            state.projection = projector.map(|projector| projector.group.clone());
-            Ok(state)
+                projector.as_ref(),
+            )
         })
     }
     pub fn mean_field(
@@ -908,10 +900,13 @@ impl MolecularIntegrals {
         }
         let best = best.ok_or_else(|| invalid("SCF requires at least one start"))?;
         let best = follow_instabilities(self, method, &h, particles, options, projector, best)?;
-        let mut state = self.finish(method, particles, options, best, workspace, None, None)?;
-        state.projection = projector.map(|projector| projector.group.clone());
-        Ok(state)
+        self.finish(
+            method, particles, options, best, workspace, None, None, projector,
+        )
     }
+    /// The state of the converged `best`. A `projector` (the projected run's) diagonalizes the
+    /// density of the natural orbitals as it did the Fock matrices, and its record of the run
+    /// becomes the state's [`MeanField::projection`].
     pub(super) fn finish(
         &self,
         method: SpinRep,
@@ -921,12 +916,14 @@ impl MolecularIntegrals {
         mut workspace: Reservation,
         xc: Option<(&str, f64, f64)>,
         hubbard: Option<(f64, Vec<crate::hubbard::MolecularHubbardReport>)>,
+        projector: Option<&Arc<DensityProjector>>,
     ) -> Result<MeanField> {
         let m = self.m();
         let h = self.core_operator(method)?;
         let mut natural_occupations = vec![];
         let model_orbitals = if method == SpinRep::Unrestricted {
-            let (mut occupations, c) = eigen(&best.densities[0] + &best.densities[1])?;
+            let (mut occupations, c) =
+                DensityProjector::diagonalize(projector, &best.densities[0] + &best.densities[1])?;
             occupations.reverse();
             natural_occupations = occupations;
             Matrix::from_fn(m, m, |i, j| c[(i, m - 1 - j)])
@@ -1003,7 +1000,7 @@ impl MolecularIntegrals {
             xc_energy: xc.map_or(0., |v| v.2),
             hubbard_energy: hubbard.as_ref().map(|v| v.0),
             hubbard: hubbard.map(|v| v.1),
-            projection: None,
+            projection: projector.map(|projector| projector.record()),
             _memory: workspace,
         };
         state.fix_frame(self)?;
@@ -1110,11 +1107,13 @@ impl MeanField {
             .is_some()
     }
     /// The one- and two-body tensors of the model over `orbitals` (columns over the orthonormal
-    /// frame; spin-blocked rows for a spinor reference).
+    /// frame; spin-blocked rows for a spinor reference). `bloch` describes Bloch `orbitals`: the
+    /// two-body elements their crystal momenta forbid are not computed.
     pub(super) fn model_tensors(
         &self,
         integrals: &MolecularIntegrals,
         orbitals: &Matrix,
+        bloch: Option<&BlochBasis>,
     ) -> Result<(mandacaru_math::Buffer<C64>, crate::two_body::TwoBody)> {
         let ctx = &integrals.context;
         let m = integrals.m();
@@ -1129,12 +1128,17 @@ impl MeanField {
             }
         }
         let two = if self.method == SpinRep::Spinor {
+            let momentum = bloch.map(|b| b.blocks(orbitals)).transpose()?;
             let mut out = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
             for alpha in 0..2 {
                 for beta in 0..2 {
                     let ca = orbitals.rows(alpha * m, m).into_owned();
                     let cb = orbitals.rows(beta * m, m).into_owned();
-                    let block = transform::four(ctx, &eri, [&ca, &cb, &ca, &cb])?;
+                    let coefficients = [&ca, &cb, &ca, &cb];
+                    let block = match &momentum {
+                        Some(blocks) => transform::four_in_blocks(ctx, &eri, coefficients, blocks)?,
+                        None => transform::four(ctx, &eri, coefficients)?,
+                    };
                     for (a, b) in out.as_mut_slice().iter_mut().zip(block.as_slice()) {
                         *a += b;
                     }
@@ -1142,7 +1146,10 @@ impl MeanField {
             }
             crate::two_body::TwoBody::from_dense(n, out)?
         } else {
-            transform::two_electron(ctx, &eri, orbitals)?
+            match bloch {
+                Some(bloch) => bloch.two_electron(ctx, &eri, orbitals)?,
+                None => transform::two_electron(ctx, &eri, orbitals)?,
+            }
         };
         Ok((one, two))
     }
@@ -1150,10 +1157,11 @@ impl MeanField {
         &self,
         integrals: &MolecularIntegrals,
         orbitals: &Matrix,
+        bloch: Option<&BlochBasis>,
     ) -> Result<Model> {
         let ctx = &integrals.context;
         let n = orbitals.ncols();
-        let (one, two) = self.model_tensors(integrals, orbitals)?;
+        let (one, two) = self.model_tensors(integrals, orbitals, bloch)?;
         let n_spatial = if self.method == SpinRep::Spinor {
             n / 2
         } else {
@@ -1179,7 +1187,7 @@ impl MeanField {
         if let Some(model) = cache.as_ref() {
             return Ok(model.clone());
         }
-        let model = self.build_model_from_orbitals(integrals, &self.model_orbitals)?;
+        let model = self.build_model_from_orbitals(integrals, &self.model_orbitals, None)?;
         let model = Arc::new(model);
         *cache = Some(model.clone());
         Ok(model)

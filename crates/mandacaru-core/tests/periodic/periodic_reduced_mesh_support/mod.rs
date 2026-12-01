@@ -8,8 +8,9 @@
 use mandacaru_math::{Context, C64};
 use mandacaru_models::hubbard_request::Request;
 use mandacaru_periodic::{
-    hubbard::Seed, setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
-    setup::PeriodicSetup, solver::Options, spectrum, Crystal, PeriodicResult,
+    hubbard::Seed, response::Response, setup::parse::create_setup, setup::parse::AtomSpec,
+    setup::parse::CollinearReduction, setup::parse::SetupInput, setup::PeriodicSetup,
+    solver::Options, spectrum, Crystal, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -47,7 +48,12 @@ pub struct Cell {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Points {
     Whole,
-    Reduced { symmetry: bool },
+    Reduced {
+        symmetry: bool,
+    },
+    /// The whole mesh listed point by point, with the space group kept (a list the setup does not
+    /// reduce, as a request with explicit k points).
+    Listed,
 }
 
 pub fn context() -> Context {
@@ -78,6 +84,26 @@ pub fn build_confined(
     points: Points,
     energy_shift: Option<f64>,
 ) -> (PeriodicSetup, Crystal) {
+    build_collinear(
+        ctx,
+        reference,
+        cell,
+        points,
+        energy_shift,
+        CollinearReduction::default(),
+    )
+}
+
+/// [`build_confined`] with what a collinear magnet may use beyond the operations that keep each
+/// moment (the spin flips, time reversal on a mesh without symmetry).
+pub fn build_collinear(
+    ctx: &Context,
+    reference: &Matrix3<f64>,
+    cell: &Cell,
+    points: Points,
+    energy_shift: Option<f64>,
+    collinear: CollinearReduction,
+) -> (PeriodicSetup, Crystal) {
     let (mesh, kpoints, weights, symmetry) = match points {
         Points::Whole => {
             // The mesh point by point, as the setup lists it before any reduction.
@@ -85,6 +111,10 @@ pub fn build_confined(
             (None, whole.points, whole.weights, false)
         }
         Points::Reduced { symmetry } => (Some(cell.mesh), vec![], vec![], symmetry),
+        Points::Listed => {
+            let whole = spectrum::mesh(ctx, cell.mesh.0, cell.mesh.1, &[], false).unwrap();
+            (None, whole.points, whole.weights, true)
+        }
     };
     let mut species: Vec<&str> = vec![];
     for symbol in &cell.symbols {
@@ -154,6 +184,7 @@ pub fn build_confined(
         spinor: cell.spinor,
         spin: cell.spin,
         symmetry,
+        collinear,
         filter_cutoff: Some(std::f64::consts::PI / spacing),
         sigma: Some(1.4 * spacing),
         dataset_files: Some(files),
@@ -287,4 +318,59 @@ pub fn require_order(c: &Crystal, r: &PeriodicResult, order: Order) {
         ok,
         "the state lost its {order:?} order: shell moments {moments:?}"
     );
+}
+
+/// The gates of the collinear-magnet tests (`periodic_spin_flip_symmetry`,
+/// `periodic_time_reversal_mesh`). Free energy, Ha.
+pub const ENERGY_GATE: f64 = 1e-10;
+/// Forces, Ha/Bohr, and every entry of the stress gradient, Ha.
+pub const DERIVATIVE_GATE: f64 = 1e-9;
+/// The staggering and the cell moment (mu_B).
+pub const MOMENT_GATE: f64 = 1e-6;
+
+/// H at `(+-u, 0, 0)` and `(0, +-u, 0)` in a cubic cell of 7 Bohr (`u` = 1.75 Bohr), with the
+/// moments `[x+, x-, y+, y-]`.
+pub fn plaquette(moments: [f64; 4]) -> Cell {
+    let side = 7.;
+    let u = 1.75 / side;
+    Cell {
+        library: "lda-sr",
+        functional: "lda",
+        symbols: vec!["H"; 4],
+        lattice: Matrix3::from_diagonal(&Vector3::new(side, side, side)),
+        grid: [12; 3],
+        fractional: vec![[u, 0., 0.], [-u, 0., 0.], [0., u, 0.], [0., -u, 0.]],
+        spinor: false,
+        spin: true,
+        moments: Some(moments.to_vec()),
+        charge: None,
+        hubbard_u: None,
+        mesh: ([3, 3, 3], true),
+    }
+}
+
+pub const ANTIFERROMAGNET: [f64; 4] = [0.8, 0.8, -0.8, -0.8];
+pub const FERROMAGNET: [f64; 4] = [0.8, 0.8, 0.8, 0.8];
+
+/// `worst` entry of a difference.
+pub fn miss(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+    a.iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .fold(0f64, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// The staggering `integral |rho_up - rho_down|`.
+pub fn staggering(c: &Crystal, r: &PeriodicResult) -> f64 {
+    let n = c.grid.index.points();
+    let rho = r.density.as_slice();
+    (0..n).map(|i| (rho[i] - rho[n + i]).abs()).sum::<f64>() * c.grid.index.dv()
+}
+
+/// The analytic forces and the stress gradient of a solved crystal.
+pub fn derivatives(c: &Crystal, r: &PeriodicResult) -> (Vec<[f64; 3]>, [[f64; 3]; 3]) {
+    let engine = Response::new(c).expect("engine");
+    let forces = engine.forces(c, r).expect("forces");
+    let stress = engine.stress(c, r).expect("stress").gradient;
+    (forces, stress)
 }

@@ -152,14 +152,43 @@ pub struct PeriodicResult {
     /// Shell occupations and operators of a DFT+U run.
     pub hubbard: Option<super::hubbard::Report>,
     pub options: Options,
+    /// How each `k`-point of the crystal (in the order of `Crystal::points`) was diagonalized in
+    /// the last iteration: by irrep blocks, or whole with the reason (`irreps::irrep_blocking`
+    /// holds the reasons of the setup; a Hamiltonian that coupled the blocks adds its own).
+    pub irrep_blocking: Vec<super::irreps::PointBlocking>,
     _memory: Reservation,
+}
+
+impl PeriodicResult {
+    /// The electrons of each spin of the crystal `c` this result belongs to, from the occupations
+    /// and the k-point weights (`derived::electron_counts`). A crystal whose operations exchange
+    /// the two channels lists representatives of stars whose members hold the channels swapped,
+    /// so a per-spin sum with the star weights is wrong; the state is its own exchange image, so
+    /// each channel holds half the total (the rule that sets its cell moment to zero).
+    pub fn electron_counts(&self, c: &Crystal) -> Result<[f64; 2]> {
+        let occupations: Vec<f64> = self.occupations.iter().flatten().copied().collect();
+        let weights: Vec<f64> = c.points.iter().map(|p| p.weight).collect();
+        let [up, down] = mandacaru_math::derived::electron_counts(
+            &occupations,
+            c.spins,
+            c.points.len(),
+            c.bands(),
+            &weights,
+        )?;
+        Ok(if c.flipped_operations() > 0 {
+            [(up + down) / 2., (up + down) / 2.]
+        } else {
+            [up, down]
+        })
+    }
 }
 mod fields;
 mod mixer;
 use fields::electrostatic;
 pub(super) use fields::{
     electrostatic_energy, exchange_correlation, local_potential, local_potential_with,
-    magnetic_axial_rotations, reciprocal, sym_field, sym_pauli_fields, LocalPotential, Spectral,
+    magnetic_axial_rotations, reciprocal, spin_flips, star_average, sym_field, sym_pauli_fields,
+    sym_spin_fields, sym_vector, LocalPotential, Spectral,
 };
 use mixer::{pack, unpack, Mixer, MIXER_RESTART};
 
@@ -267,7 +296,7 @@ pub fn diagonalize_with_solver_ws(
     previous_y: Option<&Matrix>,
     projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
 ) -> Result<(Vec<f64>, Matrix, Matrix)> {
-    diagonalize_with_solver_ws_irreps(
+    let (eigenvalues, coefficients, ortho, _) = diagonalize_with_solver_ws_irreps(
         c,
         data,
         super::spinor::SpinorPotential {
@@ -285,16 +314,20 @@ pub fn diagonalize_with_solver_ws(
             irrep_projectors: None,
         },
         projector_ws,
-    )
+    )?;
+    Ok((eigenvalues, coefficients, ortho))
 }
 
+/// The eigenvalues, the AO and the Lowdin eigenvectors of one `k`-point, and the part of its
+/// Hamiltonian between the irrep blocks when the blocks were offered but the Hamiltonian coupled
+/// them (the point was then solved whole).
 fn diagonalize_with_solver_ws_irreps(
     c: &Crystal,
     data: &KPoint,
     potential: super::spinor::SpinorPotential<'_>,
     diag: super::spinor::SpinorDiagOptions<'_>,
     projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+) -> Result<(Vec<f64>, Matrix, Matrix, Option<f64>)> {
     if c.spinor {
         return super::spinor::diagonalize_with_solver_and_irreps(c, data, potential, diag);
     }
@@ -310,7 +343,7 @@ fn diagonalize_with_solver_ws_irreps(
         switch_tolerance,
         current_residual,
         previous_y,
-        irrep_projectors: _,
+        irrep_projectors,
     } = diag;
     let h = super::terms::hamiltonian(
         c,
@@ -324,6 +357,15 @@ fn diagonalize_with_solver_ws_irreps(
         },
         projector_ws,
     )?;
+    let mut coupled = None;
+    if let Some(projectors) = irrep_projectors {
+        match projectors.solve_exact(&h)? {
+            Ok((eigenvalues, coefficients, ortho)) => {
+                return Ok((eigenvalues, coefficients, ortho, None));
+            }
+            Err(coupling) => coupled = Some(coupling),
+        }
+    }
     let h_ortho = data.lowdin.adjoint() * h * &data.lowdin;
     let h_ortho = (&h_ortho + h_ortho.adjoint()) * C64::new(0.5, 0.);
 
@@ -349,7 +391,7 @@ fn diagonalize_with_solver_ws_irreps(
             }
         }
     };
-    Ok((eps, &data.lowdin * &y, y))
+    Ok((eps, &data.lowdin * &y, y, coupled))
 }
 /// The fields of [`bare_hamiltonian`]: the electrostatic potential on the grid and the channel
 /// potentials of zero electron density (the Gaussian ions' field, `conj(u_ion) + linear`).
@@ -496,8 +538,10 @@ pub(super) fn density(
     let mut rho = c.context.allocate::<f64>(c.spins * n)?;
     let mut q = c.context.allocate::<C64>(c.channels)?;
     let mut projected = Matrix::zeros(p, p);
+    // Both spin channels are summed over the k-points before either is averaged over the
+    // operations: a spin flip averages the two with each other.
+    let mut raw = c.context.allocate::<f64>(c.spins * n)?;
     for s in 0..c.spins {
-        let mut raw = c.context.allocate::<f64>(n)?;
         for (k, data) in c.points.iter().enumerate() {
             let d = matrices[s * nk + k].matrix(&c.context)?;
             projected +=
@@ -515,14 +559,10 @@ pub(super) fn density(
                     0,
                 ))
             },
-            raw.as_mut_slice(),
+            &mut raw.as_mut_slice()[s * n..(s + 1) * n],
         )?;
-        sym_field(
-            c,
-            raw.as_slice(),
-            &mut rho.as_mut_slice()[s * n..(s + 1) * n],
-        );
     }
+    sym_spin_fields(c, raw.as_slice(), rho.as_mut_slice())?;
     let mut raw = c.context.allocate::<C64>(c.channels)?;
     for a in 0..c.channels {
         raw.as_mut_slice()[a] = (0..p)
@@ -587,7 +627,8 @@ impl Crystal {
         self.solve_with(options, None, None)
     }
 
-    /// Solve SCF without precomputed double-group symmetry blocking (reference unblocked path).
+    /// The SCF with every `k`-point diagonalized whole, the reference the irrep blocks of
+    /// [`Crystal::solve`] are held to (`irreps::irrep_blocking` lists which points it blocks).
     pub fn solve_unblocked(&self, options: &Options) -> Result<PeriodicResult> {
         self.solve_from_mode(options, None, None, None, None, false)
     }
@@ -906,15 +947,19 @@ impl Crystal {
                 Some(_) => super::exchange_state::zeros(c),
                 None => vec![],
             };
-            let irrep_blocks: Vec<Option<super::irreps::IrrepProjectors>> =
-                if use_double_group_blocking && c.spinor {
-                    ctx.map_independent(nk, |k_idx| {
-                        super::irreps::IrrepProjectors::for_crystal_point(c, &c.points[k_idx])
-                    })?
+            // The k-points solved by irrep blocks (the little group of k, scalar or spinor), the
+            // projectors held in the memory budget as they are built; a point whose projectors the
+            // budget cannot hold solves whole.
+            let (irrep_blocks, _blocks_memory) = {
+                use super::irreps::{KBlocking, WholeReason};
+                if use_double_group_blocking {
+                    super::irreps::irrep_blocking(c)?
                 } else {
-                    vec![None; nk]
-                };
+                    (vec![KBlocking::Whole(WholeReason::Off); nk], Vec::new())
+                }
+            };
             let mut exchange_energy = 0.0;
+            let mut coupled: Vec<Option<f64>> = vec![None; nk];
             let mut previous_y: Vec<Option<Matrix>> = vec![None; c.spins * nk];
             for iteration in 1..=options.max_iterations {
                 let LocalPotential {
@@ -1006,12 +1051,19 @@ impl Crystal {
                             switch_tolerance: options.switch_tolerance,
                             current_residual,
                             previous_y: previous_y[idx].as_ref(),
-                            irrep_projectors: irrep_blocks[k_idx].as_ref(),
+                            irrep_projectors: irrep_blocks[k_idx].projectors(),
                         },
                         ws.as_mut(),
                     )
                 })?;
-                for (idx, (eps, coeff, y_ortho)) in solved.into_iter().enumerate() {
+                // The record of the last iteration: the largest part between the blocks of a
+                // point whose Hamiltonian coupled them (over its spin channels).
+                coupled.fill(None);
+                for (idx, (eps, coeff, y_ortho, coupling)) in solved.into_iter().enumerate() {
+                    if let Some(coupling) = coupling {
+                        let slot = &mut coupled[idx % nk];
+                        *slot = Some(slot.map_or(coupling, |seen: f64| seen.max(coupling)));
+                    }
                     previous_y[idx] = Some(y_ortho);
                     eigenvalues.push(eps);
                     coefficients.push(StoredMatrix::new(ctx, coeff, archive_matrices)?);
@@ -1194,6 +1246,11 @@ impl Crystal {
                 });
                 let magnetization = if c.spinor {
                     super::spinor::magnetic_moment(c, &matrices)?
+                } else if spin_flips(c)?.is_some() {
+                    // The occupations are those of the representatives, and a spin flip carries
+                    // the moment of one onto minus the moment of its image: the average over the
+                    // operations is zero (the up and down channels are one state).
+                    0.
                 } else if c.spins == 2 {
                     (0..nk)
                         .map(|k| {
@@ -1289,6 +1346,11 @@ impl Crystal {
                         hubbard_energy: hubbard.as_ref().map(|_| hub_energy),
                         hubbard,
                         options: options.clone(),
+                        irrep_blocking: irrep_blocks
+                            .iter()
+                            .zip(&coupled)
+                            .map(|(how, coupling)| how.outcome(*coupling))
+                            .collect(),
                         _memory: memory,
                     });
                 }

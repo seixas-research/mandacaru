@@ -10,15 +10,15 @@ use nalgebra::{DMatrix, Matrix3, Rotation3, UnitQuaternion, SVD};
 type Matrix = DMatrix<C64>;
 
 /// The spinor XC. LDA, PBE, their rVV10 forms and the semilocal part of HSE06 take the
-/// noncollinear gradient reduction on the four Pauli channels (`models::noncollinear_xc`, RD3.24
-/// NC-6), the crystal's spectral derivative for the gradients and the divergence: exact for a
+/// noncollinear gradient reduction on the four Pauli channels (`models::noncollinear_xc`), the
+/// crystal's spectral derivative for the gradients and the divergence: exact for a
 /// collinear state and smooth at every node of `m`, with no frame or axis. The partial core sits in
 /// the charge channel, so the charge potential is `dE / d core` itself. `Terms::gradients` and
 /// `flux` are the Pauli channels' (and, with rVV10, the total density's, a fifth channel): a strain
 /// moves each as `-delta_cb d_a`, the contraction of the stress's spectral-gradient term.
 ///
-/// A meta-GGA takes the four-branch extension of the same reduction ([`meta_exchange_correlation`],
-/// NC-5).
+/// A meta-GGA takes the four-branch extension of the same reduction
+/// ([`meta_exchange_correlation`]).
 pub fn exchange_correlation(
     c: &Crystal,
     fft: &mut Fft3,
@@ -57,7 +57,7 @@ pub fn exchange_correlation(
 }
 
 /// The spinor meta-GGA (r2SCAN, r2SCAN+rVV10): the four-branch lift of the Pauli fields and
-/// kinetic densities (`models::noncollinear_xc::evaluate_meta_on`, RD3.24 NC-5) with the crystal's
+/// kinetic densities (`models::noncollinear_xc::evaluate_meta_on`) with the crystal's
 /// spectral gradients and divergence, the partial core in the charge and its kinetic density in
 /// `tau_0`: so the charge and `tau_0` potentials are `dE / d core` and `dE / d core_tau` themselves.
 fn meta_exchange_correlation(
@@ -183,7 +183,7 @@ pub fn diagonalize_with_solver(
     current_residual: f64,
     previous_y: Option<&Matrix>,
 ) -> Result<(Vec<f64>, Matrix, Matrix)> {
-    diagonalize_with_solver_and_irreps(
+    let (eigenvalues, coefficients, ortho, _) = diagonalize_with_solver_and_irreps(
         c,
         point,
         SpinorPotential {
@@ -200,15 +200,19 @@ pub fn diagonalize_with_solver(
             previous_y,
             irrep_projectors: None,
         },
-    )
+    )?;
+    Ok((eigenvalues, coefficients, ortho))
 }
 
+/// The eigenvalues, the AO and the Lowdin eigenvectors of one spinor `k`-point, and the part of
+/// its Hamiltonian between the irrep blocks when the blocks were offered but the Hamiltonian
+/// coupled them (the point was then solved whole).
 pub(super) fn diagonalize_with_solver_and_irreps(
     c: &Crystal,
     point: &KPoint,
     potential: SpinorPotential<'_>,
     diag: SpinorDiagOptions<'_>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+) -> Result<(Vec<f64>, Matrix, Matrix, Option<f64>)> {
     let SpinorPotential {
         fields,
         moments,
@@ -235,13 +239,14 @@ pub(super) fn diagonalize_with_solver_and_irreps(
             exchange,
         },
     )?;
-    if let Some(proj) = irrep_projectors {
-        let solved = proj.solve_hamiltonian(&h)?;
-        return Ok((
-            solved.eigenvalues,
-            solved.eigenvectors,
-            solved.lowdin_eigenvectors,
-        ));
+    let mut coupled = None;
+    if let Some(projectors) = irrep_projectors {
+        match projectors.solve_exact(&h)? {
+            Ok((eigenvalues, coefficients, ortho)) => {
+                return Ok((eigenvalues, coefficients, ortho, None));
+            }
+            Err(coupling) => coupled = Some(coupling),
+        }
     }
     let lowdin = lowdin_block(point, m, true);
     let h_ortho = lowdin.adjoint() * h * &lowdin;
@@ -269,7 +274,7 @@ pub(super) fn diagonalize_with_solver_and_irreps(
             }
         }
     };
-    Ok((eps, &lowdin * &y, y))
+    Ok((eps, &lowdin * &y, y, coupled))
 }
 
 /// Spatial Hermitian matrices for (n, mx, my, mz); public for the spinor force. This retains transverse

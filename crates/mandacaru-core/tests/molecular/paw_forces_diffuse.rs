@@ -1,13 +1,12 @@
 //! Analytic PAW-LCAO forces on molecules whose basis carries diffuse shells
-//! (DF-1): the production DZP recipe (`paw::basis_recipe`)
-//! with the default diffuse recipe of
+//! with the production DZP recipe (`paw::basis_recipe`) and the default diffuse recipe of
 //! `basis={"name": "PAW-LCAO", "size": "DZP", "diffuse": True}` (the shells present, one per
 //! channel, rms 2.5 times the free-atom valence rms, `cutoff_norm` 1e-4).
 //!
 //! References: the retired fixed-density Richardson difference (`fixed_density_derivative`) and
 //! reconverged total energies on the same grid (`at_geometry` keeps the base grid, so the net
 //! force is the egg-box ripple of that grid and is reported, not gated). Most cells cut the
-//! diffuse tails on purpose (the policy is a warning, DF-3): the force must still be the
+//! diffuse tails on purpose (the policy is a warning): the force must still be the
 //! derivative of the energy of the cut basis. The library is `$MANDACARU_PAW_PATH`; a missing
 //! one FAILS the test.
 use crate::paw_forces_support;
@@ -172,7 +171,7 @@ fn solve(integrals: &MolecularIntegrals, method: Method, particles: [usize; 2]) 
 }
 
 // ---------------------------------------------------------------------------------------------
-// DF-0 baseline (`dev_plan/ROADMAP_PLAN.md` RD1.1): the analytic force against central
+// Baseline: the analytic force against central
 // differences of the reconverged energy, with and without diffuse shells, in a cell that holds
 // the tails (15.4 A) and one that cuts them (9.0 A), on a fixed grid of 0.35 A. These are
 // measurements, not gates: they print a table (`--nocapture`) and assert only that every run
@@ -183,7 +182,7 @@ const DF0_SPACING: f64 = 0.35 / BOHR_TO_ANGSTROM;
 const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
 
 // ---------------------------------------------------------------------------------------------
-// DF-2 (RD1.3): the tail of a diffuse shell where a grid node crosses its end.
+// The tail of a diffuse shell where a grid node crosses its end.
 //
 // The energy is a sum over grid nodes of terms in `chi(|x_n - R|)`. A node that crosses the radius
 // where a shell stops moves one term through a point where the tabulated `chi` stops, so a step in
@@ -196,18 +195,18 @@ const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// DF-4 (RD1.5): the force against the conditioning of the overlap.
+// The force against the conditioning of the overlap.
 //
 // H2 with diffuse shells at 0.5-0.9 A, where the shells of the two atoms overlap most. For each
 // bond: `s_min` (`MolecularIntegrals::overlap_min`, the smallest eigenvalue of the PAW overlap
 // that the Lowdin frame inverts), the analytic force of the state at the default SCF tolerance
 // (1e-9) and at 1e-12, and the central difference of the reconverged energy (1e-12). The error
-// is in Ha/Bohr: D-DF4 refuses forces below the `s_min` at which it exceeds 1e-6 Ha/Bohr.
+// is in Ha/Bohr: forces are refused below the `s_min` at which it exceeds 1e-6 Ha/Bohr.
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// RD1.6 (DF-5): the analytic force of an H2 ADAPT-VQE state with diffuse shells and an MP2 active
-// space, on the DF-0 geometry (tilted bond, grid 0.35 A). The reference is the central difference
+// The analytic force of an H2 ADAPT-VQE state with diffuse shells and an MP2 active
+// space, on the baseline geometry (tilted bond, grid 0.35 A). The reference is the central difference
 // of the RECONVERGED energy (displaced SCF, MP2 selection, ADAPT solved afresh), which is
 // invariant under the mixing of near-degenerate orbitals that the finite-difference oracle of
 // `variational_forces_support` (RDMs held fixed, orbitals followed by assignment) cannot follow.
@@ -236,7 +235,7 @@ fn reconverged_adapt_energy(
     (problem.solve(adapt, None).unwrap().energy, true)
 }
 
-/// The size limits of an RD1.6 case: the `Context` budget (MB, a reservation cap, not the resident
+/// The size limits of a variational force case: the `Context` budget (MB, a reservation cap, not the resident
 /// set; the full space of the measurement needs more than the default) and the finite-difference step.
 #[derive(Clone, Copy)]
 struct ForceCaseLimits {
@@ -399,7 +398,7 @@ fn an_active_space_that_cuts_a_near_degenerate_block_of_diffuse_h2_is_refused_by
 }
 
 // =============================================================================================
-// RD1.6c: the analytic force of a DLPNO-MP2 selection exists only at force-grade settings
+// The analytic force of a DLPNO-MP2 selection exists only at force-grade settings
 // (`variational_gradient::require_force_grade_domains` and `require_force_grade_truncation`).
 // =============================================================================================
 
@@ -566,8 +565,7 @@ fn a_loose_dlpno_mp2_selection_has_no_force_and_the_refusal_says_how_far_it_is()
 #[test]
 fn a_default_dlpno_mp2_selection_of_diffuse_water_is_refused_with_its_energy_error() {
     // Ten pairs and 22 coupled iterations at the default settings: the selector's correlation
-    // energy is -1.803808534919e-1 Ha against the canonical -1.803834040823e-1 (RD1.6b,
-    // `nb_water_loose.log:15-24`), 2.551e-6 Ha. The amplitude stop is now an option whose default
+    // energy is -1.803808534919e-1 Ha against the canonical -1.803834040823e-1 (`nb_water_loose.log:15-24`), 2.551e-6 Ha. The amplitude stop is now an option whose default
     // is the former 1e-8: the energy must not have moved.
     let error = dlpno_refusal("water", true, "");
     assert!(error.contains("Delta E_corr = 2.551e-6"), "{error}");
@@ -608,7 +606,7 @@ enum Method {
     Ks(&'static str),
 }
 
-/// What one RD1.6 case reports.
+/// What one variational force case reports.
 // Its reader was a slow test deleted on 2026-11-25; the record is still filled.
 #[allow(dead_code)]
 struct ForceCase {

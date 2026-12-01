@@ -94,6 +94,7 @@ pub(super) fn assemble(
         iterations: solved.iterations,
         applications: solved.applications,
         products: solved.products,
+        work: solved.work,
         symmetry,
         spinor: None,
     };
@@ -371,6 +372,7 @@ pub(super) fn assemble_unrestricted(
         iterations: solved.iterations,
         applications: solved.applications,
         products: solved.products,
+        work: solved.work,
         symmetry,
         spinor: None,
     };

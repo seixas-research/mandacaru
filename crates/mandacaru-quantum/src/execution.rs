@@ -4,6 +4,7 @@ use super::{
     evolution,
     pool_measurement::{self, PauliSet},
     solver::{register_free_refusal, Execution},
+    verification::Verifier,
     Basis, Operator, QuantumProblem, C64,
 };
 use mandacaru_math::{Buffer, Error, Result};
@@ -43,11 +44,17 @@ pub struct CircuitExecution<'a> {
     )>,
     /// The standard error of every energy measured, keyed by the energy's bits.
     errors: std::collections::HashMap<u64, f64>,
+    /// The verifier the device reads its bit strings through, when the run post-selects on the
+    /// symmetries: it knows how many shots each basis kept ([`Verifier::settle`]).
+    verifier: Option<std::sync::Arc<Verifier>>,
 }
 /// The answers to a batch, with the register they live on when they are state vectors.
 struct Readings {
     readings: Vec<Reading>,
     basis: Option<Basis>,
+    /// With a verifier, the shots it counted for each request (`None` for a request it has no
+    /// count of: fewer than the device took when it discarded some); without one, `None`.
+    shots: Option<Vec<Option<f64>>>,
 }
 enum Reading {
     State(Buffer<C64>),
@@ -90,11 +97,19 @@ impl<'a> CircuitExecution<'a> {
             shots: None,
             error_plan: None,
             errors: std::collections::HashMap::new(),
+            verifier: None,
         }
     }
     /// A sampled device taking `shots` per basis: register-free energies report their error.
     pub fn with_shots(mut self, shots: u64) -> Self {
         self.shots = (shots > 0).then_some(shots);
+        self
+    }
+    /// A sampled device that reads its bit strings through `verifier` (the same object the
+    /// device's reader holds): each basis's energy variance is divided by the shots that basis
+    /// kept, not by the shots the device took.
+    pub fn with_verifier(mut self, verifier: std::sync::Arc<Verifier>) -> Self {
+        self.verifier = Some(verifier);
         self
     }
     /// The standard error of the measured energy `energy` (Hartree), when this execution
@@ -173,6 +188,9 @@ impl CircuitExecution<'_> {
         if let Some(message) = &self.stopped {
             return Err(Error::Interrupted(message.clone()));
         }
+        if let Some(verifier) = &self.verifier {
+            verifier.begin_batch()?;
+        }
         match (self.call)(&requests)? {
             Response::Stop(message) => {
                 self.stopped = Some(message.clone());
@@ -196,6 +214,7 @@ impl CircuitExecution<'_> {
                 Ok(Readings {
                     readings: states.into_iter().map(Reading::State).collect(),
                     basis: Some(basis),
+                    shots: None,
                 })
             }
             Response::Expectations(values) => {
@@ -209,15 +228,51 @@ impl CircuitExecution<'_> {
                         "circuit executor returned invalid Pauli expectations",
                     ));
                 }
+                let shots = match &self.verifier {
+                    Some(verifier) => {
+                        let circuits: Vec<_> = requests
+                            .iter()
+                            .map(|r| (r.labels.as_slice(), r.angles.as_slice()))
+                            .collect();
+                        Some(verifier.settle(&circuits)?)
+                    }
+                    None => None,
+                };
                 Ok(Readings {
                     readings: values.into_iter().map(Reading::Values).collect(),
                     basis: None,
+                    shots,
                 })
             }
         }
     }
 }
 impl Readings {
+    /// The shots each request's expectations come from. Without a verifier, the `nominal` shots
+    /// the device took. With one, what it counted for the request; a request it has no count of
+    /// is refused by name, never priced at the `nominal` shots (the device took more than it
+    /// kept, so that would report a smaller error than the data supports).
+    fn counted(&self, nominal: u64) -> Result<Vec<f64>> {
+        match &self.shots {
+            None => Ok(vec![nominal as f64; self.readings.len()]),
+            Some(counted) => counted
+                .iter()
+                .enumerate()
+                .map(|(request, shots)| {
+                    shots.ok_or_else(|| {
+                        invalid(&format!(
+                            "symmetry verification has no count of the shots kept by request \
+                             {request} of {} in this batch: its circuit was not read through the \
+                             verifier in the rotated Z frame of an energy basis, or was answered \
+                             from a measurement older than the previous call; its error is not \
+                             priced at the {nominal} shots the device took",
+                            counted.len()
+                        ))
+                    })
+                })
+                .collect(),
+        }
+    }
     /// `<operator>` in the state the `request`-th circuit prepared. A state is applied; Pauli
     /// expectations are summed with the operator's coefficients, `position` finding a term's
     /// string among the request's observables.
@@ -337,7 +392,7 @@ impl CircuitExecution<'_> {
             .error_plan
             .as_ref()
             .ok_or_else(|| invalid("missing sampled energy measurement plan"))?;
-        let (energy, error) = plan.energy(positions, &values, shots)?;
+        let (energy, error) = plan.energy(positions, &values, &readings.counted(shots)?)?;
         if let Some(error) = error {
             self.errors.insert(energy.to_bits(), error);
         }
@@ -591,9 +646,11 @@ impl CircuitExecution<'_> {
             // (owner, "Exempt products from budget"; for the device force "Run, error None"): the
             // force is still measured and its error is not reported, with this reason.
             error_unavailable = plan.unavailable.clone();
+            let counted = readings.counted(shots)?;
             (0..evaluations)
                 .map(|v| {
-                    plan.energy(positions, &values[v * nb..(v + 1) * nb], shots)
+                    let (from, to) = (v * nb, (v + 1) * nb);
+                    plan.energy(positions, &values[from..to], &counted[from..to])
                         .map(|(energy, error)| (energy, error.unwrap_or(0.)))
                 })
                 .collect::<Result<Vec<_>>>()?

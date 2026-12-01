@@ -693,6 +693,7 @@ impl PyQuantumProblem {
         // The executor's shots per basis (0 for an exact device): read, never assumed, so an
         // executor without them refuses instead of measuring an exact-device Hessian.
         let shots: u64 = executor.bind(py).getattr("shots")?.extract()?;
+        let verifier = crate::verification::of_executor(py, &executor, shots)?;
         let (measured, solved) = py
             .detach(|| {
                 let mut invoke = |requests: &[Request]| {
@@ -702,6 +703,9 @@ impl PyQuantumProblem {
                     })
                 };
                 let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
+                if let Some(verifier) = verifier {
+                    execution = execution.with_verifier(verifier);
+                }
                 let measured =
                     execution.gradient_and_hessian(&self.inner, &indices, &parameters)?;
                 let solved = mandacaru_quantum::lagrangian::measured_z(
@@ -838,14 +842,25 @@ impl PyQuantumProblem {
         let mut energy_errors: Option<(Option<f64>, Vec<Option<f64>>)> = None;
         let mut energy_error_reason: Option<String> = None;
         // Shots per basis of the executor's device (0 for an exact one), for the energy errors.
+        // Only an executor without the attribute is exact; any other failure to read it is raised.
         let shots: u64 = match executor.as_ref() {
-            Some(executor) => executor
-                .bind(py)
-                .getattr("shots")
-                .and_then(|s| s.extract())
-                .unwrap_or(0),
+            Some(executor) => match executor.bind(py).getattr("shots") {
+                Ok(shots) => shots.extract()?,
+                Err(missing)
+                    if missing.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
+                {
+                    0
+                }
+                Err(other) => return Err(other),
+            },
             None => 0,
         };
+        // The reader of the executor's counts, when the run post-selects on the symmetries.
+        let verifier = match executor.as_ref() {
+            Some(executor) => crate::verification::of_executor(py, executor, shots)?,
+            None => None,
+        };
+        let mut verification: Option<String> = None;
         if executor.is_some() && (resume.is_some() || (!adapt && !trotter)) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "circuit execution requires a product ansatz and a fresh solve",
@@ -881,6 +896,9 @@ impl PyQuantumProblem {
                         })
                     };
                     let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
+                    if let Some(verifier) = &verifier {
+                        execution = execution.with_verifier(verifier.clone());
+                    }
                     let solved = self.inner.solve_executed(
                         &options,
                         initial_parameters.as_deref(),
@@ -892,6 +910,9 @@ impl PyQuantumProblem {
                         &mut execution,
                     );
                     if let Ok(result) = &solved {
+                        if let Some(verifier) = &verifier {
+                            verification = Some(verifier.report()?.text());
+                        }
                         energy_error_reason = execution.energy_error_reason().map(str::to_owned);
                         energy_errors = Some((
                             execution.energy_error(result.energy),
@@ -939,6 +960,9 @@ impl PyQuantumProblem {
             out.set_item("energy_error_ha", energy)?;
             out.set_item("iteration_energy_errors_ha", iterations)?;
             out.set_item("energy_error_reason", energy_error_reason)?;
+        }
+        if let Some(text) = verification {
+            out.set_item("symmetry_verification", text)?;
         }
         Ok(out)
     }

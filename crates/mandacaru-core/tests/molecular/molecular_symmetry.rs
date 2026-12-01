@@ -8,8 +8,9 @@
 //! orders, closure and axial sampling) are tested at the math level in `quantum/symmetry.rs`.
 use mandacaru_math::symmetry::{axial_fold, operations};
 use mandacaru_math::units::ANGSTROM_TO_BOHR;
+use mandacaru_molecular::point_group::PointGroup;
 use mandacaru_molecular::symmetry::{
-    molecular_symmetry_fields, MOLECULE_TOLERANCE, ORBITAL_TOLERANCE,
+    molecular_symmetry_fields, ATOM_MATCH_TOLERANCE, MOLECULE_TOLERANCE, ORBITAL_TOLERANCE,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::collections::BTreeMap;
@@ -43,7 +44,9 @@ fn triatomic(ends: [f64; 2], middle_z: f64, offset: f64) -> Vec<[f64; 3]> {
 /// The label and the operation count at the label's tolerance.
 fn group_of(points: &[[f64; 3]], labels: &[u8]) -> (String, usize) {
     let fields = fields_of(points, labels, None, false, false);
-    let (_, group) = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L).unwrap();
+    let group = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L)
+        .unwrap()
+        .operations;
     (fields["point_group"].clone(), group.len())
 }
 
@@ -86,21 +89,23 @@ fn linear_triatomics_keep_their_continuous_groups() {
     let tiny = triatomic([2., 6.], 3.3361, 1e-5);
     assert_eq!(group_of(&tiny, &[1, 1, 1]).0, "C*v");
     // The orbital tolerance (`ORBITAL_TOLERANCE`) bends nothing below it into a finite group.
-    let (_, group) = operations(
+    let group = operations(
         &triatomic([-1.7, 1.7], 0., 0.001),
         &[1, 1, 1],
         ORBITAL_TOLERANCE,
         SHELL_L,
     )
-    .unwrap();
+    .unwrap()
+    .operations;
     assert_eq!(group.len(), 4 * axial_fold(SHELL_L));
-    let (_, group) = operations(
+    let group = operations(
         &triatomic([-1.7, 1.7], 0., 0.05),
         &[1, 1, 1],
         ORBITAL_TOLERANCE,
         SHELL_L,
     )
-    .unwrap();
+    .unwrap()
+    .operations;
     assert_eq!(group.len(), 4);
 }
 
@@ -229,7 +234,9 @@ fn frame(seed: u64) -> (Operation, Vector3<f64>) {
 
 fn label_and_order(points: &[[f64; 3]], labels: &[u8]) -> (String, String, usize) {
     let fields = fields_of(points, labels, None, false, false);
-    let (_, group) = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L).unwrap();
+    let group = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L)
+        .unwrap()
+        .operations;
     (
         fields["point_group"].clone(),
         fields["point_group_operations"].clone(),
@@ -308,8 +315,12 @@ fn a_relaxed_geometry_keeps_its_multiplet_group_at_the_orbital_tolerance() {
     points[1][0] += 0.002;
     points[1][2] -= 0.0015;
     assert_eq!(group_of(&points, &labels), ("Cs".into(), 2));
-    let (_, strict) = operations(&points, &labels, MOLECULE_TOLERANCE, SHELL_L).unwrap();
-    let (_, orbital) = operations(&points, &labels, ORBITAL_TOLERANCE, SHELL_L).unwrap();
+    let strict = operations(&points, &labels, MOLECULE_TOLERANCE, SHELL_L)
+        .unwrap()
+        .operations;
+    let orbital = operations(&points, &labels, ORBITAL_TOLERANCE, SHELL_L)
+        .unwrap()
+        .operations;
     assert_eq!((strict.len(), orbital.len()), (2, 6));
     let fields = fields_of(&points, &labels, None, false, false);
     assert_eq!(fields["point_group"], "Cs");
@@ -388,12 +399,681 @@ fn a_near_linear_bent_molecule_keeps_its_label_through_coordinate_noise_inside_t
             .map(|p| (q * Vector3::from(*p) + shift).into())
             .collect();
         for (view, points) in [("built", &points), ("rotated and translated", &turned)] {
-            let (_, group) = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L).unwrap();
+            let group = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L)
+                .unwrap()
+                .operations;
             assert_eq!(group.len(), order, "{name} ({view}): the operations found");
             let fields = fields_of(points, labels, None, false, false);
             assert_eq!(fields["point_group"], name, "{name} ({view}): {fields:?}");
         }
     }
+}
+
+/// Splitmix64, the same on every run.
+struct Draws(u64);
+
+impl Draws {
+    fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn direction(&mut self) -> Vector3<f64> {
+        let v = Vector3::new(
+            self.uniform() - 0.5,
+            self.uniform() - 0.5,
+            self.uniform() - 0.5,
+        );
+        if v.norm() < 1e-6 {
+            Vector3::z()
+        } else {
+            v.normalize()
+        }
+    }
+}
+
+type Built = (Vec<[f64; 3]>, Vec<u8>);
+
+/// A near-linear molecule with one length `s` (bohr) that sets how far its atoms leave the axis
+/// through the atom farthest from the center.
+struct Needle {
+    name: &'static str,
+    label: &'static str,
+    order: usize,
+    build: fn(f64) -> Built,
+}
+
+/// The lever arm of the second frame vector as the operations see it: the largest distance of an
+/// atom from the axis through the farthest atom, about the charge-weighted center. Linear below
+/// the tolerance, so a lever of `r` tolerances is `r` times the linear bound.
+fn lever(points: &[[f64; 3]], labels: &[u8]) -> f64 {
+    let total: f64 = labels.iter().map(|&z| f64::from(z)).sum();
+    let center = points
+        .iter()
+        .zip(labels)
+        .fold(Vector3::zeros(), |sum, (p, &z)| {
+            sum + Vector3::from(*p) * (f64::from(z) / total)
+        });
+    let centered: Vec<Vector3<f64>> = points.iter().map(|p| Vector3::from(*p) - center).collect();
+    let outer = centered
+        .iter()
+        .copied()
+        .max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))
+        .unwrap();
+    centered
+        .iter()
+        .map(|p| outer.cross(p).norm() / outer.norm())
+        .fold(0., f64::max)
+}
+
+/// The molecule whose lever is `target` bohr: its length is rescaled until it is (the lever is
+/// proportional to the length up to the shift of the center).
+fn at_lever(build: fn(f64) -> Built, target: f64) -> Built {
+    let mut s = target;
+    for _ in 0..4 {
+        let (points, labels) = build(s);
+        s *= target / lever(&points, &labels);
+    }
+    build(s)
+}
+
+fn bent_triatomic(s: f64) -> Built {
+    (
+        vec![[0., 0., -3.2], [s, 0., 0.], [0., 0., 3.2]],
+        vec![1, 8, 1],
+    )
+}
+
+fn bent_unlike_triatomic(s: f64) -> Built {
+    (
+        vec![[0., 0., -2.5], [s, 0., 0.7], [0., 0., 4.]],
+        vec![1, 6, 7],
+    )
+}
+
+fn trans_bent_chain(s: f64) -> Built {
+    (
+        vec![
+            [s, 0., -3.13],
+            [0., 0., -1.13],
+            [0., 0., 1.13],
+            [-s, 0., 3.13],
+        ],
+        vec![1, 6, 6, 1],
+    )
+}
+
+fn cis_bent_chain(s: f64) -> Built {
+    (
+        vec![
+            [s, 0., -3.13],
+            [0., 0., -1.13],
+            [0., 0., 1.13],
+            [s, 0., 3.13],
+        ],
+        vec![1, 6, 6, 1],
+    )
+}
+
+fn twisted_chain(s: f64) -> Built {
+    (
+        vec![
+            [s, 0., -3.13],
+            [0., 0., -1.13],
+            [0., 0., 1.13],
+            [0., s, 3.13],
+        ],
+        vec![1, 6, 6, 1],
+    )
+}
+
+fn needle_rhombus(s: f64) -> Built {
+    (
+        vec![[-3., 0., 0.], [3., 0., 0.], [0., s, 0.], [0., -s, 0.]],
+        vec![6, 6, 1, 1],
+    )
+}
+
+fn ring(s: f64) -> Vec<[f64; 3]> {
+    (0..3)
+        .map(|k| {
+            let angle = 2. * std::f64::consts::PI * f64::from(k) / 3.;
+            [s * angle.cos(), s * angle.sin(), 0.]
+        })
+        .collect()
+}
+
+fn needle_pyramid(s: f64) -> Built {
+    let mut points = vec![[0., 0., 4.]];
+    points.extend(ring(s));
+    (points, vec![1, 1, 1, 1])
+}
+
+fn needle_bipyramid(s: f64) -> Built {
+    let mut points = vec![[0., 0., 3.], [0., 0., -3.]];
+    points.extend(ring(s));
+    (points, vec![6, 6, 1, 1, 1])
+}
+
+/// Whether the force projector can tell the atoms of one element apart: it matches an image to an
+/// atom within `ATOM_MATCH_TOLERANCE`, so two atoms of one element closer than twice that are one
+/// atom to it (the ring of a pyramid 5e-4 bohr from its axis is a geometry of that kind: its
+/// atoms are 8.7e-4 bohr apart, and the projector refuses the exact `C3v` of it, noise-free).
+fn projector_resolves(points: &[[f64; 3]], labels: &[u8]) -> bool {
+    points.iter().enumerate().all(|(i, p)| {
+        points.iter().enumerate().all(|(j, q)| {
+            i == j
+                || labels[i] != labels[j]
+                || (Vector3::from(*p) - Vector3::from(*q)).norm() > 2. * ATOM_MATCH_TOLERANCE
+        })
+    })
+}
+
+/// What the three consumers of the operations make of one geometry: the number of operations
+/// found, the point-group label, and whether `PointGroup::of` (the group the SCF projects onto)
+/// builds. The category is `ok` when all three read the group of the exact molecule. The last
+/// element says whether the label and the group agree on whether the operations are a group
+/// (`unresolved` exactly when the group is refused).
+fn judge(needle: &Needle, points: &[[f64; 3]], labels: &[u8]) -> (&'static str, String, f64, bool) {
+    let fields = match molecular_symmetry_fields(points, labels, None, false, false) {
+        Ok(fields) => fields.into_iter().collect::<BTreeMap<_, _>>(),
+        Err(e) => return ("raised", format!("label: {e}"), 0., false),
+    };
+    let label = fields["point_group"].clone();
+    let list = match operations(points, labels, MOLECULE_TOLERANCE, SHELL_L) {
+        Ok(found) => found.operations,
+        Err(e) => return ("raised", format!("operations: {e}"), 0., false),
+    };
+    let found = list.len();
+    // How far the products of the operations are from the operations: the largest entry
+    // difference between a product and the nearest operation. The table of `PointGroup` closes
+    // within 1e-3 here (its floor; `2 tolerance / extent` is smaller than that for these).
+    let defect = list
+        .iter()
+        .flat_map(|a| list.iter().map(move |b| a * b))
+        .map(|product| {
+            list.iter()
+                .map(|c| (product - c).amax())
+                .fold(f64::INFINITY, f64::min)
+        })
+        .fold(0., f64::max);
+    let kinds: Vec<(i32, i32)> = list
+        .iter()
+        .map(|r| {
+            (
+                r.determinant().round() as i32,
+                (100. * r.trace()).round() as i32,
+            )
+        })
+        .collect();
+    let group = PointGroup::of(points, labels, MOLECULE_TOLERANCE, SHELL_L);
+    let built = match &group {
+        Ok(g) => format!("built {}", g.operations.len()),
+        Err(e) => format!("raised: {e}"),
+    };
+    let detail =
+        format!("label {label}, {found} operations (det, 100 trace) {kinds:?}, group {built}");
+    let category = if label.starts_with("D*") || label.starts_with("C*") {
+        "linear"
+    } else if label == "unresolved" {
+        "unresolved"
+    } else if found < needle.order {
+        "lost"
+    } else if found > needle.order {
+        "gained"
+    } else if label != needle.label {
+        "label"
+    } else if !group
+        .as_ref()
+        .is_ok_and(|g| g.operations.len() == needle.order)
+    {
+        "group"
+    } else if projector_resolves(points, labels)
+        && group
+            .as_ref()
+            .is_ok_and(|g| g.projector(points, labels).is_err())
+    {
+        // The group builds but the force projector (the atoms matched at 1e-3 bohr) refuses it.
+        "projector"
+    } else {
+        "ok"
+    };
+    let agrees = category == "linear" || (label == "unresolved") == group.is_err();
+    (category, detail, defect, agrees)
+}
+
+#[test]
+fn needle_molecules_keep_their_group_through_noise_across_the_lever_arm() {
+    // The lever arm of the frame the operations are enumerated from, `d`, runs from 1.5 times the
+    // linear bound to 1000 times it. The noise moves every atom by `amplitude` tolerances in a
+    // random direction, out of the molecular plane as often as in it, in the built orientation
+    // and two rotated ones. Run with `--nocapture` for the map (the outcome of each cell and the
+    // largest closure defect of its operations).
+    //
+    // A matrix found from a pair of atoms is tilted about the long axis by about `c noise / d`
+    // (measured `c` from 1 to 6) where its image pair differs from the frame pair, so a needle
+    // whose operations move the frame pair (a four-atom chain with an inversion, a rhombus, a ring
+    // of three atoms) had products that closed only to that tilt, while the label and `PointGroup`
+    // read them to 1e-3: the label was wrong (`S4` for `C2h`, `D2d` for `D2h`) or the group was
+    // refused, up to a lever of several hundred tolerances. The
+    // operations are now closed to a group (`mandacaru_math::symmetry`), and this test pins:
+    // - every needle read exactly, noise-free, from a lever of 3 tolerances (the twist of a
+    //   90-degree chain is not resolved below that: it is read as `C2v`);
+    // - every needle through noise of a tenth of the tolerance per atom (1e-5 bohr) from the lever
+    //   of 1.5 tolerances (3 for the twisted chain, whose twist is a distance of a few
+    //   tolerances), with the closure defect of the operations at rounding;
+    // - the triatomics, the cis chain, the twisted chain and the pyramid through noise of a third
+    //   of the tolerance from the lever in `through_a_third`; the other needles lose operations
+    //   there (the frame matrix of an operation is the tilt away from where it maps the atoms
+    //   within the tolerance), which is the finder's acceptance and is not pinned;
+    // - on the whole grid, at any noise: never a wrong label with the right count (`label`) or a
+    //   label whose group is refused (`group`), and the label is `unresolved` exactly when
+    //   `PointGroup::of` refuses the operations.
+    let needles = [
+        Needle {
+            name: "bent X-Y-X (C2v)",
+            label: "C2v",
+            order: 4,
+            build: bent_triatomic,
+        },
+        Needle {
+            name: "bent X-Y-Z, off-center (Cs)",
+            label: "Cs",
+            order: 2,
+            build: bent_unlike_triatomic,
+        },
+        Needle {
+            name: "trans-bent HCCH (C2h)",
+            label: "C2h",
+            order: 4,
+            build: trans_bent_chain,
+        },
+        Needle {
+            name: "cis-bent HCCH (C2v)",
+            label: "C2v",
+            order: 4,
+            build: cis_bent_chain,
+        },
+        Needle {
+            name: "twisted HCCH (C2)",
+            label: "C2",
+            order: 2,
+            build: twisted_chain,
+        },
+        Needle {
+            name: "rhombus A2B2 (D2h)",
+            label: "D2h",
+            order: 8,
+            build: needle_rhombus,
+        },
+        Needle {
+            name: "pyramid AB3 (C3v)",
+            label: "C3v",
+            order: 6,
+            build: needle_pyramid,
+        },
+        Needle {
+            name: "bipyramid A2B3 (D3h)",
+            label: "D3h",
+            order: 12,
+            build: needle_bipyramid,
+        },
+    ];
+    // The lever from which each needle must keep its group through noise of a tenth of the
+    // tolerance per atom (1e-5 bohr, ten times what a coordinate written to six decimals carries).
+    let through_a_tenth = [1.5, 1.5, 1.5, 1.5, 3., 1.5, 1.5, 1.5];
+    // The lever from which each needle must keep its group through noise of a third of the
+    // tolerance (never, for the three that lose operations there).
+    let through_a_third = [
+        2.,
+        1.5,
+        f64::INFINITY,
+        2.,
+        5.,
+        f64::INFINITY,
+        1.5,
+        f64::INFINITY,
+    ];
+    let levers = [1.5, 2., 3., 5., 8., 12., 20., 50., 100., 200., 500., 1000.];
+    let amplitudes = [0., 1. / 3., 0.1, 0.03, 0.01];
+    let draws = 6;
+    let mut unexpected = vec![];
+    let mut loose = vec![];
+    let mut misread = vec![];
+    let mut disagree = vec![];
+    let mut unresolved = 0;
+    for (n, needle) in needles.iter().enumerate() {
+        for (r, ratio) in levers.iter().enumerate() {
+            let (exact, labels) = at_lever(needle.build, ratio * MOLECULE_TOLERANCE);
+            let measured = lever(&exact, &labels) / MOLECULE_TOLERANCE;
+            assert!(
+                (measured - ratio).abs() < 1e-6 * ratio,
+                "{measured} {ratio}"
+            );
+            let views: Vec<Vec<[f64; 3]>> = (0..3)
+                .map(|v| {
+                    if v == 0 {
+                        return exact.clone();
+                    }
+                    let (q, shift) = frame(700 + 10 * n as u64 + v);
+                    exact
+                        .iter()
+                        .map(|p| (q * Vector3::from(*p) + shift).into())
+                        .collect()
+                })
+                .collect();
+            for (a, amplitude) in amplitudes.iter().enumerate() {
+                let mut counts = BTreeMap::<&str, usize>::new();
+                let mut worst = vec![];
+                let mut defect = 0_f64;
+                for draw in 0..if *amplitude == 0. { 1 } else { draws } {
+                    for (v, view) in views.iter().enumerate() {
+                        let seed = (((n * levers.len() + r) * amplitudes.len() + a) * draws + draw)
+                            * 3
+                            + v;
+                        let mut noise = Draws((seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                        let noisy: Vec<[f64; 3]> = view
+                            .iter()
+                            .map(|p| {
+                                let shift = noise.direction() * (amplitude * MOLECULE_TOLERANCE);
+                                [p[0] + shift.x, p[1] + shift.y, p[2] + shift.z]
+                            })
+                            .collect();
+                        let (category, detail, closure, agrees) = judge(needle, &noisy, &labels);
+                        *counts.entry(category).or_default() += 1;
+                        if category != "linear" {
+                            defect = defect.max(closure);
+                        }
+                        unresolved += usize::from(category == "unresolved");
+                        if category == "unresolved" {
+                            // The run-log block names what it cannot say: no representation
+                            // text, no operation counts of a group that is not one.
+                            let fields = fields_of(&noisy, &labels, None, true, true);
+                            let text: String = fields.values().cloned().collect();
+                            if fields["point_group"] != "unresolved"
+                                || text.contains("irreducible representations")
+                                || text.contains("double cover of")
+                                || fields["magnetic_symmetry"] != fields["spin_orbit_double_group"]
+                            {
+                                disagree.push(format!(
+                                    "{} d = {ratio} tol, noise {amplitude} tol: the block of an \
+                                     unresolved group: {fields:?}",
+                                    needle.name
+                                ));
+                            }
+                        }
+                        if matches!(category, "label" | "group") {
+                            misread.push(format!(
+                                "{} d = {ratio} tol, noise {amplitude} tol, draw {draw} view {v}: \
+                                 {detail}",
+                                needle.name
+                            ));
+                        }
+                        if !agrees {
+                            disagree.push(format!(
+                                "{} d = {ratio} tol, noise {amplitude} tol, draw {draw} view {v}: \
+                                 {detail}",
+                                needle.name
+                            ));
+                        }
+                        let held = (*amplitude == 0. && *ratio >= 3.)
+                            || (*amplitude <= 0.1 && *ratio >= through_a_tenth[n])
+                            || *ratio >= through_a_third[n];
+                        // Noise moves the lever by up to about four times its amplitude: a
+                        // geometry that close to the linear bound can be made linear.
+                        let made_linear = category == "linear" && *ratio < 1. + 4. * amplitude;
+                        if held && category != "ok" && !made_linear {
+                            unexpected.push(format!(
+                                "{} d = {ratio} tol, noise {amplitude} tol, draw {draw} view {v}: \
+                                 {detail}",
+                                needle.name
+                            ));
+                        }
+                        // A group read as the exact molecule's closes to rounding, however much
+                        // noise the atoms carry: the products of its operations are operations.
+                        if category == "ok" && closure > 1e-9 {
+                            worst.push(format!(
+                                "{} d = {ratio} tol, noise {amplitude} tol: closure {closure:.2e} \
+                                 above 1e-9",
+                                needle.name
+                            ));
+                        }
+                    }
+                }
+                println!(
+                    "{:<30} d = {:>6} tol  noise {:.2} tol  closure {:.1e} ({:.1} noise/d)  {counts:?}",
+                    needle.name,
+                    ratio,
+                    amplitude,
+                    defect,
+                    if *amplitude > 0. {
+                        defect * ratio / amplitude
+                    } else {
+                        0.
+                    }
+                );
+                loose.extend(worst);
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "a needle that must keep its group lost it: {unexpected:#?}"
+    );
+    assert!(
+        loose.is_empty(),
+        "the operations of a group read right close worse than rounding: {loose:#?}"
+    );
+    assert!(
+        misread.is_empty(),
+        "a wrong label or a refused group with the right count: {misread:#?}"
+    );
+    assert!(
+        disagree.is_empty(),
+        "the label and `PointGroup::of` disagree on whether the operations are a group: \
+         {disagree:#?}"
+    );
+    assert!(
+        unresolved > 0,
+        "the grid reaches no geometry whose operations do not close"
+    );
+}
+
+/// The three-atom ring of a pyramid with its apex 4 bohr above, one ring atom moved by `shift`
+/// along y, all of one element: the smallest input whose operations close only to the tilt the
+/// noise gives them, and whose group the label and `PointGroup::of` must still read exactly.
+fn pyramid_with_a_moved_ring_atom(radius: f64, shift: f64) -> Vec<[f64; 3]> {
+    let mut points = vec![[0., 0., 4.]];
+    points.extend(ring(radius));
+    points[1][1] += shift;
+    points
+}
+
+#[test]
+fn a_pyramid_with_one_ring_atom_moved_inside_the_tolerance_keeps_its_group() {
+    // The ring radius is the lever of the frame: 5 to 1000 tolerances. The atom moves by 0.01 to
+    // 0.1 tolerance (1e-6 to 1e-5 bohr, the rounding of a six-decimal coordinate and ten times
+    // it). The label and the group the SCF projects onto must both be the exact `C3v`'s.
+    let labels = [1_u8; 4];
+    for radius in [5., 20., 100., 1000.] {
+        for shift in [0.01, 0.03, 0.1] {
+            let points = pyramid_with_a_moved_ring_atom(
+                radius * MOLECULE_TOLERANCE,
+                shift * MOLECULE_TOLERANCE,
+            );
+            let case = format!("ring radius {radius} tol, atom moved {shift} tol");
+            let fields = fields_of(&points, &labels, None, false, false);
+            assert_eq!(fields["point_group"], "C3v", "{case}");
+            let group = PointGroup::of(&points, &labels, MOLECULE_TOLERANCE, SHELL_L)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!((group.label.as_str(), group.operations.len()), ("C3v", 6));
+            // The operations as closed still permute the atoms (the force projector's matching at
+            // 1e-3 bohr, 10 tolerances): the group is usable, not only built.
+            if projector_resolves(&points, &labels) {
+                group
+                    .projector(&points, &labels)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            }
+            // Its table is a group: the operations are closed products of one another, to
+            // rounding and not to the 1e-3 the group is read with.
+            for (a, b) in group
+                .operations
+                .iter()
+                .flat_map(|a| group.operations.iter().map(move |b| (a, b)))
+            {
+                let product = a * b;
+                let nearest = group
+                    .operations
+                    .iter()
+                    .map(|c| (product - c).amax())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(nearest < 1e-9, "{case}: product defect {nearest:.2e}");
+            }
+        }
+    }
+}
+
+/// Whether `operation`, acting about `center`, sends every atom onto an atom of its element within
+/// `tolerance`: the claim the search makes of every operation it returns.
+fn maps_every_atom(
+    points: &[[f64; 3]],
+    labels: &[u8],
+    center: &Vector3<f64>,
+    operation: &Operation,
+    tolerance: f64,
+) -> bool {
+    points.iter().zip(labels).all(|(p, z)| {
+        let image = operation * (Vector3::from(*p) - center);
+        points.iter().zip(labels).any(|(q, w)| {
+            w == z && (image - (Vector3::from(*q) - center)).norm() <= tolerance * (1. + 1e-12)
+        })
+    })
+}
+
+#[test]
+fn operations_closed_to_a_group_still_map_every_atom_or_the_molecule_is_unresolved() {
+    // The operations of a needle that carry noise of a third of the tolerance or more are tilted,
+    // and averaging them onto a group (`mandacaru_math::symmetry`) moves the image of an atom by
+    // the tilt times its distance from the center, several tolerances where the tilt is large. The
+    // search must then keep the operations it found and say `resolved == false`: never return a
+    // closed set that does not map the molecule onto itself. Checked at the tolerance of the label
+    // and at the one the orbitals are represented with (`ORBITAL_TOLERANCE`), on every needle,
+    // across the lever arm, for noise from a fifth of the tolerance to most of it (the draws that
+    // trip the check are rare, 12 and 18 of about 47000 at the two tolerances, from 0.4 of the
+    // tolerance up, in the rhombus, the pyramid and the bipyramid; run with `--nocapture` to list
+    // them):
+    // - every operation returned maps every atom onto an atom of its element within the tolerance
+    //   (a linear draw has the sampled axial group and is not checked);
+    // - an unresolved draw is `unresolved` in the label (`point_group` at the label's tolerance,
+    //   `orbital_symmetry_group` at the orbital one), and `PointGroup::of` refuses it;
+    // - at least one draw at each tolerance is unresolved, so the check is exercised.
+    let builds: [fn(f64) -> Built; 8] = [
+        bent_triatomic,
+        bent_unlike_triatomic,
+        trans_bent_chain,
+        cis_bent_chain,
+        twisted_chain,
+        needle_rhombus,
+        needle_pyramid,
+        needle_bipyramid,
+    ];
+    let levers = [1.5, 2., 3., 5., 12., 50., 200.];
+    let amplitudes = [0.2, 0.25, 0.3, 1. / 3., 0.4, 0.5, 0.7];
+    let draws = 60;
+    let mut failures = vec![];
+    for tolerance in [MOLECULE_TOLERANCE, ORBITAL_TOLERANCE] {
+        let (mut unresolved, mut closed, mut total) = (0, 0, 0);
+        let mut by_needle = [0_usize; 8];
+        for (n, build) in builds.iter().enumerate() {
+            for (r, ratio) in levers.iter().enumerate() {
+                let (exact, labels) = at_lever(*build, ratio * tolerance);
+                for (a, amplitude) in amplitudes.iter().enumerate() {
+                    for draw in 0..draws {
+                        for v in 0..2 {
+                            let seed = ((((n * levers.len() + r) * amplitudes.len() + a) * draws
+                                + draw)
+                                * 2
+                                + v) as u64;
+                            let mut noise = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                            let (q, shift) = frame(900 + seed % 7);
+                            let noisy: Vec<[f64; 3]> = exact
+                                .iter()
+                                .map(|p| {
+                                    let moved = if v == 0 {
+                                        Vector3::from(*p)
+                                    } else {
+                                        q * Vector3::from(*p) + shift
+                                    };
+                                    (moved + noise.direction() * (amplitude * tolerance)).into()
+                                })
+                                .collect();
+                            let found = operations(&noisy, &labels, tolerance, SHELL_L).unwrap();
+                            let centered: Vec<Vector3<f64>> = noisy
+                                .iter()
+                                .map(|p| Vector3::from(*p) - found.center)
+                                .collect();
+                            if mandacaru_math::symmetry::is_linear(&centered, tolerance) {
+                                continue;
+                            }
+                            total += 1;
+                            let case = format!(
+                                "tolerance {tolerance}, build {n}, lever {ratio} tol, noise \
+                                 {amplitude} tol, draw {draw} view {v}"
+                            );
+                            if let Some(i) = found.operations.iter().position(|op| {
+                                !maps_every_atom(&noisy, &labels, &found.center, op, tolerance)
+                            }) {
+                                failures.push(format!(
+                                    "{case}: operation {i} of {} (resolved {}) maps an atom \
+                                     off every atom of its element",
+                                    found.operations.len(),
+                                    found.resolved
+                                ));
+                            }
+                            if found.resolved {
+                                closed += 1;
+                                continue;
+                            }
+                            unresolved += 1;
+                            by_needle[n] += 1;
+                            println!("{case}: {} operations found", found.operations.len());
+                            let fields = fields_of(&noisy, &labels, None, false, false);
+                            let label = if tolerance == MOLECULE_TOLERANCE {
+                                fields["point_group"].clone()
+                            } else {
+                                fields["orbital_symmetry_group"]
+                                    .split(" (")
+                                    .next()
+                                    .unwrap()
+                                    .to_string()
+                            };
+                            let group = PointGroup::of(&noisy, &labels, tolerance, SHELL_L);
+                            if label != "unresolved" || group.is_ok() {
+                                failures.push(format!(
+                                    "{case}: unresolved operations read as {label}, group \
+                                     built {}",
+                                    group.is_ok()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "tolerance {tolerance}: {total} finite draws, {unresolved} unresolved, {closed} \
+             resolved; unresolved by needle {by_needle:?}"
+        );
+        if unresolved == 0 {
+            failures.push(format!(
+                "tolerance {tolerance}: no draw closes to a group that takes an atom off its image"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

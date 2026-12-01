@@ -36,7 +36,7 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `hse06`, with or without `hubbard_u`; a spinor reference with `lda` or `pbe`, `hubbard_u` included) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
 | `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron basis raises `NotImplementedError`; stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
-| `vasqa`, `valsqa` on a circuit device; a tapered register on a device | not available |
+| `vasqa`, `valsqa` on a circuit device | not available |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust, the supercell of a spin-orbit dataset included (its generalized Hartree-Fock reference and the quantum state, through the crystal's spinor force engine with the derivative of the folded spin-orbit term; [the spin-orbit crystal](#bloch-spin-orbit)); a circuit run (shots, a device) raises |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), HAO or Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
 | `dft` on periodic structures (crystals) | analytic Rust gradient for LDA, PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling; stress tensor via `get_stress()` for the same functionals; a DFT+U crystal takes them too, with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the whole mesh, its time-reversal half or a mesh the space group reduces ([hybrid crystals](#dft-u-hybrid-crystals)); a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` |
@@ -354,8 +354,8 @@ A supercell and what else is refused:
   (`crystal_orbitals="k-space"`) at every truncation, a packed Coulomb table and a
   spinor reference (a Z2-tapered register has the force: H2, state-vector and subspace
   routes, equal to the untapered one);
-- `mp2_natural_orbitals()` and `measurement_scheme="double-factorized"` raise on
-  this model whatever the force does.
+- `mp2_natural_orbitals()` raises on this model whatever the force does
+  (`measurement_scheme="double-factorized"` does not: it measures the model's own leaves).
 
 (forces-variational-spinor)=
 ### On a spinor reference

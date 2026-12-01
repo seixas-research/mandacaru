@@ -40,6 +40,7 @@ fn silicon_forces(library: &str, functional: &str, spin: bool, spinor: bool) -> 
         spinor,
         spin,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(vec![(path.to_string_lossy().into_owned(), digest)]),

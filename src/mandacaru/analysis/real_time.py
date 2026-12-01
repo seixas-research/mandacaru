@@ -100,7 +100,12 @@ class RealTime:
         exchange-correlation potential frozen at the ground state: TD-Hartree, the RPA with local
         fields) or ``"independent"`` (the whole Hamiltonian frozen at the ground state).
     mesh : tuple of int or None
-        Crystal: the whole Gamma-anchored propagation mesh; ``kpoints`` its point count.
+        Crystal: the Gamma-anchored propagation mesh; ``kpoints`` the points it was propagated on
+        (fewer than the mesh holds when it is kept to the stars of the field's little group).
+    symmetry : str or None
+        Crystal: what the run used of the space group, the operations and the k-points
+        propagated of the mesh, or ``"whole mesh (...)"`` with the reason the mesh was not
+        reduced (also written to the run log).
     """
 
     def __init__(self, data, *, atomic_units, context):
@@ -118,7 +123,7 @@ class RealTime:
         for name in ("energy_drift", "step_width", "step_width_bound", "aliased_weight",
                      "worst_norm_error", "builds", "corrector_iterations", "propagator", "kick",
                      "gauge", "steps", "corrector_tolerance", "effective_corrector_tolerance",
-                     "max_energy_drift", "electrons", "diamagnetic", "deficit",
+                     "max_energy_drift", "electrons", "diamagnetic", "deficit", "symmetry",
                      "momentum_residual", "kernel", "mesh", "kpoints", "diamagnetic_source"):
             setattr(self, name, data.get(name))
         # The quantities with a unit, from the binding's atomic-unit keys.
@@ -211,10 +216,13 @@ class DielectricFunction:
         The direction of ``epsilon``; ``None`` the isotropic average.
     mesh, kpoints : tuple of int, int
         The whole Gamma-anchored mesh and its point count.
+    kpoints_diagonalized : int
+        The k-points the crystal was diagonalized at: one per star of the operations the SCF
+        kept, the whole mesh where the run log's ``symmetry`` line says it was visited whole.
     bands : list of tuple
         ``(valence, conduction)`` bands per spin channel.
     transitions, vectors : int
-        The valence-to-conduction transitions and the local-field vectors.
+        The valence-to-conduction transitions of the whole mesh and the local-field vectors.
     electrons, momentum_residual : float
         The valence electrons of the cell and the largest anti-Hermitian part of the momentum
         matrix before it was Hermitized (relative).

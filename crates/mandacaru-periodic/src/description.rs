@@ -58,6 +58,20 @@ impl Operations {
         product(&[n, each])
     }
 
+    /// The operations that remain when those `flips` marks (one flag per operation) are dropped:
+    /// a collinear magnet's operations that keep every moment, once the ones that exchange the
+    /// spin channels are removed. Magnetic spinor flags do not survive (no operation flips there).
+    pub fn without(&self, flips: &[bool]) -> Self {
+        let kept = |index: &usize| !flips[*index];
+        let indices = || (0..self.rotations.len()).filter(kept);
+        Self {
+            rotations: indices().map(|i| self.rotations[i]).collect(),
+            translations: indices().map(|i| self.translations[i]).collect(),
+            atom_maps: indices().map(|i| self.atom_maps[i].clone()).collect(),
+            anti_unitary: None,
+        }
+    }
+
     fn parse(value: &Value) -> Result<Self> {
         let rows = |key: &str| list(&value[key], "the symmetry operations");
         // Sized exactly, so the description keeps what `Operations::bytes` reserved.

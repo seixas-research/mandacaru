@@ -500,9 +500,11 @@ one: the threefold average of the whole-mesh force equals it to $1.3\times10^{-5
 **Magnetic crystals.** A collinear moment pattern (`set_initial_magnetic_moments`) keeps the operations that map every atom
 onto an atom of the same element and the same initial moment, so the density of each spin channel is completed channel by
 channel with the same operations; an operation that would send a moment to its opposite (the swap of the two Ni atoms of a
-type-II antiferromagnet) would also flip the spin channels and is not kept. In the four-atom NiO cell the moments reduce the
+type-II antiferromagnet) would also flip the spin channels, and a +U run does not keep it, because its shell occupations are
+not averaged with the exchange of the channels (a plain DFT run keeps it, with that exchange: [the `symmetry` option](../reference/options.md)).
+In the four-atom NiO cell the moments reduce the
 group from 24 to 12 operations (6 once an oxygen atom is moved along [111]); the 2x2x2 mesh goes from 8 to 4 points. With `symmetry=False` a magnetic crystal keeps the whole mesh.
-The same holds without `hubbard_u`. Measured against the whole mesh: three Ni with parallel moments, plain DFT, energy
+Measured against the whole mesh: three Ni with parallel moments, plain DFT, energy
 $2\times10^{-10}$ eV and magnetization $3\times10^{-10}\,\mu_B$; with one moment flipped (12 operations become 4), $+U$,
 $|\Delta n| = 2\times10^{-12}$; ferromagnetic fcc Ni, $+U$, $5\times10^{-7}$ eV (the cubic floor); NiO type II,
 $+U$, $3\times10^{-5}$ eV and the shell moments to $8\times10^{-8}$.

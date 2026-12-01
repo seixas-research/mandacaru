@@ -916,6 +916,6 @@ def test_the_undated_rows_are_clean_after_their_waivers():
 def test_the_stale_inventories_are_retired():
     assert not (ROOT / "test/migration/audit_native.py").exists()
     assert not (ROOT / "test/migration/native_cutover/audit.json").exists()
-    page = (ROOT / "docs/source/development/native_cutover.md").read_text()
+    page = (ROOT / "docs/source/development/architecture.md").read_text()
     assert "audit_native" not in page and "audit.json" not in page
     assert "scripts/numerics_budget.py" in page

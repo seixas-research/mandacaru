@@ -40,16 +40,22 @@ def test_natural_transition_orbitals_are_weighted_pairs(excitations):
 
 def test_roots_carry_the_irrep_of_their_excitation(tmp_path):
     """H2 in HAO has two orbitals, sigma_g and sigma_u: one transition, of odd parity. The label is
-    the native one, once per root, and the roots are not solved by irrep (off by default); the run
-    log's ``[EXCITED STATES]`` block carries the same label and the one summary line."""
+    the native one, once per root, and the operator is not applied by irrep (one irrep holds the
+    only transition: nothing to take apart); the run log's ``[EXCITED STATES]`` block carries the
+    same label and the one summary line."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
     atoms.center()
     atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35, txt=str(tmp_path / "run.log"))
     found = atoms.calc.get_excitations(1)
     assert len(found.irreps) == len(found) and found.irreps[0].endswith("u")
     assert "not blocked" in found.irrep_blocking
+    # The native counts: the same five in the view and in the one `operator_work` line of the log.
+    assert set(found.work) == {
+        "pair_products", "grid_lanes", "grid_passes", "poisson_solves", "xc_evaluations"}
+    assert all(isinstance(count, int) and count >= 0 for count in found.work.values())
     block = parse_output(str(tmp_path / "run.log"))["excited_states"]
     assert block["irreps"] == found.irrep_blocking
+    assert f"pair_products {found.work['pair_products']};" in block["operator_work"]
     assert [root["irrep"] for root in block["roots"]] == found.irreps
 
 

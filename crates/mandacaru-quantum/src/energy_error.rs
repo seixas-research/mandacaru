@@ -220,20 +220,26 @@ impl Plan {
             .collect()
     }
 
-    /// `(E, sigma_E)` from each basis's read values (in [`Self::observables`] order) and `shots`.
+    /// `(E, sigma_E)` from each basis's read values (in [`Self::observables`] order) and the
+    /// shots each basis counted: the nominal number of a plain read, fewer for a basis whose
+    /// shots symmetry verification discarded (`shots[b]` divides the variance of basis `b`).
     pub fn energy(
         &self,
         positions: &[(Vec<String>, Vec<usize>, Vec<usize>)],
         values: &[Vec<f64>],
-        shots: u64,
+        shots: &[f64],
     ) -> Result<(f64, Option<f64>)> {
-        if shots == 0 || values.len() != self.bases.len() {
+        if values.len() != self.bases.len()
+            || shots.len() != self.bases.len()
+            || shots.iter().any(|&s| !(s > 0.))
+        {
             return Err(Error::Invalid(
                 "the energy error needs shots and one reading per basis".into(),
             ));
         }
         let (mut energy, mut variance) = (self.constant, 0.);
-        for ((basis, (_, strings, products)), read) in self.bases.iter().zip(positions).zip(values)
+        for (((basis, (_, strings, products)), read), &counted) in
+            self.bases.iter().zip(positions).zip(values).zip(shots)
         {
             let part: f64 = basis
                 .strings
@@ -249,7 +255,7 @@ impl Plan {
                     .map(|(&(_, w), &k)| w * read[k])
                     .sum::<f64>();
             energy += part;
-            variance += (square - part * part).max(0.) / shots as f64;
+            variance += (square - part * part).max(0.) / counted;
         }
         Ok((energy, self.unavailable.is_none().then(|| variance.sqrt())))
     }

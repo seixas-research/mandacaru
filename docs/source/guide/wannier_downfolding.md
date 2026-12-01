@@ -178,6 +178,29 @@ periodic Coulomb interaction, and `W - v` is contracted with the fragment's pair
 divergent head is the `q -> 0` limit of the same polarizability at `q = 0.02` Bohr^-1 along each
 axis, averaged; it scales the bare integrals' own `G = 0` term, and the wings are dropped.
 
+The polarizability is computed at one mesh vector `q` per star of the crystal's space group (and
+time reversal), and the screened interaction of the other members is the same matrix on the rotated
+vectors `q + G`, so the cost of the screening falls with the number of stars. The rotation is exact
+only where the correlated subspace is closed under the operation, that is, where the weights of the
+Kohn-Sham states in it are the same at the image of each mesh point. The weights are compared by
+degenerate set (states within `1e-6` Hartree), not band by band, because the states of a set are
+mixed by whatever gauge the diagonalization picked: a closed subspace gives every state of a set
+the set's mean weight, and the means and the spread inside each set must agree to `1e-6`, the
+resolution of the sets themselves. An operation that breaks this, or carries a fractional
+translation, is left out of the group. The native downfold object (`mandacaru._native.Downfolded`)
+records what was done in `q_reduction` (`mesh`, `paired`, `computed`, `operations`, `declined`),
+and why not when the group was not used. The `DownfoldedProblem` that `downfold()` returns does not
+expose it, and the Python call has no option that turns the reduction off, so from Python the
+reduction is neither switched nor read back: only the interaction it produces is visible. A crystal without
+symmetry operations (`symmetry=False`), one whose group is the identity, a spinor crystal and a
+hybrid crystal keep the route they had: every mesh vector is computed, except that a spinor crystal
+without moments pairs `q` with `-q`. The interaction is the same as the one from every mesh vector
+to round-off where the weights agree to round-off (H2 in a chain cell, a `1 x 3 x 3` mesh and 16
+operations: 3 of 9 vectors, the integrals equal to `7e-16` of the largest). Where they agree only
+to the resolution above, the equality is that of the weights' difference, which no measurement
+bounds yet (a test with weights that differ by `1e-8` gives `7e-13`, but its two states' weights
+enter the screening at second order).
+
 ## Reading the numbers
 
 - The screened interaction depends on the mesh (`W` is a sum over `q` of the supercell), on the
@@ -195,7 +218,9 @@ axis, averaged; it scales the bare integrals' own `G = 0` term, and the wings ar
   `crates/mandacaru-core/tests/`) hold the gates of the downfold: the Fourier grid assembly
   against a real-space double sum, the sum rules of the pair densities, translation invariance,
   the Fock identity, the transition density at zero wave vector, the Hermiticity and
-  time-reversal symmetry of the polarizability and the limits of the screened interaction.
+  time-reversal symmetry of the polarizability and the limits of the screened interaction;
+  `wannier_screening_stars.rs` holds the space-group reduction of the mesh vectors against the
+  downfold that computes every one.
 
 ## References
 

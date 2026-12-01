@@ -30,13 +30,19 @@ use super::symmetry::{
 };
 use super::transform::Model;
 use super::MolecularIntegrals;
-use mandacaru_algebra::{CrystalPointSymmetry, PointGroupKind};
+use mandacaru_algebra::{CrystalPointSymmetry, IrrepBlocks, PointGroupKind};
 use mandacaru_math::{product, Error, Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 
 /// The largest norm of `U_g c - s c` (for the generator `g` and a sign `s`) at which an orbital
 /// `c` is an eigenvector of `g`, and has a signature.
 pub const SIGNATURE_TOLERANCE: f64 = 1e-6;
+
+/// The largest [`OrbitalIrreps::violation`] at which the irreps select the elements of the
+/// two-body tensor ([`OrbitalIrreps::blocks`]). The signature tolerance above is looser: an orbital
+/// that is an eigenvector to 1e-6 labels a pair a pruned excitation may use, but a tensor that
+/// leaves out the elements of unequal irreps must have none of them above the noise.
+pub const BLOCK_VIOLATION: f64 = 1e-8;
 
 /// The signs of an orbital under the generators of the subgroup, in order of the generators.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -52,7 +58,9 @@ impl Signature {
         )
     }
 
-    pub(crate) fn bits(&self) -> usize {
+    /// The bits of the signature: bit `j` is set when the generator `j` has the sign `-1`; the
+    /// irrep of a product of orbitals is the XOR of their bits.
+    pub fn bits(&self) -> usize {
         self.0
             .iter()
             .enumerate()
@@ -629,6 +637,54 @@ impl OrbitalIrreps {
             self.orbital.get(q)?.as_ref()?,
         );
         Some(a.bits() ^ b.bits())
+    }
+
+    /// The rule that selects the two-body tensor of the orbitals `active` (source orbital
+    /// indices) by their irreps ([`IrrepBlocks`]: an element is allowed when the four labels
+    /// multiply to the totally symmetric irrep), or the reason it cannot. It needs the group's
+    /// operations to be unitary on the orbitals, and not to leak between multiplets, to
+    /// [`BLOCK_VIOLATION`] ([`Self::violation`]), every active orbital to have a signature (a
+    /// partial set never selects), and at least two irreps to occur (with one, every element is
+    /// allowed). `violation` does not see an orbital's defect as an eigenvector of a generator
+    /// inside a degenerate multiplet, which a signature holds only to [`SIGNATURE_TOLERANCE`]:
+    /// whether the integrals really leave out nothing is measured on the tensor itself, by the
+    /// build ([`super::two_body::SKIPPED_BOUND`]).
+    pub fn blocks(&self, active: &[usize]) -> std::result::Result<IrrepBlocks, String> {
+        if let Some(reason) = &self.reason {
+            return Err(format!("the orbital irreps are unavailable ({reason})"));
+        }
+        if self.frame.is_some() {
+            return Err(
+                "the irreps are of spinors; the tensor of a spinor model is not blocked".into(),
+            );
+        }
+        if self.violation > BLOCK_VIOLATION {
+            return Err(format!(
+                "the point group holds for the orbitals only to {:.1e}, above the {:.0e} an \
+                 irrep selection needs",
+                self.violation, BLOCK_VIOLATION
+            ));
+        }
+        let mut labels = Vec::with_capacity(active.len());
+        let mut unsigned = Vec::new();
+        for &p in active {
+            match self.orbital.get(p) {
+                Some(Some(signature)) => labels.push(signature.bits()),
+                _ => unsigned.push(p.to_string()),
+            }
+        }
+        if !unsigned.is_empty() {
+            return Err(format!(
+                "source orbital(s) {} have no irrep signature: they are no eigenvectors of the \
+                 point-group generators",
+                unsigned.join(", ")
+            ));
+        }
+        let rule = IrrepBlocks::new(labels, self.generators.len()).map_err(|e| e.to_string())?;
+        if rule.occupied_irreps() < 2 {
+            return Err("the active orbitals carry one irrep, so every element is allowed".into());
+        }
+        Ok(rule)
     }
 
     /// The signs of the generators on the orbitals `active` (source orbital indices) as the point

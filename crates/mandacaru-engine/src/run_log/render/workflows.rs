@@ -29,8 +29,16 @@ pub struct ExcitationsBlock<'a> {
     pub tolerance: f64,
     pub iterations: i64,
     pub applications: i64,
-    /// The subgroup the roots are labeled in, the transitions per irrep, and whether the solve
-    /// ran by irrep or why not (`ExcitationSymmetry::summary`).
+    /// What the solve did besides applying the operator: the orbital-pair multiply-adds, and the
+    /// lanes built, grid passes, Hartree solves and exchange-correlation evaluations of the
+    /// whole-grid pipeline (`Excitations::products`, `Excitations::work`).
+    pub pair_products: i64,
+    pub grid_lanes: i64,
+    pub grid_passes: i64,
+    pub poisson_solves: i64,
+    pub xc_evaluations: i64,
+    /// The subgroup the roots are labeled in, the transitions per irrep, and whether the operator
+    /// was applied by irrep or why not (`ExcitationSymmetry::summary`).
     pub irreps: &'a str,
     pub reference_spin_squared: Option<f64>,
     pub has_spin_squared: bool,
@@ -60,6 +68,11 @@ pub fn render_excitations(e: &ExcitationsBlock<'_>) -> Vec<String> {
         format!("tolerance: {}", exponential(e.tolerance, 1)),
         format!("iterations: {}", e.iterations),
         format!("operator_applications: {}", e.applications),
+        format!(
+            "operator_work: pair_products {}; grid lanes {}, passes {}, poisson solves {}, \
+             xc evaluations {}",
+            e.pair_products, e.grid_lanes, e.grid_passes, e.poisson_solves, e.xc_evaluations
+        ),
         format!("irreps: {}", e.irreps),
         "orbitals: 0-based indices of the reference in ascending energy".to_string(),
     ];
@@ -152,6 +165,8 @@ pub struct RealTimePeriodic<'a> {
     pub deficit: &'a [f64],
     pub diamagnetic_source: &'a str,
     pub momentum_residual: f64,
+    /// What the run used of the space group, as the run recorded it.
+    pub symmetry: &'a str,
 }
 
 /// Inputs for rendering `[REAL TIME]`.
@@ -252,7 +267,7 @@ pub fn render_real_time(r: &RealTimeBlock<'_>) -> Vec<String> {
         keys.push(format!("kernel: {}", p.kernel));
         keys.push(format!("mesh: {mesh}"));
         keys.push(format!("kpoints: {}", p.kpoints));
-        keys.push("symmetry: whole mesh".to_string());
+        keys.push(format!("symmetry: {}", p.symmetry));
         keys.push(format!("electrons: {}", fixed(p.electrons, 6)));
         keys.push(format!("diamagnetic_sum: {dia}"));
         keys.push(format!("diamagnetic_deficit: {def}"));

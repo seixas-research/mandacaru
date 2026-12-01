@@ -480,13 +480,7 @@ impl PyPeriodicResult {
     /// and k-point weights (`derived::electron_counts`).
     #[getter]
     fn electron_counts(&self) -> PyResult<(f64, f64)> {
-        let s = self.crystal.spins;
-        let nk = self.crystal.points.len();
-        let m = self.crystal.bands();
-        let data: Vec<f64> = self.inner.occupations.iter().flatten().copied().collect();
-        let weights: Vec<f64> = self.crystal.points.iter().map(|p| p.weight).collect();
-        let [a, b] =
-            mandacaru_math::derived::electron_counts(&data, s, nk, m, &weights).map_err(error)?;
+        let [a, b] = self.inner.electron_counts(&self.crystal).map_err(error)?;
         Ok((a, b))
     }
     /// A crystal has no dipole moment (`MeanField.dipole_moment` is a molecule's): raises
@@ -802,6 +796,14 @@ impl PyPeriodicResult {
     #[getter]
     fn converged(&self) -> bool {
         self.inner.converged
+    }
+    /// Raises unless the crystal's k points serve a readout that follows one spin channel
+    /// (`what`; `None` is a spin-summed readout, which every crystal serves): not when its
+    /// operations exchange the channels (`Crystal::require_spin_summed`).
+    #[pyo3(signature=(what=None))]
+    fn require_spin_summed(&self, what: Option<&str>) -> PyResult<()> {
+        what.map_or(Ok(()), |what| self.crystal.require_spin_summed(what))
+            .map_err(error)
     }
     #[pyo3(signature=(*,include_matrices=true))]
     fn snapshot<'py>(

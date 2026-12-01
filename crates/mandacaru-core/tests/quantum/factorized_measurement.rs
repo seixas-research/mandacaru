@@ -206,7 +206,12 @@ fn complex_spin_free_integrals_and_a_tensor_without_pair_symmetry_are_refused() 
     let ctx = context();
     let mut complex = model(&ctx, "H2");
     complex.one.as_mut_slice()[0].im = 0.1;
-    assert!(complex.factorized_measurement(&ctx).is_err());
+    // The same kind as the spin-free plan's own refusal of a complex part (`ValueError` in Python).
+    let refusal = complex.factorized_measurement(&ctx).err().unwrap();
+    assert!(
+        matches!(refusal, mandacaru_math::Error::Invalid(_)),
+        "{refusal}"
+    );
     // A tensor of the model's own values with one element moved, kept dense as given.
     let base = model(&ctx, "H2");
     let mut two = base.dense_two(&ctx, "the copy").unwrap().to_vec();
@@ -546,4 +551,100 @@ fn a_cholesky_vector_is_decomposed_and_double_factorized_to_rounding() {
         }
     }
     assert!(worst < 1e-14, "{worst:.3e}");
+}
+
+/// On the two-cell H2 chain in momentum space the measured operator and the classical ones are one
+/// operator: the plan of the dense Bloch model (which factorizes the model's own momentum-conserving
+/// tensor), the dense model's energy and the double-factorized model's energy (zero truncation,
+/// its leaves paired by momentum transfer) agree on one state, and so does the plan of the
+/// double-factorized model, which is read from that model's own leaves (not factorized again).
+#[test]
+fn the_measured_energy_of_a_bloch_chain_is_its_classical_energy() {
+    use mandacaru_math::storage::Precision;
+    use mandacaru_molecular::{double_factorized::Representation, ScfOptions};
+    const BOHR: f64 = 0.529177210903;
+    let ctx = context();
+    let primitive = Geometry::new(
+        vec![1, 1],
+        vec![[0., 0., 0.], [0.74, 0., 0.]],
+        [[2.4, 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [true, false, false],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let integrals = MolecularIntegrals::supercell(
+        &ctx,
+        &primitive,
+        [2, 1, 1],
+        r#"{"name":"HAO"}"#,
+        0.45 / BOHR,
+        None,
+        Precision::Float64,
+    )
+    .unwrap();
+    let rhf = integrals
+        .mean_field(
+            "rhf",
+            [2, 2],
+            &ScfOptions {
+                tolerance: 1e-10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (dense, _) = rhf
+        .bloch_model(&integrals, None, Representation::Dense)
+        .unwrap();
+    let (factorized, _) = rhf
+        .bloch_model(
+            &integrals,
+            None,
+            Representation::DoubleFactorized { truncation: 0. },
+        )
+        .unwrap();
+    let qwc = problem_of(&ctx, &dense, false);
+    let plan = problem_of(&ctx, &dense, true);
+    let classical = problem_of(&ctx, &factorized, false);
+    let labels =
+        |p: &QuantumProblem| -> Vec<String> { p.pool.iter().map(|g| g.label.clone()).collect() };
+    assert_eq!(labels(&qwc), labels(&classical));
+    let (indices, thetas) = ([0usize, 1, 2], THETAS.to_vec());
+    let exact = qwc.evaluate(&indices, &thetas, true).unwrap().energy;
+    let df = classical.evaluate(&indices, &thetas, true).unwrap().energy;
+
+    let asked = Asked::default();
+    let mut call = device(&ctx, &plan, &asked);
+    let mut execution = CircuitExecution::new(&mut call);
+    let measured = execution
+        .evaluate(&plan, &indices, &thetas, false)
+        .unwrap()
+        .energy;
+    eprintln!(
+        "2-cell chain, state of three generators: dense {exact:.12} Ha, measured plan \
+         {measured:.12} Ha ({} bases), double-factorized {df:.12} Ha; |measured - dense| \
+         {:.2e}, |double-factorized - dense| {:.2e}",
+        plan.factorized.as_ref().unwrap().measurement_bases(),
+        (measured - exact).abs(),
+        (df - exact).abs(),
+    );
+    assert!((measured - exact).abs() < 1e-8);
+    assert!((df - exact).abs() < 1e-9);
+
+    // The plan of the factorized model is its own leaves' (momentum-split parts), and its measured
+    // energy on the same state is the model's classical energy.
+    let own = problem_of(&ctx, &factorized, true);
+    let asked = Asked::default();
+    let mut call = device(&ctx, &own, &asked);
+    let mut execution = CircuitExecution::new(&mut call);
+    let from_leaves = execution
+        .evaluate(&own, &indices, &thetas, false)
+        .unwrap()
+        .energy;
+    eprintln!(
+        "2-cell chain: plan of the model's own leaves {from_leaves:.12} Ha ({} bases), \
+         double-factorized {df:.12} Ha; difference {:.2e}",
+        own.factorized.as_ref().unwrap().measurement_bases(),
+        (from_leaves - df).abs()
+    );
+    assert!((from_leaves - df).abs() < 1e-10);
 }

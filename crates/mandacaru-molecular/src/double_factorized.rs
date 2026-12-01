@@ -33,8 +33,24 @@
 //! `sum_sigma sum_ps (L~^l L~^l)_ps a^dag_p,sigma a_s,sigma`, the two-body Hamiltonian is
 //! `(1/2) sum_l s_l (O_l^2 - Q_l)` with `Q_l` that one-body piece. No list of `n^4` fermion
 //! monomials is formed. With nothing truncated it equals the dense route's operator to roundoff.
+//!
+//! Over momentum-pure Bloch orbitals ([`DoubleFactorized::from_eri_in_blocks`]) a leaf is not one
+//! momentum transfer: a Cholesky vector of the supercell Coulomb pair matrix has an element
+//! `(p, r)` at every transfer `Q = k_p - k_r`, and only the sum over leaves conserves crystal
+//! momentum. The operator of the model pairs a leaf with itself only where the transfers are
+//! opposite, `O_l^2 -> sum_Q O_l^Q O_l^-Q`, exactly the elements the momentum rule allows
+//! ([`MomentumBlocks::allows`]). Every reader takes the leaves through
+//! [`DoubleFactorized::pairings`], which splits a stored leaf `L` by transfer into Hermitian
+//! parts: `L^Q` for a self-conjugate `Q = -Q`, and for a pair `+-Q` the two parts
+//! `(L^Q + L^-Q) / sqrt 2` and `i (L^Q - L^-Q) / sqrt 2`, whose squares add to
+//! `L^Q L^-Q + L^-Q L^Q`. The parts are ordinary leaves for the accumulation, and the forbidden
+//! pairings are never formed. The split acts on the truncated leaf, not before the second
+//! factorization: the eigenvectors of one transfer part spread over the momenta it connects, so
+//! truncating the eigenpairs of a part would give back a leaf with the other transfers. The
+//! masked operator is the translation average (a contraction in the operator norm) of the
+//! truncated one, so the bound above covers it.
 use super::{integrals::Eri, invalid};
-use mandacaru_algebra::{Encoding, Operator, Term};
+use mandacaru_algebra::{Encoding, MomentumBlocks, Operator, Term};
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
@@ -152,6 +168,79 @@ impl Leaf {
     }
 }
 
+/// One Hermitian part of a leaf as the two-body operator pairs it with itself: the leaf itself
+/// (`transfer` is `None`), or its part at the momentum transfer of mesh point `transfer` (the
+/// smaller point of a pair `+-Q`), over Bloch orbitals ([`momentum_pairings`]).
+pub struct Pairing {
+    pub sign: f64,
+    pub transfer: Option<usize>,
+    pub matrix: DMatrix<C64>,
+}
+
+/// The parts of the Hermitian leaf `leaf` (`n x n`, over the orbitals `blocks` describes) that the
+/// two-body operator pairs with themselves: `sum_parts s P_pr P_qs` is `s L_pr L_qs` where
+/// [`MomentumBlocks::allows`] `(p, q, r, s)` and zero elsewhere. Without `blocks` the leaf is its
+/// own and only part. A transfer with no element contributes none. No element is dropped: each
+/// lies in exactly one transfer, and a pair `+-Q` combines its two parts with `1 / sqrt 2`.
+pub fn momentum_pairings(
+    blocks: Option<&MomentumBlocks>,
+    sign: f64,
+    leaf: DMatrix<C64>,
+) -> Vec<Pairing> {
+    let Some(blocks) = blocks else {
+        return vec![Pairing {
+            sign,
+            transfer: None,
+            matrix: leaf,
+        }];
+    };
+    let n = leaf.nrows();
+    let mut by_transfer: Vec<Option<DMatrix<C64>>> = vec![None; blocks.points()];
+    for p in 0..n {
+        for r in 0..n {
+            let value = leaf[(p, r)];
+            if value != C64::default() {
+                by_transfer[blocks.transfer(p, r)].get_or_insert_with(|| DMatrix::zeros(n, n))
+                    [(p, r)] = value;
+            }
+        }
+    }
+    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    let mut parts = Vec::new();
+    for point in 0..by_transfer.len() {
+        let opposite = blocks.opposite(point);
+        if point > opposite {
+            continue;
+        }
+        let forward = by_transfer[point].take();
+        if point == opposite {
+            parts.extend(forward.map(|matrix| Pairing {
+                sign,
+                transfer: Some(point),
+                matrix,
+            }));
+            continue;
+        }
+        let backward = by_transfer[opposite].take();
+        if forward.is_none() && backward.is_none() {
+            continue;
+        }
+        let forward = forward.unwrap_or_else(|| DMatrix::zeros(n, n));
+        let backward = backward.unwrap_or_else(|| DMatrix::zeros(n, n));
+        parts.push(Pairing {
+            sign,
+            transfer: Some(point),
+            matrix: (&forward + &backward) * C64::new(scale, 0.),
+        });
+        parts.push(Pairing {
+            sign,
+            transfer: Some(point),
+            matrix: (&forward - &backward) * C64::new(0., scale),
+        });
+    }
+    parts
+}
+
 /// The kept set of a truncated model, to replay on the same active space at another geometry
 /// (`MeanField::active_model_replaying`): the truncation it was requested at and the eigenpairs
 /// kept of each leaf. The energy of the replayed model is the one a finite difference of the
@@ -233,6 +322,8 @@ pub struct DoubleFactorized {
     /// The crossing distance of the last analytic force on this model, written by the force
     /// ([`Self::crossing`]).
     crossing: Arc<Mutex<Option<Crossing>>>,
+    /// The momentum rule of the orbitals when they are Bloch orbitals ([`Self::pairings`]).
+    blocks: Option<MomentumBlocks>,
     _memory: Reservation,
 }
 
@@ -252,6 +343,55 @@ impl DoubleFactorized {
         orbitals: &DMatrix<C64>,
         truncation: f64,
         replay: Option<&[usize]>,
+    ) -> Result<Self> {
+        Self::build(ctx, eri, orbitals, truncation, replay, None)
+    }
+
+    /// [`Self::from_eri`] over Bloch orbitals whose momenta `blocks` gives (one mesh point per
+    /// column of `orbitals`): the leaves are the same, and the operator pairs them only where the
+    /// momentum rule allows ([`Self::pairings`]). The orbitals must still be real (a mesh of
+    /// extent two or less); a complex Bloch orbital is refused by name, as without the rule.
+    pub fn from_eri_in_blocks(
+        ctx: &Context,
+        eri: &Eri,
+        orbitals: &DMatrix<C64>,
+        truncation: f64,
+        blocks: &MomentumBlocks,
+    ) -> Result<Self> {
+        if blocks.orbitals() != orbitals.ncols() {
+            return Err(invalid(
+                "the momentum rule does not describe the active orbitals",
+            ));
+        }
+        Self::build(ctx, eri, orbitals, truncation, None, Some(blocks.clone()))
+    }
+
+    /// The momentum rule of the model's orbitals, when they are Bloch orbitals.
+    pub fn blocks(&self) -> Option<&MomentumBlocks> {
+        self.blocks.as_ref()
+    }
+
+    /// The Hermitian parts the two-body operator pairs with themselves: each kept leaf, or, over
+    /// Bloch orbitals, its parts by momentum transfer ([`momentum_pairings`]). The one way the
+    /// leaves are read for the operator and for the momentum characters of the tensor they
+    /// represent.
+    pub fn pairings(&self) -> impl Iterator<Item = Pairing> + '_ {
+        self.leaves.iter().flat_map(move |leaf| {
+            momentum_pairings(
+                self.blocks.as_ref(),
+                leaf.sign,
+                leaf.matrix().map(|v| C64::new(v, 0.)),
+            )
+        })
+    }
+
+    fn build(
+        ctx: &Context,
+        eri: &Eri,
+        orbitals: &DMatrix<C64>,
+        truncation: f64,
+        replay: Option<&[usize]>,
+        blocks: Option<MomentumBlocks>,
     ) -> Result<Self> {
         if !truncation.is_finite() || truncation < 0. {
             return Err(invalid(
@@ -385,6 +525,7 @@ impl DoubleFactorized {
             cut,
             truncation_gap,
             crossing: Arc::new(Mutex::new(None)),
+            blocks,
             _memory: memory,
         })
     }
@@ -410,6 +551,14 @@ impl DoubleFactorized {
     /// kept eigenpairs are checked against the model's stored leaves, so orbitals or integrals the
     /// model was not built on are refused rather than differentiated.
     pub fn split_leaves(&self, eri: &Eri, orbitals: &DMatrix<f64>) -> Result<Vec<LeafSplit>> {
+        if self.blocks.is_some() {
+            return Err(Error::Unsupported(
+                "the analytic derivative of a double-factorized model over Bloch orbitals is not \
+                 implemented: its operator pairs the leaves by momentum transfer, which the \
+                 derivative of the leaves does not follow; use two_body representation 'dense'"
+                    .into(),
+            ));
+        }
         let n = self.n;
         if orbitals.ncols() != n || orbitals.nrows() != eri.m() {
             return Err(invalid(
@@ -516,12 +665,7 @@ impl DoubleFactorized {
         // The two-body accumulator: one entry per Pauli string, bounded by the dense route's
         // count of distinct spin-orbital quartets.
         let _accumulator = ctx.reserve(product(&[2 * n, 2 * n, 2 * n, 2 * n, 16])?)?;
-        let two = accumulate_leaves(
-            self.leaves
-                .iter()
-                .map(|leaf| (leaf.sign, leaf.matrix().map(|v| C64::new(v, 0.)))),
-            &one_body,
-        );
+        let two = accumulate_leaves(self.pairings().map(|p| (p.sign, p.matrix)), &one_body);
         let second: Vec<Term> = two
             .into_iter()
             .filter(|(_, c)| c.norm() > PAULI_FLOOR)

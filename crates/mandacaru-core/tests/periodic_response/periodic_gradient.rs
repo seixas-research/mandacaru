@@ -452,7 +452,7 @@ fn unsupported_requests_raise() {
             ),
         }
     }
-    // rVV10 adds no term of its own (MG-F6, `periodic_gradient_xc.rs`): it is no refusal.
+    // rVV10 adds no term of its own (`periodic_gradient_xc.rs`): it is no refusal.
     for functional in ["pbe", "pbe+rvv10"] {
         let mut d = ToyDerivatives::new(&s.model);
         d.layout.request.functional = functional.into();

@@ -12,7 +12,8 @@
 //!
 //! with `G0` the reciprocal vector that reduces `k + q`. Also the compressibility sum rule
 //! `chi_00(q = 0) = -dn/dmu` and the constrained limits (all weight in the target subspace gives
-//! `chi = 0`; no weight gives the full RPA).
+//! `chi = 0`; no weight gives the full RPA). Also the cut of the vectors `within` (a cutoff on a
+//! shell takes the whole shell; between shells the plain cut, in the same order).
 use mandacaru_math::{storage::ComplexSamples, Context, SpatialGrid, C64};
 use mandacaru_periodic::{
     screening::bloch::Bloch, screening::medium::within, screening::medium::Medium,
@@ -398,4 +399,54 @@ fn the_polarizability_is_bit_identical_for_one_two_and_four_workers() {
             .all(|(a, b)| a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits());
         assert!(same, "{threads} workers changed chi");
     }
+}
+
+/// A cubic lattice turned off the axes, so that the vectors of one shell have lengths that differ
+/// in the last bits and a plain `<=` cut can fall between them.
+fn turned_cube() -> Matrix3<f64> {
+    let turn = nalgebra::Rotation3::from_euler_angles(0.2, 0.1, 0.3);
+    Matrix3::identity() * SIDE * turn.matrix()
+}
+
+#[test]
+fn a_cutoff_on_a_shell_takes_the_whole_shell_and_one_between_shells_the_plain_cut() {
+    let lattice = turned_cube();
+    let reciprocal = 2. * PI * lattice.try_inverse().unwrap().transpose();
+    let length =
+        |g: [i64; 3]| (reciprocal * Vector3::new(g[0] as f64, g[1] as f64, g[2] as f64)).norm();
+    // the twelve vectors of the shell |g|^2 = 2 and the six of |g|^2 = 1
+    let mut shell = Vec::new();
+    for x in -1i64..=1 {
+        for y in -1i64..=1 {
+            for z in -1i64..=1 {
+                if x * x + y * y + z * z == 2 {
+                    shell.push([x, y, z]);
+                }
+            }
+        }
+    }
+    assert_eq!(shell.len(), 12);
+    let lengths: Vec<f64> = shell.iter().map(|g| length(*g)).collect();
+    let (shortest, longest) = lengths
+        .iter()
+        .fold((f64::INFINITY, 0f64), |(s, l), v| (s.min(*v), l.max(*v)));
+    println!(
+        "the shell's lengths differ by {:.2e} (relative)",
+        (longest - shortest) / shortest
+    );
+    // the cutoff is the shortest vector of the shell: every other one is as long to rounding
+    let on_shell = within(&lattice, [0.; 3], shortest);
+    assert_eq!(on_shell.len(), 1 + 6 + 12, "{on_shell:?}");
+    for g in &shell {
+        assert!(on_shell.contains(g), "{g:?}");
+        assert!(on_shell.contains(&g.map(|v| -v)), "{g:?}");
+    }
+    // between the shells of |g|^2 = 1 and 2 the cut is the plain one, in the same order
+    let between = 0.5 * (length([1, 0, 0]) + shortest);
+    let plain: Vec<[i64; 3]> = (-3i64..=3)
+        .flat_map(|x| (-3i64..=3).flat_map(move |y| (-3i64..=3).map(move |z| [x, y, z])))
+        .filter(|g| length(*g) <= between)
+        .collect();
+    assert_eq!(within(&lattice, [0.; 3], between), plain);
+    assert_eq!(plain.len(), 1 + 6);
 }

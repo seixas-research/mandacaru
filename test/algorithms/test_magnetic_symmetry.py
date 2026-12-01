@@ -1,11 +1,13 @@
 """Collinear magnetic crystals on a symmetry-reduced k mesh, through ``Mandacaru(method="dft")``.
 
 A collinear moment pattern keeps the operations that map every atom onto an atom of the same element and the same
-initial moment (the moment-preserving subgroup of the magnetic group: an operation that sends a moment to its opposite
-would need a spin flip of the channels and is not kept). The reference of every number is the same crystal with
+initial moment (the moment-preserving subgroup of the magnetic group), and, in a plain DFT run, the operations that
+send a moment to its opposite together with the exchange of the two spin channels, where they list fewer points of
+the mesh. A DFT+U run keeps the first set only: its shell occupations are not averaged with the exchange. The reference of every number is the same crystal with
 ``symmetry=False``, which keeps the whole mesh for a magnetic crystal. The energies, the occupation matrices and the
-magnetization of the cubic cells are gated in Rust (``periodic_magnetic_symmetry.rs``); here are the group sizes,
-the total magnetic moment, the forces and the stress. Needs ``MANDACARU_PAW_PATH``.
+magnetization of the cubic cells are gated in Rust (``periodic_magnetic_symmetry.rs``, and
+``periodic_spin_flip_symmetry.rs`` for the exchange); here are the group sizes, the total magnetic moment, the forces
+and the stress. Needs ``MANDACARU_PAW_PATH``.
 """
 
 import os
@@ -96,6 +98,131 @@ def test_a_magnetic_crystal_with_symmetry_off_keeps_the_whole_mesh():
     whole = triangle(False)
     whole.get_potential_energy()
     assert operations(whole) == 0 and kpoints(whole) == 4
+
+
+def hydrogen_pair(symmetry, **options):
+    """Two H atoms of opposite moment on the body diagonal of a cubic cell (6.5 bohr), 3 x 3 x 3 Gamma mesh, on a grid
+    of 12 nodes a side (an even count: the translation that swaps the atoms is half a cell, a node)."""
+    atoms = Atoms("H2", cell=[3.44] * 3, pbc=True, scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]])
+    atoms.set_initial_magnetic_moments([0.8, -0.8])
+    atoms.calc = calculator(symmetry, (3, 3, 3), 0.29, **options)
+    return atoms
+
+
+def test_a_swap_that_saves_no_k_point_is_not_kept(tmp_path):
+    """The translation that swaps the two atoms reverses both moments, so it could be kept with the exchange of the
+    up and down channels (96 operations), but its rotation is the identity: the 27 points are 4 either way. The setup
+    keeps the 48 operations that preserve each moment, and the run log and the calculator's views say so. The cell
+    moment is zero, and the whole mesh's energy is reproduced. ``symmetry="time_reversal"`` keeps no operation and
+    halves the 27 points of the whole mesh to 14."""
+    from mandacaru.utils import parse_output
+
+    log = str(tmp_path / "pair.txt")
+    reduced, whole, paired = hydrogen_pair(True, txt=log), hydrogen_pair(False), hydrogen_pair("time_reversal")
+    energy, whole_energy, paired_energy = (atoms.get_potential_energy() for atoms in (reduced, whole, paired))
+    assert operations(reduced) == 48 and kpoints(reduced) == 4
+    assert operations(whole) == 0 and kpoints(whole) == 27
+    assert operations(paired) == 0 and kpoints(paired) == 14
+    symmetry = parse_output(log)["symmetry"]
+    assert "are not used (they would not reduce the k mesh" in symmetry["kmesh_symmetry"]
+    assert symmetry["magnetic_operations"] == "48 unitary, 0 anti-unitary"
+    # The views follow the same rule: the swap is not in the group, nor in the reduction of the mesh.
+    assert reduced.calc.symmetry().n_unitary == 48
+    assert len(reduced.calc.irreducible_zone().kpoints) == 4
+    assert abs(reduced.calc.results["magmom"]) < 1e-6
+    assert abs(whole_energy - energy) < 1e-7 and abs(paired_energy - energy) < 1e-7
+
+
+def plaquette(symmetry, element="H", **options):
+    """Four ``element`` atoms (H unless said) at ``(+-1/4, 0, 0)`` and ``(0, +-1/4, 0)`` of a cubic cell of 7 bohr: up on the x axis, down on the
+    y axis. The quarter turn about z swaps the two moments: a swap whose rotation no operation that preserves each
+    moment has, so it reduces the 3 x 3 x 3 Gamma mesh (6 points, not 8). Twelve grid nodes a side carry the turn."""
+    atoms = Atoms(f"{element}4", cell=[3.7042] * 3, pbc=True,
+                  scaled_positions=[[0.25, 0, 0], [-0.25, 0, 0], [0, 0.25, 0], [0, -0.25, 0]])
+    atoms.set_initial_magnetic_moments([0.8, 0.8, -0.8, -0.8])
+    atoms.calc = calculator(symmetry, (3, 3, 3), 0.31, **options)
+    return atoms
+
+
+@pytest.fixture(scope="module")
+def plaquette_run(tmp_path_factory):
+    """One run of the plaquette (the swap reduces its mesh): its log and the snapshot of its crystal."""
+    folder = tmp_path_factory.mktemp("plaquette")
+    atoms = plaquette(True, txt=str(folder / "plaquette.txt"), save_crystal=str(folder / "plaquette.json"))
+    atoms.get_potential_energy()
+    return atoms, folder
+
+
+def test_a_swap_that_reduces_the_mesh_is_kept_and_every_reader_sees_it(plaquette_run):
+    """16 operations (8 exchanging the channels) and 6 points: the log, ``symmetry()`` and ``irreducible_zone()`` all
+    name that group, a per-spin readout is refused (the weights of a flipped star serve spin-summed quantities only)
+    and the spin-summed ones still work."""
+    from mandacaru.utils import parse_output
+
+    atoms, folder = plaquette_run
+    assert operations(atoms) == 16 and kpoints(atoms) == 6
+    symmetry = parse_output(str(folder / "plaquette.txt"))["symmetry"]
+    assert symmetry["kmesh_symmetry"].endswith("; 8 of the kept operations exchange the spin channels")
+    assert symmetry["magnetic_operations"] == "16 unitary (8 exchanging the spin channels), 0 anti-unitary"
+    view = atoms.calc.symmetry()
+    assert view.n_unitary == 16
+    assert len(atoms.calc.irreducible_zone().kpoints) == 6
+    with pytest.raises(NotImplementedError, match="spin-summed"):
+        atoms.calc.get_eigenvalues(kpt=0, spin=0)
+    with pytest.raises(NotImplementedError, match="spin-summed"):
+        atoms.calc.get_occupation_numbers(kpt=0, spin=1)
+    assert atoms.calc.get_number_of_spins() == 2
+    assert len(atoms.calc.get_k_point_weights()) == 6 and abs(sum(atoms.calc.get_k_point_weights()) - 1) < 1e-12
+    assert abs(atoms.calc.results["magmom"]) < 1e-6
+    up, down = atoms.calc.result.num_particles
+    assert (up, down) == pytest.approx((2.0, 2.0), abs=1e-6)
+
+
+def test_the_views_of_a_calculator_that_has_not_run_follow_the_rule_the_setup_uses():
+    """Before a run there is no crystal to ask: the views apply the setup's rule to the calculator's functional,
+    ``hubbard_u`` and ``kpts``. The plaquette's swap reduces its mesh (16 operations, 6 points); the same plaquette of
+    Ni with DFT+U cannot average with the exchange, so it keeps the 8 operations that preserve each moment."""
+    flipping = plaquette(True)
+    assert flipping.calc.symmetry().n_unitary == 16
+    assert len(flipping.calc.irreducible_zone().kpoints) == 6
+    nickel = plaquette(True, element="Ni", hubbard_u={"Ni": {"l": "d", "U": 6.0}})
+    plain = plaquette(True, element="Ni")
+    assert (plain.calc.symmetry().n_unitary, nickel.calc.symmetry().n_unitary) == (16, 8)
+    assert len(nickel.calc.irreducible_zone().kpoints) == 8
+
+
+def test_the_crystal_answers_the_views_only_for_the_atoms_it_was_built_from(plaquette_run, monkeypatch):
+    """The plaquette's crystal averages with the swap. Atoms put in the calculator's place after the run are another
+    structure, so the views apply the setup's rule to them: the H pair's swap is a translation that lists no point
+    fewer, so it keeps its 48 operations and 4 points (the plaquette's crystal would have said 96)."""
+    atoms, _ = plaquette_run
+    calculation = atoms.calc
+    assert calculation.symmetry().n_unitary == 16
+    pair = Atoms("H2", cell=[3.44] * 3, pbc=True, scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]])
+    pair.set_initial_magnetic_moments([0.8, -0.8])
+    monkeypatch.setattr(calculation, "atoms", pair)
+    assert calculation.symmetry().n_unitary == 48
+    assert len(calculation.irreducible_zone().kpoints) == 4
+
+
+def test_a_crystal_loaded_from_a_snapshot_logs_the_group_it_averages_with(plaquette_run):
+    """The loaded crystal has no setup, so no record of the request, but it averages with the same 8 exchanging
+    operations and the ``[SYMMETRY]`` block names them (it once detected without them and said 8 operations)."""
+    from mandacaru.utils import parse_output
+
+    atoms, folder = plaquette_run
+    loaded_log = str(folder / "loaded.txt")
+    reloaded = plaquette(True, txt=loaded_log, load_crystal=str(folder / "plaquette.json"))
+    assert reloaded.get_potential_energy() == pytest.approx(atoms.get_potential_energy(), abs=1e-7)
+    symmetry = parse_output(loaded_log)["symmetry"]
+    assert symmetry["kmesh_symmetry"] == (
+        "not recorded (the crystal carries no setup); 8 of the kept operations exchange the spin channels")
+    assert symmetry["magnetic_operations"] == "16 unitary (8 exchanging the spin channels), 0 anti-unitary"
+
+
+def test_symmetry_takes_true_false_or_time_reversal():
+    with pytest.raises(TypeError, match="symmetry must be True, False or 'time_reversal'"):
+        calculator("tr", (1, 1, 1), 0.5)
 
 
 # --------------------------------------------------------------------------- #

@@ -21,6 +21,7 @@
 use crate::paw_forces_support;
 use crate::paw_supercell_support;
 
+use mandacaru_algebra::Operator;
 use mandacaru_math::{Context, Error, C64};
 use mandacaru_molecular::{
     double_factorized::DoubleFactorized, double_factorized::Representation, integrals::Eri,
@@ -28,8 +29,8 @@ use mandacaru_molecular::{
 };
 use mandacaru_quantum::ModelProblem;
 use mandacaru_quantum::{
-    lagrangian::Ansatz, optimizer, properties, response, response::MeasuredDensities,
-    response::SubspaceOptions, QuantumProblem, SolveOptions,
+    lagrangian::Ansatz, optimizer, properties, rdm_measurement::RdmMeasurement, response,
+    response::MeasuredDensities, response::SubspaceOptions, QuantumProblem, SolveOptions,
 };
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 
@@ -380,14 +381,15 @@ fn a_packed_coulomb_table_has_no_double_factorization_and_no_pivots() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// A Z2-tapered register (SY-3.5): the force reads the state through the problem's density
+/// A Z2-tapered register: the force reads the state through the problem's density
 /// matrices (`QuantumProblem::transition_rdms`, which lifts a tapered state to the fermionic
 /// register), so the state-vector and the subspace force of a double-factorized H2 on the tapered
 /// sector equal the untapered ones at the same state to 1e-8 Ha/Bohr. The state is a correlated
 /// one, not the Hartree-Fock determinant: the double excitation of each problem's own pool at
 /// 0.12 rad, which a single determinant's densities could not tell from a wrong relative sign of
 /// the lift. Every force entry must be finite and the untapered force nonzero, so a NaN or a zero
-/// force cannot pass the gate. The device route reads measured densities and has no register.
+/// force cannot pass the gate. The device route has its own test below: it reads measured
+/// densities, from a plan on the tapered register.
 #[test]
 fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
@@ -477,6 +479,122 @@ fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one(
             subspace_miss <= 1e-8,
             "subspace force miss {subspace_miss:e}"
         );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The device force of a Z2-tapered register: the RDM plan of the tapered problem maps each string
+/// to the tapered register, the density matrices it assembles from the expectation values a
+/// noiseless device reads there are the untapered ones, and the force `device_gradient` makes of
+/// them equals the force of the untapered problem's measured densities to 1e-9 Ha/Bohr. The state
+/// is correlated (a double excitation of the pool at 0.12 rad), the untapered densities are also
+/// checked against the state's own, and the force must be finite and nonzero.
+#[test]
+fn the_device_force_of_a_tapered_register_is_the_untapered_device_force() {
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let base = integrals(&ctx, &H2, "lda");
+        let reference = solve(&base, Method::Hf("rhf"), [1, 1]);
+        let model = reference
+            .active_model(&base, r#"{"orbitals": 4, "method": "mp2"}"#)
+            .unwrap();
+        let plain = problem_of(&base, &model);
+        let mut tapered = problem_of(&base, &model);
+        tapered.taper().unwrap();
+        assert!(tapered.taper.is_some());
+        assert!(tapered.n_qubits() < plain.n_qubits());
+        let label = tapered
+            .pool
+            .iter()
+            .map(|g| g.label.clone())
+            .find(|label| label.starts_with('D'))
+            .expect("a double excitation survives the taper");
+        let at = |problem: &QuantumProblem| {
+            problem
+                .pool
+                .iter()
+                .position(|g| g.label == label)
+                .expect("the same generator in both pools")
+        };
+        let a = plain.prepare_state(&[at(&plain)], &[0.12], true).unwrap();
+        let b = tapered
+            .prepare_state(&[at(&tapered)], &[0.12], true)
+            .unwrap();
+        // What a noiseless device reports for each string of the problem's plan, assembled.
+        let measured = |problem: &QuantumProblem, psi: &[C64]| {
+            let plan = RdmMeasurement::of_problem(problem, None).unwrap();
+            let basis = problem.register("a device force test").unwrap();
+            let mut values: Vec<f64> = plan
+                .observables()
+                .into_iter()
+                .map(|label| {
+                    let string =
+                        Operator::new(&ctx, problem.n_qubits(), &[(label, C64::new(1., 0.))])
+                            .unwrap();
+                    let out = string.apply(&ctx, basis, psi).unwrap();
+                    psi.iter()
+                        .zip(out.as_slice())
+                        .map(|(x, y)| (x.conj() * y).re)
+                        .sum()
+                })
+                .collect();
+            values.resize(plan.measured(), 0.);
+            let (rdms, _) = plan.assemble(&ctx, &values, None, None).unwrap();
+            let real = |v: &[C64]| v.iter().map(|c| c.re).collect::<Vec<f64>>();
+            (
+                real(rdms.one.as_slice()),
+                real(rdms.two.as_slice()),
+                plan.measured(),
+            )
+        };
+        let (psi_a, psi_b) = (a.complex128().unwrap(), b.complex128().unwrap());
+        let (one_a, two_a, strings_a) = measured(&plain, psi_a);
+        let (one_b, two_b, strings_b) = measured(&tapered, psi_b);
+        let (exact_one, exact_two) = real_rdms(&base, &plain, psi_a);
+        let densities = worst(&one_a, &exact_one).max(worst(&two_a, &exact_two));
+        let tapered_densities = worst(&one_b, &exact_one).max(worst(&two_b, &exact_two));
+        let force = |one: &[f64], two: &[f64]| {
+            response::device_gradient(
+                &base,
+                &reference,
+                &model,
+                &MeasuredDensities {
+                    one,
+                    two,
+                    one_error: None,
+                    two_error: None,
+                },
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let want = force(&one_a, &two_a);
+        let got = force(&one_b, &two_b);
+        let largest = want
+            .gradient
+            .as_slice()
+            .iter()
+            .map(|x| x.abs())
+            .fold(0f64, f64::max);
+        let miss = worst(want.gradient.as_slice(), got.gradient.as_slice());
+        println!(
+            "tapered {} -> {} qubits, {strings_a} -> {strings_b} measured strings: densities \
+             {densities:.1e} untapered, {tapered_densities:.1e} tapered; device force \
+             |F| {largest:.3e}, miss {miss:.1e} Ha/Bohr",
+            plain.n_qubits(),
+            tapered.n_qubits()
+        );
+        assert!(
+            densities < 1e-10,
+            "untapered measured densities {densities:e}"
+        );
+        assert!(
+            tapered_densities < 1e-10,
+            "tapered measured densities {tapered_densities:e}"
+        );
+        assert!(largest > 1e-6, "the device force is zero");
+        assert!(miss <= 1e-9, "device force miss {miss:e}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }

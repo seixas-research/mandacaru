@@ -166,7 +166,8 @@ def test_the_force_of_a_truncated_double_factorized_spinor_model_is_refused_by_n
 
 
 def test_a_spinor_active_space_refuses_what_a_spatial_one_ranks_by():
-    for space in ({"method": "mp2"}, {"threshold": 1e-3}, {"symmetry": True}, {"correlating_pairs": True}):
+    # ``symmetry`` is accepted: it labels the chosen spinors by the double group and selects nothing.
+    for space in ({"method": "mp2"}, {"threshold": 1e-3}, {"correlating_pairs": True}):
         with pytest.raises(NotImplementedError, match="spinor"):
             solve("adapt-vqe", active_space=space)
 

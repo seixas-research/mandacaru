@@ -77,8 +77,11 @@ impl PyExcitations {
     /// complex moments and amplitudes (`Excitations::spinor`). `irreps` is the irrep of each root
     /// in an Abelian subgroup of the point group (`"mixed"` for a root in more than one; `None`
     /// when the orbitals have no irreps) and `irrep_blocking` the line that says which subgroup,
-    /// how many transitions each irrep holds, and whether the solve ran by irrep or why not
-    /// (`ExcitationSymmetry::summary`).
+    /// how many transitions each irrep holds, and whether the operator was applied by irrep (with
+    /// the measured leakage of the packed operator) or why not (`ExcitationSymmetry::summary`).
+    /// `work` counts what the solve did: `pair_products` (the orbital-pair multiply-adds),
+    /// `grid_lanes` built, `grid_passes`, `poisson_solves` and `xc_evaluations` (all zero for a
+    /// spinor reference; the grid counts are zero for Hartree-Fock).
     fn data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let e = &self.inner;
         let n = e.energies.len();
@@ -189,6 +192,13 @@ impl PyExcitations {
         out.set_item("residuals", e.residuals.clone())?;
         out.set_item("iterations", e.iterations)?;
         out.set_item("applications", e.applications)?;
+        let work = PyDict::new(py);
+        work.set_item("pair_products", e.products)?;
+        work.set_item("grid_lanes", e.work.lanes)?;
+        work.set_item("grid_passes", e.work.passes)?;
+        work.set_item("poisson_solves", e.work.poisson)?;
+        work.set_item("xc_evaluations", e.work.xc)?;
+        out.set_item("work", work)?;
         Ok(out)
     }
     /// `(weights, occupied, empty)`: the natural transition orbitals of `root` in spin channel

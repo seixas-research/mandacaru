@@ -1,13 +1,13 @@
-//! Spinor (generalized, noncollinear) Kohn-Sham for molecules: MG-F2a.
+//! Spinor (generalized, noncollinear) Kohn-Sham for molecules.
 //!
 //! A spinor state is one `2m x 2m` density matrix `D` in the orthonormal frame, alpha block first.
 //! Its Pauli components `D_a = noncollinear::component(D, m, a)` give the charge `n` (`a = 0`) and the
 //! magnetization `m_a` on the grid. LDA, PBE, PBE+rVV10 and the semilocal part of HSE06 are
 //! evaluated on those four channels by the noncollinear gradient reduction
 //! ([`mandacaru_models::noncollinear_xc`]): the collinear functional made exact for collinear states
-//! and smooth at every node of `m`, with no frame and no axis (RD3.24); a meta-GGA (r2SCAN) by its
-//! four-branch extension on the Pauli fields and kinetic densities (NC-5,
-//! [`mandacaru_models::noncollinear_meta`]).
+//! and smooth at every node of `m`, with no frame and no axis; a meta-GGA (r2SCAN) by its
+//! four-branch extension on the Pauli fields and kinetic densities
+//! ([`mandacaru_models::noncollinear_meta`]).
 //!
 //! Everything else the molecular PAW Kohn-Sham energy holds (the core Hamiltonian, Hartree, the
 //! PAW pair, one-body and core corrections) depends on the total density alone. So
@@ -25,8 +25,8 @@
 //! `-(a/2) sum_st tr(D_ts K[D_st])` (spin-flip blocks included), and adds the spheres' vector
 //! polarization (`SpinTerms::vector_polarization`): the same function of the Pauli fields as the
 //! grid's, on each sphere's radial fields, so its operators are the whole derivative of its energy
-//! and the Fock stays the derivative of the whole energy (RD3.24 NC-3; the local frame's cone at
-//! every node of `m` had stalled the Au-Be HSE06 SCF, RD3.17b). Its force contracts the occupied
+//! and the Fock stays the derivative of the whole energy (the local frame's cone at
+//! every node of `m` had stalled the Au-Be HSE06 SCF). Its force contracts the occupied
 //! spinors themselves (`molecular::paw::gradient::spinor_screened`), so it needs unit occupations.
 //! A semilocal functional takes DFT+U; a screened hybrid with DFT+U raises by name.
 use super::integrals::MolecularIntegrals;
@@ -513,6 +513,8 @@ impl MolecularIntegrals {
         electrons: Option<usize>,
         options: &super::scf::ScfOptions,
     ) -> Result<super::scf::MeanField> {
+        // Before the collinear stage, which would otherwise run projected and refuse afterwards.
+        options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
         let atoms = self.geometry.numbers().len();
         if moments.len() != atoms || moments.iter().flatten().any(|v| !v.is_finite()) {
             return Err(invalid(
@@ -724,7 +726,7 @@ impl MolecularIntegrals {
                 width: w,
                 degeneracy: 1.,
             });
-            let run = self.iterate_start(&[start], &[electrons], filling, options, |d| {
+            let run = self.iterate_start(&[start], &[electrons], filling, options, None, |d| {
                 let e = evaluate(&d[0])?;
                 Ok((vec![e.fock], e.energy))
             })?;
@@ -767,6 +769,7 @@ impl MolecularIntegrals {
                 workspace,
                 Some((functional, eh, exc)),
                 hubbard_data,
+                None,
             )?;
             out.smearing_width = width;
             Ok(out)

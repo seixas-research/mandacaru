@@ -289,6 +289,7 @@ fn setup(ctx: &Context, cell: &Cell) -> PeriodicSetup {
         spinor: false,
         spin: cell.spin,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),

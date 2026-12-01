@@ -24,10 +24,18 @@
 //! Eigenpairs are dropped smallest first over all the Cholesky leaves while the bound stays at
 //! or below `tau`; the augmentation leaves are kept whole (their eigenvector basis is a gauge),
 //! only the roundoff pairs ([`WEIGHT_FLOOR`]) go.
-use super::double_factorized::{accumulate_leaves, ONE_BODY_FLOOR, PAULI_FLOOR, WEIGHT_FLOOR};
+//!
+//! Over momentum-pure Bloch spinors ([`SpinorFactorized::from_eri_in_blocks`]) the operator pairs
+//! a leaf with itself only where the momentum rule allows, through
+//! [`SpinorFactorized::pairings`] (the split by momentum transfer of
+//! [`super::double_factorized`]), and so does the frozen core's mean field: the leaves stay the
+//! ones a model without the rule has, and the same truncation is applied to them.
+use super::double_factorized::{
+    accumulate_leaves, momentum_pairings, Pairing, ONE_BODY_FLOOR, PAULI_FLOOR, WEIGHT_FLOOR,
+};
 use super::integrals::Eri;
 use super::invalid;
-use mandacaru_algebra::{Encoding, Operator, Term};
+use mandacaru_algebra::{Encoding, MomentumBlocks, Operator, Term};
 use mandacaru_math::linalg::eigen;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
@@ -72,6 +80,8 @@ pub struct SpinorFactorized {
     pub error_bound: f64,
     /// How many of the last leaves are augmentation factors (kept whole).
     pub augmentation: usize,
+    /// The momentum rule of the active spinors when they are Bloch spinors ([`Self::pairings`]).
+    blocks: Option<MomentumBlocks>,
     _memory: Reservation,
 }
 
@@ -135,6 +145,49 @@ impl SpinorFactorized {
         core: usize,
         truncation: f64,
     ) -> Result<(Self, CoreTerms)> {
+        Self::build(ctx, eri, spinors, core, truncation, None)
+    }
+
+    /// [`Self::from_eri`] over Bloch spinors whose momenta `blocks` gives (one mesh point per
+    /// column of `spinors`, the frozen core first): the leaves and the truncation are the same;
+    /// the operator and the core's mean field pair a leaf with itself only where the momentum rule
+    /// allows ([`Self::pairings`]).
+    pub fn from_eri_in_blocks(
+        ctx: &Context,
+        eri: &Eri,
+        spinors: &DMatrix<C64>,
+        core: usize,
+        truncation: f64,
+        blocks: &MomentumBlocks,
+    ) -> Result<(Self, CoreTerms)> {
+        if blocks.orbitals() != spinors.ncols() {
+            return Err(invalid("the momentum rule does not describe the spinors"));
+        }
+        Self::build(ctx, eri, spinors, core, truncation, Some(blocks))
+    }
+
+    /// The momentum rule of the active spinors, when they are Bloch spinors.
+    pub fn blocks(&self) -> Option<&MomentumBlocks> {
+        self.blocks.as_ref()
+    }
+
+    /// The Hermitian parts the two-body operator pairs with themselves: each kept leaf, or, over
+    /// Bloch spinors, its parts by momentum transfer (`momentum_pairings` of
+    /// [`super::double_factorized`]).
+    pub fn pairings(&self) -> impl Iterator<Item = Pairing> + '_ {
+        self.leaves
+            .iter()
+            .flat_map(move |leaf| momentum_pairings(self.blocks.as_ref(), leaf.sign, leaf.matrix()))
+    }
+
+    fn build(
+        ctx: &Context,
+        eri: &Eri,
+        spinors: &DMatrix<C64>,
+        core: usize,
+        truncation: f64,
+        blocks: Option<&MomentumBlocks>,
+    ) -> Result<(Self, CoreTerms)> {
         if !truncation.is_finite() || truncation < 0. {
             return Err(invalid(
                 "the double-factorized truncation must be a finite, nonnegative energy",
@@ -145,6 +198,9 @@ impl SpinorFactorized {
             return Err(invalid("the spinors do not match the two-electron factors"));
         }
         let n = columns - core;
+        let active_blocks = blocks
+            .map(|b| b.select(&(core..columns).collect::<Vec<_>>()))
+            .transpose()?;
         let mut core_one = vec![C64::default(); n * n];
         let mut core_constant = 0f64;
         // Every projected leaf's eigen decomposition `(sign, values, vectors, augmentation)`.
@@ -152,20 +208,25 @@ impl SpinorFactorized {
         visit(eri, spinors, &mut |leaf, sign, augmentation| {
             let leaf = (&leaf + leaf.adjoint()) * C64::new(0.5, 0.);
             if core > 0 {
-                // J - K of the core in the leaf: s (tr_core L) L_aa' - s sum_i L_ai L_ia'.
-                let trace: f64 = (0..core).map(|i| leaf[(i, i)].re).sum();
-                let exchange: f64 = (0..core)
-                    .flat_map(|i| (0..core).map(move |j| (i, j)))
-                    .map(|(i, j)| leaf[(i, j)].norm_sqr())
-                    .sum();
-                core_constant += 0.5 * sign * (trace * trace - exchange);
-                for p in 0..n {
-                    for q in 0..n {
-                        let mut value = leaf[(core + p, core + q)] * trace;
-                        for i in 0..core {
-                            value -= leaf[(core + p, i)] * leaf[(i, core + q)];
+                // J - K of the core in the leaf: s (tr_core L) L_aa' - s sum_i L_ai L_ia', each a
+                // product of two elements of the leaf, taken over the pairings the momentum rule
+                // allows (the leaf itself without it).
+                for part in momentum_pairings(blocks, sign, leaf.clone()) {
+                    let leaf = &part.matrix;
+                    let trace: f64 = (0..core).map(|i| leaf[(i, i)].re).sum();
+                    let exchange: f64 = (0..core)
+                        .flat_map(|i| (0..core).map(move |j| (i, j)))
+                        .map(|(i, j)| leaf[(i, j)].norm_sqr())
+                        .sum();
+                    core_constant += 0.5 * sign * (trace * trace - exchange);
+                    for p in 0..n {
+                        for q in 0..n {
+                            let mut value = leaf[(core + p, core + q)] * trace;
+                            for i in 0..core {
+                                value -= leaf[(core + p, i)] * leaf[(i, core + q)];
+                            }
+                            core_one[p * n + q] += value * sign;
                         }
-                        core_one[p * n + q] += value * sign;
                     }
                 }
             }
@@ -257,6 +318,7 @@ impl SpinorFactorized {
                 kept,
                 error_bound: bound,
                 augmentation,
+                blocks: active_blocks,
                 _memory: memory,
             },
             CoreTerms {
@@ -317,10 +379,7 @@ impl SpinorFactorized {
         };
         let first = one_body(&|p, r| one[p * n + r], ONE_BODY_FLOOR);
         let _accumulator = ctx.reserve(product(&[n, n, n, n, 16])?)?;
-        let two = accumulate_leaves(
-            self.leaves.iter().map(|leaf| (leaf.sign, leaf.matrix())),
-            &one_body,
-        );
+        let two = accumulate_leaves(self.pairings().map(|p| (p.sign, p.matrix)), &one_body);
         let second: Vec<Term> = two
             .into_iter()
             .filter(|(_, c)| c.norm() > PAULI_FLOOR)

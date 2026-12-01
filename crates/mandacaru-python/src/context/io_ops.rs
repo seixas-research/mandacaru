@@ -345,10 +345,20 @@ impl PyContext {
         &self,
         py: Python<'_>,
         labels: Vec<String>,
-        counts: Vec<(String, f64)>,
+        counts: std::collections::HashMap<String, f64>,
+        frame: (Vec<String>, Vec<f64>, &str),
+        verifier: Option<PyRef<'_, crate::verification::PyVerifier>>,
     ) -> PyResult<(Vec<f64>, Vec<f64>)> {
-        py.detach(|| {
-            mandacaru_quantum::measurement::count_statistics(&self.inner, &labels, &counts)
+        // A mapping has no order: sort it, so the sums of a read do not depend on the hashing.
+        let mut counts: Vec<(String, f64)> = counts.into_iter().collect();
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        let (circuit, angles, basis) = frame;
+        let verifier = verifier.map(|v| v.inner.clone());
+        py.detach(|| match &verifier {
+            Some(verifier) => {
+                verifier.read(&self.inner, &circuit, &angles, basis, &labels, &counts)
+            }
+            None => mandacaru_quantum::measurement::count_statistics(&self.inner, &labels, &counts),
         })
         .map_err(error)
     }

@@ -33,7 +33,7 @@ fn label_orbitals(label: &str, active: usize) -> Vec<usize> {
 
 #[test]
 fn the_point_group_prunes_the_water_pool_to_the_operators_that_can_lower_the_energy() {
-    // SY-3.5 on the aligned HAO water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six
+    // On the aligned HAO water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six
     // active orbitals A1 B1 B2 A1 B1 A1, 4 + 4 electrons, the fermionic pool with singles).
     // (a) the pruned count, from the signatures of the orbitals and not from the characters the
     // pool filter used; (b) the exact gradient of every pruned operator at the reference is zero;
@@ -223,7 +223,7 @@ fn the_point_group_prunes_the_water_pool_to_the_operators_that_can_lower_the_ene
 
 #[test]
 fn orbitals_without_a_signature_leave_the_pool_whole_and_the_record_names_them() {
-    // SY-3.5: partial labels never prune. The bent H3 of the irreps test with its two empty
+    // Partial labels never prune. The bent H3 of the irreps test with its two empty
     // orbitals (an a1 and the b1) mixed by 0.5 rad: neither is an eigenvector of a generator, so the active space has two
     // orbitals without a signature (the coarse 0.35 Angstrom water has such orbitals too, but its
     // closed-shell state puts an occupied and a virtual orbital in one multiplet, which the
@@ -277,7 +277,7 @@ fn orbitals_without_a_signature_leave_the_pool_whole_and_the_record_names_them()
 
 #[test]
 fn excited_state_runs_keep_the_whole_pool_and_a_molecules_characters_stay_off_the_graph() {
-    // SY-3.5 follow-ups. (1) A run that looks for excited states keeps the whole pool, the record
+    // Two follow-ups of the pruning. (1) A run that looks for excited states keeps the whole pool, the record
     // says why, and no point characters are left on the problem (the symmetry sector would read
     // them). (2) The proposal graph annotates only a crystal's characters: the trained models
     // were built with the columns at zero for a molecule.

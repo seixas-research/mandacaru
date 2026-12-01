@@ -4,7 +4,7 @@ import numpy as np
 
 from .. import _native
 from ..backends.hardware import get_device
-from ..backends.providers import build_provider, normalize_provider
+from ..backends.providers import build_provider, normalize_provider, require_capability
 from ..backends.measurement import (
     RunBudgetExceeded,
     resilience_multipliers,
@@ -17,15 +17,6 @@ from . import measurement_scheme
 
 #: Largest number of measurement bases one MPS-simulator job may hold (about 0.7 GB).
 MPS_BASES_PER_JOB = 1000
-
-def budget_refusal(key, count, limit):
-    """The ``ValueError`` of a ``measurement_budget`` ceiling: the numbers, and the option that
-    lifts it, sized for this run."""
-    return ValueError(
-        f"measurement {key} budget exceeded: {count} > {limit}; the default ceilings are "
-        f"sized for small molecules, so a large run passes its own: "
-        f"pass measurement_budget={{\"{key}\": N}} sized for this run (here N >= {count})")
-
 
 def pool_refusal(pool, size, over, limit):
     """The ``ValueError`` of an ADAPT pool whose gradient step cannot fit the observable budget,
@@ -42,8 +33,6 @@ def pool_refusal(pool, size, over, limit):
 
 
 def configure(driver, *, provider, device, shots, options, measurement_budget):
-    if type(shots) is not int or shots < 0:
-        raise ValueError("shots must be a nonnegative integer")
     selected = get_device(device)
     name = normalize_provider(provider or selected.provider or "qiskit")
     if selected.provider is not None and name != selected.provider:
@@ -60,6 +49,8 @@ def configure(driver, *, provider, device, shots, options, measurement_budget):
     elif shots:
         raise ValueError("Cirq currently supports exact circuit execution")
     driver.provider = build_provider(name, context=driver.context, **options)
+    if driver._session.symmetry_verification:
+        require_capability(driver.provider, "counts", "symmetry_verification=True post-selects measured bit strings")
     driver._measurement_budget = resolve_measurement_budget(measurement_budget)
     driver._shots = shots
     driver._gradient_measurement = None
@@ -177,7 +168,7 @@ def rdm_plan(driver):
     for key, count in (("observables", len(plan.observables)), ("bases", plan.bases)):
         limit = driver._measurement_budget.get(key)
         if limit is not None and count > limit:
-            raise budget_refusal(key, count, limit)
+            raise ValueError(_native.budget_refusal(key, count, limit))
     return plan
 
 
@@ -236,6 +227,9 @@ class CircuitExecutor:
         #: Shots per basis (0 on an exact device): Rust measures a sampled energy's standard
         #: error from them.
         self.shots = int(driver._shots)
+        #: The reader of the device's counts that post-selects on the Z2 symmetries, or ``None``:
+        #: the provider reads through it, and Rust divides each basis's error by the shots it kept.
+        self.verifier = self.provider.verifier = self.problem.symmetry_verifier(driver._session.symmetry_verification)
         self.stopped = None
         # The measurements of the previous call, by circuit: a call at a point already measured
         # asks the device only for the strings it lacks. Replaced at every call.
@@ -247,7 +241,7 @@ class CircuitExecutor:
             # in one batch: `__call__` checks the observables of the batch as it is asked for.
             limit = driver._measurement_budget.get("bases")
             if limit is not None and plan["bases"] > limit:
-                raise budget_refusal("bases", plan["bases"], limit)
+                raise ValueError(_native.budget_refusal("bases", plan["bases"], limit))
         if driver._shots:
             jobs, shots = energy_measurement_cost(driver)
             driver._energy_measurement = {
@@ -300,7 +294,7 @@ class CircuitExecutor:
         for key, count in (("observables", observables), ("bases", bases)):
             limit = self.driver._measurement_budget.get(key)
             if limit is not None and count > limit:
-                raise budget_refusal(key, count, limit)
+                raise ValueError(_native.budget_refusal(key, count, limit))
 
     def __call__(self, requests):
         if self.stopped is not None:

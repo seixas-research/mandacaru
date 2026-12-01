@@ -1,5 +1,5 @@
-//! The exchange-correlation of a spinor molecule on the grid, on the four Pauli channels
-//! (RD3.24, NC-2 and NC-3): LDA, PBE, PBE+rVV10 and the semilocal part of HSE06 through the (b2)
+//! The exchange-correlation of a spinor molecule on the grid, on the four Pauli channels:
+//! LDA, PBE, PBE+rVV10 and the semilocal part of HSE06 through the (b2)
 //! reduction layer ([`super::noncollinear_gga`]). The hybrid's one-center spheres take the same
 //! layer on their radial fields (`paw::screened_polarization::vector`).
 //!
@@ -320,7 +320,7 @@ pub fn evaluate_on<G: grid_xc::GradientOperator>(
     let definition = functional(name)?;
     if !definition.semilocal.noncollinear() {
         return Err(invalid(
-            "the noncollinear exchange-correlation is defined for lda, pbe, pbe+rvv10 and the semilocal part of hse06 (a meta-GGA takes the layer in RD3.24 NC-5)",
+            "the noncollinear exchange-correlation is defined for lda, pbe, pbe+rvv10 and the semilocal part of hse06 (a meta-GGA takes the four-branch layer of noncollinear_meta)",
         ));
     }
     let point = Semilocal::new(name, relativistic)?;
@@ -389,7 +389,7 @@ pub struct MetaLifted {
 
 /// The noncollinear meta-GGA (r2SCAN, r2SCAN+rVV10) on the Pauli fields `fields` (`[n | m]`) and
 /// kinetic densities `tau` (`[tau_0 | T]`), the four-branch reduction of
-/// [`super::noncollinear_meta`] (RD3.24 NC-5). The channel gradients are `supplied`
+/// [`super::noncollinear_meta`]. The channel gradients are `supplied`
 /// (`[channel][axis][n]`, the molecule's product rule) or taken by `op` (a crystal's spectral
 /// derivative). With `divergence` the potentials take `- div flux` by `op`; without it the caller
 /// contracts the returned flux (the molecule's orbital-product gradients). The rVV10 part is the

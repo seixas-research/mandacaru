@@ -123,6 +123,29 @@ the orbital representations, and on a spinor reference, whose roots are not bloc
 double group (its active-space labels do not reach them); the
 roots are the same whether or not the labels could be read.
 
+(excited-states-by-irrep)=
+#### The operator applied by irrep
+
+The response operator commutes with the point group, so a trial vector that lies in one irrep
+is mapped into the same irrep: the operator is block diagonal in the irrep of the transition.
+The search is the same one, and so are its roots, the multiplet rule and the vectors the
+excited-state forces read. What changes is each application. Every trial vector is taken apart
+into its irreps (the slice of an irrep is its transitions), the orbital-pair passes run over each
+irrep's own pairs, and one whole-grid pass (the Hartree solve and the exchange-correlation
+kernel, both linear in the density change) carries one slice of every irrep, so a block of trial
+vectors takes as many passes as its most crowded irrep has slices, where the whole operator takes
+one per vector. The grid solvers are built once per calculation, not once per application. Before
+the search the operator is measured against the whole one on a probe vector with weight in
+every irrep (`log2` of the number of irreps, rounded up, plus one extra grid passes, paid once);
+a request that is small and lies in one irrep saves nothing and pays that probe. The measured
+difference is in `irrep_blocking` (`applied by irrep (leakage ...)`), and `work` counts the
+pair products, grid passes, Hartree solves and exchange-correlation evaluations the solve made,
+the probe included. A coupling
+above `1e-11` of the operator's norm, an orbital with no signature, a single irrep holding every
+transition, and the terms with no pair-restricted form (a meta-GGA kernel, +U, the spin
+polarization and the short-range exchange of a screened hybrid) leave the operator whole, with
+the reason in `irrep_blocking`.
+
 ## A first calculation
 
 ```python
@@ -190,11 +213,12 @@ in `max_iterations` raises `RuntimeError` instead of returning unconverged roots
 | `one_center_hartree` | PAW-LCAO Kohn-Sham only, else `None`: the first-order shift of each root from the one-center Hartree kernel, in the energy unit (see below) |
 | `one_center_xc` | PAW-LCAO Kohn-Sham with `lda` or `pbe` only, else `None`: the first-order shift of each root from the one-center exchange-correlation kernel, at the spherical reference atom, in the energy unit (see below) |
 | `spin_squared`, `reference_spin_squared` | Open shell only, else `None`: `<S^2>` of each root and of the reference determinant (see [open shells](#excited-states-open-shell)) |
-| `irreps`, `irrep_blocking` | `irreps` is the irrep of each root's excitation in an Abelian subgroup of the molecule's point group (`"A1"`, `"B2"`, ...), or `"mixed"` for a root that lies in more than one; `None` when the molecule has no labels. `irrep_blocking` is one line: the subgroup, how many transitions each irrep holds and how the solve ran, or why there are no labels (see [the irreps of the roots](#excited-states-irreps)) |
+| `irreps`, `irrep_blocking` | `irreps` is the irrep of each root's excitation in an Abelian subgroup of the molecule's point group (`"A1"`, `"B2"`, ...), or `"mixed"` for a root that lies in more than one; `None` when the molecule has no labels. `irrep_blocking` is one line: the subgroup, how many transitions each irrep holds and how the operator was applied (by irrep, or whole with the reason), or why there are no labels (see [the irreps of the roots](#excited-states-irreps) and [the operator applied by irrep](#excited-states-by-irrep)) |
 | `approximation`, `spin`, `kernel`, `functional` | What was solved; `spin` reads `"singlet"` or `"triplet"` on a closed shell, `"unrestricted"` on an open one and `"spinor"` on a spinor reference; `functional` is `None` on a Hartree-Fock state |
 | `orbital_energies`, `occupied`, `virtual` | Tuples with one entry per spin channel (one for a closed shell; alpha, then beta, for an open one; one channel of spinors for a spinor reference): the reference's orbital energies (ascending) and the numbers of occupied and empty orbitals of that channel |
 | `requested`, `added`, `degenerate_tolerance` | The roots asked for, how many the multiplet rule added, and the tolerance (1e-4 Ha) below which roots count as one multiplet |
 | `residuals`, `iterations`, `applications` | The solver's final residual per root, its iterations and its operator applications |
+| `work` | What the solve did, counted and not timed: a dict with `pair_products` (orbital-pair multiply-adds), `grid_lanes` built, `grid_passes`, `poisson_solves` and `xc_evaluations`; the quantities the operator applied by irrep lowers ([the operator applied by irrep](#excited-states-by-irrep)) |
 
 `len(view)` and `view.num_states` are the number of roots returned. A request that
 would cut a degenerate multiplet (roots closer than `degenerate_tolerance`) is
@@ -796,8 +820,9 @@ request, the solver's record and one row per root; on a PAW-LCAO Kohn-Sham state
 `one_center_<unit>` column (the Hartree diagnostic) and, with `lda` or `pbe`, a
 `one_center_xc_<unit>` column next to it; on an open shell it adds the
 reference's `<S^2>` and a `spin_squared` column, and each transition carries its spin,
-as in `3a->5a` (alpha) or `2b->4b` (beta). An `irreps:` line after `operator_applications`
-names the subgroup, the transitions each irrep holds and how the solve ran, or why there are
+as in `3a->5a` (alpha) or `2b->4b` (beta). An `operator_work:` line after
+`operator_applications` counts the pair products and grid work of the solve, and an `irreps:`
+line after it names the subgroup, the transitions each irrep holds and how the operator was applied, or why there are
 no labels, and when there are labels an `irrep` column before `transitions` gives each
 root's irrep ([the irreps of the roots](#excited-states-irreps)). It does not repeat the ground-state
 energy or the orbital energies, which `[SCF SUMMARY]` and `[SCF SETUP]` own

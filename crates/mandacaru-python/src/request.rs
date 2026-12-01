@@ -96,6 +96,7 @@ pub fn method_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
 #[pyclass(name = "Session", module = "mandacaru._native", frozen)]
 pub struct PySession {
     capability: Capability,
+    symmetry_verification: bool,
 }
 
 #[pymethods]
@@ -145,12 +146,26 @@ impl PySession {
                 request::scf_symmetrize(Some(&symmetrize), false).map_err(raise)?;
             }
         }
-        Ok(Self { capability })
+        let symmetry_verification = match options.get_item("symmetry_verification")? {
+            Some(flag) => value(&flag)? == Value::Bool(true),
+            None => false,
+        };
+        Ok(Self {
+            capability,
+            symmetry_verification,
+        })
     }
 
     #[getter]
     fn method(&self) -> &'static str {
         self.capability.name
+    }
+
+    /// Whether the run post-selects measured bit strings on the Z2 symmetries
+    /// (`symmetry_verification=True`, validated by `execution`).
+    #[getter]
+    fn symmetry_verification(&self) -> bool {
+        self.symmetry_verification
     }
 
     /// The method's capability as `method_table` writes it.

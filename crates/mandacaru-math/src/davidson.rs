@@ -52,6 +52,11 @@ pub trait Symmetric {
     fn diagonal(&self) -> Vec<f64>;
     /// `A V` for the columns of `block`.
     fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    /// Clears from a correction vector the rounding noise outside the symmetry block of `A` it
+    /// lies in, before it joins the subspace. Any vector may join the subspace, so this changes
+    /// no root; it keeps the trial vectors of an operator that is applied block by block in one
+    /// block each. The default leaves the vector as it is.
+    fn clean(&self, _vector: &mut DVector<f64>) {}
 }
 
 /// The two symmetric operators of a paired problem.
@@ -63,6 +68,8 @@ pub trait Paired {
     fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
     /// `(A - B) V`.
     fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    /// As [`Symmetric::clean`].
+    fn clean(&self, _vector: &mut DVector<f64>) {}
 }
 
 /// The roots of [`lowest`].
@@ -397,7 +404,9 @@ fn search(op: &impl Symmetric, options: &Options, seeds: Option<&DMatrix<f64>>) 
             let norm = r.norm();
             residuals.push(norm);
             if norm > options.tolerance {
-                corrections.push(precondition(&r.into_owned(), &diagonal, theta[root]));
+                let mut correction = precondition(&r.into_owned(), &diagonal, theta[root]);
+                op.clean(&mut correction);
+                corrections.push(correction);
             }
         }
         let whole = v.ncols() == n;
@@ -527,8 +536,11 @@ pub fn lowest_paired(op: &impl Paired, options: &Options) -> Result<PairedRoots>
             let norm = (r1.norm_squared() + r2.norm_squared()).sqrt();
             residuals.push(norm);
             if norm > options.tolerance {
-                corrections.push(precondition(&r1.into_owned(), &diagonal, omega[root]));
-                corrections.push(precondition(&r2.into_owned(), &diagonal, omega[root]));
+                for r in [r1, r2] {
+                    let mut correction = precondition(&r.into_owned(), &diagonal, omega[root]);
+                    op.clean(&mut correction);
+                    corrections.push(correction);
+                }
             }
         }
         let whole = v.ncols() == n;

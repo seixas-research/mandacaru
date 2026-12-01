@@ -42,6 +42,7 @@ mod sparse;
 mod symmetry;
 mod term_lists;
 mod units;
+mod verification;
 mod viewer;
 mod wannier;
 mod workflows;
@@ -175,6 +176,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dipole::dipole_one_body, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::twirled_instances, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::budget_check, m)?)?;
+    m.add_function(wrap_pyfunction!(measurement::budget_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::pool_gradients_measured, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;
@@ -227,6 +229,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<advanced::PyPropagator>()?;
     m.add_class::<quantum::PyQuantumProblem>()?;
     m.add_class::<quantum::PyRdmMeasurement>()?;
+    m.add_class::<verification::PyVerifier>()?;
     m.add_class::<PySpatialGrid>()?;
     m.add_class::<molecular::PyIntegrals>()?;
     m.add_class::<molecular::PyMeanField>()?;

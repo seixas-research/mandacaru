@@ -237,7 +237,7 @@ impl EnergyTerm<Spinor<'_>> for HartreeTerm {
 
 /// The noncollinear exchange-correlation of the four Pauli channels, the partial core in the
 /// charge: the gradient reduction for LDA, PBE, their rVV10 forms and HSE06's semilocal part, its
-/// four-branch extension for a meta-GGA (`models::noncollinear_xc`, RD3.24). Its matrices are the
+/// four-branch extension for a meta-GGA (`models::noncollinear_xc`). Its matrices are the
 /// single projection of the channel potentials, the Hartree potential in the charge channel.
 pub(crate) struct PauliXcTerm;
 

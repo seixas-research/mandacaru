@@ -1,4 +1,4 @@
-//! The screened downfold of a Wannier fragment (`periodic::wannier::downfold`, stage S2) on an H2
+//! The screened downfold of a Wannier fragment (`periodic::wannier::downfold`) on an H2
 //! molecule in a chain cell (a mechanics state, a 3 x 1 x 1 mesh), through the production path.
 //!
 //! The polarizability's own correctness (the Adler-Wiser sum, the compressibility sum rule, the
@@ -23,7 +23,7 @@ use mandacaru_periodic::{
 };
 use nalgebra::DMatrix;
 use wannier_downfold_support::{
-    chain, chain_on, chain_set, chain_with, hcl_spinor, request, supercell,
+    chain, chain_on, chain_set, chain_with, hcl_spinor_with_environment, request, supercell,
 };
 
 fn screened(screening: Screening, functions: Option<Vec<(usize, [i64; 3])>>) -> Request {
@@ -565,51 +565,45 @@ fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
     };
 
     // Part A: zero-SOC spinor H2 (`lda-fr`) matches scalar-relativistic H2 (`lda-sr`) closely
-    // and keeps exact spin symmetry + generalized spin-orbital Fock identity.
+    // and keeps exact spin symmetry + generalized spin-orbital Fock identity. Every state of the
+    // cell is a function of the fragment (two states, two functions), so there is nothing outside
+    // it to screen with and the bare downfold is the whole claim: the screening of a spinor
+    // fragment is Part B's, where the Wannier calculation keeps an environment.
     let (_ctx_r, restricted_w) = chain_set([2, 1, 1], "lda-sr", false);
     let (_ctx_s, spinor_w) = chain_set([2, 1, 1], "lda-fr", true);
-    let r_crpa = restricted_w
-        .downfold(&Request {
-            screening: Some(Screening::Crpa),
-            cutoff: Some(2.0),
-            ..request(None)
-        })
-        .unwrap()
-        .problem;
-    let s_crpa = spinor_w
-        .downfold(&Request {
-            screening: Some(Screening::Crpa),
-            cutoff: Some(2.0),
-            ..request(None)
-        })
-        .unwrap()
-        .problem;
-    assert!(s_crpa.spinor && s_crpa.n == 4);
+    let r_bare = restricted_w.downfold(&request(None)).unwrap().problem;
+    let s_bare = spinor_w.downfold(&request(None)).unwrap().problem;
+    assert!(s_bare.spinor && s_bare.n == 4);
     assert!(
-        (s_crpa.dielectric_head.unwrap() - r_crpa.dielectric_head.unwrap()).abs() < 5e-3,
-        "head mismatch: spinor {} vs restricted {}",
-        s_crpa.dielectric_head.unwrap(),
-        r_crpa.dielectric_head.unwrap()
+        s_bare.dielectric_head.is_none() && r_bare.dielectric_head.is_none(),
+        "a bare downfold has no screening head"
     );
     assert!(
-        (s_crpa.wannier.two_body[0][0] - r_crpa.wannier.two_body[0][0]).norm() < 5e-3,
-        "cRPA U mismatch: spinor {} vs restricted {}",
-        s_crpa.wannier.two_body[0][0],
-        r_crpa.wannier.two_body[0][0]
+        (s_bare.wannier.two_body[0][0] - r_bare.wannier.two_body[0][0]).norm() < 5e-3,
+        "bare U mismatch: spinor {} vs restricted {}",
+        s_bare.wannier.two_body[0][0],
+        r_bare.wannier.two_body[0][0]
     );
-    let n = s_crpa.n;
+    let n = s_bare.n;
     let idx = |a: usize, b: usize, c: usize, d: usize| ((a * n + b) * n + c) * n + d;
     assert!(
-        (s_crpa.wannier.two_body[0][idx(0, 0, 0, 0)] - s_crpa.wannier.two_body[0][idx(0, 1, 0, 1)])
+        (s_bare.wannier.two_body[0][idx(0, 0, 0, 0)] - s_bare.wannier.two_body[0][idx(0, 1, 0, 1)])
             .norm()
             < 1e-8
     );
-    assert!(fock_spinor(&s_crpa) < 1e-10, "zero-SOC cRPA Fock identity");
+    assert!(fock_spinor(&s_bare) < 1e-10, "zero-SOC Fock identity");
 
     // Part B: Spin-orbit-coupled H 1s + Cl 3p fragment in HCl (`lda-fr`) runs bare + cRPA end-to-end.
-    let (_ctx_hcl, hcl) = hcl_spinor([2, 1, 1]);
+    // The Wannier calculation keeps the states around the fragment (the Cl 3s pair below it and four
+    // virtuals above it), so that the constrained RPA has transitions to screen with: with only the
+    // fragment's own eight states every transition is inside it and cRPA is bare by construction.
+    let (_ctx_hcl, hcl) = hcl_spinor_with_environment([2, 1, 1], 4);
     for k in 0..2 {
         let m = hcl.channels[0].frames[k].energies.as_slice().len();
+        assert_eq!(
+            m, 14,
+            "the two 3s spinors, the eight target states, four virtuals"
+        );
         let norms = hcl.transition_norms(0, k, None).unwrap();
         assert!(
             (&norms - DMatrix::<C64>::identity(m, m)).norm() < 5e-4,
@@ -653,11 +647,19 @@ fn spinor_crpa_downfold_matches_restricted_and_handles_soc_fragment() {
     }
     let head = hcl_crpa.dielectric_head.unwrap();
     assert!(head > 0. && head <= 1., "HCl head = {head}");
-    assert!(
-        hcl_crpa.wannier.two_body[0][0].re < hcl_bare.wannier.two_body[0][0].re,
-        "cRPA {} must screen bare {}",
+    // the environment screens: U of the first spinor orbital below the bare one by a margin
+    // (printed first, so a failing margin still reports the two numbers)
+    let (crpa, bare) = (
         hcl_crpa.wannier.two_body[0][0].re,
-        hcl_bare.wannier.two_body[0][0].re
+        hcl_bare.wannier.two_body[0][0].re,
+    );
+    println!(
+        "HCl spinor U: cRPA {crpa:.10} Ha, bare {bare:.10} Ha, screened by {:.3e} of bare",
+        (bare - crpa) / bare
+    );
+    assert!(
+        bare - crpa > 1e-3 * bare,
+        "cRPA {crpa} must screen bare {bare} by more than 1e-3 of it"
     );
 }
 

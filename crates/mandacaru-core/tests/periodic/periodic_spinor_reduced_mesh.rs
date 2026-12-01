@@ -1,4 +1,4 @@
-//! RD4.1: a magnetic spinor crystal on the k mesh the setup reduces by its magnetic space group.
+//! A magnetic spinor crystal on the k mesh the setup reduces by its magnetic space group.
 //!
 //! The setup keeps the operations of the cell that map the moments onto themselves, either alone
 //! (unitary) or combined with time reversal (anti-unitary, `Operations::anti_unitary`), and the
@@ -12,7 +12,7 @@
 //!   the 6_3 screw and the c glide: nonsymmorphic);
 //! * the state stays magnetic, so the anti-unitary operations are exercised.
 //!
-//! Runtime (SD-7: each semilocal test stays under 30 s). The SCF of these cells takes a few
+//! Runtime (each semilocal test stays under 30 s). The SCF of these cells takes a few
 //! seconds; the cost is the first force or stress of each crystal, which forms the engine's
 //! short-range sphere table of every atom (a product over the basis function images that reach
 //! the sphere) and does not depend on the k mesh. So the three semilocal gates confine their single-zeta basis harder than
@@ -30,7 +30,7 @@
 //! 289 s before; both SCFs about 230 s, the two forces 41 s, 61 s before). One shrink candidate (a 4-point mesh, the stretched lattice, a
 //! 1 eV basis, looser SCF) still took 52 s for the whole mesh and 19 s for the 1-point reduced
 //! one, and missed the 1e-7 Ha energy gate at 5e-5 Ha, so the hybrid half waits for the hybrid
-//! work to resume (`VASQA_LOG.md`, "SD-7 spinor reduced-mesh runtime").
+//! work to resume (`VASQA_LOG.md`, the spinor reduced-mesh runtime entry).
 //!
 //! Needs `MANDACARU_PAW_PATH`. Run: `MANDACARU_PAW_PATH=... cargo test --profile release-test -p
 //! mandacaru-core --test periodic periodic_spinor_reduced_mesh -- --nocapture --test-threads=1`.

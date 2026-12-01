@@ -21,6 +21,11 @@ pub struct KMeshReport {
     /// crystal with two spin channels, whose mesh is whole or reduced by the kept operations
     /// alone. The setup's rule, not the run's physical time reversal.
     pub time_reversal: bool,
+    /// Why a collinear magnet that has operations exchanging the two spin channels keeps only the
+    /// ones that preserve each moment (`PeriodicSetup::spin_flip_declined`), `None` when it keeps
+    /// the exchanging ones or has none. How many it keeps is the crystal's
+    /// (`Crystal::flipped_operations`), never recorded twice.
+    pub spin_flip_declined: Option<&'static str>,
 }
 
 impl PeriodicSetup {
@@ -40,6 +45,7 @@ impl PeriodicSetup {
             time_reversal_listed,
             kept_operations: self.symmetry.as_ref().map(|symmetry| symmetry.len()),
             time_reversal: recipe.halves_mesh_by_time_reversal(),
+            spin_flip_declined: self.spin_flip_declined,
         }))
     }
 }

@@ -10,8 +10,9 @@
 //! mesh of a square lattice) keeps the subgroup that does, which is the group the supercell itself has.
 use crate::{
     invalid,
+    setup::parse::spin_flip_declined_by,
     setup::symmetry::MeshIntegers,
-    space_group::{Detection, MagnetismKind},
+    space_group::{detect, Detection, Magnetism, MagnetismKind, Structure, Tolerances},
     spectrum,
     spectrum::Mesh,
 };
@@ -56,6 +57,58 @@ impl Zone {
             .ok_or_else(|| invalid(format!("k = {k:?} is not a point of the mesh")))?;
         Ok(self.mesh.mapping[full])
     }
+}
+
+/// What a calculation asks of the operations that exchange the two spin channels, for a view that
+/// has no setup: the model (`spin_flip_declined_by`) and the k mesh the flips would have to reduce.
+pub struct SpinFlipRequest<'a> {
+    pub functional: &'a str,
+    /// A DFT+U run.
+    pub hubbard: bool,
+    /// The mesh the setup reduces, `(size, gamma)`; `None`: no mesh, so no flip can pay.
+    pub mesh: Option<([usize; 3], bool)>,
+    /// What the calculation's crystal does, once there is one (it ran, or it was loaded): whether
+    /// it averages with the exchange. The crystal's answer replaces the rule's, which is only the
+    /// prediction before a run (the real-space grid may drop an operation the rule keeps).
+    pub used: Option<bool>,
+}
+
+/// The detection a calculation's setup keeps its operations from, as far as it can be said before a
+/// run (the real-space grid is unknown here, so it filters nothing): the same rule as the setup's,
+/// read from the same place, unless the calculation already has a crystal, which says what it
+/// averages with ([`SpinFlipRequest::used`]). A collinear magnet keeps the operations that exchange the spin
+/// channels when its model can average with them ([`spin_flip_declined_by`]) and they list fewer
+/// irreducible points of the mesh than the operations that keep every moment; otherwise it keeps
+/// those alone ([`Detection::without_flips`]). Any other magnetism is detected as `magnetism` says.
+pub fn detect_used(
+    ctx: &Context,
+    structure: &Structure,
+    magnetism: Magnetism,
+    tolerances: Tolerances,
+    request: &SpinFlipRequest,
+) -> Result<Detection> {
+    let flipping = detect(ctx, structure, &magnetism.with_spin_flips(), tolerances)?;
+    if flipping.flipped_count() == 0 {
+        return Ok(flipping);
+    }
+    if let Some(used) = request.used {
+        return Ok(if used {
+            flipping
+        } else {
+            flipping.without_flips()
+        });
+    }
+    if spin_flip_declined_by(request.functional, request.hubbard)?.is_none() {
+        if let Some((size, gamma)) = request.mesh {
+            let with = irreducible_zone(ctx, &flipping, size, gamma)?;
+            let plain = flipping.clone().without_flips();
+            let without = irreducible_zone(ctx, &plain, size, gamma)?;
+            if with.mesh.points.len() < without.mesh.points.len() {
+                return Ok(flipping);
+            }
+        }
+    }
+    Ok(flipping.without_flips())
 }
 
 /// The reduction of the `size` mesh by the operations `detection` keeps that map it onto itself.

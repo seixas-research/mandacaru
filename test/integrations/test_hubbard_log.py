@@ -42,7 +42,7 @@ def test_a_run_without_the_correction_writes_no_hubbard_lines(tmp_path):
 
 
 def test_an_aufbau_inverted_scf_writes_not_aufbau_in_scf_summary(tmp_path):
-    """RD3.4: pin the ``occupation: not aufbau`` label in ``[SCF SUMMARY]``."""
+    """Pin the ``occupation: not aufbau`` label in ``[SCF SUMMARY]``."""
     log = tmp_path / "not_aufbau.log"
     atoms = Atoms("O2", positions=[[0, 0, 0], [0.02, 0, 1.21]], cell=[6.0, 6.0, 7.0])
     atoms.center()

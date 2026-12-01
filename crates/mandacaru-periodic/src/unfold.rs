@@ -66,35 +66,100 @@ pub struct Reduction {
     pub images: Vec<Image>,
     /// The atom each atom goes to under operation `o` (`atom_maps[0]` is empty: the identity).
     atom_maps: Vec<Vec<usize>>,
+    /// The action `(W^-T, anti_unitary)` of operation `o` on fractional wave vectors (the identity
+    /// first, as in [`Image::operation`]): a point of a star is `(-1)^reversed * W^-T * representative`.
+    pub actions: Vec<(Matrix3<f64>, bool)>,
+    /// The fractional translation of operation `o` (zero for the identity).
+    pub translations: Vec<[f64; 3]>,
     /// The distinct rotations (with their anti-unitary flag) that reduced the mesh; 1 for the whole.
     pub operations: usize,
+}
+
+/// Why crystal `c` has no irreducible zone, or `None` when its stored operations may reduce a
+/// mesh: the one eligibility rule of every reduction by the space group (the density of states,
+/// the dielectric function, the screening of a Wannier downfold). A crystal is declined for a
+/// hybrid functional, for a spinor, and for a setup that kept no operations, in this order.
+pub fn declined(c: &Crystal) -> Result<Option<&'static str>> {
+    if c.screened_exchange()?.is_some() {
+        return Ok(Some(HYBRID));
+    }
+    if c.spinor {
+        return Ok(Some(SPINOR));
+    }
+    if c.description
+        .as_ref()
+        .and_then(|d| d.operations.as_ref())
+        .is_none()
+    {
+        return Ok(Some(NO_OPERATIONS));
+    }
+    Ok(None)
+}
+
+/// The integer matrix `C` of an operation's action `A` (`W^-T`, integer) on the integer
+/// coordinates of a mesh of `size` points per axis: a cell index `n = size * k` and the supercell
+/// frequencies `m = size * Q` both go to `C n` with `C_ab = A_ab size_a / size_b`. For
+/// `size = [1, 1, 1]` it is `A` itself, the action on the integer coordinates `m` of reciprocal
+/// lattice vectors `G = B m`, exactly. `None` where `C` is not an integer matrix (the operation
+/// then does not carry the mesh onto itself in whole steps).
+pub fn integer_action(action: &Matrix3<f64>, size: [usize; 3]) -> Option<[[i64; 3]; 3]> {
+    let mut out = [[0i64; 3]; 3];
+    for (a, row) in out.iter_mut().enumerate() {
+        for (b, v) in row.iter_mut().enumerate() {
+            let scaled = action[(a, b)] * size[a] as f64 / size[b] as f64;
+            if (scaled - scaled.round()).abs() > 1e-9 {
+                return None;
+            }
+            *v = scaled.round() as i64;
+        }
+    }
+    Some(out)
 }
 
 impl Reduction {
     /// The mesh of crystal `c` reduced by the operations its setup kept; `Unsupported` by name
     /// where the crystal cannot be reduced (see the module).
     pub fn of(c: &Crystal, size: [usize; 3], gamma: bool) -> Result<Self> {
+        Self::admitting(c, size, gamma, true, &|_, _, _| true)
+    }
+
+    /// [`Reduction::of`] over the operations a caller's own invariance admits: `admits(W^-T,
+    /// anti_unitary, translation)` of each distinct operation that keeps the mesh, and
+    /// `time_reversal` for the pairing of `k` with `-k` of a scalar crystal (a magnetic group
+    /// carries its own).
+    pub fn admitting(
+        c: &Crystal,
+        size: [usize; 3],
+        gamma: bool,
+        time_reversal: bool,
+        admits: &dyn Fn(&Matrix3<f64>, bool, [f64; 3]) -> bool,
+    ) -> Result<Self> {
         let ctx = &c.context;
-        let unsupported = |why: &str| Err(Error::Unsupported(why.into()));
-        if c.screened_exchange()?.is_some() {
-            return unsupported(HYBRID);
-        }
-        if c.spinor {
-            return unsupported(SPINOR);
+        if let Some(why) = declined(c)? {
+            return Err(Error::Unsupported(why.into()));
         }
         let Some(stored) = c.description.as_ref().and_then(|d| d.operations.as_ref()) else {
-            return unsupported(NO_OPERATIONS);
+            return Err(Error::Unsupported(NO_OPERATIONS.into()));
         };
         let flags = stored.anti_unitary.as_deref();
+        // An operation that exchanges the spin channels maps a band of one channel onto a band of
+        // the other, which the copy below does not follow: the star is built from the operations
+        // that keep every moment.
+        let flips = super::solver::spin_flips(c)?;
         let integers = MeshIntegers::new(size, gamma)?;
         // One entry per distinct (rotation, anti-unitary) that keeps the mesh: its operation.
         let mut distinct: Vec<([i32; 9], bool, usize)> = Vec::new();
         for (index, rotation) in stored.rotations.iter().enumerate() {
+            if flips.is_some_and(|f| f[index]) {
+                continue;
+            }
             let anti = flags.is_some_and(|f| f[index]);
             if distinct.iter().any(|d| d.0 == *rotation && d.1 == anti) {
                 continue;
             }
-            if integers.preserved_by_signed(&Matrix3::from_row_slice(rotation), anti) {
+            if integers.preserved_by_signed(&Matrix3::from_row_slice(rotation), anti)
+                && admits(&k_action(rotation)?, anti, stored.translations[index])
+            {
                 distinct.push((*rotation, anti, index));
             }
         }
@@ -104,21 +169,25 @@ impl Reduction {
             spectrum::magnetic_mesh(ctx, size, gamma, &signed)?
         } else {
             let rotations: Vec<_> = distinct.iter().map(|d| d.0).collect();
-            spectrum::mesh(ctx, size, gamma, &rotations, true)?
+            spectrum::mesh(ctx, size, gamma, &rotations, time_reversal)?
         };
         // The identity first, so every representative reaches itself without an operation.
         let mut actions = vec![(Matrix3::identity(), false)];
         let mut atom_maps = vec![Vec::new()];
+        let mut translations = vec![[0.; 3]];
         for (rotation, anti, index) in &distinct {
             actions.push((k_action(rotation)?, *anti));
             atom_maps.push(stored.atom_maps[*index].clone());
+            translations.push(stored.translations[*index]);
         }
-        let images = find_images(ctx, &mesh, &actions, magnetic)?;
+        let images = find_images(ctx, &mesh, &actions, magnetic, time_reversal)?;
         Ok(Self {
             size,
             mesh,
             images,
             atom_maps,
+            actions,
+            translations,
             operations: distinct.len(),
         })
     }
@@ -126,12 +195,15 @@ impl Reduction {
     /// Every mesh point is its own representative.
     pub fn whole(ctx: &Context, size: [usize; 3], gamma: bool) -> Result<Self> {
         let mesh = spectrum::mesh(ctx, size, gamma, &[], false)?;
-        let images = find_images(ctx, &mesh, &[(Matrix3::identity(), false)], true)?;
+        let actions = vec![(Matrix3::identity(), false)];
+        let images = find_images(ctx, &mesh, &actions, true, false)?;
         Ok(Self {
             size,
             mesh,
             images,
             atom_maps: vec![Vec::new()],
+            actions,
+            translations: vec![[0.; 3]],
             operations: 1,
         })
     }
@@ -173,12 +245,14 @@ fn k_action(rotation: &[i32; 9]) -> Result<Matrix3<f64>> {
 
 /// Carries every representative along `actions` (`(W^-T, anti_unitary)`, the identity first) and
 /// records, for each mesh point, the first operation that reaches it. A `magnetic` group applies an
-/// operation as it is flagged; otherwise time reversal follows every operation as well.
+/// operation as it is flagged; otherwise time reversal follows every operation as well when
+/// `time_reversal` says the crystal pairs `k` with `-k`.
 fn find_images(
     ctx: &Context,
     mesh: &Mesh,
     actions: &[(Matrix3<f64>, bool)],
     magnetic: bool,
+    time_reversal: bool,
 ) -> Result<Vec<Image>> {
     let n = mesh.full.len();
     let _memory = ctx.reserve(product(&[n, 96])?)?;
@@ -194,7 +268,8 @@ fn find_images(
             let reversals: &[bool] = match (magnetic, anti) {
                 (true, true) => &[true],
                 (true, false) => &[false],
-                (false, _) => &[false, true],
+                (false, _) if time_reversal => &[false, true],
+                (false, _) => &[false],
             };
             for &reversed in reversals {
                 let sign = if reversed { -1. } else { 1. };

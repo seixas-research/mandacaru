@@ -1,11 +1,12 @@
 //! The orbital-pair contractions of a response operator restricted to a subset of its pairs, and
 //! the count of them.
 //!
-//! A block of the response (the transitions of one irrep) holds `|B|` of the `o * v` pairs
-//! `(i, a)` of a spin channel. Its operator never forms a vector of the full dimension: every
-//! contraction below runs over the pairs of the block, so a pass costs `|B|` where the full pass
-//! costs `o * v`, and the exchange of the pair factors costs `|B| (|C| + 3 |R|)` where the full
-//! one costs `o v (v + 3 o)` (`R` and `C` are the occupied and empty orbitals the block touches).
+//! The slice of a trial vector in one irrep (the transitions of that irrep) holds `|B|` of the
+//! `o * v` pairs `(i, a)` of a spin channel. Its kernel never forms a vector of the full
+//! dimension: every contraction below runs over the pairs of the slice, so a pass costs `|B|`
+//! where the full pass costs `o * v`, and the exchange of the pair factors costs
+//! `|B| (|C| + 3 |R|)` where the full one costs `o v (v + 3 o)` (`R` and `C` are the occupied and
+//! empty orbitals the slice touches).
 //!
 //! # The work unit
 //!
@@ -21,8 +22,8 @@
 //!   orbitals: `p (c + 3 r)` (the four contractions of `oo y vv` and `ov y^T ov`).
 //!
 //! It is not a timing and not a memory figure. What it leaves out is stated where it matters: the
-//! Hartree potential and the exchange-correlation kernel are one pass over the whole grid per
-//! trial vector whatever the block, and are counted by `applications`, not here.
+//! Hartree potential and the exchange-correlation kernel are passes over the whole grid, and are
+//! counted by `GridWork`, not here.
 use super::response::Factors;
 use super::{invalid, Operator};
 use mandacaru_math::Result;
@@ -95,11 +96,11 @@ impl Selection {
     }
 }
 
-/// `dn(r) = 2 sum_p y_p phi_i(r) phi_a(r)` over the pairs of `selection` (`y` at those pairs), the
-/// density change of one spin from the orbital samples `[orbital][point]` of `n` points (`o`
-/// occupied first). The result of [`super::response::pair_density`] for a vector that is zero
-/// outside the selection.
-pub(super) fn pair_density_on(
+/// Adds `dn(r) = 2 sum_p y_p phi_i(r) phi_a(r)` over the pairs of `selection` (`y` at those pairs)
+/// to `out`, the density change of one spin from the orbital samples `[orbital][point]` of `n`
+/// points (`o` occupied first). On a zeroed `out` it is [`super::response::pair_density`] of a
+/// vector that is zero outside the selection; the slices of several irreps add into one density.
+pub(super) fn add_pair_density_on(
     samples: &[f64],
     n: usize,
     o: usize,
@@ -110,7 +111,6 @@ pub(super) fn pair_density_on(
     if out.len() != n || y.len() != selection.pairs.len() {
         return Err(invalid("a transition density does not match the grid"));
     }
-    out.fill(0.);
     for (&(i, a), &value) in selection.pairs.iter().zip(y) {
         let occupied = &samples[i * n..(i + 1) * n];
         let empty = &samples[(o + a) * n..(o + a + 1) * n];
@@ -151,14 +151,6 @@ pub(super) fn local_elements_on(
             sum * dv
         })
         .collect())
-}
-
-/// The columns of `block` as slices.
-pub(super) fn columns(block: &DMatrix<f64>) -> Vec<&[f64]> {
-    if block.nrows() == 0 {
-        return vec![&[]; block.ncols()];
-    }
-    block.as_slice().chunks_exact(block.nrows()).collect()
 }
 
 /// The dot product of the `o x v` pair factor `block` with `y` over the pairs of `selection`

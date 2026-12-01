@@ -39,11 +39,35 @@ pub trait ModelProblem {
 }
 
 impl ModelProblem for Model {
-    /// The `O(M)` basis-rotation measurement plan of this model's energy: its double
-    /// factorization, Jordan-Wigner, with the Givens networks and the diagonal observables.
-    /// A spinor model takes the complex plan over its `2m` spinors
-    /// ([`FactorizedMeasurement::from_spinor`]); a spin-free one must have real integrals.
+    /// The `O(M)` basis-rotation measurement plan of this model's energy, Jordan-Wigner, with the
+    /// Givens networks and the diagonal observables.
+    ///
+    /// A model that holds a double factorization (`two_body` representation `double-factorized`)
+    /// is measured from its own leaves, in the parts its operator pairs with themselves
+    /// ([`FactorizedMeasurement::from_pairings`], [`FactorizedMeasurement::from_spinor_pairings`]):
+    /// the measured operator is the model's `operator()` by construction, with the model's
+    /// truncation and, over Bloch orbitals, its crystal-momentum selection. Any other model is
+    /// factorized here from its dense tensor: a spinor one takes the complex plan over its `2m`
+    /// spinors ([`FactorizedMeasurement::from_spinor`]), a spin-free one must have real integrals.
     fn factorized_measurement(&self, ctx: &Context) -> Result<FactorizedMeasurement> {
+        if let Some(factorized) = &self.spinor_factorized {
+            return FactorizedMeasurement::from_spinor_pairings(
+                ctx,
+                factorized.n,
+                self.one.as_slice(),
+                factorized.pairings().map(|p| (p.sign, p.matrix)),
+                self.constant,
+            );
+        }
+        if let Some(factorized) = &self.factorized {
+            return FactorizedMeasurement::from_pairings(
+                ctx,
+                factorized.n,
+                self.one.as_slice(),
+                factorized.pairings().map(|p| (p.sign, p.matrix)),
+                self.constant,
+            );
+        }
         if self.spinor {
             let two = self.dense_two(ctx, "measurement_scheme='double-factorized'")?;
             return FactorizedMeasurement::from_spinor(
@@ -157,10 +181,6 @@ impl ModelProblem for Model {
         // factorized measurement, the momentum, the taper and the sector read it. A method that
         // keeps the whole pool (`options.whole_pool`, with its reason) is left alone.
         prune_by_point_group(self, &mut problem, options.whole_pool.as_deref())?;
-        if options.measurement == Measurement::DoubleFactorized {
-            let plan = self.factorized_measurement(ctx)?;
-            problem.factorize(plan)?;
-        }
         // A spinor crystal's characters are its double group's, labeled like a spinor molecule's:
         // only a method whose pool the point group prunes uses them, and one that keeps the whole
         // pool records why. A scalar crystal's characters prune with its momentum, for every
@@ -177,6 +197,13 @@ impl ModelProblem for Model {
         };
         if options.bloch_momentum.is_some() || (spinor_crystal && labels.is_some()) {
             problem = problem.with_crystal_symmetry(options.bloch_momentum.as_ref(), labels)?;
+        }
+        // The plan is attached after the crystal symmetry, which rebuilds the problem as a copy:
+        // the copy carries a plan (`clone_for_symmetry`), so the order is not what keeps it, but
+        // attaching it last spares copying it.
+        if options.measurement == Measurement::DoubleFactorized {
+            let plan = self.factorized_measurement(ctx)?;
+            problem.factorize(plan)?;
         }
         if options.taper {
             problem.taper()?;

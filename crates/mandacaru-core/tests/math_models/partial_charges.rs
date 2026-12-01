@@ -290,6 +290,7 @@ fn crystal_and_molecular_symmetry_reports_cover_magnetic_and_double_groups() {
             spinor: true,
             time_reversal: false,
             kmesh: None,
+            flipped_operations: 0,
         },
     )
     .unwrap();

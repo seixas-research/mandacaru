@@ -1,7 +1,7 @@
 //! Periodic meta-GGA fields, Bloch kinetic densities and their matrix action.
 use super::{
     invalid,
-    solver::{sym_field, Spectral},
+    solver::{sym_field, sym_spin_fields, Spectral},
     Crystal, KPoint,
 };
 use mandacaru_math::{
@@ -432,6 +432,56 @@ fn orbital_gradient(
     Ok(gradient)
 }
 
+/// The group average of polar vector fields over the crystal's kept operations (`fields` and
+/// `out` hold `[channel][axis][node]`, one block of three components per channel): the current
+/// density a k-sum over the stars of the operations leaves incomplete, `j(r) <- (1/|G|) sum_g
+/// R_g^T j(g r)`. A unitary operation only: a crystal that exchanges its spin channels or keeps
+/// an anti-unitary operation is refused, since a current is odd under time reversal and the
+/// exchange is not built for it. The identity on a crystal that kept no operation.
+pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+    let block = 3 * c.grid.index.points();
+    if fields.len() != out.len() || fields.len() % block != 0 {
+        return Err(invalid(
+            "polar vector fields must be whole [axis][node] blocks of the grid",
+        ));
+    }
+    if c.permutations.is_empty() {
+        out.copy_from_slice(fields);
+        return Ok(());
+    }
+    let description = c.description.as_ref();
+    let group = description
+        .and_then(|d| d.point_group.as_ref())
+        .filter(|g| g.len() == c.permutations.len())
+        .ok_or_else(|| {
+            invalid("symmetrizing a current needs the point group of the kept operations")
+        })?;
+    let anti_unitary = description
+        .and_then(|d| d.operations.as_ref())
+        .and_then(|o| o.anti_unitary.as_ref())
+        .is_some_and(|flags| flags.iter().any(|&anti| anti));
+    if anti_unitary || super::solver::spin_flips(c)?.is_some() {
+        return Err(invalid(
+            "a current is symmetrized by unitary operations that keep each spin channel",
+        ));
+    }
+    let inverse: Vec<nalgebra::Matrix3<f64>> = group
+        .rotations()
+        .iter()
+        .map(|rotation| rotation.transpose())
+        .collect();
+    for (field, out) in fields.chunks(block).zip(out.chunks_mut(block)) {
+        crate::node_map::average_vectors(
+            c.grid.index.shape(),
+            &c.permutations,
+            &inverse,
+            field,
+            out,
+        );
+    }
+    Ok(())
+}
+
 /// `tau` of the density matrices, one block per field channel: the spin channels of a collinear
 /// crystal, or for a spinor the Pauli channels `(tau_0, tau_x, tau_y, tau_z)` (only `tau_0` with
 /// time reversal), in the layout of [`super::spinor::density`].
@@ -519,13 +569,7 @@ fn scalar_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Resul
         }
     }
     let mut result = c.context.allocate::<f64>(c.spins * n)?;
-    for s in 0..c.spins {
-        sym_field(
-            c,
-            &raw.as_slice()[s * n..(s + 1) * n],
-            &mut result.as_mut_slice()[s * n..(s + 1) * n],
-        );
-    }
+    sym_spin_fields(c, raw.as_slice(), result.as_mut_slice())?;
     for value in result.as_mut_slice() {
         *value = value.max(0.);
     }

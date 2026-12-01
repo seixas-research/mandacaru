@@ -1,5 +1,7 @@
-//! Shared by `wannier_downfold` and `wannier_screening`: an H2 molecule in a chain cell, localized
-//! on a full mesh by the production path. Needs `MANDACARU_PAW_PATH`.
+//! Shared by `wannier_downfold`, `wannier_screening` and `wannier_screening_stars`: an H2 molecule
+//! in a chain cell (and an HCl molecule in a cubic one), localized on a full mesh by the production
+//! path; [`chain_with_degenerate_environment`] keeps the bonding function of the chain on the `DZP`
+//! basis with every other band as its environment. Needs `MANDACARU_PAW_PATH`.
 #![allow(dead_code)]
 use crate::setup_shells_support::dataset;
 use mandacaru_math::{Context, C64};
@@ -24,17 +26,124 @@ pub fn chain_with(size: [usize; 3], moments: Option<[f64; 2]>) -> (Context, Wann
 
 /// [`chain_with`] on a context of `threads` workers.
 pub fn chain_on(size: [usize; 3], moments: Option<[f64; 2]>, threads: usize) -> (Context, Wannier) {
-    chain_build(size, moments, threads, "lda-sr", false)
+    chain_build(
+        size, moments, threads, "lda-sr", false, false, [0.; 2], None,
+    )
+}
+
+/// [`chain`] on a crystal that keeps its space group (the 16 operations of the chain's `D4h` that
+/// carry the grid), so a Wannier mesh can be reduced by it.
+pub fn chain_symmetric(size: [usize; 3]) -> (Context, Wannier) {
+    chain_build(size, None, 2, "lda-sr", false, true, [0.; 2], None)
+}
+
+/// [`chain_symmetric`] with the second atom moved `skew` Bohr along y and z (unequally): the group
+/// left is the identity (the symmetry is on, so the crystal stores its operations, and there is
+/// only one).
+pub fn chain_skewed(size: [usize; 3], skew: [f64; 2]) -> (Context, Wannier) {
+    chain_build(size, None, 2, "lda-sr", false, true, skew, None)
 }
 
 /// Noncollinear/spinor chain (`spinor = true`) or restricted chain (`spinor = false`) on `dataset_set`.
 pub fn chain_set(size: [usize; 3], dataset_set: &str, spinor: bool) -> (Context, Wannier) {
-    chain_build(size, None, 2, dataset_set, spinor)
+    chain_build(size, None, 2, dataset_set, spinor, false, [0.; 2], None)
+}
+
+/// [`chain_symmetric`] on the `DZP` basis (ten bands, the `p` functions of each atom among them),
+/// localized onto the one bonding function of the H2 molecule at the middle of the cell. The
+/// Wannier calculation keeps every band, and a frozen window around the lowest band (the bonding
+/// level, separated from the others at every mesh point) fixes the subspace: the fragment is that
+/// band, the other nine are the environment that screens it, and the `p` pairs perpendicular to
+/// the chain are degenerate at Gamma.
+pub fn chain_with_degenerate_environment(size: [usize; 3]) -> (Context, Wannier) {
+    chain_build(size, None, 2, "lda-sr", false, true, [0.; 2], Some("DZP"))
 }
 
 /// Spin-orbit-coupled HCl dimer in an 8x8x8 Bohr cell on `"lda-fr"` (`DZ` basis), localized
-/// onto the eight `H 1s + Cl 3p` spinor orbitals (leaving `Cl 3s` and `DZ` virtuals to screen).
+/// onto the eight `H 1s + Cl 3p` spinor orbitals. The Wannier calculation keeps exactly those
+/// eight Kohn-Sham states (`bands` 2 to 9), so a fragment of every function has nothing outside
+/// it to screen: the bare downfold and the constrained one are the same by construction. A test of
+/// screening takes [`hcl_spinor_with_environment`].
 pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
+    hcl_build(size, 0)
+}
+
+/// [`hcl_spinor`] with the states that screen kept as well: the Wannier calculation keeps the
+/// two `Cl 3s` spinors below the eight target states and `above` `DZ` virtual states over them.
+///
+/// The subspace is the same eight-dimensional one, so the fragment's functions and every number
+/// of its bare problem are those of [`hcl_spinor`]; the extra states only enter as the
+/// transitions into and out of the fragment that the constrained RPA keeps. A frozen window that
+/// brackets the target states at every mesh point (the mid-gap of the levels of every mesh point,
+/// which must be separated there) fixes the subspace, and the gauge of the Wannier functions
+/// carries weight on the eight frozen states alone.
+pub fn hcl_spinor_with_environment(size: [usize; 3], above: usize) -> (Context, Wannier) {
+    assert!(above > 0, "an environment keeps at least one virtual state");
+    hcl_build(size, above)
+}
+
+/// The first target band and the number of target bands of the HCl fragment (`H 1s + Cl 3p`).
+const HCL_TARGET: std::ops::Range<usize> = 2..10;
+
+/// The mid-gap windows `[low, high]` that bracket `target` among the Kohn-Sham levels at every
+/// mesh point of `size` (Hartree, the scale the Wannier windows take), asserting that every point
+/// separates the target from the level below and above it.
+fn target_window(
+    crystal: &mandacaru_periodic::Crystal,
+    setup: &mandacaru_periodic::setup::PeriodicSetup,
+    state: &mandacaru_periodic::PeriodicResult,
+    size: [usize; 3],
+    target: std::ops::Range<usize>,
+) -> [f64; 2] {
+    let mut points = Vec::new();
+    for i in 0..size[0] {
+        for j in 0..size[1] {
+            for l in 0..size[2] {
+                points.push([
+                    i as f64 / size[0] as f64,
+                    j as f64 / size[1] as f64,
+                    l as f64 / size[2] as f64,
+                ]);
+            }
+        }
+    }
+    let levels = mandacaru_periodic::analysis::bands_at(crystal, setup, state, &points)
+        .unwrap()
+        .eigenvalues;
+    let bands = crystal.bands();
+    assert_eq!(crystal.spins, 1);
+    assert_eq!(levels.len(), points.len() * bands);
+    let level = |k: usize, b: usize| levels[k * bands + b];
+    let over = |b: usize, pick: fn(f64, f64) -> f64, start: f64| {
+        (0..points.len()).fold(start, |acc, k| pick(acc, level(k, b)))
+    };
+    // Without a level below the target (it starts at the lowest band) the window opens one
+    // Hartree under it.
+    let (below, lowest) = (
+        match target.start {
+            0 => f64::MIN,
+            first => over(first - 1, f64::max, f64::MIN),
+        },
+        over(target.start, f64::min, f64::MAX),
+    );
+    let (highest, above) = (
+        over(target.end - 1, f64::max, f64::MIN),
+        over(target.end, f64::min, f64::MAX),
+    );
+    assert!(
+        below < lowest && highest < above,
+        "the target levels touch their neighbors on the mesh: below {below}, target {lowest} to \
+         {highest}, above {above}"
+    );
+    let low = if target.start == 0 {
+        lowest - 1.
+    } else {
+        0.5 * (below + lowest)
+    };
+    [low, 0.5 * (highest + above)]
+}
+
+fn hcl_build(size: [usize; 3], above: usize) -> (Context, Wannier) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-fr");
@@ -78,6 +187,7 @@ pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
         spinor: true,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),
@@ -100,9 +210,9 @@ pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
             .unwrap(),
     );
     assert!(state.converged);
-    let request = json!({
+    let mut request = json!({
         "size": size,
-        "bands": [2, 3, 4, 5, 6, 7, 8, 9],
+        "bands": HCL_TARGET.collect::<Vec<_>>(),
         "trials": [
             {"center": [h_x, 4., 4.], "orbital": "s", "label": "H_s"},
             {"center": [cl_x, 4., 4.], "orbital": "px", "label": "Cl_px"},
@@ -110,6 +220,19 @@ pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
             {"center": [cl_x, 4., 4.], "orbital": "pz", "label": "Cl_pz"},
         ],
     });
+    if above > 0 {
+        // The two Cl 3s spinors, the eight target states and `above` virtuals, with a frozen window
+        // that is exactly the target: the disentanglement has nothing to choose and keeps them.
+        let kept = HCL_TARGET.end + above;
+        assert!(
+            kept <= crystal.bands(),
+            "the cell has {} bands, {kept} asked",
+            crystal.bands()
+        );
+        let window = target_window(&crystal, &setup, &state, size, HCL_TARGET);
+        request["bands"] = json!((0..kept).collect::<Vec<_>>());
+        request["windows"] = json!({"outer": window, "frozen": window});
+    }
     let wannier = Wannier::build(
         crystal,
         state,
@@ -122,12 +245,18 @@ pub fn hcl_spinor(size: [usize; 3]) -> (Context, Wannier) {
     (ctx, wannier)
 }
 
+/// `environment` names a larger basis and asks for the bonding function with every band kept
+/// ([`chain_with_degenerate_environment`]); `None` is the `SZ` chain of two `s` functions.
+#[allow(clippy::too_many_arguments)]
 fn chain_build(
     size: [usize; 3],
     moments: Option<[f64; 2]>,
     threads: usize,
     dataset_set: &str,
     spinor: bool,
+    symmetry: bool,
+    skew: [f64; 2],
+    environment: Option<&str>,
 ) -> (Context, Wannier) {
     let ctx = Context::new(Some(threads), 2 << 30).unwrap();
     let root =
@@ -154,7 +283,11 @@ fn chain_build(
             .map(|(i, dx)| AtomSpec {
                 species: 0,
                 symbol: "H".into(),
-                fractional: [0.5 + dx / cell[0], 0.5, 0.5],
+                fractional: [
+                    0.5 + dx / cell[0],
+                    0.5 + if *dx > 0. { skew[0] / cell[1] } else { 0. },
+                    0.5 + if *dx > 0. { skew[1] / cell[2] } else { 0. },
+                ],
                 moment: moments.map_or(0., |m| m[i]),
             })
             .collect(),
@@ -162,10 +295,11 @@ fn chain_build(
         weights: vec![1.],
         functional: "lda".into(),
         precision: "float64".into(),
-        basis_size: "SZ".into(),
+        basis_size: environment.unwrap_or("SZ").into(),
         spinor,
         spin: moments.is_some(),
-        symmetry: false,
+        symmetry,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),
@@ -185,13 +319,24 @@ fn chain_build(
             .unwrap(),
     );
     assert!(state.converged);
-    let request = json!({
-        "size": size,
-        "trials": [
-            {"center": [2.3, 4., 4.], "orbital": "s", "label": "H0"},
-            {"center": [3.7, 4., 4.], "orbital": "s", "label": "H1"},
-        ],
-    });
+    let request = if environment.is_some() {
+        // Every band kept, the lowest one frozen: the subspace of the one function.
+        let window = target_window(&crystal, &setup, &state, size, 0..1);
+        json!({
+            "size": size,
+            "bands": (0..crystal.bands()).collect::<Vec<_>>(),
+            "windows": {"outer": window, "frozen": window},
+            "trials": [{"center": [3., 4., 4.], "orbital": "s", "label": "bond"}],
+        })
+    } else {
+        json!({
+            "size": size,
+            "trials": [
+                {"center": [2.3, 4., 4.], "orbital": "s", "label": "H0"},
+                {"center": [3.7, 4. + skew[0], 4. + skew[1]], "orbital": "s", "label": "H1"},
+            ],
+        })
+    };
     let wannier = Wannier::build(
         crystal,
         state,
@@ -213,6 +358,7 @@ pub fn request(functions: Option<Vec<(usize, [i64; 3])>>) -> Request {
         bands: None,
         coulomb: CoulombBox::Supercell,
         workers: None,
+        reduce: true,
     }
 }
 
@@ -313,6 +459,7 @@ pub fn supercell(
         spinor: false,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),

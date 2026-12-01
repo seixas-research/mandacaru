@@ -303,7 +303,7 @@ fn zero_u_is_the_identity_and_the_hellmann_feynman_factor_survives() {
     let _: &Potential = &a.potential;
 }
 
-// ---------------------------------------------------------------- spinor Liechtenstein (SO-2)
+// ---------------------------------------------------------------- spinor Liechtenstein
 
 fn hub_liech(u: f64, j: f64) -> Hubbard {
     Hubbard::with_form(u, j, Form::Liechtenstein).unwrap()

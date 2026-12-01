@@ -429,6 +429,12 @@ fn run_log_active_space<'py>(
             .as_ref()
             .map(|irreps| irreps.summary(&model.source.orbital_indices))
             .as_deref(),
+        model
+            .source
+            .two_body_blocking
+            .as_ref()
+            .map(|blocking| blocking.summary())
+            .as_deref(),
     );
     let out = PyDict::new(py);
     for (name, rows) in tables {
@@ -604,6 +610,7 @@ fn run_log_optimizer_setup<'py>(
             device,
             provider,
             shots,
+            symmetry_verification: get(raw, "symmetry_verification")?,
         },
         unit,
     )

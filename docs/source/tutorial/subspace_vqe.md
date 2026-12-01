@@ -88,8 +88,8 @@ energy is the lowest level, while the gradient screens the weighted objective.
   subspace, `result.forces(root=k)` on a PAW-LCAO basis, and `get_forces()` returns
   root 0. `subspace-vqe` and `subspace-adapt-vqe` refuse a periodic structure;
   `subspace-vasqa` and `subspace-valsqa` solve a crystal's Born-von Karman supercell
-  ([crystals](../guide/bloch.md)). Subspace checkpoint continuation is listed in the
-  [native coverage](../development/native_cutover.md).
+  ([crystals](../guide/bloch.md)). The subspace methods' circuit execution is listed
+  in [what is not yet available](#not-yet-available).
 * A spin-adapted subspace search with the Hamiltonian variational ansatz, with
   a named spin multiplicity, is not available. See
   [what is not yet available](#not-yet-available).

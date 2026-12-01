@@ -48,6 +48,12 @@ pub fn budget_check(
     ))
 }
 
+/// The message of a refused `measurement_budget` ceiling (`measurement::budget_refusal`).
+#[pyfunction]
+pub fn budget_refusal(key: &str, count: u64, limit: u64) -> String {
+    measurement::budget_refusal(key, count, limit)
+}
+
 /// Whether a shot-based ADAPT run measures the pool's gradients on the device, from its growth
 /// cap and its `convergence` dict (`measurement::pool_gradients_measured`).
 #[pyfunction]
@@ -89,6 +95,29 @@ fn pack_jobs(loads: Vec<u64>, limit: Option<u64>) -> Vec<(Vec<usize>, u64)> {
     measurement::pack_jobs(&loads, limit)
 }
 
+/// The identity of a submission to a device, 64 hex digits (`measurement::submission_key`):
+/// its circuit (register, reference, angles, each generator's `(label, real, imaginary)`
+/// terms), Pauli strings, job limit and the device settings as written.
+#[pyfunction]
+#[pyo3(signature = (n_qubits, occupied, angles, generators, labels, limit, settings))]
+fn submission_key(
+    n_qubits: usize,
+    occupied: Vec<usize>,
+    angles: Vec<f64>,
+    generators: Vec<Vec<(String, f64, f64)>>,
+    labels: Vec<String>,
+    limit: Option<u64>,
+    settings: Vec<String>,
+) -> String {
+    let circuit = measurement::SubmittedCircuit {
+        n_qubits,
+        occupied: &occupied,
+        angles: &angles,
+        generators: &generators,
+    };
+    measurement::submission_key(&circuit, &labels, limit, &settings)
+}
+
 /// `(entangling, single, total)` gate counts of `(name, qubits, count)` gates
 /// (`measurement::gate_tally`).
 #[pyfunction]
@@ -115,18 +144,12 @@ fn equal_chunks(total: usize, parts: usize) -> Vec<(usize, usize)> {
     measurement::equal_chunks(total, parts)
 }
 
-/// `values` rounded to `decimals` places, ties to even (`derived::rounded`).
-#[pyfunction]
-fn round_values(values: Vec<f64>, decimals: i32) -> Vec<f64> {
-    mandacaru_math::derived::rounded(&values, decimals)
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reversed_wire, m)?)?;
     m.add_function(wrap_pyfunction!(equal_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(device_force_cost, m)?)?;
     m.add_function(wrap_pyfunction!(pack_jobs, m)?)?;
+    m.add_function(wrap_pyfunction!(submission_key, m)?)?;
     m.add_function(wrap_pyfunction!(gate_tally, m)?)?;
-    m.add_function(wrap_pyfunction!(round_values, m)?)?;
     Ok(())
 }

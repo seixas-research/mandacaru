@@ -1,5 +1,5 @@
 //! The spheres' non-collinear remainder of the molecule's noncollinear gradient functional
-//! (RD3.24 NC-3, `paw::screened_polarization::vector`, `Polarization::evaluate_vector_gradient`) on
+//! (`paw::screened_polarization::vector`, `Polarization::evaluate_vector_gradient`) on
 //! a toy species: no molecule.
 //!
 //! `P = 4 pi int r^2 f dr - F[max(n_0, 0)]`, `f` the (b2) reduction of the spin-scaled pair of the

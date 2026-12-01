@@ -401,7 +401,7 @@ fn mitigated_expectations_may_pass_one_but_never_be_non_finite() {
     let problem = h2(&ctx);
     // Zero-noise extrapolation returns values outside [-1, 1] (a fit through noisy points); the
     // executor takes every finite one and refuses the first that is not (a diverged fit gives NaN).
-    let mut solve = |value: f64| {
+    let solve = |value: f64| {
         let mut call = |requests: &[Request]| {
             Ok(Response::Expectations(
                 requests
@@ -418,7 +418,9 @@ fn mitigated_expectations_may_pass_one_but_never_be_non_finite() {
     assert!(solve(1.7).is_ok());
     assert!(solve(-250.0).is_ok());
     for bad in [f64::NAN, f64::INFINITY] {
-        let error = solve(bad).err().expect("a non-finite expectation is refused");
+        let error = solve(bad)
+            .err()
+            .expect("a non-finite expectation is refused");
         assert!(error.to_string().contains("invalid Pauli expectations"));
     }
 }

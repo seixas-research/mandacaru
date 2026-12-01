@@ -99,6 +99,28 @@ use mandacaru_math::{
 use nalgebra::{DMatrix, Matrix3};
 use std::f64::consts::PI;
 
+/// Why the operator is built on the whole mesh (never reduced to the stars of the space group).
+/// The direct term couples every pair of mesh points through the pair densities of their own
+/// states, so a row of an image point is a row of its representative only with the matrices that
+/// rotate the degenerate bands of `k` into those of `R k` (and the phases of the moved states);
+/// the only code that builds them is the exact exchange of a hybrid (`star.rs`), which is frozen,
+/// and each point here is diagonalized in a gauge of its own.
+pub const WHOLE_MESH: &str = "the Bethe-Salpeter direct term couples every pair of mesh points \
+     through their own states, whose rotation between the points of a star is not built";
+/// [`WHOLE_MESH`] for an operator without the direct term (`Hartree`, `Independent`): its
+/// transitions span every mesh point, each in the gauge of its own diagonalization.
+const WHOLE_MESH_EXCHANGE: &str =
+    "the operator spans the transitions of every mesh point, each in \
+     the gauge of its own diagonalization";
+
+/// Why the operator of `kernel` is built on the whole mesh.
+pub fn whole_mesh_reason(kernel: Kernel) -> &'static str {
+    if kernel == Kernel::Bse {
+        WHOLE_MESH
+    } else {
+        WHOLE_MESH_EXCHANGE
+    }
+}
 /// The largest number of transitions whose `H` is diagonalized whole.
 pub const DENSE_LIMIT: usize = 3000;
 /// The largest number of transitions of the coupling form (dense, `2n x 2n`).
@@ -1457,6 +1479,13 @@ pub fn dielectric(
         tensor: tensor.to_vec(),
         static_tensor: last[0].map(|row| row.map(|v| v.re)),
         mesh: op.mesh,
+        kpoints: mesh.points(),
+        operations: 1,
+        whole_because: Some(if optical.reduce {
+            WHOLE_MESH
+        } else {
+            super::zone::SWITCHED_OFF
+        }),
         window: vec![op.window],
         transitions: n,
         vectors: op.vectors,

@@ -35,7 +35,7 @@ Six kinds of page are kept apart, each with its own place in `docs/source/`:
 | Tutorials | `tutorial/` | One calculation followed from start to finish. |
 | Concepts | `theory/` | Why a method works and what it does not guarantee. |
 | Reference | `api.md`, `reference/` | The options (the `Mandacaru` docstring), the methods table, the command line, the run log, and the not-yet-available table. |
-| Engineering | `development/`, this page | Architecture, the one live status page, the history. |
+| Engineering | `development/`, this page | Architecture, the engine's contracts and safeguards, the PAW formulation. |
 
 Two rules keep the pages honest.
 
@@ -44,8 +44,9 @@ reference, and the guides link to it. A feature the program does not implement
 appears in [the not-yet-available table](reference/not_yet_available.md) with what
 raises and where it stands, never in a guide as if it were usable. When a Rust
 capability changes, update the guide that owns it, the methods table if a method
-changed, and [the cutover page](development/native_cutover.md); do not describe a
-cutover item as done before that page's coverage table says so.
+changed, and [the engine page](development/engine.md) if the change touches a
+contract it states; do not describe a feature as available before the guide that
+owns it and the not-yet-available table say so.
 
 **Examples that run.** Every `Mandacaru(...)` call in a guide must pass options the
 constructor takes, and every `examples/` script a page names must exist.
@@ -61,9 +62,8 @@ build. It fails on:
   to a page that does not exist (next section);
 - a keyword in a `Mandacaru(...)` call inside a Python code block that the constructor
   does not take;
-- a dotted `mandacaru.` name in the text that does not import, in any page except the
-  historical ones (`development/history.md`, `development/native_cutover.md`), which
-  may name removed modules;
+- a dotted `mandacaru.` name in the text that does not import, in any page of the
+  manual;
 - a row of [the methods table](reference/methods.md) that is missing, extra or
   misspelled against the code;
 - a constructor parameter without a `name : type` entry in the `Mandacaru`

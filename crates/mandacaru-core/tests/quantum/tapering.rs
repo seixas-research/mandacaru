@@ -6,13 +6,12 @@
 //! untapered one (the reference's sector holds the ground state) where the untapered register
 //! is small enough to diagonalize.
 //!
-//! SY-3.3a (defect SD-9): the generator search reads only the terms at or above `TAPER_CUT`, and
-//! says what it dropped. A synthetic Hamiltonian with a known spatial Z2 and a 1e-10 noise term
-//! that breaks it keeps the generator and reports the loss; a noise norm above
-//! `TAPER_DROP_BOUND` is refused by name; the coarse 0.35 Angstrom water pins the cut on a real
-//! molecule (788 sub-cut terms, 12 to 9 qubits). SD-10: aligned HAO water on the 0.20 Angstrom grid
-//! tapers past the two number parities (12 to 8) and its tapered ground energy is the ground
-//! energy of the reference's symmetry sector.
+//! The generator search reads only the terms at or above `TAPER_CUT`, and says what it dropped.
+//! A synthetic Hamiltonian with a known spatial Z2 and a 1e-10 noise term that breaks it keeps
+//! the generator and reports the loss; a noise norm above `TAPER_DROP_BOUND` is refused by name;
+//! the coarse 0.35 Angstrom water pins the cut on a real molecule (788 sub-cut terms, 12 to 9
+//! qubits). Aligned HAO water on the 0.20 Angstrom grid tapers past the two number parities (12
+//! to 8) and its tapered ground energy is the ground energy of the reference's symmetry sector.
 use mandacaru_algebra::{Basis, Encoding, Operator};
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
@@ -25,10 +24,10 @@ use mandacaru_quantum::{
 /// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen
 /// oxygen 1s, 6 active orbitals, 4 + 4 electrons), each centered on the grid so the point-group
 /// symmetry is exact on it. `"H2O"` is on the 0.20 Angstrom grid: on 0.35 Angstrom its closed-shell
-/// state breaks both mirrors (SD-10, `molecular/orbital_irreps.rs`) and keeps only the twofold
+/// state breaks both mirrors (`molecular/orbital_irreps.rs`) and keeps only the twofold
 /// axis, so it tapers to 9 qubits and not to the 8 of its C2v. `"H2O_coarse"` is that 0.35
-/// Angstrom water, kept for the SD-9 cut test.
-fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
+/// Angstrom water, kept for the cut test.
+pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
     let center = 4.2;
     let spacing = if name == "H2O" { 0.20 } else { 0.35 };
     let (numbers, positions, electrons, frozen, active): (
@@ -229,7 +228,7 @@ fn the_tapered_hamiltonians_keep_the_spectrum_of_their_sector() {
 }
 
 #[test]
-fn a_leaking_operator_is_refused_and_an_observable_is_projected() {
+fn a_leaking_operator_is_refused() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     let one = C64::new(1., 0.);
     // ZZ is a symmetry of XX + ZZ; XI anticommutes with it.
@@ -242,8 +241,6 @@ fn a_leaking_operator_is_refused_and_an_observable_is_projected() {
         .unwrap_err()
         .to_string()
         .contains("does not commute"));
-    let projected = taper.observable(&ctx, &leaking).unwrap();
-    assert_eq!(projected.labels().len(), 1);
     // No symmetry: nothing to taper.
     let x = Operator::new(&ctx, 1, &[("X".into(), one), ("Z".into(), one)]).unwrap();
     assert!(Taper::find(&ctx, &x, 0).unwrap().is_none());
@@ -404,13 +401,13 @@ fn lowest_over(ctx: &Context, problem: &QuantumProblem, keep: &dyn Fn(u64) -> bo
         .fold(f64::INFINITY, |m, &e| m.min(e))
 }
 
-/// SD-10 on the real molecule: aligned HAO water on the 0.20 Angstrom grid (6 active orbitals, 12
+/// The real molecule: aligned HAO water on the 0.20 Angstrom grid (6 active orbitals, 12
 /// qubits) keeps its C2v, so its two mirrors give two spatial Z2 beside the two number parities
 /// (12 to 8 qubits), and the tapered register's ground energy is the ground energy of the
 /// reference's symmetry sector. Measured: the whole number sector reaches -39.9118 Ha and the
 /// reference's sector -39.8403 Ha, so in this model the exact ground state lies outside the
 /// closed-shell reference's sector, and tapering to that sector excludes it. The gap is not
-/// investigated. No term is dropped here; the SD-9 cut is pinned by the coarse-grid test below.
+/// investigated. No term is dropped here; the cut is pinned by the coarse-grid test below.
 #[test]
 fn aligned_c2v_water_tapers_to_8_qubits_and_equals_the_reference_sectors_ground_energy() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
@@ -449,14 +446,14 @@ fn aligned_c2v_water_tapers_to_8_qubits_and_equals_the_reference_sectors_ground_
     );
 }
 
-/// SD-9 on a real molecule, a cut test and not a symmetry test: aligned HAO water on the coarse
-/// 0.35 Angstrom grid. It is kept because the closed-shell SCF there breaks both mirrors (SD-10,
-/// `molecular/orbital_irreps.rs`), so the Hamiltonian carries integral noise: 788 of its 1707
+/// The cut on a real molecule, a cut test and not a symmetry test: aligned HAO water on the coarse
+/// 0.35 Angstrom grid. It is kept because the closed-shell SCF there breaks both mirrors
+/// (`molecular/orbital_irreps.rs`), so the Hamiltonian carries integral noise: 788 of its 1707
 /// terms lie below the cut and break the one spatial Z2 that survives. The search must read past
 /// them (12 to 9 qubits, not the 12 to 10 of the two number parities), say what it dropped, stay
 /// under `TAPER_DROP_BOUND`, and keep the ground energy of the number sector (here the ground
-/// state is in the reference's sector). This case pins the SD-10 mirror-broken SCF state: if SD-10
-/// is ever fixed in the SCF (SY-1.2 symmetrization), the noise this test rests on disappears and
+/// state is in the reference's sector). This case pins the mirror-broken SCF state: if the SCF
+/// keeps the point group there (a symmetrized SCF), the noise this test rests on disappears and
 /// the case must be rebuilt, for example as synthetic sub-cut noise, to keep a pin of the cut.
 #[test]
 fn coarse_water_cut_drops_sub_threshold_terms_and_tapers_to_9_qubits_keeping_its_ground_energy() {
@@ -487,7 +484,7 @@ fn coarse_water_cut_drops_sub_threshold_terms_and_tapers_to_9_qubits_keeping_its
     );
 }
 
-/// SY-3.3b on the coarse 0.35 Angstrom water: `sector="symmetry"` takes the generators of
+/// The coarse 0.35 Angstrom water: `sector="symmetry"` takes the generators of
 /// `taper=True` (the same search, the same cut), drops the same terms and reports them, so its
 /// basis is the image of the tapered one and its ground energy is the tapered ground energy. Before
 /// the sector adopted the cut it found two generators here (the exact search lost the spatial one
@@ -566,7 +563,7 @@ fn coarse_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same
     );
 }
 
-/// SY-3.3b, the refusal on the sector path: the hopping of two classes of orbitals at 9e-9 per
+/// The refusal on the sector path: the hopping of two classes of orbitals at 9e-9 per
 /// Pauli string (each below `TAPER_CUT`, 1024 strings, 1-norm 9.2e-6 above `TAPER_DROP_BOUND`)
 /// beside the allowed hopping inside each class. The sector's search refuses by name, and the
 /// problem is left as it was.

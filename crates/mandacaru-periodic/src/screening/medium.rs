@@ -183,8 +183,20 @@ impl<'a> Medium<'a> {
     }
 }
 
+/// Vectors whose lengths agree to this share of the cutoff are one shell: the vectors of a star of
+/// the space group have one `|q + G|` to rounding, and to the distortion of the lattice when the
+/// cell is symmetric only to the tolerance of the detection (about 1e-5 of a cell edge), so a cut
+/// that falls between them takes the whole shell or none.
+pub const SHELL_TOLERANCE: f64 = 1e-5;
+
 /// The integer cell coordinates `g` with `|q + B g| <= cutoff`, `B` the cell's reciprocal
 /// vectors (columns of `2 pi A^-T`), `G = 0` first among equals by lexicographic order.
+///
+/// The cut is shell-closed: vectors whose lengths differ by at most [`SHELL_TOLERANCE`] of the
+/// cutoff, chained, are one shell, and a shell whose shortest vector is inside the cutoff is
+/// taken whole (a cutoff that lies on a shell would otherwise keep part of a star, which no
+/// symmetry operation maps onto itself). Where no shell lies on the cutoff the set is the plain
+/// `|q + B g| <= cutoff`.
 pub fn within(lattice: &Matrix3<f64>, q: [f64; 3], cutoff: f64) -> Vec<[i64; 3]> {
     let Some(inverse) = lattice.try_inverse() else {
         return Vec::new();
@@ -193,18 +205,46 @@ pub fn within(lattice: &Matrix3<f64>, q: [f64; 3], cutoff: f64) -> Vec<[i64; 3]>
     let q = Vector3::from(q);
     let reach: [i64; 3] =
         std::array::from_fn(|a| (cutoff * lattice.column(a).norm() / (2. * PI)).ceil() as i64 + 1);
-    let mut out = vec![];
+    let slack = SHELL_TOLERANCE * cutoff;
+    // A shell reaches past the cutoff by its own spread, a few times the tolerance at most.
+    let limit = cutoff + 4. * slack;
+    let mut candidates: Vec<([i64; 3], f64)> = Vec::new();
     for x in -reach[0]..=reach[0] {
         for y in -reach[1]..=reach[1] {
             for z in -reach[2]..=reach[2] {
-                let v = q + reciprocal * Vector3::new(x as f64, y as f64, z as f64);
-                if v.norm() <= cutoff {
-                    out.push([x, y, z]);
+                let norm = (q + reciprocal * Vector3::new(x as f64, y as f64, z as f64)).norm();
+                if norm <= limit {
+                    candidates.push(([x, y, z], norm));
                 }
             }
         }
     }
-    out
+    if candidates.iter().all(|c| c.1 <= cutoff) {
+        return candidates.into_iter().map(|c| c.0).collect();
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| candidates[a].1.total_cmp(&candidates[b].1));
+    let mut kept = vec![false; candidates.len()];
+    let mut shell: Vec<usize> = Vec::new();
+    let mut last = f64::NEG_INFINITY;
+    for &i in order.iter().chain(std::iter::once(&usize::MAX)) {
+        let norm = candidates.get(i).map_or(f64::INFINITY, |c| c.1);
+        if norm - last > slack && !shell.is_empty() {
+            if candidates[shell[0]].1 <= cutoff {
+                shell.iter().for_each(|&s| kept[s] = true);
+            }
+            shell.clear();
+        }
+        if i != usize::MAX {
+            shell.push(i);
+            last = norm;
+        }
+    }
+    candidates
+        .into_iter()
+        .zip(kept)
+        .filter_map(|(c, keep)| keep.then_some(c.0))
+        .collect()
 }
 
 /// The polarizability of the Gamma-point Kohn-Sham states of `crystal` alone, on the vectors

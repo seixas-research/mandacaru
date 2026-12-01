@@ -161,8 +161,8 @@ impl BipartiteGraph {
         {
             // Only a crystal's characters annotate the graph: the trained models and the stored
             // graphs were built with these columns at zero for a molecule (the molecular pruning
-            // of SY-3.5 sets `point_symmetry` too). A molecule's annotation waits for the
-            // retraining of SY-3.11.
+            // sets `point_symmetry` too). A molecule's annotation waits for the models to be
+            // retrained with it.
             graph = graph.with_point_symmetry(point_symmetry);
         }
         Ok(graph)

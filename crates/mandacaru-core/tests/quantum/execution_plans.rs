@@ -2,7 +2,8 @@
 //! tallies, each against a count made by hand.
 use mandacaru_quantum::{
     measurement::device_force_cost, measurement::equal_chunks, measurement::gate_tally,
-    measurement::pack_jobs, measurement::reversed_wire,
+    measurement::pack_jobs, measurement::reversed_wire, measurement::submission_key,
+    measurement::SubmittedCircuit,
 };
 
 fn names(list: &[&str]) -> Vec<String> {
@@ -30,6 +31,50 @@ fn requests_pack_into_jobs_in_order_and_an_oversized_one_fills_a_job_alone() {
     assert_eq!(pack_jobs(&[5, 5, 5], None), vec![(vec![0, 1, 2], 15)]);
     assert_eq!(pack_jobs(&[5, 5], Some(0)), vec![(vec![0, 1], 10)]);
     assert!(pack_jobs(&[], Some(4)).is_empty());
+}
+
+#[test]
+fn a_submission_key_ignores_the_order_it_is_listed_in_and_changes_with_anything_measured() {
+    let generator = vec![("XY".to_string(), 0.0, 1.0), ("YX".to_string(), 0.0, -1.0)];
+    let reversed: Vec<_> = generator.iter().cloned().rev().collect();
+    let strings = names(&["ZI", "IZ"]);
+    let settings = names(&["device", "1000"]);
+    let key = |occupied: &[usize], angles: &[f64], generators: &[Vec<(String, f64, f64)>]| {
+        let circuit = SubmittedCircuit {
+            n_qubits: 2,
+            occupied,
+            angles,
+            generators,
+        };
+        submission_key(&circuit, &strings, Some(4), &settings)
+    };
+    let listed = std::slice::from_ref(&generator);
+    let base = key(&[0, 1], &[0.25], listed);
+    assert_eq!(base.len(), 64);
+    // The same submission: occupied qubits and terms in another order, an angle's sign of zero, and
+    // an angle that differs below the twelfth place.
+    assert_eq!(base, key(&[1, 0], &[0.25 + 1e-14], &[reversed]));
+    assert_eq!(key(&[0], &[0.0], &[]), key(&[0], &[-0.0], &[]));
+    // Another one: the reference, an angle, a coefficient, the strings, the limit, the settings.
+    assert_ne!(base, key(&[0], &[0.25], listed));
+    assert_ne!(base, key(&[0, 1], &[0.26], listed));
+    let scaled = vec![("XY".to_string(), 0.0, 2.0), ("YX".to_string(), 0.0, -1.0)];
+    assert_ne!(base, key(&[0, 1], &[0.25], &[scaled]));
+    let circuit = SubmittedCircuit {
+        n_qubits: 2,
+        occupied: &[0, 1],
+        angles: &[0.25],
+        generators: listed,
+    };
+    assert_ne!(base, submission_key(&circuit, &strings, Some(5), &settings));
+    assert_ne!(
+        base,
+        submission_key(&circuit, &strings[..1], Some(4), &settings)
+    );
+    assert_ne!(
+        base,
+        submission_key(&circuit, &strings, Some(4), &settings[..1])
+    );
 }
 
 #[test]

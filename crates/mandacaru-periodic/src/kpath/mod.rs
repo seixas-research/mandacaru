@@ -22,7 +22,22 @@ pub use interpolate::{interpolate, Interpolated};
 use mandacaru_math::Result;
 use nalgebra::{DMatrix, Matrix3};
 pub use select::{select, PathPoints};
-pub use zone::{irreducible_zone, Zone, AUDIT_TOLERANCE};
+pub use zone::{detect_used, irreducible_zone, SpinFlipRequest, Zone, AUDIT_TOLERANCE};
+
+/// Refuses a `size` mesh with more than one point along a lattice vector the cell is not periodic
+/// along (`pbc`): the mesh samples the periodic axes only.
+pub fn require_periodic_axes(pbc: [bool; 3], size: [usize; 3]) -> Result<()> {
+    for (axis, name) in ["a", "b", "c"].into_iter().enumerate() {
+        if !pbc[axis] && size[axis] != 1 {
+            return Err(invalid(format!(
+                "kpts has {} points along lattice vector {name}, which is not periodic: use 1 \
+                 there",
+                size[axis]
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// A vertex of a band path: its label (empty for an unnamed point) and its fractional
 /// coordinates in the reciprocal basis of the cell.

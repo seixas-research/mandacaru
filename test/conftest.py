@@ -17,7 +17,8 @@ complete table is written to ``test/.resource_report.txt``.
 Budget a default run must stay within (the report flags any breach; shrink the
 grid or the cell of the offending test rather than the limits):
 
-* every single test  < :data:`TEST_LIMIT_S` (30 s),
+* every single test  < :data:`TEST_LIMIT_S` (30 s), or < :data:`HSE06_TEST_LIMIT_S`
+  (90 s) for a test involving the HSE06 functional (``hse06`` in its node id),
 * the whole session  < :data:`SESSION_LIMIT_S` (3 minutes),
 * peak RSS           < :data:`RSS_LIMIT_GB` (4 GB).
 
@@ -55,6 +56,8 @@ os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 _now = time.perf_counter
 
 TEST_LIMIT_S = 30.0
+#: The per-test budget of a test involving the HSE06 functional (owner order, 2026-12-01).
+HSE06_TEST_LIMIT_S = 90.0
 SESSION_LIMIT_S = 180.0
 RSS_LIMIT_GB = 4.0
 #: The 10-minute rule: a hard ceiling for every test, slow tier included.
@@ -67,6 +70,11 @@ TERMINAL_ROWS = 25
 
 REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            ".resource_report.txt")
+
+
+def limit_for(nodeid: str) -> float:
+    """The per-test budget of ``nodeid``: :data:`HSE06_TEST_LIMIT_S` when it involves HSE06."""
+    return HSE06_TEST_LIMIT_S if "hse06" in nodeid.lower() else TEST_LIMIT_S
 
 
 def peak_rss_bytes() -> int:
@@ -111,7 +119,7 @@ class ResourceLog:
                  "-" * (width + 30)]
         for nodeid, seconds, rss in shown:
             flag = ("  OVER 10 MIN" if seconds >= HARD_LIMIT_S else
-                    "  OVER LIMIT" if seconds > TEST_LIMIT_S else "")
+                    "  OVER LIMIT" if seconds > limit_for(nodeid) else "")
             name = nodeid if len(nodeid) <= width else "..." + nodeid[-(width - 3):]
             lines.append(f"{name:<{width}} {seconds:>10.2f} "
                          f"{rss / 1e6:>15.1f}{flag}")
@@ -119,7 +127,7 @@ class ResourceLog:
         peak_gb = self.peak_rss / 1e9
         slowest = max((s for _n, s, _r in self.records), default=0.0)
         lines.append(f"tests: {len(self.records)}   slowest test: {slowest:.2f} s "
-                     f"(limit {TEST_LIMIT_S:.0f} s)")
+                     f"(limit {TEST_LIMIT_S:.0f} s, {HSE06_TEST_LIMIT_S:.0f} s with HSE06)")
         lines.append(f"session wall time: {total:.2f} s (limit "
                      f"{SESSION_LIMIT_S:.0f} s)")
         lines.append(f"peak RSS: {peak_gb:.3f} GB (limit {RSS_LIMIT_GB:.0f} GB)")
@@ -127,7 +135,7 @@ class ResourceLog:
         if slowest >= HARD_LIMIT_S:
             breaches.append(f"a test reached the {HARD_LIMIT_S:.0f} s rule "
                             "(the session fails)")
-        elif slowest > TEST_LIMIT_S:
+        elif any(s > limit_for(n) for n, s, _r in self.records):
             breaches.append("a test exceeded the per-test limit")
         if total > SESSION_LIMIT_S:
             breaches.append("the session exceeded its limit")

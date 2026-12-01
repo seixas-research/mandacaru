@@ -75,6 +75,12 @@ class TestProviderRegistry:
         with pytest.raises(ValueError, match="unknown backend_provider"):
             Mandacaru(method="adapt-vqe", backend_provider="rigetti")
 
+    def test_shots_of_a_circuit_run_must_be_a_nonnegative_integer(self):
+        """The engine refuses a negative or fractional ``shots`` when circuits run, by name."""
+        for shots in (-1, 2.5):
+            with pytest.raises(ValueError, match="shots must be a nonnegative integer"):
+                Mandacaru(method="adapt-vqe", backend_provider="qiskit", shots=shots)
+
     def test_execute_circuits_defaults_per_provider(self):
         assert Mandacaru(method="adapt-vqe", backend_provider="qiskit")._execute_circuits is False
         assert Mandacaru(method="adapt-vqe", backend_provider="braket")._execute_circuits is True

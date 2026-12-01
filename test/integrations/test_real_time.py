@@ -6,6 +6,8 @@ dielectric function of a crystal, its refusals and its ``[DIELECTRIC FUNCTION]``
 
 H2 on a PAW-LCAO DZP basis, and an H2 chain (SZ, Gamma). Needs ``MANDACARU_PAW_PATH``."""
 
+import re
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -158,6 +160,9 @@ def test_a_crystal_propagates_in_the_velocity_gauge(tmp_path):
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["real_time"]
     assert block["kernel"] == "adiabatic" and block["gauge"] == "velocity"
     assert "diamagnetic_sum" in block and "mesh" in block
+    # the run log says what the run used of the symmetry: the view's own text, one owner
+    assert block["symmetry"] == rt.symmetry
+    assert re.fullmatch(r"operations: \d+, k-points propagated: 1 of 1|whole mesh \(.+\)", rt.symmetry)
     with pytest.raises(ValueError, match="dielectric_function"):
         rt.strength_function(np.linspace(2.0, 30.0, 8))
     with pytest.raises(ValueError, match="dielectric_function"):
@@ -226,6 +231,13 @@ def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):
     assert np.isclose(along.epsilon[0], along.tensor[0, 0, 0])
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["dielectric_function"]
     assert block["kernel"] == "independent" and "static_dielectric_diagonal" in block
+    assert view.kpoints_diagonalized == 1
+    assert re.fullmatch(r"operations: \d+, k-points diagonalized: 1 of 1", block["symmetry"]), block["symmetry"]
+    bse = atoms.calc.get_dielectric_function([5.0], kernel="bse", damping=1.0)
+    assert bse.kpoints_diagonalized == bse.kpoints
+    assert parse_output(str(tmp_path / "run.log"))["steps"][-1]["dielectric_function"][
+        "symmetry"
+    ].startswith("whole mesh (the Bethe-Salpeter")
     model = atoms.calc.get_dielectric_function([5.0], kernel="long-range", damping=1.0)
     assert model.kernel == "long-range" and model.alpha > 0 and view.alpha is None
     with pytest.raises(ValueError, match="long-range"):

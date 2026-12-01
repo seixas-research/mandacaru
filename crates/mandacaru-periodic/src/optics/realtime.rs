@@ -11,11 +11,61 @@
 //! `-1`; `D_o` carries the band degeneracy), `-(1 / Omega) dE / dA` at fixed `D` (with a
 //! meta-GGA's partial core, plus the exchange-correlation current below).
 //!
-//! **The mesh is rebuilt whole.** A uniform `A` breaks time reversal and every operation that
-//! moves `e`; the SCF's symmetrization would project the response out without an error
-//! (section 13.5.4). The propagation therefore builds its own setup with `symmetry = false` on
-//! the whole mesh (closed under `-k`, uniform weights) from the SCF's recipe, and starts each
-//! k-point from the converged potential of the SCF; no SCF code runs with a symmetrizer.
+//! **The mesh is rebuilt, never the SCF's.** A uniform `A` breaks time reversal and every
+//! operation that moves `e`; the SCF's symmetrization would project the response out without an
+//! error (section 13.5.4). The propagation therefore builds its own setup from the SCF's recipe
+//! and starts each k-point from the converged potential of the SCF; no SCF code runs with a
+//! symmetrizer. The whole mesh is closed under `-k` (checked) and has uniform weights.
+//!
+//! **The little group of the field** reduces that mesh when the SCF itself used symmetry
+//! (`Request::reduce`, on by default). The kicked Hamiltonian `H(k; A)` with `A` along `e` is
+//! invariant under every unitary space-group operation with `R e = e`, which maps `k` to `R k` and
+//! carries the evolved density matrix with it, so the propagation keeps one k-point per star of
+//! that group (a cubic cell with `e = z`: the 8 operations of C4v). Time reversal is no symmetry
+//! of a kick: it turns the evolution backward, so `T g` is dropped whatever `R e` is, and the
+//! mesh is not halved by `k -> -k`. The setup of the run
+//! ([`create_setup_in_field`](super::super::setup::parse::create_setup_in_field)) keeps only
+//! those operations, so the density, the multipoles and the potentials are symmetrized
+//! with them ([`sym_spin_fields`]) exactly as the SCF does, and the vector sums over k (the
+//! paramagnetic momentum, whose part along `e` is the stars' sum itself) are completed by
+//! `(1/|G|) sum R v` ([`sym_vector`]). The observable along `e` is the whole-mesh one up to
+//! round-off. The band sum of the diamagnetic balance is still taken on the whole mesh (one
+//! pass of the SCF's potential at every k). A run stays on the whole mesh, and says why
+//! ([`CrystalRealTime::whole_because`]), when the SCF used no symmetry (it may hold a broken
+//! symmetry the group would project out; `symmetry="time_reversal"` is one of these, and the
+//! reason says so) or `Request::mesh` is not the SCF's mesh (the group of
+//! another mesh may hold operations the SCF's own mesh dropped), for a spinor crystal with DFT+U
+//! or a meta-GGA and for `formulation="moved"` with DFT+U (their shell occupations and kinetic
+//! current have no symmetrizer there). `direction="all"` prepares each axis on its own mesh.
+//!
+//! **A spinor crystal** is reduced by the same unitary operations. Its charge is a scalar and
+//! its magnetization (a magnetic crystal's, four Pauli channels) an axial vector that an
+//! operation maps by `det(R) R`; both are completed where the spinor density is built
+//! (`spinor::density` through `sym_field` and `sym_pauli_fields`), the potentials
+//! likewise, and the spin-orbit term is the same at every k. The SU(2) lift of an operation
+//! acts on the states, which no sum of the propagation reads: it reads the grid fields and the
+//! current. The anti-unitary operations of a magnetic group are dropped like time reversal, so
+//! the group of the field is the unitary part of the SCF's magnetic group with `R e = e`; the
+//! setup takes the SCF's moment directions for it.
+//!
+//! **`formulation="moved"`** propagates the bands field-free on the mesh shifted by the field,
+//! `k + A e`. An operation with `R e = e` maps `k + A e` to `R k + A e`, so the shifted mesh has
+//! the stars of the unshifted one: the run lists the same representatives, with the same weights
+//! and operations, shifted ([`create_setup_in_field`](super::super::setup::parse::create_setup_in_field)
+//! takes the shift), and the static current of the moved basis, the one vector it sums over k,
+//! is completed by the group average like the momentum.
+//!
+//! **DFT+U and a meta-GGA** are reduced the same way, with what each adds to the k sums
+//! completed by the same operations and no time reversal. The shell occupations of every build
+//! are the complex Hermitian sum over the stars (their imaginary part is what a current-carrying
+//! shell responds with), completed by `n^a <- (1/|G|) sum_g T_g n^{g(a)} T_g^dagger`
+//! ([`Averager::in_field`]), so the +U operator and its energy are those of the whole mesh. The
+//! current density `j` of a meta-GGA, which `tau~`, the `|j|^2` term of the potential, `F^j` and
+//! the exchange-correlation current read point by point, is a polar vector field that the star
+//! sum leaves incomplete: it is completed by `(1/|G|) sum_g R_g^T j(g r)`
+//! ([`sym_polar_fields`]) before they read it, as `tau` is by [`sym_spin_fields`]. The static
+//! response `N_dia e` measured at a fixed field builds its Fock matrices through the same
+//! routes, so it is the whole mesh's.
 //!
 //! **The diamagnetic balance** (owner decision Q21a). In a finite basis the static paramagnetic
 //! response `N_dia` (the band sum of [`super::momentum::transitions`]) does not cancel the
@@ -57,12 +107,17 @@
 use super::{
     super::{
         bloch_mesh::{MeshIndex, Sampler},
-        fields::bloch_gradients,
+        fields::{bloch_gradients, sym_polar_fields},
+        hubbard_symmetry::Averager,
         invalid,
-        setup::{parse::create_setup, pulay::Mesh, PeriodicSetup},
+        setup::{
+            parse::{create_setup, create_setup_in_field},
+            pulay::Mesh,
+            PeriodicSetup,
+        },
         solver::{
             density, diagonalize_with_exchange, energy, exchange_correlation, local_potential,
-            local_potential_with, sym_field,
+            local_potential_with, star_average, sym_spin_fields, sym_vector,
         },
         spinor::lowdin_block,
         wannier::sampling::Frame,
@@ -181,6 +236,12 @@ pub struct Request {
     /// direction measured it); `None` reads the band sum, or measures it by self-consistency at a
     /// static field for a kernel with an `Im D` channel.
     pub statics: Option<[f64; 3]>,
+    /// Reduce the mesh to the stars of the field's little group (module documentation) when the
+    /// run allows it; `false` propagates the whole mesh. No calculator option sets it: it is the
+    /// whole-mesh oracle the tests hold the reduced run to, from the same SCF state (the traces
+    /// agree to round-off, which a second, symmetry-free SCF would only match to its own
+    /// tolerance).
+    pub reduce: bool,
 }
 impl Request {
     /// The molecular defaults (Q18b): ETRS, 1e-6 at the default kick, 8 iterations, a drift of
@@ -200,6 +261,7 @@ impl Request {
             max_energy_drift: Some(0.05),
             mesh: None,
             statics: None,
+            reduce: true,
         }
     }
     /// [`Request::new`] from user units (`atomic`: already atomic): `strength` in 1/Angstrom,
@@ -295,10 +357,15 @@ pub struct CrystalRealTime {
     pub band_sum: f64,
     /// The largest anti-Hermitian residual of `P` before Hermitization.
     pub momentum_residual: f64,
-    /// The cell volume (Bohr^3), the propagation mesh and its k count.
+    /// The cell volume (Bohr^3), the propagation mesh and the k-points it was propagated on.
     pub volume: f64,
     pub mesh: [usize; 3],
     pub kpoints: usize,
+    /// The whole mesh's k count, the operations of the field's little group the run symmetrizes
+    /// with (1 on a whole mesh), and, for a whole mesh, why the run is not reduced.
+    pub kpoints_whole: usize,
+    pub operations: usize,
+    pub whole_because: Option<&'static str>,
     /// The largest change of the `t = 0` density over the SCF's (R15), per grid point.
     pub initial_density_change: f64,
     pub formulation: Formulation,
@@ -414,11 +481,73 @@ pub fn scf_mesh(setup: &PeriodicSetup) -> Result<[usize; 3]> {
     Ok(size)
 }
 
-/// The whole-mesh setup and crystal of the propagation (module documentation).
-fn whole_mesh(
+/// Why a run of `request` on the SCF `sampler` holds stays on the whole mesh, or `None` when the
+/// little group of the field may reduce it (module documentation). The one eligibility rule: a
+/// run is reduced only where every sum over k that the reduction replaces by a sum over stars is
+/// either a scalar field of the grid (symmetrized there with the same operations), a magnetization
+/// (a spinor crystal's axial vector, `sym_pauli_fields`), a polar vector field
+/// ([`sym_polar_fields`]), the shell occupations of DFT+U ([`Averager::in_field`]) or a vector
+/// (symmetrized by [`sym_vector`]).
+pub fn whole_because(sampler: &Sampler<'_>, request: &Request) -> Option<&'static str> {
+    let crystal = sampler.crystal;
+    if !request.reduce {
+        return Some("the reduction was switched off");
+    }
+    let recipe = sampler.setup.recipe.as_ref();
+    if !recipe.is_some_and(|r| r.symmetry) {
+        // `symmetry="time_reversal"` keeps no operation either: it pairs `k` with `-k`, which a
+        // kick turns backward, so the run lists the whole mesh.
+        return Some(if recipe.is_some_and(|r| r.collinear.time_reversal) {
+            "the SCF used no symmetry, only time reversal pairing k with -k, which a kick breaks"
+        } else {
+            "the SCF used no symmetry"
+        });
+    }
+    // The SCF kept the operations its own mesh carries; the little group of another mesh may
+    // hold operations the SCF's state does not have, and symmetrizing with them would project it.
+    if request
+        .mesh
+        .is_some_and(|size| scf_mesh(sampler.setup).ok() != Some(size))
+    {
+        return Some("the propagation mesh is not the SCF's, whose operations kept its own mesh");
+    }
+    // A spinor crystal's charge (a scalar) and magnetization (an axial vector) are completed by
+    // the unitary operations through the spinor density's own symmetrizers, and its current by
+    // `sym_vector`; what a spinor crystal adds beyond them has no symmetrizer on the spinor.
+    let hubbard = crystal.hubbard.as_ref().is_some_and(|h| h.is_active());
+    if crystal.spinor && hubbard {
+        return Some("the shell occupations of a spinor crystal's DFT+U are not symmetrized");
+    }
+    if crystal.spinor
+        && mandacaru_models::functional(&crystal.functional).is_ok_and(|f| f.requires_tau)
+    {
+        return Some("the kinetic current of a spinor crystal's meta-GGA is not symmetrized");
+    }
+    // The moved basis lists the stars' points shifted by the field, which the shell occupations
+    // of DFT+U are not completed on.
+    if request.formulation == Formulation::Moved && hubbard {
+        return Some("the shell occupations of DFT+U are not symmetrized on the moved mesh");
+    }
+    None
+}
+
+/// The field a mesh is reduced for: its unit direction, and the fractional shift of the listed
+/// points (zero in F1, the field's wave vector `A e` in F2: `R (k + A e) = R k + A e`, so the
+/// shifted mesh has the stars of the unshifted one).
+#[derive(Clone, Copy)]
+struct LittleGroup {
+    axis: [f64; 3],
+    shift: [f64; 3],
+}
+
+/// The setup and crystal of the propagation (module documentation): the whole mesh without
+/// symmetry, or, with `group` the field, the mesh reduced to the stars of the field's little
+/// group and symmetrized by it.
+fn propagation_mesh(
     ctx: &mandacaru_math::Context,
     setup: &PeriodicSetup,
     size: [usize; 3],
+    group: Option<LittleGroup>,
 ) -> Result<(PeriodicSetup, Crystal)> {
     let mut recipe = setup
         .recipe
@@ -426,11 +555,31 @@ fn whole_mesh(
         .ok_or_else(|| Error::Unsupported("a crystal without a setup recipe".into()))?;
     let mesh = MeshIndex::new(size, [0.; 3])?;
     check_inversion_closed(&mesh)?;
-    recipe.mesh = None;
-    recipe.symmetry = false;
-    recipe.kpoints_frac = (0..mesh.points()).map(|i| mesh.point(i)).collect();
-    recipe.weights = vec![1. / mesh.points() as f64; mesh.points()];
-    let whole = create_setup(ctx, recipe, setup.datasets.clone())?;
+    // The propagation lists the whole mesh itself (or the field's little group's), so the
+    // request to pair `k` with `-k` of a magnet without symmetry has nothing to pair here.
+    recipe.collinear.time_reversal = false;
+    let whole = match group {
+        Some(LittleGroup { axis, shift }) => {
+            recipe.mesh = Some((size, true));
+            recipe.kpoints_frac = vec![];
+            recipe.weights = vec![];
+            create_setup_in_field(
+                ctx,
+                recipe,
+                setup.datasets.clone(),
+                setup.directions.clone(),
+                axis,
+                shift,
+            )?
+        }
+        None => {
+            recipe.mesh = None;
+            recipe.symmetry = false;
+            recipe.kpoints_frac = (0..mesh.points()).map(|i| mesh.point(i)).collect();
+            recipe.weights = vec![1. / mesh.points() as f64; mesh.points()];
+            create_setup(ctx, recipe, setup.datasets.clone())?
+        }
+    };
     let crystal = whole.build(ctx)?;
     Ok((whole, crystal))
 }
@@ -448,6 +597,7 @@ fn whole_mesh_at(
         .ok_or_else(|| Error::Unsupported("a crystal without a setup recipe".into()))?;
     recipe.mesh = None;
     recipe.symmetry = false;
+    recipe.collinear.time_reversal = false;
     recipe.weights = vec![1. / points.len() as f64; points.len()];
     recipe.kpoints_frac = points;
     let whole = create_setup(ctx, recipe, setup.datasets.clone())?;
@@ -513,12 +663,18 @@ struct CrystalMap<'a> {
     meta: bool,
     fft: Fft3,
     workspaces: Vec<Option<mandacaru_math::projection::ComplexProjectorWorkspace>>,
+    /// What completes the shell occupations of DFT+U on a mesh reduced to the stars of the
+    /// field's little group (`None`: a whole mesh, or no +U).
+    hubbard_field: Option<Averager>,
     /// A meta-GGA's orbital samples and Bloch gradients, shared by `j` and `F^j`.
     gradients: Gradients,
     /// `dE_xc / dA` at fixed `D` of the last [`CrystalMap::bare`] build (a meta-GGA with a partial
     /// core; zero otherwise). The propagator's last build of a step is at the state it returns, so
     /// the run's current reads it there.
     xc_current: [f64; 3],
+    /// The matrix [`sym_vector`] applies to a vector summed over the stars (`None`: a whole
+    /// mesh), taken once at construction so the sums that cannot fail never refuse.
+    star_average: Option<nalgebra::Matrix3<f64>>,
 }
 
 impl<'a> CrystalMap<'a> {
@@ -533,6 +689,10 @@ impl<'a> CrystalMap<'a> {
         let tasks = product(&[crystal.spins, crystal.points.len()])?;
         let lanes = super::super::solver::kpoint_lanes(crystal, tasks)?;
         let meta = mandacaru_models::functional(&crystal.functional)?.requires_tau;
+        let hubbard_field = match crystal.hubbard.as_ref().filter(|h| h.is_active()) {
+            Some(spec) => Averager::in_field(spec, crystal)?,
+            None => None,
+        };
         Ok(Self {
             crystal,
             request,
@@ -546,8 +706,10 @@ impl<'a> CrystalMap<'a> {
             workspaces: (0..lanes)
                 .map(|_| mandacaru_math::projection::ComplexProjectorWorkspace::new(ctx, m, n).ok())
                 .collect(),
+            hubbard_field,
             gradients: Gradients::new(crystal, meta)?,
             xc_current: [0.; 3],
+            star_average: star_average(crystal)?,
         })
     }
 
@@ -612,12 +774,16 @@ impl<'a> CrystalMap<'a> {
         };
         let (v, w) = (potential.local.as_slice(), potential.moments.as_slice());
         let kinetic = potential.kinetic.as_ref().map(|t| t.as_slice());
-        // DFT+U on the unsymmetrized complex Hermitian shell occupations of the full propagation
-        // mesh (their Im part is what a current-carrying shell responds with), including moved
-        // meshes at k + A that break k -> -k.
+        // DFT+U on the complex Hermitian shell occupations of the propagation mesh (their Im part
+        // is what a current-carrying shell responds with), with no time reversal: summed over
+        // the whole mesh, including the moved meshes at k + A that break k -> -k, or completed
+        // by the unitary operations of the field's little group on a reduced one.
         let hubbard = match c.hubbard.as_ref().filter(|h| h.is_active()) {
             Some(spec) => {
-                let n = spec.raw_occupations(c, &matrices)?;
+                let mut n = spec.raw_occupations(c, &matrices)?;
+                if let Some(averager) = &self.hubbard_field {
+                    averager.apply(spec, &mut n);
+                }
                 Some((spec.operators_per_k(c, &n)?, spec.energy(c, &n)?))
             }
             None => None,
@@ -711,7 +877,9 @@ impl<'a> CrystalMap<'a> {
         Ok((focks, terms.total()))
     }
 
-    /// `sum_{s,k} w_k tr[D_o P_o]` along the three axes (the paramagnetic momentum).
+    /// `sum_{s,k} w_k tr[D_o P_o]` along the three axes (the paramagnetic momentum), over the
+    /// whole mesh: on stars of the field's little group, brought back by [`sym_vector`] (the
+    /// part along the field, the only one the energy reads, is the stars' sum itself).
     fn momentum(&self, densities: &[Matrix]) -> [f64; 3] {
         let nk = self.crystal.points.len();
         let mut out = [0.; 3];
@@ -722,7 +890,10 @@ impl<'a> CrystalMap<'a> {
                 *value += weight * (d * &self.momenta[idx][axis]).trace().re;
             }
         }
-        out
+        match &self.star_average {
+            Some(average) => (average * nalgebra::Vector3::from(out)).into(),
+            None => out,
+        }
     }
 
     /// `H_o(k; A)` of every channel and the energy with the field's one-body terms, in the
@@ -798,6 +969,10 @@ pub struct Prepared {
     /// orthonormalized (the basis's incompleteness at first order in `A`). F1: zero.
     pub offset: [f64; 3],
     pub transfer_defect: f64,
+    /// The whole mesh's k count and, for a whole mesh, why the start is not reduced
+    /// ([`whole_because`]).
+    pub kpoints_whole: usize,
+    pub whole_because: Option<&'static str>,
 }
 
 /// [`Prepared`] for `request` (its mesh, direction and functional checks).
@@ -852,7 +1027,8 @@ pub fn prepare(sampler: &Sampler<'_>, request: &Request) -> Result<Prepared> {
     })
 }
 
-/// F2 from the F1 start `fixed` (its mesh, its ground energy): the whole mesh moved by `A`, the
+/// F2 from the F1 start `fixed` (its mesh, its ground energy): the mesh moved by `A` (the stars of
+/// the field's little group when the start listed them, the whole mesh otherwise), the
 /// occupied bands transferred by `exp(i A . r)` (`<psi_n(k + A)| exp(i A . r) |psi_v(k)>` from the
 /// periodic-part overlaps of `Sampler::overlap`) and orthonormalized, the momentum at `k + A`.
 fn prepare_moved(
@@ -869,13 +1045,37 @@ fn prepare_moved(
         .try_inverse()
         .ok_or_else(|| invalid("singular reciprocal lattice"))?
         * nalgebra::Vector3::from(a);
-    let points: Vec<[f64; 3]> = fixed
-        .crystal
-        .points
-        .iter()
-        .map(|p| std::array::from_fn(|i| p.fractional[i] + shift[i]))
-        .collect();
-    let (setup, c) = whole_mesh_at(ctx, sampler.setup, points)?;
+    let (setup, c) = if fixed.whole_because.is_none() {
+        // The start listed the stars of the field's little group; the same stars, shifted by the
+        // field, are the moved basis's mesh, with the same operations and weights.
+        let group = LittleGroup {
+            axis: fixed.direction,
+            shift: [shift[0], shift[1], shift[2]],
+        };
+        let (setup, c) = propagation_mesh(ctx, sampler.setup, fixed.mesh, Some(group))?;
+        let at = |m: &KPoint, f: &KPoint| {
+            (m.weight - f.weight).abs() < 1e-12
+                && (0..3).all(|i| (m.fractional[i] - f.fractional[i] - shift[i]).abs() < 1e-9)
+        };
+        let mut pairs = c.points.iter().zip(&fixed.crystal.points);
+        let follows = c.points.len() == fixed.crystal.points.len() && pairs.all(|(m, f)| at(m, f));
+        if !follows {
+            return Err(Error::Kernel(
+                "the moved mesh does not list the stars of the propagation mesh, shifted by the \
+                 field"
+                    .into(),
+            ));
+        }
+        (setup, c)
+    } else {
+        let points: Vec<[f64; 3]> = fixed
+            .crystal
+            .points
+            .iter()
+            .map(|p| std::array::from_fn(|i| p.fractional[i] + shift[i]))
+            .collect();
+        whole_mesh_at(ctx, sampler.setup, points)?
+    };
     let (k_crystal, nk) = (&fixed.crystal, fixed.crystal.points.len());
     let degeneracy = c.degeneracy();
     let bands: Vec<usize> = (0..c.bands()).collect();
@@ -958,6 +1158,8 @@ fn prepare_moved(
             }
         }
     }
+    // The stars' sum of this vector is the whole mesh's only along the field.
+    let offset = sym_vector(&c, offset)?;
     let (ground, width) = {
         let mut map = CrystalMap::new(&c, &momenta, request, fixed.direction)?;
         let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
@@ -985,6 +1187,8 @@ fn prepare_moved(
         formulation: Formulation::Moved,
         offset,
         transfer_defect,
+        kpoints_whole: fixed.kpoints_whole,
+        whole_because: fixed.whole_because,
     })
 }
 
@@ -997,7 +1201,16 @@ fn prepare_on(
 ) -> Result<Prepared> {
     let (scf, state) = (sampler.crystal, sampler.state);
     let ctx = &scf.context;
-    let (setup, c) = whole_mesh(ctx, sampler.setup, size)?;
+    let whole_because = whole_because(sampler, request);
+    let (setup, c) = propagation_mesh(
+        ctx,
+        sampler.setup,
+        size,
+        whole_because.is_none().then_some(LittleGroup {
+            axis: direction,
+            shift: [0.; 3],
+        }),
+    )?;
     let nk = c.points.len();
     let n = c.grid.index.points();
     let bands = c.bands();
@@ -1161,6 +1374,8 @@ fn prepare_on(
         formulation: Formulation::Fixed,
         offset: [0.; 3],
         transfer_defect: 0.,
+        kpoints_whole: size.iter().product(),
+        whole_because,
     })
 }
 
@@ -1175,15 +1390,16 @@ pub fn propagate(sampler: &Sampler<'_>, request: &Request) -> Result<CrystalReal
 
 /// The three runs of `request` with the field along x, y and z (`direction="all"`): column `b`
 /// of the tensor is the run along axis `b`, `corrected_current[t][a]` of it the element `ab`.
-/// F1 shares one start (its state does not depend on the direction); F2 moves the mesh by each
-/// field.
+/// On the whole mesh F1 shares one start (its state does not depend on the direction); F2 moves
+/// the mesh by each field, and a run reduced to the little group of its field has a mesh of its
+/// own for each axis.
 pub fn propagate_axes(sampler: &Sampler<'_>, request: &Request) -> Result<Vec<CrystalRealTime>> {
     let along = |axis: usize| {
         let mut one = request.clone();
         one.direction = std::array::from_fn(|i| if i == axis { 1. } else { 0. });
         one
     };
-    if request.formulation == Formulation::Moved {
+    if request.formulation == Formulation::Moved || whole_because(sampler, request).is_none() {
         return (0..3)
             .map(|axis| propagate(sampler, &along(axis)))
             .collect();

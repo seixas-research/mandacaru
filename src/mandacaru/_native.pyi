@@ -1,4 +1,4 @@
-from typing import Any, Callable, NotRequired, Sequence, TypedDict
+from typing import Any, Callable, Mapping, NotRequired, Sequence, TypedDict
 import os
 import numpy as np
 from numpy.typing import NDArray
@@ -29,6 +29,9 @@ class Session:
     def __init__(self, options: dict[str, Any], defaults: dict[str, Any]) -> None: ...
     @property
     def method(self) -> str: ...
+    @property
+    def symmetry_verification(self) -> bool:
+        """Whether the run post-selects measured bit strings on the Z2 symmetries (``symmetry_verification=True``, validated by ``execution``)."""
     @property
     def capability(self) -> dict[str, Any]: ...
     def execution(self, options: dict[str, Any], normalize: Callable[[object], str]) -> bool: ...
@@ -171,8 +174,8 @@ class Context:
     def write_parquet(self, path: str, columns: dict[str, NDArray[np.float64] | list[str]], metadata: dict[str, str], compression: str = "zstd") -> None: ...
     def qwc_groups(self, labels: Sequence[str], weights: Sequence[float] | None = None) -> list[tuple[str, list[int]]]: ...
     def count_expectations(self, labels: Sequence[str], counts: Sequence[tuple[str, float]]) -> list[float]: ...
-    def count_statistics(self, labels: Sequence[str], counts: Sequence[tuple[str, float]]) -> tuple[list[float], list[float]]:
-        """``(values, standard errors)`` of ``labels`` read off bit-string counts, ``sqrt(max(1 - v^2, 0) / N)`` over ``N`` counted shots (``execution::count_statistics``)."""
+    def count_statistics(self, labels: Sequence[str], counts: Mapping[str, float], circuit: Sequence[str], angles: Sequence[float], basis: str, verifier: Verifier | None = None) -> tuple[list[float], list[float]]:
+        """``(values, standard errors)`` of ``labels`` read off the bit-string ``counts`` of ``basis``, measured after the Pauli rotations ``circuit`` at ``angles``; ``sqrt(max(1 - v^2, 0) / N)`` over the ``N`` counted shots. With a ``verifier`` the counts that violate a symmetry diagonal in that frame are discarded first, and ``N`` is the shots kept; without one the frame is not read (``measurement::count_statistics``, ``verification::Verifier::read``)."""
     def qwc_hamiltonian(self, terms: Sequence[tuple[str, float, float]], drop_identity: bool = True, atol: float = 1e-12) -> tuple[list[tuple[str, list[tuple[str, float, float]]]], float]:
         """``(groups, identity)``: the qubit-wise-commuting groups ``[(basis, [(label, re, im)])]`` of the strings above ``atol`` and the identity coefficient (``execution::qwc_hamiltonian``)."""
     def basis_chunks(self, labels: Sequence[str], max_bases: int | None = None, weights: Sequence[float] | None = None) -> list[list[int]]:
@@ -276,6 +279,8 @@ def shot_noise(terms: Sequence[tuple[str, float, float]], shots: int, atol: floa
     """``sum |c_j| / sqrt(shots)`` over the non-identity strings above ``atol`` (``execution::shot_noise``)."""
 def twirled_instances(shots: int, randomizations: int | None = None, shots_per_randomization: int | None = None) -> tuple[int, int]:
     """``(randomizations, shots per randomization)`` of twirled instances sharing ``shots``; ``None`` is the estimator's automatic choice (``execution::twirled_instances``)."""
+def budget_refusal(key: str, count: int, limit: int) -> str:
+    """The message of a refused ``measurement_budget`` ceiling (``key`` is ``"observables"`` or ``"bases"``), with the option that lifts it (``measurement::budget_refusal``)."""
 def budget_check(used: tuple[int, int], per: tuple[int, int], times: int = 1, job_limit: int | None = None, shot_limit: int | None = None) -> tuple[tuple[int, int], list[tuple[str, int, int]]]:
     """``((jobs, total_shots) after, [(name, total, limit)] exceeded)`` of ``times`` submissions of ``per`` after ``used``; nothing is recorded (``execution::budget_check``)."""
 def pool_gradients_measured(max_growth: int, convergence: dict[str, float | None]) -> bool:
@@ -321,7 +326,7 @@ def bibliography_records() -> str:
 class MolecularExcitations:
     """The solved roots of one linear-response request (``molecular::excitations::Excitations``), atomic units."""
     def data(self) -> dict[str, Any]:
-        """``energies_ha``, ``wavelengths_nm``, ``oscillator_strengths``, ``transition_dipoles_bohr`` ``(n, 3)``, ``velocity_oscillator_strengths``, ``transition_velocities_bohr_inverse`` ``(n, 3)``, ``plus`` and ``minus`` (per spin channel, ``(n, occupied, virtual)``), ``transitions`` (per root, ``(channel, occupied, virtual, weight)``), ``nto_weights``, ``one_center_hartree_ha`` (``None`` off PAW-LCAO Kohn-Sham), ``one_center_xc_ha`` (the one-center exchange-correlation part, at the spherical reference atom; ``None`` off PAW-LCAO Kohn-Sham with LDA or PBE), ``occupied``, ``virtual``, ``orbital_energies_ha`` (per spin channel: one for a closed shell, alpha and beta otherwise), ``spin_squared`` (an array) and ``reference_spin_squared`` (unrestricted references, else ``None``), ``irreps`` (the irrep of each root in an Abelian subgroup of the point group, ``"mixed"`` for a root in more than one; ``None`` when the orbitals have no irreps), ``irrep_blocking`` (one line: the subgroup, the transitions per irrep, whether the solve ran by irrep or why not), ``approximation``, ``spin``, ``kernel``, ``functional``, ``requested``, ``added``, ``degenerate_tolerance_ha``, ``residuals``, ``iterations``, ``applications``. A spinor reference (``spin`` ``"spinor"``) has one channel of spinors: complex ``transition_dipoles_bohr`` and ``transition_velocities_bohr_inverse``, and ``plus`` and ``minus`` one complex ``(n, occupied, virtual)`` array each; its ``one_center_hartree_ha`` and ``one_center_xc_ha`` are ``None``."""
+        """``energies_ha``, ``wavelengths_nm``, ``oscillator_strengths``, ``transition_dipoles_bohr`` ``(n, 3)``, ``velocity_oscillator_strengths``, ``transition_velocities_bohr_inverse`` ``(n, 3)``, ``plus`` and ``minus`` (per spin channel, ``(n, occupied, virtual)``), ``transitions`` (per root, ``(channel, occupied, virtual, weight)``), ``nto_weights``, ``one_center_hartree_ha`` (``None`` off PAW-LCAO Kohn-Sham), ``one_center_xc_ha`` (the one-center exchange-correlation part, at the spherical reference atom; ``None`` off PAW-LCAO Kohn-Sham with LDA or PBE), ``occupied``, ``virtual``, ``orbital_energies_ha`` (per spin channel: one for a closed shell, alpha and beta otherwise), ``spin_squared`` (an array) and ``reference_spin_squared`` (unrestricted references, else ``None``), ``irreps`` (the irrep of each root in an Abelian subgroup of the point group, ``"mixed"`` for a root in more than one; ``None`` when the orbitals have no irreps), ``irrep_blocking`` (one line: the subgroup, the transitions per irrep, whether the operator was applied by irrep, with the measured leakage of the packed operator, or why not), ``approximation``, ``spin``, ``kernel``, ``functional``, ``requested``, ``added``, ``degenerate_tolerance_ha``, ``residuals``, ``iterations``, ``applications``, ``work`` (a dict of counts: ``pair_products``, ``grid_lanes``, ``grid_passes``, ``poisson_solves``, ``xc_evaluations``). A spinor reference (``spin`` ``"spinor"``) has one channel of spinors: complex ``transition_dipoles_bohr`` and ``transition_velocities_bohr_inverse``, and ``plus`` and ``minus`` one complex ``(n, occupied, virtual)`` array each; its ``one_center_hartree_ha`` and ``one_center_xc_ha`` are ``None``."""
     def natural_transition_orbitals(self, root: int, channel: int = 0) -> tuple[list[float], NDArray[np.float64] | NDArray[np.complex128], NDArray[np.float64] | NDArray[np.complex128]]:
         """``(weights, occupied, empty)`` of ``root`` in spin channel ``channel``: columns in the nonorthogonal atomic basis, descending weight. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives complex hole and particle spinors of ``2m`` rows, spin-up block first."""
     def transition_density(self, root: int, channel: int = 0) -> NDArray[np.float64] | NDArray[np.complex128]:
@@ -342,8 +347,6 @@ def length_to_bohr(values: Any, unit: str) -> Any:
     """A length in ``unit`` (float or array) in Bohr."""
 def energy_unit_factor(unit: str) -> float:
     """The Hartree-to-``unit`` factor of an accepted energy spelling (``units::energy_factor``)."""
-def round_values(values: Sequence[float], decimals: int) -> list[float]:
-    """``values`` rounded to ``decimals`` places as numpy does, ties to even (``derived::rounded``)."""
 def paw_norm_error(q: NDArray[np.float64]) -> float:
     """``|q[0, 0]|`` (zero when empty) of a channel's overlap-correction matrix."""
 def electric_field_vector(direction: Sequence[float], strength: float) -> list[float]:
@@ -366,9 +369,9 @@ def bloch_spectral_function(mean_field: MeanField, model: MolecularModel, proble
 def bloch_path_spectral_function(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex128], cell: NDArray[np.float64], pbc: Sequence[bool], *, eta_ha: float, path: str | None = None, path_points: Sequence[tuple[str, Sequence[float]]] | None = None, irreducible: bool = False, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
     """``bloch_spectral_function`` along a band path: one row per mesh point on the path (``kpoints`` are the path's points), plus ``kpath`` (the ``band_path`` dict) and ``audit`` (``None``, or ``representative``, ``image``, ``star_size``, ``residual``, ``symmetric`` of the irreducible reduction). ``cell`` rows are in the length unit of the returned ``kpath`` distances (inverse)."""
 def band_path(context: Context, cell: NDArray[np.float64], pbc: Sequence[bool], size: Sequence[int], *, gamma: bool = False, path: str | None = None, points: Sequence[tuple[str, Sequence[float]]] | None = None) -> dict[str, Any]:
-    """The mesh points of the ``size`` mesh on a band path (named labels or explicit points): ``convention``, ``kpoints`` ``(n, 3)`` fractional, ``mesh_index``, ``distances`` ``(n,)`` (inverse of the cell's unit, ``2 pi`` included), ``labels``, ``label_distances``, ``missing`` and ``complete``."""
-def irreducible_zone(context: Context, geometry: Geometry, size: Sequence[int], *, gamma: bool = False, moments: NDArray[np.float64] | None = None, moment_vectors: NDArray[np.float64] | None = None, spinor: bool = False) -> dict[str, Any]:
-    """The space group of the cell and the reduction of the ``size`` mesh by its rotations that preserve the mesh: ``full``, ``points``, ``weights``, ``mapping``, ``rotations`` ``(n, 3, 3)`` integers, ``space_group_operations``, ``distinct_rotations`` and ``time_reversal``, what time reversal did (added on top of the operations for no or collinear moments, carried by the anti-unitary operations of axial moments)."""
+    """The mesh points of the ``size`` mesh on a band path (named labels or explicit points): ``convention``, ``kpoints`` ``(n, 3)`` fractional, ``mesh_index``, ``distances`` ``(n,)`` (inverse of the cell's unit, ``2 pi`` included), ``labels``, ``label_distances``, ``missing`` and ``complete``. Raises ``ValueError`` for a ``size`` with more than one point along an axis ``pbc`` marks not periodic."""
+def irreducible_zone(context: Context, geometry: Geometry, size: Sequence[int], *, gamma: bool = False, moments: NDArray[np.float64] | None = None, moment_vectors: NDArray[np.float64] | None = None, spinor: bool = False, functional: str = "lda", hubbard_u: str | None = None, crystal: PeriodicProblem | None = None) -> dict[str, Any]:
+    """The space group of the cell and the reduction of the ``size`` mesh by its rotations that preserve the mesh: ``full``, ``points``, ``weights``, ``mapping``, ``rotations`` ``(n, 3, 3)`` integers, ``space_group_operations``, ``distinct_rotations`` and ``time_reversal``, what time reversal did (added on top of the operations for no or collinear moments, carried by the anti-unitary operations of axial moments). A collinear magnet's operations that exchange the two spin channels are in the group when ``functional`` and ``hubbard_u`` (a DFT+U run if given) can average with the exchange and they list fewer points, or as the calculation's ``crystal`` says once it has one. Raises ``ValueError`` for a ``size`` with more than one point along an axis the geometry is not periodic along."""
 def tetrahedron_dos(context: Context, shape: Sequence[int], cell: NDArray[np.float64], kpoints: Sequence[Sequence[float]], eigenvalues: NDArray[np.float64], axis: NDArray[np.float64] | None = None, *, npoints: int = 2001, margin_ev: float = 0.5, projections: NDArray[np.float64] | None = None, spinor: bool = False) -> dict[str, NDArray[np.float64]]:
     """Linear-tetrahedron ``{"axis", "dos", "integrated"}`` (and ``"projected"`` ``(axis, channels)``) on the full Gamma-centered mesh of ``eigenvalues`` (Hartree): ``axis`` (eV; given, or ``npoints`` over the bands widened by ``margin_ev``), the densities in states per eV; each level holds two electrons for the one channel of a scalar calculation, one otherwise (``spinor`` or several channels)."""
 def read_parquet(context: Context, path: str) -> ParquetTable: ...
@@ -743,6 +746,7 @@ class RunLogRenderer:
         tolerance: float,
         iterations: int,
         applications: int,
+        work: dict[str, int],
         irreps: Sequence[str] | None,
         irrep_blocking: str,
         reference_spin_squared: float | None,
@@ -777,7 +781,7 @@ class RunLogRenderer:
         energy_drift: float,
         max_energy_drift: str,
         worst_norm_error: float,
-        periodic: tuple[str, list[int], int, float, list[float], list[float], str, float] | None,
+        periodic: tuple[str, list[int], int, float, list[float], list[float], str, float, str] | None,
         seconds: float,
     ) -> list[str]: ...
     @staticmethod
@@ -984,6 +988,14 @@ class QuantumResult(TypedDict):
     iteration_energy_errors_ha: NotRequired[list[float | None]]
     #: Why a sampled run's energies carry no error (a basis past the covariance products' limit).
     energy_error_reason: NotRequired[str | None]
+    #: A run with ``symmetry_verification=True`` only: what post-selection on the Z2 symmetries
+    #: did to the measured bit strings (``quantum::verification``); the run log prints it.
+    symmetry_verification: NotRequired[str]
+
+class Verifier:
+    """The Z2 symmetries of a measured problem and the tally of what checking them did to the bit strings read through it (``quantum::verification``)."""
+    def text(self) -> str:
+        """The run log's line: the generators, the shots kept of the shots read, and the bases left untouched with their reason."""
 
 class RdmMeasurement:
     """The Pauli strings of the spatial RDMs and their assembly (``quantum::rdm_measurement``)."""
@@ -1055,6 +1067,8 @@ class QuantumProblem:
     def point_symmetry(self) -> tuple[list[str], list[list[tuple[float, float]]]] | None: ...
     @property
     def register_free(self) -> bool: ...
+    def symmetry_verifier(self, enabled: bool) -> Verifier | None:
+        """The reader a sampling device passes its counts through (``enabled``), else ``None``: this problem's Z2 symmetries and the signs of its reference determinant. A tapered register is refused by name (``verification::Verifier::find``)."""
     @property
     def dimension(self) -> int: ...
     @property
@@ -1081,7 +1095,7 @@ class QuantumProblem:
     def hamiltonian_terms(self) -> list[tuple[str, float, float]]: ...
     def evaluate(self, parameters: Sequence[float], *, trotter: bool = False, indices: Sequence[int] | None = None) -> QuantumEvaluation: ...
     def rdm_measurement(self, limit: int | None = None) -> RdmMeasurement:
-        """The plan that measures the spatial RDMs on a circuit device; ``ValueError`` past ``limit`` distinct strings, ``NotImplementedError`` for a tapered problem (``quantum::rdm_measurement``)."""
+        """The plan that measures the spatial RDMs on a circuit device; ``ValueError`` past ``limit`` distinct strings; a tapered problem gives the strings of its tapered register (``quantum::rdm_measurement``)."""
     def circuit(self, indices: Sequence[int], parameters: Sequence[float]) -> tuple[list[str], list[float]]:
         """The (labels, angles) of the ansatz circuit (``quantum::execution::circuit_rotations``)."""
     def device_hessian_plan(self, indices: Sequence[int], parameters: Sequence[float], *, sampled: bool = False) -> tuple[int, int, int]: ...
@@ -1092,7 +1106,7 @@ class QuantumProblem:
     def pool_curvatures(self, state: NDArray[np.complex64] | NDArray[np.complex128]) -> NDArray[np.float64]: ...
     def transition_rdms(self, bra: NDArray[np.complex64] | NDArray[np.complex128], ket: NDArray[np.complex64] | NDArray[np.complex128]) -> tuple[NDArray[np.complex128], NDArray[np.complex128]]: ...
     def solve(self, *, adapt: bool = False, trotter: bool = False, quenching: bool = True, tetris: bool = False, prune: bool = False, max_growth: int = 50, gradient_tolerance: float | None = 1e-7, energy_tolerance: float | None = None, max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, initial_parameters: Sequence[float] | None = None, initial_indices: Sequence[int] | None = None, initial_hessian: NDArray[np.float64] | None = None, optimizer: str = "BFGS", resume: Snapshot | None = None, callback: Callable | None = None, executor: Callable[[list[tuple[list[str], list[float], list[str]]]], dict[str, Any]] | None = None, checkpoint_path: str | None = None, checkpoint_every: int = 0) -> QuantumResult:
-        """``executor`` takes a batch of ``(rotation_labels, angles, observables, priced)`` circuits (``priced``: how many leading observables a measurement budget counts; the rest are covariance products read on the same shots) and answers ``{"expectations": [[...]]}`` (one list per circuit), ``{"states": [...]}`` (one state vector per circuit) or ``{"stop": message}``."""
+        """``executor`` takes a batch of ``(rotation_labels, angles, observables, priced)`` circuits (``priced``: how many leading observables a measurement budget counts; the rest are covariance products read on the same shots) and answers ``{"expectations": [[...]]}`` (one list per circuit), ``{"states": [...]}`` (one state vector per circuit) or ``{"stop": message}``. An executor with a ``shots`` attribute above zero reads bit strings and must also carry ``verifier`` (a ``Verifier`` it reads its counts through, or ``None``); one without ``verifier`` is refused by name."""
 
 class SpatialGrid:
     def __init__(self, shape: Sequence[int], origin_bohr: Sequence[float], step_bohr: NDArray[np.float64], *, periodic: bool = False) -> None: ...
@@ -1140,10 +1154,10 @@ class MolecularIntegrals:
     def particles(self, *, charge: int = 0, magnetic_moments: Sequence[float] = (), n_electrons: int | None = None) -> list[int]:
         """``[alpha, beta]`` electrons from the charge (or an explicit count) and the initial magnetic moment of each atom, summed in Rust (``MolecularIntegrals::particles_from_moments``)."""
     def mean_field(self, method: str, num_particles: Sequence[int], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, excited_state: ExcitedStateTarget | None = None) -> MeanField:
-        """Hartree-Fock; ``symmetrize`` projects the density onto the molecule's point group at every iteration (restricted Hartree-Fock only; another method, a supercell, a PAW molecule, or a grid that does not keep the group raises by name); ``excited_state`` makes ``snapshot()`` and ``gradient()`` one CIS or TDHF excited state's (``"ghf"`` raises ``NotImplementedError``)."""
+        """Hartree-Fock; ``symmetrize`` projects the density onto the molecule's point group at every iteration (``rhf`` and ``uhf``, each spin density by the same operations; ``ghf``, a supercell, a PAW molecule, or a grid that does not keep the group raises by name); ``excited_state`` makes ``snapshot()`` and ``gradient()`` one CIS or TDHF excited state's (``"ghf"`` raises ``NotImplementedError``)."""
 
     def kohn_sham(self, functional: str, num_particles: Sequence[int], *, unrestricted: bool = False, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str = "fermi-dirac", width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
-        """Kohn-Sham DFT (``symmetrize=True`` raises: only restricted Hartree-Fock is projected); ``excited_state`` (``excited_state_options``) makes ``snapshot()`` (``excitation``, ``free_energy``, the ``excited_state`` facts) and ``gradient()`` the excited state's."""
+        """Kohn-Sham DFT (``symmetrize=True`` projects the density onto the molecule's point group at every iteration; a hybrid functional, a PAW molecule or a grid that does not keep the group raises by name); ``excited_state`` (``excited_state_options``) makes ``snapshot()`` (``excitation``, ``free_energy``, the ``excited_state`` facts) and ``gradient()`` the excited state's."""
     def spinor_kohn_sham(self, functional: str, electrons: int, *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
         """Spinor Kohn-Sham, a spin-orbit dataset's term included; ``smearing="fermi-dirac"`` fills the spinors with Fermi-Dirac occupations of ``width`` Hartree (the reference of ``hubbard_response``), another smearing raises ``NotImplementedError``; with ``excited_state`` the state solves that excited state of the reference (its energy, and its gradient when asked: a closed shell, or a magnetized reference with ``"lda"`` or ``"pbe"`` and no spin-orbit term; a magnetized reference with a spin-orbit term, or a fully polarized one (no minority spin) with ``"pbe"``, raises ``NotImplementedError`` by name)."""
     def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, excited_state: ExcitedStateTarget | None = None) -> MeanField:
@@ -1369,6 +1383,8 @@ class PeriodicResult:
         """``E_U`` in Hartree, already inside the energy; ``None`` without a ``hubbard`` object."""
     @property
     def converged(self) -> bool: ...
+    def require_spin_summed(self, what: str | None = None) -> None:
+        """Raises ``NotImplementedError`` naming ``what`` (a readout that follows one spin channel; ``None`` is a spin-summed readout, always served) when the crystal's operations exchange the two channels: its k points are then representatives whose weights are valid for spin-summed quantities only."""
     def snapshot(self, *, include_matrices: bool = True) -> dict: ...
     def bands(self, metadata_json: str, arrays: dict[str, NDArray]) -> dict: ...
     def bands_at(self, fractional_k: Sequence[Sequence[float]]) -> dict[str, Any]: ...
@@ -1423,6 +1439,8 @@ class Downfolded:
     @property
     def screening(self) -> str | None: ...
     @property
+    def q_reduction(self) -> dict[str, Any] | None: ...
+    @property
     def coulomb(self) -> str: ...
     @property
     def radius(self) -> float: ...
@@ -1447,8 +1465,13 @@ def crystal_symmetry(
     moments: NDArray[np.float64] | None = None,
     moment_vectors: NDArray[np.float64] | None = None,
     spinor: bool = False,
+    functional: str = "lda",
+    hubbard_u: str | None = None,
+    mesh: tuple[Sequence[int], bool] | None = None,
+    crystal: PeriodicProblem | None = None,
     context: Context | None = None,
-) -> dict[str, Any]: ...
+) -> dict[str, Any]:
+    """The space group of ``geometry`` and the operations the setup keeps of it: ``number``, ``international``, ``point_group``, ``rotations``, ``translations``, ``n_operations``, ``n_pure_translations``, ``tolerance``, ``moment_tolerance``, ``magnetism``, ``n_unitary`` and ``n_anti_unitary``. A collinear magnet keeps the operations that exchange the two spin channels when ``functional`` (and ``hubbard_u``, a DFT+U run if given) can average with the exchange and they reduce the ``(size, gamma)`` ``mesh``; without a mesh none does. The calculation's ``crystal``, once it has one, says what it averages with and replaces that rule. The real-space grid, unknown before a run, filters nothing. A ``mesh`` with more than one point along an axis the geometry is not periodic along counts as no mesh (the view does not raise)."""
 
 def symmetry_log_fields(
     geometry: Geometry,
@@ -1731,6 +1754,8 @@ def device_force_cost(rotations: int, circuits: int, bases: int, shots: int) -> 
     """``(rdm_circuits, instances, total_shots)`` of a device force: ``1 + 2 rotations`` RDM circuits, ``circuits + rdm_circuits bases`` instances, ``instances shots`` shots (``execution::device_force_cost``)."""
 def pack_jobs(loads: Sequence[int], limit: int | None = None) -> list[tuple[list[int], int]]:
     """The jobs of a submission: consecutive requests of ``loads[i]`` bases packed in order into jobs of at most ``limit`` bases (none, or zero, packs all in one), as ``(request indices, bases)`` (``execution::pack_jobs``)."""
+def submission_key(n_qubits: int, occupied: Sequence[int], angles: Sequence[float], generators: Sequence[Sequence[tuple[str, float, float]]], labels: Sequence[str], limit: int | None, settings: Sequence[str]) -> str:
+    """The identity of a submission to a device, 64 hex digits: its circuit (register, reference, angles rounded to twelve places, each generator's ``(label, real, imaginary)`` terms), Pauli strings, job limit and the device settings as written. The occupied qubits and the terms of a generator count in sorted order; a device keys its completed chunks with it, in memory only (``measurement::submission_key``)."""
 def gate_tally(gates: Sequence[tuple[str, int, int]], skipped: Sequence[str], entanglers: Sequence[str] | None = None) -> tuple[int, int, int]:
     """``(entangling, single, total)`` counts of ``(name, qubits, count)`` gates: names in ``skipped`` are neither; with ``entanglers`` the entangling gates are those named, without any unskipped gate on two qubits (``execution::gate_tally``)."""
 def reversed_wire(n_qubits: int, k: int) -> int:

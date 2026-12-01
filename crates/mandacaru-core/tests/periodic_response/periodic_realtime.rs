@@ -27,9 +27,9 @@ use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window};
 use mandacaru_periodic::{
     bloch_mesh::MeshIndex, optics::momentum::transitions, optics::realtime::prepare,
-    optics::realtime::propagate, optics::realtime::propagate_axes, optics::realtime::Field,
-    optics::realtime::Formulation, optics::realtime::Prepared, optics::realtime::Request,
-    setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput, solver::Options,
+    optics::realtime::propagate, optics::realtime::propagate_axes, optics::realtime::whole_because,
+    optics::realtime::Field, optics::realtime::Formulation, optics::realtime::Prepared,
+    optics::realtime::Request, setup::parse::AtomSpec, setup::parse::SetupInput,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::sync::Arc;
@@ -37,8 +37,14 @@ use std::sync::Arc;
 type Matrix = DMatrix<C64>;
 
 /// The current of `prepared` evolved exactly under the frozen `H_o + A . P_o + A^2 / 2` at `times`.
+/// The start is a whole mesh (no kept operation: a symmetry-free SCF, or a request with
+/// `reduce = false`), so the sum over its k-points is the whole mesh's own.
 fn exact_current(prepared: &Prepared, strength: f64, times: &[f64]) -> Vec<[f64; 3]> {
     let c = &prepared.crystal;
+    assert!(
+        c.permutations.is_empty(),
+        "the exact current sums a whole mesh: prepare it with reduce = false"
+    );
     let nk = c.points.len();
     let a = prepared.direction.map(|e| strength * e);
     let volume = c.grid.index.dv() * c.grid.index.points() as f64;
@@ -333,64 +339,22 @@ fn the_meta_gga_current_does_not_depend_on_the_layout() {
 
 /// Silicon (fcc, 10.26 Bohr) solved on a Gamma-centered 2^3 mesh reduced by its symmetry.
 fn symmetric_silicon(ctx: &Context) -> (Arc<mandacaru_periodic::setup::PeriodicSetup>, Solved) {
-    let a = 10.26 / 2.;
-    let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-sr", "Si"))];
-    let input = SetupInput {
-        mesh: Some(([2, 2, 2], true)),
-        recipes: None,
-        projector_basis: "raw".into(),
-        lattice: Matrix3::from_columns(&[
-            Vector3::new(0., a, a),
-            Vector3::new(a, 0., a),
-            Vector3::new(a, a, 0.),
-        ]),
-        grid_shape: [16, 16, 16],
-        atoms: [[0.; 3], [0.25; 3]]
-            .iter()
-            .map(|f| AtomSpec {
-                species: 0,
-                symbol: "Si".into(),
-                fractional: *f,
-                moment: 0.,
-            })
-            .collect(),
-        kpoints_frac: vec![],
-        weights: vec![],
-        functional: "lda".into(),
-        precision: "float64".into(),
-        basis_size: "SZ".into(),
-        spinor: false,
-        spin: false,
-        symmetry: true,
-        filter_cutoff: None,
-        sigma: None,
-        dataset_files: None,
-        hubbard_u: None,
-        charge: None,
-    };
-    let setup = Arc::new(create_setup(ctx, input, datasets).unwrap());
-    let crystal = Arc::new(setup.build(ctx).unwrap());
-    let state = Arc::new(
-        crystal
-            .solve(&Options {
-                tolerance: 1e-11,
-                density_tolerance: 1e-9,
-                width: 1e-3,
-                ..Options::default()
-            })
-            .unwrap(),
-    );
-    assert!(state.converged);
-    (
-        setup.clone(),
-        Solved {
-            ctx: ctx.clone(),
-            setup,
-            crystal,
-            state,
-        },
-    )
+    symmetric_silicon_on(ctx, [2, 2, 2])
 }
+
+/// [`symmetric_silicon`] on the Gamma-centered `mesh`.
+fn symmetric_silicon_on(
+    ctx: &Context,
+    mesh: [usize; 3],
+) -> (Arc<mandacaru_periodic::setup::PeriodicSetup>, Solved) {
+    silicon_scf(ctx, mesh, true, "lda", None, TIGHT)
+}
+
+/// The tolerances every SCF start of this file is solved to.
+const TIGHT: ScfTolerance = ScfTolerance {
+    energy: 1e-11,
+    density: 1e-9,
+};
 
 #[test]
 fn the_whole_mesh_start_of_a_reduced_scf_is_the_scf_state() {
@@ -400,7 +364,8 @@ fn the_whole_mesh_start_of_a_reduced_scf_is_the_scf_state() {
     let (setup, solved) = symmetric_silicon(&ctx);
     assert!(setup.kpoints_frac.len() < 8, "the SCF mesh was not reduced");
     let sampler = solved.sampler();
-    let request = Request::new([0., 0., 1.], 0.01, 0.2, 2);
+    let mut request = Request::new([0., 0., 1.], 0.01, 0.2, 2);
+    request.reduce = false;
     let prepared = prepare(&sampler, &request).unwrap();
     assert_eq!(prepared.crystal.points.len(), 8);
     let peak = solved
@@ -426,6 +391,452 @@ fn the_whole_mesh_start_of_a_reduced_scf_is_the_scf_state() {
         paramagnetic.abs() < 1e-9,
         "the start carries a current {paramagnetic:e}"
     );
+}
+
+/// One kick along `z` on a symmetric silicon SCF, propagated on the stars of the field's little
+/// group and on the whole mesh (same SCF, same tight corrector): the largest differences of
+/// every trace, printed before they are judged.
+fn little_group_against_whole(
+    mesh: [usize; 3],
+    direction: [f64; 3],
+    operations: usize,
+    steps: usize,
+) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, solved) = symmetric_silicon_on(&ctx, mesh);
+    let mut request = Request::new(direction, 0.01, 0.2, steps);
+    request.corrector_tolerance = 1e-11;
+    request.max_corrector_iterations = 20;
+    let diff = reduced_against_whole(&format!("Si {mesh:?}"), &solved, &mut request, operations);
+    diff.assert_agrees(true);
+}
+
+/// The largest differences between a run on the little group of the field and the whole-mesh run
+/// of the same request, trace by trace, and the reduced current across the field.
+struct Differences {
+    current: f64,
+    vector: f64,
+    along: f64,
+    corrected: f64,
+    energy: f64,
+    statics: f64,
+    /// The static current of a moved basis's ground state (zero for the fixed basis).
+    offset: f64,
+    /// The reduced run's start against the SCF's density, every channel (a magnetic crystal's
+    /// magnetization included), in units of the density's peak.
+    initial: f64,
+    across: f64,
+    scale: f64,
+}
+
+impl Differences {
+    /// Every trace agrees to 1e-10 (the gate), and, for a crystal that responds along the field
+    /// only (`along_only`), the reduced current across it vanishes.
+    fn assert_agrees(&self, along_only: bool) {
+        assert!(
+            self.scale > 1e-8,
+            "the kick left no current: {:e}",
+            self.scale
+        );
+        for (what, error) in [
+            ("current", self.current),
+            ("corrected current", self.vector),
+            ("along", self.along),
+            ("corrected", self.corrected),
+            ("N_dia vector", self.statics),
+            ("energy", self.energy),
+            ("static current", self.offset),
+        ] {
+            assert!(error < 1e-10, "{what}: {error:e}");
+        }
+        assert!(
+            self.initial < 1e-6,
+            "the start differs from the SCF's density by {:e} of its peak",
+            self.initial
+        );
+        if along_only {
+            assert!(
+                self.across < 1e-10,
+                "a current across the field: {:e}",
+                self.across
+            );
+        }
+    }
+}
+
+/// `request` propagated on the stars of the field's little group and on the whole mesh
+/// (`reduce = false`) of the SCF `solved`: the mesh sizes and the operation count are asserted,
+/// the differences are printed and returned.
+fn reduced_against_whole(
+    label: &str,
+    solved: &Solved,
+    request: &mut Request,
+    operations: usize,
+) -> Differences {
+    use mandacaru_periodic::optics::realtime::CrystalRealTime;
+    let sampler = solved.sampler();
+    let direction = request.direction;
+    // The seconds of the start and of the propagation, of each run.
+    let timed = |request: &Request| {
+        let started = std::time::Instant::now();
+        let prepared = prepare(&sampler, request).unwrap();
+        let start = started.elapsed().as_secs_f64();
+        let run = prepared.propagate(&sampler, request).unwrap();
+        (run, start, started.elapsed().as_secs_f64() - start)
+    };
+    request.reduce = true;
+    let (reduced, reduced_start, reduced_steps) = timed(request);
+    request.reduce = false;
+    let (whole, whole_start, whole_steps) = timed(request);
+    eprintln!(
+        "  [{label}, {}] reduced run: start {reduced_start:.1} s, steps {reduced_steps:.1} s; \
+         whole run: start {whole_start:.1} s, steps {whole_steps:.1} s",
+        request.formulation.name(),
+    );
+    let worst = |value: &dyn Fn(&CrystalRealTime) -> Vec<f64>| -> f64 {
+        value(&reduced)
+            .iter()
+            .zip(value(&whole))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max)
+    };
+    let flat = |rows: &[[f64; 3]]| -> Vec<f64> { rows.iter().flatten().copied().collect() };
+    let current = worst(&|r| flat(&r.current));
+    let vector = worst(&|r| flat(&r.corrected_current));
+    let along = worst(&|r| r.along.clone());
+    let corrected = worst(&|r| r.corrected.clone());
+    let energy = worst(&|r| r.energy.clone());
+    let statics = reduced
+        .diamagnetic_vector
+        .iter()
+        .zip(&whole.diamagnetic_vector)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f64, f64::max);
+    let scale = whole.corrected.iter().fold(0f64, |t, v| t.max(v.abs()));
+    let peak = solved
+        .state
+        .density
+        .as_slice()
+        .iter()
+        .fold(0f64, |t, v| t.max(v.abs()));
+    // A cubic crystal without a magnetization responds along the field: the current across it
+    // vanishes in the whole run, and the reduced one must be brought to zero by the group
+    // average (its raw star sum is not).
+    let norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let e = direction.map(|v| v / norm);
+    let across = reduced
+        .current
+        .iter()
+        .flat_map(|j| {
+            let along: f64 = (0..3).map(|a| j[a] * e[a]).sum();
+            (0..3).map(move |a| (j[a] - along * e[a]).abs())
+        })
+        .fold(0f64, f64::max);
+    eprintln!(
+        "{label} along {direction:?} ({}): {} of {} k-points, {} operations (whole: {} operations, \
+         {:?}); largest |corrected| {scale:.3e}, reduced current across the field {across:.1e}; \
+         reduced minus whole: current \
+         {current:.2e}, corrected current {vector:.2e}, along {along:.2e}, corrected {corrected:.2e}, \
+         energy {energy:.2e}, N_dia vector {statics:.2e}, initial density {:.2e} / {:.2e}",
+        request.formulation.name(),
+        reduced.kpoints,
+        reduced.kpoints_whole,
+        reduced.operations,
+        whole.operations,
+        whole.whole_because,
+        reduced.initial_density_change,
+        whole.initial_density_change,
+    );
+    assert_eq!(whole.kpoints, whole.mesh.iter().product::<usize>());
+    assert_eq!(whole.operations, 1);
+    assert_eq!(reduced.kpoints_whole, whole.kpoints);
+    assert!(reduced.kpoints < whole.kpoints, "the mesh was not reduced");
+    assert_eq!(
+        reduced.operations, operations,
+        "the stabilizer of {direction:?}"
+    );
+    Differences {
+        current,
+        vector,
+        along,
+        corrected,
+        energy,
+        statics,
+        offset: (reduced.static_current - whole.static_current).abs(),
+        initial: reduced.initial_density_change / peak,
+        across,
+        scale,
+    }
+}
+
+#[test]
+fn the_little_group_of_a_kick_reproduces_the_whole_mesh_run() {
+    // The kicked Hamiltonian is invariant under the unitary operations that fix the field's
+    // direction (C4v for a kick along z on cubic Si), not under time reversal: the propagation
+    // keeps one k-point per star of that group and must give the whole mesh's current.
+    little_group_against_whole([2, 2, 2], [0., 0., 1.], 8, 4);
+}
+
+#[test]
+fn the_little_group_reduction_holds_on_a_mesh_odd_in_every_direction() {
+    // A 3^3 mesh has points that are not their own `-k`, which the 2^3 mesh cannot show: a
+    // reduction that still paired `k` with `-k` would drop points the kick distinguishes and
+    // miss the whole mesh's current.
+    little_group_against_whole([3, 3, 3], [0., 0., 1.], 8, 3);
+}
+
+#[test]
+fn the_group_average_completes_the_current_of_a_field_off_the_axes() {
+    // A field in a mirror plane (1, 0.3, 0) keeps two operations: the star sum of the current
+    // has a spurious component across the mirror, which the average over the group removes.
+    little_group_against_whole([3, 3, 3], [1., 0.3, 0.], 2, 3);
+}
+
+/// A kick of `formulation` with the tight corrector of the comparisons.
+fn tight_request(direction: [f64; 3], steps: usize, formulation: Formulation) -> Request {
+    let mut request = Request::new(direction, 0.01, 0.2, steps);
+    request.formulation = formulation;
+    request.corrector_tolerance = 1e-11;
+    request.max_corrector_iterations = 20;
+    request
+}
+
+#[test]
+fn the_moved_basis_on_the_little_group_reproduces_the_whole_mesh_run() {
+    // The moved basis propagates the bands field-free on the mesh shifted by the field, `k + A e`.
+    // An operation with `R e = e` maps `k + A e` to `R k + A e`: the shifted mesh has the stars of
+    // the unshifted one, so the moved run lists one point of each (shifted), with the same
+    // operations and weights, and gives the whole mesh's current, its static current and energy.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, solved) = symmetric_silicon_on(&ctx, [2, 2, 2]);
+    let mut request = tight_request([0., 0., 1.], 4, Formulation::Moved);
+    let diff = reduced_against_whole("Si [2, 2, 2]", &solved, &mut request, 8);
+    diff.assert_agrees(true);
+}
+
+#[test]
+fn the_moved_basis_reduction_holds_for_a_field_off_the_axes_on_an_odd_mesh() {
+    // A 3^3 mesh shifted by the field is not closed under `-k` (the whole run lists it as it is),
+    // and a field in a mirror plane keeps two operations: the vector the stars sum, the moved
+    // basis's static current, is completed by the group average.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, solved) = symmetric_silicon_on(&ctx, [3, 3, 3]);
+    let mut request = tight_request([1., 0.3, 0.], 3, Formulation::Moved);
+    let diff = reduced_against_whole("Si [3, 3, 3]", &solved, &mut request, 2);
+    // The uncorrected current of the moved basis keeps its static part across a field off the
+    // axes (5.8e-9 here, the whole run's too), so only the agreement is asserted.
+    diff.assert_agrees(false);
+}
+
+#[test]
+fn a_spinor_crystal_runs_on_the_little_group_of_the_kick() {
+    // A crystal of hydrogen molecules on the spin-orbit datasets (`lda-fr`, a time-reversal spinor
+    // crystal): the charge is a scalar the setup's operations complete, the current is the vector
+    // the star sum leaves incomplete, and the spin-orbit term is the same at every k. The unitary
+    // little group of the field acts through its SU(2) lift on the states, which no sum of this
+    // propagation reads: it reads the charge and the current only.
+    spinor_dihydrogen_against_whole(Formulation::Fixed);
+}
+
+#[test]
+fn the_moved_basis_of_a_spinor_crystal_runs_on_the_little_group_of_the_kick() {
+    // The same crystal in the moved formulation: the spinor bands are transferred to `k + A e`
+    // and the static current of that basis is completed by the group average.
+    spinor_dihydrogen_against_whole(Formulation::Moved);
+}
+
+/// Hydrogen molecules (bond 1.4 Bohr along `z`, in a 6 Bohr cube; `SZ`, so the occupied bonding
+/// pair and the empty antibonding one) as a spinor crystal solved with its symmetry (the group
+/// of the tetragonal cell) on the Gamma-centered `mesh`.
+fn spinor_dihydrogen(ctx: &Context, mesh: [usize; 3]) -> Solved {
+    let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-fr", "H"))];
+    let half_bond = 0.7 / 6.;
+    let input = SetupInput {
+        mesh: Some((mesh, true)),
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
+        grid_shape: [15, 15, 15],
+        atoms: [0.5 - half_bond, 0.5 + half_bond]
+            .iter()
+            .map(|z| AtomSpec {
+                species: 0,
+                symbol: "H".into(),
+                fractional: [0.5, 0.5, *z],
+                moment: 0.,
+            })
+            .collect(),
+        kpoints_frac: vec![],
+        weights: vec![],
+        functional: "lda".into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: true,
+        spin: false,
+        symmetry: true,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: None,
+        charge: None,
+    };
+    solve_input(ctx, input, datasets, TIGHT).1
+}
+
+/// The spinor hydrogen crystal (a 2 x 2 x 1 mesh: the four points of the plane across the bond,
+/// three stars of the fourfold axis and its mirrors) kicked along its bond: the little group's
+/// run against the whole mesh's (the group of the field is C4v, 8 operations).
+fn spinor_dihydrogen_against_whole(formulation: Formulation) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let solved = spinor_dihydrogen(&ctx, [2, 2, 1]);
+    assert!(solved.crystal.spinor && solved.crystal.time_reversal);
+    let mut request = tight_request([0., 0., 1.], 2, formulation);
+    let diff = reduced_against_whole("spinor H2 [2, 2, 1]", &solved, &mut request, 8);
+    diff.assert_agrees(true);
+}
+
+/// A simple-cubic lattice of hydrogen atoms (6 Bohr), spinor (`lda-fr`), ferromagnetic along the
+/// unit vector `moment` (one Bohr magneton per cell): a magnetic spinor insulator whose exchange
+/// splitting separates the filled band from the empty ones, on the Gamma-centered `mesh`. The
+/// `SZP` basis (the 1s function and one shell of p functions) lets the kick move the state: with
+/// a lone function the momentum matrix is a multiple of the identity and the occupied band does
+/// not evolve.
+fn ferromagnetic_hydrogen(ctx: &Context, mesh: [usize; 3], moment: [f64; 3]) -> Solved {
+    let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-fr", "H"))];
+    let input = SetupInput {
+        mesh: Some((mesh, true)),
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
+        grid_shape: [15, 15, 15],
+        atoms: vec![AtomSpec {
+            species: 0,
+            symbol: "H".into(),
+            fractional: [0.; 3],
+            moment: 1.,
+        }],
+        kpoints_frac: vec![],
+        weights: vec![],
+        functional: "lda".into(),
+        precision: "float64".into(),
+        basis_size: "SZP".into(),
+        spinor: true,
+        spin: false,
+        symmetry: true,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: None,
+        charge: None,
+    };
+    solve_directed(ctx, input, datasets, vec![moment], TIGHT).1
+}
+
+#[test]
+fn a_magnetic_spinor_crystal_is_completed_by_the_unitary_operations_of_the_field() {
+    // The magnetization is an axial vector: a unitary operation maps it by `det(R) R`, and the
+    // anti-unitary operations of the magnetic group are no symmetry of a kick. Ferromagnetic
+    // hydrogen along `z` has the unitary group 4/m; a kick along `x` keeps {E, M_z}: the mirror
+    // across the moment keeps it (an axial vector maps by `-R m`, `m_z` to `m_z`), while the mirror
+    // containing it and the twofold axes across it reverse it. The start's `m_z`, whose density
+    // the run compares with the SCF's in every channel, is therefore kept by the axial rule and
+    // projected to zero by a polar one (a kick along `z` would keep the four rotations about it,
+    // which cannot tell the two rules apart, so it is not run). The spin-orbit coupling of
+    // hydrogen is negligible, so the kick induces no measurable transverse magnetization here:
+    // what the run checks of it is the current and the energy, which read the magnetization
+    // through the exchange-correlation field.
+    magnetic_hydrogen_against_whole([0., 0., 1.], 2, &[([1., 0., 0.], 2)], Formulation::Fixed);
+}
+
+#[test]
+fn the_moved_basis_of_a_magnetic_spinor_crystal_runs_on_the_little_group_of_the_kick() {
+    // The moved basis of the same magnet, kicked across its moment (the mirror keeps `m_z`), on
+    // the three points along the moment alone.
+    magnetic_hydrogen_against_whole([0., 0., 1.], 1, &[([1., 0., 0.], 2)], Formulation::Moved);
+}
+
+#[test]
+fn the_little_group_of_a_kick_follows_the_direction_of_the_moments_of_the_scf() {
+    // The group of the field is detected again from the SCF's initial moments, which point along
+    // `x` here: the unitary group is 4/m about `x`, and a kick along `z` keeps {E, M_x}. A group
+    // detected for moments along `+z` (what the setup assumed before it took the SCF's
+    // directions) is another group, whose rotations carry this state's `m_x` onto `m_y` or
+    // reverse it: the two groups may keep the same number of operations on this mesh (it does not
+    // carry the fourfold axis about `z`), so what separates them is the start's density, which
+    // the comparison with the SCF's covers in every channel.
+    magnetic_hydrogen_against_whole([1., 0., 0.], 2, &[([0., 0., 1.], 2)], Formulation::Fixed);
+}
+
+/// Ferromagnetic hydrogen with its moment along `moment`, kicked along each
+/// `(direction, operations)`: the little group's run against the whole mesh's. The mesh has
+/// three points along the moment, where the mirror across it pairs `k` with `-k`, and `across`
+/// (1 or 2) along each of the other axes: 2 x 2 x 3 for a moment along `z`, 3 x 2 x 2 along `x`.
+fn magnetic_hydrogen_against_whole(
+    moment: [f64; 3],
+    across: usize,
+    kicks: &[([f64; 3], usize)],
+    formulation: Formulation,
+) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let axis = (0..3).position(|a| moment[a] != 0.).unwrap();
+    let mesh = std::array::from_fn(|a| if a == axis { 3 } else { across });
+    let solved = ferromagnetic_hydrogen(&ctx, mesh, moment);
+    assert!(solved.crystal.spinor && !solved.crystal.time_reversal);
+    let n = solved.crystal.grid.index.points();
+    let total: f64 = solved.state.density.as_slice()[(1 + axis) * n..(2 + axis) * n]
+        .iter()
+        .sum::<f64>()
+        * solved.crystal.grid.index.dv();
+    eprintln!("ferromagnetic H along {moment:?}: moment {total:.4} per cell");
+    assert!(total.abs() > 0.5, "the SCF is not magnetic: {total}");
+    for &(direction, operations) in kicks {
+        let mut request = tight_request(direction, 1, formulation);
+        let label = format!("ferromagnetic H {mesh:?}");
+        let diff = reduced_against_whole(&label, &solved, &mut request, operations);
+        diff.assert_agrees(false);
+    }
+}
+
+#[test]
+fn a_run_the_reduction_cannot_carry_stays_on_the_whole_mesh_and_says_why() {
+    // An SCF that used no symmetry may hold a broken symmetry the group would project out: the
+    // run lists the whole mesh and names the reason, for either formulation.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, plain) = silicon_scf(&ctx, [2, 2, 2], false, "lda", None, TIGHT);
+    let mut request = Request::new([0., 0., 1.], 0.01, 0.2, 1);
+    request.kernel = Kernel::Independent;
+    for formulation in [Formulation::Fixed, Formulation::Moved] {
+        request.formulation = formulation;
+        let run = propagate(&plain.sampler(), &request).unwrap();
+        eprintln!(
+            "{} run without symmetry: {} of {} k-points, {} operations, {:?}",
+            formulation.name(),
+            run.kpoints,
+            run.kpoints_whole,
+            run.operations,
+            run.whole_because
+        );
+        assert_eq!((run.kpoints, run.kpoints_whole, run.operations), (8, 8, 1));
+        assert!(run
+            .whole_because
+            .is_some_and(|why| why.contains("no symmetry")));
+    }
+    // Another mesh than the SCF's: the SCF kept the operations its own mesh carries, which the
+    // little group of the 3^3 mesh need not be a subset of.
+    let (_, solved) = symmetric_silicon(&ctx);
+    let sampler = solved.sampler();
+    request.formulation = Formulation::Moved;
+    assert_eq!(whole_because(&sampler, &request), None);
+    request.formulation = Formulation::Fixed;
+    assert_eq!(whole_because(&sampler, &request), None);
+    request.mesh = Some([2, 2, 2]);
+    assert_eq!(whole_because(&sampler, &request), None);
+    request.mesh = Some([3, 3, 3]);
+    let reason = whole_because(&sampler, &request);
+    eprintln!("a 3^3 mesh on a 2^3 SCF: {reason:?}");
+    assert!(reason.is_some_and(|why| why.contains("not the SCF's")));
 }
 
 #[test]
@@ -638,6 +1049,9 @@ fn silicon_holds_the_frozen_identity_the_band_sum_series_and_the_power_balance()
     // R8: the frozen Hamiltonian is the exact spectral evolution at a large field.
     let mut request = Request::new([1., 0.3, 0.], 0.05, 0.4, 15);
     request.kernel = Kernel::Independent;
+    // The exact evolution sums the whole mesh's k-points; the reduced run is held to the whole
+    // one by `reduced_against_whole`.
+    request.reduce = false;
     let prepared = prepare(&sampler, &request).unwrap();
     let run = prepared.propagate(&sampler, &request).unwrap();
     let exact = exact_current(&prepared, request.strength, &run.times);
@@ -708,9 +1122,10 @@ fn silicon_holds_the_frozen_identity_the_band_sum_series_and_the_power_balance()
 
 #[test]
 fn three_axes_give_the_cubic_tensor_of_silicon() {
-    // direction="all": the runs along x, y and z share one start; on cubic Si the diagonal of the
-    // corrected-current tensor is isotropic and the off-diagonal vanishes, and the column along x
-    // is the single run along x bit for bit.
+    // direction="all": each run has the mesh of its own field's little group (the three axes of
+    // cubic Si reduce to three different sets of stars); the diagonal of the corrected-current
+    // tensor is isotropic and the off-diagonal vanishes, and the column along x is the single run
+    // along x bit for bit.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, solved) = symmetric_silicon(&ctx);
     let sampler = solved.sampler();

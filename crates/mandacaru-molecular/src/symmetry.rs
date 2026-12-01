@@ -15,11 +15,9 @@ fn root(parent: &[usize], mut i: usize) -> usize {
     }
     i
 }
-pub(crate) fn finalize_orbital_symmetry(
-    m: usize,
-    representations: &[DMatrix<C64>],
-    memory: Reservation,
-) -> OrbitalSymmetry {
+/// The multiplets of `m` orbitals: the sets the operations (their representation matrices in the
+/// orbital basis) couple by more than 0.3 in an entry, each ascending.
+fn multiplet_sets(m: usize, representations: &[DMatrix<C64>]) -> Vec<Vec<usize>> {
     let mut parent: Vec<_> = (0..m).collect();
     for representation in representations {
         for p in 0..m {
@@ -47,15 +45,37 @@ pub(crate) fn finalize_orbital_symmetry(
             sets.push(vec![p]);
         }
     }
-    let characters = sets
-        .iter()
+    sets
+}
+
+/// The character of each operation on each multiplet of `sets`, one vector per multiplet.
+fn multiplet_traces(sets: &[Vec<usize>], representations: &[DMatrix<C64>]) -> Vec<Vec<f64>> {
+    sets.iter()
         .map(|set| {
             representations
                 .iter()
                 .map(|u| set.iter().map(|&p| u[(p, p)].re).sum())
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+/// The characters of the multiplets of the orbitals the matrices `representations` (one per
+/// operation, in the orbital basis) act on: what [`finalize_orbital_symmetry`] records, without
+/// the budget claim, for a caller that only needs to compare subgroups
+/// ([`crate::point_group::best_subgroup`]).
+pub(crate) fn multiplet_characters(representations: &[DMatrix<C64>]) -> Vec<Vec<f64>> {
+    let m = representations.first().map_or(0, DMatrix::nrows);
+    multiplet_traces(&multiplet_sets(m, representations), representations)
+}
+
+pub(crate) fn finalize_orbital_symmetry(
+    m: usize,
+    representations: &[DMatrix<C64>],
+    memory: Reservation,
+) -> OrbitalSymmetry {
+    let sets = multiplet_sets(m, representations);
+    let characters = multiplet_traces(&sets, representations);
     OrbitalSymmetry {
         sets,
         characters,
@@ -90,10 +110,11 @@ pub fn orbitals(
         integrals.geometry.numbers(),
         max_l,
     )?;
-    let memory = ctx.reserve(product(&[found.operations.len(), m, m, 16])?)?;
+    let operations = found.orbital_operations();
+    let memory = ctx.reserve(product(&[operations.len(), m, m, 16])?)?;
     let sampler = ao_representations(integrals, reference, rotation)?;
     let mut representations = Vec::new();
-    for operation in &found.operations {
+    for operation in &operations {
         representations.push(sampler.representation(&found.center, operation));
     }
     Ok(finalize_orbital_symmetry(m, &representations, memory))
@@ -332,6 +353,12 @@ pub(crate) struct FoundOperations {
     pub operations: Vec<symmetry::Operation>,
     /// Bohr: the tolerance the search ran at, and the classification reads the geometry at.
     pub tolerance: f64,
+    /// Whether the operations are resolved ([`symmetry::Operations::resolved`]): `false` when they
+    /// are tilted off a group by noise that closing them would turn into an atom off its image.
+    /// [`Self::classify`] then says [`UNRESOLVED_GROUP`], [`super::point_group::PointGroup::of`]
+    /// refuses, and [`orbitals`] represents the orbitals with no operation but the identity (the
+    /// operations found are not a group, so no multiplet they would couple is known to be one).
+    pub resolved: bool,
 }
 
 impl FoundOperations {
@@ -342,16 +369,17 @@ impl FoundOperations {
         tolerance: f64,
         max_l: usize,
     ) -> Result<Self> {
-        let (center, operations) = symmetry::operations(positions_bohr, numbers, tolerance, max_l)?;
+        let found = symmetry::operations(positions_bohr, numbers, tolerance, max_l)?;
         let centered = positions_bohr
             .iter()
-            .map(|p| Vector3::from(*p) - center)
+            .map(|p| Vector3::from(*p) - found.center)
             .collect();
         Ok(Self {
-            center,
+            center: found.center,
             centered,
-            operations,
+            operations: found.operations,
             tolerance,
+            resolved: found.resolved,
         })
     }
 
@@ -363,6 +391,17 @@ impl FoundOperations {
         max_l: usize,
     ) -> Result<Self> {
         Self::search(positions_bohr, numbers, ORBITAL_TOLERANCE, max_l)
+    }
+
+    /// The operations the orbital representations are built from: the ones found when they are
+    /// resolved, and the identity alone when they are not, the label's `unresolved` read as a
+    /// molecule with no point group (every orbital its own multiplet).
+    pub(crate) fn orbital_operations(&self) -> Vec<symmetry::Operation> {
+        if self.resolved {
+            self.operations.clone()
+        } else {
+            vec![Matrix3::identity()]
+        }
     }
 
     /// The farthest atom from the center (bohr).
@@ -385,6 +424,9 @@ impl FoundOperations {
 
     /// The Schoenflies symbol and the text of the order, at the tolerance of the search.
     pub(crate) fn classify(&self) -> (String, String) {
+        if !self.resolved {
+            return (UNRESOLVED_GROUP.into(), self.operations.len().to_string());
+        }
         classify_molecular_point_group(
             &self.centered,
             &self.operations,
@@ -428,11 +470,17 @@ pub(crate) fn has_inversion(operations: &[symmetry::Operation], margin: f64) -> 
         .any(|r| (r + Matrix3::identity()).amax() < margin)
 }
 
+/// The label of operations that do not close to a group at the margin they are read with: the
+/// atoms are mapped by each of them, but they are not a group, so no Schoenflies symbol names them.
+/// [`super::point_group::PointGroup::of`] refuses the same geometry.
+pub(crate) const UNRESOLVED_GROUP: &str = "unresolved";
+
 /// The Schoenflies symbol of the molecule's group and the text of its order: the one place a
 /// point-group label is decided. `points` are the atoms about the group's center, `ops` the
 /// operations found for them at `tolerance`, and `linear` whether the molecule is linear: the
 /// answer of [`FoundOperations::is_linear`] for those points at that tolerance, never a test of
-/// its own. A single atom is the group `K_h`.
+/// its own. A single atom is the group `K_h`. Finite operations that do not close to a group at
+/// the margins of the tolerance are [`UNRESOLVED_GROUP`], never a symbol read off a non-group.
 pub(crate) fn classify_molecular_point_group(
     points: &[Vector3<f64>],
     ops: &[symmetry::Operation],
@@ -458,6 +506,12 @@ pub(crate) fn classify_molecular_point_group(
             "C*v"
         };
         return (label.into(), format!("continuous axial ({label})"));
+    }
+    // Operations that do not close are no group: read as one they print a wrong Schoenflies symbol
+    // (a trans-bent chain as `S4`), so the label says so by name. The closure test is the one that
+    // `PointGroup::from_operations` raises on, at the same margin.
+    if symmetry::product_table(ops, margins.matrix).is_err() {
+        return (UNRESOLVED_GROUP.into(), ops.len().to_string());
     }
     (schoenflies(ops, &margins), ops.len().to_string())
 }
@@ -757,6 +811,9 @@ pub fn molecular_symmetry_fields(
     let (orbital_group, _) =
         FoundOperations::of_orbitals(positions_bohr, numbers, mandacaru_models::atom::MAX_L)?
             .classify();
+    let unresolved = pg_symbol == UNRESOLVED_GROUP;
+    let nonzero_moments =
+        moments.is_some_and(|m| m.iter().flatten().any(|v| v.abs() > MOMENT_TOLERANCE));
     let mut fields = vec![
         ("system_kind".into(), "molecule".into()),
         ("point_group".into(), pg_symbol.clone()),
@@ -770,15 +827,38 @@ pub fn molecular_symmetry_fields(
         ),
         (
             "material_symmetry_discussion".into(),
-            format!(
-                "Molecule exhibits point group {pg_symbol} ({order_text} operations); molecular \
-                 orbitals and degeneracies transform under its irreducible representations."
-            ),
+            if unresolved {
+                format!(
+                    "The {order_text} operations found within {MOLECULE_TOLERANCE} bohr do not \
+                     close to a group, so the molecule has no point group at this precision."
+                )
+            } else {
+                format!(
+                    "Molecule exhibits point group {pg_symbol} ({order_text} operations); \
+                     molecular orbitals and degeneracies transform under its irreducible \
+                     representations."
+                )
+            },
         ),
     ];
+    if unresolved {
+        // Nothing below is defined for operations that are not a group: the magnetic and the
+        // double-group counts are counts of a group's operations, so they are named, not written.
+        let note = "unresolved (the operations found do not close to a group)";
+        if magnetic || nonzero_moments {
+            fields.push(("magnetic_symmetry".into(), note.into()));
+        } else {
+            fields.push((
+                "time_reversal".into(),
+                "preserved (Type II nonmagnetic symmetry)".into(),
+            ));
+        }
+        if spin_orbit {
+            fields.push(("spin_orbit_double_group".into(), note.into()));
+        }
+        return Ok(fields);
+    }
 
-    let nonzero_moments =
-        moments.is_some_and(|m| m.iter().flatten().any(|v| v.abs() > MOMENT_TOLERANCE));
     let continuous = n_atoms == 1 || pg_symbol.starts_with("D*") || pg_symbol.starts_with("C*");
     // Whether the magnetic group is continuous too (the moments along the axis of a linear
     // molecule): the operations sampled for it are then not a group order, so none is printed.
@@ -950,6 +1030,23 @@ mod tests {
     fn rotation(axis: Vector3<f64>, angle: f64) -> Matrix3<f64> {
         nalgebra::Rotation3::from_axis_angle(&nalgebra::Unit::new_normalize(axis), angle)
             .into_inner()
+    }
+
+    #[test]
+    fn the_orbitals_of_unresolved_operations_are_represented_by_the_identity_alone() {
+        let turn = rotation(Vector3::z(), std::f64::consts::PI);
+        let found = |resolved| FoundOperations {
+            center: Vector3::zeros(),
+            centered: vec![Vector3::x(), -Vector3::x()],
+            operations: vec![Matrix3::identity(), turn],
+            tolerance: ORBITAL_TOLERANCE,
+            resolved,
+        };
+        // Resolved operations are represented as found; unresolved ones, which the label calls
+        // `unresolved` and the point group refuses, are represented by the identity only.
+        assert_eq!(found(true).orbital_operations().len(), 2);
+        assert_eq!(found(false).orbital_operations(), vec![Matrix3::identity()]);
+        assert_eq!(found(false).classify().0, UNRESOLVED_GROUP);
     }
 
     /// Every product of the generators.

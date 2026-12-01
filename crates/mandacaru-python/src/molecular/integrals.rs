@@ -153,7 +153,7 @@ impl PyIntegrals {
     /// Hartree-Fock (`"rhf"`, `"uhf"` or `"ghf"`); `excited_state` (from
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
     /// a converged collinear reference. `symmetrize` projects the density onto the molecule's
-    /// point group at every iteration (restricted Hartree-Fock only; any other route refuses it).
+    /// point group at every iteration (`rhf` and `uhf`; `ghf` refuses it).
     #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,excited_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn mean_field(

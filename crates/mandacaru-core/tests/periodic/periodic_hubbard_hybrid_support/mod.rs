@@ -142,6 +142,7 @@ pub fn input(
         spinor: cell.spinor,
         spin: cell.spin,
         symmetry: cell.symmetry,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),

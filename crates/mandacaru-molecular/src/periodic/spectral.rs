@@ -1,3 +1,4 @@
+use super::momentum::BlochBasis;
 use super::*;
 
 /// The Lehmann spectral function of a correlated supercell state at the mesh points:
@@ -387,7 +388,13 @@ impl crate::MeanField {
             let mut sorted = DMatrix::from_fn(n, n, |r, c| bloch[(r, order[c])]);
             let initial =
                 super::symmetry::spinor_periodic_representations(integrals, &detection, &sorted)?;
-            super::symmetry::symmetrize_degenerate_blocks(&keyed, &mut sorted, &initial.matrices)?;
+            let sorted_momenta: Vec<[i64; 3]> = order.iter().map(|&c| labels[c]).collect();
+            super::symmetry::symmetrize_degenerate_blocks(
+                &keyed,
+                Some(&sorted_momenta),
+                &mut sorted,
+                &initial.matrices,
+            )?;
             for (a, &c) in order.iter().enumerate() {
                 bloch.set_column(c, &sorted.column(a));
             }
@@ -408,7 +415,12 @@ impl crate::MeanField {
         };
 
         if specification.is_none() && matches!(representation, Representation::Dense) {
-            let mut model = self.build_model_from_orbitals(integrals, &bloch)?;
+            let basis = BlochBasis {
+                mesh,
+                sums: &u,
+                momentum_of: &momentum_of,
+            };
+            let mut model = self.build_model_from_orbitals(integrals, &bloch, Some(&basis))?;
             attach(&mut model, &(0..n).collect::<Vec<_>>())?;
             model.bloch_orbitals = Some(bloch);
             let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, labels)?;
@@ -580,7 +592,12 @@ impl crate::MeanField {
                 let columns = slots(&selected);
                 let selected_orbitals =
                     DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
-                let (one, two) = self.model_tensors(integrals, &selected_orbitals)?;
+                let basis = BlochBasis {
+                    mesh,
+                    sums: &u,
+                    momentum_of: &momentum_of,
+                };
+                let (one, two) = self.model_tensors(integrals, &selected_orbitals, Some(&basis))?;
                 let mut reference = crate::transform::Model::with_two(
                     ctx,
                     selected.len(),
@@ -603,12 +620,19 @@ impl crate::MeanField {
                 let selected_orbitals =
                     DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
                 let eri = integrals.eri()?;
-                let (factorized, terms) = SpinorFactorized::from_eri(
+                let basis = BlochBasis {
+                    mesh,
+                    sums: &u,
+                    momentum_of: &momentum_of,
+                };
+                let blocks = basis.blocks(&selected_orbitals)?;
+                let (factorized, terms) = SpinorFactorized::from_eri_in_blocks(
                     ctx,
                     &eri,
                     &selected_orbitals,
                     core.len(),
                     truncation,
+                    &blocks,
                 )?;
                 let size = kept.len();
                 let h = selected_orbitals.adjoint()
@@ -764,6 +788,7 @@ impl crate::MeanField {
             super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
         super::symmetry::symmetrize_degenerate_blocks(
             &sorted_vals,
+            Some(&orbital_k),
             &mut c_bloch,
             &initial_reps.matrices,
         )?;
@@ -793,8 +818,16 @@ impl crate::MeanField {
             Ok(())
         };
 
+        // The k-space tensors skip the elements the crystal momentum forbids.
+        let block_of = |column: usize| column / np;
+        let basis = BlochBasis {
+            mesh,
+            sums: &u,
+            momentum_of: &block_of,
+        };
+
         if specification.is_none() && matches!(representation, Representation::Dense) {
-            let mut model = self.build_model_from_orbitals(integrals, &c_bloch)?;
+            let mut model = self.build_model_from_orbitals(integrals, &c_bloch, Some(&basis))?;
             let full_active: Vec<usize> = (0..m).collect();
             attach_crystal_symmetry(&mut model, &full_active)?;
             model.bloch_orbitals = Some(c_bloch);
@@ -968,12 +1001,14 @@ impl crate::MeanField {
         ];
         let mut model = match representation {
             Representation::Dense => {
-                let two = transform::two_electron(ctx, &eri, &c_active)?;
+                let two = basis.two_electron(ctx, &eri, &c_active)?;
                 transform::Model::with_two(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
-                let factorized =
-                    DoubleFactorized::from_eri(ctx, &eri, &c_active, truncation, None)?;
+                let blocks = basis.blocks(&c_active)?;
+                let factorized = DoubleFactorized::from_eri_in_blocks(
+                    ctx, &eri, &c_active, truncation, &blocks,
+                )?;
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };

@@ -37,48 +37,53 @@ def detection_arguments(calculation):
 
 
 def structure(calculation):
-    """``(cell, pbc, scaled positions, atomic numbers)`` of the calculation's structure."""
+    """``(cell, pbc)`` of the calculation's structure."""
     atoms = _atoms(calculation)
-    return (
-        np.ascontiguousarray(atoms.cell.array, dtype=float),
-        tuple(bool(p) for p in atoms.pbc),
-        _native.fractional_coordinates(
-            np.ascontiguousarray(atoms.cell.array, dtype=float),
-            np.ascontiguousarray(atoms.positions, dtype=float),
-            [bool(p) for p in atoms.pbc], False),
-        np.ascontiguousarray(atoms.numbers, dtype=np.int64),
-    )
+    return np.ascontiguousarray(atoms.cell.array, dtype=float), tuple(bool(p) for p in atoms.pbc)
 
 
-def mesh(calculation, pbc):
-    """``(size, gamma)`` of the calculation's ``kpts``, checked against the periodic axes."""
+def mesh(calculation):
+    """``(size, gamma)`` of the calculation's ``kpts``; the native views refuse a size that has
+    more than one point along an axis the structure is not periodic along."""
     spec = calculation._kpts_spec
     size = tuple(int(n) for n in spec.get("size", (1, 1, 1)))
-    for axis, (periodic, n) in enumerate(zip(pbc, size)):
-        if not periodic and n != 1:
-            raise ValueError(
-                f"kpts has {n} points along lattice vector {'abc'[axis]}, which is not "
-                "periodic: use 1 there"
-            )
     return size, bool(spec.get("gamma", False))
+
+
+def model_arguments(calculation):
+    """What the setup reads of the model to decide on the operations that exchange the two spin
+    channels: the functional, the DFT+U request, and the calculation's crystal while it belongs to
+    the structure the views are asked for (it ran or was loaded for those atoms, and they have not
+    changed since), whose own answer replaces the rule (the rule is native,
+    ``kpath::detect_used``): the view then names the group the run averages with."""
+    current = geometry_value(_atoms(calculation)).same_as(calculation._geometry)
+    return {
+        "functional": calculation.xc,
+        "hubbard_u": calculation._hubbard_u,
+        "crystal": getattr(calculation, "periodic_problem", None) if current else None,
+    }
 
 
 def symmetry(calculation):
     """The space group of the calculation's structure, found as the calculation's setup finds it
-    (one native detection: the same tolerances, and the initial moments are read)."""
+    (one native detection: the same tolerances, the initial moments are read, and the operations
+    that exchange the spin channels are kept where the setup keeps them)."""
     geometry, options = detection_arguments(calculation)
     return CrystalSymmetry.from_native(
-        _native.crystal_symmetry(geometry, context=calculation.context, **options))
+        _native.crystal_symmetry(
+            geometry, context=calculation.context, mesh=mesh(calculation),
+            **model_arguments(calculation), **options))
 
 
 def irreducible_zone(calculation):
     """The calculation's k-mesh reduced as the setup reduces it with ``symmetry=True``: by the
     operations its detection keeps that map the mesh onto itself; ``time_reversal`` states what
     time reversal did there."""
-    _, pbc, _, _ = structure(calculation)
-    size, gamma = mesh(calculation, pbc)
+    size, gamma = mesh(calculation)
     geometry, options = detection_arguments(calculation)
-    raw = _native.irreducible_zone(calculation.context, geometry, list(size), gamma=gamma, **options)
+    raw = _native.irreducible_zone(
+        calculation.context, geometry, list(size), gamma=gamma,
+        **model_arguments(calculation), **options)
     return IrreducibleZone(
         size=size,
         gamma=gamma,
@@ -117,8 +122,8 @@ def band_path(calculation, path=None):
     ``path`` is a string of the lattice's high-symmetry labels (``"GXMG"``; a comma jumps), a
     sequence of fractional points, or ``None`` for the lattice's default path.
     """
-    cell, pbc, _, _ = structure(calculation)
-    size, gamma = mesh(calculation, pbc)
+    cell, pbc = structure(calculation)
+    size, gamma = mesh(calculation)
     text, points = path_arguments(path)
     raw = _native.band_path(
         calculation.context, cell, list(pbc), list(size), gamma=gamma, path=text, points=points)

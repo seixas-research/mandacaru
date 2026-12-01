@@ -177,8 +177,9 @@ general it can raise the number of Pauli terms: the representation lowers memory
 not the measurement count.
 
 A double-factorized model has no dense tensor, and what needs one raises
-`NotImplementedError` naming the representation: `mp2_natural_orbitals()`,
-`measurement_scheme="double-factorized"` and the model's `two_body`. Periodic DFT
+`NotImplementedError` naming the representation: `mp2_natural_orbitals()` and the model's
+`two_body`. `measurement_scheme="double-factorized"` needs none: it measures the model's own
+leaves ([the measurement guide](#double-factorized-measurement)). Periodic DFT
 takes only `"dense"`. The analytic force of a molecule is available on part of
 that map, and what is refused is in [the forces guide](#forces-factorized):
 
@@ -209,8 +210,8 @@ dense model's to 6e-12 Ha on 16 spinors and 4e-14 Ha with a frozen pair; at trun
 1e-6 to 1e-2 Ha the change of the exact ground energy (1.8e-11 to 1.5e-5 Ha) stays inside the
 bound (4.6e-9 to 9.6e-3 Ha). Its force is the dense force at a truncation of 0 and
 raises `NotImplementedError` above it; its `measurement_scheme="double-factorized"`
-raises `NotImplementedError` (the plan needs the dense two-body representation, which a
-spinor model takes with complex Givens networks).
+measures the model's own leaves with complex Givens networks, so the measured operator is the
+model's operator, truncation included.
 
 (scalability-force-memory)=
 ### The force and the four-index tensor

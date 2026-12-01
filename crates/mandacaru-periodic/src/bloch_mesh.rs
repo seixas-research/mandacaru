@@ -22,6 +22,21 @@ type Matrix = DMatrix<C64>;
 /// The smallest gap (Hartree) that separates a band group from its neighbors.
 pub const SEPARATION: f64 = 1e-6;
 
+/// The degenerate sets of a k-point's `levels` (ascending): the runs of consecutive bands, each
+/// within [`SEPARATION`] of the next. The states of a set are mixed by whatever gauge the
+/// diagonalization picked, so only quantities summed over a whole set are gauge independent.
+pub fn degenerate_sets(levels: &[f64]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for b in 1..=levels.len() {
+        if b == levels.len() || (levels[b] - levels[b - 1]).abs() > SEPARATION {
+            out.push(start..b);
+            start = b;
+        }
+    }
+    out
+}
+
 /// The indexing of a uniform mesh `origin + i / size` (fractional, C order).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshIndex {
@@ -185,6 +200,34 @@ impl<'a> Sampler<'a> {
         &self,
         mesh: &MeshIndex,
         bands: &[Vec<usize>],
+        visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_at(mesh.points(), |i| mesh.point(i), bands, visit)
+    }
+
+    /// [`Self::visit`] at the listed fractional `points` instead of a whole mesh: the zone of a
+    /// sum that stands for the rest of the mesh by symmetry ([`super::optics::zone`]).
+    pub fn visit_listed(
+        &self,
+        points: &[[f64; 3]],
+        bands: &[Vec<usize>],
+        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_at(
+            points.len(),
+            |i| points[i],
+            bands,
+            |s, frame, _| visit(s, frame),
+        )
+    }
+
+    /// The one loop of [`Self::visit_points`] and [`Self::visit_listed`]: `count` points, point
+    /// `i` at the fractional wave vector `at(i)`.
+    fn visit_at(
+        &self,
+        count: usize,
+        at: impl Fn(usize) -> [f64; 3],
+        bands: &[Vec<usize>],
         mut visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
     ) -> Result<()> {
         if bands.len() != self.channels() {
@@ -200,11 +243,11 @@ impl<'a> Sampler<'a> {
             .checked_add(product(&[c.m, c.m + c.p, 16, 4])?)
             .ok_or(Error::Overflow)?;
         let free = ctx.memory_limit().saturating_sub(ctx.memory_used());
-        let chunk = (free / 4 / per_point.max(1)).clamp(1, mesh.points().max(1));
+        let chunk = (free / 4 / per_point.max(1)).clamp(1, count.max(1));
         ctx.run(|| {
-            for first in (0..mesh.points()).step_by(chunk) {
-                let last = (first + chunk).min(mesh.points());
-                let fractional: Vec<[f64; 3]> = (first..last).map(|i| mesh.point(i)).collect();
+            for first in (0..count).step_by(chunk) {
+                let last = (first + chunk).min(count);
+                let fractional: Vec<[f64; 3]> = (first..last).map(&at).collect();
                 let weights = vec![1. / fractional.len() as f64; fractional.len()];
                 let points = self.setup.matrices_at(ctx, &fractional, &weights)?;
                 if points.len() != fractional.len() {

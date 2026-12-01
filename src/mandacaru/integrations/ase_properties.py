@@ -308,16 +308,19 @@ class ASEProperties:
         ``NotImplementedError``) and ``"independent"`` the whole Fock matrix.
 
         A molecular spinor reference (a spin-orbit dataset or noncollinear moments) propagates
-        its complex spinors with ``xc="lda"``, ``"pbe"`` or ``"hse06"`` (the screened exchange
+        its complex spinors with ``xc="lda"``, ``"pbe"``, ``"pbe+rvv10"``, ``"r2scan"``,
+        ``"r2scan+rvv10"`` or ``"hse06"`` (the screened exchange
         of the four spin blocks, at a Kramers-unpolarized or a magnetized reference) and
-        ``kick="density"``; ``kick="spin"`` raises ``ValueError``, r2SCAN and rVV10
-        ``NotImplementedError``.
+        ``kick="density"``; ``kick="spin"`` raises ``ValueError``.
 
-        A crystal (an insulator; ``xc="lda"``, ``"pbe"`` or ``"r2scan"``, with or without
-        ``hubbard_u``) runs in the velocity gauge: a uniform
-        vector potential of ``strength`` (1/Angstrom; 1/Bohr) along ``direction`` is switched on
-        at ``t = 0`` and the macroscopic current is recorded on the whole Gamma-anchored mesh
-        ``kpts`` (default: the SCF's mesh, rebuilt without symmetry, since the field breaks it).
+        A crystal (an insulator; ``xc="lda"``, ``"pbe"``, ``"pbe+rvv10"``, ``"r2scan"`` or
+        ``"r2scan+rvv10"``, with or without ``hubbard_u``)
+        runs in the velocity gauge: a uniform vector potential of ``strength`` (1/Angstrom; 1/Bohr)
+        along ``direction`` is switched on at ``t = 0`` and the macroscopic current is recorded on the
+        Gamma-anchored mesh ``kpts`` (default: the SCF's), kept to the stars of the field's little group
+        when the SCF used symmetry (``hubbard_u`` and r2SCAN included, a spinor crystal too). The
+        whole mesh is propagated instead, with the reason in the run log, when the SCF used no
+        symmetry, for another ``kpts`` and for a spinor crystal with ``hubbard_u`` or r2SCAN.
         ``kernel="hartree"`` freezes the exchange-correlation potential at the ground state
         (TD-Hartree: RPA with local fields) and ``kernel="independent"`` the whole Hamiltonian
         (independent particles). The view's ``dielectric_function`` is the spectrum, from the current without
@@ -326,7 +329,7 @@ class ASEProperties:
 
         For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is measured first
         by self-consistency at a static field (``diamagnetic_source``; ``kernel="adiabatic"`` or ``"hartree"``).
-        r2SCAN with ``kernel="hartree"``, rVV10, spinor meta-GGA crystals, fractional occupations, metals,
+        r2SCAN with ``kernel="hartree"``, fractional occupations, metals,
         charged cells, hybrid crystals and ``precision="float32"`` raise; DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
         and +U Fock derivative (its spectrum differs from the dielectric function's by the on-site remainder, a model difference). Each call appends a ``[REAL TIME]`` block to the run log.
         """
@@ -344,7 +347,11 @@ class ASEProperties:
 
         ``epsilon(E + i damping)`` on ``energies`` (eV, Ha with ``atomic_units=True``; default 0
         to 20 eV in 0.05 eV steps) from the Kohn-Sham polarizability of the bands on the whole
-        Gamma-anchored mesh ``kpts`` (default: the SCF's mesh, without symmetry). The
+        Gamma-anchored mesh ``kpts`` (default: the SCF's mesh), diagonalized at one k-point per
+        star of the operations the SCF kept and completed by the group average (the whole mesh,
+        with the reason in the run log, for ``kernel="bse"``, a spinor crystal, DFT+U, a meta-GGA,
+        an SCF without symmetry or a ``bands`` window that cuts a degenerate set; for a given
+        ``bands`` window the same numbers to 1e-10 either way). The
         long-wavelength head uses the momentum matrix of the static PAW-LCAO basis, the matrix
         :meth:`get_real_time` reads. ``kernel`` is ``"hartree"`` (the random-phase
         approximation with local fields on the reciprocal vectors ``|G| <= cutoff``,
@@ -369,8 +376,9 @@ class ASEProperties:
         A spinor crystal's momentum matrix carries the velocity ``i [h_SO, r]`` of its
         spin-orbit term, and a DFT+U crystal's the velocity ``i [V_U, r]`` of its +U operator
         (every kernel but ``"independent"`` adds the adiabatic +U kernel; no test gates DFT+U here).
-        Metals, fractional occupations, hybrid and meta-GGA crystals (the velocity of their
-        nonlocal exchange or ``tau`` terms is not in the momentum matrix), ``precision="float32"``,
+        A meta-GGA crystal's momentum matrix carries the exact ``i [V_tau, r]`` velocity of its
+        kinetic-density operator. Metals, fractional occupations, hybrid crystals (the velocity of
+        their nonlocal exchange is not in the momentum matrix), ``precision="float32"``,
         a mesh not closed under ``k -> -k`` and a molecule raise; so do ``kernel="adiabatic"``,
         which is not built. Each call appends a ``[DIELECTRIC FUNCTION]`` block to the run log.
         """
@@ -382,13 +390,16 @@ class ASEProperties:
     def _calculation_owner(self):
         return self
 
-    def _periodic_snapshot(self):
+    def _periodic_snapshot(self, per_spin=None):
         result = self._calculation_owner().result
         if result is None or result.periodic is None:
             raise RuntimeError("run a periodic calculation first")
+        result.periodic.require_spin_summed(per_spin)
         return result.snapshot()
 
-    def _spectrum(self):
+    def _spectrum(self, per_spin=None):
+        """``(eigenvalues, k-point weights)``; ``per_spin`` names a readout that follows one spin channel
+        (the weights serve spin-summed quantities only on a crystal whose operations exchange them)."""
         calculation = self._calculation_owner()
         if calculation.result is None:
             raise RuntimeError("run a calculation before requesting electronic levels")
@@ -400,7 +411,7 @@ class ASEProperties:
             )
             return np.asarray(raw["eigenvalues"]), np.asarray(raw["uniform_weights"])
         if calculation.result.periodic is not None:
-            state = self._periodic_snapshot()
+            state = self._periodic_snapshot(per_spin)
             return np.asarray(state["eigenvalues"]), np.asarray(state["weights"])
         reference = calculation.native_reference
         if reference is None:
@@ -427,10 +438,19 @@ class ASEProperties:
         return self._spectrum()[0].shape[-1]
 
     def get_eigenvalues(self, kpt=0, spin=0):
-        return _native.to_user_units(
-            np.ascontiguousarray(self._spectrum()[0][spin, kpt], dtype=float), "energy")
+        """The eigenvalues (eV) of ``spin`` at the ``kpt``-th k point of the calculation.
+
+        A crystal whose reduced mesh used operations that exchange the two spin channels (an
+        antiferromagnet of plain DFT, see :meth:`irreducible_zone`) raises: its k points are
+        representatives whose weights are valid for spin-summed quantities only, so a per-spin
+        listing would pair eigenvalues with the wrong weights. ``symmetry=False`` or
+        ``symmetry="time_reversal"`` lists every spin at its own points.
+        """
+        return _native.to_user_units(self._spectrum("get_eigenvalues")[0][spin, kpt], "energy")
 
     def get_occupation_numbers(self, kpt=0, spin=0):
+        """The occupations of ``spin`` at the ``kpt``-th k point; refused, like :meth:`get_eigenvalues`,
+        on a crystal whose operations exchange the spin channels."""
         calculation = self._calculation_owner()
         if _bloch.is_supercell(calculation):
             raise NotImplementedError(
@@ -438,7 +458,7 @@ class ASEProperties:
                 "the correlated occupations are in get_spectral_function()"
             )
         if calculation.result is not None and calculation.result.periodic is not None:
-            return self._periodic_snapshot()["occupations"][spin, kpt].copy()
+            return self._periodic_snapshot("get_occupation_numbers")["occupations"][spin, kpt].copy()
         self._spectrum()  # a cached quantum Hamiltonian has no orbital spectrum: raises
         # Rust's occupations: aufbau, or the ensemble of a degenerate frontier shell.
         return np.array(calculation.native_reference.snapshot()["occupation_numbers"][spin])
@@ -452,6 +472,9 @@ class ASEProperties:
         return np.zeros((1, 3))
 
     def get_k_point_weights(self):
+        """The k-point weights (adding up to 1): the share of the whole mesh each point stands for, for
+        spin-summed quantities. A crystal that exchanges the spin channels refuses the per-spin
+        readouts (:meth:`get_eigenvalues`) because these weights do not serve them."""
         return self._spectrum()[1].copy()
 
     @property
@@ -489,6 +512,13 @@ class ASEProperties:
 
         The group the calculation's setup finds: one detection, with the tolerances it uses (1e-4
         bohr for positions, 1e-4 Bohr magneton for moments), and the initial moments are read.
+        A collinear magnet keeps the operations that map each moment onto its opposite, with the
+        exchange of the two spin channels (counted in ``n_unitary``), exactly where the setup keeps
+        them: a plain DFT run (no DFT+U, hybrid, meta-GGA or rVV10 correlation) in which they list
+        fewer irreducible points of the ``kpts`` mesh than the operations that keep every moment,
+        and, once the calculation has a crystal, as that crystal does.
+        The real-space grid, unknown before a run, filters nothing, so a grid that does not carry
+        an operation leaves it out of the calculation but not of this view.
         A cell with a non-periodic axis is read as the crystal that repeats along it.
         """
         return _kspace.symmetry(self._calculation_owner())
@@ -499,7 +529,9 @@ class ASEProperties:
         See :class:`~mandacaru.analysis.kspace.IrreducibleZone`: the irreducible points, their
         weights (adding up to 1) and the star of every mesh point. The group is the subgroup of
         the detected operations that map the mesh onto itself, with time reversal unless the moments
-        are axial vectors. The real-space grid, unknown before a run, filters nothing here.
+        are axial vectors. The operations that exchange the spin channels of a collinear magnet are
+        in it exactly when the setup keeps them (see :meth:`symmetry`).
+        The real-space grid, unknown before a run, filters nothing here.
         """
         return _kspace.irreducible_zone(self._calculation_owner())
 

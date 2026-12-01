@@ -26,6 +26,7 @@ pub mod symmetries;
 pub mod tapering;
 pub mod term_lists;
 pub mod transfer;
+pub mod verification;
 use mandacaru_algebra::{
     self as algebra, amplitude, parallel, sparse, Basis, Encoding, Operator, State,
 };

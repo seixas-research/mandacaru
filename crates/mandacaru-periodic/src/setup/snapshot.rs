@@ -252,6 +252,7 @@ impl PeriodicSetup {
             centers: d.centers.clone(),
             channels: d.channels.clone(),
             symmetry: None,
+            spin_flip_declined: None,
             functional: crystal.functional.clone(),
             precision: crystal.precision,
             relativistic,

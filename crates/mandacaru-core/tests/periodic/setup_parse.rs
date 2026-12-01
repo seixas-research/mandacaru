@@ -244,6 +244,119 @@ fn collinear_moments_select_two_spins_and_keep_the_moment_preserving_symmetry() 
     assert_eq!(strained.moments, [0.7]);
 }
 
+/// `symmetry` is `true`, `false` or "time_reversal" (no operation, `k` and `-k` paired on a
+/// magnet's mesh); anything else is refused by name.
+#[test]
+fn symmetry_is_true_false_or_time_reversal() {
+    let mut input = request();
+    assert!(parse_input_json(&input).unwrap().symmetry);
+    for (value, symmetry, paired) in [
+        (json!(true), true, false),
+        (json!(false), false, false),
+        (json!("time_reversal"), false, true),
+    ] {
+        input["symmetry"] = value;
+        let parsed = parse_input_json(&input).unwrap();
+        assert_eq!(
+            (parsed.symmetry, parsed.collinear.time_reversal),
+            (symmetry, paired)
+        );
+    }
+    for bad in [json!("tr"), json!(1), json!(null)] {
+        input["symmetry"] = bad;
+        let error = parse_input_json(&input).err().unwrap();
+        assert!(error.to_string().contains("symmetry must be"), "{error}");
+    }
+}
+
+/// A collinear magnet keeps the operations that exchange the spin channels unless the run cannot
+/// average a spin-resolved quantity with that exchange: DFT+U, a hybrid, a meta-GGA. The reason
+/// is a sentence, the same one the run log prints.
+#[test]
+fn a_run_that_cannot_exchange_the_spin_channels_says_why() {
+    let mut input = request();
+    input["atoms"] = json!([
+        {"species": 0, "symbol": "Fe", "fractional": [0., 0., 0.], "moment": 2.},
+        {"species": 0, "symbol": "Fe", "fractional": [0.5, 0.5, 0.5], "moment": -2.},
+    ]);
+    let declined = |input: &Value| {
+        parse_input_json(input)
+            .unwrap()
+            .spin_flip_declined()
+            .unwrap()
+    };
+    assert_eq!(declined(&input), None);
+    input["hubbard_u"] = json!({"Fe": {"l": "d", "U": 4.0}});
+    assert!(declined(&input).unwrap().contains("DFT+U"));
+    input["hubbard_u"] = Value::Null;
+    for (functional, mentions) in [
+        ("hse06", "exact exchange"),
+        ("r2scan", "meta-GGA"),
+        ("pbe+rvv10", "rVV10"),
+    ] {
+        input["functional"] = json!(functional);
+        assert!(declined(&input).unwrap().contains(mentions), "{functional}");
+    }
+    input["functional"] = json!("pbe");
+    assert_eq!(declined(&input), None);
+}
+
+/// Time reversal on a mesh without operations pairs the points of a mesh the setup reduces, for a
+/// scalar collinear crystal: whatever cannot be served is refused by name, before any dataset is
+/// used (an option that is not honored never runs another calculation). A spin-orbit crystal with
+/// moments or with two spin channels (even with no moment), a hybrid magnet and explicit k points
+/// are each refused; a plain scalar magnet on a mesh is not. A real-time field is no refusal: the
+/// propagation lists the whole mesh itself and says why.
+#[test]
+fn time_reversal_without_symmetry_refuses_what_it_cannot_serve() {
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let mut input = request();
+    input.as_object_mut().unwrap().remove("kpoints");
+    input["mesh"] = json!({"size": [2, 2, 2], "gamma": true});
+    input["atoms"][0]["moment"] = json!(0.7);
+    input["symmetry"] = json!("time_reversal");
+    let refusal = |input: &Value| {
+        let parsed = parse_input_json(input).unwrap();
+        assert!(parsed.time_reversal_refusal().unwrap().is_some(), "{input}");
+        create_setup(&ctx, parsed, vec![])
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let mut spinor_moment = input.clone();
+    spinor_moment["spinor"] = json!(true);
+    let mut spinor_channels = spinor_moment.clone();
+    spinor_channels["atoms"][0]["moment"] = json!(0.);
+    spinor_channels["spin"] = json!(true);
+    let mut hybrid = input.clone();
+    hybrid["functional"] = json!("hse06");
+    let mut explicit = input.clone();
+    explicit.as_object_mut().unwrap().remove("mesh");
+    explicit["kpoints"] = json!([{"fractional": [0., 0., 0.], "weight": 1.}]);
+    for (what, case, mentions) in [
+        ("a spinor with a moment", &spinor_moment, "spin-orbit"),
+        ("a spinor with two channels", &spinor_channels, "spin-orbit"),
+        ("a hybrid magnet", &hybrid, "hybrid"),
+        ("explicit k points", &explicit, "explicit k points"),
+    ] {
+        let message = refusal(case);
+        assert!(message.contains(mentions), "{what}: {message}");
+        assert!(message.contains("time_reversal"), "{what}: {message}");
+    }
+    // A scalar magnet on a mesh, and a crystal with no moment at all, are served.
+    assert!(parse_input_json(&input)
+        .unwrap()
+        .time_reversal_refusal()
+        .unwrap()
+        .is_none());
+    input["atoms"][0]["moment"] = json!(0.);
+    assert!(parse_input_json(&input)
+        .unwrap()
+        .time_reversal_refusal()
+        .unwrap()
+        .is_none());
+}
+
 #[test]
 fn mixed_relativistic_exchange_flags_are_refused() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();

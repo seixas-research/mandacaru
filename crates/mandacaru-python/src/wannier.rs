@@ -179,6 +179,7 @@ impl PyWannierResult {
             bands: screening_bands,
             coulomb: CoulombBox::parse(coulomb).map_err(error)?,
             workers: None,
+            reduce: true,
         };
         let owner = self.inner.clone();
         let inner = py.detach(|| owner.downfold(&request)).map_err(error)?;

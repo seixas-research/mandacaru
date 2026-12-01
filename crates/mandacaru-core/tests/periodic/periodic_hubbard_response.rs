@@ -275,6 +275,7 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
             spinor: true,
             spin: false,
             symmetry: false,
+            collinear: Default::default(),
             filter_cutoff: None,
             sigma: None,
             dataset_files: Some(files),

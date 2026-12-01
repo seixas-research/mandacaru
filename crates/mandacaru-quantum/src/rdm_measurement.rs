@@ -14,7 +14,21 @@
 //! measured per orbit of the symmetries of a real `Gamma` (`pqrs = qpsr = rspq = srqp`, about
 //! `m^4 / 4` elements) and of `gamma` (`p <= q`), each a sum of at most 64 Pauli strings: the
 //! classical cost is polynomial in the qubit count, with no `2^n` object anywhere.
-use super::{algebra::Term, properties::SpatialRdms, Encoding, C64};
+//!
+//! # A tapered register
+//!
+//! Given the [`Taper`] of the register, each string of an element is mapped to the tapered
+//! register by [`Taper::map_term`], the one owner of the generators, the sector signs and the
+//! reduction, and strings that map to the same tapered string add. A string that does not commute
+//! with a generator has no tapered image. A tapered register holds only states of the sector the
+//! generators fix, and the expectation of a string that anticommutes with a generator is exactly
+//! zero in such a state, so the string is dropped, not refused: an element between orbitals of
+//! different symmetry (`gamma_pq` with `p` and `q` of different irreps) is then measured as the
+//! exact zero it is, and the dropped strings leave no trace in the plan (they are zero for every
+//! state the register can hold, so no measured value depends on them). The tapered register cannot
+//! express the dropped strings at all: on a noisy device a state outside the sector is a state the
+//! circuit cannot reach, and this plan does not measure how far noise took it.
+use super::{algebra::Term, properties::SpatialRdms, tapering::Taper, Encoding, C64};
 use mandacaru_math::{product, Context, Error, Reservation, Result};
 use std::collections::HashMap;
 
@@ -37,6 +51,7 @@ struct Element {
 /// from their measured expectation values.
 pub struct RdmMeasurement {
     pub m: usize,
+    /// The width of the register the strings act on: the tapered one when the plan has a taper.
     pub n_qubits: usize,
     strings: Vec<(u64, u64)>,
     one: Vec<Element>,
@@ -115,15 +130,54 @@ fn canonical(index: [usize; 4]) -> [usize; 4] {
         .fold(index, |best, next| best.min(next))
 }
 
+/// The real coefficients of one element's strings on the tapered register `taper` reduces their
+/// register to; the strings with no tapered image are dropped. The strings are mapped before the
+/// merge is final: distinct strings can land on one tapered string with opposite signs, or on the
+/// identity, so the roundoff filter ([`ZERO`]) must see the sums. They are mapped in key order, so
+/// the sum of a tapered string does not depend on the hash order.
+fn on_tapered_register(
+    taper: &Taper,
+    strings: HashMap<(u64, u64), f64>,
+) -> Result<HashMap<(u64, u64), f64>> {
+    let mut ordered: Vec<_> = strings.into_iter().collect();
+    ordered.sort_unstable_by_key(|a| a.0);
+    let mut mapped = HashMap::with_capacity(ordered.len());
+    for ((x, z), c) in ordered {
+        let string = Term {
+            x,
+            z,
+            coefficient: C64::new(c, 0.),
+        };
+        // A string with no image anticommutes with a generator: zero in the sector, dropped.
+        if let Some(image) = taper.map_term(&string)? {
+            *mapped.entry((image.x, image.z)).or_default() += image.coefficient.re;
+        }
+    }
+    Ok(mapped)
+}
+
 impl RdmMeasurement {
-    /// The measurement of the RDMs of `encoding`'s register. `limit` caps the distinct Pauli
-    /// strings (`measurement_budget["observables"]`): the plan stops and refuses as soon as it
-    /// would need more, before it is complete.
-    pub fn new(ctx: &Context, encoding: &Encoding, limit: Option<usize>) -> Result<Self> {
+    /// The measurement of the RDMs of `encoding`'s register, or of the tapered register `taper`
+    /// reduces it to (the module's tapered-register paragraph). `limit` caps the distinct Pauli
+    /// strings (`measurement_budget["observables"]`) of the register measured: the plan stops and
+    /// refuses as soon as it would need more, before it is complete.
+    pub fn new(
+        ctx: &Context,
+        encoding: &Encoding,
+        taper: Option<&Taper>,
+        limit: Option<usize>,
+    ) -> Result<Self> {
         if encoding.modes % 2 != 0 {
             return Err(Error::Invalid(
                 "measured RDMs need an even spin-blocked register".into(),
             ));
+        }
+        if taper.is_some_and(|t| t.n != encoding.n_qubits()) {
+            return Err(Error::Invalid(format!(
+                "the taper reduces a register of {} qubits, the encoding's has {}",
+                taper.map_or(0, |t| t.n),
+                encoding.n_qubits()
+            )));
         }
         let m = encoding.modes / 2;
         // The elements (at most m^4 / 4 + m^2) with their terms, and the string index.
@@ -137,6 +191,9 @@ impl RdmMeasurement {
                     for t in &encoding.monomial(ctx, product)?.terms {
                         *merged.entry((t.x, t.z)).or_default() += t.coefficient.re;
                     }
+                }
+                if let Some(taper) = taper {
+                    merged = on_tapered_register(taper, merged)?;
                 }
                 let mut constant = 0.;
                 let mut terms = Vec::new();
@@ -165,7 +222,8 @@ impl RdmMeasurement {
                         )));
                     }
                 }
-                Ok((constant != 0. || !terms.is_empty()).then_some(Element {
+                let kept = constant != 0. || !terms.is_empty();
+                Ok(kept.then_some(Element {
                     index: at,
                     constant,
                     terms,
@@ -241,7 +299,7 @@ impl RdmMeasurement {
         }
         Ok(Self {
             m,
-            n_qubits: encoding.n_qubits(),
+            n_qubits: taper.map_or(encoding.n_qubits(), Taper::width),
             strings,
             one,
             two,
@@ -310,17 +368,15 @@ impl RdmMeasurement {
             .collect()
     }
 
-    /// The measurement of `problem`'s RDMs on its register. A tapered problem is refused: its
-    /// circuits live on the tapered register, and the RDM strings would need mapping there.
+    /// The measurement of `problem`'s RDMs on its register: the tapered one when the problem is
+    /// tapered, where its circuits live.
     pub fn of_problem(problem: &super::QuantumProblem, limit: Option<usize>) -> Result<Self> {
-        if problem.taper.is_some() {
-            return Err(Error::Unsupported(
-                "measured reduced density matrices of a tapered problem are not implemented: \
-                 run with taper=False"
-                    .into(),
-            ));
-        }
-        Self::new(&problem.context, &problem.encoding, limit)
+        Self::new(
+            &problem.context,
+            &problem.encoding,
+            problem.taper.as_ref(),
+            limit,
+        )
     }
 
     /// The Pauli strings to measure, qubit zero first; [`Self::assemble`] takes their values in

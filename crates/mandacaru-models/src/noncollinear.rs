@@ -5,8 +5,8 @@
 //! spinor density matrix, whose densities are the four channels, and [`assemble_into`] the
 //! `2m x 2m` operator of four channel matrices, its adjoint. The exchange-correlation of the four
 //! channels takes no spin frame: the gradient reduction of LDA, PBE, their rVV10 forms and HSE06
-//! ([`super::noncollinear_xc`], RD3.24 NC-1 to NC-4 and NC-6), and its four-branch extension for
-//! the meta-GGA ([`super::noncollinear_meta`], NC-5), exact for a collinear state and smooth at
+//! ([`super::noncollinear_xc`]), and its four-branch extension for
+//! the meta-GGA ([`super::noncollinear_meta`]), exact for a collinear state and smooth at
 //! every node of `m`.
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;

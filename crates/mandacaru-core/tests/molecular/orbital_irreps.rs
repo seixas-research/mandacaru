@@ -533,7 +533,7 @@ fn scale(matrix: &DMatrix<f64>) -> f64 {
 
 #[test]
 fn the_sampled_operators_of_aligned_water_keep_both_mirrors_on_the_coarse_grid() {
-    // SD-10: at 0.35 Angstrom the SCF state breaks both mirrors (measured once, `VASQA_LOG.md`),
+    // At 0.35 Angstrom the SCF state breaks both mirrors (measured once, `VASQA_LOG.md`),
     // but the grid, the sampled orbitals and the one-body operators do not.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
@@ -565,7 +565,7 @@ fn the_sampled_operators_of_aligned_water_keep_both_mirrors_on_the_coarse_grid()
 
 #[test]
 fn aligned_water_keeps_c2v_through_the_scf_on_a_resolved_grid() {
-    // SD-10: at 0.20 Angstrom the closed-shell state of the aligned HAO water is C2v: its Fock
+    // At 0.20 Angstrom the closed-shell state of the aligned HAO water is C2v: its Fock
     // matrix and density are invariant under every operation, every orbital has an irrep, and the
     // one-body block of the active space (frozen oxygen 1s, six active orbitals) couples only
     // orbitals of one irrep. At 0.35 Angstrom the same state breaks both mirrors and keeps C2.

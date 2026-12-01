@@ -244,9 +244,8 @@ Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
   ([the spinor active space](#spinor-active-space)).
 - **Two-body model.** The double-factorized `two_body` is available for the energy; its
   force is the dense force at `truncation` 0 and raises above it, and its
-  `measurement_scheme="double-factorized"` raises `NotImplementedError` (a dense spinor
-  model takes that scheme with complex Givens networks)
-  ([Scalability](scalability.md)).
+  `measurement_scheme="double-factorized"` measures the model's own leaves with complex
+  Givens networks ([Scalability](scalability.md)).
 - **Forces.** `ghf` has an analytic force and `vqe` and `adapt-vqe` have the variational
   one ([the spinor force](#forces-variational-spinor)).
 - **Other routes to the same model.** A supplied, loaded or Wannier-downfolded Hamiltonian
@@ -316,7 +315,7 @@ an empty core or any core of closed subshells (`1s 2s 2p` for Si and Cu). A
 partially filled core subshell, or states that do not reproduce the stored core
 density to `1e-7`, leave Hartree–Fock and screened hybrids without a valid core
 operator and raise `ValueError` naming the element. Semilocal Kohn–Sham never
-reads `core_states` ([native cutover](../development/native_cutover.md)).
+reads `core_states`.
 
 ## Why the family is the basis
 

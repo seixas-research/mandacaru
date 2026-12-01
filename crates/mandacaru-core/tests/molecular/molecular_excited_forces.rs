@@ -395,10 +395,10 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
 
 /// The noncollinear kernel of LDA and PBE (T8) against a Richardson central difference of the
 /// spinor Pauli-channel potentials themselves (`noncollinear_xc::evaluate`, the reduction layer
-/// of RD3.24): on a magnetization that turns in space, on a collinear one, and on an unpolarized
+/// of the noncollinear functional): on a magnetization that turns in space, on a collinear one, and on an unpolarized
 /// state. The energy is analytic in `m` everywhere (a function of the polynomial invariants), so
-/// every row is a derivative, a turning change from an unpolarized reference included (RD3.24
-/// NC-2: with a spin axis or a local frame it was not, and that row was printed, not gated). Each
+/// every row is a derivative, a turning change from an unpolarized reference included (with a
+/// spin axis or a local frame it was not, and that row was printed, not gated). Each
 /// row also checks that the potentials are the derivative of the layer's energy (`dE/dt` along
 /// the change against a Richardson difference of `E`).
 #[test]
@@ -406,7 +406,7 @@ fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
     noncollinear_kernel_gate(false);
 }
 
-/// The potentials of the reduction layer on the grid do not depend on the workers (NC-3b): the
+/// The potentials of the reduction layer on the grid do not depend on the workers: the
 /// points are independent and the energy is summed in point order, so one worker and three give the
 /// same bits, for a state that turns in space (the mixture), a collinear one and an unpolarized one
 /// (the corner), LDA, PBE and the semilocal part of HSE06.
@@ -603,7 +603,7 @@ fn noncollinear_kernel_gate(hybrid: bool) {
                 // The bond midpoint of a molecule: a gradient of round-off or less (`omega~` of
                 // order one, which says nothing there). The branch values of the layer differed
                 // by less than their own round-off and the first-order Fock of H2 with three
-                // electrons missed its finite difference by 7.4e-3 of its scale (RD3.24 NC-2c).
+                // electrons missed its finite difference by 7.4e-3 of its scale.
                 (
                     "PBE symmetry point, gradient of round-off",
                     "pbe",
@@ -762,7 +762,7 @@ fn noncollinear_kernel_gate(hybrid: bool) {
 /// (the reference stays unpolarized) and a change `delta` whose magnetization turns, against
 /// Richardson differences of `apply` (LDA, PBE); and at magnetized references whose axis turns in
 /// space, one of them through a node of `m`, along a change `e` with magnetization, for LDA and
-/// PBE alike (the reduction layer of RD3.24 has no frame: the second change is the exact
+/// PBE alike (the noncollinear reduction layer has no frame: the second change is the exact
 /// derivative of the kernel at every reference).
 #[test]
 fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {

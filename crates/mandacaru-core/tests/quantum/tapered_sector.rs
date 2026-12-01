@@ -1,4 +1,4 @@
-//! SY-3.2: the tapered sector. After `taper()` a problem built on the particle-number sector
+//! The tapered sector. After `taper()` a problem built on the particle-number sector
 //! keeps a sector: the image of the number sector's determinants in the reference's Z2 sector,
 //! `Taper::bits` of each, not the whole `2^(n-k)` register.
 //!
@@ -25,7 +25,7 @@ use mandacaru_quantum::{
     QuantumProblem, SolveOptions,
 };
 
-fn options(sector: bool, taper: bool) -> ProblemOptions {
+pub(crate) fn options(sector: bool, taper: bool) -> ProblemOptions {
     ProblemOptions {
         mapping: "jordan_wigner".into(),
         sector,
@@ -178,21 +178,21 @@ fn the_tapered_sector_has_the_size_of_the_image_of_the_symmetry_sector() {
 }
 
 /// The indices of `plain`'s pool that `tapered` kept, in order.
-fn kept_indices(plain: &QuantumProblem, tapered: &QuantumProblem) -> Vec<usize> {
+pub(crate) fn kept_indices(plain: &QuantumProblem, tapered: &QuantumProblem) -> Vec<usize> {
     let dropped: Vec<usize> = tapered.dropped.iter().map(|(i, _)| *i).collect();
     (0..plain.pool.len())
         .filter(|i| !dropped.contains(i))
         .collect()
 }
 
-fn parameters(count: usize, shift: f64) -> Vec<f64> {
+pub(crate) fn parameters(count: usize, shift: f64) -> Vec<f64> {
     (0..count)
         .map(|k| 0.11 * (k as f64 + 1. + shift).sin() + 0.03)
         .collect()
 }
 
 /// The number-sector problem and its tapered sector, from one Hamiltonian.
-fn cases(ctx: &Context) -> Vec<(&'static str, QuantumProblem, QuantumProblem)> {
+pub(crate) fn cases(ctx: &Context) -> Vec<(&'static str, QuantumProblem, QuantumProblem)> {
     let model = molecule(ctx, "H2");
     let plain = model.problem_with(ctx, &options(true, false)).unwrap();
     let tapered = model.problem_with(ctx, &options(true, true)).unwrap();

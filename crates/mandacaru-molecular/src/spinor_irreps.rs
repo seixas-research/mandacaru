@@ -253,7 +253,7 @@ impl MeanField {
             .iter()
             .map(|u| DMatrix::from_fn(n, n, |a, b| u[(order[a], order[b])]))
             .collect();
-        symmetrize_degenerate_blocks(&label, &mut sorted, &matrices)?;
+        symmetrize_degenerate_blocks(&label, None, &mut sorted, &matrices)?;
         let mut frame = DMatrix::<C64>::zeros(n, n);
         for (a, &c) in order.iter().enumerate() {
             frame.set_column(c, &sorted.column(a));

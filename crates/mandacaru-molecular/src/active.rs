@@ -1,5 +1,6 @@
 //! Integral-direct orbital selection and frozen-natural-orbital Hamiltonians.
 use super::double_factorized::{DoubleFactorized, Replay, Representation};
+use super::two_body::{TwoBody, TwoBodyBlocking, SKIPPED_BOUND};
 use super::{
     correlation, frame, invalid, local_correlation, scf, transform, MeanField, MolecularIntegrals,
 };
@@ -586,9 +587,12 @@ impl MeanField {
             self.particles[0] - frozen.len(),
             self.particles[1] - frozen.len(),
         ];
+        let mut blocking = None;
         let mut model = match representation {
             Representation::Dense => {
-                let two = transform::two_electron(ctx, &eri, &c)?;
+                let (two, record) =
+                    two_body_tensor(ctx, &eri, &c, orbital_irreps.as_deref(), &active)?;
+                blocking = record;
                 transform::Model::with_two(ctx, n, particles, one, two, constant, false)?
             }
             Representation::DoubleFactorized { truncation } => {
@@ -596,6 +600,7 @@ impl MeanField {
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };
+        model.two_body_blocking = blocking;
         model.orbital_indices = active;
         model.frozen_indices = frozen;
         model.exchange_madelung = integrals.exchange_madelung()?;
@@ -618,6 +623,59 @@ impl MeanField {
             }));
         }
         Ok(model)
+    }
+}
+
+/// The two-body tensor of the active orbitals `c` (source orbitals `active`), and what was done
+/// about storing it per point-group irrep. With `irreps` (the selection was made with `symmetry`
+/// on) the tensor keeps only the elements whose four orbital irreps multiply to the totally
+/// symmetric one ([`transform::two_electron_blocked`]) when the irreps select it
+/// ([`super::irreps::OrbitalIrreps::blocks`]) and a sample of the elements it leaves out is
+/// below [`SKIPPED_BOUND`]. Otherwise it is the whole packed tensor and the record says why: a
+/// tensor is never cut on a symmetry the integrals were not measured to have. Without `irreps`
+/// nothing is asked and nothing is recorded.
+fn two_body_tensor(
+    ctx: &mandacaru_math::Context,
+    eri: &super::integrals::Eri,
+    c: &DMatrix<C64>,
+    irreps: Option<&super::irreps::OrbitalIrreps>,
+    active: &[usize],
+) -> Result<(TwoBody, Option<TwoBodyBlocking>)> {
+    let Some(irreps) = irreps else {
+        return Ok((transform::two_electron(ctx, eri, c)?, None));
+    };
+    let whole = |reason: String| -> Result<(TwoBody, Option<TwoBodyBlocking>)> {
+        Ok((
+            transform::two_electron(ctx, eri, c)?,
+            Some(TwoBodyBlocking::Whole(reason)),
+        ))
+    };
+    let rule = match irreps.blocks(active) {
+        Ok(rule) => rule,
+        Err(reason) => return whole(reason),
+    };
+    match transform::two_electron_blocked(ctx, eri, c, &rule) {
+        Ok((two, cut)) if cut.largest_skipped <= SKIPPED_BOUND => {
+            Ok((two, Some(TwoBodyBlocking::Blocked(cut))))
+        }
+        Ok((two, cut)) => {
+            drop(two);
+            let measured = if cut.exhaustive {
+                format!("the {} elements the irreps forbid reach", cut.sampled)
+            } else {
+                format!(
+                    "a sample of {} elements the irreps forbid reaches",
+                    cut.sampled
+                )
+            };
+            whole(format!(
+                "{measured} {:.1e} Ha, above {:.0e} Ha: the integrals do not have the \
+                 symmetry of the orbitals",
+                cut.largest_skipped, SKIPPED_BOUND
+            ))
+        }
+        Err(mandacaru_math::Error::Unsupported(reason)) => whole(reason),
+        Err(error) => Err(error),
     }
 }
 

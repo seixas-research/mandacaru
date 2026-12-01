@@ -1030,6 +1030,24 @@ impl PyQuantumProblem {
     fn register_free(&self) -> bool {
         self.inner.is_register_free()
     }
+    /// The verifier a sampling device reads its bit strings through (`enabled`), or `None`: the
+    /// Z2 symmetries of this problem and the signs of its reference determinant, refused by name
+    /// on a tapered register (`verification::Verifier::find`).
+    fn symmetry_verifier(
+        &self,
+        py: Python<'_>,
+        enabled: bool,
+    ) -> PyResult<Option<crate::verification::PyVerifier>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let verifier = py
+            .detach(|| {
+                mandacaru_quantum::verification::Verifier::find(&self.inner.context, &self.inner)
+            })
+            .map_err(error)?;
+        Ok(Some(crate::verification::PyVerifier::new(verifier)))
+    }
     #[getter]
     fn hamiltonian_terms(&self) -> Vec<(String, f64, f64)> {
         self.inner

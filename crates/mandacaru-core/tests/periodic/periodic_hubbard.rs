@@ -761,6 +761,7 @@ fn orthonormal_projector_filled_shell_snapshot_and_spinor_parity() {
         spinor: true,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: None,

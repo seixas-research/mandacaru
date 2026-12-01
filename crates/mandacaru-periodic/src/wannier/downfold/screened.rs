@@ -15,6 +15,7 @@
 use super::{
     coulomb::{truncated, Cell},
     pairs::{Integrals, Pairs},
+    stars::{self, Constrained, QReduction, Stars},
     Screening,
 };
 use crate::{
@@ -45,6 +46,8 @@ pub struct Screened {
     pub blocks: Vec<Block>,
     /// `eps^-1_00(q -> 0)`.
     pub head: f64,
+    /// Which mesh vectors were computed and how the others followed.
+    pub q_reduction: QReduction,
 }
 
 /// The weights `p_a(k) = sum_{n in T} |U_an(k)|^2` of the first `bands` states of a channel's
@@ -92,6 +95,16 @@ fn partner(k: usize, q: [i64; 3], size: [usize; 3]) -> usize {
     (moved[0] * size[1] + moved[1]) * size[2] + moved[2]
 }
 
+/// The index of the mesh point `-q`.
+fn negated(t: usize, cell: &Cell) -> usize {
+    let q = cell.cell_vector(t);
+    partner(
+        0,
+        std::array::from_fn(|a| (-q[a]).rem_euclid(cell.size[a] as i64)),
+        cell.size,
+    )
+}
+
 /// The Kohn-Sham states of a Wannier calculation as the response reads them: every spin channel's
 /// states on the mesh with their weights in the correlated subspace, and the medium.
 pub(crate) struct Rest<'a> {
@@ -102,6 +115,9 @@ pub(crate) struct Rest<'a> {
     pub cell: &'a Cell,
     pub cutoff: f64,
     pub bands: usize,
+    /// Pair the mesh vectors the crystal's symmetry makes equal (the default); `false` computes
+    /// every one.
+    pub reduce: bool,
 }
 
 impl<'a> Rest<'a> {
@@ -175,6 +191,7 @@ impl<'a> Rest<'a> {
             cell,
             cutoff: cutoff.unwrap_or(SCREENING_CUTOFF),
             bands,
+            reduce: true,
         })
     }
 
@@ -239,27 +256,96 @@ impl<'a> Rest<'a> {
     /// `W - v` of every mesh point and the long-wavelength head.
     pub(crate) fn interaction(&self, radius: f64) -> Result<Screened> {
         let cell = self.cell;
-        let ctx = self.medium.ctx;
-        let mut blocks = Vec::with_capacity(cell.cells);
-        let mut origin: Option<(usize, usize)> = None;
         // The mesh points one after another through the shared loop of
         // `periodic::screening::interaction`, which keeps the lanes out of the medium's pool.
         // When the crystal is time-reversal invariant and the constrained target weights keep
         // `p_a(-k) = p_a(k)`, pair `(q, -q)` via `chi_{GG'}(-q)^* = chi_{-G,-G'}(q)`.
-        let can_reduce_q = self.wannier.crystal.time_reversal
-            && (!self.medium.constrained
-                || (0..cell.cells).all(|k| {
-                    let k_vec = cell.cell_vector(k);
-                    let neg_k_vec =
-                        std::array::from_fn(|a| (-k_vec[a]).rem_euclid(cell.size[a] as i64));
-                    let neg_k = partner(0, neg_k_vec, cell.size);
-                    self.weights.iter().all(|ch| {
-                        ch[k]
-                            .iter()
-                            .zip(&ch[neg_k])
-                            .all(|(a, b)| (a - b).abs() < 1e-10)
-                    })
-                }));
+        let energies: Vec<Vec<&[f64]>> = self
+            .states
+            .iter()
+            .map(|channel| channel.iter().map(|state| state.energies).collect())
+            .collect();
+        let constrained = Constrained {
+            weights: &self.weights,
+            energies: &energies,
+        };
+        let can_reduce_q = self.reduce
+            && self.wannier.crystal.time_reversal
+            && (!self.medium.constrained || stars::even_under_inversion(constrained, cell.size));
+        let paired = if can_reduce_q {
+            (0..cell.cells).filter(|&t| t <= negated(t, cell)).count()
+        } else {
+            cell.cells
+        };
+        // The space group's stars, where they leave fewer vectors than the pairing does.
+        let stars = if self.reduce {
+            match stars::find(&self.wannier.crystal, cell, constrained)? {
+                Stars::Reduced {
+                    representatives, ..
+                } if representatives.len() >= paired => Stars::Declined(format!(
+                    "the operations of the space group leave {} mesh vectors, no fewer than the {paired} \
+                     of time reversal",
+                    representatives.len()
+                )),
+                found => found,
+            }
+        } else {
+            Stars::Declined("every mesh vector was asked for".into())
+        };
+        let (mut blocks, q_reduction) = match &stars {
+            Stars::Reduced {
+                representatives,
+                operations,
+                ..
+            } => (
+                self.starred_blocks(&stars)?,
+                QReduction {
+                    mesh: cell.cells,
+                    paired,
+                    computed: representatives.len(),
+                    operations: *operations,
+                    declined: None,
+                },
+            ),
+            Stars::Declined(why) => (
+                self.paired_blocks(can_reduce_q)?,
+                QReduction {
+                    mesh: cell.cells,
+                    paired,
+                    computed: paired,
+                    operations: 0,
+                    declined: Some(why.clone()),
+                },
+            ),
+        };
+        let head = long_wavelength_head(
+            self.wannier,
+            &self.medium,
+            cell,
+            &self.states,
+            &self.weights,
+            self.cutoff,
+            self.bands,
+        )?;
+        // The mesh's first vector is `q = 0` and keeps its own `G = 0` slot, which the head fills.
+        let at = blocks[0]
+            .m
+            .iter()
+            .position(|v| *v == [0, 0, 0])
+            .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
+        blocks[0].delta[(at, at)] = C64::new((head - 1.) * truncated(0., radius), 0.);
+        Ok(Screened {
+            blocks,
+            head,
+            q_reduction,
+        })
+    }
+
+    /// `W - v` of every mesh point, one polarizability each, or one per time-reversal pair.
+    fn paired_blocks(&self, can_reduce_q: bool) -> Result<Vec<Block>> {
+        let cell = self.cell;
+        let ctx = self.medium.ctx;
+        let mut blocks = Vec::with_capacity(cell.cells);
         let reciprocal = 2.0
             * std::f64::consts::PI
             * cell
@@ -328,13 +414,6 @@ impl<'a> Rest<'a> {
         )?;
         for (t, (correction, g)) in solved.into_iter().enumerate() {
             let q_cell = cell.cell_vector(t);
-            if t == 0 {
-                let head = g
-                    .iter()
-                    .position(|v| *v == [0, 0, 0])
-                    .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
-                origin = Some((blocks.len(), head));
-            }
             blocks.push(Block {
                 m: g.iter()
                     .map(|v| std::array::from_fn(|a| cell.size[a] as i64 * v[a] + q_cell[a]))
@@ -342,18 +421,59 @@ impl<'a> Rest<'a> {
                 delta: correction,
             });
         }
-        let head = long_wavelength_head(
-            self.wannier,
-            &self.medium,
-            cell,
-            &self.states,
-            &self.weights,
-            self.cutoff,
-            self.bands,
+        Ok(blocks)
+    }
+
+    /// `W - v` of every mesh point from the star representatives alone: each representative's
+    /// block is solved, and a star member's is the same matrix on the rotated vectors
+    /// (conjugated after time reversal), `delta_{W^-T Q, W^-T Q'}(W^-T q) = delta_{QQ'}(q)`.
+    fn starred_blocks(&self, stars: &Stars) -> Result<Vec<Block>> {
+        let Stars::Reduced {
+            reach,
+            representatives,
+            ..
+        } = stars
+        else {
+            return Err(invalid("a declined reduction has no stars to rotate"));
+        };
+        let cell = self.cell;
+        let solved = solve(
+            self.medium.ctx,
+            representatives.len(),
+            |i| self.polarizability(cell.cell_vector(representatives[i])),
+            |_, solution, _, g| Ok((solution.correction, g)),
         )?;
-        let (at, g0) = origin.ok_or_else(|| invalid("screened mesh is missing q = 0"))?;
-        blocks[at].delta[(g0, g0)] = C64::new((head - 1.) * truncated(0., radius), 0.);
-        Ok(Screened { blocks, head })
+        let mut blocks = Vec::with_capacity(cell.cells);
+        for (t, r) in reach.iter().enumerate() {
+            let at = representatives
+                .binary_search(&r.representative)
+                .map_err(|_| invalid("a mesh vector has no representative among the stars'"))?;
+            let (correction, g) = &solved[at];
+            let own = cell.cell_vector(r.representative);
+            let q = cell.cell_vector(t);
+            let m: Vec<[i64; 3]> = g
+                .iter()
+                .map(|v| {
+                    r.frequencies(std::array::from_fn(|a| cell.size[a] as i64 * v[a] + own[a]))
+                })
+                .collect();
+            if m.iter()
+                .any(|v| (0..3).any(|a| (v[a] - q[a]).rem_euclid(cell.size[a] as i64) != 0))
+            {
+                return Err(invalid(
+                    "a rotated screening vector left the mesh vector it stands for",
+                ));
+            }
+            blocks.push(Block {
+                m,
+                delta: if r.reversed {
+                    correction.map(|c| c.conj())
+                } else {
+                    correction.clone()
+                },
+            });
+        }
+        Ok(blocks)
     }
 }
 

@@ -199,6 +199,31 @@ fn selected_base_ops(
 }
 
 impl DoubleGroup {
+    /// The number of unitary operations of `ops` that keep `k_frac` (up to a reciprocal lattice
+    /// vector), which is half the order of the double group [`Self::from_description`] builds
+    /// there: the size to check before paying for its group algebra.
+    pub fn little_group_order(
+        ops: &crate::description::Operations,
+        lattice: &Matrix3<f64>,
+        k_frac: [f64; 3],
+    ) -> Result<usize> {
+        let rotations: Vec<Matrix3<i32>> = ops
+            .rotations
+            .iter()
+            .map(|r| Matrix3::from_row_slice(r))
+            .collect();
+        let candidates: Vec<usize> = (0..rotations.len()).collect();
+        let (unitary, _) = selected_base_ops(
+            &rotations,
+            &ops.translations,
+            &candidates,
+            lattice,
+            ops.anti_unitary.as_deref(),
+            k_frac,
+        )?;
+        Ok(unitary.len())
+    }
+
     /// Construct the crystallographic or magnetic double group (optionally at `k_frac`; `None`
     /// selects `Gamma = [0, 0, 0]`) from snapshot `description::Operations`.
     pub fn from_description(

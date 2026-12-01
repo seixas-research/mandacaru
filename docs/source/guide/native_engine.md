@@ -105,17 +105,17 @@ retains its original context, so configure that context at its origin:
 | Molecular DFT | `lda`, `pbe`, `r2scan`, `hse06`, `pbe+rvv10`, `r2scan+rvv10` | Forces: analytic for all-electron and PAW-LCAO bases (HSE06 and the rVV10 pairings included, [Forces](forces_relaxation.md)) |
 | Molecular excited states | Linear-response TD-DFT (`lda`, `pbe`, `r2scan`, `hse06`, with or without DFT+U; `hse06` with `hubbard_u` raises by name) and CIS/TDHF, closed shell and open shell, with the transition density as a volumetric field and, for `lda` and `pbe`, the one-center exchange-correlation diagnostic beside the Hartree one; the two-component response of a spinor reference with `lda` and `pbe`, with `hse06` at a Kramers-unpolarized reference, and of two-component Hartree–Fock (TDHF), Casida on a magnetized one included (a dense solve where both spins flip); the energy and analytic forces of one excited state (`excited_state=`) | The rVV10 pairings raise; a spinor reference with `r2scan` or rVV10, or with a hybrid at a magnetized reference, raises; a crystal takes only the insulating Bethe-Salpeter route of `get_excitations` (Tamm-Dancoff, or the coupling form with `approximation="casida"`); `excited_state=` needs a PAW-LCAO basis, and the forces of a spinor reference, with or without DFT+U, need `lda` or `pbe` (a magnetized one also needs no spin-orbit dataset and, with `pbe`, a minority spin), so a spinor `hse06` or `ghf` state has roots but no excited-state force ([Excited states](excited_states.md)) |
 | Periodic DFT | LDA, PBE, r²SCAN, HSE06 (on the whole k mesh, its time-reversal half, or the mesh reduced by the space group, or by the magnetic group for a magnetic spinor crystal; [DFT](dft.md)) and rVV10 pairings, occupations, spectra, analytic forces and stress (Rust, rVV10 included); DFT+U on one `d` or `f` shell per element (Dudarev or Liechtenstein, fully localized limit, linear-response U, on a symmetry-reduced k mesh; analytic forces and stress, also on the screened hybrid `hse06` for an unpolarized, spin-polarized or antiferromagnetic crystal, on the whole mesh, its time-reversal half or a reduced mesh; [DFT+U](dft_u.md)) | The crystal is built entirely in Rust; DFT+U with `hse06` is open for a spinor (spin-orbit) crystal and raises by name there, as do `hubbard_response`, excited states, real time and Wannier or cRPA on a hybrid with `hubbard_u`, and `precision="float32"` |
-| Quantum methods | UCCSD and HVA VQE, fermionic/singlet-adapted/qubit/QEB/CEO/spin-orbit/generalized spin-orbit ADAPT, shared subspace searches, VASQA and VALSQA with their ranker and graph proposal models, Z2 tapering and the double-factorized two-body representation, with analytic forces on a molecule (the dense force at truncation 0, the exact derivative of the truncated operator on every molecular route; [the forces guide](forces_relaxation.md)) | The `singlet` pool needs a closed-shell reference and the state vector (a circuit run raises at construction; an open-shell reference, a subspace method and `energy_levels()` raise by name); a spin-orbit molecule or supercell runs the quantum methods on its spinor (GHF) model, with the `spin-orbit-generalized` pool by default for `adapt-vqe` (and for `subspace-adapt-vqe`, on a molecule) and the `spin-orbit` pool for the others; `subspace-vqe` (on a molecule), `subspace-vasqa` and `subspace-valsqa` raise there with their default pool and need `pool="spin-orbit-generalized"`; other ansätze remain unported; the force of a double-factorized model raises on a PAW supercell that drops pairs, over complex Bloch orbitals, and where a kept and a dropped eigenvalue of a Cholesky leaf are less than 1e-5 apart in relative magnitude; the forces of a quantum method on a crystal are analytic on a PAW-LCAO supercell (that of a spin-orbit dataset included) and central finite differences on an HAO or Gaussian basis, and its stress raises; a spin-orbit supercell has its unfolded spinor bands, its spectral function at the mesh points and Bloch spinors under `crystal_orbitals="k-space"`, while its finite-size corrections and its k-space orbitals with an active space or a factorized two-body raise by name |
+| Quantum methods | UCCSD and HVA VQE, fermionic/singlet-adapted/qubit/QEB/CEO/spin-orbit/generalized spin-orbit ADAPT, shared subspace searches, VASQA and VALSQA with their ranker and graph proposal models, Z2 tapering and the double-factorized two-body representation, with analytic forces on a molecule (the dense force at truncation 0, the exact derivative of the truncated operator on every molecular route; [the forces guide](forces_relaxation.md)) | The `singlet` pool needs a closed-shell reference and the state vector (a circuit run raises at construction; an open-shell reference, a subspace method and `energy_levels()` raise by name); a spin-orbit molecule or supercell runs the quantum methods on its spinor (GHF) model, with the `spin-orbit-generalized` pool by default for `adapt-vqe` (and for `subspace-adapt-vqe`, on a molecule) and the `spin-orbit` pool for the others; `subspace-vqe` (on a molecule), `subspace-vasqa` and `subspace-valsqa` raise there with their default pool and need `pool="spin-orbit-generalized"`; other ansätze are not available; the force of a double-factorized model raises on a PAW supercell that drops pairs, over complex Bloch orbitals, and where a kept and a dropped eigenvalue of a Cholesky leaf are less than 1e-5 apart in relative magnitude; the forces of a quantum method on a crystal are analytic on a PAW-LCAO supercell (that of a spin-orbit dataset included) and central finite differences on an HAO or Gaussian basis, and its stress raises; a spin-orbit supercell has its unfolded spinor bands, its spectral function at the mesh points and Bloch spinors under `crystal_orbitals="k-space"`, while its finite-size corrections and its k-space orbitals with an active space or a factorized two-body raise by name |
 | Correlation | Closed-shell and open-shell MP2/FNO active spaces, thresholds, frozen cores and correlating-pair constraints | `dlpno-mp2` is closed shell only and takes `pno_cutoff`, `full_domains` and `amplitude_tolerance` ([active spaces](active_space.md)); its force exists at force-grade settings only (`pno_cutoff` 0, `full_domains` true, `amplitude_tolerance` at most 1e-12, no frozen orbitals) and raises otherwise ([the force](forces_relaxation.md)); correlating pairs do not combine with symmetry-preserving selection |
 | Persistence | Native JSON and Parquet Hamiltonians, native Parquet pseudopotential datasets, crystals and completed checkpoints; the Parquet container, Snappy and ZSTD decoding and ZSTD encoding are in Rust, with no Python Parquet package ([Parquet files](#native-parquet)) | Parquet files with nulls, nested columns or GZIP, Brotli and LZ4 pages raise; provider job lifecycle integration remains incomplete |
 
 Unsupported combinations raise errors. What is planned but not yet available is
-collected in [not yet available](#not-yet-available), and the
-[cutover page](../development/native_cutover.md) records what is native, what is
-still partial and what raises. By its boundary the numerical migration is
-complete: the Python that remains is validation, hand-off, result views and log
-tables. One item is still orchestrated from Python, the finite-difference forces
-of a quantum method on a crystal. A complete exchange–correlation catalog is not enabled. A checkpoint
+collected in [not yet available](#not-yet-available), and
+[the engine page](../development/engine.md) records the contracts and safeguards
+behind these calculations. The Python layer is validation, hand-off, result views
+and log tables. The finite-difference forces of a quantum method on an HAO or
+Gaussian crystal run in the engine from one request. A complete exchange–correlation
+catalog is not enabled. A checkpoint
 supplies a compatible warm start and, for SLSQP and BFGS, the optimizer's
 curvature estimate ([checkpoints](checkpoints_qpe.md)); it does not restore a
 partially completed iteration.
@@ -124,7 +124,7 @@ partially completed iteration.
 ## Parquet files
 
 Hamiltonian caches and pseudopotential datasets are Parquet files that
-`mandacaru-core` reads and writes itself; Mandacaru neither declares nor imports
+`mandacaru-parquet` reads and writes itself; Mandacaru neither declares nor imports
 `fastparquet`, `pandas` or `pyarrow`. The `engine=` and `codec=` keywords of
 earlier releases are gone with no alias (they raise `TypeError`); `compression=`
 accepts `zstd`, `uncompressed` and `none`.
@@ -149,10 +149,11 @@ accepts `zstd`, `uncompressed` and `none`.
 
 ## Developer entry points
 
-`mandacaru-core` has no Python dependency. Its `math` module owns grids, FFTs,
-reciprocal operators and eigensolvers, and `models` owns the canonical functional
-definitions. Molecular, periodic and quantum solvers use those shared layers.
-`mandacaru-python` validates arrays and transfers ownership at the PyO3 boundary.
+No crate but `mandacaru-python` has a Python dependency. `mandacaru-math` owns grids,
+FFTs, reciprocal operators and eigensolvers, and `mandacaru-models` owns the canonical
+functional definitions. Molecular, periodic and quantum solvers use those shared
+layers. `mandacaru-python` validates arrays and transfers ownership at the PyO3
+boundary.
 
 Periodic setup sends small JSON metadata and typed NumPy buffers. Arrays are
 copied once into checked Rust allocations before detached work, and returned

@@ -183,6 +183,33 @@ pub fn average(grid: [usize; 3], maps: &[NodeMap], field: &[f64], out: &mut [f64
     });
 }
 
+/// The group average of a three-component field (`field` and `out` hold the x, y and z blocks of
+/// one value per node of `grid`): `out(k) = (1/|G|) sum_o matrices[o] field(image_o(k))`, the sum
+/// in the order of `maps`. `matrices[o]` is what turns the vector at the image node back into the
+/// frame of `k`: the transpose of the rotation for a polar vector (a current), of `det R` times
+/// the rotation (and the sign of time reversal) for an axial one (a magnetization).
+pub fn average_vectors(
+    grid: [usize; 3],
+    maps: &[NodeMap],
+    matrices: &[nalgebra::Matrix3<f64>],
+    field: &[f64],
+    out: &mut [f64],
+) {
+    assert_eq!(maps.len(), matrices.len(), "one matrix per node map");
+    let n = field.len() / 3;
+    let inv_n = 1. / maps.len() as f64;
+    walk(grid, maps, |k, images| {
+        let mut sum = nalgebra::Vector3::<f64>::zeros();
+        for (&p, matrix) in images.iter().zip(matrices) {
+            sum += matrix * nalgebra::Vector3::new(field[p], field[n + p], field[2 * n + p]);
+        }
+        let average = sum * inv_n;
+        out[k] = average[0];
+        out[n + k] = average[1];
+        out[2 * n + k] = average[2];
+    });
+}
+
 /// Calls `f(k, images)` for every flat node `k`, in order, with `images[o]` the flat node that
 /// `maps[o]` sends it to: the loop of a symmetrization (a sum over the operations, node by node, in
 /// the order of `maps`). The images advance along each grid row as in [`NodeMap::for_each`]. Every

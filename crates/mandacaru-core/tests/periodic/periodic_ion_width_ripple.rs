@@ -185,6 +185,7 @@ fn cell_solve(
         spinor: false,
         spin: false,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: Some(free_wavevector(200.).unwrap()),
         sigma: Some(sigma),
         dataset_files: Some(files),

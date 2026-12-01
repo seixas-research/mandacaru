@@ -213,6 +213,29 @@ are dropped; the energy differs from the exact one by about $4\times10^{-13}$ Ha
 $3\times10^{-14}$ Ha for H$_2$ in the `HAO` basis). `problem.factorized_measurement` reports
 the number of bases, the longest Givens network and the discarded tensor norm.
 
+A model whose `two_body` is already double-factorized is not factorized a second time: the
+plan reads that model's own leaves, so the measured operator is the model's operator by
+construction, with the model's truncation (the plan applies no cutoff of its own, and its
+discarded tensor norm is zero; the bound on the energy is the model's, in its `two_body`
+record). A dense model takes its leaves from the plan's own cutoff, as above. Over Bloch
+orbitals (`crystal_orbitals="k-space"`) the leaves of such a model are split by crystal-momentum
+transfer, and each part is one basis, so the plan measures only the momentum-conserving pairings
+of the leaves: a leaf becomes up to $N_k$ bases, each a Hermitian one-body matrix whose square is
+measured after the rotation that diagonalizes it. The parts of a transfer pair $\pm Q$ are complex
+Hermitian, and they take the complex Givens networks of the spinor route; the spin-free route
+(real orbitals, meshes of at most two points per lattice vector) has real parts only. The memory
+of the plan is polynomial in the number of qubits: a basis holds a rotation and a diagonal
+observable of at most $n^2$ strings.
+
+The price of reading the model's leaves is more bases than the plan of the dense tensor, whose
+factorization has the rank of the pair spectrum, not the rank of the Cholesky vectors times the
+parts. On the H$_2$ chain in the `HAO` basis the plan has 19 bases on 2 cells (the dense tensor's
+own: 11), 64 on 3 cells (22) and 137 on 4 cells (37), with 541, 4268 and 16305 diagonal strings
+against 331, 1480 and 4485 (the model's truncation is 0 on 2 and 3 cells and 1e-4 Ha on 4
+cells). What the extra bases buy is that the operator a device measures is the
+model's operator, truncation and momentum selection included, and that no dense tensor is
+formed.
+
 * **The cost is priced before the first job.** The $L + 1$ bases are one batch of circuits, so
   on a Qiskit device an energy costs one job (or $\lceil (L + 1) / \text{limit} \rceil$ under
   `max_bases_per_job`) and $(L + 1)\times$ `shots` shots (times the resilience multipliers):
@@ -229,13 +252,38 @@ the number of bases, the longest Givens network and the discarded tensor norm.
 * **The pool gradients of `adapt-vqe` stay on the commuting groups.** The commutator
   $[H, A_k]$ is not diagonal in any leaf basis; only the energies are factorized.
 * **What it refuses.** A circuit device is required (the state-vector solver measures
-  nothing). The molecular integrals must be available: a supplied or loaded Hamiltonian
-  (`hamiltonian=`, `load_hamiltonian=`), a crystal and a spinor or complex model raise
-  `ValueError`, as do mappings other than Jordan-Wigner (the scheme reads occupations off
-  the computational basis), `taper=True` and `ansatz="hva"`. Nothing falls back to another
-  scheme.
+  nothing). The integrals must be available: a supplied or loaded Hamiltonian
+  (`hamiltonian=`, `load_hamiltonian=`) raises `ValueError`, as do mappings other than
+  Jordan-Wigner (the scheme reads occupations off the computational basis), `taper=True`
+  and `ansatz="hva"`, and so does a spin-free model whose integrals are complex (its
+  basis rotations are real; a spinor model takes complex ones, and a crystal takes the
+  scheme on the model its `crystal_orbitals` builds, as above). Nothing falls back to
+  another scheme.
 * **The shot path stays polynomial.** The factorization works on the $M^4$ integrals and an
   $M^2\times M^2$ pair matrix, never on a $2^n$ object.
+
+(symmetry-verification)=
+## Cleaner counts: symmetry verification
+
+`Mandacaru(symmetry_verification=True)` (off by default) post-selects the measured bit strings on
+the Z2 symmetries of the reference. The generators come from the search that `taper=True`
+uses, and each has the sign the reference determinant gives it. A bit string with a wrong sign
+is a readout or gate error and is discarded before the estimate, so the values and their
+standard errors are those of the kept shots; a basis whose every shot is discarded is refused
+by name. A generator is checked only in a basis where it is diagonal (it commutes with every
+Pauli rotation that prepared the state and with the measured letters); a basis where none
+applies is left untouched, and the run log says so. The check costs no extra shots, and a
+noiseless device keeps all of them. On a seeded noisy H$_2$ (4 qubits, a readout flip of 0.06
+per bit, 8000 shots per basis, one ansatz point) the plain energy was -0.685194 Ha, the verified
+one -0.809527 Ha and the exact one -0.813950 Ha, with 97.92 % of the shots kept and 2 of the 10
+bases verified: the other 8 are read after X or Y rotations that touch every qubit, so no
+generator is diagonal there. It needs counts, so `shots > 0` on a provider that returns them; only the Braket
+provider does, and the Qiskit Estimator (every IBM device) returns expectation values and is
+refused at construction, as are `shots=0` and `taper=True`
+([the option](#options-reference)). The measured RDMs are post-selected too, but their
+statistical errors use the nominal shots, not the kept ones. The error of an energy and the
+error of a device force use the shots each basis kept; an energy basis that the verifier has
+no count of is refused by name, never priced at the nominal shots.
 
 (adapt-on-a-device)=
 ## ADAPT-VQE on a device
@@ -333,8 +381,10 @@ density matrices of the optimized circuit (`measured_rdms()`) and `get_forces()`
 is the analytic force on them, with a propagated statistical error
 ([forces of a VQE or ADAPT-VQE state](#forces-variational)). Re-measuring an
 optimized state with `remeasure()` and a separate `measurement_provider` are not
-implemented, and neither are measured density matrices or the device force for a
-tapered register (its force on the local state vector runs) or for `vasqa` and `valsqa`; see
+implemented, and neither is the device force for `vasqa` and `valsqa`. A tapered
+register measures its density matrices and has the device force too (the RDM strings
+are mapped to the tapered register; those that do not commute with a generator have
+zero expectation in the sector and are dropped); see
 [what is not yet available](#not-yet-available) and
 [what returns forces](#forces-available).
 

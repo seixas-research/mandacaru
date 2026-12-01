@@ -3,10 +3,10 @@
 Mandacaru has two layers with one boundary between them. **Rust owns the numerics**:
 arrays, integrals, mean-field iterations and variational optimization. **Python is the
 interface**: the ASE calculator, array conversion, visualization and the adapters for
-quantum-computing services. Numerical work moves to Rust before its Python is deleted;
-there is no fallback to Python and no execution selector, and an unsupported request
-raises instead of selecting a different calculation. The state of that move is on
-[the cutover page](native_cutover.md).
+quantum-computing services. There is no fallback to Python and no execution selector,
+and an unsupported request raises instead of selecting a different calculation. The
+contracts and safeguards of the engine are on [the engine page](engine.md), and what
+each calculation supports is in [the native calculations guide](../guide/native_engine.md).
 
 ```text
 ASE Atoms / Geometry + options + CalculationResources
@@ -54,11 +54,32 @@ Python, so there is one list of exchange-correlation functionals.
 
 ## The Python layer
 
-`src/mandacaru/` is the interface layer. By the boundary of the cutover page it
-holds no numerics: what the numerics budget there still counts is option
-validation, array hand-off, result views, log tables and one SDK import probe
-(the zero tier, which covers the basis, pseudopotential and PAW-adapter modules,
-shows no hard counter), and no new numerical routine is added in Python.
+`src/mandacaru/` is the interface layer and holds no numerics: no new numerical
+routine is added in Python. A package is clean when none is left in it, and what
+remains is option validation, array hand-off, result views, log tables and the SDK
+adapters.
+
+`scripts/numerics_budget.py` measures this. For every module of `src/mandacaru` it
+counts the Python that still does numerical work: NumPy and SciPy calls outside array
+hand-off, `@`, `math` calls, builtin reductions, loops and comprehensions over data,
+dynamic access to numerical modules and imports outside the allowlist. It reads the
+syntax tree, so docstrings, comments and strings score zero, and an alias, a
+from-import or a function-local import is still counted.
+`test/architecture/python_numerics_budget.toml` is the allowlist, one row per module
+with its measured counts. A row can only be lowered. The zero tier (the
+`pseudopotentials`, `basis`, `integrals` and `models` packages and the PAW
+integrations, the `integrations/paw*.py` modules) is budgeted at zero hard counters:
+its rows name a closed category (hand-off, validation or result view), and a module
+without a row there is budgeted at zero. Every other module (the calculator, the
+quantum side and the utilities) is ratchet-only: its counts can only fall. The one
+row with a counter of its own is `backends/providers.py`, whose only count is the SDK
+import probe: `provider_available` imports the SDK on purpose, because the import
+proves that it loads. Function-level exceptions waive the exact counts of one
+function in a closed category (hand-off, validation or log-table, the last for the
+printed tables). `python scripts/check_architecture.py` runs the comparison, and
+`python scripts/numerics_budget.py --ratchet` records a port by lowering the row. A
+budget row at zero is necessary but not sufficient evidence that a package is clean,
+so each package is also reviewed by reading the code.
 
 | Module | Role |
 | --- | --- |
@@ -148,8 +169,8 @@ checked by tests.
    sweep in `test/utils/test_bibliography.py` fails without one.
 6. **Documentation.** Add the row to [the methods table](../reference/methods.md)
    (`test/test_docs_links.py` compares the table with `METHODS`), write the guide,
-   put anything partial in [the not-yet-available table](../reference/not_yet_available.md)
-   and update the cutover page.
+   put anything partial in [the not-yet-available table](../reference/not_yet_available.md),
+   and update [the engine page](engine.md) when the method changes a contract it states.
 7. **Example.** Add a numbered script to the matching `examples/` category and run it
    with `scripts/check_examples.py`.
 
@@ -164,5 +185,5 @@ checked by tests.
 | `python scripts/check_examples.py` | Runs disposable copies of the examples and records failures, convergence and peak native allocation. Heavy examples have no default time limit; outbound connections are blocked so hardware examples cannot submit jobs. |
 | `make -C docs html SPHINXOPTS="-W"` and `test/test_docs_links.py` | The manual: warnings are errors, and every link and code sample is checked against the code. |
 
-Passing the native tests does not certify the examples or the full scientific suite,
-and none of these checks claims parity for the remaining legacy modules.
+Passing the native tests does not certify the examples or the full scientific suite;
+each check covers only what it names.

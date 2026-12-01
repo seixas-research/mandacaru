@@ -20,10 +20,11 @@
 //! channel with no occupied or no empty orbital contributes no transitions.
 use super::{
     invalid,
-    lane::{GridLane, Kernels},
+    lane::{GridLane, GridWork, Kernels, Lanes},
+    packed::{GridUse, Group, View},
     response::{check_reference, local_elements, mo_samples, pair_density, Factors},
     restricted::{
-        columns, contract, exchange_products, local_elements_on, pair_density_on, spread, Products,
+        add_pair_density_on, contract, exchange_products, local_elements_on, spread, Products,
         Selection,
     },
     Operator, Spin,
@@ -78,6 +79,8 @@ pub struct Unrestricted<'a> {
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
     /// The orbital-pair products applied so far (`super::restricted`).
     products: Products,
+    /// The grid lanes of the operator and the whole-grid work they have done (`super::lane`).
+    lanes: Lanes,
 }
 
 impl<'a> Unrestricted<'a> {
@@ -196,6 +199,7 @@ impl<'a> Unrestricted<'a> {
             hubbard: None,
             nonlocal: None,
             products: Products::default(),
+            lanes: Lanes::default(),
         };
         if coupling == realtime::Kernel::Independent {
             return Ok(operator);
@@ -477,7 +481,7 @@ impl<'a> Unrestricted<'a> {
             })
             .collect();
         if self.channels.iter().any(|c| c.samples.is_some()) {
-            let grid = GridLane::columns(
+            let grid = self.lanes.columns(
                 self.integrals,
                 self.poisson,
                 &self.kernels(),
@@ -713,18 +717,24 @@ impl Operator for Unrestricted<'_> {
     fn products(&self) -> u64 {
         self.products.get()
     }
+    fn work(&self) -> GridWork {
+        self.lanes.work()
+    }
+    fn release(&self) {
+        self.lanes.release();
+    }
 }
 
-impl<'a> super::Restrict for Unrestricted<'a> {
-    type On<'s>
-        = RestrictedUnrestricted<'s, 'a>
+impl<'a> Group for Unrestricted<'a> {
+    type View<'s>
+        = UnrestrictedView<'s, 'a>
     where
         Self: 's;
-    fn restrict<'s>(&'s self, members: &[usize]) -> Result<Self::On<'s>> {
+    fn view<'s>(&'s self, members: &[usize]) -> Result<Self::View<'s>> {
         let refuse = |term: &str| {
             Err(mandacaru_math::Error::Unsupported(format!(
-                "the response operator has a {term} term with no pair-restricted form, so it \
-                 cannot be solved by irrep"
+                "the response operator has a {term} term with no pair-restricted form, so its \
+                 applications cannot be taken apart by irrep"
             )))
         };
         if self.meta.is_some() {
@@ -736,15 +746,22 @@ impl<'a> super::Restrict for Unrestricted<'a> {
         if self.polarization.is_some() {
             return refuse("spin-polarization of a screened hybrid");
         }
+        if self.exchange != 0. && !self.factor_coulomb {
+            return refuse("screened-hybrid exchange");
+        }
+        // Checked once here: a view's applications return plain vectors and cannot refuse, so a
+        // Coulomb kernel without its factors would otherwise drop its term in silence.
+        if self.factor_coulomb && self.channels.iter().any(|c| c.factors.is_none()) {
+            return Err(invalid("the Coulomb kernel lost its factors"));
+        }
         if members.iter().any(|&t| t >= self.dimension()) {
-            return Err(invalid("an irrep block names a transition out of range"));
+            return Err(invalid("an irrep names a transition out of range"));
         }
         let alpha = self.channels[0].size();
         let split = members.partition_point(|&t| t < alpha);
         let [a, b] = &self.channels;
-        Ok(RestrictedUnrestricted {
+        Ok(UnrestrictedView {
             parent: self,
-            delta: members.iter().map(|&t| self.delta[t]).collect(),
             split,
             selections: [
                 Selection::new(a.o, a.v, members[..split].iter().copied()),
@@ -752,234 +769,154 @@ impl<'a> super::Restrict for Unrestricted<'a> {
             ],
         })
     }
+    fn grid(&self) -> Option<GridUse<'_>> {
+        self.channels
+            .iter()
+            .any(|c| c.samples.is_some())
+            .then(|| GridUse {
+                integrals: self.integrals,
+                poisson: self.poisson,
+                kernels: self.kernels(),
+                lanes: &self.lanes,
+                mirror: None,
+            })
+    }
 }
 
-/// The spin-conserving response operator over the orbital pairs of one irrep's block: the same
-/// kernel as [`Unrestricted`], each pass over only the block's pairs of each spin
-/// (`super::restricted`), on vectors of the block's length (the alpha pairs, then the beta ones).
-pub struct RestrictedUnrestricted<'s, 'a> {
+/// The spin-conserving response kernel over the orbital pairs of one irrep's transitions: the
+/// same terms as [`Unrestricted`], each over only those pairs of each spin
+/// (`super::restricted`), on vectors of their number (the alpha pairs, then the beta ones).
+pub struct UnrestrictedView<'s, 'a> {
     parent: &'s Unrestricted<'a>,
-    delta: Vec<f64>,
-    /// How many of the block's pairs are alpha.
+    /// How many of the pairs are alpha.
     split: usize,
     selections: [Selection; 2],
 }
 
-impl Unrestricted<'_> {
-    /// The grid part of the kernel of one trial vector over the pairs of `selections` (`y` at
-    /// those pairs, per spin): Hartree and XC, both spins.
-    fn grid_kernel_on(
-        &self,
-        selections: &[Selection; 2],
-        y: [&[f64]; 2],
-        lane: &mut GridLane,
-    ) -> Result<[Vec<f64>; 2]> {
-        let grid = &self.integrals.grid;
-        let n = grid.index.points();
-        let densities = lane.densities.as_mut_slice();
-        densities.fill(0.);
-        for (s, channel) in self.channels.iter().enumerate() {
-            if let Some(samples) = channel.samples.as_ref() {
-                pair_density_on(
-                    samples.as_slice(),
-                    n,
-                    channel.o,
-                    &selections[s],
-                    y[s],
-                    &mut densities[s * n..(s + 1) * n],
-                )?;
+impl UnrestrictedView<'_, '_> {
+    /// The two spins' parts of a vector over the view's pairs.
+    fn spins<'c>(&self, vector: &'c [f64]) -> [&'c [f64]; 2] {
+        let (alpha, beta) = vector.split_at(self.split);
+        [alpha, beta]
+    }
+    /// The orbital-pair products of one application of the exchange over the view's pairs.
+    fn count_exchange(&self) {
+        for (channel, selection) in self.parent.channels.iter().zip(&self.selections) {
+            if let Some(factors) = &channel.factors {
+                self.parent.products.add(exchange_products(
+                    factors.weights.len(),
+                    selection.pairs.len(),
+                    selection.rows.len(),
+                    selection.cols.len(),
+                ));
             }
         }
-        lane.potential(self.integrals, &self.kernels())?;
-        let potential = lane.potentials.as_slice();
-        let dv = grid.index.dv();
-        let one = |s: usize| match self.channels[s].samples.as_ref() {
-            Some(samples) => local_elements_on(
-                samples.as_slice(),
-                n,
-                self.channels[s].o,
-                &selections[s],
-                &potential[s * n..(s + 1) * n],
-                dv,
-            ),
-            None => Ok(vec![0.; selections[s].pairs.len()]),
-        };
-        Ok([one(0)?, one(1)?])
     }
 }
 
-impl RestrictedUnrestricted<'_, '_> {
-    /// The two spins' slices of a column of the block.
-    fn spins<'c>(&self, column: &'c [f64]) -> [&'c [f64]; 2] {
-        let (alpha, beta) = column.split_at(self.split);
-        [alpha, beta]
-    }
-    fn check(&self, block: &DMatrix<f64>) -> Result<()> {
-        if block.nrows() != self.delta.len() {
-            return Err(invalid(
-                "a trial block does not match the irrep's dimension",
-            ));
-        }
-        Ok(())
-    }
-    /// The orbital-pair products of the exchange of `count` applications over the block.
-    fn count_exchange(&self, count: usize) {
-        for (channel, selection) in self.parent.channels.iter().zip(&self.selections) {
-            if let Some(factors) = &channel.factors {
-                self.parent.products.add(
-                    count
-                        * exchange_products(
-                            factors.weights.len(),
-                            selection.pairs.len(),
-                            selection.rows.len(),
-                            selection.cols.len(),
-                        ),
-                );
-            }
-        }
-    }
-    /// `<i_s| F1_s[dD_sym(y)] |a_s>` at the pairs of the block, of every column.
-    fn symmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        self.check(block)?;
+impl View for UnrestrictedView<'_, '_> {
+    fn symmetric(&self, y: &[f64]) -> Vec<f64> {
         let (p, sel) = (self.parent, &self.selections);
-        let count = block.ncols();
-        let size = self.delta.len();
-        let ys: Vec<[&[f64]; 2]> = columns(block)
-            .into_iter()
-            .map(|column| self.spins(column))
-            .collect();
-        let mut kernels: Vec<[Vec<f64>; 2]> =
-            vec![[vec![0.; self.split], vec![0.; size - self.split]]; count];
-        if p.channels.iter().any(|c| c.samples.is_some()) {
-            let grid =
-                GridLane::columns(p.integrals, p.poisson, &p.kernels(), count, |lane, c| {
-                    p.grid_kernel_on(sel, ys[c], lane)
-                })?;
-            for (k, g) in kernels.iter_mut().zip(grid) {
-                for (kernel, part) in k.iter_mut().zip(g) {
-                    for (x, y) in kernel.iter_mut().zip(part) {
-                        *x += y;
-                    }
-                }
-            }
-            for (channel, selection) in p.channels.iter().zip(sel) {
-                if channel.samples.is_some() {
-                    p.products
-                        .add(count * 2 * selection.pairs.len() * p.integrals.grid.index.points());
-                }
+        let y = self.spins(y);
+        let mut k = [vec![0.; self.split], vec![0.; y[1].len()]];
+        // tr(dD_total B) = 2 sum_s B_s . y_s for each pair factor.
+        for (q, &w) in p.pair_weights.iter().enumerate() {
+            let moment: f64 = (0..2)
+                .map(|s| 2. * contract(&p.channels[s].pairs[q], &sel[s], y[s]))
+                .sum();
+            for s in 0..2 {
+                spread(&p.channels[s].pairs[q], &sel[s], w * moment, &mut k[s]);
             }
         }
-        for (k, y) in kernels.iter_mut().zip(&ys) {
-            // tr(dD_total B) = 2 sum_s B_s . y_s for each pair factor.
-            for (q, &w) in p.pair_weights.iter().enumerate() {
-                let moment: f64 = (0..2)
-                    .map(|s| 2. * contract(&p.channels[s].pairs[q], &sel[s], y[s]))
-                    .sum();
-                for s in 0..2 {
-                    spread(&p.channels[s].pairs[q], &sel[s], w * moment, &mut k[s]);
-                }
-            }
-            if p.factor_coulomb {
-                let (fa, fb) = match (&p.channels[0].factors, &p.channels[1].factors) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => return Err(invalid("the Coulomb kernel lost its factors")),
-                };
+        let pairs = y[0].len() + y[1].len();
+        p.products.add(2 * pairs * p.pair_weights.len());
+        if p.factor_coulomb {
+            // `view` refused a kernel whose factors are missing, so both spins have them here.
+            if let (Some(fa), Some(fb)) = (&p.channels[0].factors, &p.channels[1].factors) {
                 for (q, &w) in fa.weights.iter().enumerate() {
                     let charge = 2.
                         * (contract(&fa.ov[q], &sel[0], y[0]) + contract(&fb.ov[q], &sel[1], y[1]));
                     spread(&fa.ov[q], &sel[0], w * charge, &mut k[0]);
                     spread(&fb.ov[q], &sel[1], w * charge, &mut k[1]);
                 }
+                p.products.add(2 * pairs * fa.weights.len());
             }
-            if p.exchange != 0. {
-                for s in 0..2 {
-                    if let Some(factors) = &p.channels[s].factors {
-                        for (x, e) in k[s].iter_mut().zip(factors.exchange_on(&sel[s], y[s], 1.)) {
-                            *x -= e * p.exchange;
-                        }
-                    }
-                }
-            }
-        }
-        let pairs = size;
-        p.products.add(count * 2 * pairs * p.pair_weights.len());
-        if p.factor_coulomb {
-            let factor_count = p.channels[0]
-                .factors
-                .as_ref()
-                .map_or(0, |f| f.weights.len());
-            p.products.add(count * 2 * pairs * factor_count);
         }
         if p.exchange != 0. {
-            self.count_exchange(count);
-        }
-        Ok(DMatrix::from_fn(size, count, |r, c| {
-            if r < self.split {
-                kernels[c][0][r]
-            } else {
-                kernels[c][1][r - self.split]
-            }
-        }))
-    }
-    /// `<i_s| F1_s[dD_anti(y)] |a_s>` at the pairs of the block, of every column (the exchange).
-    fn antisymmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        self.check(block)?;
-        let p = self.parent;
-        let mut out = DMatrix::zeros(self.delta.len(), block.ncols());
-        if p.exchange == 0. {
-            return Ok(out);
-        }
-        for (c, column) in columns(block).into_iter().enumerate() {
-            let y = self.spins(column);
             for s in 0..2 {
                 if let Some(factors) = &p.channels[s].factors {
-                    let offset = if s == 0 { 0 } else { self.split };
-                    for (r, e) in factors
-                        .exchange_on(&self.selections[s], y[s], -1.)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        out[(offset + r, c)] = e * -p.exchange;
+                    for (x, e) in k[s].iter_mut().zip(factors.exchange_on(&sel[s], y[s], 1.)) {
+                        *x -= e * p.exchange;
                     }
                 }
             }
+            self.count_exchange();
         }
-        self.count_exchange(block.ncols());
+        let [alpha, beta] = k;
+        alpha.into_iter().chain(beta).collect()
+    }
+    fn antisymmetric(&self, y: &[f64]) -> Vec<f64> {
+        let p = self.parent;
+        let y = self.spins(y);
+        let mut out = vec![0.; self.split + y[1].len()];
+        if p.exchange == 0. {
+            return out;
+        }
+        for s in 0..2 {
+            if let Some(factors) = &p.channels[s].factors {
+                let offset = if s == 0 { 0 } else { self.split };
+                for (r, e) in factors
+                    .exchange_on(&self.selections[s], y[s], -1.)
+                    .into_iter()
+                    .enumerate()
+                {
+                    out[offset + r] = e * -p.exchange;
+                }
+            }
+        }
+        self.count_exchange();
+        out
+    }
+    fn put_density(&self, y: &[f64], densities: &mut [f64]) -> Result<()> {
+        let p = self.parent;
+        let n = p.integrals.grid.index.points();
+        let y = self.spins(y);
+        for (s, channel) in p.channels.iter().enumerate() {
+            if let Some(samples) = channel.samples.as_ref() {
+                add_pair_density_on(
+                    samples.as_slice(),
+                    n,
+                    channel.o,
+                    &self.selections[s],
+                    y[s],
+                    &mut densities[s * n..(s + 1) * n],
+                )?;
+                p.products.add(self.selections[s].pairs.len() * n);
+            }
+        }
+        Ok(())
+    }
+    fn take_elements(&self, potentials: &[f64]) -> Result<Vec<f64>> {
+        let p = self.parent;
+        let grid = &p.integrals.grid.index;
+        let n = grid.points();
+        let mut out = Vec::new();
+        for (s, channel) in p.channels.iter().enumerate() {
+            match channel.samples.as_ref() {
+                Some(samples) => {
+                    out.extend(local_elements_on(
+                        samples.as_slice(),
+                        n,
+                        channel.o,
+                        &self.selections[s],
+                        &potentials[s * n..(s + 1) * n],
+                        grid.dv(),
+                    )?);
+                    p.products.add(self.selections[s].pairs.len() * n);
+                }
+                None => out.extend(std::iter::repeat_n(0., self.selections[s].pairs.len())),
+            }
+        }
         Ok(out)
-    }
-}
-
-impl Operator for RestrictedUnrestricted<'_, '_> {
-    fn dimension(&self) -> usize {
-        self.delta.len()
-    }
-    fn delta(&self) -> &[f64] {
-        &self.delta
-    }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        Ok(super::with_gaps(
-            &self.delta,
-            block,
-            self.symmetric_kernel(block)?,
-        ))
-    }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        Ok(super::with_gaps(
-            &self.delta,
-            block,
-            self.antisymmetric_kernel(block)?,
-        ))
-    }
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        let symmetric = self.symmetric_kernel(block)?;
-        let antisymmetric = self.antisymmetric_kernel(block)?;
-        Ok(super::with_gaps(
-            &self.delta,
-            block,
-            (symmetric + antisymmetric) * 0.5,
-        ))
-    }
-    fn spin(&self) -> Spin {
-        Spin::Unrestricted
     }
 }

@@ -512,6 +512,7 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         methods::names(|m| m.solver == "vqe" || m.solver == "adapt"),
     ));
     out.push(("measurement_scheme", single_variational.clone()));
+    out.push(("symmetry_verification", single_variational.clone()));
     out.push(("quenching", single_variational.clone()));
     out.push(("checkpoint_every", single_variational));
     out.push(("tetris", single_adapt.clone()));
@@ -575,7 +576,7 @@ pub struct Execution<'a> {
 }
 
 /// The boolean controls of the constructor.
-pub const BOOLEAN_CONTROLS: [&str; 11] = [
+pub const BOOLEAN_CONTROLS: [&str; 12] = [
     "quenching",
     "tetris",
     "prune",
@@ -587,6 +588,7 @@ pub const BOOLEAN_CONTROLS: [&str; 11] = [
     "atomic_units",
     "trace",
     "symmetry",
+    "symmetry_verification",
 ];
 
 /// Checks the execution controls; returns whether the run executes circuits (a device, shots,
@@ -603,14 +605,19 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
             "the native state-vector solver uses analytic gradients".into(),
         ));
     }
-    if let Some(name) = BOOLEAN_CONTROLS
-        .iter()
-        .find(|k| !matches!(opt(k), Value::Bool(_)))
-    {
+    // `symmetry` also takes "time_reversal": no operation, `k` and `-k` paired on a collinear
+    // magnet's mesh.
+    let pairs_only = opt("symmetry") == Value::Str("time_reversal".into());
+    if let Some(name) = BOOLEAN_CONTROLS.iter().find(|k| {
+        let allowed = matches!(opt(k), Value::Bool(_)) || (**k == "symmetry" && pairs_only);
+        !allowed
+    }) {
         // Both texts the calculator raised before the port: the control's own, and the rule.
-        return Err(RequestError::Type(format!(
-            "{name} must be True or False (boolean calculation controls require booleans)"
-        )));
+        return Err(RequestError::Type(if *name == "symmetry" {
+            "symmetry must be True, False or 'time_reversal'".to_string()
+        } else {
+            format!("{name} must be True or False (boolean calculation controls require booleans)")
+        }));
     }
     if !matches!(opt("profile"), Value::None | Value::Bool(_)) {
         return Err(RequestError::Type(
@@ -657,6 +664,32 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
         _ => opt("backend_provider") != Value::None && (e.provider)()? != "qiskit",
     };
     let execute_circuits = requested || shots > 0. || !device_is_default;
+    // Refused before any job is queued: a refusal found after a submission has spent the quota.
+    if opt("symmetry_verification") == Value::Bool(true) {
+        if shots <= 0. {
+            return Err(RequestError::Value(
+                "symmetry_verification=True post-selects measured bit strings, and a run with \
+                 shots=0 reads an exact state vector and has none: pass shots > 0 on a device \
+                 that returns counts (the Braket devices; an IBM Runtime Estimator returns \
+                 expectation values only)"
+                    .into(),
+            ));
+        }
+        if opt("taper") == Value::Bool(true) {
+            return Err(RequestError::Value(
+                "symmetry_verification=True does not combine with taper=True: tapering removed \
+                 the qubits the symmetries act on, so no measured bit string can violate them"
+                    .into(),
+            ));
+        }
+    }
+    if (execute_circuits || opt("backend_provider") != Value::None)
+        && !matches!(opt("shots"), Value::Int(count) if count >= 0)
+    {
+        return Err(RequestError::Value(
+            "shots must be a nonnegative integer".into(),
+        ));
+    }
     if opt("precision").as_str() == Some("float32") && e.capability.quantum && execute_circuits {
         let supplied: Vec<&str> = ["hamiltonian", "load_hamiltonian", "native_model"]
             .into_iter()

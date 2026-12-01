@@ -224,6 +224,23 @@ def test_a_projected_scf_names_its_point_group_in_the_run_log(tmp_path):
     assert "scf_symmetrization" not in texts[False]
 
 
+def test_a_projected_kohn_sham_scf_names_its_point_group_in_the_run_log(tmp_path):
+    """A Kohn-Sham run on the all-electron basis projects too and logs the same line; the
+    ``projection_group`` of the snapshot is the one record of it."""
+    from mandacaru.utils.logging import reset_log
+
+    atoms = Atoms("OH2", cell=[8.4] * 3,
+                  positions=[[4.2, 4.2, 4.2], [4.2 - 0.7569, 4.2, 4.2 + 0.5859], [4.2 + 0.7569, 4.2, 4.2 + 0.5859]])
+    path = str(tmp_path / "water_dft.txt")
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.20,
+                           scf_options={"symmetrize": True}, txt=path)
+    atoms.get_potential_energy()
+    reset_log(path)
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    assert "scf_symmetrization: density projected at every iteration onto the point group C2v, order 4" in text
+
+
 def test_the_hamiltonian_export_controls_stay_available_to_classical_methods():
     """mapping and active_space shape the quantum problem a classical run exports."""
     Mandacaru(method="rhf", mapping="parity", active_space={"orbitals": 2}, trace=False)

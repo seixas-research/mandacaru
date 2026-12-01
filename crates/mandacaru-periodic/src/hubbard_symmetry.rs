@@ -85,6 +85,23 @@ fn closed_under_time_reversal(c: &Crystal) -> bool {
     })
 }
 
+/// The point group of the operations a reduced crystal kept, which only a crystal that carries
+/// its setup block has.
+fn kept_group(c: &Crystal) -> Result<&PointGroup> {
+    c.description
+        .as_ref()
+        .and_then(|d| d.point_group.as_ref())
+        .ok_or_else(|| {
+            invalid(format!(
+                "DFT+U on a symmetry-reduced mesh needs the symmetry operations of the \
+                 snapshot's setup block, which this crystal does not carry{}: use symmetry=False",
+                c.description_unavailable
+                    .as_ref()
+                    .map_or(String::new(), |why| format!(" ({why})"))
+            ))
+        })
+}
+
 impl Averager {
     /// The averager of `spec` for the operations `group` (`None`: no operation beyond the
     /// identity) and time reversal `time_reversal`. Raises, naming the cause, when the shell
@@ -163,24 +180,7 @@ impl Averager {
     /// them raises.
     pub fn for_crystal(spec: &Spec, c: &Crystal) -> Result<Option<Self>> {
         let reduced = !c.permutations.is_empty();
-        let group = if reduced {
-            Some(
-                c.description
-                    .as_ref()
-                    .and_then(|d| d.point_group.as_ref())
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "DFT+U on a symmetry-reduced mesh needs the symmetry operations of the \
-                             snapshot's setup block, which this crystal does not carry{}: use symmetry=False",
-                            c.description_unavailable
-                                .as_ref()
-                                .map_or(String::new(), |why| format!(" ({why})"))
-                        ))
-                    })?,
-            )
-        } else {
-            None
-        };
+        let group = if reduced { Some(kept_group(c)?) } else { None };
         let anti_unitary = if c.spinor && !c.time_reversal && reduced {
             let flags = c
                 .description
@@ -205,6 +205,19 @@ impl Averager {
             return Ok(None);
         }
         Self::with_mode(spec, group, time_reversal, c.spinor, anti_unitary).map(Some)
+    }
+
+    /// The averager of a crystal in a uniform vector potential (the real-time propagation of
+    /// `optics::realtime`), `None` on a whole mesh. Its mesh holds one point of each star of the
+    /// field's little group, so the occupations are completed by those unitary operations only:
+    /// the field breaks time reversal, which would average away the imaginary part (the current
+    /// of a shell) the evolution drives, and [`Self::for_crystal`] would apply it on any reduced
+    /// mesh.
+    pub fn in_field(spec: &Spec, c: &Crystal) -> Result<Option<Self>> {
+        if c.permutations.is_empty() {
+            return Ok(None);
+        }
+        Self::with_mode(spec, Some(kept_group(c)?), false, c.spinor, None).map(Some)
     }
 
     /// Completes `n` (`[spin * shells + shell]` `(2l+1)^2` collinear, or `[shell]` `(2(2l+1))^2`

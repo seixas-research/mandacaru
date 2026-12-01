@@ -119,6 +119,11 @@ def test_a_screened_fragment_is_ordered_between_the_rpa_and_the_bare_interaction
     for model in (crpa, rpa):
         assert 0.0 < model.dielectric_head <= 1.0
         assert model.screening in ("crpa", "rpa")
+        # what the screening computed of its mesh vectors, and why not the space group's stars
+        reduction = model._native.q_reduction
+        assert reduction["computed"] <= reduction["paired"] <= reduction["mesh"]
+        assert reduction["operations"] > 0 or reduction["declined"]
+    assert bare._native.q_reduction is None
     # every state in the correlated subspace screens nothing: the same integrals as the bare ones
     full = chain.downfold(screening="crpa", screening_cutoff=2.0)
     np.testing.assert_allclose(full.two_body, chain.downfold().two_body, atol=1e-10)

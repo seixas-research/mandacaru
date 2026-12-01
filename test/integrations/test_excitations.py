@@ -214,6 +214,7 @@ def test_a_crystal_has_bethe_salpeter_excitons(tmp_path):
     assert np.isclose(bare.energies[0], bare.onset) and np.isclose(bare.binding[0], 0.0)
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["excited_states"]
     assert block["method"] == "bethe-salpeter" and block["kernel"] == "independent"
+    assert block["symmetry"].startswith("whole mesh (the operator spans")
     epsilon = atoms.calc.get_dielectric_function([5.0, 10.0], kernel="bse", damping=1.0)
     assert epsilon.kernel == "bse" and epsilon.cutoff is not None and epsilon.tensor.shape == (2, 3, 3)
     with pytest.raises(NotImplementedError, match="adiabatic"):

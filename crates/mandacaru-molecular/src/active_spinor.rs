@@ -210,7 +210,7 @@ impl MeanField {
             .chain(selected.iter().map(|&k| m + k))
             .collect();
         let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| frame[(r, columns[c])]);
-        let (one, two) = self.model_tensors(integrals, &orbitals)?;
+        let (one, two) = self.model_tensors(integrals, &orbitals, None)?;
         let mut reference = Model::with_two(
             ctx,
             selected.len(),

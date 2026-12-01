@@ -677,15 +677,6 @@ class QiskitProvider(CircuitProvider):
 
     # -- Estimator energies (the hardware path) ---------------------------- #
 
-    @staticmethod
-    def observable(hamiltonian):
-        """The Hamiltonian as a ``SparsePauliOp``.
-
-        Mandacaru labels list qubit 0 first and Qiskit labels list the highest
-        wire first; with qubit ``k`` on wire ``n-1-k`` the strings coincide.
-        """
-        return hamiltonian.to_sparse_pauli_op()
-
     def _transpiled(self, qc, n_qubits: int):
         """``(circuit, layout)`` for this target; ``layout`` is ``None`` locally."""
         backend = self.backend()
@@ -761,12 +752,30 @@ class QiskitProvider(CircuitProvider):
         return cached
 
     def pub(self, n_qubits: int, occupied, generators, thetas, hamiltonian):
-        """One Estimator PUB ``(isa_circuit, observable, angles)``."""
+        """One Estimator PUB ``(isa_circuit, observable, angles)``.
+
+        Mandacaru labels list qubit 0 first and Qiskit labels list the highest
+        wire first; with qubit ``k`` on wire ``n-1-k`` the strings coincide, so
+        the observable is the Hamiltonian's ``SparsePauliOp`` as it stands.
+        """
         isa, layout, params = self.compiled(n_qubits, occupied, generators)
-        observable = self.observable(hamiltonian)
+        observable = hamiltonian.to_sparse_pauli_op()
         if layout is not None:
             observable = observable.apply_layout(layout)
         return self._bound_pub(isa, params, observable, thetas)
+
+    def energy_batch(self, n_qubits: int, occupied, hamiltonians):
+        """``<H>`` of the reference determinant for several Hamiltonians, in **one** job.
+
+        Each Hamiltonian is one Estimator PUB on the same register and reference (one
+        geometry of a dissociation curve each), so a curve costs one submission whatever its
+        number of points.  Returns one ``(energy, standard error)`` per Hamiltonian, in the
+        Hamiltonians' units (``0.0`` error on an exact device); the job is on :attr:`run_jobs`
+        and its ``PrimitiveResult`` (the per-PUB metadata) on :attr:`last_result`.
+        """
+        result = self._run_pubs([self.pub(n_qubits, occupied, [], [], h) for h in hamiltonians],
+                                bases=self._context().batch_size([list(h.terms) for h in hamiltonians])[1])
+        return [(float(pub.data.evs), float(pub.data.stds)) for pub in result]
 
     @staticmethod
     def _bound_pub(isa, params, observable, thetas):
@@ -907,16 +916,12 @@ class QiskitProvider(CircuitProvider):
     def _submission_key(self, n_qubits, occupied, generators, thetas, labels,
                         limit) -> str:
         """A fingerprint of what a submission measures and how."""
-        import hashlib
-
-        parts = [str(int(n_qubits)), repr(sorted(int(q) for q in occupied)),
-                 repr(_native.round_values(np.asarray(thetas, dtype=float).ravel().tolist(), 12)),
-                 repr([sorted((str(l), complex(c)) for l, c in
-                              getattr(g, "terms", {}).items())
-                       for g in generators]),
-                 repr(labels), repr(limit), self.device_spec, str(self.shots),
-                 repr(self.estimator_options), repr(self.physical_qubits)]
-        return hashlib.sha256("|".join(parts).encode()).hexdigest()
+        terms = [[(label, complex(c).real, complex(c).imag) for label, c in g.terms.items()]
+                 for g in generators]
+        return _native.submission_key(
+            int(n_qubits), [int(q) for q in occupied], np.asarray(thetas, dtype=float).ravel().tolist(),
+            terms, labels, limit, [self.device_spec, str(self.shots), repr(self.estimator_options),
+                                   repr(self.physical_qubits)])
 
 # --------------------------------------------------------------------------- #
 # Amazon Braket.
@@ -1095,7 +1100,10 @@ class BraketProvider(CircuitProvider):
 
     # -- shot-based energy (QPU compatible) -------------------------------- #
 
-    capabilities = ("expectation_values", "expectation_batch")
+    capabilities = ("expectation_values", "expectation_batch", "counts")
+    #: Reads its counts through this ``_native.Verifier`` when the run post-selects on the Z2
+    #: symmetries (``symmetry_verification=True``, set by the executor); ``None`` reads them whole.
+    verifier = None
 
     def expectation_values(self, n_qubits: int, occupied, generators, thetas,
                            labels, max_bases_per_job: int | None = None):
@@ -1141,12 +1149,12 @@ class BraketProvider(CircuitProvider):
                  for (generators, thetas, _labels), partition
                  in zip(requests, partitions)]
         outputs = []
-        for (_generators, _thetas, labels), partition, submitted in zip(
+        for (generators, thetas, labels), partition, submitted in zip(
                 requests, partitions, tasks):
             values, stds = {}, {}
-            for (_basis, members), task in zip(partition, submitted):
-                self._read_basis(labels, members, self._counts(task.result()),
-                                 values, stds)
+            for (basis, members), task in zip(partition, submitted):
+                self._read_basis(labels, members, (generators, thetas, basis),
+                                 task.result(), values, stds)
             outputs.append((values, stds))
         return outputs
 
@@ -1156,24 +1164,20 @@ class BraketProvider(CircuitProvider):
             list(labels), np.ascontiguousarray(psi, dtype=complex))
         return dict(zip(labels, exact)), dict.fromkeys(labels, 0.0)
 
-    def _read_basis(self, labels, members, counts, values, stds):
+    def _read_basis(self, labels, members, frame, result, values, stds):
         """Read the strings ``members`` of ``labels`` off one basis's counts: their means and
-        standard errors over the counted shots (``Context.count_statistics``)."""
+        standard errors over the counted shots (``Context.count_statistics``).  ``frame`` is
+        ``(generators, thetas, basis)``, the circuit that prepared the state and the basis it was
+        measured in, which decide what symmetry verification may discard.  Braket's
+        ``measurement_counts`` keys already put qubit 0 first, as Mandacaru does."""
+        generators, thetas, basis = frame
         names = [labels[i] for i in members]
         means, errors = self._context().count_statistics(
-            names, [(str(k), float(v)) for k, v in counts.items()])
+            names, result.measurement_counts,
+            [label for g in generators for label in g.terms],
+            np.asarray(thetas, dtype=float).ravel().tolist(), basis, self.verifier)
         values.update(zip(names, means))
         stds.update(zip(names, errors))
-
-    @staticmethod
-    def _counts(result) -> dict:
-        """Braket measurement counts as ``{bitstring: n}`` (qubit 0 leftmost).
-
-        Braket's ``measurement_counts`` keys are already ordered with qubit 0
-        first, matching Mandacaru's convention.
-        """
-        return {str(bits): int(n)
-                for bits, n in result.measurement_counts.items()}
 
 # --------------------------------------------------------------------------- #
 # Google Cirq.

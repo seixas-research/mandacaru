@@ -6,9 +6,9 @@ use crate::setup_shells_support::dataset;
 use mandacaru_math::Context;
 use mandacaru_models::hubbard_request::Request;
 use mandacaru_periodic::{
-    bloch_mesh::Sampler, setup::parse::create_setup, setup::parse::AtomSpec,
-    setup::parse::SetupInput, setup::PeriodicSetup, solver::Options, wannier::sampling, Crystal,
-    PeriodicResult,
+    bloch_mesh::Sampler, setup::parse::create_setup, setup::parse::create_setup_directed,
+    setup::parse::AtomSpec, setup::parse::SetupInput, setup::PeriodicSetup, solver::Options,
+    wannier::sampling, Crystal, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -215,6 +215,7 @@ fn solve_set(
         spinor: cell.spinor,
         spin: cell.spin,
         symmetry: false,
+        collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),
@@ -244,6 +245,108 @@ fn solve_set(
         crystal,
         state,
     }
+}
+
+/// The SCF tolerances of [`solve_directed`]: the energy and the density.
+#[derive(Clone, Copy, Debug)]
+pub struct ScfTolerance {
+    pub energy: f64,
+    pub density: f64,
+}
+
+/// The SCF of `input` (its datasets `datasets`) to `tolerance`, with the setup kept for the
+/// propagations and the Berry quantities that follow; the initial moment of atom `a` points along
+/// the unit vector `directions[a]`.
+pub fn solve_directed(
+    ctx: &Context,
+    input: SetupInput,
+    datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
+    directions: Vec<[f64; 3]>,
+    tolerance: ScfTolerance,
+) -> (Arc<PeriodicSetup>, Solved) {
+    let setup = Arc::new(create_setup_directed(ctx, input, directions, datasets).unwrap());
+    let crystal = Arc::new(setup.build(ctx).unwrap());
+    let state = Arc::new(
+        crystal
+            .solve(&Options {
+                tolerance: tolerance.energy,
+                density_tolerance: tolerance.density,
+                width: 1e-3,
+                ..Options::default()
+            })
+            .unwrap(),
+    );
+    assert!(state.converged, "the SCF did not converge");
+    (
+        setup.clone(),
+        Solved {
+            ctx: ctx.clone(),
+            setup,
+            crystal,
+            state,
+        },
+    )
+}
+
+/// [`solve_directed`] with every initial moment along `+z`.
+pub fn solve_input(
+    ctx: &Context,
+    input: SetupInput,
+    datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
+    tolerance: ScfTolerance,
+) -> (Arc<PeriodicSetup>, Solved) {
+    let directions = vec![[0., 0., 1.]; input.atoms.len()];
+    solve_directed(ctx, input, datasets, directions, tolerance)
+}
+
+/// Silicon (fcc, 10.26 Bohr, SZ, `lda-sr` datasets, a 16^3 grid) of `functional` (with the
+/// `hubbard_u` request `hubbard`, JSON text) on the Gamma-centered k `mesh`, solved with its
+/// symmetry or without.
+pub fn silicon_scf(
+    ctx: &Context,
+    mesh: [usize; 3],
+    symmetry: bool,
+    functional: &'static str,
+    hubbard: Option<&str>,
+    tolerance: ScfTolerance,
+) -> (Arc<PeriodicSetup>, Solved) {
+    let a = 10.26 / 2.;
+    let datasets = vec![Arc::new(dataset(ctx, "lda-sr", "Si"))];
+    let input = SetupInput {
+        mesh: Some((mesh, true)),
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_columns(&[
+            Vector3::new(0., a, a),
+            Vector3::new(a, 0., a),
+            Vector3::new(a, a, 0.),
+        ]),
+        grid_shape: [16, 16, 16],
+        atoms: [[0.; 3], [0.25; 3]]
+            .iter()
+            .map(|f| AtomSpec {
+                species: 0,
+                symbol: "Si".into(),
+                fractional: *f,
+                moment: 0.,
+            })
+            .collect(),
+        kpoints_frac: vec![],
+        weights: vec![],
+        functional: functional.into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: false,
+        spin: false,
+        symmetry,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: hubbard.map(|text| Request::parse(text).unwrap()),
+        charge: None,
+    };
+    solve_input(ctx, input, datasets, tolerance)
 }
 
 /// H2 (1.4 Bohr bond along x) centered in a 6 x 8 x 8 Bohr cell: a centrosymmetric insulator.

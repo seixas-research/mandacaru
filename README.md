@@ -28,8 +28,7 @@ functional theory for molecules and crystals.
 
 The numerical engine is written in Rust, and Python is the interface: input
 validation, the ASE integration, result views, plotting and the quantum SDK
-adapters. The numerical work has moved from Python to Rust; the open engine
-work is listed in [Migration to Rust](#migration-to-rust).
+adapters.
 
 ## Getting Started
 
@@ -203,54 +202,6 @@ pass `backend_options={"estimator_options": {"max_execution_time": ...}}`. Amazo
 Braket devices and Cirq's exact simulator are selected the same way through
 `device` and `backend_provider`.
 
-## Migration to Rust
-
-The numerical engine has moved from Python to Rust: no numerical work is left
-in the Python package, which validates options, hands arrays to the engine and
-builds the result views. Each routine moved to Rust first, every caller was
-identified, and only then was the Python deleted: there is no Python fallback
-and no execution selector. An option the native engine cannot honor raises an
-error. It never selects a different calculation.
-
-**Already in Rust:**
-
-- Molecular RHF, UHF, GHF and Kohn-Sham with the six functionals (`lda`, `pbe`,
-  `r2scan`, `hse06`, `pbe+rvv10`, `r2scan+rvv10`), the integrals, and the
-  analytic forces of RHF, UHF, GHF and Kohn-Sham, spin-orbit molecules included.
-- Molecular excited states: linear-response TD-DFT and CIS/TDHF
-  (`get_excitations`, two-component Hartree-Fock and HSE06 on a spinor reference
-  included), real-time propagation after a delta kick (`get_real_time`),
-  and the energy and analytic forces of one excited state (`excited_state=`).
-- The PAW machinery of a calculation: dataset generation (the installed library
-  is its format-3 output), dataset reading, basis construction, projectors,
-  one-center terms and the crystal setup.
-- Crystals: the self-consistent iterations, bands and densities of states,
-  spin-orbit spinors, DFT+U, analytic forces and stress, Wannier downfolding
-  and finite-size corrections.
-- The quantum layer: operators, mappings, operator pools, the ansatz, VQE,
-  ADAPT-VQE and the subspace methods, all seven classical optimizers, Z2
-  tapering, the double-factorized measurement, the analytic variational forces,
-  phase estimation and time evolution.
-- Parquet input and output for Hamiltonian caches and datasets, with no Python
-  Parquet package.
-
-**Next steps, ordered by dependency:**
-
-1. Validate the HSE06 energies and gaps against an all-electron reference.
-2. DFT+U with a hybrid functional on a spinor (spin-orbit) state.
-3. Finish the PAW physics: the nonlinear one-center exchange-correlation term
-   and Hartree-Fock frozen-core exchange for a partially filled core subshell.
-4. Complete the quantum methods on crystals: the stress, which raises for
-   every basis.
-5. Extend circuit execution to the multi-reference methods and continue device
-   runs.
-6. Parallelize the rest of the crystal engine over the new `parallelization`
-   layout (forces and stress, post-processing, an automatic layout).
-7. Write the SCF log while the run proceeds, not only when it ends.
-
-The [native engine status](https://mandacaru.readthedocs.io/en/latest/development/native_cutover.html)
-page of the manual tracks what is native and what is still missing.
-
 ## Source layout
 
 | Location | Responsibility |
@@ -278,6 +229,6 @@ make -C docs html SPHINXOPTS="-W"             # the manual; warnings are errors
 
 ## Documentation and license
 
-The [manual](https://mandacaru.readthedocs.io/en/latest/) covers installation,
-the guides for each method and option, and the native engine status.
+The [manual](https://mandacaru.readthedocs.io/en/latest/) covers installation
+and the guides for each method and option.
 Mandacaru is released under the [MIT License](LICENSE).

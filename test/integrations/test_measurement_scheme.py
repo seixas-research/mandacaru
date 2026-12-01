@@ -101,6 +101,19 @@ class TestOption:
         with pytest.raises(ValueError, match="not a molecular model"):
             measurement_scheme.check_model(object(), _native)
 
+    def test_a_spin_free_k_space_model_with_complex_orbitals_is_a_value_error(self):
+        """Three cells of an H2 chain (closed shell per cell) have complex Bloch orbitals, which
+        real basis rotations cannot measure: an invalid combination with the scheme, a
+        ``ValueError`` (not a ``NotImplementedError``) that names the integrals."""
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                      cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
+        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.45,
+                               kpts={"size": (3, 1, 1), "gamma": True}, execute_circuits=True,
+                               optimizer={"method": "COBYLA", "maxiter": 0}, trace=False,
+                               **FACTORIZED)
+        with pytest.raises(ValueError, match="needs real integrals"):
+            atoms.get_potential_energy()
+
     def test_the_native_problem_validates_the_scheme_and_refuses_a_tapered_register(self, models):
         with pytest.raises(ValueError, match="unknown measurement scheme"):
             models["H2"].problem(measurement="x")

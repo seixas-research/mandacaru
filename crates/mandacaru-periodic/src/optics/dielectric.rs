@@ -1,6 +1,6 @@
 //! The macroscopic dielectric function of an insulating crystal at `q -> 0` in the frequency
-//! domain (`TDDFT_PLAN.md`, section 4, stage T5a): independent particles and the random-phase
-//! approximation with local fields, the first step of the Bethe-Salpeter route.
+//! domain: independent particles and the random-phase approximation with local fields, the first
+//! step of the Bethe-Salpeter route.
 //!
 //! On the whole Gamma-anchored mesh (closed under `-k`, uniform weights `w_k = 1 / N_k`) the
 //! Kohn-Sham polarizability at the complex frequency `z = omega + i eta` is
@@ -14,7 +14,7 @@
 //! the pair densities of the screening code (`screening::transitions`, the complete PAW
 //! augmentation), at `q = 0`. The `G = 0` row is the long-wavelength limit along each Cartesian
 //! axis `a`: `rho_vc(q e_a, 0) / q -> P^a_vc / (e_c - e_v)` and `rho_cv -> -P^a_cv / (e_c - e_v)`
-//! (k . p), with `P` the static-basis momentum of [`super::momentum`] (T6b0), the matrix the
+//! (k . p), with `P` the static-basis momentum of [`super::momentum`], the matrix the
 //! real-time velocity gauge reads. The dipole keeps the Kohn-Sham gap, so a scissor moves the
 //! poles only (the length-form dipole is invariant under it).
 //!
@@ -30,10 +30,23 @@
 //! [`super::momentum`] when the scissor is zero, local fields or not (the wings carry no `1 / z`
 //! term on a mesh closed under `-k`). It is reported as `sum_rule`.
 //!
+//! **The irreducible zone** (`Request::reduce`, [`super::zone`]): the sum visits one k-point per
+//! star of the operations the setup kept, weights each by its star, and completes `chi0` (head,
+//! wings and body, before the local-field equation, which is not linear in it) by the group
+//! average over the kept operations and time reversal; the first moment is averaged the same way.
+//! It equals the whole-mesh sum to round-off. A run the reduction cannot carry visits the whole
+//! mesh and names the reason in [`Dielectric::whole_because`]: the Bethe-Salpeter kernel (its
+//! direct term couples the points through states the star does not hand over), a spinor crystal,
+//! DFT+U, a meta-GGA, a setup that kept no operations, a band window that cuts a degenerate
+//! set (whose states then depend on the gauge of each diagonalization) and local-field vectors
+//! that the cutoff left open under the operations. The last two are found by the reduced pass
+//! itself and answered by the whole mesh ([`super::zone::declining`]); any other failure of the
+//! reduction raises.
+//!
 //! Every transition is computed alone and every frequency on its own lane, each a serial
 //! computation, so the result depends neither on the thread count nor on the k-point lanes.
 //!
-//! A spinor crystal (T8) has `g = 1`, its pair densities are charge densities summed over the two
+//! A spinor crystal has `g = 1`, its pair densities are charge densities summed over the two
 //! components and its `P` is `p`'s, diagonal in the spin, plus the velocity `i [h^SO, r]` of the
 //! spin-orbit term when the crystal has it ([`super::momentum`]); without the term a
 //! Kramers-unpolarized spinor crystal gives the collinear tensor.
@@ -46,11 +59,11 @@
 //! velocity `i [V_U, r]` of the +U operator and every kernel but `"independent"` the adiabatic
 //! +U kernel, not yet gated by a dedicated test. `kernel="bse"` is the Bethe-Salpeter equation of
 //! [`super::bse`], on the same columns, and `kernel="long-range"` the local fields with the model
-//! kernel `-alpha / |q + G|^2` (T5c; [`macroscopic`]).
+//! kernel `-alpha / |q + G|^2` ([`macroscopic`]).
 use super::{
     super::{
         berry::{Bands, Metal},
-        bloch_mesh::{MeshIndex, Sampler},
+        bloch_mesh::{check_isolated, degenerate_sets, MeshIndex, Sampler},
         hubbard::OpticalKernel,
         invalid,
         response::setup::Setup,
@@ -63,6 +76,7 @@ use super::{
     momentum::{
         band_momenta_with, check_inversion_closed, one_center_momentum, velocity_operators,
     },
+    zone::{declining, Completion, Zone, CUT_WINDOW},
 };
 use mandacaru_math::{gemm::complex_product, product, storage::Precision, Error, Result, C64};
 use nalgebra::{DMatrix, DMatrixView};
@@ -86,7 +100,7 @@ pub enum Kernel {
     /// screened electron-hole attraction ([`super::bse`]).
     Bse,
     /// The local fields and the long-range model kernel `f_xc(q + G) = -alpha / |q + G|^2`
-    /// (diagonal in `G`; T5c), a comparison for the Bethe-Salpeter equation.
+    /// (diagonal in `G`), a comparison for the Bethe-Salpeter equation.
     LongRange,
 }
 
@@ -137,6 +151,10 @@ pub struct Request {
     /// `alpha = 4.615 / eps_inf - 0.213` (Botti et al. 2004), `eps_inf` the isotropic average of
     /// the static tensor with local fields.
     pub alpha: Option<f64>,
+    /// Visit one k-point per star of the operations the crystal's setup kept and complete the sum
+    /// by the group average ([`super::zone`]); the whole mesh where the reduction is not carried
+    /// (`Dielectric::whole_because` says why). `false` visits the whole mesh.
+    pub reduce: bool,
 }
 
 impl Request {
@@ -149,6 +167,7 @@ impl Request {
             window: None,
             scissor: 0.,
             alpha: None,
+            reduce: true,
         }
     }
 }
@@ -165,9 +184,17 @@ pub struct Dielectric {
     pub static_tensor: [[f64; 3]; 3],
     /// The whole mesh.
     pub mesh: [usize; 3],
+    /// The k-points diagonalized: one per star of the operations that reduced the mesh, else the
+    /// whole mesh's.
+    pub kpoints: usize,
+    /// The distinct rotations that reduced the mesh (1 on the whole mesh).
+    pub operations: usize,
+    /// Why the whole mesh was visited, when it was ([`super::zone::whole_because`]).
+    pub whole_because: Option<&'static str>,
     /// The bands each channel contributes: `(valence, conduction)`.
     pub window: Vec<(usize, usize)>,
-    /// Valence-to-conduction transitions over the mesh and the channels.
+    /// Valence-to-conduction transitions over the whole mesh and the channels (the transitions
+    /// the sum stands for, not only those computed).
     pub transitions: usize,
     /// The local-field vectors (`G != 0`); zero for independent particles.
     pub vectors: usize,
@@ -254,6 +281,11 @@ pub struct Pairs {
     values: Vec<C64>,
     /// `D` of each transition (Hartree, scissor included).
     pub energies: Vec<f64>,
+    /// The mesh points each transition stands for: 1 on the whole mesh, the size of the star of
+    /// its k-point on a reduced one ([`super::zone`]).
+    stars: Vec<f64>,
+    /// The group average that completes the sum over a reduced zone; `None` on the whole mesh.
+    completion: Option<Completion>,
     /// The local-field vectors `G` (Cartesian, Bohr^-1), in the order of the rows after the head.
     pub vectors: Vec<[f64; 3]>,
     /// `sqrt(4 pi) / |G|` of each local-field vector.
@@ -308,7 +340,7 @@ pub fn dielectric(
 /// the pair density whose energy the crystal's SCF minimizes (the one-center terms are frozen at
 /// the reference atoms), so with `kernel="hartree"` it is the linear response of the functional
 /// the real-time run propagates. A test seam of the real-time against linear-response parity
-/// (`periodic_realtime_hubbard.rs`; `DECISIONS.md` 2026-11-22), not an option: the production
+/// (`periodic_realtime_hubbard.rs`), not an option: the production
 /// route keeps the complete augmentation, and the Bethe-Salpeter kernel has no such variant.
 #[doc(hidden)]
 pub fn dielectric_without_remainders(
@@ -339,7 +371,18 @@ fn tensor_of(
             "alpha is the long-range kernel's: pass kernel='long-range'",
         ));
     }
-    let pairs = columns_with(sampler, mesh, request, None, on_site_remainder)?;
+    let mut zone = Zone::of(sampler, mesh, request.kernel, request.reduce)?;
+    let pairs = match columns_with(sampler, mesh, &zone, request, None, on_site_remainder) {
+        // A window that cuts a degenerate set at a representative (which states of the set it
+        // holds depends on the gauge of each diagonalization), or local-field vectors a cutoff
+        // left open under the operations: the stars cannot complete the sum, and the whole mesh
+        // answers, as it did before the reduction existed. Any other error is not the request's.
+        Err(error) if declining(&error).is_some() => {
+            zone = Zone::whole(mesh, declining(&error));
+            columns_with(sampler, mesh, &zone, request, None, on_site_remainder)?
+        }
+        other => other?,
+    };
     let ctx = &sampler.crystal.context;
     let alpha = match request.kernel {
         Kernel::LongRange => Some(match request.alpha {
@@ -381,8 +424,11 @@ fn tensor_of(
         tensor: tensor.to_vec(),
         static_tensor,
         mesh: pairs.mesh,
+        kpoints: zone.points.len(),
+        operations: zone.operations,
+        whole_because: zone.whole_because,
         window: pairs.window.clone(),
-        transitions: pairs.energies.len(),
+        transitions: pairs.stars.iter().sum::<f64>().round() as usize,
         vectors: pairs.vectors.len(),
         cutoff: request.cutoff,
         scissor: request.scissor,
@@ -399,9 +445,8 @@ fn tensor_of(
 /// default window ([`default_window`]) leaves out may carry.
 pub const STATIC_TOLERANCE: f64 = 1e-5;
 
-/// The default `(valence, conduction)` window (one for every channel, as `Request::window`;
-/// `TDDFT_PLAN.md`, section 4.5, and DECISIONS.md 2026-11-16, fifteenth session): the smallest
-/// window that holds every transition of `mesh` at or below `highest` (Hartree, the top of a
+/// The default `(valence, conduction)` window (one for every channel, as `Request::window`): the
+/// smallest window that holds every transition of `mesh` at or below `highest` (Hartree, the top of a
 /// requested energy range: `e_c - e_v + scissor <= highest`) and whose omitted transitions carry
 /// at most `tolerance` ([`STATIC_TOLERANCE`] by default) of the independent-particle
 /// `eps(0) - 1`, the trace of
@@ -414,9 +459,15 @@ pub const STATIC_TOLERANCE: f64 = 1e-5;
 /// within the tolerance, then valence bands are dropped from the bottom while it stays there.
 /// The window keeps at least one band of each kind, the larger count of the two criteria and of
 /// the channels, within every channel's bands.
+///
+/// `zone` is the points the sum visits, the stars of the kept operations or the whole mesh, and
+/// the window does not depend on which: the share of a band inside a degenerate set depends on
+/// the gauge of its diagonalization, so each pair of whole sets (valence set, conduction set)
+/// deposits its total, which does not, evenly on its pairs of bands, and the stars' weights make
+/// the sum the whole mesh's.
 pub fn default_window(
     sampler: &Sampler<'_>,
-    mesh: &MeshIndex,
+    zone: &Zone,
     highest: f64,
     scissor: f64,
     tolerance: f64,
@@ -457,7 +508,7 @@ pub fn default_window(
         .map(|_| (0..bands).collect())
         .collect();
     let mut point = vec![0usize; sampler.channels()];
-    sampler.visit(mesh, &all, |s, frame| {
+    sampler.visit_listed(&zone.points, &all, |s, frame| {
         let hi = manifold.ranges[s].1;
         let levels = frame.energies.as_slice();
         let (top, bottom) = (levels[hi - 1], levels[hi]);
@@ -468,7 +519,8 @@ pub fn default_window(
         while *c_range < bands - hi && levels[hi + *c_range] - top + scissor <= highest {
             *c_range += 1;
         }
-        let fractional = mesh.point(point[s]);
+        let fractional = zone.points[point[s]];
+        let star = zone.stars[point[s]];
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -480,14 +532,32 @@ pub fn default_window(
             &one_center,
             velocity_operators(crystal, sampler.state, s),
         )?;
-        for v in 0..hi {
-            for c in hi..bands {
-                let gap = levels[c] - levels[v] + scissor;
-                if gap <= 0. {
-                    return Err(invalid("an empty band lies below an occupied one"));
+        // The share of one band inside a degenerate set depends on the gauge of the
+        // diagonalization, the total of a pair of whole sets does not: each pair of sets puts its
+        // total evenly on its pairs of bands, so the window of the stars of a zone is the window
+        // of the whole mesh (the same states in any gauge), and a gauge cannot move a threshold.
+        let valence_sets = degenerate_sets(&levels[..hi]);
+        let conduction_sets = degenerate_sets(&levels[hi..]);
+        for valence in &valence_sets {
+            for conduction in &conduction_sets {
+                let mut total = 0.;
+                for v in valence.clone() {
+                    for c in conduction.clone().map(|c| c + hi) {
+                        let gap = levels[c] - levels[v] + scissor;
+                        if gap <= 0. {
+                            return Err(invalid("an empty band lies below an occupied one"));
+                        }
+                        let weight: f64 =
+                            momenta.matrices.iter().map(|m| m[(c, v)].norm_sqr()).sum();
+                        total += weight / gap.powi(3);
+                    }
                 }
-                let weight: f64 = momenta.matrices.iter().map(|m| m[(c, v)].norm_sqr()).sum();
-                share[(hi - 1 - v, c - hi)] += weight / gap.powi(3);
+                let each = star * total / (valence.len() * conduction.len()) as f64;
+                for v in valence.clone() {
+                    for c in conduction.clone() {
+                        share[(hi - 1 - v, c)] += each;
+                    }
+                }
             }
         }
         Ok(())
@@ -556,6 +626,17 @@ pub fn pairs(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> Resu
     columns(sampler, mesh, request, None)
 }
 
+/// [`pairs`] over `zone`, the whole mesh or one point per star of the kept operations
+/// ([`Zone::of`]); `Pairs::polarizability` of a reduced zone is the whole mesh's.
+pub fn pairs_in(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    zone: &Zone,
+    request: &Request,
+) -> Result<Pairs> {
+    columns_with(sampler, mesh, zone, request, None, true)
+}
+
 /// [`pairs`] from the states the mesh is sampled into, or from `held` (`held[s][k]`, every band
 /// of channel `s` at mesh point `k`): the Bethe-Salpeter equation reads its exchange columns and
 /// dipoles from the frames its direct term uses, so both see one gauge of every state.
@@ -565,14 +646,16 @@ pub(super) fn columns(
     request: &Request,
     held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
 ) -> Result<Pairs> {
-    columns_with(sampler, mesh, request, held, true)
+    columns_with(sampler, mesh, &Zone::whole(mesh, None), request, held, true)
 }
 
-/// [`columns`], the on-site remainders of the pair densities left out when
-/// `on_site_remainder` is false ([`dielectric_without_remainders`]).
+/// [`columns`] over `zone` (the whole mesh, or one point per star: [`Zone`]), the on-site
+/// remainders of the pair densities left out when `on_site_remainder` is false
+/// ([`dielectric_without_remainders`]).
 fn columns_with(
     sampler: &Sampler<'_>,
     mesh: &MeshIndex,
+    zone: &Zone,
     request: &Request,
     held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
     on_site_remainder: bool,
@@ -622,6 +705,8 @@ fn columns_with(
         window.push((valence, conduction));
         selections.push((hi - valence..hi + conduction).collect::<Vec<usize>>());
     }
+    // A reduced zone needs every window to hold whole degenerate sets (`CUT_WINDOW`).
+    let reduced = zone.is_reduced();
     // The local-field vectors: every `0 < |G| <= cutoff` (the set is closed under `G -> -G`).
     let body: Vec<[i64; 3]> = if rpa {
         within(&sampler.lattice, [0.; 3], request.cutoff)
@@ -631,6 +716,9 @@ fn columns_with(
     } else {
         vec![]
     };
+    // The group average that completes the stars' sums (module documentation of `zone`), built
+    // before any diagonalization: vectors the cutoff left open fail here, not after the pass.
+    let completion = zone.completion(&body)?;
     let hubbard_kernel = if rpa {
         crystal
             .hubbard
@@ -646,7 +734,7 @@ fn columns_with(
     // refused at once, by name, with the largest that fits.
     let rows = 3 + body.len() + mu;
     let per_point: usize = window.iter().map(|(v, c)| v * c).sum();
-    let total = product(&[per_point, mesh.points()])?;
+    let total = product(&[per_point, zone.points.len()])?;
     let stored = ctx.reserve(product(&[total, 2, rows, 16])?).map_err(|_| {
         let valence = manifold.ranges.iter().map(|r| r.1).min().unwrap_or(1);
         let conduction = manifold
@@ -656,7 +744,7 @@ fn columns_with(
             .min()
             .unwrap_or(1);
         let largest = largest_window(valence, conduction, |v, c| {
-            product(&[v, c, window.len(), mesh.points(), 2, rows, 16])
+            product(&[v, c, window.len(), zone.points.len(), 2, rows, 16])
                 .ok()
                 .and_then(|bytes| ctx.reserve(bytes).ok())
                 .is_some()
@@ -666,7 +754,7 @@ fn columns_with(
              head and local-field rows) does not fit the memory budget: {}; a smaller window \
              drops its higher transitions from the static limit",
             window[0],
-            mesh.points(),
+            zone.points.len(),
             match largest {
                 Some((v, c)) => format!("the largest window that fits is bands=({v}, {c})"),
                 None => "not even bands=(1, 1) fits".into(),
@@ -714,6 +802,7 @@ fn columns_with(
     let degeneracy = sampler.degeneracy();
     let mut values: Vec<C64> = Vec::with_capacity(total * 2 * rows);
     let mut transition_energies: Vec<f64> = Vec::with_capacity(total);
+    let mut transition_stars: Vec<f64> = Vec::with_capacity(total);
     let mut residual = 0f64;
     let mut onset = f64::INFINITY;
     let mut sum_rule = [[0f64; 3]; 3];
@@ -724,7 +813,8 @@ fn columns_with(
                    frame: &crate::wannier::sampling::Frame,
                    offset: usize|
      -> Result<()> {
-        let fractional = mesh.point(point[s]);
+        let fractional = zone.points[point[s]];
+        let star = zone.stars[point[s]];
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -739,6 +829,9 @@ fn columns_with(
         residual = residual.max(momenta.residual);
         let (valence, conduction) = window[s];
         let energies = frame.energies.as_slice();
+        if reduced && check_isolated(frame, s, &selections[s], "").is_err() {
+            return Err(invalid(CUT_WINDOW));
+        }
         // A spinor frame's samples and projection rows are `(component, band)`: its bands are
         // read whole and each pair density sums the two components.
         let components = frame.components;
@@ -808,6 +901,7 @@ fn columns_with(
                     for (b, to) in row.iter_mut().enumerate() {
                         *to += degeneracy
                             * weight
+                            * star
                             * 2.
                             * (momenta.matrices[a][(fv, fc)] * momenta.matrices[b][(fc, fv)]).re
                             * shifted
@@ -849,14 +943,17 @@ fn columns_with(
                     values.extend_from_slice(&u_bwd);
                 }
                 transition_energies.push(shifted);
+                transition_stars.push(star);
             }
         }
         Ok(())
     };
     match held {
-        None => sampler.visit(mesh, &selections, |s, frame| add(s, &frame, 0))?,
+        None => sampler.visit_listed(&zone.points, &selections, |s, frame| add(s, &frame, 0))?,
         Some(frames) => {
-            if frames.len() != sampler.channels() || frames.iter().any(|f| f.len() != mesh.points())
+            if zone.points.len() != mesh.points()
+                || frames.len() != sampler.channels()
+                || frames.iter().any(|f| f.len() != mesh.points())
             {
                 return Err(invalid("the held frames do not cover the mesh"));
             }
@@ -880,10 +977,16 @@ fn columns_with(
         .iter()
         .map(|v| (4. * PI / v.iter().map(|x| x * x).sum::<f64>()).sqrt())
         .collect();
+    // The first moment is completed here, `chi0` in `Pairs::polarizability`.
+    if let Some(completion) = &completion {
+        sum_rule = completion.tensor(sum_rule);
+    }
     Ok(Pairs {
         rows,
         values,
         energies: transition_energies,
+        stars: transition_stars,
+        completion,
         vectors,
         coulomb,
         hubbard: hubbard_kernel,
@@ -925,8 +1028,15 @@ impl Pairs {
     }
     /// `chi0(z)` (rows and columns: the three head rows, then the local-field vectors, then the
     /// Hubbard rows; Bohr^-3 Hartree^-1 on head/local-field rows): `sum_t rho_t w_t(z) rho_t^dagger`.
+    ///
+    /// Over a reduced zone the star sum is completed by the group average ([`super::zone`]):
+    /// the matrix is the whole mesh's.
     pub fn polarizability(&self, z: C64) -> Result<DMatrix<C64>> {
-        polarizability(self, z, self.scale)
+        let chi = polarizability(self, z, self.scale)?;
+        Ok(match &self.completion {
+            Some(completion) => completion.complete(&chi),
+            None => chi,
+        })
     }
     /// `eps^{ab}(z)` (module documentation): the head alone without local-field rows (includes
     /// the adiabatic Hubbard kernel when active).
@@ -954,6 +1064,7 @@ fn polarizability(columns: &Pairs, z: C64, scale: f64) -> Result<DMatrix<C64>> {
         let right = DMatrix::from_fn(width, n, |i, g| {
             let t = first + i / 2;
             let energy = columns.energies[t];
+            let scale = scale * columns.stars[t];
             let w = if i % 2 == 0 {
                 C64::new(scale, 0.) / (z - energy)
             } else {

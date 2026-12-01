@@ -65,7 +65,7 @@ class Mandacaru(ASEProperties, Calculator):
         convergence=None, max_iterations=50, quenching=True, tetris=False, prune=False,
         weights=None, num_states=2, atomic_units=False, trace=False, txt=None, gradient="analytic", profile=None,
         execute_circuits=None, backend_provider=None, device="AER_simulator", shots=0,
-        backend_options=None, measurement_budget=None, measurement_scheme="qwc",
+        backend_options=None, measurement_budget=None, measurement_scheme="qwc", symmetry_verification=False,
         max_steps=None, min_length=0, max_length=20, move_weights=None, temperature=None, length_penalty=0.0,
         warm_start=True, replace_start="zero", screen_insertions=0,
         proposal_temperature=0.1, position_temperature=0.5,

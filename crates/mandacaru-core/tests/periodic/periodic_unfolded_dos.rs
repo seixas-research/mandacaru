@@ -279,10 +279,52 @@ fn three_hydrogens_on_a_threefold_axis_unfold_their_shells_by_the_atom_map() {
     );
 }
 
+/// The setup keeps the quarter turn that exchanges the two spin channels of four H atoms on a
+/// plaquette (16 operations), but a band of one channel is not carried to a band of the other by
+/// the copy of the eigenvalues along a star: the zone follows the 8 operations that keep every
+/// moment, and the density equals the whole mesh's.
+#[test]
+fn an_operation_that_exchanges_the_spin_channels_is_not_unfolded() {
+    let cell = hydrogens(
+        cubic(7.),
+        vec![
+            [0.25, 0., 0.],
+            [-0.25, 0., 0.],
+            [0., 0.25, 0.],
+            [0., -0.25, 0.],
+        ],
+        [3, 3, 3],
+        Some(vec![0.8, 0.8, -0.8, -0.8]),
+    );
+    let s = solved(&cell);
+    let description = s.crystal.description.as_ref().unwrap();
+    assert_eq!(description.operations.as_ref().unwrap().rotations.len(), 16);
+    assert_eq!(
+        s.crystal
+            .spin_flip
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|&&f| f)
+            .count(),
+        8
+    );
+    let n = s.crystal.grid.index.points();
+    let rho = s.result.density.as_slice();
+    let staggering =
+        (0..n).map(|i| (rho[i] - rho[n + i]).abs()).sum::<f64>() * s.crystal.grid.index.dv();
+    println!("staggering {staggering:.4}");
+    assert!(staggering > 0.3, "the state must be antiferromagnetic");
+    let b = both(&s, true);
+    assert_eq!(b.reduced.operations, 8);
+    gate("antiferromagnetic plaquette", &b, GATE);
+}
+
 #[test]
 fn antiferromagnetic_hydrogen_pair_dos_equals_the_whole_mesh() {
-    // The (1/2, 1/2, 1/2) translation flips the moments and is dropped: the 48 operations of Oh
-    // about each atom stay, and the two atoms stay inequivalent.
+    // The (1/2, 1/2, 1/2) translation flips the moments: the zone keeps the 48 operations of Oh
+    // about each atom that preserve them (an operation that exchanges the spin channels is not
+    // unfolded), and the two atoms stay inequivalent.
     let cell = hydrogens(
         cubic(6.5),
         vec![[0.; 3], [0.5; 3]],

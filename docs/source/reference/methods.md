@@ -149,14 +149,17 @@ basis) makes `get_potential_energy()` and `get_forces()` those of one root
 **Real time.** `get_real_time()` is a post-SCF request on a converged molecule with `rhf`,
 `uhf` or a `dft` state with `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"` (with `hubbard_u=`
 for the first three; `hse06` with it raises): it kicks the orbitals and propagates them, and the
-returned view holds the dipole trace and its spectra. An insulating crystal (`lda`, `pbe` or
-`r2scan`, with or without `hubbard_u`) is propagated in the velocity gauge, and
+returned view holds the dipole trace and its spectra. An insulating crystal, collinear or
+spinor (`lda`, `pbe`, `pbe+rvv10`, `r2scan` or `r2scan+rvv10`, with or without `hubbard_u`), is
+propagated in the velocity gauge on one k-point per star of the field's little group when its
+SCF used symmetry (the whole mesh otherwise, and for a spinor crystal with `hubbard_u` or a
+meta-GGA; the run log gives the reason), and
 `get_dielectric_function()` gives its frequency-domain response (it also takes a spinor
-crystal, with or without spin-orbit coupling, which `get_real_time()` refuses). A molecule on
-a spin-orbit dataset (a spinor reference) propagates with `lda`, `pbe` or `hse06` and a density
-kick; r2SCAN, a spin kick and plain `method="ghf"` raise for it. The rVV10
-pairings, fractional occupations and `precision="float32"` raise, so do
-a metal, a hybrid or an rVV10 crystal and (in `get_real_time()` only) a spinor crystal, and
+crystal, with or without spin-orbit coupling). A molecule on
+a spin-orbit dataset (a spinor reference) propagates with `lda`, `pbe`, `pbe+rvv10`, `r2scan`,
+`r2scan+rvv10` or `hse06` and a density kick; a spin kick and plain `method="ghf"` raise for
+it. Fractional occupations and `precision="float32"` raise, so do
+a metal or a hybrid crystal, and
 every quantum method raises `ValueError`
 ([Real-time TD-DFT of molecules](../guide/real_time.md)).
 
@@ -176,6 +179,7 @@ on another method, so nothing is silently ignored:
 | `spin`, `unrestricted` | `dft` and `uhf` |
 | `pool` | the quantum methods |
 | `taper` | `vqe`, `adapt-vqe`, `subspace-vqe` and `subspace-adapt-vqe` |
+| `symmetry_verification` | `vqe` and `adapt-vqe` |
 | `seed`, `min_length`, `max_length`, `move_weights`, `temperature`, `length_penalty`, `warm_start`, `replace_start`, `proposal_temperature`, `position_temperature`, `proposal`, `replicas`, `replica_spacing`, `early_reject`, `screen_hamiltonian_terms`, `strip_zero_operators`, `carry_hessian` | the architecture searches: `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa` |
 | `transfer_steps`, `transfer_temperature`, `transfer_from` | the architecture searches (with `transfer=True`) |
 
@@ -212,6 +216,11 @@ A few more conditions are checked against the method:
   and `subspace-valsqa`.
 - The `subspace-*` methods refuse circuit execution (`NotImplementedError`); they
   accept `checkpoint=` and `resume=` ([checkpoints](../guide/checkpoints_qpe.md)).
+- `symmetry_verification=True` post-selects measured bit strings, so it applies only where a
+  provider returns counts: the Braket provider with `shots > 0`. The Qiskit provider
+  (every IBM device) returns expectation values and raises `NotImplementedError` at
+  construction; `shots=0` and `taper=True` raise `ValueError`
+  ([the option](#options-reference), [what it does to the estimate](#symmetry-verification)).
 
 **Z2 tapering.** `taper=True` removes one qubit per independent Z2 symmetry of the
 qubit Hamiltonian, found in Rust on the Hamiltonian as the mapping wrote it. The
@@ -271,8 +280,13 @@ register reaches -39.8403 Ha. What changes:
   tapered state lifted back to the fermionic register: they are state-vector only and
   raise on a shot-based run. The analytic force of a tapered register on the local
   state vector (`vqe`, `adapt-vqe` and the `subspace-*` roots) runs and equals the
-  untapered register's, the double-factorized model included; `measured_rdms()` and the
-  device force of a tapered register raise `NotImplementedError`.
+  untapered register's, the double-factorized model included. `measured_rdms()` and the
+  device force of a tapered register run on the tapered register (a shot-based run holds
+  no state): each string of an RDM element is mapped to it with the same signs as the
+  Hamiltonian, and a string that does not commute with a generator is dropped, because
+  its expectation in the sector is exactly zero (the elements between orbitals of
+  different symmetry are read as that zero). The classical memory stays polynomial in the
+  qubit count.
 - The state the solver holds has one amplitude per determinant of the tapered basis,
   and `calc.n_qubits` is the tapered width. A Hamiltonian with no symmetry beyond the
   identity runs untapered and the run log says `none found`.
@@ -316,15 +330,27 @@ count and the reason are in the run log's `pool_point_group` line
 
 (methods-scf-symmetrize)=
 **The symmetrized SCF.** `scf_options={"symmetrize": True}` projects the density of a
-restricted Hartree-Fock molecule on the real-space grid onto its point group at every
-iteration. It is a constraint, not a noise filter: the projected state is the best state
+restricted or unrestricted Hartree-Fock or Kohn-Sham molecule on the real-space grid onto
+its point group at every iteration (an unrestricted state projects each spin density by the
+same operations). It is a constraint, not a noise filter: the projected state is the best state
 inside the group, and where the symmetric state is a saddle of the unconstrained problem it
 lies above the plain one. The 0.35 Angstrom `HAO` water breaks both mirrors in the plain SCF
 (-44.153501 Ha); the symmetrized one reaches -44.137097 Ha, 16.4 mHa higher. On a 0.20
-Angstrom grid, where the plain state is already symmetric, the two agree to 1.4e-14 Ha. It
-is off by default and refused by name for `uhf`, `ghf`, Kohn-Sham, PAW molecules,
-supercells, an unaligned molecule and a geometry with only the identity (there is no point
-group to project onto) ([the options reference](#options-reference)). The run log names the
-group and its order ([the run log](#run-log-reference)).
+Angstrom grid, where the plain state is already symmetric, the two agree to 1.4e-14 Ha. A
+spin-broken unrestricted state that also breaks the group (stretched H2, alpha on one atom
+and beta on the other) is not refused: its projection is the symmetric, spin-unpolarized
+state, higher in energy, and the plain run keeps the broken one. With the option on, the
+Fock matrix is also diagonalized one irrep at a time, automatically (the irreps of an Abelian
+subgroup of the point group; there is no separate option): on the aligned 0.20 Angstrom `HAO`
+water the blocks have 4, 2, 0 and 1 orbitals, so the diagonalization costs 73 (the sum of the
+cubes) against 343 for the whole matrix, a count and not a measured time, and the orbitals come
+out exactly adapted to the group. A group with no half turn, mirror or inversion, or a Fock matrix that
+does not decompose by irrep, is diagonalized whole. The option is off by
+default and refused by name for `ghf`, a hybrid functional (`hse06`), a restart with
+one-body shifts, the spinor Kohn-Sham methods, PAW molecules, supercells, an unaligned
+molecule, a geometry with only the identity (there is no point group to project onto) and a
+molecule whose point group is `unresolved` ([the options reference](#options-reference);
+[the run log](#run-log-symmetry)). The run log names the group and its order
+([the run log](#run-log-reference)).
 
 Every option and its default is in [the options reference](#options-reference).

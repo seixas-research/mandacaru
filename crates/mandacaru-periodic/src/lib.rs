@@ -22,6 +22,7 @@ pub mod irreps;
 pub mod kpath;
 pub mod node_map;
 pub mod optics;
+pub mod pairing;
 pub mod point_group;
 pub mod response;
 pub mod response_scf;

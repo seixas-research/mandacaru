@@ -526,9 +526,9 @@ def append_excitations(path: str, view, *, tolerance: float) -> None:
             transitions,
         ))
     lines = _R.excitations(
-        view.energy_unit, view.approximation, view.spin, view.kernel,
-        view.functional, int(view.requested), int(view.added), float(tolerance),
-        int(view.iterations), int(view.applications), view.irreps, view.irrep_blocking,
+        view.energy_unit, view.approximation, view.spin, view.kernel, view.functional,
+        int(view.requested), int(view.added), float(tolerance), int(view.iterations),
+        int(view.applications), view.work, view.irreps, view.irrep_blocking,
         None if view.reference_spin_squared is None else float(view.reference_spin_squared),
         view.spin_squared is not None,
         view.one_center_hartree is not None,
@@ -546,7 +546,7 @@ def append_real_time(path: str, view, *, seconds: float) -> None:
             str(view.kernel), [int(n) for n in view.mesh], int(view.kpoints),
             float(view.electrons), [float(v) for v in view.diamagnetic],
             [float(v) for v in view.deficit], str(view.diamagnetic_source),
-            float(view.momentum_residual),
+            float(view.momentum_residual), str(view.symmetry),
         )
     lines = _R.real_time(
         view.energy_unit, view.time_unit, view.length_unit, view.functional,

@@ -9,12 +9,12 @@
 //! ```
 //!
 //! [`Polarization::evaluate_vector_gradient`] is the noncollinear gradient functional of the
-//! molecule and the crystal grid (RD3.24 NC-3, NC-6): the spin-scaled pair on the radial fields
+//! molecule and the crystal grid: the spin-scaled pair on the radial fields
 //! `(n_0, m, n_0', m')` through the reduction layer of `models::noncollinear_gga`, the very
 //! function the grid evaluates, with no spin axis and no frame. A collinear state is the two-spin
 //! polarization of [`Polarization::evaluate`] exactly, a sign change of `m(r)` inside the sphere
 //! included (a pointwise `|m|` would swap `n_+` and `n_-` where `m(r)` passes through zero and is
-//! not differentiable there: the Au-Be HSE06 SCF stalled on those ridges, RD3.17b), and the energy
+//! not differentiable there: the Au-Be HSE06 SCF stalled on those ridges), and the energy
 //! depends on the state through `Q^a` alone, so the explicit operators are its whole derivative.
 //!
 //! The total in the third term is the UNCLAMPED `n_0` (clamped only at the density floor), so that

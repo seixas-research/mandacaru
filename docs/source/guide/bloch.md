@@ -38,6 +38,22 @@ The supercell Hamiltonian is a crystal's, built in Rust from the primitive cell:
   interaction with its own periodic images;
 - the kinetic energy is the spectral operator, periodic on the cell.
 
+A PAW-LCAO supercell (the HAO supercell has no per-k blocks) forms the crystal's blocks at each mesh
+point: the Bloch samples, the overlap, the projections, the Lowdin matrix and the bare one-body
+operator. For a scalar crystal without initial magnetic moments it forms them at one point of each
+`{k, -k}` pair and at every point that is its own partner, and takes the partner's blocks as the
+conjugate of the first through the signed permutation `m -> -m` of the functions (the crystal's
+harmonics are complex, so plain conjugation would be wrong for `m != 0`). This is always on, with no
+option. A mesh of `N` points then builds `(N + s) / 2` of them, with `s = 2^(number of even axes)`:
+3 to 2 on a `(3, 1, 1)` mesh, 4 to 3 on `(4, 1, 1)`, 9 to 5 on `(3, 3, 1)` and 64 to 36 on
+`(4, 4, 4)`; a mesh of extent 2 along each axis has no pair and gains nothing. Against the build at
+every point the blocks differ by at most 2.7e-15 (the Lowdin matrix, an eigenproblem's rounding), the
+RHF energy per cell of an H2 chain by 1.6e-15 Ha and the one- and two-body forces by 1.8e-16 and
+5.6e-17 Ha/Bohr. A spin-orbit crystal, one with initial moments and a hybrid functional keep every
+point. Only the construction of the blocks is halved: the list of `N` points handed on, the stored
+Bloch samples, the fold onto the supercell and the contraction of the force still visit every point,
+and the saving is a count of blocks, not a time or a memory (neither was measured).
+
 Because the orbitals and the ion potential are band-limited Fourier series, moving the atoms
 changes only phases: the energy is exactly invariant under any rigid translation of the crystal,
 not only under whole grid steps. The first native supercell point-sampled the hydrogen 1s cusp
@@ -74,12 +90,27 @@ the real orbitals of the supercell, or `"k-space"`, complex Bloch orbitals with
 momentum-conserving excitations (the per-k register). `"k-space"` is the default and runs: the
 supercell orbitals are transformed into crystal-momentum Bloch orbitals
 (`MeanField.bloch_model`) and the momentum-violating excitations are pruned from the pools
-(`QuantumProblem.with_momentum`). Under `"k-space"` an `active_space` takes only `method="energy"`
+(`QuantumProblem.with_momentum`). Each Bloch orbital keeps the crystal momentum it was computed
+at: a degenerate `+k`, `-k` pair is not mixed into standing waves, so the momentum label of every
+orbital is true and the pruning of the pools is exact. On a mesh of three or more points the
+point-group characters that prune the pools are those of the little group of each `k`. The
+Hamiltonian build skips the two-body elements that crystal momentum forbids (`k1 + k2` different
+from `k3 + k4`) instead of computing them, and every allowed element is the full transform's; on
+the H2 chain the elements computed are `1 / N_k` of the total at 2, 3 and 4 mesh points. The saving
+is a count of elements; no wall time was measured. Under `"k-space"` an `active_space` takes only `method="energy"`
 (with `orbitals`, `frozen` and `symmetry` for collinear references, or `orbitals` and `frozen`
 over Kramers pairs on a spin-orbit crystal), and the `transfer` hand-over is refused where the
 orbital phases are complex (the seed is not accepted). Both dense and double-factorized
 `two_body` representations run under `"k-space"`, including on a spin-orbit crystal
-([the spin-orbit crystal](#bloch-spin-orbit)).
+([the spin-orbit crystal](#bloch-spin-orbit)). The double-factorized model conserves crystal
+momentum like the dense one: each kept leaf is split by momentum transfer, so a leaf pairs with
+itself only where momentum is conserved, and the leaves, eigenpairs and truncation are those of
+the model without the rule. The spin-free double-factorized model takes real Bloch orbitals only,
+so it is limited to meshes of at most two points along each lattice vector. The shot-path
+measurement (`measurement_scheme="double-factorized"`) of such a model is read from the same
+momentum-split parts, one basis per part, so what a device measures is the model's operator and
+inherits the momentum selection; it does not factorize the dense tensor again
+([the measurement guide](#double-factorized-measurement)).
 On a molecule the option is refused.
 
 ## Options
@@ -167,7 +198,10 @@ transformed into Bloch spinors with one crystal momentum each: spin-orbit coupli
 crystal momentum, not the spin, so the generalized Fock matrix is block-diagonal by momentum and
 each block gives `2n` Bloch spinors (`n` primitive orbitals). Both energy-ordered Kramers-pair
 `active_space` selections (`frozen`, `orbitals`) and `two_body` double-factorized
-(`SpinorFactorized`) representations run under `"k-space"` as well as `"real-space"`. The crystal
+(`SpinorFactorized`) representations run under `"k-space"` as well as `"real-space"`; the
+double-factorized spinor model conserves crystal momentum too (each kept leaf is split by momentum
+transfer, and its shot-path measurement plan is read from those parts with complex Givens
+networks). The crystal
 point symmetry is not attached to
 the spinor model, except that `active_space={"symmetry": True}` labels the spinors by the
 double group at one k-point (mesh 1 x 1 x 1, dense two-body tensor) and prunes the
@@ -350,7 +384,9 @@ calculation's setup found (the setup then keeps those the real-space grid and th
 carry). The initial magnetic moments of the atoms are read, and so is whether the calculation is a
 spinor one (a spin-orbit dataset). `CrystalSymmetry` carries `tolerance` (bohr),
 `moment_tolerance`, `magnetism` (`"none"`, `"collinear"` or `"axial"`), `n_unitary` and
-`n_anti_unitary`; `n_operations` counts the space group of the species alone, before the moments
+`n_anti_unitary` (a collinear magnet's `n_unitary` includes the operations that exchange the two
+spin channels where its setup keeps them: plain DFT, and a swap that lists fewer points of the
+`kpts` mesh); `n_operations` counts the space group of the species alone, before the moments
 keep or drop operations.
 
 **Irreducible zone.** The mesh is reduced by the rotation parts of the space group that map the

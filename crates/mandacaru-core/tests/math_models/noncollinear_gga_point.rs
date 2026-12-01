@@ -1,4 +1,4 @@
-//! The pointwise gates of the noncollinear gradient reduction layer (NC-1).
+//! The pointwise gates of the noncollinear gradient reduction layer.
 use mandacaru_models::{
     noncollinear_gga::directional, noncollinear_gga::directional_replayed,
     noncollinear_gga::evaluate, noncollinear_gga::evaluate_with, noncollinear_gga::record,
@@ -85,7 +85,7 @@ enum Omega {
     /// Every gradient (`grad n` and `grad m`, free directions) a factor in `(lo, hi)` of its
     /// natural size `n^(4/3)`: the round-off gradients of a symmetry point (the bond midpoint of a
     /// molecule), where the ratio `omega~` of the contractions is of order one and says nothing
-    /// (RD3.24 NC-2c: the mixture quotient `(h_+ - h_-) / (2 mu omega)` had no digits there).
+    /// (the mixture quotient `(h_+ - h_-) / (2 mu omega)` had no digits there).
     Weak(f64, f64),
 }
 
@@ -566,7 +566,7 @@ fn classes() -> Vec<Class> {
             mu: Mu::Lin(0.01, 0.9),
             om: Omega::Small(5e-9, 1e-7),
         },
-        // the gradients of a symmetry point, with omega~ of order one (NC-2c)
+        // the gradients of a symmetry point, with omega~ of order one
         Class {
             name: "weak gradients 1e-30..1e-14 of n^(4/3), mu/n 0.01..0.9",
             mu: Mu::Lin(0.01, 0.9),
@@ -701,7 +701,7 @@ fn gate_directions(fd: Fd, f: &Fields, mut probe: Rng) -> Vec<[f64; 16]> {
 ///
 /// A stencil that misses its gate (its own gap saying the function is not smooth across it, or not)
 /// counts as a failure, except for the hybrid, whose own point function has a slope kink where a spin
-/// channel's reduced gradient crosses one (RD3.25): there it is accepted only where the engine's point
+/// channel's reduced gradient crosses one: there it is accepted only where the engine's point
 /// function, on one of the two branch curves of the same line, shows a miss a tenth of the layer's
 /// or a kink of its own. Every such point is counted by kind (dropped by the gap, above the gate with a
 /// smooth gap) with the largest miss, per class and in total; any point it does not explain fails.
@@ -1695,7 +1695,7 @@ fn g9_torque_lda_is_zero() {
 
 /// The control for the finite-difference gates: the same stencil on the collinear point function
 /// itself, at the arguments of collinear states with `zeta < 0.9`. A point function with a kink in
-/// its slope (the hybrid's hole model has one, RD3.25) shows the same fraction of unsmooth
+/// its slope (the hybrid's hole model has one) shows the same fraction of unsmooth
 /// stencils here as the layer does.
 fn stencil_control(name: &str, count: usize) {
     let p = point(name, false);
@@ -2619,9 +2619,9 @@ fn kinked_state(rng: &mut Rng, small_mu: bool) -> Fields {
 
 /// The hybrid's small-argument rules, applied to a state whose spin channel crosses the hole model's
 /// kink inside the rule's interval, against the mixture quotient (exact where `mu` and `omega`
-/// are not small): the rule is split at the kink, so the estimate of `d` is the quotient's (NC-3b;
-/// before the split the canted H2 Fock of the hybrid missed the energy by 4e-8). PBE has no kink,
-/// and its two estimates are the layer's of NC-1 (`crossover_potential_step_pbe`).
+/// are not small): the rule is split at the kink, so the estimate of `d` is the quotient's (before
+/// the split the canted H2 Fock of the hybrid missed the energy by 4e-8). PBE has no kink, and
+/// its two estimates are the layer's own (`crossover_potential_step_pbe`).
 #[test]
 fn the_hybrid_rule_is_split_at_the_kink_of_the_hole_model() {
     let p = point("hse06", false);

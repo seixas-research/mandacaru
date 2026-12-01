@@ -1,4 +1,4 @@
-//! SO-1: the spin-orbit union-projector term of the stress of a spinor crystal (AS-8).
+//! SO-1: the spin-orbit union-projector term of the stress of a spinor crystal.
 //!
 //! The spin-orbit matrix of a k-point is `h^SO = (I2 x C^SO) B (I2 x C^SO)^+` with the projections
 //! `C^SO` of the Bloch sums on the dataset's union projectors and the CONSTANT operator `B`

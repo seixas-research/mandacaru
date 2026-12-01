@@ -39,23 +39,23 @@
 //! * [`xc`]: X-1 Jacobian, X-3 GGA spectral gradient, X-4 partial core, X-5 a meta-GGA's
 //!   partial-core kinetic density, X-6 the rVV10 kernel's wave numbers (X-2, the xc potential
 //!   through `rho_i`, is inside S-3, and the bands' `tau` is inside S-6).
-//! * [`spin_orbit`] (AS-8): SO-1, the spin-orbit union-projector term of a spinor crystal.
-//! * [`hybrid`] (AS-9, AS-10): H-1..H-6, the explicit derivative of the screened exact exchange at
+//! * [`spin_orbit`]: SO-1, the spin-orbit union-projector term of a spinor crystal.
+//! * [`hybrid`]: H-1..H-6, the explicit derivative of the screened exact exchange at
 //!   fixed `D` of a scalar collinear or a spinor hybrid, entered through [`stress_hybrid`] (the
 //!   semilocal terms are those above, with `W` from the bands of the hybrid Hamiltonian; a
 //!   spinor adds SO-1 and the `2m` rows of the pair pass, and no term of its own).
 //!
-//! # The spinor frame (AS-8)
+//! # The spinor frame
 //!
 //! A spinor request is presented in the DOUBLED frame of the force engine
 //! ([`gradient::spinor`](super::gradient::spinor)): `Layout::m = 2M`, `p = 2P`, the overlap, the
 //! kinetic and short-range matrices, the projections, `B_a`, `q` and `D_ion` as `I2 x (.)`, the local
-//! term as the Pauli sum of the four channel tangents (SO-2), `W` the `2M x 2M` one built with
+//! term as the Pauli sum of the four channel tangents, `W` the `2M x 2M` one built with
 //! `blockdiag(L, L)`. The contraction algebra of [`pulay`] is unchanged: `tr[D (I2 x dS)]` is the
 //! spin trace, `tr[D pauli_sum(dV)] = sum_a tr[component_a(D) dV^a]`. The spin-orbit matrix is
 //! not of that form (its projections stay in the scalar frame) and is contracted separately
 //! (SO-1). The xc terms are the scalar ones on the arrays of the local eigenframe
-//! (`n_up/dn = (n +- |m|)/2`, SO-3): the pointwise rotation holds the node values fixed, and the
+//! (`n_up/dn = (n +- |m|)/2`): the pointwise rotation holds the node values fixed, and the
 //! spectral gradient strain acts after it. The strain acts on space only (`T (x) I2`).
 //!
 //! [`stress`] raises `Unsupported` for hybrids (they go through [`stress_hybrid`]), float32 and

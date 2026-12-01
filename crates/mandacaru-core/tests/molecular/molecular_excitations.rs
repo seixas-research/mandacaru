@@ -1781,25 +1781,36 @@ fn both_ways(
     state: &MeanField,
     mut request: Request,
 ) -> (Excitations, Excitations) {
-    request.irrep_blocks = Blocking::Required;
+    assert_eq!(request.irrep_blocks, Blocking::Auto);
     let blocked = excitations(base, state, &request).unwrap();
+    assert!(blocked.symmetry.blocked, "{}", blocked.symmetry.summary());
     request.irrep_blocks = Blocking::Off;
     let whole = excitations(base, state, &request).unwrap();
     (blocked, whole)
 }
 
-/// The deterministic work of the two solves: the blocked one forms fewer orbital-pair products
-/// than the whole one (`Excitations::products`), by the factor printed. The applications are
-/// printed beside them: the Hartree and exchange-correlation grid passes cost the same per trial
-/// vector whatever the block, so the applications do not fall.
+/// The deterministic work of the two solves: the operator applied by irrep forms fewer
+/// orbital-pair products than the whole one (`Excitations::products`), by the factor printed, and
+/// takes no more applications; its whole-grid passes (`Excitations::work`, the probes included) are
+/// printed beside them, and fall where the reference has a grid kernel.
 fn assert_less_work(label: &str, blocked: &Excitations, whole: &Excitations) {
     let factor = whole.products as f64 / blocked.products as f64;
     println!(
-        "{label}: pair products blocked {} whole {} (factor {factor:.2}); applications blocked {} whole {}",
-        blocked.products, whole.products, blocked.applications, whole.applications
+        "{label}: pair products blocked {} whole {} (factor {factor:.2}); applications blocked {} whole {}; grid passes blocked {} whole {}, lanes {} and {}",
+        blocked.products,
+        whole.products,
+        blocked.applications,
+        whole.applications,
+        blocked.work.passes,
+        whole.work.passes,
+        blocked.work.lanes,
+        whole.work.lanes
     );
     assert!(blocked.products > 0 && whole.products > 0, "{label}");
     assert!(blocked.products < whole.products, "{label}");
+    assert!(blocked.applications <= whole.applications, "{label}");
+    assert!(blocked.work.passes <= whole.work.passes, "{label}");
+    assert!(blocked.work.lanes <= whole.work.lanes, "{label}");
 }
 
 fn report(label: &str, found: &Excitations) {
@@ -1839,12 +1850,10 @@ fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
                 report(&format!("{tag} whole  "), &whole);
                 assert_less_work(&tag, &blocked, &whole);
                 if wanted == 6 {
-                    // The default request does not block (the total cost of blocking is not
-                    // measured), and `Auto` blocks when it can: the same solve as the required
-                    // one.
-                    let mut asked = request(wanted, approximation, Spin::Singlet);
-                    assert_eq!(asked.irrep_blocks, Blocking::Off, "{tag}");
-                    asked.irrep_blocks = Blocking::Auto;
+                    // The default request is `Auto`, which applies the operator by irrep when it
+                    // can: the same solve as the required one.
+                    let asked = request(wanted, approximation, Spin::Singlet);
+                    assert_eq!(asked.irrep_blocks, Blocking::Auto, "{tag}");
                     let auto = excitations(&base, &state, &asked).unwrap();
                     assert!(auto.symmetry.blocked, "{tag}: {}", auto.symmetry.summary());
                     assert_eq!(auto.products, blocked.products, "{tag}");
@@ -1903,7 +1912,7 @@ fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
             if method == "rhf" {
                 // The Hartree-Fock Casida problem of this water raises, by irrep and over every
                 // transition alike: blocking turns no working request into a failing one.
-                for irrep_blocks in [Blocking::Required, Blocking::Off] {
+                for irrep_blocks in [Blocking::Auto, Blocking::Off] {
                     let mut asked = request(2, Approximation::Casida, Spin::Singlet);
                     asked.irrep_blocks = irrep_blocks;
                     let error = excitations(&base, &state, &asked)
@@ -1920,26 +1929,13 @@ fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
 
 /// A molecule whose orbitals have no irrep signature (the coarse 0.35 Angstrom grid breaks both
 /// mirrors of the water in its SCF state) is solved over every transition, with the reason in the
-/// record and no labels; asking for blocking is refused by name, never answered by the unblocked
-/// solve.
+/// record and no labels.
 #[test]
 fn a_water_without_orbital_signatures_is_solved_whole_and_says_why() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
         let (base, state) = aligned_water_state(&ctx, 0.35, "rhf");
         {
-            let mut blocked = request(4, Approximation::TammDancoff, Spin::Singlet);
-            blocked.irrep_blocks = Blocking::Required;
-            let error = excitations(&base, &state, &blocked)
-                .err()
-                .expect("blocking was requested and the orbitals have no signatures");
-            println!("coarse tda, blocking required: {error}");
-            let message = error.to_string();
-            assert!(
-                message.contains("irrep blocking was requested")
-                    && message.contains("no irrep signature"),
-                "{message}"
-            );
             let asked = excitations(
                 &base,
                 &state,

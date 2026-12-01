@@ -11,7 +11,7 @@ use super::{
     PeriodicSetup, Pins,
 };
 use crate::invalid;
-use crate::space_group::{Magnetism, Tolerances};
+use crate::space_group::{Detection, Magnetism, Tolerances};
 use mandacaru_math::{Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
@@ -50,6 +50,8 @@ pub struct SetupInput {
     /// Request a collinear two-spin calculation even when moments are zero.
     pub spin: bool,
     pub symmetry: bool,
+    /// What a collinear magnet may use beyond the operations that keep each moment.
+    pub collinear: CollinearReduction,
     pub filter_cutoff: Option<f64>,
     pub sigma: Option<f64>,
     pub dataset_files: Option<Vec<(String, String)>>,
@@ -63,16 +65,138 @@ pub struct SetupInput {
     pub projector_basis: String,
 }
 
+/// What a collinear magnet (initial moments, no spin-orbit coupling) may use to reduce its
+/// operations and its mesh beyond the operations that keep the moment of every atom. Its
+/// antiferromagnetic spin flips (the operations that map an atom onto one of the opposite moment,
+/// each combined with the exchange of the up and down channels,
+/// [`Magnetism::CollinearFlipping`]) are always kept where the model can average with them and
+/// they reduce the mesh ([`SetupInput::spin_flip_declined`] says why they are not).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollinearReduction {
+    /// Pair `k` with `-k` on a mesh the setup reduces although `symmetry` is off: a scalar
+    /// collinear Hamiltonian is real in each channel, so the pairing is exact. Refused for a
+    /// spinor crystal and for a hybrid, whose exchange is formed over the whole mesh.
+    pub time_reversal: bool,
+}
+
 impl SetupInput {
+    /// Whether any atom carries an initial moment.
+    pub fn is_magnetic(&self) -> bool {
+        self.atoms.iter().any(|a| a.moment != 0.)
+    }
+
+    /// Whether time reversal pairs `k` with `-k` of a magnetic crystal's mesh by request
+    /// ([`CollinearReduction::time_reversal`]): a collinear one only.
+    fn pairs_magnetic_mesh(&self) -> bool {
+        self.collinear.time_reversal && !self.spinor
+    }
+
     /// Whether the setup lets time reversal halve a mesh: not for a magnetic crystal (any atom with
-    /// a moment) nor for a spinor crystal with two spin channels, whose mesh is whole or reduced
-    /// by its operations alone. The one owner of the rule: the reduction below and the run log's
-    /// `kmesh_symmetry` line (`KMeshReport::time_reversal`) both read it.
+    /// a moment) unless a collinear one was asked to pair `k` with `-k`, nor for a spinor crystal
+    /// with two spin channels, whose mesh is whole or reduced by its operations alone. The one
+    /// owner of the rule: the reduction below and the run log's `kmesh_symmetry` line
+    /// (`KMeshReport::time_reversal`) both read it.
     pub fn halves_mesh_by_time_reversal(&self) -> bool {
-        let magnetic = self.atoms.iter().any(|a| a.moment != 0.);
-        !(magnetic || (self.spinor && self.spin))
+        self.halves_mesh_of(self.is_magnetic())
+    }
+
+    /// [`Self::halves_mesh_by_time_reversal`] for a crystal that is magnetic or not as `magnetic`
+    /// says: the setup built from this request reads it from its own moments, which are what the
+    /// crystal is built from.
+    pub fn halves_mesh_of(&self, magnetic: bool) -> bool {
+        !((magnetic && !self.pairs_magnetic_mesh()) || (self.spinor && self.spin))
+    }
+
+    /// Why a request for time reversal on a mesh without operations
+    /// ([`CollinearReduction::time_reversal`]) cannot be served (`Some`), or `None`: it can, or it
+    /// was not made. An unsupported request raises, so the option never runs a calculation that
+    /// ignores it: the setup refuses on this, and `halves_mesh_by_time_reversal` is true whenever
+    /// this is `None` and the option is set. A real-time run lists the whole mesh itself
+    /// (`optics::realtime` clears the request before it rebuilds its setup), so a field is no
+    /// refusal here.
+    pub fn time_reversal_refusal(&self) -> Result<Option<&'static str>> {
+        if !self.collinear.time_reversal {
+            return Ok(None);
+        }
+        if self.spinor && (self.is_magnetic() || self.spin) {
+            return Ok(Some(
+                "time reversal does not pair k with -k of a spin-orbit crystal with two spin \
+                 channels or initial moments",
+            ));
+        }
+        if self.mesh.is_none() {
+            return Ok(Some(
+                "time reversal pairs the points of a k mesh the setup reduces: explicit k points \
+                 are listed as given",
+            ));
+        }
+        if self.is_magnetic()
+            && mandacaru_models::functional(&self.functional)?
+                .screened_exchange
+                .is_some()
+        {
+            return Ok(Some(
+                "a hybrid functional forms its exact exchange over the whole mesh of a magnetic \
+                 crystal: time reversal does not pair its k-points",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Why this collinear magnet keeps only the operations that preserve each moment (`Some`), or
+    /// `None` when its model lets it keep the spin-flip operations as well (the setup then keeps
+    /// them only where they reduce the mesh, [`SPIN_FLIP_NO_REDUCTION`]). The one owner of the
+    /// rule: the setup, the run log and the views read it. A run uses the flips only if every
+    /// spin-resolved quantity it symmetrizes is averaged with the exchange of the channels (the
+    /// density, the kinetic-energy density and the potentials are; the DFT+U occupations and the
+    /// exact exchange of a hybrid are not).
+    pub fn spin_flip_declined(&self) -> Result<Option<&'static str>> {
+        spin_flip_declined_by(&self.functional, self.hubbard_u.is_some())
     }
 }
+
+/// Why a run with this functional (and DFT+U or not) cannot average its spin-resolved quantities
+/// with the exchange of the two spin channels, `None` when it can: the part of
+/// [`SetupInput::spin_flip_declined`] that is a property of the model, so a view that has no setup
+/// asks the same question.
+pub fn spin_flip_declined_by(functional: &str, hubbard: bool) -> Result<Option<&'static str>> {
+    if hubbard {
+        return Ok(Some(
+            "the DFT+U occupations are averaged without the exchange of the spin channels",
+        ));
+    }
+    let definition = mandacaru_models::functional(functional)?;
+    if definition.screened_exchange.is_some() {
+        return Ok(Some(
+            "the exact exchange of a hybrid rotates the states of each star without the \
+             exchange of the spin channels",
+        ));
+    }
+    if definition.requires_tau {
+        return Ok(Some(
+            "a meta-GGA's kinetic-energy density is not checked against the whole mesh with \
+             the exchange of the spin channels",
+        ));
+    }
+    if definition.nonlocal_b.is_some() {
+        return Ok(Some(
+            "a nonlocal (rVV10) correlation is not checked against the whole mesh with the \
+             exchange of the spin channels",
+        ));
+    }
+    Ok(None)
+}
+
+/// Why a collinear magnet whose operations include spin flips keeps only the ones that preserve
+/// each moment: the flips would list as many irreducible k points as the operations without them
+/// (a flip that is a translation, an inversion or a rotation another operation has), so they cost
+/// an exchange in every average and an extra constraint on the state for no saving.
+pub const SPIN_FLIP_NO_REDUCTION: &str =
+    "they would not reduce the k mesh, so the state stays free to break the exchange";
+
+/// Why a collinear magnet with explicit k points keeps only the operations that preserve each
+/// moment: the flips reduce a mesh, and the points are listed as given.
+pub const SPIN_FLIP_NO_MESH: &str = "explicit k points have no mesh for them to reduce";
 
 /// Construct a [`PeriodicSetup`] from structured inputs and loaded datasets. Every initial moment
 /// points along `+z` (its sign is the moment's): [`create_setup_directed`] aims them.
@@ -90,9 +214,55 @@ pub fn create_setup(
 /// operations that map the moment vectors onto themselves ([`Magnetism::Axial`]).
 pub fn create_setup_directed(
     ctx: &Context,
+    input: SetupInput,
+    directions: Vec<[f64; 3]>,
+    datasets: Vec<Arc<PawDataset>>,
+) -> Result<PeriodicSetup> {
+    create_setup_with(ctx, input, directions, datasets, None)
+}
+
+/// [`create_setup`] for a crystal in a uniform vector potential along `axis` (the real-time
+/// propagation of `optics::realtime`): the operations are the little group of the field
+/// ([`Symmetry::keeping_field`]), which the grid fields, the multipoles and the k-mesh
+/// reduction all follow, and time reversal no longer pairs `k` with `-k` (the whole mesh is
+/// listed whatever `input.collinear.time_reversal` says: a vector potential breaks that pairing,
+/// so the request is not honored here and is no refusal). `input.symmetry` off keeps no
+/// operation, as for any setup. `directions` are the initial moments' unit vectors of the
+/// crystal's SCF (a spinor magnet's unitary operations map them onto themselves, so the group
+/// of the field is the SCF's). The k points the reduced mesh lists are moved by `shift`
+/// (fractional coordinates of the field's wave vector `A e`, or zero) after the reduction: an
+/// operation with `R e = e` maps `k + A e` to `R k + A e`, so the shifted mesh has the stars of
+/// the unshifted one and keeps its weights. Explicit k points are listed as given, unshifted.
+pub fn create_setup_in_field(
+    ctx: &Context,
+    input: SetupInput,
+    datasets: Vec<Arc<PawDataset>>,
+    directions: Vec<[f64; 3]>,
+    axis: [f64; 3],
+    shift: [f64; 3],
+) -> Result<PeriodicSetup> {
+    create_setup_with(
+        ctx,
+        input,
+        directions,
+        datasets,
+        Some(InField { axis, shift }),
+    )
+}
+
+/// The uniform vector potential of [`create_setup_in_field`].
+#[derive(Clone, Copy)]
+struct InField {
+    axis: [f64; 3],
+    shift: [f64; 3],
+}
+
+fn create_setup_with(
+    ctx: &Context,
     mut input: SetupInput,
     directions: Vec<[f64; 3]>,
     datasets: Vec<Arc<PawDataset>>,
+    field: Option<InField>,
 ) -> Result<PeriodicSetup> {
     // The request as given, before the mesh is reduced: what `PeriodicSetup::with_geometry`
     // rebuilds a perturbed cell from.
@@ -119,6 +289,11 @@ pub fn create_setup_directed(
         .is_some();
     if let Some(request) = &input.hubbard_u {
         request.require_scope(&input.functional, &input.precision)?;
+    }
+    if let Some(why) = input.time_reversal_refusal()? {
+        return Err(mandacaru_math::Error::Unsupported(format!(
+            "symmetry='time_reversal' cannot be served: {why}"
+        )));
     }
     let (zeta_count, polarization_count) = match input.basis_size.to_ascii_uppercase().as_str() {
         "SZ" => (1, 0),
@@ -507,6 +682,7 @@ pub fn create_setup_directed(
             .max()
             .unwrap_or(0),
     );
+    let mut spin_flip_declined: Option<&'static str> = None;
     let symmetry = if input.symmetry && (spin_rotation_free || magnetic_spinor) && hybrid_reducible
     {
         let vectors: Vec<[f64; 3]> = moments
@@ -528,7 +704,12 @@ pub fn create_setup_directed(
         // its species and moment class; a magnetic spinor crystal keeps the magnetic little group
         // (unitary and anti-unitary operations); a nonmagnetic one keeps the space group.
         let tolerances = Tolerances::DEFAULT;
-        let magnetism = Magnetism::of(input.spinor, &vectors, &tolerances)?;
+        let mut magnetism = Magnetism::of(input.spinor, &vectors, &tolerances)?;
+        // A real-time propagation keeps the operations that preserve each moment: it averages no
+        // spin-resolved field with an exchange of the channels.
+        if field.is_none() {
+            magnetism = magnetism.with_spin_flips();
+        }
         let geom = Geometry {
             lattice: input.lattice,
             fractional: &fractional_atoms,
@@ -537,7 +718,40 @@ pub fn create_setup_directed(
             tolerances,
             max_l,
         };
-        Some(Symmetry::new(ctx, &geom, &magnetism)?)
+        // The detection asks for the operations that exchange the spin channels, and the setup
+        // keeps them where they pay: only a plain semilocal run can average with the exchange,
+        // and it does so only when the flips list fewer irreducible k points than the operations
+        // that keep every moment (else they cost an exchange in every average and a constraint on
+        // the state for no saving). The reason it does not is recorded, and only for a structure
+        // that has an operation to decline.
+        let detection = Symmetry::detect(ctx, &geom, &magnetism)?;
+        let space_group = if detection.flipped_count() == 0 {
+            Symmetry::from_detection(detection, &geom)?
+        } else {
+            let plain = |from: Detection| Symmetry::from_detection(from.without_flips(), &geom);
+            if let Some(why) = input.spin_flip_declined()? {
+                spin_flip_declined = Some(why);
+                plain(detection)?
+            } else if let Some((size, gamma)) = input.mesh {
+                let flipping =
+                    Symmetry::from_detection(detection, &geom)?.keeping_mesh(size, gamma)?;
+                let with = flipping.mesh(ctx, size, gamma)?.points.len();
+                let without = flipping.mesh_without_flips(ctx, size, gamma)?.points.len();
+                if with < without {
+                    flipping
+                } else {
+                    spin_flip_declined = Some(SPIN_FLIP_NO_REDUCTION);
+                    plain(flipping.detection().clone())?
+                }
+            } else {
+                spin_flip_declined = Some(SPIN_FLIP_NO_MESH);
+                plain(detection)?
+            }
+        };
+        Some(match field {
+            Some(in_field) => space_group.keeping_field(in_field.axis)?,
+            None => space_group,
+        })
     } else {
         None
     };
@@ -545,7 +759,7 @@ pub fn create_setup_directed(
     // The k mesh, reduced here when the request names one.
     let mut symmetry = symmetry;
     if let Some((size, gamma)) = input.mesh {
-        let whole = !input.halves_mesh_by_time_reversal();
+        let whole = field.is_some() || !input.halves_mesh_by_time_reversal();
         let reduced = if let Some(sym) = symmetry.take() {
             let kept = sym.keeping_mesh(size, gamma)?;
             let reduced = kept.mesh(ctx, size, gamma)?;
@@ -571,6 +785,13 @@ pub fn create_setup_directed(
         };
         input.kpoints_frac = reduced.points.clone();
         input.weights = reduced.weights.clone();
+        if let Some(in_field) = field {
+            for point in &mut input.kpoints_frac {
+                for (value, shift) in point.iter_mut().zip(in_field.shift) {
+                    *value += shift;
+                }
+            }
+        }
     }
     // A hybrid + U crystal outside the gated cases (a spinor) is refused by name.
     if input.hubbard_u.is_some() {
@@ -731,6 +952,7 @@ pub fn create_setup_directed(
         centers,
         channels,
         symmetry,
+        spin_flip_declined,
         functional: input.functional,
         precision,
         relativistic,
@@ -980,7 +1202,14 @@ pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
     let basis_size = string_option("basis_size", "SZ")?;
     let spinor = bool_option("spinor", false)?;
     let spin = bool_option("spin", false)?;
-    let symmetry = bool_option("symmetry", true)?;
+    // `true` (the space group), `false` (none) or "time_reversal" (no operation, but `k` and `-k`
+    // are paired on the mesh of a collinear magnet).
+    let (symmetry, pair_time_reversal) = match v.get("symmetry") {
+        None => (true, false),
+        Some(Value::Bool(flag)) => (*flag, false),
+        Some(Value::String(name)) if name == "time_reversal" => (false, true),
+        Some(_) => return Err(invalid("symmetry must be True, False or 'time_reversal'")),
+    };
     let filter_cutoff = number_option("filter_cutoff")?;
     let sigma = number_option("sigma")?;
     let charge = number_option("charge")?;
@@ -1026,6 +1255,9 @@ pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
         spinor,
         spin,
         symmetry,
+        collinear: CollinearReduction {
+            time_reversal: pair_time_reversal,
+        },
         filter_cutoff,
         sigma,
         dataset_files,

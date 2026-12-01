@@ -769,8 +769,9 @@ pub type Table = (String, Vec<Vec<String>>);
 /// The `[ACTIVE SPACE]` block: the selector, the frozen-orbital count and, when the selection
 /// splits exactly degenerate orbital groups (`split`, one description each), the warning that the
 /// energy then depends on the eigensolver; the `orbital_irreps` key (`irreps`, the text of the
-/// point-group irreps of the active orbitals) when the selection was made with `symmetry` on; and
-/// the table of every source orbital's role.
+/// point-group irreps of the active orbitals) when the selection was made with `symmetry` on; the
+/// `two_body_blocks` key (`blocks`, the text of what the build did about storing the two-body
+/// tensor per irrep) on the same condition; and the table of every source orbital's role.
 pub fn active_space(
     method: &str,
     frozen: &[usize],
@@ -778,6 +779,7 @@ pub fn active_space(
     orbitals: usize,
     split: &[String],
     irreps: Option<&str>,
+    blocks: Option<&str>,
 ) -> (Fields, Vec<Table>) {
     let mut fields = Fields::new();
     push(&mut fields, "method", method);
@@ -798,6 +800,9 @@ pub fn active_space(
     }
     if let Some(text) = irreps {
         push(&mut fields, "orbital_irreps", text);
+    }
+    if let Some(text) = blocks {
+        push(&mut fields, "two_body_blocks", text);
     }
     let mut rows = vec![vec!["index".to_string(), "role".to_string()]];
     for i in 0..orbitals {
@@ -1148,6 +1153,10 @@ pub struct OptimizerSetup {
     pub device: Option<String>,
     pub provider: Option<String>,
     pub shots: u64,
+    /// What post-selection on the Z2 symmetries did to the measured bit strings
+    /// (`mandacaru_quantum::verification::Report::text`), the one owner of the kept fraction;
+    /// `None` when the run asked for no verification.
+    pub symmetry_verification: Option<String>,
 }
 
 /// The text of the `pool_point_group` line: how many pool generators the point group dropped and
@@ -1239,6 +1248,9 @@ pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
             "0 (exact expectation values)".into()
         },
     );
+    if let Some(text) = &o.symmetry_verification {
+        push(&mut fields, "symmetry_verification", text.clone());
+    }
     Ok(fields)
 }
 

@@ -1,4 +1,4 @@
-//! RD3.24, NC-2 and NC-3: the noncollinear gradient functional of the spinor molecule (LDA, PBE,
+//! The noncollinear gradient functional of the spinor molecule (LDA, PBE,
 //! PBE+rVV10 and HSE06, whose spheres take the same layer on their radial fields, on the four Pauli
 //! channels, `models::noncollinear_xc`). The hybrid's gates are the `hybrid` tests (ignored, with
 //! their measured times); G7 there is the grid's semilocal term (`SpinorEvaluation::xc`), the

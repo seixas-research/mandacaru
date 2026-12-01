@@ -19,20 +19,45 @@ depth 97.  One energy is 4079 Pauli strings in 943 qubit-wise commuting bases (1
 with the covariance products), and level 2 repeats each circuit once per ZNE noise factor, so
 a job is about two thousand circuits.  The double-factorized scheme needs only 55 bases but
 158,775 product observables per energy (a job of 97,980 observables once died of memory on
-Runtime), so it is not used.  An SPSA iteration costs five jobs, the whole month's quota is 600 s,
-and ITERATIONS = 0, the starting angle alone (two jobs), is the optimization that fits the
-quota.  The jobs of the run and what they billed are in data/hcl_20q_ibm_level2_job.json.
+Runtime), so it is not used.  A job bills about 49 QPU s, an SPSA iteration costs five jobs, and
+the whole month's quota is 600 s: the optimization that fits is none (SPSA with maxiter 0), the
+starting angle alone, where the ansatz is the Hartree-Fock determinant.  What was delivered is therefore
+the Hartree-Fock energy of the 20-qubit space on the processor, against the simulators
+(data/hcl_20q_hf_compare.csv); no SPSA step was run on the hardware.
+
+What the paid jobs showed (data/hcl_20q_ibm_level2_job.json records the first):
+  * ZNE with the default extrapolator on two noise factors and 16 shots diverges: 5201 of the
+    24,207 extrapolated values of one job were NaN or infinite and the finite ones reached 1e7,
+    so Mandacaru refuses them by name (it accepts any finite value, past +-1 included).
+  * extrapolator "linear" gives finite values (largest 1.16), and its two jobs give the
+    Hartree-Fock energy to the shot noise (0.08 to 0.10 Ha).
+  * max_execution_time counts more than the QPU bill: a job billing 49 s was cancelled at a cap
+    of 60 s.
 
 Local arms (--local): the converged ADAPT-VQE of the state vector (the reference, an upper
 bound of the exact ground energy of the 20-qubit space), the exact one-operator optimum, and
 the same call on the local noiseless sampled device.  The same call on fake_kingston was not
 run: its 156-qubit noise model needs more than 3.5 GB before the first circuit.
 
-    python 06_hcl_20q_ibm_level2.py            read the saved data, print the table, plot
+    python 06_hcl_20q_ibm_level2.py            read the saved data, print the table, plot (never submits)
+    python 06_hcl_20q_ibm_level2.py --out DIR  the same, writing the plot into DIR
     python 06_hcl_20q_ibm_level2.py --local    the local arms
-    python 06_hcl_20q_ibm_level2.py --submit   spend QPU time; refuses unless the budget fits
+    python 06_hcl_20q_ibm_level2.py --submit --cap SECONDS   spend QPU time (see below)
 
-The data files are written once and never overwritten: they are paid hardware data.
+The files in data/ are paid hardware data: they are written once and never overwritten.  The
+plot is written into data/ only when it is not there yet (otherwise name another folder with
+--out).  The table it prints is read from data/hcl_20q_hf_compare.csv as stored, including its
+error column; the script computes nothing.
+
+--submit refuses by name while ANY file of the earlier runs exists (the two job records
+hcl_20q_ibm_level2_job.json and hcl_20q_ibm_level2_linear_job.json, hcl_20q_hf_compare.csv, and the
+files a successful submission writes), so a checkout that holds the paid data cannot spend quota
+again.  It also refuses without --cap: Runtime gives no usage estimate before a job exists
+(`job.usage_estimation` reads a submitted job, and its estimate overran the bill 4.4 to 5.5 times
+on the LiH jobs), so the one per-job limit that Runtime itself enforces is max_execution_time,
+which this script sets to the cap.  The cap counts more than the bill (see above), so a job that
+bills 49 s needs a cap of about 100 s.  A cap above 100 s, or a quota below 374 s (the 174 s
+reserve and the two jobs at that cap), is refused too, so the reserve holds for any cap it accepts.
 """
 import csv
 import json
@@ -44,10 +69,15 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-TABLE = os.path.join(DATA, "hcl_20q_ibm_level2_linear.csv")
-JOB = os.path.join(DATA, "hcl_20q_ibm_level2_linear_job.json")
+TABLE = os.path.join(DATA, "hcl_20q_ibm_level2_zne_linear.csv")
+JOB = os.path.join(DATA, "hcl_20q_ibm_level2_zne_linear_job.json")
 LOCAL = os.path.join(DATA, "hcl_20q_local.csv")
-PLOT = os.path.join(DATA, "hcl_20q_compare.png")
+HF = os.path.join(DATA, "hcl_20q_hf_compare.csv")
+PLOT = "hcl_20q_hf_compare.png"
+# Everything a submission of this script, or of its earlier versions, paid for or derived from it.
+PAID = [os.path.join(DATA, name) for name in (
+    "hcl_20q_ibm_level2_job.json", "hcl_20q_ibm_level2_linear_job.json", "hcl_20q_hf_compare.csv",
+    os.path.basename(JOB), os.path.basename(TABLE))]
 
 BACKEND = "ibm_kingston"
 # A connected line of 20 qubits chosen from the calibration (mean readout error 0.8 percent,
@@ -55,17 +85,23 @@ BACKEND = "ibm_kingston"
 # and 1.2 percent of |1> on average, 4 percent at worst.
 QUBITS = [117, 105, 106, 107, 108, 109, 110, 111, 98, 91, 90, 89, 78, 69, 68, 67, 57, 47, 46, 45]
 SHOTS = 16                  # per basis; Runtime runs at least 64 per circuit instance
-ITERATIONS = 0              # SPSA iterations: 2 jobs for 0, then 2 * ITERATIONS + 3
-JOB_SECONDS = 150           # max_execution_time: Runtime cancels any job that overruns
-QUOTA_FRACTION = 0.7        # the run may spend at most this share of the remaining quota
-MIN_REMAINING = 60          # below this many seconds nothing is submitted
-ESTIMATOR_OPTIONS = {"resilience_level": 2, "max_execution_time": JOB_SECONDS,
-                     "resilience": {"zne": {"noise_factors": (1, 3), "extrapolator": "linear"}}}
-JOBS = 2 if ITERATIONS == 0 else 2 * ITERATIONS + 3
+JOBS = 2                    # the run budget's jobs: what this script counted for no SPSA iteration
+JOB_LIMIT = 100             # seconds: the largest cap --submit accepts (a job billing 49 s was cancelled at
+                            # a cap of 60 and ran at 100, so a smaller cap wastes the job)
+QUOTA_FLOOR = 374           # seconds: nothing is submitted below this much quota (the 174 s reserve,
+                            # 30 percent of the 579 s at the start, and the JOBS jobs at the largest cap)
 
 
-def calculator(device="AER_simulator", shots=0, **extra):
-    """The one call every arm makes; only the device, the shots and the optimizer change."""
+def estimator_options(cap):
+    """Runtime's options: level 2, linear ZNE, and the cap as ``max_execution_time``, with which
+    Runtime cancels a job that overruns (a job that billed 49 QPU s was cancelled at a cap of 60)."""
+    return {"resilience_level": 2, "max_execution_time": cap,
+            "resilience": {"zne": {"noise_factors": (1, 3), "extrapolator": "linear"}}}
+
+
+def calculator(device="AER_simulator", shots=0, cap=None, **extra):
+    """The one call every arm makes; only the device, the shots and the optimizer change.
+    ``cap`` is the processor's ``max_execution_time`` (only ``BACKEND`` reads it)."""
     atoms = Atoms("HCl", positions=[[0, 0, 0], [0, 0, 1.2746]])
     atoms.center(vacuum=3.0)
     options = dict(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "DZP"},
@@ -74,13 +110,13 @@ def calculator(device="AER_simulator", shots=0, **extra):
                    pool="qeb", max_iterations=1, convergence={"gradient": None, "energy": 1e-3})
     if shots:
         options.update(device=device, shots=shots,
-                       optimizer={"method": "SPSA", "maxiter": ITERATIONS, "tol": None},
+                       optimizer={"method": "SPSA", "maxiter": 0, "tol": None},
                        measurement_budget={"observables": 30_000, "bases": 1_100})
         # The processor gets one job per energy under a run budget; the local simulator
         # holds a bounded number of circuits at a time.
         options["backend_options"] = (
             {"physical_qubits": QUBITS, "run_budget": {"jobs": JOBS},
-             "estimator_options": dict(ESTIMATOR_OPTIONS)}
+             "estimator_options": estimator_options(cap)}
             if device == BACKEND else {"max_bases_per_job": 20})
     options.update(extra)
     atoms.calc = Mandacaru(**options)
@@ -129,25 +165,31 @@ def local_arms():
                       row("sampled, noiseless", sampled, exact_at(exact, sampled))])
 
 
-def submit():
-    """The hardware run: quota check, the bounded optimization, the usage ledger."""
-    from qiskit_ibm_runtime import QiskitRuntimeService
-
+def submit(cap):
+    """The hardware run: refusals by name, the quota check, the energy on the processor, the ledger."""
+    present = [path for path in PAID if os.path.exists(path)]
+    if present:
+        raise SystemExit("paid hardware data exists, nothing is submitted: "
+                         + ", ".join(os.path.basename(path) for path in present))
+    if cap is None:
+        raise SystemExit("--cap SECONDS is required, nothing is submitted: Runtime gives no usage "
+                         "estimate before a job exists (job.usage_estimation reads a submitted job, "
+                         "and it overran the bill 4.4 to 5.5 times on the LiH jobs), so the per-job "
+                         "limit is the max_execution_time that Runtime itself enforces, which is "
+                         "the cap you pass")
+    if cap > JOB_LIMIT:
+        raise SystemExit(f"the cap is {cap} s, above the {JOB_LIMIT} s limit per job: nothing submitted")
     if not os.path.exists(LOCAL):
         raise SystemExit("run --local first: the table compares the processor with its references")
-    for path in (JOB, TABLE):
-        if os.path.exists(path):
-            raise SystemExit(f"{path} exists: paid data is never overwritten")
+    from qiskit_ibm_runtime import QiskitRuntimeService
+
     service = QiskitRuntimeService()
     before = service.usage()["usage_remaining_seconds"]
-    if before < MIN_REMAINING:
-        raise SystemExit(f"only {before} s of quota remain: nothing submitted")
-    if JOBS * JOB_SECONDS > QUOTA_FRACTION * before:
-        raise SystemExit(f"{JOBS} jobs of up to {JOB_SECONDS} s exceed {QUOTA_FRACTION:.0%} of "
-                         f"the {before} s remaining: lower ITERATIONS or JOB_SECONDS")
+    if before < QUOTA_FLOOR:
+        raise SystemExit(f"{before} s of quota remain, under the {QUOTA_FLOOR} s floor: nothing submitted")
     exact = calculator()
     exact.get_potential_energy()
-    atoms = calculator(BACKEND, SHOTS)
+    atoms = calculator(BACKEND, SHOTS, cap)
     provider = atoms.calc.provider
     failure = None
     try:
@@ -157,39 +199,50 @@ def submit():
     after = service.usage()["usage_remaining_seconds"]
     with open(JOB, "x") as handle:
         json.dump({"backend": BACKEND, "physical_qubits": QUBITS, "shots_per_basis": SHOTS,
-                   "iterations": ITERATIONS, "estimator_options": ESTIMATOR_OPTIONS,
+                   "estimator_options": estimator_options(cap),
                    "failure": failure, "run_usage": provider.run_usage(), "quota_before_s": before,
                    "quota_after_s": after,
-                   "jobs": [{"job_id": job.job_id(), "metrics": job.metrics()}
+                   "jobs": [{"job_id": job.job_id(), "usage_estimation": job.usage_estimation,
+                             "metrics": job.metrics()}
                             for job in provider.run_jobs]}, handle, indent=2, default=str)
     if failure is not None:
         raise SystemExit(failure)
     write_new(TABLE, [*read(LOCAL), row(f"{BACKEND}, level 2", atoms, exact_at(exact, atoms))])
 
 
-def report():
-    rows = read(TABLE)
-    reference = float(rows[0]["energy_Ha"])
-    print(f"{'arm':30s} {'E (Ha)':>13s} {'std (Ha)':>9s} {'E - ref (mHa)':>14s} {'exact at angles':>16s}")
+def report(out=DATA):
+    """The Hartree-Fock energy on the processor against the simulators: read, never submitted.
+
+    Every number is read from ``hcl_20q_hf_compare.csv`` as it is stored (the error column
+    included); nothing is computed here.  The plot goes to ``out``, and only when it is not there."""
+    rows = read(HF)
+    print(f"{'arm':56s} {'E (Ha)':>11s} {'std (Ha)':>9s} {'error (mHa)':>12s}")
+    measured = [r for r in rows if r["energy_Ha"]]
     for r in rows:
-        std = f"{float(r['std_Ha']):9.4f}" if r["std_Ha"] else " " * 9
-        exact = f"{float(r['exact_at_angles_Ha']):16.6f}" if r["exact_at_angles_Ha"] else " " * 16
-        print(f"{r['arm']:30s} {float(r['energy_Ha']):13.6f} {std} "
-              f"{1000 * (float(r['energy_Ha']) - reference):14.2f} {exact}")
+        if r["energy_Ha"]:
+            std = f"{float(r['std_Ha']):9.4f}" if r["std_Ha"] else " " * 9
+            print(f"{r['arm']:56s} {float(r['energy_Ha']):11.6f} {std} {float(r['error_vs_exact_mHa']):12.2f}")
+        else:
+            print(f"{r['arm']:56s} {r['note']}")
+    path = os.path.join(out, PLOT)
+    if os.path.exists(path):
+        print(f"{path} exists: the plot was not rewritten (pass --out DIR to write it elsewhere)")
+        return
     plt.figure(figsize=(8, 3.5))
-    plt.barh([r["arm"] for r in rows],
-             [1000 * (float(r["energy_Ha"]) - reference) for r in rows],
-             xerr=[1000 * float(r["std_Ha"]) if r["std_Ha"] else 0.0 for r in rows], capsize=3)
-    plt.axvline(0, color="k", lw=0.8)
-    plt.xlabel("energy minus the converged local reference (mHa)")
+    plt.errorbar([float(r["energy_Ha"]) for r in measured], [f"{r['arm'][:34]} {r['job_id'][:7]}" for r in measured],
+                 xerr=[float(r["std_Ha"]) if r["std_Ha"] else 0.0 for r in measured], fmt="o", capsize=3)
+    plt.axvline(float(rows[0]["energy_Ha"]), color="k", lw=0.8, label="exact Hartree-Fock energy of the active space")
+    plt.xlabel("energy of the Hartree-Fock determinant (Ha)")
+    plt.legend()
     plt.tight_layout()
-    plt.savefig(PLOT, dpi=150)
+    plt.savefig(path, dpi=150)
 
 
 if __name__ == "__main__":
     if "--local" in sys.argv:
         local_arms()
     elif "--submit" in sys.argv:
-        submit()
+        cap = int(sys.argv[sys.argv.index("--cap") + 1]) if "--cap" in sys.argv else None
+        submit(cap)
     else:
-        report()
+        report(sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else DATA)

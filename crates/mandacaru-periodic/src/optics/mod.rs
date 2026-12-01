@@ -1,9 +1,10 @@
 //! Optical response of a crystal in its static LCAO basis: the momentum matrix of the Bloch states
-//! and the diamagnetic band sum (`TDDFT_PLAN.md`, T6b0), and the real-time propagation in the
-//! velocity gauge that reads it (T6b). The frequency-domain dielectric function (T5a,
-//! [`dielectric`]) reads the momentum too, and the Bethe-Salpeter excitons (T5b, [`bse`]) read
-//! its columns.
+//! and the diamagnetic band sum, and the real-time propagation in the velocity gauge that reads it.
+//! The frequency-domain dielectric function ([`dielectric`]) reads the momentum too, and the
+//! Bethe-Salpeter excitons ([`bse`]) read its columns. The frequency-domain sums visit one k-point
+//! per star of the operations the setup kept and complete the sum by the group average ([`zone`]).
 pub mod bse;
 pub mod dielectric;
 pub mod momentum;
 pub mod realtime;
+pub mod zone;

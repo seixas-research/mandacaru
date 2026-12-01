@@ -1,11 +1,67 @@
-use super::two_body::{DenseView, PackedBuilder, TwoBody};
+use super::two_body::{BlockCut, DenseView, PackedBuilder, TwoBody};
 use super::{integrals::Eri, invalid};
-use mandacaru_algebra::{Encoding, Operator, Term};
+use mandacaru_algebra::{BlockRule, Encoding, Operator, Term};
 use mandacaru_math::C64;
 use mandacaru_math::{product, Buffer, Context, Reservation, Result};
 use nalgebra::DMatrix;
 
 pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Result<Buffer<C64>> {
+    four_with(ctx, eri, coefficients, None)
+}
+
+/// [`four`] of one orbital set (`coefficients` all over the `blocks.orbitals()` orbitals the
+/// selection describes), computing only the elements `blocks` allows ([`BlockRule`]: the
+/// crystal momentum of Bloch orbitals, or the irreps of a point group).
+/// Each allowed element is the number [`four`] gives, bit for bit (the same products, summed in
+/// the same order); every other element is zero where [`four`] has the round-off of a Coulomb
+/// factorization that is not exactly symmetric. Refuses a packed (non-factorized)
+/// Coulomb tensor, which it cannot restrict, by name.
+pub(crate) fn four_in_blocks(
+    ctx: &Context,
+    eri: &Eri,
+    coefficients: [&DMatrix<C64>; 4],
+    blocks: &dyn BlockRule,
+) -> Result<Buffer<C64>> {
+    four_with(ctx, eri, coefficients, Some(blocks))
+}
+
+/// `out[p, q, r, s] += term(p, q, r, s)` over every element, or over those `blocks` allows.
+fn accumulate(
+    out: &mut [C64],
+    sizes: [usize; 4],
+    blocks: Option<&dyn BlockRule>,
+    mut term: impl FnMut(usize, usize, usize, usize) -> C64,
+) {
+    let [np, nq, nr, ns] = sizes;
+    let mut targets = Vec::new();
+    for p in 0..np {
+        for q in 0..nq {
+            for r in 0..nr {
+                let row = ((p * nq + q) * nr + r) * ns;
+                match blocks {
+                    None => {
+                        for s in 0..ns {
+                            out[row + s] += term(p, q, r, s);
+                        }
+                    }
+                    Some(blocks) => {
+                        blocks.targets(p, q, r, &mut targets);
+                        for &s in &targets {
+                            out[row + s] += term(p, q, r, s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn four_with(
+    ctx: &Context,
+    eri: &Eri,
+    coefficients: [&DMatrix<C64>; 4],
+    blocks: Option<&dyn BlockRule>,
+) -> Result<Buffer<C64>> {
     let m = eri.m();
     let sizes = coefficients.map(DMatrix::ncols);
     let [np, nq, nr, ns] = sizes;
@@ -13,25 +69,33 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
     if coefficients.iter().any(|c| c.nrows() != m) {
         return Err(invalid("MO transformation dimensions disagree"));
     }
+    if let Some(blocks) = blocks {
+        let noun = blocks.noun();
+        if sizes.iter().any(|&size| size != blocks.orbitals()) {
+            return Err(invalid(format!(
+                "a {noun}-selected transformation takes four orbital sets of the orbitals the \
+                 selection describes"
+            )));
+        }
+        if matches!(eri, Eri::Packed { .. }) {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "a {noun}-selected transformation needs Cholesky two-electron factors; these \
+                 integrals are a packed tensor, which it cannot restrict"
+            )));
+        }
+    }
     if let Eri::Augmented {
         base, correction, ..
     } = eri
     {
-        let mut out = four(ctx, base, coefficients)?;
+        let mut out = four_with(ctx, base, coefficients, blocks)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
         for (weight, factor) in correction.iter() {
             let left = factor.block(coefficients[0], coefficients[2]);
             let right = factor.block(coefficients[1], coefficients[3]);
-            for p in 0..np {
-                for q in 0..nq {
-                    for r in 0..nr {
-                        for s in 0..ns {
-                            out.as_mut_slice()[((p * nq + q) * nr + r) * ns + s] +=
-                                weight * left[(p, r)] * right[(q, s)];
-                        }
-                    }
-                }
-            }
+            accumulate(out.as_mut_slice(), sizes, blocks, |p, q, r, s| {
+                weight * left[(p, r)] * right[(q, s)]
+            });
         }
         return Ok(out);
     }
@@ -42,16 +106,9 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
             let b = eri.factor(column).map(|v| C64::new(v, 0.));
             let left = coefficients[0].adjoint() * &b * coefficients[2];
             let right = coefficients[1].adjoint() * b * coefficients[3];
-            for p in 0..np {
-                for q in 0..nq {
-                    for r in 0..nr {
-                        for s in 0..ns {
-                            out.as_mut_slice()[((p * nq + q) * nr + r) * ns + s] +=
-                                left[(p, r)] * right[(q, s)];
-                        }
-                    }
-                }
-            }
+            accumulate(out.as_mut_slice(), sizes, blocks, |p, q, r, s| {
+                left[(p, r)] * right[(q, s)]
+            });
         }
         return Ok(out);
     }
@@ -109,10 +166,63 @@ pub const PACK_ASYMMETRY: f64 = 1e-12;
 /// value [`four`] computes at the orbit's representative, bit for bit. Every route refuses, by
 /// name, a factor that breaks the symmetry the packing assumes ([`PACK_ASYMMETRY`]).
 pub fn two_electron(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<TwoBody> {
+    two_electron_with(ctx, eri, c, None)
+}
+
+/// [`two_electron`] of orbitals labeled by a symmetry, computing only the elements `blocks`
+/// allows ([`BlockRule`]: crystal momentum conserved, or the irreps of a point group multiplying
+/// to the identity) and leaving the others zero. Every allowed element is
+/// the number [`two_electron`] gives, bit for bit, in either form. The packed form of real
+/// orbitals applies the rule at the representative of each eight-fold orbit, so it needs the rule
+/// to stand for the whole orbit ([`BlockRule::orbit_refusal`]: every orbital's momentum its own
+/// negative) and refuses the selection by name otherwise. The tensor keeps the whole packed
+/// layout; [`two_electron_blocked`] stores only the allowed numbers.
+pub fn two_electron_in_blocks(
+    ctx: &Context,
+    eri: &Eri,
+    c: &DMatrix<C64>,
+    blocks: &dyn BlockRule,
+) -> Result<TwoBody> {
+    two_electron_with(ctx, eri, c, Some(blocks))
+}
+
+/// [`two_electron_in_blocks`] of real orbitals, stored per pair class ([`TwoBody::Blocked`]): only
+/// the allowed numbers are kept (`sum_c N_c (N_c + 1) / 2` of the packed `N (N + 1) / 2`, with
+/// `N_c` the pairs of class `c`), each the number [`two_electron`] gives, bit for bit. The cut
+/// reports what was kept and the largest of a sample of the elements left out
+/// ([`super::two_body::SKIPPED_SAMPLE`], summed over the same factors as the stored numbers), which
+/// is the one measurement of the symmetry the integrals really have: the caller refuses the tensor
+/// when it is not below its bound. Refuses, by name, complex orbitals and a packed Coulomb tensor
+/// (no factors to restrict).
+pub fn two_electron_blocked(
+    ctx: &Context,
+    eri: &Eri,
+    c: &DMatrix<C64>,
+    blocks: &dyn BlockRule,
+) -> Result<(TwoBody, BlockCut)> {
     if c.iter().any(|v| v.im != 0.) {
-        return TwoBody::from_dense(c.ncols(), four(ctx, eri, [c; 4])?);
+        return Err(mandacaru_math::Error::Unsupported(format!(
+            "a {}-blocked tensor is stored for real orbitals; these orbitals are complex",
+            blocks.noun()
+        )));
     }
-    Ok(real_packed(ctx, eri, c)?.finish())
+    let builder = real_packed(ctx, eri, c, Some(blocks), true)?;
+    let cut = builder
+        .cut()
+        .ok_or_else(|| invalid("a blocked build has a cut"))?;
+    Ok((builder.finish(), cut))
+}
+
+fn two_electron_with(
+    ctx: &Context,
+    eri: &Eri,
+    c: &DMatrix<C64>,
+    blocks: Option<&dyn BlockRule>,
+) -> Result<TwoBody> {
+    if c.iter().any(|v| v.im != 0.) {
+        return TwoBody::from_dense(c.ncols(), four_with(ctx, eri, [c; 4], blocks)?);
+    }
+    Ok(real_packed(ctx, eri, c, blocks, false)?.finish())
 }
 
 /// Refuses the transformed factor `block` of a Cholesky or augmentation term that is not
@@ -138,38 +248,69 @@ fn require_symmetric(block: &DMatrix<C64>, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn real_packed(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<PackedBuilder> {
+/// The packed builder of the real orbitals `c` over the factors of `eri`: the whole packed layout,
+/// or (`compact`, which takes `blocks`) one triangle per pair class of `blocks`.
+fn real_packed(
+    ctx: &Context,
+    eri: &Eri,
+    c: &DMatrix<C64>,
+    blocks: Option<&dyn BlockRule>,
+    compact: bool,
+) -> Result<PackedBuilder> {
     let (m, n) = (eri.m(), c.ncols());
     if c.nrows() != m {
         return Err(invalid("MO transformation dimensions disagree"));
     }
+    if let Some(blocks) = blocks {
+        if blocks.orbitals() != n {
+            return Err(invalid(format!(
+                "a {}-selected transformation takes the orbitals the selection describes",
+                blocks.noun()
+            )));
+        }
+        if let Some(reason) = blocks.orbit_refusal() {
+            return Err(invalid(reason));
+        }
+    }
+    // A compact build is laid out by the rule's pair classes and takes no rule when it adds.
+    let (rule, layout) = match (compact, blocks) {
+        (true, Some(rule)) => (None, Some(rule)),
+        (true, None) => return Err(invalid("a blocked tensor needs its selection")),
+        (false, rule) => (rule, None),
+    };
+    let builder = |ctx: &Context| match layout {
+        Some(rule) => PackedBuilder::blocked(ctx, n, rule),
+        None => PackedBuilder::new(ctx, n),
+    };
     if let Eri::Augmented {
         base, correction, ..
     } = eri
     {
-        let mut out = real_packed(ctx, base, c)?;
+        let mut out = real_packed(ctx, base, c, blocks, compact)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
         for (weight, factor) in correction.iter() {
             let left = factor.block(c, c);
             require_symmetric(&left, "an augmentation factor")?;
             let right = factor.block(c, c);
-            out.add(|p, q, r, s| (weight * left[(p, r)] * right[(q, s)]).re);
+            out.add_selected(rule, |p, q, r, s| {
+                (weight * left[(p, r)] * right[(q, s)]).re
+            });
         }
         return Ok(out);
     }
     if let Some(rank) = eri.factor_count() {
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
-        let mut out = PackedBuilder::new(ctx, n)?;
+        let mut out = builder(ctx)?;
         for column in 0..rank {
             let b = eri.factor(column).map(|v| C64::new(v, 0.));
             let left = c.adjoint() * &b * c;
             require_symmetric(&left, "a Cholesky factor")?;
             let right = c.adjoint() * b * c;
-            out.add(|p, q, r, s| (left[(p, r)] * right[(q, s)]).re);
+            out.add_selected(rule, |p, q, r, s| (left[(p, r)] * right[(q, s)]).re);
         }
         return Ok(out);
     }
-    let dense = four(ctx, eri, [c; 4])?;
+    let dense = four_with(ctx, eri, [c; 4], blocks)?;
     let scale = dense.as_slice().iter().fold(1f64, |a, v| a.max(v.norm()));
     PackedBuilder::from_dense(ctx, n, dense.as_slice(), PACK_ASYMMETRY * scale)
 }
@@ -221,6 +362,10 @@ pub struct Model {
     /// ([`super::MolecularIntegrals::exchange_madelung`]): added to the occupied levels of the
     /// model's MP2 denominators; zero for a molecule.
     pub exchange_madelung: f64,
+    /// What the build of an active space with `symmetry` on did about storing the two-body tensor
+    /// per point-group irrep ([`super::two_body::TwoBodyBlocking`]); `None` when it was not asked
+    /// (symmetry off, a periodic supercell, a model that was not built from integrals).
+    pub two_body_blocking: Option<super::two_body::TwoBodyBlocking>,
     _memory: Reservation,
 }
 pub struct OrbitalRotation {
@@ -323,6 +468,7 @@ impl Model {
             factorized: None,
             spinor_factorized: None,
             exchange_madelung: 0.,
+            two_body_blocking: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -360,6 +506,7 @@ impl Model {
             factorized: Some(std::sync::Arc::new(factorized)),
             spinor_factorized: None,
             exchange_madelung: 0.,
+            two_body_blocking: None,
             _memory: ctx.reserve(product(&[m, m, 64])?)?,
         })
     }
@@ -398,6 +545,7 @@ impl Model {
             factorized: None,
             spinor_factorized: Some(std::sync::Arc::new(factorized)),
             exchange_madelung: 0.,
+            two_body_blocking: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -688,6 +836,7 @@ impl Model {
             factorized: None,
             spinor_factorized: None,
             exchange_madelung: 0.,
+            two_body_blocking: None,
             _memory: ctx.reserve(64)?,
         })
     }
@@ -791,17 +940,17 @@ impl Model {
             }
         }
         if let Some(df) = &self.factorized {
-            let leaves: Vec<(f64, DMatrix<f64>)> =
-                df.leaves.iter().map(|l| (l.sign, l.matrix())).collect();
+            let leaves: Vec<(f64, DMatrix<C64>)> =
+                df.pairings().map(|p| (p.sign, p.matrix)).collect();
             for p in 0..m {
                 for r in 0..m {
                     for q in 0..m {
                         for s in 0..m {
-                            let val: f64 = leaves
+                            let val: C64 = leaves
                                 .iter()
-                                .map(|(sign, mat)| sign * mat[(p, r)] * mat[(q, s)])
+                                .map(|(sign, mat)| mat[(p, r)] * mat[(q, s)] * *sign)
                                 .sum();
-                            if val.abs() > 1e-8
+                            if val.norm() > 1e-8
                                 && (chars[p].conj() * chars[q].conj() * chars[r] * chars[s]
                                     - C64::new(1., 0.))
                                 .norm()

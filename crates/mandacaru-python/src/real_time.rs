@@ -13,6 +13,22 @@ use mandacaru_periodic::{bloch_mesh::Sampler, optics::realtime as crystal};
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 
+/// What a run used of the crystal's symmetry, in the one wording of every run log that records it
+/// (the dielectric function, the excitations and the real-time run): the reason when the whole
+/// mesh was visited, else the operations and the k-points `visited` (by `verb`) of the mesh.
+fn symmetry_text(
+    whole_because: Option<&str>,
+    operations: usize,
+    visited: usize,
+    whole: usize,
+    verb: &str,
+) -> String {
+    match whole_because {
+        Some(why) => format!("whole mesh ({why})"),
+        None => format!("operations: {operations}, k-points {verb}: {visited} of {whole}"),
+    }
+}
+
 fn vectors<'py>(py: Python<'py>, rows: &[[f64; 3]]) -> PyResult<Array<'py, f64>> {
     array(
         py,
@@ -31,9 +47,9 @@ fn vectors<'py>(py: Python<'py>, rows: &[[f64; 3]]) -> PyResult<Array<'py, f64>>
 /// reference Fock matrix), `largest_width_ha`, `step_width_bound` (the scheme's largest `dt W`),
 /// `aliased_weight` (the bare weight above `pi / dt`), `builds`, `corrector_iterations`, and
 /// the request. A periodic supercell, float32, an unconverged, fractional-occupation or
-/// non-aufbau reference and nonlocal correlation are refused; a spinor (`ghf`) reference runs
-/// under the same checks, with the density kick and an `lda`, `pbe` or `hse06` functional (a spin
-/// kick, a meta-GGA and nonlocal correlation are refused for it).
+/// non-aufbau reference are refused; a spinor (`ghf`) reference runs under the same checks, with
+/// the density kick and an `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10` or `hse06`
+/// functional (a spin kick is refused for it).
 #[pyfunction]
 #[pyo3(signature=(mean_field, *, direction, strength, time_step, duration, atomic_units=false,
                   kick="density", gauge=None, propagator="etrs", corrector_tolerance=1e-6,
@@ -138,8 +154,10 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// Propagates the converged crystal `result` after a vector-potential kick `A_0 = strength`
 /// along `direction` (velocity gauge; `"all"`: one run along each axis) for `duration` in steps
 /// of `time_step`, in user units (1/Angstrom and femtoseconds; atomic with `atomic_units`), on
-/// the whole Gamma-anchored mesh `kpts` (`None`: the SCF's). Returns, in atomic units,
-/// `times_au`, `current_au` `(nt, 3)` (the macroscopic current density), `along_au` and
+/// the Gamma-anchored mesh `kpts` (`None`: the SCF's), kept to one point per star of the field's
+/// little group when the SCF used symmetry (`kpoints` counts the points propagated, `mesh` the
+/// whole mesh), the whole mesh otherwise (`symmetry` says which, and why). Returns, in atomic
+/// units, `times_au`, `current_au` `(nt, 3)` (the macroscopic current density), `along_au` and
 /// `corrected_au` (along the field; the second without the static deficit
 /// `A (N - N_dia) / Omega`), `energy_ha`, `norm_error`; with `"all"` the run along axis `b` is
 /// column `b`: `current_au` and `corrected_au` `(nt, 3, 3)` (`[t, a, b]`, the tensor),
@@ -150,10 +168,13 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// `diamagnetic_source` (`"band sum"` or `"static field"`: DFT+U and meta-GGAs with the
 /// adiabatic or Hartree kernel, by self-consistency at a fixed field), `momentum_residual`,
 /// `volume_bohr3`,
-/// `mesh`, `kpoints`, `initial_density_change`, and the request. A spinor meta-GGA, hybrid or
-/// rVV10 crystal, a meta-GGA with `kernel="hartree"` or `formulation="moved"`, a metal, a
-/// charged cell and a snapshot without a setup raise `NotImplementedError`. DFT+U is not
-/// refused, with any kernel or formulation. A `"hartree"` run is the linear response of the
+/// `mesh`, `kpoints`, `initial_density_change`, and the request. A hybrid crystal, a meta-GGA
+/// with `kernel="hartree"` or `formulation="moved"`, a metal, a charged cell and a snapshot
+/// without a setup raise `NotImplementedError`. DFT+U is not refused, with any kernel or
+/// formulation. The mesh is reduced for a spinor crystal and for `formulation="moved"`, and for
+/// DFT+U and a meta-GGA; it stays whole, with the reason in `symmetry`, for a spinor crystal
+/// with DFT+U or a meta-GGA, for `formulation="moved"` with DFT+U, when the SCF used no symmetry
+/// and when `kpts` is not the SCF's mesh. A `"hartree"` run is the linear response of the
 /// functional the SCF minimizes (the on-site remainder of the PAW pair densities absent), which
 /// `get_dielectric_function(kernel="hartree")` agrees with only without that remainder; a
 /// `"moved"` run's first moment is about 1.48 times the fixed one in a finite basis, whatever U.
@@ -294,6 +315,31 @@ pub fn crystal_real_time<'py>(
     out.set_item("volume_bohr3", run.volume)?;
     out.set_item("mesh", (run.mesh[0], run.mesh[1], run.mesh[2]))?;
     out.set_item("kpoints", run.kpoints)?;
+    // What each run used of the symmetry: one text, or one per axis when the axes' little groups
+    // differ (`direction="all"` prepares each axis on its own mesh).
+    let used: Vec<String> = runs
+        .iter()
+        .map(|r| {
+            symmetry_text(
+                r.whole_because,
+                r.operations,
+                r.kpoints,
+                r.kpoints_whole,
+                "propagated",
+            )
+        })
+        .collect();
+    let symmetry = if used.iter().all(|text| *text == used[0]) {
+        used[0].clone()
+    } else {
+        ["x", "y", "z"]
+            .iter()
+            .zip(&used)
+            .map(|(axis, text)| format!("{axis}: {text}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    out.set_item("symmetry", symmetry)?;
     out.set_item(
         "initial_density_change",
         worst(&|r| r.initial_density_change),
@@ -391,7 +437,7 @@ pub fn time_spectrum<'py>(
 }
 
 /// The macroscopic dielectric function of the converged insulating crystal `result` at
-/// `q -> 0` (`periodic::optics::dielectric`, T5a) at `energies + i damping`, every value in user
+/// `q -> 0` (`periodic::optics::dielectric`) at `energies + i damping`, every value in user
 /// units (eV, 1/Angstrom; Hartree and 1/Bohr with `atomic_units`): `energies` (`None`: 0 to
 /// 20 eV in 0.05 eV steps), `kernel` `"independent"`, `"hartree"` (the RPA with local fields
 /// on `|G| <= cutoff`), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets) or
@@ -400,15 +446,21 @@ pub fn time_spectrum<'py>(
 /// the smallest window that holds every transition up to the highest energy and leaves out at
 /// most `STATIC_TOLERANCE` of the independent-particle `eps(0) - 1`), `scissor` added to every
 /// transition, `direction` a 3-vector (`None`: the
-/// isotropic average), on the whole Gamma-anchored mesh `kpts` (`None`: the SCF's). Returns
+/// isotropic average), on the Gamma-anchored mesh `kpts` (`None`: the SCF's), diagonalized at
+/// one point of each star of the operations the SCF kept and completed by the group average
+/// (`kpoints_diagonalized` counts them, `kpoints` the whole mesh; the record's `symmetry` line
+/// names the reason where the whole mesh is visited: the Bethe-Salpeter kernel, a spinor
+/// crystal, DFT+U, a meta-GGA, an SCF that kept no operation, a `bands` window that cuts a
+/// degenerate set). Returns
 /// `energies`, `tensor` `(n, 3, 3)` complex, `epsilon` `(n,)` complex along the direction,
 /// `loss` (`-Im 1 / epsilon`), `absorption` (`2 omega Im sqrt(epsilon) / c`, 1/Angstrom),
 /// `static_tensor` `(3, 3)` (`eps(0)` without damping), `sum_rule` `(3, 3)` (`N^{ab}` of the
 /// first moment, the diamagnetic band sum without a scissor), and the record. A spinor
 /// crystal's momentum matrix carries the spin-orbit velocity `i [h_SO, r]`, and a DFT+U
 /// crystal's the velocity `i [V_U, r]` of its +U operator (every kernel but `"independent"`
-/// adds the adiabatic +U kernel; no test gates DFT+U here). Metals, fractional occupations,
-/// hybrid and meta-GGA crystals, `precision="float32"`, a mesh not closed under `k -> -k`, a
+/// adds the adiabatic +U kernel; no test gates DFT+U here). A meta-GGA crystal's carries the exact
+/// velocity `i [V_tau, r]` of its kinetic-density operator. Metals, fractional occupations,
+/// hybrid crystals, `precision="float32"`, a mesh not closed under `k -> -k`, a
 /// window above the memory budget and a snapshot without a setup raise.
 #[pyfunction]
 #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",
@@ -429,7 +481,9 @@ pub fn crystal_dielectric_function<'py>(
     alpha: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
-    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics};
+    use mandacaru_periodic::{
+        bloch_mesh::MeshIndex, optics::dielectric as optics, optics::zone::Zone,
+    };
     let direction = match direction.map(directions).transpose()? {
         Some(None) => {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -476,9 +530,10 @@ pub fn crystal_dielectric_function<'py>(
                     .iter()
                     .copied()
                     .fold(f64::NEG_INFINITY, f64::max);
+                let zone = Zone::of(&sampler, &mesh, request.kernel, request.reduce)?;
                 request.window = Some(optics::default_window(
                     &sampler,
-                    &mesh,
+                    &zone,
                     highest,
                     request.scissor,
                     optics::STATIC_TOLERANCE,
@@ -539,6 +594,7 @@ pub fn crystal_dielectric_function<'py>(
     dict.set_item("direction", direction.map(|d| d.to_vec()))?;
     dict.set_item("mesh", (out.mesh[0], out.mesh[1], out.mesh[2]))?;
     dict.set_item("kpoints", out.mesh.iter().product::<usize>())?;
+    dict.set_item("kpoints_diagonalized", out.kpoints)?;
     dict.set_item("bands", out.window.clone())?;
     dict.set_item("transitions", out.transitions)?;
     dict.set_item("vectors", out.vectors)?;
@@ -563,7 +619,16 @@ pub fn crystal_dielectric_function<'py>(
             "kpoints".into(),
             out.mesh.iter().product::<usize>().to_string(),
         ),
-        ("symmetry".into(), "whole mesh".into()),
+        (
+            "symmetry".into(),
+            symmetry_text(
+                out.whole_because,
+                out.operations,
+                out.kpoints,
+                out.mesh.iter().product(),
+                "diagonalized",
+            ),
+        ),
         (
             "bands_valence_conduction".into(),
             out.window
@@ -609,7 +674,7 @@ pub fn crystal_dielectric_function<'py>(
 }
 
 /// The `num_states` lowest Bethe-Salpeter excitons of the converged insulating crystal `result`
-/// (`periodic::optics::bse`, T5b) in the Tamm-Dancoff approximation (`approximation="tda"`) or
+/// (`periodic::optics::bse`) in the Tamm-Dancoff approximation (`approximation="tda"`) or
 /// the coupling form (`"casida"`, dense: the resonant amplitudes `X` and the antiresonant `Y`,
 /// the line weights from both), on the whole Gamma-anchored mesh `kpts` (`None`: the SCF's): `kernel`
 /// `None` or `"bse"` (exchange and the statically screened direct term), `"hartree"` (exchange
@@ -750,7 +815,16 @@ pub fn crystal_excitations<'py>(
             format!("{} {} {}", op.mesh[0], op.mesh[1], op.mesh[2]),
         ),
         ("kpoints".into(), nk.to_string()),
-        ("symmetry".into(), "whole mesh".into()),
+        (
+            "symmetry".into(),
+            symmetry_text(
+                Some(bse::whole_mesh_reason(kernel)),
+                1,
+                nk,
+                nk,
+                "diagonalized",
+            ),
+        ),
         (
             "bands_valence_conduction".into(),
             format!("{},{}", op.window.0, op.window.1),

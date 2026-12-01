@@ -19,8 +19,10 @@ mod isolated;
 pub mod pairs;
 pub mod problem;
 mod screened;
+mod stars;
 mod streamed;
 
+pub use stars::QReduction;
 pub use streamed::SupercellEngine;
 
 use self::{
@@ -91,6 +93,11 @@ pub struct Request {
     /// Workers of the calculator's pool the screening's transition loop uses; `None`: all. The
     /// numbers do not depend on it.
     pub workers: Option<usize>,
+    /// Compute the screening at one mesh vector per star of the crystal's space group (and time
+    /// reversal) and rotate the others from it, where the target subspace is closed under the
+    /// group ([`Downfolded::q_reduction`] says what was done and why not); `false` computes every
+    /// mesh vector. The interaction is the same to round-off.
+    pub reduce: bool,
 }
 
 /// How many rms radii past its outermost centers a fragment's charge is taken to reach.
@@ -106,6 +113,9 @@ pub struct Downfolded {
     /// correction, and the zeroth Fourier component of its pair densities: both the identity (in
     /// the isolated box, up to the tail of a function beyond its Wigner-Seitz cell).
     pub norms: Vec<(Matrix, Matrix)>,
+    /// Which mesh vectors the screening computed and why the space group was not used where it
+    /// was not; `None` for a bare interaction.
+    pub q_reduction: Option<QReduction>,
 }
 
 /// The static polarizability at one mesh point.
@@ -291,6 +301,7 @@ impl Wannier {
                     request.bands,
                 )?;
                 rest.medium.workers = request.workers;
+                rest.reduce = request.reduce;
                 let screened = rest.interaction(cell.half_shortest)?;
                 drop(rest);
                 Some((remainders, screened))
@@ -370,6 +381,7 @@ impl Wannier {
             warnings,
             radius,
             norms,
+            q_reduction: screened.map(|(_, s)| s.q_reduction),
         })
     }
 }

@@ -157,6 +157,29 @@ def test_the_rdms_of_a_fifty_qubit_shot_run_are_refused_by_the_budget_without_a_
     assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
 
 
+def test_the_rdm_plan_of_a_fifty_qubit_tapered_register_is_built_without_a_state(
+        no_exponential_numpy):
+    """The tapered register's RDM plan maps each string of each element to the tapered qubits
+    (about a million strings, grouped into qubit-wise commuting bases) in native memory far under
+    one ``2^25`` array, with no state and no SDK call. The budget of the run is above its
+    observables ceiling on purpose (``measured_rdms()`` itself is refused by it, as above)."""
+    resident_before = rss_bytes()
+    calc = Mandacaru(
+        method="vqe", pool="fermionic", hamiltonian=hamiltonian(), n_spatial_orbitals=ORBITALS,
+        num_particles=(1, 1), taper=True, shots=64, backend_provider="qiskit", atomic_units=True,
+        trace=False, optimizer={"method": "COBYLA", "maxiter": 2, "maxfev": 4},
+        measurement_budget=MEASUREMENT_BUDGET, parallelization={"threads": 1})
+    calc.provider.expectation_batch = Landscape()
+    calc.run()
+    problem = calc.problem
+    assert problem.taper is not None and problem.num_qubits < 50
+    plan = problem.rdm_measurement(2_000_000)
+    assert plan.n_spatial_orbitals == ORBITALS
+    assert 0 < plan.bases < plan.measured
+    assert calc.context.memory_peak_bytes < NATIVE_PEAK, calc.context.memory_peak_bytes
+    assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
+
+
 @pytest.mark.parametrize("particles", [(1, 0), (1, 1)])
 def test_the_default_ceo_pool_of_fifty_qubits_is_refused_before_it_is_planned(particles):
     """The refusal costs nothing: the default ``ceo`` pool has 588,300 generators at 50 qubits

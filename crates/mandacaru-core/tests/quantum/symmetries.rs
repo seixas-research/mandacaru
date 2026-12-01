@@ -384,7 +384,7 @@ fn the_subspace_references_stay_in_the_symmetry_sector() {
 }
 
 /// The hardware rule (no `2^n` object on the path of a wide register): a problem on the particle
-/// sector of fifty qubits (625 determinants) tapers into the image of that sector (SY-3.2), so
+/// sector of fifty qubits (625 determinants) tapers into the image of that sector, so
 /// the tapered register's `2^48` kets are never built, the state is the sector's size and its
 /// reference energy is the untapered one.
 #[test]

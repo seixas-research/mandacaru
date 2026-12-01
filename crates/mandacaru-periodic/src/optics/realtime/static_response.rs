@@ -225,7 +225,6 @@ impl Prepared {
         if statics.kernel == Kernel::Hartree {
             self.attach_hartree_frozen(&mut map)?;
         }
-        let nk = self.crystal.points.len();
         let lowest = |focks: &[Matrix], a: f64| -> Result<Vec<Matrix>> {
             focks
                 .iter()
@@ -244,18 +243,6 @@ impl Prepared {
                     .density())
                 })
                 .collect()
-        };
-        let trace = |densities: &[Matrix]| -> [f64; 3] {
-            std::array::from_fn(|axis| {
-                densities
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, d)| {
-                        self.crystal.points[idx % nk].weight
-                            * (d * &self.momenta[idx][axis]).trace().re
-                    })
-                    .sum()
-            })
         };
         let mut traces = [[0f64; 3]; 2];
         let mut energies = [0f64; 2];
@@ -298,7 +285,7 @@ impl Prepared {
                      {STATIC_ITERATIONS} iterations (last density change {previous:.3e})"
                 )));
             }
-            let paramagnetic = trace(&d);
+            let paramagnetic = map.momentum(&d);
             let along: f64 = (0..3)
                 .map(|axis| self.direction[axis] * paramagnetic[axis])
                 .sum();
@@ -491,6 +478,9 @@ impl Prepared {
             volume,
             mesh: size,
             kpoints: nk,
+            kpoints_whole: self.kpoints_whole,
+            operations: c.permutations.len().max(1),
+            whole_because: self.whole_because,
             initial_density_change,
             formulation: self.formulation,
             static_current: -offset_along / volume,

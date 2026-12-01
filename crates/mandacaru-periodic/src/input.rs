@@ -156,6 +156,13 @@ pub struct Crystal {
     /// How each symmetry operation the density is averaged with moves the grid nodes (the images
     /// are computed, never stored: the file holds them as one table per operation).
     pub permutations: Vec<NodeMap>,
+    /// For a collinear magnet whose operations include spin flips: per operation of
+    /// `permutations`, whether it exchanges the up and down channels, so that the density, the
+    /// kinetic-energy density and the potentials are averaged with the exchange
+    /// (`solver::sym_spin_fields`). `None` when no operation does, which is what a snapshot
+    /// without the entry means. It is part of the crystal, not of the `setup` block a derivative
+    /// engine may set aside: a crystal that lost it would converge to another state.
+    pub spin_flip: Option<Vec<bool>>,
     pub qsym: Buffer<C64>,
     /// DFT+U shells, when the snapshot carries a `hubbard` object.
     pub hubbard: Option<super::hubbard::Spec>,
@@ -403,6 +410,9 @@ pub struct CrystalComponents {
     pub functional: String,
     pub relativistic: bool,
     pub permutations: Vec<NodeMap>,
+    /// Per operation of `permutations`, whether it exchanges the two spin channels; `None` when
+    /// none does (see [`Crystal::spin_flip`]).
+    pub spin_flip: Option<Vec<bool>>,
     pub qsym: Buffer<C64>,
     pub hubbard: Option<super::hubbard::Spec>,
     pub hybrid: Option<super::hybrid_setup::Hybrid>,
@@ -449,6 +459,7 @@ impl Crystal {
             "functional": c.functional, "precision": c.precision.name(),
             "relativistic": c.relativistic,
             "hubbard": c.hubbard.as_ref().map(|h| h.to_json()),
+            "spin_flip": c.spin_flip,
         });
         // The geometry the derivative engines rebuild from: written from the crystal's own
         // description, so a loaded crystal has its forces and stress.
@@ -518,6 +529,7 @@ impl Crystal {
             functional: c.functional,
             relativistic: c.relativistic,
             permutations: c.permutations,
+            spin_flip: c.spin_flip,
             qsym: c.qsym,
             hubbard,
             hybrid: c.hybrid,
@@ -842,6 +854,47 @@ impl Crystal {
                 ));
             }
         }
+        // The exchange of the spin channels each operation carries, if any. A hard error, unlike
+        // the `setup` block above: a crystal that lost the flags would average the density
+        // channel by channel and converge to another state.
+        let spin_flip = match &v["spin_flip"] {
+            Value::Null => None,
+            flags => {
+                let flags = flags
+                    .as_array()
+                    .filter(|flags| flags.len() == permutations.len())
+                    .ok_or_else(|| {
+                        invalid(
+                            "spin_flip must list one flag for each of the symmetry operations \
+                             the snapshot averages with",
+                        )
+                    })?;
+                if spinor || spins != 2 {
+                    return Err(invalid(
+                        "spin_flip flags belong to a collinear crystal of two spin channels",
+                    ));
+                }
+                // What the setup declines (DFT+U, a hybrid, a meta-GGA, rVV10: one rule, the
+                // setup's) is not averaged with the exchange of the channels, so a crystal that
+                // has it cannot carry the flags.
+                if let Some(why) = crate::setup::parse::spin_flip_declined_by(
+                    definition.name,
+                    hubbard.as_ref().is_some_and(|h| h.is_active()),
+                )? {
+                    return Err(invalid(format!(
+                        "spin_flip flags belong to a plain semilocal crystal: {why}"
+                    )));
+                }
+                let mut out = Vec::with_capacity(flags.len());
+                for flag in flags {
+                    out.push(
+                        flag.as_bool()
+                            .ok_or_else(|| invalid("a spin_flip entry must be a boolean"))?,
+                    );
+                }
+                Some(out)
+            }
+        };
         let core_tau = if definition.requires_tau {
             let values = arrays.real(ctx, &v["core_tau"], n, "core kinetic density")?;
             if values.as_slice().iter().any(|v| *v < 0.) {
@@ -909,6 +962,7 @@ impl Crystal {
                 .as_bool()
                 .ok_or_else(|| invalid("relativistic must be boolean"))?,
             permutations,
+            spin_flip,
             qsym: arrays.complex(
                 ctx,
                 &v["qsym"],
@@ -931,8 +985,103 @@ impl Crystal {
             ));
         }
         result.check_hubbard_symmetry()?;
+        result.check_spin_flips()?;
         Ok(result)
     }
+    /// How many of the symmetry operations the crystal averages with exchange the two spin
+    /// channels (a collinear magnet's spin flips); 0 when none does. The one owner of the fact:
+    /// the run log and the readers of spin-resolved data ask it here.
+    pub fn flipped_operations(&self) -> usize {
+        self.spin_flip
+            .as_ref()
+            .map_or(0, |flags| flags.iter().filter(|&&flag| flag).count())
+    }
+
+    /// Refuses, by name, a readout that follows ONE spin channel (`what`) on a crystal whose
+    /// operations exchange the two. Its k points are the representatives of the stars of all the
+    /// operations, and their weights count each star member once for the two channels together:
+    /// the spin-up values of a member reached by an exchanging operation are the representative's
+    /// spin-down values, so a per-spin sum with those weights is wrong, and only the spin-summed
+    /// quantities are right.
+    pub fn require_spin_summed(&self, what: &str) -> Result<()> {
+        if self.flipped_operations() == 0 {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Unsupported(format!(
+            "{what} follows one spin channel, but the k points of this crystal are the \
+             representatives of stars reached by operations that exchange the two channels, and \
+             their weights are valid for spin-summed quantities only: use symmetry=False or \
+             symmetry='time_reversal' for per-spin eigenvalues and occupations"
+        )))
+    }
+
+    /// Refuses `spin_flip` flags the stored data contradict: the identity cannot exchange the
+    /// channels, and the initial magnetization (the snapshot's own record of the moments) must be
+    /// carried onto its opposite by every flagged operation and onto itself by every other one,
+    /// whichever atoms hold it. A flag that disagrees would average the density with an exchange
+    /// the state does not have, and converge to another state. A snapshot without the entry
+    /// (every file written before the exchange existed) says that no operation exchanges the
+    /// channels, so the same grid check holds every operation to keep the initial magnetization:
+    /// a file whose operations map a moment onto its opposite, with the flags lost, would
+    /// symmetrize it away and converge to a nonmagnetic state.
+    fn check_spin_flips(&self) -> Result<()> {
+        let flags = self.spin_flip.as_deref();
+        if let Some(flags) = flags {
+            let identity = NodeMap::identity(self.grid.index.shape())?;
+            if self
+                .permutations
+                .iter()
+                .zip(flags)
+                .any(|(map, &flip)| flip && *map == identity)
+            {
+                return Err(invalid(
+                    "spin_flip marks the identity operation as one that exchanges the spin \
+                     channels",
+                ));
+            }
+        }
+        // A spinor crystal never carries the flags (the loader refuses them) and its initial
+        // magnetization has three components per node: its anti-unitary operations are its own.
+        if self.spinor {
+            return Ok(());
+        }
+        let moment = self.initial_m.as_slice();
+        let peak = moment.iter().fold(0f64, |m, v| m.max(v.abs()));
+        if peak <= 0. {
+            if flags.is_some_and(|flags| flags.iter().any(|&flip| flip)) {
+                return Err(invalid(
+                    "spin_flip flags need initial moments to check them against: the snapshot's \
+                     initial magnetization is zero, so no operation can exchange the channels",
+                ));
+            }
+            return Ok(());
+        }
+        for (index, map) in self.permutations.iter().enumerate() {
+            let flip = flags.and_then(|flags| flags.get(index)).copied() == Some(true);
+            let sign = if flip { -1. } else { 1. };
+            let mut miss = 0f64;
+            map.for_each(|node, image| {
+                miss = miss.max((moment[image] - sign * moment[node]).abs());
+            });
+            // A flag set the wrong way misses by twice the moment; the symmetry of a start is
+            // exact to the position tolerance of the detection, a small fraction of the peak.
+            if miss > 0.1 * peak {
+                let recorded = if flags.is_some() {
+                    format!("spin_flip says operation {index}")
+                } else {
+                    format!("the snapshot has no spin_flip entry, so operation {index}")
+                };
+                return Err(invalid(format!(
+                    "{recorded} {} the spin channels, but the initial magnetization disagrees \
+                     (it misses {} by {miss:.2e}, against a peak of {peak:.2e})",
+                    if flip { "exchanges" } else { "keeps" },
+                    if flip { "its opposite" } else { "itself" },
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses, before any SCF, a DFT+U table the crystal's symmetry operations cannot complete
     /// (see `hubbard_symmetry`).
     fn check_hubbard_symmetry(&self) -> Result<()> {

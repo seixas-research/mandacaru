@@ -542,6 +542,16 @@ pub fn budget_check(
     Ok((after, exceeded))
 }
 
+/// What the refusal of a `measurement_budget` ceiling says: the numbers, and the option that
+/// lifts it, sized for the run (`key` is `"observables"` or `"bases"`).
+pub fn budget_refusal(key: &str, count: u64, limit: u64) -> String {
+    format!(
+        "measurement {key} budget exceeded: {count} > {limit}; the default ceilings are sized \
+         for small molecules, so a large run passes its own: pass \
+         measurement_budget={{\"{key}\": N}} sized for this run (here N >= {count})"
+    )
+}
+
 /// The standard error an Estimator targets at `shots` per circuit, `1 / sqrt(shots)`, and zero
 /// (exact) without shots.
 pub fn estimator_precision(shots: u64) -> f64 {
@@ -713,6 +723,53 @@ pub fn pack_jobs(loads: &[u64], limit: Option<u64>) -> Vec<(Vec<usize>, u64)> {
         jobs.push((current, load));
     }
     jobs
+}
+
+/// One circuit of a submission: its register, reference and ansatz, as a device is given them.
+pub struct SubmittedCircuit<'a> {
+    pub n_qubits: usize,
+    pub occupied: &'a [usize],
+    pub angles: &'a [f64],
+    /// Each generator's `(label, real, imaginary)` terms.
+    pub generators: &'a [Vec<(String, f64, f64)>],
+}
+
+/// The identity of a submission, as 64 hex digits (SHA-256): what it measures (the circuit, its
+/// angles rounded to twelve places, the Pauli strings, the job limit) and how (`settings`, the
+/// device and the options it runs with, as written). The occupied qubits and each generator's
+/// terms are taken in sorted order, so a listing in another order is the same submission. A
+/// device keys its completed chunks with it: a rerun of the same request resumes, any other
+/// starts afresh. It lives in memory only.
+pub fn submission_key(
+    circuit: &SubmittedCircuit,
+    labels: &[String],
+    limit: Option<u64>,
+    settings: &[String],
+) -> String {
+    let mut occupied = circuit.occupied.to_vec();
+    occupied.sort_unstable();
+    let angles: Vec<u64> = mandacaru_math::derived::rounded(circuit.angles, 12)
+        .iter()
+        // `-0.0` and `0.0` are the same angle.
+        .map(|angle| (angle + 0.0).to_bits())
+        .collect();
+    let generators: Vec<Vec<(&str, u64, u64)>> = circuit
+        .generators
+        .iter()
+        .map(|terms| {
+            let mut sorted: Vec<_> = terms
+                .iter()
+                .map(|(label, re, im)| (label.as_str(), re.to_bits(), im.to_bits()))
+                .collect();
+            sorted.sort_unstable();
+            sorted
+        })
+        .collect();
+    let text = format!(
+        "{}|{occupied:?}|{angles:?}|{generators:?}|{labels:?}|{limit:?}|{settings:?}",
+        circuit.n_qubits
+    );
+    mandacaru_math::sha256::sha256(text.as_bytes())
 }
 
 /// `(entangling, single, total)` gate counts of `gates`, each `(name, qubits, count)`. A gate

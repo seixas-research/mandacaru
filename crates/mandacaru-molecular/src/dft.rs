@@ -618,12 +618,18 @@ impl MolecularIntegrals {
     /// it, all-electron OH at a 0.5 Angstrom grid oscillating for 300 iterations). The shift
     /// moves a fractional level by `s (1 - f)`, so a shifted state is checked against the
     /// unshifted Fock afterwards (the aufbau test of `kohn_sham_smeared`).
+    ///
+    /// With a `projector` every density `step` sees is first projected onto the point group, the
+    /// stationarity is taken on the totally symmetric part of the Fock matrices, and a state whose
+    /// own density is not symmetric to the gate's tolerance does not converge (the rules of the
+    /// Hartree-Fock loop, [`scf`]). With `None` nothing changes.
     pub(crate) fn iterate_start(
         &self,
         start: &[Matrix],
         electrons: &[usize],
         filling: Option<Filling<'_>>,
         options: &ScfOptions,
+        projector: Option<&std::sync::Arc<scf::DensityProjector>>,
         mut step: impl FnMut(&[Matrix]) -> Result<(Vec<Matrix>, f64)>,
     ) -> Result<StartRun> {
         let fill = |levels: Option<&[Vec<f64>]>, c: &[Matrix]| -> Result<Vec<Vec<f64>>> {
@@ -652,17 +658,18 @@ impl MolecularIntegrals {
                 .map(|(c, f)| occupation::density(c, f))
                 .collect()
         };
+        let project = |d: Vec<Matrix>| scf::DensityProjector::project_all(projector, d);
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mut c = start.to_vec();
         let mut filled = fill(start_levels, &c)?;
-        let mut d = density(&c, &filled);
+        let mut d = project(density(&c, &filled));
         let mut history = vec![];
         let mut converged = false;
         for retry in [false, true] {
             if retry {
                 c = start.to_vec();
                 filled = fill(start_levels, &c)?;
-                d = density(&c, &filled);
+                d = project(density(&c, &filled));
                 history = vec![];
             }
             let mut previous: Option<f64> = None;
@@ -672,7 +679,7 @@ impl MolecularIntegrals {
             for iteration in 1..=options.max_iterations {
                 let (f, energy) = step(&d)?;
                 let free = energy + entropy_term(&filled);
-                let gradient = scf::stationarity(&f, &d);
+                let gradient = scf::stationarity_in(projector, &f, &d);
                 if retry && previous_free.is_some_and(|p| free > p + 1e-10) && shift == 0. {
                     shift = 0.5;
                 }
@@ -688,13 +695,16 @@ impl MolecularIntegrals {
                 }
                 let solved = effective
                     .into_iter()
-                    .map(mandacaru_math::linalg::eigen)
+                    .map(|f| scf::DensityProjector::diagonalize(projector, f))
                     .collect::<Result<Vec<_>>>()?;
                 let levels: Vec<Vec<f64>> = solved.iter().map(|(e, _)| e.clone()).collect();
                 c = solved.into_iter().map(|(_, c)| c).collect();
                 let levels = filling.as_ref().map(|_| levels);
                 filled = fill(levels.as_deref(), &c)?;
-                let next = density(&c, &filled);
+                let raw = density(&c, &filled);
+                let next = project(raw.clone());
+                // How far the orbitals' own density is from the group (zero without a projector).
+                let asymmetry = scf::DensityProjector::asymmetry(&raw, &next);
                 let residual = d
                     .iter()
                     .zip(&next)
@@ -715,6 +725,7 @@ impl MolecularIntegrals {
                     && delta_free.is_some_and(|df: f64| df.abs() < options.tolerance)
                     && residual < options.tolerance
                     && gradient < options.tolerance
+                    && asymmetry < options.tolerance.max(scf::SYMMETRIZE_TOLERANCE)
                 {
                     converged = true;
                     break;
@@ -896,7 +907,22 @@ impl MolecularIntegrals {
         (smearing, width): (&str, f64),
         (warm_start, shifts): (Option<(Vec<Matrix>, Vec<Vec<f64>>)>, Option<&[Matrix]>),
     ) -> Result<MeanField> {
-        options.refuse_symmetrize("Kohn-Sham")?;
+        let definition = mandacaru_models::functional(functional)?;
+        if options.symmetrize && definition.screened_exchange.is_some() {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "SCF symmetrization (scf_options symmetrize=True) is refused: {functional} takes \
+                 exact exchange, and the point-group projection of a hybrid functional is not \
+                 available"
+            )));
+        }
+        if options.symmetrize && shifts.is_some() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "SCF symmetrization (scf_options symmetrize=True) is refused: a restart with \
+                 one-body shifts can break the point group on purpose, and the projection would \
+                 erase the response"
+                    .into(),
+            ));
+        }
         let scheme = mandacaru_math::smearing::Smearing::parse(smearing)?;
         if scheme != mandacaru_math::smearing::Smearing::FermiDirac {
             return Err(mandacaru_math::Error::Unsupported(format!(
@@ -912,11 +938,21 @@ impl MolecularIntegrals {
                 "native molecular PAW Kohn-Sham augmentation is not yet implemented",
             ));
         }
-        let definition = mandacaru_models::functional(functional)?;
         self.require_hubbard_scope(functional, Use::MolecularScf)?;
         self.context.run(|| {
             let m = self.m();
             let ctx = &self.context;
+            // Refused (or built) before the integrals: a request the projection cannot serve
+            // costs nothing.
+            let projector = self.density_projector(
+                if unrestricted {
+                    SpinRep::Unrestricted
+                } else {
+                    SpinRep::Restricted
+                },
+                options,
+            )?;
+            let projector = projector.as_ref();
             let screened = self.screening(functional)?;
             let orbital_gradients = if definition.requires_tau {
                 Some(orbital_gradients(self)?)
@@ -1049,6 +1085,7 @@ impl MolecularIntegrals {
                             degeneracy: if unrestricted { 1. } else { 2. },
                         }),
                         options,
+                        projector,
                         |d: &[Matrix]| {
                             let mut value = evaluate_scratch(
                                 self,
@@ -1116,7 +1153,7 @@ impl MolecularIntegrals {
                     let energies = value
                         .f
                         .into_iter()
-                        .map(|f| mandacaru_math::linalg::eigen(f).map(|(e, _)| e))
+                        .map(|f| scf::DensityProjector::diagonalize(projector, f).map(|(e, _)| e))
                         .collect::<Result<_>>()?;
                     let candidate = Candidate {
                         energy: value.energy,
@@ -1183,6 +1220,7 @@ impl MolecularIntegrals {
                 workspace,
                 Some((functional, eh, exc)),
                 hubbard_data,
+                projector,
             )?;
             state.smearing_width = Some(width);
             Ok(state)

@@ -155,6 +155,11 @@ pub enum Magnetism {
     /// Signed moments along `z` (a collinear run, no spin-orbit coupling): an operation maps each
     /// atom onto an atom of its species and moment class. Spin-flip operations are not kept.
     Collinear(Vec<f64>),
+    /// The same moments, and also the operations that map each atom onto an atom of its species
+    /// with the OPPOSITE moment: such an operation is a symmetry when it is combined with the
+    /// exchange of the up and down channels (a spin flip), because a scalar collinear Hamiltonian
+    /// has no spin-orbit term to tell the channels apart. An antiferromagnet keeps them.
+    CollinearFlipping(Vec<f64>),
     /// Axial moment vectors (a spinor run): an operation is unitary when `(det R) R` maps each
     /// moment onto its image atom's, anti-unitary when `-(det R) R` does.
     Axial(Vec<[f64; 3]>),
@@ -202,8 +207,22 @@ impl Magnetism {
     pub fn kind(&self) -> MagnetismKind {
         match self {
             Self::None => MagnetismKind::None,
-            Self::Collinear(_) => MagnetismKind::Collinear,
+            Self::Collinear(_) | Self::CollinearFlipping(_) => MagnetismKind::Collinear,
             Self::Axial(_) => MagnetismKind::Axial,
+        }
+    }
+
+    /// Whether `self` keeps the spin-flip operations of a collinear magnet.
+    pub fn flips_spin(&self) -> bool {
+        matches!(self, Self::CollinearFlipping(_))
+    }
+
+    /// A collinear magnetism that also keeps the spin-flip operations; every other kind is
+    /// returned as it is (a spinor run keeps its anti-unitary operations instead).
+    pub fn with_spin_flips(self) -> Self {
+        match self {
+            Self::Collinear(moments) => Self::CollinearFlipping(moments),
+            other => other,
         }
     }
 }
@@ -218,9 +237,31 @@ pub struct Detection {
     /// Per operation of `operations`: `None` when the moments drop it, `Some(false)` when it is
     /// kept as a unitary operation, `Some(true)` as an anti-unitary one (`T g`).
     pub filter: Vec<Option<bool>>,
+    /// Per operation of `operations`: whether the kept operation maps each atom onto an atom of
+    /// the opposite moment and so acts together with the exchange of the two spin channels. Never
+    /// set for a dropped operation, nor unless the detection was asked for the spin flips
+    /// ([`Magnetism::CollinearFlipping`]).
+    pub flips: Vec<bool>,
 }
 
 impl Detection {
+    /// The kept operations that exchange the spin channels.
+    pub fn flipped_count(&self) -> usize {
+        self.kept().filter(|&(s, _)| self.flips[s]).count()
+    }
+
+    /// The detection without the operations that exchange the spin channels: what the same
+    /// moments keep when the detection is not asked for the flips ([`Magnetism::Collinear`]),
+    /// because a flipped operation is dropped whole and every other one is as it was.
+    pub fn without_flips(mut self) -> Self {
+        for (s, flipped) in self.flips.iter_mut().enumerate() {
+            if std::mem::take(flipped) {
+                self.filter[s] = None;
+            }
+        }
+        self
+    }
+
     /// The kept operations: `(index into operations, anti_unitary)`, in operation order.
     pub fn kept(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
         self.filter
@@ -267,7 +308,7 @@ pub fn detect(
     // short one (it would index past the end), so the length is checked before any search.
     let moments = match magnetism {
         Magnetism::None => None,
-        Magnetism::Collinear(m) => Some(m.len()),
+        Magnetism::Collinear(m) | Magnetism::CollinearFlipping(m) => Some(m.len()),
         Magnetism::Axial(m) => Some(m.len()),
     };
     if let Some(count) = moments.filter(|&count| count != n) {
@@ -281,18 +322,36 @@ pub fn detect(
         + operations.len() * 60;
     let _guard = ctx.reserve(bytes)?;
     let mut image = vec![0; n];
+    let mut flips = vec![false; operations.len()];
     let filter = match magnetism {
         Magnetism::None => vec![Some(false); operations.len()],
-        Magnetism::Collinear(moments) => {
+        Magnetism::Collinear(moments) | Magnetism::CollinearFlipping(moments) => {
             let class = moment_classes(moments, tolerances.moment);
+            // The classes of the moments and of their opposites together: an atom's image has the
+            // opposite moment when it is in the class of `-m` of that atom (entries `n..` of the
+            // list), under the same single linkage as the moments themselves.
+            let opposite = magnetism.flips_spin().then(|| {
+                let signed: Vec<f64> = moments
+                    .iter()
+                    .copied()
+                    .chain(moments.iter().map(|m| -m))
+                    .collect();
+                moment_classes(&signed, tolerances.moment)
+            });
             (0..operations.len())
                 .map(|s| {
                     operations.atom_map(s, &mut image);
-                    image
-                        .iter()
-                        .enumerate()
-                        .all(|(a, &b)| class[b] == class[a])
-                        .then_some(false)
+                    if image.iter().enumerate().all(|(a, &b)| class[b] == class[a]) {
+                        return Some(false);
+                    }
+                    let flipped = opposite.as_ref().is_some_and(|opposite| {
+                        image
+                            .iter()
+                            .enumerate()
+                            .all(|(a, &b)| opposite[b] == opposite[n + a])
+                    });
+                    flips[s] = flipped;
+                    flipped.then_some(false)
                 })
                 .collect()
         }
@@ -315,6 +374,7 @@ pub fn detect(
         magnetism: magnetism.kind(),
         operations,
         filter,
+        flips,
     })
 }
 

@@ -178,8 +178,8 @@ cooling curve, and `transfer_from=` starts a calculator's first geometry from an
 calculator's finished ansatz, as the images of a band can
 ([VASQA tutorial](../tutorial/vasqa.md)). The transfer is verified on molecules only,
 and `result.transfer["architecture_changed"]` reports whether the canonical
-architecture changed at a geometry. It is described in the
-[native coverage](../development/native_cutover.md).
+architecture changed at a geometry. The combinations it refuses are listed in
+[what is not yet available](#not-yet-available).
 
 ## Quantum phase estimation
 

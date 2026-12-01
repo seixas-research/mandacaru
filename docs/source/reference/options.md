@@ -77,8 +77,9 @@ One of `"rhf"`, `"uhf"`, `"ghf"`, `"dft"`, `"vqe"`,
 the available methods. `"ghf"` forces are analytic on a PAW-LCAO molecule
 (`NotImplementedError` on an all-electron basis). `"subspace-*"` give
 the forces of one eigenstate (`forces(root=...)`). Forces exist for
-the other methods on a molecule, with `kinetic="spectral"`, no
-circuit execution, no `taper=True` and no periodic cell. A periodic
+the other methods on a molecule, with `kinetic="spectral"` and no
+periodic cell (`vasqa` and `valsqa` have none on a circuit device, `vqe` and `adapt-vqe`
+take it on measured density matrices, and `taper=True` keeps it). A periodic
 geometry runs `"dft"`, and `"vqe"`,
 `"adapt-vqe"`, `"vasqa"`, `"valsqa"`, `"subspace-vasqa"` and
 `"subspace-valsqa"` on its Born-von Karman
@@ -221,9 +222,7 @@ values: the Poisson/FFT workspace, the Cholesky factors and the
 two-body model, the one-body, overlap and every other small matrix, the
 SCF and DIIS iteration, the Hamiltonian coefficients, and every sum
 over many float32 terms.
-The Python assembly of the crystal Bloch matrices is float64 and
-dominates a crystal's process memory until its port to Rust. Savings
-are not stated here: measure the context peak and the process RSS of
+Savings are not stated here: measure the context peak and the process RSS of
 your own system. Float32 changes the numbers at the level the
 accuracy gates measure, and a setting it cannot resolve raises
 `ValueError` naming the floor instead of running: an optimizer
@@ -393,14 +392,22 @@ plain state is already symmetric, the energy moves by 1.4e-14 Ha. It is off by d
 because it changes the state wherever the plain SCF left the group. The projected state
 converges when the density, its change and the commutator with the totally symmetric part
 of the Fock matrix are small, and its stability test runs on the totally symmetric
-rotations only. A value other than `True` or `False` raises `ValueError` naming it, in
-the constructor. It is closed-shell restricted Hartree-Fock only: `uhf`, `ghf`, every
-Kohn-Sham method, a PAW molecule, a periodic supercell and the crystal force route are refused by name, never ignored. A
+rotations only. The Fock matrix is diagonalized one irrep at a time, in the irreps of an
+Abelian subgroup of the group (the orbitals come out exactly adapted and the diagonalization
+costs the sum of the cubes of the block sizes instead of the cube of the basis size); it
+is not an option, and a group whose irreps cannot be built is diagonalized whole. A value other than `True` or `False` raises `ValueError` naming it, in
+the constructor. It serves the collinear methods: restricted and unrestricted Hartree-Fock
+and Kohn-Sham (an unrestricted state projects each spin density by the same operations, so
+a spin-broken state that also breaks the group is carried to the symmetric one, higher in
+energy, or reported unconverged when its own orbitals stay asymmetric). `ghf`, a hybrid
+functional (`hse06`), the spinor and noncollinear Kohn-Sham methods, a PAW molecule, a
+periodic supercell and the crystal force route are refused by name, never ignored. A
 molecule whose sampled operations are not orthogonal on the grid (an unaligned, tilted
 molecule) is refused too, naming the operation and its deviation from orthogonality
 (tolerance 1e-8). A geometry whose only operation is the identity is refused by name
 (there is no point group to project onto; a molecule with no symmetry has nothing to
-restore). The run log writes a `scf_symmetrization` line, naming the group and its order,
+restore), and so is a molecule whose point group the log writes as `unresolved` (its
+operations are not a group: [the run log](#run-log-symmetry)). The run log writes a `scf_symmetrization` line, naming the group and its order,
 only when the option is on ([the run log](#run-log-reference)).
 
 ### `optimizer`
@@ -455,7 +462,10 @@ and `result.hamiltonian.orbital_irreps` holds them for every source orbital; the
 does not read them, but `adapt-vqe` then drops the pool operators whose irrep product is not
 totally symmetric, writes the pruned count in `pool_size` and the reason or generators in a
 `pool_point_group` line, and `vqe`, the `subspace-*` methods, `vasqa` and `valsqa` keep the
-whole pool and say why on that line; `symmetry=False` reaches every irrep: [the pool
+whole pool and say why on that line; the two-body tensor of the model is also stored per
+irrep of an orbital pair when the group holds for the orbitals and the left-out elements
+measure below 1e-8 Ha (a `two_body_blocks` line,
+[the run log](#run-log-two-body-blocks)); `symmetry=False` reaches every irrep: [the pool
 pruning](#active-space-pool-pruning); on a spin-orbit reference `symmetry` selects nothing
 and labels the spinors by the Abelian double subgroup (`C2`, `Cs`, `Ci` or `C2h`), which
 prunes the `adapt-vqe` pool and refuses the analytic force; a spinor crystal needs a
@@ -892,8 +902,10 @@ those labels, so `taper=False` keeps the check. The analytic variational force o
 tapered register on the local state vector, whole or subspace roots, is the
 untapered register's (the densities are read through the same lift);
 `measurement_scheme="double-factorized"`, `transfer=True` and `save_hamiltonian`
-raise `ValueError`, and `measured_rdms()` and the device force on a tapered
-register raise `NotImplementedError`. The `"spin-orbit"` and `"qubit"` pools,
+raise `ValueError`. `measured_rdms()` and the device force run on a tapered
+register (the strings of each RDM element are mapped to the tapered register, and
+those that do not commute with a generator, whose expectation in the sector is zero,
+are dropped). The `"spin-orbit"` and `"qubit"` pools,
 which need the untapered register, raise at `run()`. The excited states of
 the `"subspace-*"` methods are the ones in the reference's symmetry
 sector. Density matrices need a state: they are refused on a shot-based run,
@@ -1132,11 +1144,45 @@ Qiskit provider and as one task per basis on Braket, which
 `measurement_budget` and `backend_options["run_budget"]` check
 before the first job. The pool gradients of `"adapt-vqe"` stay on
 the commuting groups. It needs a circuit device (`shots > 0`, a
-hardware or fake device, or `execute_circuits=True`) and molecular
-integrals: a supplied or loaded Hamiltonian, a mapping other than
-Jordan-Wigner, `taper=True`, `ansatz="hva"`, a spinor or complex
-model and a crystal raise `ValueError`; for the other methods the
-option raises `ValueError`. An unknown name raises `ValueError`.
+hardware or fake device, or `execute_circuits=True`) and integrals to
+factorize: a supplied or loaded Hamiltonian, a mapping other than
+Jordan-Wigner, `taper=True` and `ansatz="hva"` raise `ValueError`; for
+the other methods the option raises `ValueError`. A spinor model is
+measured through complex Givens networks. A crystal (a quantum method
+with `kpts`) takes the scheme like a molecule, on the model its
+`crystal_orbitals` builds: a `"k-space"` model with `two_body`
+double-factorized measures its own leaves, split by crystal momentum,
+so the measured operator is the model's own and the crystal momentum
+that restricts the pool stays on the problem; a model without a double
+factorization is factorized from its dense tensor. A spin-free model
+whose integrals are complex (complex Bloch orbitals) raises
+`ValueError`, since its basis rotations are real; the spinor route
+takes them. An unknown name raises `ValueError`.
+
+### `symmetry_verification`
+
+*bool, default False*
+
+Post-selects the measured bit strings of a shot-based run on the Z2 symmetries of the
+reference. The generators come from the same search as `taper=True`, and each has the
+sign the reference determinant gives it. A string that has the other sign is a readout or
+gate error, and it is discarded before any expectation value is formed; the values and
+their standard errors are those of the kept shots. A generator is checked in a basis only
+where it is diagonal: it must commute with every Pauli rotation of the circuit that
+prepared the measured state and with the measured letters. A basis where no generator
+applies is left untouched, and the run log says why. A basis whose every shot is
+discarded raises `ValueError` naming the basis.
+
+It is a scoped option of `"vqe"` and `"adapt-vqe"`; any other method given `True`
+raises `ValueError`. It needs bit strings, so it is refused at construction when
+`shots=0` (`ValueError`: a state-vector run measures nothing), with `taper=True`
+(`ValueError`: tapering removed the qubits the symmetries act on), and with a provider
+that returns no counts (`NotImplementedError`). Only the Braket provider returns counts;
+the Qiskit provider, and so every IBM device, returns expectation values. A value that is
+not a bool raises `TypeError`. The run log's `[OPTIMIZATION SETUP]` gains a
+`symmetry_verification` line with the fraction of shots kept
+([the run log](#run-log-symmetry-verification)). What it does to a measured energy
+is in [the measurement cost guide](#symmetry-verification).
 
 ### `max_steps`
 
@@ -1388,8 +1434,9 @@ the change of the two-body operator stays at or below `tau`, so no
 energy of the model moves by more than `tau`, plus the roundoff of
 the Pauli coefficients at or below `1e-12` Ha that the operator
 drops, as the dense route does (`0` drops only roundoff). It changes energies; the run log states it. A
-double-factorized model has no dense tensor: MP2 natural orbitals, `measurement_scheme="double-factorized"`
-and the model's `two_body` raise `NotImplementedError`. Its analytic forces are the exact derivative at
+double-factorized model has no dense tensor: MP2 natural orbitals and the model's `two_body` raise
+`NotImplementedError`, while `measurement_scheme="double-factorized"` measures the model's own leaves.
+Its analytic forces are the exact derivative at
 a fixed kept set; a kept/dropped leaf eigenvalue gap below `1e-5` (relative) refuses (`NotImplementedError`).
 Any other method,
 representation or key raises `ValueError`. A crystal builds no
@@ -1483,11 +1530,14 @@ Eigensolver algorithm for periodic Kohn-Sham diagonalization. `"direct"`
 performs full dense diagonalization. `"davidson"` uses block Davidson
 subspace iteration. `"rmm-diis"` uses residual minimization with DIIS.
 `"mixed"` begins SCF iterations using Davidson and switches to RMM-DIIS
-once the density residual passes 0.01. Periodic DFT only.
+once the density residual passes 0.01. Periodic DFT only. A k-point that the SCF
+diagonalizes by irrep of its little group ([the DFT guide](#dft-irrep-blocks)) is
+solved with dense diagonalization of each block whatever this option says; the other
+points follow it.
 
 ### `symmetry`
 
-*bool, default True*
+*bool or `"time_reversal"`, default True*
 
 Reduce the k-mesh with the space-group operations of the cell (time
 reversal is always used). A spin-orbit (spinor) calculation is reduced
@@ -1496,9 +1546,45 @@ by the space group when it is nonmagnetic and by its magnetic group
 moments) when atoms carry moments; a spin-polarized one without moments
 keeps the full mesh. A collinear moment pattern keeps the
 operations that map every atom onto an atom of the same element and
-the same initial moment (an operation that would send a moment to its
-opposite is not kept); with `symmetry=False` nonzero initial
-magnetic moments keep the full mesh. A hybrid functional (`xc="hse06"`) is reduced
+the same initial moment, and also those that map it onto an atom of the
+opposite moment, each combined with the exchange of the up and down
+channels, but only where those operations
+list fewer irreducible points of the mesh than the operations that
+preserve each moment: a swap that is a translation, an inversion or a
+rotation another operation has saves no point (type-II NiO's swap is
+a translation of its doubled cell: 4 points of the 2 x 2 x 2 mesh either
+way, so it keeps 12 operations, not 24), so it would cost an
+exchange in every average and a constraint on the state for nothing,
+and the setup keeps the operations that preserve each moment (the
+antiferromagnetic H pair keeps its 48, not 96). When it keeps them, the
+density, the kinetic-energy density and the
+potentials are averaged with that exchange, the rotations of the
+exchanging operations reduce the mesh as well, and the cell moment of
+such a state is zero. A run that cannot carry the exchange keeps only
+the operations that preserve each moment, and the `kmesh_symmetry` line
+of the run log says why (and says nothing when the structure has no such
+operation): DFT+U (its occupations are not exchanged), a
+hybrid functional, a meta-GGA and an rVV10 correlation (only `"lda"` and
+`"pbe"` are checked against the whole mesh with the exchange), no mesh
+to reduce, or no point saved; a spin-orbit
+crystal keeps its anti-unitary operations instead. A state that breaks the exchange
+symmetry on its own (a ferrimagnetic instability of an antiferromagnetic
+start) is not reached with the operations kept: `symmetry=False` reaches it.
+The k points of a crystal that uses the exchange are representatives
+of stars whose members may be reached with the two channels swapped, so
+their weights serve spin-summed quantities only: `get_eigenvalues()` and
+`get_occupation_numbers()` raise `NotImplementedError` for such a crystal
+(`symmetry=False` or `"time_reversal"` lists every spin at its own points).
+With `symmetry=False` nonzero initial magnetic moments keep the full
+mesh. `symmetry="time_reversal"` keeps no operation but pairs `k` with
+`-k` on the mesh of a collinear magnet, which halves it (a scalar
+collinear Hamiltonian is real in each channel, so the pairing is exact,
+also with DFT+U and with a meta-GGA, whose shell occupations and
+kinetic-energy density are the same at `k` and `-k`); what cannot be
+served raises `NotImplementedError` by name: a spin-orbit crystal with moments or
+two spin channels, a hybrid functional with moments, and explicit k points. A
+real-time run after such an SCF is not refused: a kick breaks time reversal, so
+the propagation lists the whole mesh and its log says why. A hybrid functional (`xc="hse06"`) is reduced
 too, collinear (unpolarized or spin-polarized) or with nonmagnetic spin-orbit
 coupling: its exact exchange rotates the occupied states of each
 listed k-point to the rest of its star (the energy, the levels and the
@@ -1513,11 +1599,18 @@ group; `symmetry=True` that keeps no operation reads `whole mesh (no operation k
 The setup finds the operations to within 1e-4 bohr (5.3e-5 Angstrom) for positions and 1e-4
 Bohr magneton for moments. The run log's `[SYMMETRY]` block and the calculator's `symmetry()`
 and `irreducible_zone()` run that same detection with that same pair and take no tolerance:
-they find the operations the setup found, which it then restricts to those the real-space grid
-and the mesh also carry ([the crystal guide](#bloch-symmetry)). `symmetry()` returns a `CrystalSymmetry` whose fields include
+they find the operations the setup found, with the exchange of the spin channels kept
+exactly where the setup keeps it (the calculator's functional and `hubbard_u`, and the
+`kpts` mesh; once the calculation has run or loaded a crystal, that crystal's own
+answer), which it then restricts to those the real-space grid
+and the mesh also carry ([the crystal guide](#bloch-symmetry)); the grid is unknown before a run,
+so a view may count an operation the grid then drops. `symmetry()` returns a `CrystalSymmetry` whose fields include
 `tolerance` (bohr), `moment_tolerance`, `magnetism` (`"none"`, `"collinear"` or `"axial"`),
-`n_unitary` and `n_anti_unitary`.
-A non-boolean raises `TypeError`. Ignored for molecules.
+`n_unitary` and `n_anti_unitary` (the unitary count includes the operations that exchange the
+spin channels, 16 rather than 8 for four H atoms on a plaquette).
+The `[SYMMETRY]` block of a run reads the crystal's own operations, so a crystal loaded from a
+snapshot reports the group it averages with.
+Any value but `True`, `False` and `"time_reversal"` raises `TypeError`. Ignored for molecules.
 
 ### `hubbard_u`
 

@@ -12,13 +12,14 @@
 //! unrestricted reference runs [`Unrestricted`], whose vector holds both spins' transitions.
 //!
 //! Every root carries the irrep of its excitation in an Abelian subgroup of the molecule's point
-//! group ([`ExcitationSymmetry`]). When the request asks for it ([`Blocking`]; off by default),
-//! each irrep is solved on its own by an operator built from only that irrep's orbital pairs, and
-//! the roots are merged (`blocks`, `restricted`): the same roots as one search over every
-//! transition, with fewer orbital-pair products (the grid Hartree and exchange-correlation passes
-//! per trial vector are not reduced, so the total cost is not measured). A molecule that cannot be
-//! blocked is solved whole, with the reason in the record, unless blocking was required, which
-//! refuses it by name.
+//! group ([`ExcitationSymmetry`]). Unless the request turns it off ([`Blocking`]), the operator is
+//! applied by irrep (`blocks`, `packed`, `restricted`): each trial vector is taken apart into its
+//! irreps, the orbital-pair passes run over each irrep's own pairs, and one whole-grid Hartree and
+//! exchange-correlation pass carries one slice of every irrep. The search is the same as over the
+//! whole operator, so the roots, the multiplet rule and the vectors the forces read are the same;
+//! the work is counted (`Excitations::work`, `Excitations::products`; the run log and the result
+//! view report both). A molecule that cannot be applied by irrep is searched whole, with the
+//! reason in the record.
 //!
 //! Atomic units throughout: energies in Hartree, dipoles in e Bohr.
 //!
@@ -29,6 +30,7 @@ pub mod gradient;
 mod hubbard;
 mod lane;
 mod meta;
+mod packed;
 mod properties;
 mod response;
 mod restricted;
@@ -36,10 +38,11 @@ pub mod spinor;
 mod two_body;
 mod unrestricted;
 
-pub use blocks::{ExcitationSymmetry, BLOCK_LEAKAGE, IRREP_PURITY, MIXED};
+pub use blocks::{ExcitationSymmetry, IRREP_PURITY, MIXED};
 pub use gradient::{
     excited_state, followed_excited_state, pick, ExcitedState, Followed, Picked, Track,
 };
+pub use lane::GridWork;
 pub use response::Response;
 pub use unrestricted::Unrestricted;
 
@@ -47,7 +50,7 @@ use super::{invalid, MeanField, MolecularIntegrals};
 use mandacaru_math::{davidson, davidson::Options, davidson::Paired, davidson::Symmetric, Result};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::spin::SpinRep;
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 
 /// Roots closer than this (Hartree) belong to one multiplet: a request that would cut one is
 /// extended to the whole multiplet, whose summed strengths do not depend on the frame the
@@ -117,26 +120,28 @@ pub struct Request {
     /// The largest residual norm of a root.
     pub tolerance: f64,
     pub max_iterations: usize,
-    /// Whether each irrep of an Abelian subgroup of the point group is solved on its own
-    /// ([`Blocking`]; [`Blocking::Off`] by default: the pair work falls but the whole-grid Hartree
-    /// and exchange-correlation passes per trial vector do not, and the total cost is not
-    /// measured). The labels are read in every case.
+    /// Whether the operator is applied by irrep of an Abelian subgroup of the point group
+    /// ([`Blocking`]; [`Blocking::Auto`] by default: the same search and roots, with fewer grid
+    /// passes and orbital-pair products, counted in `Excitations::work` and `products`, and an
+    /// operator that cannot be applied by irrep is applied whole, with the reason in the record).
+    /// The labels are read in every case.
     pub irrep_blocks: Blocking,
 }
 
 /// How a request treats the irreps of the transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blocking {
-    /// One search over every transition.
+    /// The operator is applied to whole trial vectors. No route of the calculator sets it: it is
+    /// the whole-operator oracle the tests hold the operator applied by irrep to (the same
+    /// molecule, request and reference, so the roots agree to the solver's tolerance).
     Off,
-    /// Solve each irrep on its own, with an operator built from only that irrep's pairs, when the
-    /// molecule allows it (every canonical orbital has a signature, at least two irreps hold
-    /// transitions, the operator has a pair-restricted form and stays in its block); otherwise
-    /// solve every transition at once and say why in the record. The roots are the same.
+    /// Apply the operator by irrep when the molecule allows it (every canonical orbital has a
+    /// signature, at least two irreps hold transitions, the operator has a pair-restricted form
+    /// and its grid passes do not couple the irreps): each trial vector is taken apart into its
+    /// irreps, the orbital-pair passes run over each irrep's own pairs, and one whole-grid pass
+    /// carries one slice of every irrep. Otherwise apply it whole and say why in the record. The
+    /// search and its roots are the same.
     Auto,
-    /// Solve each irrep on its own or refuse by name: a request the orbitals or the operator
-    /// cannot meet is never answered by the whole solve.
-    Required,
 }
 impl Request {
     pub fn new(num_states: usize) -> Self {
@@ -147,7 +152,7 @@ impl Request {
             coupling: Kernel::Adiabatic,
             tolerance: 1e-5,
             max_iterations: 200,
-            irrep_blocks: Blocking::Off,
+            irrep_blocks: Blocking::Auto,
         }
     }
 }
@@ -220,13 +225,18 @@ pub struct Excitations {
     pub iterations: usize,
     pub applications: usize,
     /// The multiply-adds of the orbital-pair contractions the solve made, counted analytically
-    /// (`restricted` documents the unit): the work that blocking by irrep reduces. The Hartree and
-    /// exchange-correlation passes over the grid cost the same per trial vector whatever the
-    /// block and are in `applications`, not here. Zero for a spinor reference, whose operator does
-    /// not count.
+    /// (`restricted` documents the unit): the work the orbital-pair passes of an operator applied
+    /// by irrep reduce, the probes that measure the coupling included. The Hartree and
+    /// exchange-correlation passes over the grid are in `work`, not here. Zero for a spinor
+    /// reference, whose operator does not count.
     pub products: u64,
-    /// The irrep of each root in an Abelian subgroup of the point group, and whether the roots
-    /// were solved by irrep ([`ExcitationSymmetry`]).
+    /// The whole-grid work the solve did: the lanes built (each a Poisson solver), the grid
+    /// passes, and the Hartree solves and exchange-correlation evaluations within them
+    /// ([`GridWork`]), the probes that measure the coupling included. Zero for a spinor reference
+    /// and for a Hartree-Fock one (no grid pass).
+    pub work: GridWork,
+    /// The irrep of each root in an Abelian subgroup of the point group, and whether the operator
+    /// was applied by irrep ([`ExcitationSymmetry`]).
     pub symmetry: ExcitationSymmetry,
     /// A spinor reference (a spin-orbit dataset or noncollinear moments): the complex moments,
     /// amplitudes and spinors. Then `transition_dipoles`, `transition_velocities`, `plus` and
@@ -435,18 +445,16 @@ pub(super) trait Operator {
     fn products(&self) -> u64 {
         0
     }
-}
-
-/// An operator that can be restricted to a subset of its transitions without forming a vector of
-/// the full dimension: the operator of one irrep's block.
-pub(super) trait Restrict: Operator {
-    type On<'s>: Operator
-    where
-        Self: 's;
-    /// The operator over the transitions `members` (ascending indices of the full vector), acting
-    /// on vectors of `members.len()` rows. A term with no pair-restricted form is refused by name
-    /// ([`mandacaru_math::Error::Unsupported`]).
-    fn restrict<'s>(&'s self, members: &[usize]) -> Result<Self::On<'s>>;
+    /// The whole-grid work done so far (`lane`); zero for an operator with no grid pass.
+    fn work(&self) -> GridWork {
+        GridWork::default()
+    }
+    /// Clears from a correction vector the rounding noise outside the irrep it lies in, for an
+    /// operator that is applied irrep by irrep ([`mandacaru_math::davidson::Symmetric::clean`]).
+    fn clean(&self, _vector: &mut DVector<f64>) {}
+    /// Gives back what the operator keeps between applications (its grid lanes): the solve is
+    /// over.
+    fn release(&self) {}
 }
 
 struct Tda<'r, O>(&'r O);
@@ -459,6 +467,9 @@ impl<O: Operator> Symmetric for Tda<'_, O> {
     }
     fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
         self.0.resonant(block)
+    }
+    fn clean(&self, vector: &mut DVector<f64>) {
+        self.0.clean(vector);
     }
 }
 struct Full<'r, O>(&'r O);
@@ -475,6 +486,9 @@ impl<O: Operator> Paired for Full<'_, O> {
     fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
         self.0.difference(block)
     }
+    fn clean(&self, vector: &mut DVector<f64>) {
+        self.0.clean(vector);
+    }
 }
 
 /// The roots of one solve: energies, `X + Y`, `X - Y` (columns), residuals, counters.
@@ -487,6 +501,8 @@ struct Solved {
     applications: usize,
     /// The operator's orbital-pair products over the solve (set by `blocks::roots_by_irrep`).
     products: u64,
+    /// The operator's whole-grid work over the solve (set by `blocks::roots_by_irrep`).
+    work: GridWork,
 }
 
 fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<Solved> {
@@ -525,6 +541,7 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
                 iterations: roots.iterations,
                 applications: roots.applications,
                 products: 0,
+                work: GridWork::default(),
             })
         }
         Approximation::Casida => {
@@ -550,6 +567,7 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
                 iterations: roots.iterations,
                 applications: roots.applications,
                 products: 0,
+                work: GridWork::default(),
             })
         }
     }
@@ -623,13 +641,6 @@ pub fn excitations(
     }
     integrals.context.run(|| {
         if reference.method == SpinRep::Spinor {
-            if request.irrep_blocks == Blocking::Required {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "irrep blocking was requested but a spinor reference has no irreps to block \
-                     by (it needs the double group, which is not available)"
-                        .into(),
-                ));
-            }
             return spinor::spinor_excitations(integrals, reference, request);
         }
         if reference.method == SpinRep::Unrestricted {
