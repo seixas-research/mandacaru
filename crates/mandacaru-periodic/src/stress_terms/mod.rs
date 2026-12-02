@@ -107,6 +107,13 @@ pub trait Strain: Sync {
     fn context(&self) -> Option<&mandacaru_math::Context> {
         None
     }
+    /// Forms, on the calling thread, the tables every k-point reads and none of them depends on
+    /// (the projection and short-range sphere quadrature); [`pulay::contract`] calls it before the
+    /// k-point lanes start, so the tables are not formed on one lane's thread while the others
+    /// wait for it. The default has nothing to form.
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
     /// The strain directions the matrix terms are contracted along, and how the numbers become
     /// the tensors of the [`Breakdown`] ([`Directions`]): the invariant symmetric basis of the
     /// operations of a symmetry-reduced mesh, the six symmetric tensors without operations.

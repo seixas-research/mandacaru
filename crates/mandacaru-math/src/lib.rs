@@ -10,6 +10,7 @@ pub mod context;
 pub mod csr;
 pub mod davidson;
 pub mod derived;
+pub mod farm;
 pub mod fft;
 pub mod files;
 pub mod gemm;

@@ -6,6 +6,10 @@ use num_complex::Complex64 as C64;
 use rustfft::{Fft, FftPlanner};
 use std::{f64::consts::PI, sync::Arc};
 
+/// The number of points of a transform from which its lines are split over the workers; a
+/// smaller one runs on one worker, where the split costs more than it saves.
+pub const PARALLEL_POINTS: usize = 32768;
+
 pub struct Fft3 {
     context: Context,
     shape: [usize; 3],
@@ -55,45 +59,121 @@ impl Fft3 {
             _metadata: ctx.reserve(product(&[workers, n, 64])?)?,
         })
     }
-    pub fn transform(&mut self, values: &mut [C64], inverse: bool) -> Result<()> {
-        let context = self.context.clone();
-        context.run(|| self.transform_inner(values, inverse))
+    /// A transform of the same shape that shares this one's plans and owns one worker: the
+    /// transform of one lane of a parallel region, which runs on the lane's own thread.
+    fn fork(&self, ctx: &Context) -> Result<Self> {
+        let n = self.shape[0].max(self.shape[1]).max(self.shape[2]);
+        let plans = ctx.reserve(product(&[n, 4096])?)?;
+        let metadata = ctx.reserve(product(&[n, 64])?)?;
+        Ok(Self {
+            context: ctx.clone(),
+            shape: self.shape,
+            forward: self.forward.clone(),
+            backward: self.backward.clone(),
+            workers: vec![FftWorker {
+                line: ctx.allocate(n)?,
+                scratch: ctx.allocate(self.scratch_len())?,
+            }],
+            _plans: plans,
+            _metadata: metadata,
+        })
     }
-    fn transform_inner(&mut self, values: &mut [C64], inverse: bool) -> Result<()> {
+    /// The bytes [`Fft3::fork`] reserves.
+    fn fork_bytes(&self) -> usize {
+        let n = self.shape[0].max(self.shape[1]).max(self.shape[2]);
+        n.saturating_mul(4096 + 64 + 16)
+            .saturating_add(self.scratch_len().saturating_mul(16))
+    }
+    fn scratch_len(&self) -> usize {
+        self.workers
+            .first()
+            .map_or(0, |worker| worker.scratch.as_slice().len())
+    }
+    pub fn transform(&mut self, values: &mut [C64], inverse: bool) -> Result<()> {
+        self.transform_filled(values, inverse, self.shape)
+    }
+    /// The transform of data that is zero outside the corner `filled` of the box (a density on a
+    /// grid padded to hold its isolated potential), which skips the lines that carry nothing:
+    /// forward, the lines of the planes and rows outside the corner are all zero, and are left
+    /// zero; inverse, only the corner of the result is wanted, so only the lines it needs are
+    /// transformed, and the rest of `values` holds partial results that mean nothing. Every
+    /// number the call defines is the one [`Fft3::transform`] gives (the lines it skips are
+    /// zeros that stay zeros, and no wanted number reads them). With `filled` the whole box it
+    /// is that transform.
+    fn transform_filled(
+        &mut self,
+        values: &mut [C64],
+        inverse: bool,
+        filled: [usize; 3],
+    ) -> Result<()> {
+        if filled
+            .iter()
+            .zip(&self.shape)
+            .any(|(&corner, &n)| corner == 0 || corner > n)
+        {
+            return Err(invalid("the filled corner of an FFT must lie in its box"));
+        }
+        let context = self.context.clone();
+        context.run(|| self.transform_inner(values, inverse, filled))
+    }
+    fn transform_inner(
+        &mut self,
+        values: &mut [C64],
+        inverse: bool,
+        filled: [usize; 3],
+    ) -> Result<()> {
         if values.len() != product(&self.shape)? {
             return Err(invalid("FFT input does not match its shape"));
         }
         let [nx, ny, nz] = self.shape;
-        let worker_count = if values.len() >= 32768 {
+        let [fx, fy, fz] = filled;
+        let worker_count = if values.len() >= PARALLEL_POINTS {
             self.workers.len()
         } else {
             1
         };
+        // The scale of an inverse transform is applied where its last axis writes back.
+        let scale = inverse.then(|| 1. / values.len() as f64);
         for axis in (0..3).rev() {
             let plan = if inverse {
                 &self.backward[axis]
             } else {
                 &self.forward[axis]
             };
+            let plane_len = ny * nz;
             if axis == 2 {
-                let chunk = (nx * ny).div_ceil(worker_count) * nz;
+                // The lines along z of the first `rows` rows of the first `planes` planes.
+                let (planes, rows) = if inverse { (nx, ny) } else { (fx, fy) };
+                let per = planes.div_ceil(worker_count);
+                let mut planes: Vec<&mut [C64]> =
+                    values.chunks_mut(plane_len).take(planes).collect();
                 mandacaru_kernels::runtime::region(|scope| {
-                    for (values, worker) in values.chunks_mut(chunk).zip(&mut self.workers) {
+                    for (group, worker) in planes.chunks_mut(per).zip(&mut self.workers) {
                         let task = move || {
-                            // RustFFT accepts a contiguous batch of complete lines.
-                            plan.process_with_scratch(values, worker.scratch.as_mut_slice());
+                            for plane in group {
+                                // RustFFT accepts a contiguous batch of complete lines.
+                                plan.process_with_scratch(
+                                    &mut plane[..rows * nz],
+                                    worker.scratch.as_mut_slice(),
+                                );
+                            }
                         };
                         scope.spawn(task);
                     }
                 });
             } else if axis == 1 {
-                let chunk = nx.div_ceil(worker_count) * ny * nz;
+                // The lines along y of the first `depth` points along z of the first `planes`
+                // planes.
+                let (planes, depth) = if inverse { (nx, fz) } else { (fx, nz) };
+                let per = planes.div_ceil(worker_count);
+                let mut planes: Vec<&mut [C64]> =
+                    values.chunks_mut(plane_len).take(planes).collect();
                 mandacaru_kernels::runtime::region(|scope| {
-                    for (values, worker) in values.chunks_mut(chunk).zip(&mut self.workers) {
+                    for (group, worker) in planes.chunks_mut(per).zip(&mut self.workers) {
                         let task = move || {
                             let line = &mut worker.line.as_mut_slice()[..ny];
-                            for plane in values.chunks_mut(ny * nz) {
-                                for z in 0..nz {
+                            for plane in group {
+                                for z in 0..depth {
                                     for y in 0..ny {
                                         line[y] = plane[y * nz + z];
                                     }
@@ -108,38 +188,49 @@ impl Fft3 {
                     }
                 });
             } else {
-                let chunk = (ny * nz).div_ceil(worker_count);
-                let actual = (ny * nz).div_ceil(chunk);
+                let chunk = plane_len.div_ceil(worker_count);
+                let actual = plane_len.div_ceil(chunk);
                 let mut stripes: Vec<Vec<&mut [C64]>> =
                     (0..actual).map(|_| Vec::with_capacity(nx)).collect();
-                for plane in values.chunks_mut(ny * nz) {
+                for plane in values.chunks_mut(plane_len) {
                     for (stripe, slice) in stripes.iter_mut().zip(plane.chunks_mut(chunk)) {
                         stripe.push(slice);
                     }
                 }
                 mandacaru_kernels::runtime::region(|scope| {
-                    for (mut stripe, worker) in stripes.into_iter().zip(&mut self.workers) {
+                    for (index, (mut stripe, worker)) in
+                        stripes.into_iter().zip(&mut self.workers).enumerate()
+                    {
                         let task = move || {
                             let line = &mut worker.line.as_mut_slice()[..nx];
                             for column in 0..stripe[0].len() {
+                                // The columns of the wanted corner only, after an inverse
+                                // transform of a corner.
+                                let at = index * chunk + column;
+                                if inverse && (at / nz >= fy || at % nz >= fz) {
+                                    continue;
+                                }
                                 for x in 0..nx {
                                     line[x] = stripe[x][column];
                                 }
                                 plan.process_with_scratch(line, worker.scratch.as_mut_slice());
-                                for x in 0..nx {
-                                    stripe[x][column] = line[x];
+                                match scale {
+                                    Some(scale) => {
+                                        for x in 0..nx {
+                                            stripe[x][column] = line[x] * scale;
+                                        }
+                                    }
+                                    None => {
+                                        for x in 0..nx {
+                                            stripe[x][column] = line[x];
+                                        }
+                                    }
                                 }
                             }
                         };
                         scope.spawn(task);
                     }
                 });
-            }
-        }
-        if inverse {
-            let scale = 1. / values.len() as f64;
-            for v in values {
-                *v *= scale;
             }
         }
         Ok(())
@@ -198,7 +289,9 @@ pub fn fast_len(mut n: usize) -> Result<usize> {
 pub struct Poisson {
     pub shape: [usize; 3],
     pub padded: [usize; 3],
-    pub kernel: Buffer<C64>,
+    /// Shared with the forks of this solver ([`Poisson::fork`]); it changes only while the
+    /// solver is built.
+    kernel: Arc<Buffer<C64>>,
     fft: Fft3,
     workspace: Buffer<C64>,
     dv: f64,
@@ -243,7 +336,7 @@ impl Poisson {
             }
         }
         solver.fft.transform(long.as_mut_slice(), false)?;
-        for (kernel, long) in solver.kernel.as_mut_slice().iter_mut().zip(long.as_slice()) {
+        for (kernel, long) in solver.kernel_mut()?.iter_mut().zip(long.as_slice()) {
             *kernel -= long;
         }
         Ok(solver)
@@ -272,6 +365,7 @@ impl Poisson {
             * (2. * PI);
         let q = reciprocal.transpose() * reciprocal;
         let mut solver = Self::periodic(ctx, grid)?;
+        let kernel = solver.kernel_mut()?;
         for i in 0..shape[0] {
             for j in 0..shape[1] {
                 for k in 0..shape[2] {
@@ -307,7 +401,7 @@ impl Poisson {
                     } else {
                         0.
                     };
-                    solver.kernel.as_mut_slice()[(i * shape[1] + j) * shape[2] + k] =
+                    kernel[(i * shape[1] + j) * shape[2] + k] =
                         C64::new(value / grid.index.dv(), 0.);
                 }
             }
@@ -377,7 +471,7 @@ impl Poisson {
         Ok(Self {
             shape,
             padded,
-            kernel,
+            kernel: Arc::new(kernel),
             fft,
             workspace: ctx.allocate(size)?,
             dv,
@@ -400,11 +494,37 @@ impl Poisson {
         Ok(Self {
             shape,
             padded: shape,
-            kernel,
+            kernel: Arc::new(kernel),
             fft: Fft3::new(ctx, shape)?,
             workspace: ctx.allocate(size)?,
             dv,
         })
+    }
+    /// The kernel while the solver is being built; refused once a fork shares it.
+    fn kernel_mut(&mut self) -> Result<&mut [C64]> {
+        Arc::get_mut(&mut self.kernel)
+            .map(|kernel| kernel.as_mut_slice())
+            .ok_or_else(|| invalid("the kernel of a solver that has forks cannot change"))
+    }
+    /// A solver for one lane of a parallel region: it shares this solver's kernel and transform
+    /// plans and owns its workspace and a one-worker transform, so the lanes solve side by side
+    /// with the bits one solver gives. [`Poisson::fork_bytes`] is what it reserves.
+    pub fn fork(&self, ctx: &Context) -> Result<Self> {
+        Ok(Self {
+            shape: self.shape,
+            padded: self.padded,
+            kernel: self.kernel.clone(),
+            fft: self.fft.fork(ctx)?,
+            workspace: ctx.allocate(product(&self.padded)?)?,
+            dv: self.dv,
+        })
+    }
+    /// The bytes [`Poisson::fork`] reserves.
+    pub fn fork_bytes(&self) -> usize {
+        product(&self.padded)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(std::mem::size_of::<C64>())
+            .saturating_add(self.fft.fork_bytes())
     }
     fn prepare_density(&mut self, rho: &[C64]) -> Result<()> {
         if rho.len() != product(&self.shape)?
@@ -428,7 +548,9 @@ impl Poisson {
                 }
             }
         }
-        self.fft.transform(self.workspace.as_mut_slice(), false)?;
+        // The density fills the corner of the padded box: the rest is zero.
+        self.fft
+            .transform_filled(self.workspace.as_mut_slice(), false, self.shape)?;
         Ok(())
     }
     /// `Re integral rho* V[rho]`, using Parseval on the same discrete kernel.
@@ -483,13 +605,20 @@ impl Poisson {
         {
             *value *= kernel * self.dv;
         }
-        self.fft.transform(self.workspace.as_mut_slice(), true)?;
-        if self
-            .workspace
-            .as_slice()
-            .iter()
-            .any(|v| !v.re.is_finite() || !v.im.is_finite())
-        {
+        // Only the grid's corner of the padded box is wanted, and only it is defined.
+        self.fft
+            .transform_filled(self.workspace.as_mut_slice(), true, self.shape)?;
+        let [nx, ny, nz] = self.shape;
+        let [_, ly, lz] = self.padded;
+        let finite = (0..nx).all(|i| {
+            (0..ny).all(|j| {
+                let start = (i * ly + j) * lz;
+                self.workspace.as_slice()[start..start + nz]
+                    .iter()
+                    .all(|v| v.re.is_finite() && v.im.is_finite())
+            })
+        });
+        if !finite {
             return Err(crate::Error::Kernel(
                 "Poisson convolution overflowed".into(),
             ));
@@ -541,4 +670,71 @@ pub fn spectral_laplacian(
         *v = s.re;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reproducible numbers in [-1, 1).
+    fn numbers(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 52) as f64 - 1.
+        }
+    }
+
+    #[test]
+    fn a_transform_of_a_corner_gives_the_numbers_of_the_whole_transform() {
+        // 35360 points, uneven in every direction: the transform runs on every worker.
+        let shape = [40, 34, 26];
+        let points = shape[0] * shape[1] * shape[2];
+        let at = |i: usize, j: usize, k: usize| (i * shape[1] + j) * shape[2] + k;
+        for threads in [1, 4] {
+            let ctx = Context::new(Some(threads), 1 << 28).unwrap();
+            let mut fft = Fft3::new(&ctx, shape).unwrap();
+            for filled in [[17, 13, 11], [1, 34, 7], shape] {
+                let mut next = numbers(7);
+                let mut density = vec![C64::default(); points];
+                for i in 0..filled[0] {
+                    for j in 0..filled[1] {
+                        for k in 0..filled[2] {
+                            density[at(i, j, k)] = C64::new(next(), next());
+                        }
+                    }
+                }
+                let mut whole = density.clone();
+                fft.transform(&mut whole, false).unwrap();
+                let mut corner = density;
+                fft.transform_filled(&mut corner, false, filled).unwrap();
+                for (index, (a, b)) in whole.iter().zip(&corner).enumerate() {
+                    assert!(
+                        a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits(),
+                        "forward at {index}, {threads} threads, {filled:?}"
+                    );
+                }
+                // The inverse transform of a whole spectrum: only the corner is defined.
+                let spectrum: Vec<C64> = (0..points).map(|_| C64::new(next(), next())).collect();
+                let mut whole = spectrum.clone();
+                fft.transform(&mut whole, true).unwrap();
+                let mut corner = spectrum;
+                fft.transform_filled(&mut corner, true, filled).unwrap();
+                for i in 0..filled[0] {
+                    for j in 0..filled[1] {
+                        for k in 0..filled[2] {
+                            let (a, b) = (whole[at(i, j, k)], corner[at(i, j, k)]);
+                            assert!(
+                                a.re.to_bits() == b.re.to_bits()
+                                    && a.im.to_bits() == b.im.to_bits(),
+                                "inverse at {i} {j} {k}, {threads} threads, {filled:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

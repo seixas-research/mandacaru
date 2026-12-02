@@ -1,4 +1,7 @@
 use super::*;
+use mandacaru_math::projection::{real_projector_bytes, RealProjector};
+use mandacaru_math::Level;
+use std::collections::BTreeMap;
 
 /// What a PAW-LCAO supercell Hamiltonian keeps of its build (`molecular::periodic::paw`): the
 /// recipe its geometry continuation rebuilds from, its valence electron count, and the column
@@ -42,8 +45,225 @@ pub fn pair_integrals<T: Sample>(
 ) -> Result<Eri> {
     pair_integrals_with_solver(ctx, grid, samples, m, &mut Poisson::isolated(ctx, grid)?)
 }
+
+/// The padded transform of a Poisson solve below which the factorization stays on one lane (the
+/// size from which the transform itself splits).
+const LANE_POINTS: usize = mandacaru_math::fft::PARALLEL_POINTS;
+
+/// What every lane of [`cholesky_from_grid`] reads.
+struct Source<'a, T> {
+    ctx: &'a Context,
+    samples: &'a [T],
+    /// The orbital pair of every packed index.
+    indices: &'a [(usize, usize)],
+    m: usize,
+    points: usize,
+    dv: f64,
+    /// Whether the columns carry the Coulomb energy of their pair density (the fixed pivots read
+    /// it as the diagonal they replay).
+    exchange: bool,
+}
+
+/// The Coulomb integrals of one pair density with every pair, which depend on that pair alone
+/// (not on the pivots taken before it).
+struct RawColumn {
+    /// `integral[i] = (pair i | pivot) dv`.
+    integral: Buffer<f64>,
+    /// `(pivot | pivot) dv`, when the source asks for it.
+    exchange: f64,
+}
+
+/// The solver a lane transforms with: the caller's, or a fork that shares its kernel.
+enum Transform<'a> {
+    Parent(&'a mut Poisson),
+    Own(Box<Poisson>),
+}
+
+impl Transform<'_> {
+    fn solver(&mut self) -> &mut Poisson {
+        match self {
+            Self::Parent(solver) => solver,
+            Self::Own(solver) => solver,
+        }
+    }
+}
+
+/// One lane of the factorization: its own solver workspace, its own projection workspace and its
+/// own pair-density buffers, so that lanes solve side by side. Built on first use.
+struct Lane<'a, T: Sample> {
+    transform: Transform<'a>,
+    /// The pair density of a diagonal entry (dropped after the diagonal).
+    density: Option<Buffer<C64>>,
+    /// The pair density of a pivot, which its Hartree potential replaces.
+    field: Option<Buffer<f64>>,
+    projector: Option<RealProjector<'a, T>>,
+    /// The pivot the next region computes, and what it gave.
+    job: usize,
+    column: Option<Result<RawColumn>>,
+}
+
+impl<'a, T: Sample> Lane<'a, T> {
+    fn new(transform: Transform<'a>) -> Self {
+        Self {
+            transform,
+            density: None,
+            field: None,
+            projector: None,
+            job: 0,
+            column: None,
+        }
+    }
+
+    /// `(pair | pair)` of the pair `i` with itself: one entry of the diagonal.
+    fn diagonal_entry(&mut self, source: &Source<'a, T>, i: usize) -> Result<f64> {
+        let g = source.points;
+        if self.density.is_none() {
+            self.density = Some(source.ctx.allocate::<C64>(g)?);
+        }
+        let (a, b) = source.indices[i];
+        let density = self.density.as_mut().expect("allocated").as_mut_slice();
+        for k in 0..g {
+            density[k] = C64::new(
+                source.samples[a * g + k].widen() * source.samples[b * g + k].widen(),
+                0.,
+            );
+        }
+        self.transform.solver().quadratic_form(density)
+    }
+
+    /// The column of the pivot `self.job`.
+    fn raw_column(&mut self, source: &Source<'a, T>) -> Result<RawColumn> {
+        let (ctx, g, m) = (source.ctx, source.points, source.m);
+        if self.field.is_none() {
+            self.field = Some(ctx.allocate::<f64>(g)?);
+        }
+        if self.projector.is_none() && m >= 16 {
+            self.projector = Some(RealProjector::new(ctx, source.samples, m, g)?);
+        }
+        let Self {
+            transform,
+            field,
+            projector,
+            job,
+            ..
+        } = self;
+        let field = field.as_mut().expect("allocated").as_mut_slice();
+        let (a, b) = source.indices[*job];
+        let density =
+            |k: usize| source.samples[a * g + k].widen() * source.samples[b * g + k].widen();
+        for (k, value) in field.iter_mut().enumerate() {
+            *value = density(k);
+        }
+        transform.solver().solve_real_in_place(field)?;
+        let exchange = if source.exchange {
+            (0..g).map(|k| density(k) * field[k]).sum::<f64>() * source.dv
+        } else {
+            0.
+        };
+        let mut integral = ctx.allocate::<f64>(packed_len(m)?)?;
+        match projector {
+            Some(projector) => {
+                let matrix = projector.project(field)?;
+                for (i, &(p, q)) in source.indices.iter().enumerate() {
+                    integral.as_mut_slice()[i] = matrix[p + q * m] * source.dv;
+                }
+            }
+            None => {
+                for (i, &(p, q)) in source.indices.iter().enumerate() {
+                    integral.as_mut_slice()[i] = (0..g)
+                        .map(|k| {
+                            source.samples[p * g + k].widen()
+                                * source.samples[q * g + k].widen()
+                                * field[k]
+                        })
+                        .sum::<f64>()
+                        * source.dv;
+                }
+            }
+        }
+        Ok(RawColumn { integral, exchange })
+    }
+}
+
+/// The columns of the pivot just chosen and of the pivots that follow it, one per lane, when the
+/// pivots are known in advance (`following`; a free factorization has no pivot to look ahead
+/// to, and one lane). A column depends on its pivot alone, so it has the same bits whichever
+/// lane computes it and whenever it is used; an error of a column is kept until its pivot is
+/// taken.
+fn compute_columns<'a, T: Sample>(
+    source: &Source<'a, T>,
+    lanes: &mut [Lane<'a, T>],
+    cache: &mut BTreeMap<usize, Result<RawColumn>>,
+    following: &[usize],
+    pivot: usize,
+) -> Result<()> {
+    let mut jobs = vec![pivot];
+    jobs.extend(following);
+    jobs.truncate(lanes.len());
+    for (lane, &job) in lanes.iter_mut().zip(&jobs) {
+        lane.job = job;
+        lane.column = None;
+    }
+    source
+        .ctx
+        .run_lanes(Level::Threads, &mut lanes[..jobs.len()], |_, lane| {
+            lane.column = Some(lane.raw_column(source));
+            Ok(())
+        })?;
+    for lane in lanes.iter_mut().take(jobs.len()) {
+        let column = lane.column.take().expect("every lane computed its column");
+        cache.insert(lane.job, column);
+    }
+    Ok(())
+}
+
+/// What one lane of [`cholesky_from_grid`] holds: a solver fork and the density buffer of the
+/// diagonal, and for fixed pivots (`replay`), which every lane computes columns of, a field, a
+/// projector and the columns it computes ahead.
+fn lane_bytes(solver: &Poisson, m: usize, points: usize, replay: bool) -> usize {
+    let n = m * (m + 1) / 2;
+    solver
+        .fork_bytes()
+        .saturating_add(points.saturating_mul(16))
+        .saturating_add(if replay {
+            points
+                .saturating_mul(8)
+                .saturating_add(if m >= 16 {
+                    real_projector_bytes(m, points)
+                } else {
+                    0
+                })
+                .saturating_add(n.saturating_mul(16))
+        } else {
+            0
+        })
+}
+
+/// What the lanes give back when the factors need the memory: every lane but the first, the
+/// columns they computed ahead and the extra workers of the first lane's projector. Whether
+/// there was anything to give.
+fn release<T: Sample>(
+    lanes: &mut Vec<Lane<'_, T>>,
+    cache: &mut BTreeMap<usize, Result<RawColumn>>,
+) -> bool {
+    let mut released = lanes.len() > 1 || !cache.is_empty();
+    lanes.truncate(1);
+    cache.clear();
+    if let Some(projector) = lanes[0].projector.as_mut() {
+        released |= projector.release_extra_workspaces();
+    }
+    released
+}
+
 /// Pivoted Cholesky using individual Coulomb columns. Neither the pair matrix
 /// nor a four-index tensor is allocated, including during factorization.
+///
+/// The diagonal (one Hartree energy per pair) and the Coulomb column of each pivot are the work,
+/// and each depends on its pair density alone. The diagonal runs on the lanes of the context,
+/// each with its own solver workspace; the columns of fixed pivots, known in advance, run a
+/// lane each. A free pivot is chosen from the diagonal that the columns taken so far leave, so
+/// those columns follow one another, each solve and projection on every worker. The
+/// factorization is the same for any number of lanes.
 pub(crate) fn cholesky_from_grid<T: Sample>(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -75,38 +295,64 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     }
     let _stage = ctx.stage("Cholesky pivots");
     let g = grid.index.points();
+    let total = fixed_pivots.map_or(n, |p| p.len());
     let mut diagonal = ctx.allocate::<f64>(n)?;
-    let mut rho = ctx.allocate::<C64>(g)?;
-    let mut potential = ctx.allocate::<C64>(g)?;
     let _index_memory = ctx.reserve(product(&[n, 32])?)?;
-    let mut projector = if m >= 16 {
-        Some(mandacaru_math::projection::RealProjector::new(
-            ctx, samples, m, g,
-        )?)
-    } else {
-        None
-    };
-    let mut field = if projector.is_some() {
-        Some(ctx.allocate::<f64>(g)?)
-    } else {
-        None
-    };
     let indices: Vec<_> = (0..m).flat_map(|a| (0..=a).map(move |b| (a, b))).collect();
+    let source = Source {
+        ctx,
+        samples,
+        indices: &indices,
+        m,
+        points: g,
+        dv: grid.index.dv(),
+        exchange: fixed_pivots.is_some(),
+    };
+    // The lanes: as many as the context's width (one without a pool, and for a transform too
+    // small to split) that the free memory holds twice over, so that the factors still have room
+    // to grow, never refusing a layout: fewer lanes run when fewer fit. Each lane's workspace is
+    // `per_lane`: a solver fork and the density buffer of the diagonal, and for fixed pivots,
+    // which every lane computes columns of, a field, a projector and the columns it computes
+    // ahead.
+    let lane_count = if product(&solver.padded)? < LANE_POINTS {
+        1
+    } else {
+        ctx.lanes(Level::Threads, total.max(1))
+    };
+    let per_lane = lane_bytes(solver, m, g, fixed_pivots.is_some());
+    let lane_count = lane_count
+        .min(ctx.free_budget_bytes() / 2 / per_lane.max(1))
+        .max(1);
+    // The factors' rows grow in one allocation whose room is read from the free budget now,
+    // before the lanes take theirs: the lanes are given back when the factors need the memory,
+    // and the room they held must not have been cut from the factors.
+    let mut factors = GrowingRows::new(ctx, n)?;
+    let forks = (1..lane_count)
+        .map(|_| solver.fork(ctx))
+        .collect::<Result<Vec<_>>>()?;
+    let mut lanes = vec![Lane::new(Transform::Parent(solver))];
+    lanes.extend(
+        forks
+            .into_iter()
+            .map(|fork| Lane::new(Transform::Own(Box::new(fork)))),
+    );
     if fixed_pivots.is_none() {
-        for (i, &(a, b)) in indices.iter().enumerate() {
-            for k in 0..g {
-                rho.as_mut_slice()[k] =
-                    C64::new(samples[a * g + k].widen() * samples[b * g + k].widen(), 0.);
-            }
-            diagonal.as_mut_slice()[i] = solver.quadratic_form(rho.as_slice())?;
-        }
+        let values = ctx.map_tasks(Level::Threads, &mut lanes, n, |lane, i| {
+            lane.diagonal_entry(&source, i)
+        })?;
+        diagonal.as_mut_slice().copy_from_slice(&values);
+        // The pivot of a free factorization follows from the column before it: one pivot at a
+        // time, on the driving thread with every worker in each solve and projection, and the
+        // memory of the other lanes goes back.
+        lanes.truncate(1);
+        lanes[0].density = None;
     }
     // The columns grow as the rows of one allocation (`GrowingRows`), so the pair-major factors
     // are made in place at the end and never exist beside a second copy of themselves.
-    let mut factors = GrowingRows::new(ctx, n)?;
-    let mut pivots = ctx.allocate::<usize>(fixed_pivots.map_or(n, |p| p.len()))?;
+    let mut pivots = ctx.allocate::<usize>(total)?;
+    let mut cache = BTreeMap::new();
     loop {
-        if factors.count() == fixed_pivots.map_or(n, |p| p.len()) {
+        if factors.count() == total {
             break;
         }
         let pivot = match fixed_pivots {
@@ -125,21 +371,20 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             break;
         }
         pivots.as_mut_slice()[factors.count()] = pivot;
-        let (a, b) = indices[pivot];
-        for k in 0..g {
-            rho.as_mut_slice()[k] =
-                C64::new(samples[a * g + k].widen() * samples[b * g + k].widen(), 0.);
-        }
-        solver.solve_into(rho.as_slice(), potential.as_mut_slice())?;
+        let raw = loop {
+            if !cache.contains_key(&pivot) {
+                let following = fixed_pivots.map_or(&[][..], |p| &p[factors.count() + 1..]);
+                compute_columns(&source, &mut lanes, &mut cache, following, pivot)?;
+            }
+            match cache.remove(&pivot).expect("the column was computed") {
+                // A lane that ran out of memory is not final: the other lanes give theirs back
+                // and the pivot is computed again on the one that stays.
+                Err(mandacaru_math::Error::Budget { .. }) if release(&mut lanes, &mut cache) => {}
+                column => break column?,
+            }
+        };
         if fixed_pivots.is_some() {
-            maximum = rho
-                .as_slice()
-                .iter()
-                .zip(potential.as_slice())
-                .map(|(r, v)| r.re * v.re)
-                .sum::<f64>()
-                * grid.index.dv()
-                - factors.row(pivot).iter().map(|c| c.powi(2)).sum::<f64>();
+            maximum = raw.exchange - factors.row(pivot).iter().map(|c| c.powi(2)).sum::<f64>();
         }
         if !maximum.is_finite() || maximum <= 0. {
             return Err(invalid(
@@ -147,55 +392,27 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             ));
         }
         let mut column = match ctx.allocate::<f64>(n) {
-            Err(mandacaru_math::Error::Budget { .. })
-                if projector
-                    .as_mut()
-                    .is_some_and(|p| p.release_extra_workspaces()) =>
-            {
+            Err(mandacaru_math::Error::Budget { .. }) if release(&mut lanes, &mut cache) => {
                 ctx.allocate::<f64>(n)?
             }
             allocation => allocation?,
         };
-        let projected = if let (Some(projector), Some(field)) = (projector.as_mut(), field.as_mut())
-        {
-            for (value, potential) in field.as_mut_slice().iter_mut().zip(potential.as_slice()) {
-                *value = potential.re;
-            }
-            Some(projector.project(field.as_slice())?)
-        } else {
-            None
-        };
-        for (i, &(p, q)) in indices.iter().enumerate() {
-            let integral = projected.map_or_else(
-                || {
-                    (0..g)
-                        .map(|k| {
-                            samples[p * g + k].widen()
-                                * samples[q * g + k].widen()
-                                * potential.as_slice()[k].re
-                        })
-                        .sum::<f64>()
-                },
-                |matrix| matrix[p + q * m],
-            ) * grid.index.dv();
+        for i in 0..n {
             let previous = factors
                 .row(i)
                 .iter()
                 .zip(factors.row(pivot))
                 .map(|(a, b)| a * b)
                 .sum::<f64>();
-            let value = (integral - previous) / maximum.sqrt();
+            let value = (raw.integral.as_slice()[i] - previous) / maximum.sqrt();
             column.as_mut_slice()[i] = value;
             if fixed_pivots.is_none() {
                 diagonal.as_mut_slice()[i] -= value * value;
             }
         }
+        drop(raw);
         match factors.push(column.as_slice()) {
-            Err(mandacaru_math::Error::Budget { .. })
-                if projector
-                    .as_mut()
-                    .is_some_and(|p| p.release_extra_workspaces()) =>
-            {
+            Err(mandacaru_math::Error::Budget { .. }) if release(&mut lanes, &mut cache) => {
                 factors.push(column.as_slice())?
             }
             pushed => pushed?,
@@ -214,11 +431,9 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
         .is_none()
         .then(|| diagonal.as_slice().iter().copied().fold(0f64, f64::max));
     let rank = factors.count();
-    // Projection scratch is no longer needed while the factors are packed pair-major.
-    drop(projector);
-    drop(field);
-    drop(rho);
-    drop(potential);
+    // The lanes' workspaces are no longer needed while the factors are packed pair-major.
+    drop(lanes);
+    drop(cache);
     let factors = if rank == 0 {
         ctx.allocate::<f64>(0)?
     } else {
@@ -417,5 +632,99 @@ impl<'a> ExactBlocks<'a> {
                 Ok((count, block.as_slice()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandacaru_math::SpatialGrid;
+
+    const M: usize = 50;
+    const POINTS: usize = 16;
+
+    /// `M` functions of white noise on a cube of `POINTS` points a side: every pair product is its
+    /// own direction, so the pair matrix has full rank and the factors fill their rows.
+    fn noise() -> Vec<f64> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..M * POINTS.pow(3))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect()
+    }
+
+    fn grid() -> SpatialGrid {
+        SpatialGrid::new(
+            [POINTS; 3],
+            [0.; 3],
+            [0.4, 0., 0., 0., 0.4, 0., 0., 0., 0.4],
+            false,
+        )
+        .unwrap()
+    }
+
+    /// The factors, the pivots and the context's reservation peak of the pivoted Cholesky of the
+    /// noise on a context of `threads` workers and `limit` bytes, free or replaying `fixed`.
+    fn factor(
+        threads: usize,
+        limit: usize,
+        fixed: Option<&[usize]>,
+    ) -> (Vec<f64>, Vec<usize>, usize, usize) {
+        let ctx = Context::new(Some(threads), limit).unwrap();
+        let (grid, samples) = (grid(), noise());
+        let mut solver = Poisson::isolated(&ctx, &grid).unwrap();
+        assert!(product(&solver.padded).unwrap() >= LANE_POINTS);
+        let before = ctx.free_budget_bytes();
+        let lane = lane_bytes(&solver, M, POINTS.pow(3), fixed.is_some());
+        let Eri::Cholesky {
+            rank,
+            factors,
+            pivots,
+            ..
+        } = cholesky_from_grid(&ctx, &grid, &samples, M, 1e-8, &mut solver, fixed).unwrap()
+        else {
+            panic!("a Cholesky factorization");
+        };
+        let rank_pivots = pivots.as_slice()[..rank].to_vec();
+        let values = factors.as_slice().to_vec();
+        // The lanes the free memory held when the factorization chose them.
+        let lanes = (before.saturating_sub(40 * packed_len(M).unwrap()) / 2 / lane).max(1);
+        (values, rank_pivots, ctx.memory_peak(), lanes)
+    }
+
+    #[test]
+    fn lanes_that_the_factors_need_the_memory_of_are_given_back_and_the_factors_do_not_change() {
+        let (free, pivots, ..) = factor(1, 1 << 30, None);
+        assert_eq!(pivots.len(), packed_len(M).unwrap());
+        let (one_lane, one_pivots, p_one, _) = factor(1, 1 << 30, Some(&pivots));
+        let (two_lanes, _, p_two, lanes) = factor(2, 1 << 30, Some(&pivots));
+        assert_eq!(one_lane, two_lanes, "the factors depend on the lane count");
+        assert_eq!(one_pivots, pivots);
+        assert!(
+            lanes >= 2 && p_two > p_one,
+            "two lanes held no more than one"
+        );
+        // A budget that holds the factors and one lane, with room for half of a second one: both
+        // lanes are built (the cut counts what is free before the factors grow), the factors
+        // outgrow what the lanes left, and the run finishes only by giving the second lane back
+        // and computing its column again on the first.
+        let limit = p_one + (p_two - p_one) / 2;
+        let (tight, tight_pivots, peak, lanes) = factor(2, limit, Some(&pivots));
+        assert!(
+            lanes >= 2,
+            "the budget cut the lanes to one before the factors grew"
+        );
+        assert!(peak <= limit && limit < p_two);
+        assert_eq!(tight_pivots, pivots);
+        assert_eq!(
+            tight.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            one_lane.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "a run that gave its lanes back differs from one that did not"
+        );
+        assert_eq!(free.len(), one_lane.len());
     }
 }

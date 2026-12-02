@@ -17,10 +17,11 @@ use super::{StrainFields, StrainSetup};
 use crate::{
     gradient::Term, invalid, setup::basis_gradient::ShortRange, setup::pulay::block_len,
     setup::pulay::block_samples, setup::pulay::kinetic_setup, setup::pulay::KineticSetup,
-    setup::pulay::Matrix, setup::shells::Sampling, setup::strain_grid::VOIGT,
-    setup::strain_pulay::bloch_values, setup::strain_pulay::dotc, setup::strain_pulay::hermitian,
-    setup::strain_pulay::tau_strain, setup::strain_samples::weighted_derivatives_along,
-    setup::strain_samples::StrainSamples, stress_terms::Direction, stress_terms::SpinMatrices,
+    setup::pulay::Matrix, setup::shells::Sampling, setup::sphere_table::SphereTable,
+    setup::strain_grid::VOIGT, setup::strain_pulay::bloch_values, setup::strain_pulay::dotc,
+    setup::strain_pulay::hermitian, setup::strain_pulay::tau_strain,
+    setup::strain_samples::weighted_derivatives_along, setup::strain_samples::StrainSamples,
+    stress_terms::Direction, stress_terms::SpinMatrices,
 };
 use mandacaru_math::{gemm::complex_product, product, Result, C64};
 use nalgebra::DMatrixView;
@@ -55,6 +56,23 @@ fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
 }
 
 impl StrainSetup<'_> {
+    /// The image-resolved short-range sphere tables of every atom, formed on first use.
+    pub(super) fn sphere_tables(&self) -> Result<&[SphereTable]> {
+        let sites = &self.inputs.sites;
+        let spheres: Vec<ShortRange> = sites
+            .atoms
+            .iter()
+            .zip(self.inputs.potentials)
+            .map(|(atom, potential)| ShortRange {
+                center: atom.center,
+                potential,
+                sigma: sites.sigma,
+            })
+            .collect();
+        self.projections
+            .short_range(self.ctx, self.inputs.shells, self.lattice(), &spheres)
+    }
+
     /// The scalar-frame `(potential channel, matrix)` pairs a term contracts for one spin channel.
     fn components<'f>(
         &self,
@@ -221,7 +239,7 @@ impl StrainSetup<'_> {
                     }
                 }
             }
-            let block = block_len(ctx, m, n, grid_items.len() + 6);
+            let block = block_len(m, n, grid_items.len() + 6);
             let mut start = 0;
             while start < n {
                 let range = start..(start + block).min(n);
@@ -317,24 +335,11 @@ impl StrainSetup<'_> {
             .filter(|&i| matches!(items[i].form, Form::ShortRange))
             .collect();
         if !sphere_items.is_empty() {
-            let sites = &self.inputs.sites;
-            let spheres: Vec<ShortRange> = sites
-                .atoms
-                .iter()
-                .zip(self.inputs.potentials)
-                .map(|(atom, potential)| ShortRange {
-                    center: atom.center,
-                    potential,
-                    sigma: sites.sigma,
-                })
-                .collect();
             let held: Vec<Matrix> = sphere_items
                 .iter()
                 .map(|&i| items[i].matrix.clone())
                 .collect();
-            let tables = self
-                .projections
-                .short_range(ctx, shells, self.lattice(), &spheres)?;
+            let tables = self.sphere_tables()?;
             let mut values = vec![vec![0.; directions.len()]; held.len()];
             for table in tables {
                 for (to, from) in values

@@ -64,7 +64,7 @@ struct Memory {
 #[derive(Clone, Debug)]
 pub struct Context {
     layout: Layout,
-    /// The `auto` layout (P7): the processors, `kpts = bands = 1` in `layout`, spread over the
+    /// The `auto` layout: the processors, `kpts = bands = 1` in `layout`, spread over the
     /// k-point tasks of each region (see [`Context::with_auto_layout`]).
     auto: bool,
     memory: Arc<Memory>,
@@ -103,7 +103,11 @@ struct PoolExecutor {
     pool: Arc<std::sync::OnceLock<Option<rayon::ThreadPool>>>,
     stats: Arc<WorkerStats>,
 }
-impl Executor for PoolExecutor {
+// SAFETY: `run` returns only after every task has ended. Either it runs the tasks one after
+// another on the calling thread, or `pool.install` blocks the caller until the parallel
+// iterator has finished every task, and a panic of a task resumes on the caller only after the
+// others have ended (rayon joins all the pieces of an iterator before it unwinds).
+unsafe impl Executor for PoolExecutor {
     fn run(&self, count: usize, task: &(dyn Fn(usize) + Sync)) {
         use rayon::prelude::*;
         let Some(pool) = self.pool.get_or_init(|| build_pool(self.workers)).as_ref() else {
@@ -319,7 +323,7 @@ impl Context {
         self.auto = false;
         Ok(self)
     }
-    /// This context with the `auto` layout (P7), for a calculation that names no layout: every
+    /// This context with the `auto` layout, for a calculation that names no layout: every
     /// k-point region runs on as many lanes as it has tasks, up to the processor count, each lane
     /// with an equal share of the processors, and with fewer lanes when the free budget holds
     /// fewer (never a refusal: the same calculation on one lane runs). Results do not depend on
@@ -465,18 +469,13 @@ impl Context {
         };
         if let Some(scope) = scope_of(id) {
             let executor = executor(scope.width).filter(|_| !scope.lane);
-            return mandacaru_kernels::runtime::with_policy(
-                scope.width,
-                self.workers.clone(),
-                executor,
-                f,
-            );
+            return mandacaru_kernels::runtime::with_policy(scope.width, executor, f);
         }
         let _execution = self.execution.lock().unwrap_or_else(|e| e.into_inner());
         let width = self.layout.workers();
         let _active = enter_scope(id, width, false);
         let _driving = crate::stages::DriverMark::enter(id);
-        mandacaru_kernels::runtime::with_policy(width, self.workers.clone(), executor(width), f)
+        mandacaru_kernels::runtime::with_policy(width, executor(width), f)
     }
     /// The lanes a region of `level` over `count` independent pieces runs on: the level's size in
     /// the layout (for [`Level::Threads`], the calling thread's width), at most `count`, and one
@@ -512,22 +511,26 @@ impl Context {
             level.name()
         )))
     }
+    /// The bytes a region may still take: the smaller of the context's budget and the memory
+    /// the machine has installed, less what the context holds now. The one cap every region that
+    /// sizes itself by the free memory reads (the lanes of an `auto` layout, the windows of a
+    /// table), so that the context's budget and the machine's are never counted twice.
+    pub fn free_budget_bytes(&self) -> usize {
+        let installed = mandacaru_kernels::heap::installed_memory_bytes()
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(usize::MAX);
+        self.memory
+            .limit
+            .min(installed)
+            .saturating_sub(self.memory_used())
+    }
     /// The lanes a region of `level` runs on when `per_lane` bytes each must fit in the free
     /// budget: `lanes` itself, refused as [`Context::check_lanes`] refuses it, except for the
     /// k-point level of the `auto` layout, which takes the largest count that fits (at least one)
     /// in the smaller of the context's budget and the machine's installed memory.
     pub fn fit_lanes(&self, level: Level, lanes: usize, per_lane: usize) -> Result<usize> {
         if self.auto && level == Level::Kpts {
-            // The auto budget: the context's, and never more than the machine has installed.
-            let installed = mandacaru_kernels::heap::installed_memory_bytes()
-                .and_then(|b| usize::try_from(b).ok())
-                .unwrap_or(usize::MAX);
-            let available = self
-                .memory
-                .limit
-                .min(installed)
-                .saturating_sub(self.memory_used());
-            return Ok(lanes.min(available / per_lane.max(1)).max(1));
+            return Ok(lanes.min(self.free_budget_bytes() / per_lane.max(1)).max(1));
         }
         self.check_lanes(level, lanes, per_lane)?;
         Ok(lanes)
@@ -582,7 +585,7 @@ impl Context {
     }
     /// `task(i)` for every `i` in `0..count`, independent serial computations, the results in
     /// index order: on the layout's k-point lanes when it has more than one, else one lane per
-    /// worker of the calling thread's width (the post-processing of a converged crystal, P6). A
+    /// worker of the calling thread's width (the post-processing of a converged crystal). A
     /// result depends neither on the lane count nor on the lane that ran it.
     pub fn map_independent<T: Send>(
         &self,

@@ -1240,9 +1240,52 @@ absent when its phase did not run:
   (inside the Fock build) or a crystal's SCF.
 - `PAW sphere pieces`: the radial pieces of the PAW spheres (the one-center terms), whichever
   call asks for them.
-- `per-k matrices`: a crystal's overlap, projection and Loewdin matrices at every k-point.
+- `setup basis tables`: a crystal's basis shells (the basis recipe of each species), projectors
+  and local potentials, from the datasets.
+- `setup symmetry and mesh`: the space-group detection and the reduction of the k mesh.
+- `setup operators`: the state-independent PAW operators of the projectors.
+- `spin-orbit matrices`: a spinor crystal's spin-orbit matrices at every k-point.
+- `projector projections`: the projections of the basis on the PAW projectors at every k-point.
+- `short-range matrices`: the short-range local-potential matrices of the PAW spheres at every
+  k-point (a quadrature over each sphere).
+- `per-k matrices`: a crystal's overlap, projection and Loewdin matrices at every k-point, less
+  the two rows above, which the same call forms first (whether for the SCF mesh or for the points
+  of a band structure, a dielectric function or a Wannier interpolation).
+- `setup electrostatics`: the Poisson kernel, the ion charge and the hats of the compensation
+  charges, less the two rows below.
+- `shape tables`: the radial transforms of the compensation shapes, formed once for each
+  distinct (radius, L) in a process and kept for the next crystal (a later calculation in the
+  same process does not show the row).
+- `setup couplings`: the dense reciprocal-lattice sums of the compensation couplings.
+- `setup fields`: the core, the starting density and magnetization and the constants.
+- `setup symmetry maps`: the operations' action on the compensation moments and on the grid.
+- `setup assembly`: the crystal's record from the setup's pieces.
+- `irrep blocking`: the irrep projectors of every k-point, before the SCF's iterations.
+- `SCF potential`: the local potential of the current density (the exchange-correlation fields
+  have their own row), once per iteration.
 - `k-point eigensolves`: the per-(spin, k-point) diagonalizations of a crystal's SCF
   iterations, the irrep blocks included.
+- `SCF occupations`: the Fermi level and the occupations of every iteration.
+- `SCF density matrices`: the density matrix of every (spin, k-point) of every iteration.
+- `SCF density`: the density and compensation moments of the density matrices.
+- `SCF energy`: the energy terms of an iteration.
+- `SCF mixer`: the packing of the mixed state, the residual and the mixer step.
+- `dielectric window`: the pass over the mesh that chooses the band window of a dielectric
+  function (the matrices and diagonalizations at each point, less their own rows).
+- `dielectric transitions`: the pass over the mesh that forms the pair densities of the
+  transitions (the matrices and diagonalizations at each point, less their own rows).
+- `crystal forces`: the force of a converged crystal, less the rows below (the setup it rebuilds
+  from its snapshot, the contraction of the Hellmann-Feynman and symmetrization terms).
+- `force state`: the crystal force's output-density state: the channel moments, the potentials
+  and the re-diagonalization at every k-point.
+- `projection tables`: the image-resolved projections of the basis on the PAW projectors,
+  formed once for every k-point and shared by a crystal's force and stress.
+- `short-range sphere tables`: the pair integrals of the short-range spheres (image resolved,
+  once for every k-point), shared by a crystal's force and stress.
+- `force k-point terms`: the matrix terms of the crystal force at every k-point (the kinetic,
+  overlap, local-potential and sphere cross matrices and the projection terms).
+- `force explicit terms`: the crystal force's terms that do not move a basis function (the
+  hats, the ions, the dense lattice sums, the partial core).
 - `dense gradients`: the derivative of a crystal's dense electrostatic couplings, in its forces.
 - `real-time propagator`: the matrix exponentials of a propagation.
 - `screened interaction q loop`: the loop over the mesh vectors of a screened interaction

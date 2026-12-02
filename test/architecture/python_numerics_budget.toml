@@ -39,7 +39,7 @@ zero_sloc = 3103
 "backends/__init__.py" = { sloc = 27 }
 "backends/hardware.py" = { sloc = 153 }
 "backends/measurement.py" = { bi = 6, cmp = 5, tern = 3, sloc = 133 }
-"backends/providers.py" = { dyn = 1, bi = 8, imp = 24, aloops = 2, arith = 3, arithmax = 2, cmp = 5, sloc = 737 }
+"backends/providers.py" = { dyn = 1, bi = 6, imp = 24, aloops = 2, arith = 3, arithmax = 2, cmp = 5, sloc = 735 }
 "backends/submission.py" = { imp = 1, sloc = 50 }
 "basis/__init__.py" = { sloc = 29, category = "hand-off" }
 "basis/atomic_solver.py" = { cmp = 1, tern = 1, nloops = 1, sloc = 85, category = "hand-off" }
@@ -59,7 +59,7 @@ zero_sloc = 3103
 "core/mapping.py" = { bi = 2, imp = 1, arith = 1, arithmax = 1, addsub = 3, cmp = 3, nloops = 2, sloc = 251 }
 "core/mpc.py" = { sloc = 187 }
 "core/serialization.py" = { bi = 2, addsub = 3, cmp = 2, tern = 2, sloc = 192 }
-"farm.py" = { dloops = 2, dcomp = 1, bi = 7, aloops = 1, arith = 10, arithmax = 4, addsub = 5, cmp = 10, tern = 1, nloops = 1, sloc = 302 }
+"farm.py" = { dcomp = 1, bi = 2, aloops = 1, arith = 4, arithmax = 2, addsub = 5, cmp = 3, tern = 1, nloops = 1, sloc = 269 }
 "hubbard.py" = { bi = 1, sloc = 104 }
 "integrals/__init__.py" = { sloc = 2, category = "hand-off" }
 "integrals/grid.py" = { sloc = 70, category = "result-view" }

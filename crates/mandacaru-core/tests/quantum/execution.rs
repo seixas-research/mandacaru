@@ -526,6 +526,27 @@ fn measurement_cost_counts_jobs_and_shots_as_the_providers_submit_them() {
 }
 
 #[test]
+fn a_run_of_jobs_is_charged_the_sum_of_what_each_job_costs() {
+    use mandacaru_quantum::measurement::{measurement_cost, run_cost};
+    // Three jobs: 5 bases given, no bases (so one per PUB, 2), and a job that names none and
+    // carries no PUB (at least one basis). Each is one job, priced as one job of its bases.
+    let jobs = [(9, Some(5)), (2, None), (0, Some(0))];
+    let (count, shots) = run_cost(&jobs, 1000, 3, 1, 0).unwrap();
+    assert_eq!(count, 3);
+    let one = |bases| measurement_cost(bases, None, false, 1000, 3, 1, 0).unwrap();
+    assert_eq!(shots, one(5).1 + one(2).1 + one(1).1);
+    assert_eq!(shots, (5 + 2 + 1) * 3 * 1000);
+    // Twirled instances share the shots: 32 x 64 per basis and noise factor.
+    assert_eq!(
+        run_cost(&[(4, Some(4))], 2000, 1, 32, 64).unwrap(),
+        (1, 4 * 32 * 64)
+    );
+    // No job is no cost; an overflowing sum is refused, not wrapped.
+    assert_eq!(run_cost(&[], 1000, 1, 1, 0).unwrap(), (0, 0));
+    assert!(run_cost(&[(1, Some(1)), (1, Some(1))], u64::MAX / 2 + 1, 1, 1, 0).is_err());
+}
+
+#[test]
 fn count_statistics_give_each_string_its_mean_and_standard_error() {
     use mandacaru_quantum::measurement::count_statistics;
     let ctx = context();

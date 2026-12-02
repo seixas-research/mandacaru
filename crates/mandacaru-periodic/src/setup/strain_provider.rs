@@ -247,6 +247,14 @@ impl Strain for StrainSetup<'_> {
     fn context(&self) -> Option<&Context> {
         Some(self.ctx)
     }
+    fn prepare(&self) -> Result<()> {
+        self.projection_table()?;
+        self.sphere_tables()?;
+        if self.layout.request.spinor {
+            self.spin_orbit_table()?;
+        }
+        Ok(())
+    }
     fn directions(&self) -> &Directions {
         &self.directions
     }
@@ -255,7 +263,7 @@ impl Strain for StrainSetup<'_> {
         // Bloch sums, one tangent and the contracted kets of every form (an overlap, a potential or
         // a kinetic form per spin channel).
         let forms = 2 * self.layout.spins.max(1) * terms.max(1) + 6;
-        let block = super::pulay::block_len(self.ctx, self.functions, self.mesh.len(), forms);
+        let block = super::pulay::block_len(self.functions, self.mesh.len(), forms);
         mandacaru_math::product(&[self.functions, self.mesh.len(), 16])?
             .checked_add(mandacaru_math::product(&[
                 self.functions,

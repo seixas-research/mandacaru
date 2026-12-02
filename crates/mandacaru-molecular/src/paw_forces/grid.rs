@@ -300,7 +300,7 @@ pub(super) fn contract_combined(
         mandacaru_kernels::runtime::run_tasks((0..workers).filter_map(|w| {
             let start = w * chunk;
             let end = (start + chunk).min(num_orbitals);
-            (start < end).then(|| move || worker_fn(start, end))
+            (start < end).then_some(move || worker_fn(start, end))
         }))
     });
     for output in &outputs {
@@ -422,7 +422,7 @@ pub(crate) fn contract(
         mandacaru_kernels::runtime::run_tasks((0..workers).filter_map(|w| {
             let start = w * chunk;
             let end = (start + chunk).min(num_orbitals);
-            (start < end).then(|| move || worker_fn(start, end))
+            (start < end).then_some(move || worker_fn(start, end))
         }))
     });
     for output in &outputs {

@@ -62,6 +62,14 @@ thread. The contract the raw kernels rely on: an executor returns from `run`
 only after every task has finished, a panic of a task included (the pool's
 `install` joins all tasks before it resumes the unwind), so a task may hold raw
 pointers into the caller's arrays, passed as addresses, for exactly the call.
+Because safe code depends on it for soundness, `Executor` is an `unsafe trait`
+whose `# Safety` section states that postcondition, and each implementor is an
+`unsafe impl` with a `SAFETY:` comment saying why it holds: `PoolExecutor`
+(`mandacaru-math/src/context.rs`; `pool.install` blocks the caller until the
+parallel iterator has finished every task, or the tasks run in order on the
+calling thread) and the `Threads` executor of the unit tests in `runtime.rs`
+(`std::thread::scope` joins every thread). A new implementor needs the same
+argument here.
 Results are returned through per-task slots (`Mutex<Option<T>>`), in task
 order; the kernels' tasks write disjoint output ranges or private partials.
 

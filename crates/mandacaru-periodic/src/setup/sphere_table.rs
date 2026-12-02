@@ -29,15 +29,73 @@ use super::{
 use crate::invalid;
 use mandacaru_math::{
     gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, kernels, kernels::ShellImages, product,
-    Buffer, Context, Result,
+    Buffer, Context, Error, Level, Result,
 };
 use mandacaru_paw::local_split::short_range_potential;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
-use std::sync::{Mutex, OnceLock};
+use std::{
+    ops::Range,
+    sync::{Mutex, OnceLock},
+};
 
-/// Bytes of the four `N x n` arrays (value and three derivatives) a chunk of points may hold.
-const CHUNK_BYTES: usize = 256 << 20;
+/// Chunks of the rule per lane in one window of the table's formation.
+const WINDOW_CHUNKS: usize = 8;
+
+/// The real and imaginary planes of `bra^+ ket` (`active x active`) for the derivative samples
+/// `slope` (`(function, point)` rows) of the `active` image functions on a chunk of `n` points,
+/// `ket` being the weighted values as two real `n x active` planes.
+fn axis_products(
+    ctx: &Context,
+    slope: &[Complex64],
+    ket: &[Buffer<f64>; 2],
+    active: &[usize],
+    n: usize,
+    bra: &mut [Buffer<f64>; 2],
+) -> Result<[Buffer<f64>; 2]> {
+    let live = active.len();
+    // The conjugate transpose of the derivative as two real `a x n` planes (`bra`, whole every time).
+    for (c, &i) in active.iter().enumerate() {
+        for (x, value) in slope[i * n..(i + 1) * n].iter().enumerate() {
+            bra[0].as_mut_slice()[c + x * live] = value.re;
+            bra[1].as_mut_slice()[c + x * live] = -value.im;
+        }
+    }
+    let mut planes = [
+        ctx.allocate::<f64>(product(&[live, live])?)?,
+        ctx.allocate::<f64>(product(&[live, live])?)?,
+    ];
+    for plane in planes.iter_mut() {
+        plane.as_mut_slice().fill(0.);
+    }
+    // (Ar + i Ai)(Br + i Bi) with A = bra^+ and B = ket.
+    for (plane, left, right, alpha) in [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
+    {
+        multiply(
+            MatrixRef {
+                values: bra[left].as_slice(),
+                rows: live,
+                columns: n,
+                leading: live,
+            },
+            MatrixRef {
+                values: ket[right].as_slice(),
+                rows: n,
+                columns: live,
+                leading: n,
+            },
+            MatrixMut {
+                values: planes[plane].as_mut_slice(),
+                rows: live,
+                columns: live,
+                leading: live,
+            },
+            alpha,
+            1.,
+        )?;
+    }
+    Ok(planes)
+}
 
 /// One atom's short-range sphere, image resolved.
 pub struct SphereTable {
@@ -115,8 +173,18 @@ impl SphereTable {
             ])
         };
         let mut sums = [planes()?, planes()?, planes()?];
-        let chunk = (CHUNK_BYTES / (4 * count * 16)).clamp(64, CHUNK_POINTS);
-        for range in rule.chunks(chunk) {
+        // The four `N x n` arrays (value and three derivatives) of a chunk take `BLOCK_BYTES`.
+        let chunk = (crate::BLOCK_BYTES / (4 * count * 16)).clamp(64, CHUNK_POINTS);
+        // The real and imaginary planes of the three axes' `bra^+ ket` of one chunk, on the
+        // chunk's `active` image functions.
+        struct Chunk {
+            active: Vec<usize>,
+            products: [[Buffer<f64>; 2]; 3],
+        }
+        // One chunk of the rule, formed whole and independently of every other: the sums over the
+        // chunks are added afterwards in chunk order, so the table does not depend on which worker
+        // formed which chunk.
+        let form = |range: Range<usize>| -> Result<Option<Chunk>> {
             let points = rule.points(range.clone());
             let n = range.len();
             let w = &weights[range];
@@ -168,7 +236,7 @@ impl SphereTable {
                 .collect();
             let live = active.len();
             if live == 0 {
-                continue;
+                return Ok(None);
             }
             // The weighted ket `w phi` as two real `n x a` planes (column `c` is image function
             // `active[c]`).
@@ -182,59 +250,48 @@ impl SphereTable {
                     ket[1].as_mut_slice()[c * n + x] = value.im * w[x];
                 }
             }
-            // The conjugate transpose of each derivative as two real `a x n` planes.
             let mut bra = [
                 ctx.allocate::<f64>(product(&[live, n])?)?,
                 ctx.allocate::<f64>(product(&[live, n])?)?,
             ];
-            let mut product_planes = [
-                ctx.allocate::<f64>(product(&[live, live])?)?,
-                ctx.allocate::<f64>(product(&[live, live])?)?,
+            let products = [
+                axis_products(ctx, phi[1].as_slice(), &ket, &active, n, &mut bra)?,
+                axis_products(ctx, phi[2].as_slice(), &ket, &active, n, &mut bra)?,
+                axis_products(ctx, phi[3].as_slice(), &ket, &active, n, &mut bra)?,
             ];
-            for axis in 0..3 {
-                for (c, &i) in active.iter().enumerate() {
-                    for (x, value) in phi[axis + 1].as_slice()[i * n..(i + 1) * n]
-                        .iter()
-                        .enumerate()
-                    {
-                        bra[0].as_mut_slice()[c + x * live] = value.re;
-                        bra[1].as_mut_slice()[c + x * live] = -value.im;
-                    }
-                }
-                for plane in product_planes.iter_mut() {
-                    plane.as_mut_slice().fill(0.);
-                }
-                // (Ar + i Ai)(Br + i Bi) with A = bra^+ and B = ket.
-                for (plane, left, right, alpha) in
-                    [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
-                {
-                    multiply(
-                        MatrixRef {
-                            values: bra[left].as_slice(),
-                            rows: live,
-                            columns: n,
-                            leading: live,
-                        },
-                        MatrixRef {
-                            values: ket[right].as_slice(),
-                            rows: n,
-                            columns: live,
-                            leading: n,
-                        },
-                        MatrixMut {
-                            values: product_planes[plane].as_mut_slice(),
-                            rows: live,
-                            columns: live,
-                            leading: live,
-                        },
-                        alpha,
-                        1.,
-                    )?;
-                }
-                for (plane, from) in sums[axis].iter_mut().zip(&product_planes) {
-                    for (cj, &j) in active.iter().enumerate() {
-                        for (ci, &i) in active.iter().enumerate() {
-                            plane.as_mut_slice()[i + j * count] += from.as_slice()[ci + cj * live];
+            Ok(Some(Chunk { active, products }))
+        };
+        let ranges: Vec<Range<usize>> = rule.chunks(chunk).collect();
+        // The chunks of a window are formed at once, one per worker of the context, as many as the
+        // free budget holds (a chunk holds the four sample arrays, the ket and its products).
+        let per_chunk = product(&[count, chunk, 96])?
+            .checked_add(product(&[48, count, count])?)
+            .ok_or(Error::Overflow)?;
+        // A quarter of what is free, in the context's budget and in the machine's memory: the
+        // arrays of the lanes and the products a window holds stay inside it.
+        let free = ctx.free_budget_bytes() / 4;
+        let fits = (free / per_chunk.max(1)).max(1);
+        let lanes = ctx.lanes(Level::Threads, ranges.len()).min(fits);
+        // A window holds several chunks per lane, handed out as the lanes finish one (the chunks
+        // differ widely in cost: a slab through the middle of the sphere holds the most image
+        // functions), and its products are added in chunk order before the next window starts.
+        let window = (WINDOW_CHUNKS * lanes).min(fits).max(lanes);
+        for tasks in ranges.chunks(window) {
+            let formed = ctx.map_tasks(
+                Level::Threads,
+                &mut vec![(); lanes.min(tasks.len())],
+                tasks.len(),
+                |_, w| form(tasks[w].clone()),
+            )?;
+            for Chunk { active, products } in formed.into_iter().flatten() {
+                let live = active.len();
+                for (axis, planes) in products.iter().enumerate() {
+                    for (plane, from) in sums[axis].iter_mut().zip(planes) {
+                        for (cj, &j) in active.iter().enumerate() {
+                            for (ci, &i) in active.iter().enumerate() {
+                                plane.as_mut_slice()[i + j * count] +=
+                                    from.as_slice()[ci + cj * live];
+                            }
                         }
                     }
                 }
@@ -368,6 +425,7 @@ impl SphereCache {
         }
         let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
         if self.tables.get().is_none() {
+            let _stage = ctx.stage("short-range sphere tables");
             let tables = spheres
                 .iter()
                 .map(|sphere| SphereTable::new(ctx, shells, lattice, sphere))

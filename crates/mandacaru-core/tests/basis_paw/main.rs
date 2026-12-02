@@ -11,6 +11,7 @@ mod atom_solver;
 mod basis_confinement;
 mod basis_diffuse;
 mod basis_ladders;
+mod basis_orbital;
 mod basis_radial;
 mod basis_sampling;
 mod basis_table;

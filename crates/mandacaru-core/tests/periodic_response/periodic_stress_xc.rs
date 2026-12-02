@@ -18,6 +18,14 @@ const GATE: f64 = 1e-8;
 /// The cubic of the core table has third-derivative jumps: the strain of its placement needs the
 /// small step (`strain_grid.rs`).
 const STEP: f64 = 1e-5;
+/// The spectral gradient is linear in the strained wave vectors, so the gradient term has no table
+/// node, and the small `STEP` only buys roundoff on a term of a few 1e-5 Ha (a miss of 4e-7 of
+/// the peak at `STEP`, rising as `1/h`): a Richardson pair at this step does better. The upper
+/// bound is the strained grid's own lattice operations, which `symmetric_wavevectors` re-derives
+/// with a slack of 2e-2 on the orthogonality of each operation (`reciprocal.rs`, `isometry`): the
+/// Si cell loses operations between a strain of 6e-3 and 1e-2 (a miss of 9e-6 Ha at 1e-2), and the
+/// pair strains up to twice this step.
+const WAVE_STEP: f64 = 2e-3;
 
 fn run(case: &'static str, functional: &'static str) {
     let w = World::new(case, &[0], functional);
@@ -30,7 +38,7 @@ fn run(case: &'static str, functional: &'static str) {
             for t in 0..3 {
                 fd[t][a][b] = d[t];
             }
-            fd[1][a][b] = oracle::xc_wave_derivative(&w, a, b, STEP);
+            fd[1][a][b] = oracle::xc_wave_richardson(&w, a, b, WAVE_STEP);
         }
     }
     gate("X-1 jacobian", &got.jacobian, &fd[0], GATE);

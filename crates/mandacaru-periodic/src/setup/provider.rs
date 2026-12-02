@@ -42,6 +42,7 @@ use super::{
     },
     shapes::{Shapes, Sites},
     shells::Shells,
+    sphere_table::SphereTable,
     spheres::Projector,
 };
 use crate::{
@@ -471,25 +472,8 @@ impl<'a> SetupDerivatives<'a> {
         }
         lock().retain(|(owner, _, _)| *owner != thread);
         {
-            let spheres: Vec<ShortRange> = self
-                .inputs
-                .sites
-                .atoms
-                .iter()
-                .zip(self.inputs.potentials)
-                .map(|(atom, potential)| ShortRange {
-                    center: atom.center,
-                    potential,
-                    sigma: self.inputs.sites.sigma,
-                })
-                .collect();
-            let tables = self.projections.short_range(
-                self.ctx,
-                self.inputs.shells,
-                &self.inputs.sites.lattice,
-                &spheres,
-            )?;
-            let blocks: Vec<[Matrix; 3]> = tables
+            let blocks: Vec<[Matrix; 3]> = self
+                .sphere_tables()?
                 .iter()
                 .map(|table| table.gradient(kpoint, self.functions))
                 .collect();
@@ -497,6 +481,28 @@ impl<'a> SetupDerivatives<'a> {
             lock().push((thread, k, blocks.clone()));
             Ok(f(&blocks))
         }
+    }
+
+    /// The image-resolved short-range sphere tables of every atom, formed on first use.
+    fn sphere_tables(&self) -> Result<&[SphereTable]> {
+        let spheres: Vec<ShortRange> = self
+            .inputs
+            .sites
+            .atoms
+            .iter()
+            .zip(self.inputs.potentials)
+            .map(|(atom, potential)| ShortRange {
+                center: atom.center,
+                potential,
+                sigma: self.inputs.sites.sigma,
+            })
+            .collect();
+        self.projections.short_range(
+            self.ctx,
+            self.inputs.shells,
+            &self.inputs.sites.lattice,
+            &spheres,
+        )
     }
 
     /// The projections of the scalar projectors on the Bloch sums of every k-point.
@@ -630,6 +636,14 @@ impl Derivatives for SetupDerivatives<'_> {
     }
     fn context(&self) -> Option<&Context> {
         Some(self.ctx)
+    }
+    fn prepare(&self) -> Result<()> {
+        self.projection_table()?;
+        self.sphere_tables()?;
+        if self.layout.request.spinor {
+            self.spin_orbit_table()?;
+        }
+        Ok(())
     }
     fn blocks(&self) -> &[Matrix] {
         &self.operators.blocks

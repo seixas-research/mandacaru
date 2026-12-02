@@ -195,6 +195,63 @@ fn the_dual_projectors_give_another_projection_than_the_raw_ones() {
     assert!(relative(other.as_slice(), c.as_slice()) > 1e-3);
 }
 
+/// The projections of the Bloch sums on the projectors are one sum per entry over the chunks of
+/// each sphere's rule, in the order of the rule: formed on one lane or several, in a window of
+/// chunks or one at a time, they are the same bits, and the chunks are on the lanes (two workers at
+/// once). A context that has less free memory than the roomy run peaked at (it holds a
+/// reservation of the rest of its limit) has fewer lanes and a smaller window, peaks lower and
+/// still gives the same bits; one lane holds one chunk's blocks at a time.
+#[test]
+fn the_projections_are_bitwise_the_same_on_every_thread_count() {
+    const LIMIT: usize = 1 << 30;
+    // The projections on `threads` threads under `LIMIT`, with `reserved` bytes of it held before
+    // anything is built: the bits, the workers at once and the context's peak.
+    let run = |threads: usize, reserved: usize| {
+        let ctx = mandacaru_math::Context::new(Some(threads), LIMIT).unwrap();
+        let _held = ctx.reserve(reserved).unwrap();
+        let cell = Cell::read("si_sz");
+        let ds = dataset(&ctx, "lda-sr", "Si");
+        let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
+        let projectors = projector_list(&ctx, &ds, &cell.centers, true);
+        let kpoints = probe().kpoints;
+        let before = ctx.memory_used();
+        let c = projections(&ctx, &basis.shells, &cell.lattice, &kpoints, &projectors).unwrap();
+        let bits: Vec<(u64, u64)> = c
+            .as_slice()
+            .iter()
+            .map(|z| (z.re.to_bits(), z.im.to_bits()))
+            .collect();
+        drop(c);
+        assert_eq!(
+            ctx.memory_used(),
+            before,
+            "the projections leak their budget"
+        );
+        (bits, ctx.workers_peak(), ctx.memory_peak() - reserved)
+    };
+    let (reference, peak, one_lane) = run(1, 0);
+    assert_eq!(peak, 0, "the reference ran a parallel region");
+    let mut roomy = 0;
+    for threads in [2, 4] {
+        let (bits, peak, bytes) = run(threads, 0);
+        assert!(peak > 1, "{threads} threads: no two workers at once");
+        assert!(
+            bits == reference,
+            "{threads} threads: the projections differ"
+        );
+        roomy = bytes;
+    }
+    // Half way between what one lane peaks at and what four lanes in a roomy window peak at.
+    assert!(roomy > one_lane, "four lanes hold more than one");
+    let (bits, _, bytes) = run(4, LIMIT - (one_lane + roomy) / 2);
+    println!("projections peak at {one_lane} bytes on one lane, {roomy} on four, {bytes} squeezed");
+    assert!(bytes < roomy, "less free memory held no fewer chunks");
+    assert!(
+        bits == reference,
+        "less free memory changed the projections"
+    );
+}
+
 #[test]
 fn bad_projections_raise_and_a_small_budget_is_released() {
     let ctx = context();

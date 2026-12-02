@@ -10,7 +10,7 @@
 //! array is reserved from the `Context` before it is allocated.
 use super::invalid;
 use mandacaru_kernels::two_center::spherical_bessel;
-use mandacaru_math::{Buffer, Context, Error, Result};
+use mandacaru_math::{Buffer, Context, Result};
 use std::f64::consts::PI;
 
 /// The default filter cutoff as a fraction of the grid's Nyquist wave vector: 1 leaves nothing aliased,

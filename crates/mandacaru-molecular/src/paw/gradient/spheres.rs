@@ -2,11 +2,14 @@
 //! over the grid with a field centered on an atom: the short-range local
 //! potential, the long-range ionic potential and the partial core density.
 use super::{
-    super::{distance, local_sphere, long_range, sphere_pieces, Setup, SphereNodes, LOCAL},
+    super::{
+        distance, local_sphere, long_range, sphere_pieces, PieceBytes, Setup, SphereNodes, LOCAL,
+    },
     radial::{core_slope, long_range_slope},
     Occupied,
 };
 use crate::MolecularIntegrals;
+use mandacaru_basis::RadialMemo;
 use mandacaru_math::Result;
 use nalgebra::{DMatrix, DMatrixView};
 
@@ -37,6 +40,7 @@ pub(super) fn local_force(
         let mut phi = vec![0.; m];
         let mut half = vec![0.; m];
         let active_orbitals = active(integrals, positions[a], radius);
+        let mut memo = RadialMemo::default();
         // `g(r)` is radial: formed once per radius, not once per direction.
         let mut radial = (f64::NAN, 0.);
         nodes.visit(piece, |offset, r, weight| {
@@ -56,7 +60,7 @@ pub(super) fn local_force(
                     + (point[1] - orbital.center[1]).powi(2)
                     + (point[2] - orbital.center[2]).powi(2);
                 if r2 <= support2 {
-                    phi[i] = orbital.evaluate(point);
+                    phi[i] = orbital.evaluate_with(point, &mut memo);
                 }
             }
             half.fill(0.);
@@ -81,7 +85,7 @@ pub(super) fn local_force(
                 if r2 > support2 {
                     continue;
                 }
-                let gradient = orbital.gradient(point);
+                let gradient = orbital.gradient_with(point, &mut memo);
                 for axis in 0..3 {
                     let value = 2. * g * h * gradient[axis];
                     local_force[3 * a + axis] += value;
@@ -98,7 +102,11 @@ pub(super) fn local_force(
         &integrals.context,
         n_atoms,
         LOCAL,
-        0, // the pieces reserve nothing from the budget
+        PieceBytes {
+            // The pieces reserve nothing from the budget; a result is one force.
+            running: 0,
+            held: 8 * total.len(),
+        },
         |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
         compute_piece,
         |_, part| {
@@ -196,6 +204,7 @@ pub(super) fn local_pairs(
                     pair.gemm(1., &gradient, &phi.transpose(), 1.);
                 }
             };
+        let mut memo = RadialMemo::default();
         // `g(r)` is radial: formed once per radius, not once per direction.
         let mut radial = (f64::NAN, 0.);
         nodes.visit(piece, |offset, r, weight| {
@@ -215,8 +224,8 @@ pub(super) fn local_pairs(
                     + (point[2] - orbital.center[2]).powi(2);
                 let slot = held * na + t;
                 if r2 <= support2 {
-                    values[slot] = orbital.evaluate(point);
-                    let gradient = orbital.gradient(point);
+                    values[slot] = orbital.evaluate_with(point, &mut memo);
+                    let gradient = orbital.gradient_with(point, &mut memo);
                     for axis in 0..3 {
                         slopes[axis][slot] = 2. * g * gradient[axis];
                     }
@@ -251,7 +260,16 @@ pub(super) fn local_pairs(
         &integrals.context,
         n_atoms,
         LOCAL,
-        0, // the pieces reserve nothing from the budget
+        PieceBytes {
+            // The pieces reserve nothing from the budget; a result is three matrices of the
+            // functions that reach the sphere.
+            running: 0,
+            held: out
+                .iter()
+                .map(|around| 24 * around.orbitals.len().pow(2))
+                .max()
+                .unwrap_or(0),
+        },
         |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
         compute_piece,
         |a, part| {

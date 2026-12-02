@@ -7,6 +7,7 @@ mod autodiff;
 mod context_layout;
 mod context_threads;
 mod derived;
+mod farm_layout;
 mod fft;
 mod foundation;
 mod functionals;

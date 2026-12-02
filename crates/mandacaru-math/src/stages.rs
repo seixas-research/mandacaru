@@ -229,7 +229,9 @@ mod tests {
             ctx.pool().unwrap().install(|| drop(ctx.stage("pool")));
         });
         drop(ctx.stage("outside"));
-        ctx.pool().unwrap().install(|| drop(ctx.stage("pool outside")));
+        ctx.pool()
+            .unwrap()
+            .install(|| drop(ctx.stage("pool outside")));
         let names: Vec<_> = ctx.stage_seconds().iter().map(|s| s.0).collect();
         assert_eq!(names, ["driver", "outside"]);
     }

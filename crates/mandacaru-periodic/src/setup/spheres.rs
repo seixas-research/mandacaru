@@ -15,9 +15,9 @@
 //! reach the sphere contribute ([`Shells::reaching`]); the others are exactly zero on it.
 use super::images::{Images, Region};
 use super::ions::LocalPotential;
-use super::shells::{DenseRows, Radial, Sampling, Shells};
+use super::shells::{DenseRows, Radial, Sampling, Shell, Shells};
 use mandacaru_math::{
-    gemm::complex_product, kernels, kernels::ShellImages, product, Buffer, Context, Error,
+    gemm::complex_product, kernels, kernels::ShellImages, product, Buffer, Context, Error, Level,
     Reservation, Result,
 };
 use mandacaru_paw::{local_split::lattice_angular_rule, local_split::radial_rule_panels};
@@ -110,17 +110,17 @@ impl Sphere {
             let (i, a) = at(j);
             center[axis] + r[i] * directions[axis][a]
         };
+        // The 1-Bohr bin of every point, formed once: the sort reads it at every comparison.
+        let bins = ctx.reserve(product(&[n, 24])?)?;
+        let bin_of: Vec<[i64; 3]> = (0..n)
+            .map(|j| std::array::from_fn(|axis| coordinate(j, axis).floor() as i64))
+            .collect();
         let mut order: Vec<usize> = (0..n).collect();
         // Include the original index as a tie breaker to retain the stable
         // quadrature order without allocating a stable sort's scratch buffer.
-        order.sort_unstable_by_key(|&j| {
-            (
-                coordinate(j, 0).floor() as i64,
-                coordinate(j, 1).floor() as i64,
-                coordinate(j, 2).floor() as i64,
-                j,
-            )
-        });
+        order.sort_unstable_by_key(|&j| (bin_of[j], j));
+        drop(bin_of);
+        drop(bins);
         let points = [0, 1, 2].map(|axis| order.iter().map(|&j| coordinate(j, axis)).collect());
         let weights = order
             .iter()
@@ -257,7 +257,8 @@ pub(crate) fn evaluate(
 }
 
 /// Adds `sum_x conj(chi_mu k(x)) columns[p, x]` for the shells that reach `region`, into
-/// `out[(k * functions + mu) * P + p]`. `columns` is `(P, points)`, already weighted.
+/// `out[(k * functions + mu) * P + p]`. `columns` is `(P, points)`, already weighted: one chunk
+/// of a sphere's rule.
 pub fn add_projections(
     ctx: &Context,
     shells: &Shells,
@@ -268,26 +269,6 @@ pub fn add_projections(
     columns: &[Complex64],
     out: &mut [Complex64],
 ) -> Result<()> {
-    add_projection_slopes(
-        ctx, shells, lattice, kpoints, region, points, columns, None, out,
-    )
-}
-
-/// [`add_projections`] with the Bloch sums replaced by their Cartesian derivative along `axis`
-/// (`conj(d chi / d x_axis)`): the projection's derivative with respect to minus the center of
-/// the function, the projector and its quadrature sphere held fixed.
-pub fn add_projection_slopes(
-    ctx: &Context,
-    shells: &Shells,
-    lattice: &Matrix3<f64>,
-    kpoints: &[[f64; 3]],
-    region: &Region,
-    points: [&[f64]; 3],
-    columns: &[Complex64],
-    axis: Option<usize>,
-    out: &mut [Complex64],
-) -> Result<()> {
-    let derivative = axis.map_or(-1, |a| a.min(3) as i32);
     let n = points[0].len();
     let count = columns.len() / n.max(1);
     let functions = shells.functions();
@@ -296,35 +277,125 @@ pub fn add_projection_slopes(
             "projection columns or output do not match the points".into(),
         ));
     }
+    let pieces = projection_shells(ctx, shells, lattice, kpoints, region)?;
+    let blocks = projection_blocks(ctx, &pieces, points, columns, None)?;
+    add_projection_blocks(&pieces, kpoints.len(), functions, count, &blocks, out);
+    Ok(())
+}
+
+/// What the projection of a shell's Bloch sums on a sphere's columns needs of the shell, the same
+/// for every chunk of the sphere: its images that reach the sphere, their phases at the k-points
+/// (a projection conjugates the function: sign `-1`), the kernel's spline and the images
+/// alone for the kernel, which sums over the points image by image.
+struct ProjectionShell<'a> {
+    shell: &'a Shell,
+    images: Images,
+    phases: Buffer<Complex64>,
+    unit: Vec<Complex64>,
+    spline: kernels::Spline<'a>,
+}
+
+/// The shells of `shells` with an image that reaches `region`, ready to project.
+fn projection_shells<'a>(
+    ctx: &Context,
+    shells: &'a Shells,
+    lattice: &Matrix3<f64>,
+    kpoints: &[[f64; 3]],
+    region: &Region,
+) -> Result<Vec<ProjectionShell<'a>>> {
+    let mut pieces = Vec::new();
     for shell in shells.shells() {
         let images = Images::around(ctx, lattice, region, shell.center, shell.radial.support())?;
         if images.is_empty() {
             continue;
         }
         let spline = shell.radial.spline(shell.l)?;
-        // The kernel sums over the points image by image; the phases are applied here.
         let unit = vec![Complex64::new(1., 0.); images.len()];
-        let blocks = kernels::bloch_project(
-            ctx,
-            &ShellImages {
-                xyz: points,
-                center: shell.center,
-                images: images.vectors(),
-                phases: &unit,
-                support: shell.radial.support(),
-                spline: &spline,
-                ms: &shell.ms,
-                derivative,
-            },
-            columns,
-        )?;
         let phases = images.phases(ctx, kpoints, -1.)?;
-        let nm = shell.ms.len();
-        for k in 0..kpoints.len() {
-            for (i, &row) in shell.rows.iter().enumerate() {
+        pieces.push(ProjectionShell {
+            shell,
+            images,
+            phases,
+            unit,
+            spline,
+        });
+    }
+    Ok(pieces)
+}
+
+/// The bytes of the blocks [`projection_blocks`] returns for `count` columns.
+fn projection_bytes(pieces: &[ProjectionShell<'_>], count: usize) -> Result<usize> {
+    pieces.iter().try_fold(0usize, |bytes, piece| {
+        bytes
+            .checked_add(product(&[
+                piece.images.len(),
+                piece.shell.ms.len(),
+                count,
+                16,
+            ])?)
+            .ok_or(Error::Overflow)
+    })
+}
+
+/// `sum_x conj(chi_mu(x - R)) columns[p, x]` over the points of one chunk, image by image and
+/// without the k-point phases, for every shell of `pieces`: `(images, ms, count)` row-major.
+/// `columns` is `(count, points)`, already weighted; with `axis` the Bloch sums are replaced by
+/// their Cartesian derivative along it (`conj(d chi / d x_axis)`: the projection's derivative with
+/// respect to minus the center of the function, the projector and its quadrature sphere held
+/// fixed). Each call forms its blocks from zero and reads nothing of any other chunk.
+fn projection_blocks(
+    ctx: &Context,
+    pieces: &[ProjectionShell<'_>],
+    points: [&[f64]; 3],
+    columns: &[Complex64],
+    axis: Option<usize>,
+) -> Result<Vec<Buffer<Complex64>>> {
+    let derivative = axis.map_or(-1, |a| a.min(3) as i32);
+    let n = points[0].len();
+    if n == 0 || columns.len() % n != 0 {
+        return Err(Error::Invalid(
+            "projection columns do not match the points".into(),
+        ));
+    }
+    pieces
+        .iter()
+        .map(|piece| {
+            kernels::bloch_project(
+                ctx,
+                &ShellImages {
+                    xyz: points,
+                    center: piece.shell.center,
+                    images: piece.images.vectors(),
+                    phases: &piece.unit,
+                    support: piece.shell.radial.support(),
+                    spline: &piece.spline,
+                    ms: &piece.shell.ms,
+                    derivative,
+                },
+                columns,
+            )
+        })
+        .collect()
+}
+
+/// Adds the `blocks` of one chunk ([`projection_blocks`]) with the k-point phases into
+/// `out[(k * functions + mu) * count + p]`. The chunks of a sphere are added in the order of the
+/// sphere's rule, each entry receiving its image terms one after another.
+fn add_projection_blocks(
+    pieces: &[ProjectionShell<'_>],
+    kpoints: usize,
+    functions: usize,
+    count: usize,
+    blocks: &[Buffer<Complex64>],
+    out: &mut [Complex64],
+) {
+    for (piece, blocks) in pieces.iter().zip(blocks) {
+        let nm = piece.shell.ms.len();
+        for k in 0..kpoints {
+            for (i, &row) in piece.shell.rows.iter().enumerate() {
                 let target = &mut out[(k * functions + row) * count..][..count];
-                for r in 0..images.len() {
-                    let phase = phases.as_slice()[k * images.len() + r];
+                for r in 0..piece.images.len() {
+                    let phase = piece.phases.as_slice()[k * piece.images.len() + r];
                     let block = &blocks.as_slice()[(r * nm + i) * count..][..count];
                     for (to, from) in target.iter_mut().zip(block) {
                         *to += phase * from;
@@ -333,7 +404,6 @@ pub fn add_projection_slopes(
             }
         }
     }
-    Ok(())
 }
 
 /// `C[k, mu, p] = <chi_{mu k} | p_p>`, `(k, function, projector)` row-major.
@@ -499,51 +569,79 @@ fn weighted_projections(
         let near = reached.rows.len();
         let mut block =
             ctx.allocate::<Complex64>(product(&[kpoints.len(), near, members.len()])?)?;
-        let chunk_max = CHUNK_POINTS;
-        let mut columns = ctx.allocate::<Complex64>(product(&[members.len(), chunk_max])?)?;
-        for range in sphere.chunks(chunk_max) {
-            let points = sphere.points(range.clone());
-            let weights = sphere.weights(range.clone());
-            let chunk_len = weights.len();
-            let columns_slice = &mut columns.as_mut_slice()[..members.len() * chunk_len];
-            for (row, &p) in columns_slice.chunks_mut(chunk_len).zip(members) {
-                evaluate(ctx, &projectors[p], points, row)?;
-                for (value, w) in row.iter_mut().zip(weights) {
-                    *value *= *w;
-                }
-                let center = projectors[p].center;
-                match weight {
-                    Weight::Plain => {}
-                    Weight::Moment(a) => {
-                        for (value, x) in row.iter_mut().zip(points[a]) {
-                            *value *= x - center[a];
+        let pieces = projection_shells(ctx, &reached.shells, lattice, kpoints, &region)?;
+        // One chunk of the rule is formed whole and independently of every other (its weighted
+        // columns, then its image blocks from zero); the blocks are added to the sphere's in the
+        // order of the chunks, so the sum does not depend on which lane formed which chunk. The
+        // lanes and the window of chunks held at a time are cut by the free budget: they decide
+        // how many chunks are in flight, never how the sum is grouped.
+        let ranges: Vec<Range<usize>> = sphere.chunks(CHUNK_POINTS).collect();
+        let held = projection_bytes(&pieces, members.len())?;
+        let per_lane =
+            product(&[members.len(), CHUNK_POINTS, 16])?.saturating_add(held.saturating_mul(2));
+        let free = ctx.free_budget_bytes();
+        let lanes = ctx
+            .lanes(Level::Threads, ranges.len().max(1))
+            .min((free / 4 / per_lane.max(1)).max(1));
+        // One lane is the serial loop, with the memory it always had: one chunk's blocks at a time.
+        let window = if lanes == 1 {
+            1
+        } else {
+            (free / 8 / held.max(1)).clamp(lanes, ranges.len().max(lanes))
+        };
+        for batch in ranges.chunks(window) {
+            let formed = ctx.map_tasks(
+                Level::Threads,
+                &mut vec![(); lanes.min(batch.len())],
+                batch.len(),
+                |_, i| {
+                    let range = batch[i].clone();
+                    let points = sphere.points(range.clone());
+                    let weights = sphere.weights(range);
+                    let chunk_len = weights.len();
+                    let mut columns =
+                        ctx.allocate::<Complex64>(product(&[members.len(), chunk_len])?)?;
+                    for (row, &p) in columns.as_mut_slice().chunks_mut(chunk_len).zip(members) {
+                        evaluate(ctx, &projectors[p], points, row)?;
+                        for (value, w) in row.iter_mut().zip(weights) {
+                            *value *= *w;
+                        }
+                        let center = projectors[p].center;
+                        match weight {
+                            Weight::Plain => {}
+                            Weight::Moment(a) => {
+                                for (value, x) in row.iter_mut().zip(points[a]) {
+                                    *value *= x - center[a];
+                                }
+                            }
+                            Weight::SecondMoment(a, b) => {
+                                for (i, value) in row.iter_mut().enumerate() {
+                                    *value *=
+                                        (points[a][i] - center[a]) * (points[b][i] - center[b]);
+                                }
+                            }
+                            Weight::Phase(field) => {
+                                for (i, value) in row.iter_mut().enumerate() {
+                                    let phase: f64 =
+                                        (0..3).map(|a| field[a] * (points[a][i] - center[a])).sum();
+                                    *value *= Complex64::from_polar(1., -phase);
+                                }
+                            }
                         }
                     }
-                    Weight::SecondMoment(a, b) => {
-                        for (i, value) in row.iter_mut().enumerate() {
-                            *value *= (points[a][i] - center[a]) * (points[b][i] - center[b]);
-                        }
-                    }
-                    Weight::Phase(field) => {
-                        for (i, value) in row.iter_mut().enumerate() {
-                            let phase: f64 =
-                                (0..3).map(|a| field[a] * (points[a][i] - center[a])).sum();
-                            *value *= Complex64::from_polar(1., -phase);
-                        }
-                    }
-                }
-            }
-            add_projection_slopes(
-                ctx,
-                &reached.shells,
-                lattice,
-                kpoints,
-                &region,
-                points,
-                columns_slice,
-                axis,
-                block.as_mut_slice(),
+                    projection_blocks(ctx, &pieces, points, columns.as_slice(), axis)
+                },
             )?;
+            for blocks in &formed {
+                add_projection_blocks(
+                    &pieces,
+                    kpoints.len(),
+                    near,
+                    members.len(),
+                    blocks,
+                    block.as_mut_slice(),
+                );
+            }
         }
         for k in 0..kpoints.len() {
             for (a, &mu) in reached.rows.iter().enumerate() {
@@ -667,7 +765,7 @@ pub fn weighted_cross(
             })
             .collect()
     };
-    // The chunks run on the context's lanes, a batch at a time, and their blocks are added in
+    // The chunks run on the context's lanes, a window at a time, and their blocks are added in
     // chunk order: the chunk size is a function of the sizes alone, so the sum does not depend on
     // the thread count. A chunk's own kernels then spawn no threads of their own (one batch of
     // threads per shell and chunk cost more than the sums on a small crystal). The lanes are
@@ -676,12 +774,23 @@ pub fn weighted_cross(
     // lane is the serial loop, with the memory it always had.
     let ranges: Vec<Range<usize>> = sphere.chunks(size).collect();
     let chunk_bytes = product(&[nk.max(1), functions.max(1), size, 16])?;
-    let room = ctx.memory_limit().saturating_sub(ctx.memory_used()) / 2;
+    let room = ctx.free_budget_bytes() / 2;
     let lanes = ctx
         .lanes(mandacaru_math::Level::Threads, ranges.len())
         .min((CHUNK_BYTES / chunk_bytes).max(1))
         .min((room / chunk_bytes).max(1));
-    for batch in ranges.chunks(lanes) {
+    // A window of up to eight chunks per lane is in flight at once (the lanes take the next chunk
+    // as they finish one, so no lane waits for the slowest of a batch of exactly `lanes`); the
+    // blocks the window holds are reserved, and the window is cut by an eighth of the free budget.
+    let held = product(&[nk.max(1), nb, nc, 16])?;
+    let per_lane = if lanes == 1 {
+        1
+    } else {
+        (ctx.free_budget_bytes() / 8 / held.max(1) / lanes).clamp(1, 8)
+    };
+    let window = lanes * per_lane;
+    let _window_blocks = ctx.reserve(product(&[window.min(ranges.len().max(1)), held])?)?;
+    for batch in ranges.chunks(window) {
         let blocks = ctx.map_tasks(
             mandacaru_math::Level::Threads,
             &mut vec![(); lanes.min(batch.len())],

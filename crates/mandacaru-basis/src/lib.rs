@@ -14,6 +14,7 @@ pub mod pao;
 pub mod radial;
 pub mod sampling;
 pub mod table;
+use mandacaru_math::spline::Cubic;
 use mandacaru_math::SpatialGrid;
 fn invalid(message: impl Into<String>) -> mandacaru_math::Error {
     mandacaru_math::Error::Invalid(message.into())
@@ -594,14 +595,46 @@ impl Basis {
     }
     /// Orbitals `first..first + out.len()` at one point.
     pub fn evaluate_at(&self, first: usize, point: [f64; 3], out: &mut [f64]) {
+        let mut memo = RadialMemo::default();
         for (value, orbital) in out.iter_mut().zip(&self.orbitals[first..]) {
-            *value = orbital.evaluate(point);
+            *value = orbital.evaluate_with(point, &mut memo);
         }
     }
 }
+/// The last spline sample an orbital took: the `2l + 1` functions of a shell share one table and
+/// one center, so at a point they ask for the same sample, and the value and the gradient of one
+/// orbital ask for it again. A caller that visits the orbitals of a point in turn passes one memo
+/// to all of them (`evaluate_with`, `gradient_with`) and the spline is evaluated once for the run.
+///
+/// The memo returns what [`Cubic::value_slope`] returns for the same table and the same bits of
+/// the radius, so nothing computed from it differs from the unshared evaluation; it holds a
+/// borrow of the table, so it cannot outlive it. A memo belongs to one task: a task makes its own
+/// and no two tasks share one.
+#[derive(Default)]
+pub struct RadialMemo<'a> {
+    last: Option<(&'a Cubic, u64, (f64, f64))>,
+}
+impl<'a> RadialMemo<'a> {
+    fn value_slope(&mut self, table: &'a Cubic, at: f64) -> (f64, f64) {
+        let key = at.to_bits();
+        if let Some((held, bits, sample)) = self.last {
+            if std::ptr::eq(held, table) && bits == key {
+                return sample;
+            }
+        }
+        let sample = table.value_slope(at);
+        self.last = Some((table, key, sample));
+        sample
+    }
+}
+
 impl Orbital {
     /// Cartesian solid harmonics avoid angular-coordinate singularities at poles.
     pub fn gradient(&self, point: [f64; 3]) -> [f64; 3] {
+        self.gradient_with(point, &mut RadialMemo::default())
+    }
+    /// [`Self::gradient`] taking the spline sample from `memo` when it holds it.
+    pub fn gradient_with<'a>(&'a self, point: [f64; 3], memo: &mut RadialMemo<'a>) -> [f64; 3] {
         use num_complex::Complex64 as C64;
         let [x, y, z] = std::array::from_fn(|i| point[i] - self.center[i]);
         let r2 = x * x + y * y + z * z;
@@ -654,32 +687,29 @@ impl Orbital {
         };
         let (radial, dr) = match &self.radial {
             Radial::Tabulated(table) => {
+                let table: &'a Cubic = table;
                 let knots = table.knots.as_slice();
                 if r > knots[knots.len() - 1] {
                     (0., 0.)
                 } else if r < knots[0] && knots[0] > 0. {
-                    let (y0, y0p) = table.value_slope(knots[0]);
+                    let (y0, y0p) = memo.value_slope(table, knots[0]);
                     mandacaru_math::spline::Cubic::small_r_factor(y0, y0p, self.l, knots[0], r)
                 } else {
-                    let (v, d) = table.value_slope(r);
+                    let (v, d) = memo.value_slope(table, r);
                     let safe = r.max(1e-15);
                     if self.l == 1 && r <= CENTER {
-                        (p_slope_at_center(table), 0.)
+                        (p_slope_at_center(table, memo), 0.)
                     } else {
-                        (
-                            v / safe.powi(self.l as i32),
-                            (d - self.l as f64 * v / safe) / safe.powi(self.l as i32),
-                        )
+                        let power = safe.powi(self.l as i32);
+                        (v / power, (d - self.l as f64 * v / safe) / power)
                     }
                 }
             }
             Radial::Numerical(table) => {
                 let safe = r.max(1e-15);
                 let (v, d) = table.value_slope(safe);
-                (
-                    v / safe.powi(self.l as i32),
-                    (d - self.l as f64 * v / safe) / safe.powi(self.l as i32),
-                )
+                let power = safe.powi(self.l as i32);
+                (v / power, (d - self.l as f64 * v / safe) / power)
             }
             Radial::Gaussian {
                 exponents,
@@ -793,23 +823,40 @@ impl Orbital {
         }
     }
     pub fn evaluate(&self, point: [f64; 3]) -> f64 {
+        self.evaluate_with(point, &mut RadialMemo::default())
+    }
+    /// [`Self::evaluate`] taking the spline sample from `memo` when it holds it.
+    pub fn evaluate_with<'a>(&'a self, point: [f64; 3], memo: &mut RadialMemo<'a>) -> f64 {
         let [x, y, z] = std::array::from_fn(|j| point[j] - self.center[j]);
         let r = (x * x + y * y + z * z).sqrt().max(1e-15);
         if !r.is_finite() || r > 1e100 {
             return 0.;
         }
-        self.radial_value(r)
+        self.radial_value_with(r, memo)
             * mandacaru_math::angular::normalized(self.l, self.m, [x / r, y / r, z / r])
     }
     /// The radial factor `R(r)` of `R(r) Y_lm`: the orbital is `radial_value(|r - c|)` times the
     /// real spherical harmonic `math::angular::normalized` of the direction.
     pub fn radial_value(&self, r: f64) -> f64 {
+        self.radial_value_with(r, &mut RadialMemo::default())
+    }
+    fn radial_value_with<'a>(&'a self, r: f64, memo: &mut RadialMemo<'a>) -> f64 {
         let r = r.max(1e-15);
         if !r.is_finite() || r > 1e100 {
             return 0.;
         }
         match &self.radial {
-            Radial::Tabulated(table) => tabulated(table, self.l, r).0,
+            Radial::Tabulated(table) => {
+                let table: &'a Cubic = table;
+                let knots = table.knots.as_slice();
+                if r > knots[knots.len() - 1] {
+                    0.
+                } else {
+                    table
+                        .value_slope_regular_with(r, self.l, |at| memo.value_slope(table, at))
+                        .0
+                }
+            }
             Radial::Numerical(table) => table.value_slope(r).0,
             Radial::Gaussian {
                 exponents,
@@ -848,17 +895,17 @@ const CENTER: f64 = 1e-12;
 /// `lim R(r) / r` of a p table at its center: the spline's slope on a first node at the
 /// center, or the $r (a + b r^2)$ regular continuation coefficient `(3 y_0 - r_0 y'_0) / (2 r_0)`
 /// below a first node off it.
-fn p_slope_at_center(table: &mandacaru_math::spline::Cubic) -> f64 {
+fn p_slope_at_center<'a>(table: &'a Cubic, memo: &mut RadialMemo<'a>) -> f64 {
     let knots = table.knots.as_slice();
     if knots[0] > 0. {
-        let (y0, y0p) = table.value_slope(knots[0]);
+        let (y0, y0p) = memo.value_slope(table, knots[0]);
         0.5 * (3. * y0 - knots[0] * y0p) / knots[0]
     } else {
-        table.value_slope(0.).1
+        memo.value_slope(table, 0.).1
     }
 }
 
-fn tabulated(table: &mandacaru_math::spline::Cubic, l: usize, r: f64) -> (f64, f64) {
+fn tabulated(table: &Cubic, l: usize, r: f64) -> (f64, f64) {
     let knots = table.knots.as_slice();
     if r > knots[knots.len() - 1] {
         return (0., 0.);

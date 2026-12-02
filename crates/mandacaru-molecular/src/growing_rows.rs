@@ -50,12 +50,8 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 impl<'a> GrowingRows<'a> {
     pub(super) fn new(ctx: &'a Context, rows: usize) -> Result<Self> {
-        let machine = mandacaru_kernels::heap::installed_memory_bytes()
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .unwrap_or(usize::MAX);
-        let held = ctx.memory_limit().min(machine);
         let limit = rows
-            .min(held / mandacaru_math::product(&[rows, 8])?.max(1))
+            .min(ctx.free_budget_bytes() / mandacaru_math::product(&[rows, 8])?.max(1))
             .max(1);
         Ok(Self {
             ctx,

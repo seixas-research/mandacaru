@@ -33,11 +33,39 @@ pub fn compute_not_a_knot_second_derivatives(
     second[n - 1] = (1. + last) * second[n - 2] - last * second[n - 3];
 }
 
+/// The interval `[x[i], x[i + 1])` of the strictly increasing knots `x` (at least two) that holds
+/// `at`, as its index `i`: the last interval from the last knot on, the first below the first
+/// knot, and the first for a NaN.
+///
+/// The knots of a table are an almost uniform grid, so the position of `at` on the uniform grid
+/// of the same ends is a guess that is right or one interval off; the guess is accepted only
+/// when the knots themselves say so (`x[i] <= at < x[i + 1]`, the first interval open below and
+/// the last open above), and then it is the one interval such a test can accept on increasing
+/// knots. Any other `at` (a NaN, a grid that is far from uniform) takes the binary search of
+/// the whole table. The interval is therefore the same as that of the search whatever the
+/// guess, and everything computed from it is bit for bit what it was.
+#[inline]
+pub fn interval(x: &[f64], at: f64) -> usize {
+    let last = x.len() - 2;
+    let span = x[last + 1] - x[0];
+    let mut i = (((at - x[0]) / span * (last + 1) as f64) as usize).min(last);
+    if i > 0 && at < x[i] {
+        i -= 1;
+    } else if i < last && x[i + 1] <= at {
+        i += 1;
+    }
+    if (i == 0 || x[i] <= at) && (i == last || at < x[i + 1]) {
+        i
+    } else {
+        x.partition_point(|v| *v <= at).saturating_sub(1).min(last)
+    }
+}
+
+/// The value and the slope at `at` of the not-a-knot cubic through `(x, y)` whose curvature at the
+/// knots is `s`; `x` increases strictly (see [`interval`]).
+#[inline]
 pub fn eval_cubic(x: &[f64], y: &[f64], s: &[f64], at: f64) -> (f64, f64) {
-    let i = x
-        .partition_point(|v| *v <= at)
-        .saturating_sub(1)
-        .min(x.len() - 2);
+    let i = interval(x, at);
     let h = x[i + 1] - x[i];
     let b = (at - x[i]) / h;
     let a = 1. - b;
@@ -88,6 +116,7 @@ impl Cubic {
     pub fn curvature(&self) -> &[f64] {
         self.second.as_slice()
     }
+    #[inline]
     pub fn value_slope(&self, at: f64) -> (f64, f64) {
         eval_cubic(
             self.knots.as_slice(),
@@ -134,16 +163,30 @@ impl Cubic {
     }
 
     /// Evaluate `(R(r), dR/dr)` with regular $r^l(a + b r^2)$ $C^1$ continuation below `knots[0]`.
+    #[inline]
     pub fn value_slope_regular(&self, r: f64, l: usize) -> (f64, f64) {
+        self.value_slope_regular_with(r, l, |at| self.value_slope(at))
+    }
+
+    /// [`Self::value_slope_regular`] with the spline sampled by `sample` (which must return
+    /// `self.value_slope(at)` for the `at` it is given): a caller that holds the sample of a point
+    /// already passes it back without evaluating the spline again.
+    #[inline]
+    pub fn value_slope_regular_with(
+        &self,
+        r: f64,
+        l: usize,
+        mut sample: impl FnMut(f64) -> (f64, f64),
+    ) -> (f64, f64) {
         let r0 = self.knots.as_slice()[0];
         if r < r0 {
             if r0 > 0. {
-                let (y0, y0p) = self.value_slope(r0);
+                let (y0, y0p) = sample(r0);
                 return Self::small_r_continue(y0, y0p, l, r0, r);
             }
             return (self.values.as_slice()[0], 0.);
         }
-        self.value_slope(r)
+        sample(r)
     }
 }
 
@@ -193,7 +236,112 @@ pub fn simpson(x: &[f64], y: &[f64]) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{simpson, simpson_weights};
+    use super::{eval_cubic, interval, simpson, simpson_weights};
+
+    /// The interval of the binary search over the whole table.
+    fn searched(x: &[f64], at: f64) -> usize {
+        x.partition_point(|v| *v <= at)
+            .saturating_sub(1)
+            .min(x.len() - 2)
+    }
+
+    /// The cubic as it was evaluated with the binary search.
+    fn searched_cubic(x: &[f64], y: &[f64], s: &[f64], at: f64) -> (f64, f64) {
+        let i = searched(x, at);
+        let h = x[i + 1] - x[i];
+        let b = (at - x[i]) / h;
+        let a = 1. - b;
+        (
+            a * y[i]
+                + b * y[i + 1]
+                + ((a * a * a - a) * s[i] + (b * b * b - b) * s[i + 1]) * h * h / 6.,
+            (y[i + 1] - y[i]) / h
+                + ((1. - 3. * a * a) * s[i] + (3. * b * b - 1.) * s[i + 1]) * h / 6.,
+        )
+    }
+
+    /// The points that decide an interval: every knot and the floats next to it, a point inside
+    /// each interval, and the points off the table.
+    fn probes(x: &[f64]) -> Vec<f64> {
+        let mut at = vec![
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+            0.,
+            -0.,
+            -1.,
+        ];
+        for (k, &knot) in x.iter().enumerate() {
+            at.push(knot);
+            at.push(f64::from_bits(knot.to_bits().wrapping_add(1)));
+            at.push(f64::from_bits(knot.to_bits().wrapping_sub(1)));
+            if k + 1 < x.len() {
+                at.push(0.5 * (knot + x[k + 1]));
+                at.push(knot + 0.999 * (x[k + 1] - knot));
+            }
+        }
+        at.push(x[x.len() - 1] + 1.);
+        at.push(x[0] - 1.);
+        at
+    }
+
+    fn tables() -> Vec<Vec<f64>> {
+        // A table stored to ten digits: its steps differ in the last stored digit, and its first
+        // knot is one step, not zero.
+        let rounded = |n: usize, step: f64| -> Vec<f64> {
+            (1..=n)
+                .map(|k| (k as f64 * step * 1e10).round() / 1e10)
+                .collect()
+        };
+        vec![
+            rounded(3000, 0.009_999_166_736),
+            rounded(1500, 0.019_996_667_22),
+            (0..200).map(|k| 0.01 * k as f64).collect(),
+            // far from uniform: logarithmic, and a few steps of very different size
+            (0..300).map(|k| 1e-4 * (0.05 * k as f64).exp()).collect(),
+            vec![0., 1e-6, 1., 1.0 + 1e-9, 2., 1e3],
+            vec![0., 1., 2., 3.],
+            vec![-2., -1., 0.5, 4.],
+            vec![0., 1., 3.],
+            vec![0.5, 2.],
+        ]
+    }
+
+    #[test]
+    fn the_interval_is_the_one_the_binary_search_finds_at_every_knot_and_beside_it() {
+        for x in tables() {
+            for at in probes(&x) {
+                assert_eq!(
+                    interval(&x, at),
+                    searched(&x, at),
+                    "{} knots, at {at:e}",
+                    x.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cubic_is_bit_for_bit_the_one_of_the_binary_search() {
+        for x in tables().into_iter().filter(|x| x.len() >= 4) {
+            let y: Vec<f64> = x.iter().map(|v| (1.3 * v).sin() + 0.1 * v).collect();
+            let mut s = vec![0.; x.len()];
+            let mut upper = vec![0.; x.len()];
+            super::compute_not_a_knot_second_derivatives(&x, &y, &mut s, &mut upper);
+            for at in probes(&x) {
+                let new = eval_cubic(&x, &y, &s, at);
+                let old = searched_cubic(&x, &y, &s, at);
+                assert_eq!(
+                    (new.0.to_bits(), new.1.to_bits()),
+                    (old.0.to_bits(), old.1.to_bits()),
+                    "{} knots, at {at:e}",
+                    x.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn simpson_weights_reproduce_basis_and_polynomial_integrals() {

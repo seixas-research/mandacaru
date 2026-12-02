@@ -185,6 +185,14 @@ pub trait Derivatives: Sync {
     fn context(&self) -> Option<&Context> {
         None
     }
+    /// Forms, on the calling thread, the tables every k-point reads and none of them depends on
+    /// (the projection and short-range sphere quadrature, read for every k-point at once). The
+    /// engine calls it before the k-point lanes start: a table first asked for inside a lane is
+    /// formed on that lane's thread while the other lanes wait for it, and its kernels cannot
+    /// use the context's workers. The default has nothing to form.
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
     /// The channel blocks `B_a` (`p x p`, position independent).
     fn blocks(&self) -> &[Matrix];
     /// `q` with `S = S_grid + C q C^+`.

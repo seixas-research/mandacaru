@@ -320,6 +320,38 @@ pub fn measurement_cost(
     Ok((jobs, total))
 }
 
+/// What a run of several jobs charges the run ledger: `(jobs, shots)`, the sum over `jobs`.
+///
+/// Each entry of `jobs` is one submitted job, `(pubs, bases)`: the Estimator PUBs it carries and
+/// the measurement bases their observables need, when known. A job measures `bases` bases, or
+/// one per PUB without them, and at least one, each priced as [`measurement_cost`] prices a job
+/// with `max_bases_per_job = None`. The sums are checked.
+pub fn run_cost(
+    jobs: &[(u64, Option<u64>)],
+    shots: u64,
+    noise_factors: u64,
+    randomizations: u64,
+    shots_per_randomization: u64,
+) -> Result<(u64, u64)> {
+    jobs.iter()
+        .try_fold((0u64, 0u64), |(count, total), &(pubs, bases)| {
+            let load = bases.filter(|&b| b > 0).unwrap_or(pubs).max(1);
+            let (one, cost) = measurement_cost(
+                load,
+                None,
+                false,
+                shots,
+                noise_factors,
+                randomizations,
+                shots_per_randomization,
+            )?;
+            Ok((
+                count.checked_add(one).ok_or(Error::Overflow)?,
+                total.checked_add(cost).ok_or(Error::Overflow)?,
+            ))
+        })
+}
+
 /// `(values, standard errors)` of Pauli strings read off bit-string counts: the values of
 /// [`expectations`], and for each the standard error `sqrt(max(1 - v^2, 0) / N)` of a +-1 outcome
 /// averaged over the `N` counted shots (zero for an identity string or no shots).

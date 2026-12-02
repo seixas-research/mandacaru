@@ -2,23 +2,25 @@
 //! Dataset decoding and basis recipes are outside this numerical boundary.
 pub mod gradient;
 pub(super) mod hubbard;
+mod pieces;
 mod response_terms;
 mod screened;
 use super::invalid;
 use crate::{integrals::MolecularCorrections, integrals::PawKohnSham, MolecularIntegrals};
-use mandacaru_basis::{Basis, Orbital, Radial};
+use mandacaru_basis::{Basis, Orbital, Radial, RadialMemo};
 use mandacaru_math::{
     linalg::real_eigen, product, projection::PointAccumulator, spline::Cubic, storage::Precision,
     storage::Sample, Context, Geometry, Result, SpatialGrid,
 };
 use mandacaru_paw::atom_terms;
 pub use mandacaru_paw::data::Arrays;
+use mandacaru_paw::screened_atom::ScreenedAtom;
 use mandacaru_paw::{data::count, data::table, data::Species};
-use mandacaru_paw::{local_split::radial_rule_panels, screened_atom::ScreenedAtom};
 use mandacaru_paw::{multipole::shape_at, multipole::shape_potential_at};
 use mandacaru_paw::{pair_leaves::Leaf, pair_leaves::PairCorrection};
 use mandacaru_paw::{pair_tables::angular_rule, pair_tables::harmonic};
 use nalgebra::DMatrix;
+use pieces::{sphere_pieces, PieceBytes, SphereNodes, SPHERE_PIECES};
 pub use response_terms::{XcSphere, XcSpheres};
 pub use screened::{Screened, SphereKernels, SpinTerms};
 use std::{collections::BTreeMap, f64::consts::PI, sync::Arc};
@@ -52,7 +54,7 @@ fn sphere(
 ) -> Result<()> {
     sphere_panels(radius, &[panel], radial, polar, azimuthal, visit)
 }
-/// [`sphere`] with one radial panel per gap of `panels` ([`radial_rule_panels`]).
+/// [`sphere`] with one radial panel per gap of `panels` (`radial_rule_panels`).
 fn sphere_panels(
     radius: f64,
     panels: &[f64],
@@ -64,87 +66,6 @@ fn sphere_panels(
     let nodes = SphereNodes::new(radius, panels, radial, polar, azimuthal)?;
     for piece in 0..SPHERE_PIECES {
         nodes.visit(piece, &mut visit)?;
-    }
-    Ok(())
-}
-/// The radial pieces a split sphere is summed in: a fixed count, so that a sum formed piece by
-/// piece and added in piece order does not depend on the thread count.
-pub(crate) const SPHERE_PIECES: usize = 16;
-/// The nodes of [`sphere_panels`], visited one radial piece at a time so that the pieces of one
-/// sphere can run on separate workers ([`sphere_pieces`]).
-struct SphereNodes {
-    radii: Vec<f64>,
-    weights: Vec<f64>,
-    angular: Vec<([f64; 3], f64)>,
-}
-impl SphereNodes {
-    fn new(
-        radius: f64,
-        panels: &[f64],
-        radial: usize,
-        polar: usize,
-        azimuthal: usize,
-    ) -> Result<Self> {
-        let angular = angular_rule(polar, azimuthal)?;
-        let (radii, weights) = radial_rule_panels(radius, panels, radial)?;
-        Ok(Self {
-            radii,
-            weights,
-            angular,
-        })
-    }
-    /// The radial nodes of piece `piece` of [`SPHERE_PIECES`] (contiguous, in the rule's order).
-    fn range(&self, piece: usize) -> std::ops::Range<usize> {
-        let n = self.radii.len();
-        piece * n / SPHERE_PIECES..(piece + 1) * n / SPHERE_PIECES
-    }
-    /// `visit(offset, r, weight)` over the points of piece `piece`, radius by radius.
-    fn visit(
-        &self,
-        piece: usize,
-        mut visit: impl FnMut([f64; 3], f64, f64) -> Result<()>,
-    ) -> Result<()> {
-        for node in self.range(piece) {
-            let (r, w) = (self.radii[node], self.weights[node]);
-            for (u, v) in &self.angular {
-                visit(u.map(|x| x * r), r, w * v)?;
-            }
-        }
-        Ok(())
-    }
-}
-/// `piece(a, nodes, p)` for every atom `a` of `atoms` and radial piece `p` of its sphere
-/// (`sphere(a)`: radius and panel edges), the pieces of one atom on the context's workers and
-/// their results added by `add` in piece order, atom after atom: the sum does not depend on the
-/// thread count, and at most [`SPHERE_PIECES`] partial results are held at once. A piece that
-/// reserves `piece_bytes` of the context's budget while it runs runs beside only as many others
-/// as half of what the budget has left holds (one, the serial route, always).
-fn sphere_pieces<T: Send>(
-    ctx: &Context,
-    atoms: usize,
-    [radial, polar, azimuthal]: [usize; 3],
-    piece_bytes: usize,
-    sphere: impl Fn(usize) -> (f64, Vec<f64>),
-    piece: impl Fn(usize, &SphereNodes, usize) -> Result<T> + Sync,
-    mut add: impl FnMut(usize, T) -> Result<()>,
-) -> Result<()> {
-    let _stage = ctx.stage("PAW sphere pieces");
-    let room = ctx.memory_limit().saturating_sub(ctx.memory_used()) / 2;
-    let lanes = ctx
-        .lanes(mandacaru_math::Level::Threads, SPHERE_PIECES)
-        .min((room / piece_bytes.max(1)).max(1));
-    for a in 0..atoms {
-        let (radius, edges) = sphere(a);
-        let nodes = SphereNodes::new(radius, &edges, radial, polar, azimuthal)?;
-        let parts = ctx.map_tasks(
-            mandacaru_math::Level::Threads,
-            &mut vec![(); lanes],
-            SPHERE_PIECES,
-            |_, p| piece(a, &nodes, p),
-        )?;
-        for part in parts {
-            add(a, part)?;
-        }
     }
     Ok(())
 }
@@ -266,6 +187,7 @@ fn project_spheres(
             }
         })
         .collect();
+    let mut memo = RadialMemo::default();
     projection_points(spheres, p, |offset, target| {
         if target.iter().all(|&t| t == 0.) {
             return Ok(());
@@ -278,7 +200,7 @@ fn project_spheres(
                 + (point[1] - orbital.center[1]).powi(2)
                 + (point[2] - orbital.center[2]).powi(2);
             if r2 <= support2 {
-                phi[i] = orbital.evaluate(point);
+                phi[i] = orbital.evaluate_with(point, &mut memo);
             }
         }
         accumulator.push(&phi, target)
@@ -322,6 +244,7 @@ fn project_sphere_gradients(
             ))
         })
         .collect();
+    let mut memo = RadialMemo::default();
     projection_points(spheres, columns, |offset, target| {
         let point: [f64; 3] = std::array::from_fn(|i| center[i] + offset[i]);
         for &(i, support2) in &active {
@@ -332,7 +255,7 @@ fn project_sphere_gradients(
             if r2 > support2 {
                 continue;
             }
-            let gradient = orbital.gradient(point);
+            let gradient = orbital.gradient_with(point, &mut memo);
             for (b, &t) in target.iter().enumerate() {
                 if t != 0. {
                     for axis in 0..3 {
@@ -1026,54 +949,59 @@ impl Setup {
                 })
                 .collect()
         };
-        let local_piece =
-            |a: usize, nodes: &SphereNodes, piece: usize| -> Result<mandacaru_math::Buffer<f64>> {
-                let sp = &species[atoms[a]];
-                let pos = geometry.positions()[a];
-                let active_orbitals = active_of(a, local_sphere(sp, sigma).0);
-                let mut phi = vec![0.; m];
-                let mut weighted = vec![0.; m];
-                let mut local = PointAccumulator::new(ctx, m, m)?;
-                // `g(r)` is radial: formed once per radius, not once per direction.
-                let mut radial = (f64::NAN, 0.);
-                nodes.visit(piece, |offset, r, weight| {
-                    if r != radial.0 {
-                        radial = (r, sp.local(r) - long_range(sp.charge, sigma, r));
+        let local_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<f64>> {
+            let sp = &species[atoms[a]];
+            let pos = geometry.positions()[a];
+            let active_orbitals = active_of(a, local_sphere(sp, sigma).0);
+            let mut phi = vec![0.; m];
+            let mut weighted = vec![0.; m];
+            let mut local = PointAccumulator::new(ctx, m, m)?;
+            let mut memo = RadialMemo::default();
+            // `g(r)` is radial: formed once per radius, not once per direction.
+            let mut radial = (f64::NAN, 0.);
+            nodes.visit(piece, |offset, r, weight| {
+                if r != radial.0 {
+                    radial = (r, sp.local(r) - long_range(sp.charge, sigma, r));
+                }
+                let g_r = radial.1;
+                if g_r.abs() < 1e-15 {
+                    return Ok(());
+                }
+                let weight = weight * g_r;
+                let point = std::array::from_fn(|i| pos[i] + offset[i]);
+                phi.fill(0.);
+                for &(i, support2) in &active_orbitals {
+                    let orbital = &basis.orbitals[i];
+                    let r2 = (point[0] - orbital.center[0]).powi(2)
+                        + (point[1] - orbital.center[1]).powi(2)
+                        + (point[2] - orbital.center[2]).powi(2);
+                    if r2 <= support2 {
+                        phi[i] = orbital.evaluate_with(point, &mut memo);
                     }
-                    let g_r = radial.1;
-                    if g_r.abs() < 1e-15 {
-                        return Ok(());
-                    }
-                    let weight = weight * g_r;
-                    let point = std::array::from_fn(|i| pos[i] + offset[i]);
-                    phi.fill(0.);
-                    for &(i, support2) in &active_orbitals {
-                        let orbital = &basis.orbitals[i];
-                        let r2 = (point[0] - orbital.center[0]).powi(2)
-                            + (point[1] - orbital.center[1]).powi(2)
-                            + (point[2] - orbital.center[2]).powi(2);
-                        if r2 <= support2 {
-                            phi[i] = orbital.evaluate(point);
-                        }
-                    }
-                    for &(i, _) in &active_orbitals {
-                        weighted[i] = weight * phi[i];
-                    }
-                    local.push(&phi, &weighted)
-                })?;
-                local.finish()
-            };
+                }
+                for &(i, _) in &active_orbitals {
+                    weighted[i] = weight * phi[i];
+                }
+                local.push(&phi, &weighted)
+            })?;
+            // The window of [`sphere_pieces`] reserves the result: it carries none of its own.
+            Ok(local.finish()?.into_parts().0)
+        };
         let mut values = ctx.allocate::<f64>(m * m)?;
         sphere_pieces(
             ctx,
             atoms.len(),
             LOCAL,
-            // A piece's `PointAccumulator`: two tiles of 2048 points and the matrix.
-            product(&[m, 2 * 2048 + m, 8])?,
+            PieceBytes {
+                // A piece's `PointAccumulator`: two tiles of 2048 points and the matrix.
+                running: product(&[m, 2 * 2048 + m, 8])?,
+                // Its result is that matrix.
+                held: product(&[m, m, 8])?,
+            },
             |a| local_sphere(&species[atoms[a]], sigma),
             local_piece,
             |_, partial| {
-                for (tot, val) in values.as_mut_slice().iter_mut().zip(partial.as_slice()) {
+                for (tot, val) in values.as_mut_slice().iter_mut().zip(&partial) {
                     *tot += val;
                 }
                 Ok(())

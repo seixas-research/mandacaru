@@ -803,21 +803,17 @@ class QiskitProvider(CircuitProvider):
 
         return run_batches(self, batches, collect, handles)
 
-    def _job_shots(self, pubs, bases) -> int:
-        """The shots one job of ``pubs`` is charged to the run ledger."""
-        from .measurement import resilience_multipliers
-
-        factors, twirls, per_twirl = resilience_multipliers(self)
-        return self._context().measurement_cost(
-            max(int(bases or len(pubs)), 1), shots=max(int(self.shots), 0), noise_factors=factors,
-            randomizations=twirls, shots_per_randomization=per_twirl)[1]
-
     def _charge_batches(self, batches) -> None:
         """Charge every job of a run to :attr:`run_budget` before the first is submitted."""
+        from .measurement import resilience_multipliers
+
         if not self.is_local and self.shots <= 0:
             raise ValueError(f"{self!r}: a processor needs shots > 0")
-        shots = [self._job_shots(pubs, bases) for pubs, bases in batches]
-        self._charge(int(_native.round_total(shots, 0)), jobs=len(batches))
+        factors, twirls, per_twirl = resilience_multipliers(self)
+        jobs, shots = _native.run_cost(
+            [(len(pubs), bases) for pubs, bases in batches], self.shots, noise_factors=factors,
+            randomizations=twirls, shots_per_randomization=per_twirl)
+        self._charge(shots, jobs=jobs)
 
     def expectation_values(self, n_qubits: int, occupied, generators, thetas,
                            labels, max_bases_per_job: int | None = None):

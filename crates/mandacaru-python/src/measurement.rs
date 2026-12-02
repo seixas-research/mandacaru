@@ -48,6 +48,27 @@ pub fn budget_check(
     ))
 }
 
+/// `(jobs, shots)` a run of `jobs = [(pubs, bases or None), ...]` charges the run ledger
+/// (`measurement::run_cost`); a negative `shots` is no shots.
+#[pyfunction]
+#[pyo3(signature = (jobs, shots = 0, noise_factors = 1, randomizations = 1, shots_per_randomization = 0))]
+pub fn run_cost(
+    jobs: Vec<(u64, Option<u64>)>,
+    shots: i64,
+    noise_factors: u64,
+    randomizations: u64,
+    shots_per_randomization: u64,
+) -> PyResult<(u64, u64)> {
+    measurement::run_cost(
+        &jobs,
+        shots.max(0) as u64,
+        noise_factors,
+        randomizations,
+        shots_per_randomization,
+    )
+    .map_err(error)
+}
+
 /// The message of a refused `measurement_budget` ceiling (`measurement::budget_refusal`).
 #[pyfunction]
 pub fn budget_refusal(key: &str, count: u64, limit: u64) -> String {

@@ -582,6 +582,15 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
 /// Tiles per fixed group of [`RealProjector::project`]: the unit whose partial sums are added in
 /// order, independent of the worker count.
 pub const PROJECTION_GROUP_TILES: usize = 4;
+/// The bytes a [`RealProjector`] of one worker reserves: its matrix, and the worker's two tiles,
+/// partial matrix and packing.
+pub fn real_projector_bytes(orbitals: usize, points: usize) -> usize {
+    let tile = points.min(2048);
+    orbitals
+        .saturating_mul(orbitals)
+        .saturating_mul(16)
+        .saturating_add(orbitals.saturating_mul(tile).saturating_mul(32))
+}
 impl<'a, T: Sample> RealProjector<'a, T> {
     pub fn new(ctx: &Context, samples: &'a [T], orbitals: usize, points: usize) -> Result<Self> {
         if orbitals == 0 || points == 0 || samples.len() != product(&[orbitals, points])? {

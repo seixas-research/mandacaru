@@ -18,7 +18,15 @@ pub const MAX_THREADS: usize = 1024;
 
 /// The threads a calculation lends to its kernels, implemented by the calculation context that
 /// owns them (this crate is below it and knows no pool).
-pub trait Executor: Send + Sync {
+///
+/// # Safety
+///
+/// The raw kernels hand their tasks raw pointers into the caller's arrays and rely on the
+/// postcondition of [`Executor::run`]: it returns only after every task it started has ended
+/// (a panic of a task included, which resumes on the caller after the others have ended). An
+/// implementation that returns earlier, or leaves a task running behind a panic, leaves those
+/// tasks with dangling pointers. Every implementor states why it holds this (`SAFETY.md`).
+pub unsafe trait Executor: Send + Sync {
     /// Calls `task(i)` once for every `i` in `0..count`, on at most the executor's width of
     /// threads at a time, and returns only after every call has finished: a panic of a task
     /// resumes on the caller after the others have ended. The tasks borrow from the caller's
@@ -45,7 +53,6 @@ impl WorkerStats {
 #[derive(Clone)]
 struct Policy {
     threads: usize,
-    stats: Arc<WorkerStats>,
     /// The threads the kernels of this thread may run their regions on; none on a thread that
     /// already runs one task of a region.
     executor: Option<Arc<dyn Executor>>,
@@ -127,18 +134,11 @@ pub fn thread_count() -> usize {
 /// run on the calling thread), restored when `f` returns or unwinds.
 pub fn with_policy<T>(
     threads: usize,
-    stats: Arc<WorkerStats>,
     executor: Option<Arc<dyn Executor>>,
     f: impl FnOnce() -> T,
 ) -> T {
     assert!((1..=MAX_THREADS).contains(&threads));
-    let previous = POLICY.with(|p| {
-        p.replace(Some(Policy {
-            threads,
-            stats,
-            executor,
-        }))
-    });
+    let previous = POLICY.with(|p| p.replace(Some(Policy { threads, executor })));
     let _restore = Restore(previous);
     f()
 }
@@ -225,8 +225,8 @@ pub fn as_worker<T>(threads: usize, stats: Arc<WorkerStats>, f: impl FnOnce() ->
     let current = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
     stats.peak.fetch_max(current, Ordering::Relaxed);
     stats.total.fetch_add(1, Ordering::Relaxed);
-    let _active = Active(stats.clone());
-    with_policy(threads, stats, None, f)
+    let _active = Active(stats);
+    with_policy(threads, None, f)
 }
 
 #[cfg(test)]
@@ -239,7 +239,8 @@ mod tests {
         width: usize,
         stats: Arc<WorkerStats>,
     }
-    impl Executor for Threads {
+    // SAFETY: `std::thread::scope` joins every thread it started before it returns.
+    unsafe impl Executor for Threads {
         fn run(&self, count: usize, task: &(dyn Fn(usize) + Sync)) {
             let next = AtomicUsize::new(0);
             std::thread::scope(|scope| {
@@ -262,27 +263,24 @@ mod tests {
             width,
             stats: stats.clone(),
         });
-        let value = with_policy(width, stats.clone(), Some(executor), f);
+        let value = with_policy(width, Some(executor), f);
         (value, stats)
     }
 
     #[test]
     fn scoped_policy_survives_nested_calls_and_unwind() {
-        let stats = Arc::new(WorkerStats::default());
-        with_policy(2, stats.clone(), None, || {
+        with_policy(2, None, || {
             assert_eq!(thread_count(), 2);
-            let _ =
-                std::panic::catch_unwind(|| with_policy(1, stats.clone(), None, || panic!("test")));
+            let _ = std::panic::catch_unwind(|| with_policy(1, None, || panic!("test")));
             assert_eq!(thread_count(), 2);
         });
-        assert_eq!(stats.total(), 0);
     }
 
     #[test]
     fn without_an_executor_the_tasks_run_in_order_on_the_calling_thread() {
         let caller = std::thread::current().id();
         let seen = std::sync::Mutex::new(Vec::new());
-        let out = with_policy(4, Arc::default(), None, || {
+        let out = with_policy(4, None, || {
             assert_eq!(parallelism(), 1);
             run_tasks((0..6).map(|i| {
                 let seen = &seen;
@@ -374,7 +372,7 @@ mod tests {
         std::thread::scope(|s| {
             for n in [1, 3, 5] {
                 s.spawn(move || {
-                    with_policy(n, Arc::default(), None, || {
+                    with_policy(n, None, || {
                         for _ in 0..100 {
                             assert_eq!(thread_count(), n);
                         }

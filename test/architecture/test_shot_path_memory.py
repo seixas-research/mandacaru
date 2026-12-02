@@ -280,9 +280,10 @@ def test_a_fifty_qubit_shot_run_executes_its_real_circuits_on_the_mps_simulator(
     options = {} if max_bases_per_job is None else {"max_bases_per_job": max_bases_per_job}
     calc = mps_calculation(particles, backend_options=options)
     submitted = []
-    original = calc.provider._run_pubs
-    calc.provider._run_pubs = lambda pubs, bases=None: (
-        submitted.append(len(pubs)), original(pubs, bases=bases))[1]
+    original = calc.provider._run_batches
+    calc.provider._run_batches = lambda batches, collect, handles=None: (
+        submitted.extend(len(pubs) for pubs, _bases in batches),
+        original(batches, collect, handles))[1]
     result = calc.run()
     problem = calc.problem
     assert problem.register_free and problem.num_qubits == 50

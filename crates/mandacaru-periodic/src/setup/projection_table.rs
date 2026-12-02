@@ -361,6 +361,7 @@ impl SetupTables {
         }
         let _forming = forming.lock().unwrap_or_else(|e| e.into_inner());
         if slot.get().is_none() {
+            let _stage = ctx.stage("projection tables");
             let table = ProjectionTable::new(
                 ctx,
                 shells,

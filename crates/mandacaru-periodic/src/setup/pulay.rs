@@ -193,12 +193,13 @@ fn minus_cross(samples: &KSamples, weighted: &Matrix) -> Result<[Matrix; 3]> {
 }
 
 /// Points per block of a streamed pass over the mesh: `copies` arrays of `functions x block`
-/// complex values must fit in a quarter of the free budget (at most 256 MiB), never fewer than
-/// 512 points nor more than the mesh. A smaller budget gives smaller blocks, never an error.
-pub fn block_len(ctx: &Context, functions: usize, points: usize, copies: usize) -> usize {
-    let free = ctx.memory_limit().saturating_sub(ctx.memory_used());
-    let target = (free / 4).min(256 << 20);
-    (target / (copies.max(1) * functions.max(1) * 16))
+/// complex values of [`crate::BLOCK_BYTES`], never fewer than 512 points nor more than the mesh. The
+/// block is where a sum over the mesh is cut into partial sums, so it is a function of the
+/// problem alone: a context's budget (the memory limit and what is held at the moment) decides
+/// whether a block fits, and a block that does not fit raises `Budget` at its reservation, never
+/// another grouping of the sum.
+pub fn block_len(functions: usize, points: usize, copies: usize) -> usize {
+    (crate::BLOCK_BYTES / (copies.max(1) * functions.max(1) * 16))
         .max(512)
         .min(points.max(1))
 }
@@ -269,7 +270,7 @@ pub fn cross_streamed(
     k: [f64; 3],
     kets: &[Ket<'_>],
 ) -> Result<Vec<[Matrix; 3]>> {
-    let block = block_len(ctx, shells.functions(), mesh.len(), 6 + kets.len());
+    let block = block_len(shells.functions(), mesh.len(), 6 + kets.len());
     cross_streamed_blocks(ctx, shells, lattice, mesh, k, kets, block)
 }
 
@@ -378,7 +379,9 @@ pub fn kinetic_setup(
     }
     let moments = if moments {
         let outer = reciprocal::bloch_outer(ctx, grid, k)?;
-        let chunk = block_len(ctx, m, n, 6);
+        let chunk = block_len(m, n, 6);
+        // The weighted copy of one block of the bra, formed afresh for each of the seven products.
+        let _scaled = ctx.reserve(product(&[chunk, m, 16])?)?;
         let mut t = Matrix::zeros(m, m);
         let mut symbols = vec![Matrix::zeros(m, m); 6];
         let mut start = 0;

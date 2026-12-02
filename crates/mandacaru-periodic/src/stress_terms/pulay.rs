@@ -156,6 +156,7 @@ pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
         }
         Ok(())
     };
+    s.prepare()?;
     crate::gradient::kpoint_windows(s.context(), l.weights.len(), per_lane, produce, consume)?;
     let [overlap, kinetic, local, short_range, projection, kinetic_density, spin_orbit] =
         std::array::from_fn(|i| directions.assemble(&sums[i]));

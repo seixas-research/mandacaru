@@ -64,6 +64,7 @@ mod setup_fields;
 mod setup_gradients;
 mod setup_ions;
 mod setup_matrices;
+mod setup_memory_limit;
 mod setup_parse;
 mod setup_parse_moments;
 mod setup_provider;

@@ -148,7 +148,10 @@ pub(crate) fn forces<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Resul
     let atoms = d.layout().atoms;
     // The shared passes, computed once.
     let matrix = gradient::pulay::contract(d, frozen)?;
-    let explicit = gradient::hellmann_feynman::explicit(d, frozen)?;
+    let explicit = {
+        let _stage = d.context().map(|c| c.stage("force explicit terms"));
+        gradient::hellmann_feynman::explicit(d, frozen)?
+    };
     let claims = Claims {
         nuclear: vec![
             ("overlap", flat(matrix.overlap)),

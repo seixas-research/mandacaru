@@ -508,6 +508,7 @@ pub fn default_window(
         .map(|_| (0..bands).collect())
         .collect();
     let mut point = vec![0usize; sampler.channels()];
+    let window_stage = ctx.stage("dielectric window");
     sampler.visit_listed(&zone.points, &all, |s, frame| {
         let hi = manifold.ranges[s].1;
         let levels = frame.energies.as_slice();
@@ -562,6 +563,7 @@ pub fn default_window(
         }
         Ok(())
     })?;
+    drop(window_stage);
     let whole: f64 = share.iter().sum();
     let held = |v: usize, c: usize| -> f64 { share.view((0, 0), (v, c)).iter().sum() };
     let converged = |v: usize, c: usize| whole - held(v, c) <= tolerance * whole;
@@ -948,6 +950,7 @@ fn columns_with(
         }
         Ok(())
     };
+    let transitions_stage = ctx.stage("dielectric transitions");
     match held {
         None => sampler.visit_listed(&zone.points, &selections, |s, frame| add(s, &frame, 0))?,
         Some(frames) => {
@@ -969,6 +972,7 @@ fn columns_with(
             }
         }
     }
+    drop(transitions_stage);
     if transition_energies.len() != total {
         return Err(invalid("the mesh made the wrong number of transitions"));
     }

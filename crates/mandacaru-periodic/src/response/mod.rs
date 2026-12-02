@@ -252,6 +252,7 @@ impl Response {
         r: &PeriodicResult,
         group: Option<PointGroup>,
     ) -> Result<Breakdown> {
+        let _stage = c.context.stage("crystal forces");
         self.with_provider(c, r, group, |provider| {
             check_request(&provider.layout().request, Derivative::Force)?;
             contract_forces(provider, self.frozen(c, r, provider)?)

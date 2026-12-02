@@ -123,6 +123,7 @@ pub fn freeze<D: Derivatives>(
     input: &State,
     hubbard: Option<&dyn Hubbard>,
 ) -> Result<Frozen<D::Fields>> {
+    let _stage = d.context().map(|c| c.stage("force state"));
     let hubbard_hook = hubbard.or_else(|| d.hubbard());
     input.check(d)?;
     let l = d.layout();

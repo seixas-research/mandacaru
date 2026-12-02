@@ -173,64 +173,26 @@ def _check_task(task, manifest_dir):
 # The split of the machine
 # ---------------------------------------------------------------------------------------------
 
-def _cores():
-    """The hardware threads this process may use (the engine's own count)."""
-    from . import _native
-
-    return _native.worker_threads(1)
-
-
-def _physical_memory_mb():
-    try:
-        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 1024**2
-    except (ValueError, OSError, AttributeError):
-        raise FarmError("cannot read the machine's memory; pass --node-memory-mb") from None
-
-
 def plan_layout(tasks, manifest_dir, workers, threads=None, node_memory_mb=None):
     """Share the cores and the memory between ``workers`` concurrent tasks, or refuse by name.
 
-    Each worker runs ``threads`` threads (the cores divided by the workers unless given), so
-    ``workers * threads`` never exceeds the cores. A task without ``memory_mb`` gets an equal
-    share of the node's memory; the memory of the ``workers`` largest tasks must fit in it.
+    Every task is parsed as a single run would parse it, then the engine splits the machine
+    (``mandacaru_math::farm``): each worker runs ``threads`` threads (the cores divided by the
+    workers unless given), a task without ``memory_mb`` gets an equal share of the node's
+    memory, and a layout that does not fit is refused naming the option that fixes it.
     """
-    cores = _cores()
-    if workers < 1:
-        raise FarmError(f"--workers must be at least 1, got {workers}")
-    if workers > cores:
-        raise FarmError(f"--workers {workers} exceeds the {cores} cores of this machine: "
-                        "a worker needs at least one thread")
-    workers = min(workers, len(tasks))
-    if threads is None:
-        from . import _native
+    from . import _native
 
-        threads = _native.worker_threads(workers)
-    elif threads < 1:
-        raise FarmError(f"--threads must be at least 1, got {threads}")
-    elif workers * threads > cores:
-        raise FarmError(f"{workers} workers x {threads} threads = {workers * threads} threads "
-                        f"exceed the {cores} cores of this machine")
-    node = _physical_memory_mb() if node_memory_mb is None else node_memory_mb
-    if node < 1:
-        raise FarmError(f"--node-memory-mb must be positive, got {node}")
-    share = max(1, node // workers)
-    budgets = []
+    demands = []
     for task in tasks:
         parsed = _check_task(task, manifest_dir)
-        layout = parsed.parallelization or {}
-        width = 1
-        for count in layout.values():
-            width *= max(count, 1)
-        if width > threads:
-            raise FarmError(f"task {task.index} ({task.name}): parallelization asks for {width} "
-                            f"processors but each worker has {threads} threads")
-        budgets.append(parsed.memory_mb if "memory_mb" in task.options else share)
-    needed = sum(sorted(budgets, reverse=True)[:workers])
-    if needed > node:
-        raise FarmError(f"{workers} concurrent tasks need up to {needed} MiB (their memory_mb, "
-                        f"the largest first) but the node has {node} MiB: lower memory_mb or "
-                        "--workers, or pass --node-memory-mb")
-    return Layout(workers, threads, share, cores, node)
+        demands.append((f"task {task.index} ({task.name})",
+                        parsed.memory_mb if "memory_mb" in task.options else None,
+                        list((parsed.parallelization or {}).values())))
+    try:
+        return Layout(*_native.farm_layout(demands, workers, threads, node_memory_mb))
+    except ValueError as exc:
+        raise FarmError(str(exc)) from None
 
 
 # ---------------------------------------------------------------------------------------------

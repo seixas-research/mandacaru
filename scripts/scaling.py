@@ -36,7 +36,12 @@ What one run is:
   allowance). Before a run the script waits up to ``--settle`` seconds for the load to fall
   under that line, then runs anyway and discards the result if it stayed over. A discarded run
   is rerun, up to ``--retries`` times, and counted in the table: wall times taken while
-  another job runs are not reported.
+  another job runs are not reported. The line allows 1.5 of foreign load above the machine's
+  own: a desktop's baseline (``--baseline``, measure it with nothing running) belongs in it, or
+  every one-thread run of a busy desktop is discarded; a thread count with no valid run is
+  reported from its loaded runs and marked ``(loaded)``.
+* Each run folder keeps ``driver.py``, ``output.txt`` (the run log), ``stdout.txt`` and
+  ``stderr.txt`` under the scratch directory; delete the folders when the table is written.
 
 What the table says. Per case and thread count: the median of the valid runs, the spread
 (minimum to maximum), the speedup ``T(1) / T(p)`` of the medians and the efficiency
@@ -44,8 +49,8 @@ What the table says. Per case and thread count: the median of the valid runs, th
 each native stage with its share of the one-thread time. A native stage is exclusive wall time
 (the stages inside it are not counted twice), measured by the driving thread only; what no
 stage names is in the phase total. Speedups and efficiencies are strong scaling of this
-machine (Apple M3, 4 performance cores): above 4 threads the efficiency cores make the times
-uneven, so 8 threads is a separate section and never enters an Amdahl fit. Every figure is
+machine (named in the table's heading): above its performance cores the efficiency cores make
+the times uneven, so 8 threads is a separate section and never enters an Amdahl fit. Every figure is
 labeled by the tier it was taken on (local) and is measured, not predicted.
 
 The expected one-thread seconds of the registry are estimates from the size of each case, kept
@@ -59,6 +64,7 @@ import argparse
 import datetime
 import json
 import os
+import platform
 import shutil
 import statistics
 import subprocess
@@ -73,6 +79,9 @@ CORE_THREADS = (1, 2, 4)
 UNEVEN_THREADS = 8
 #: A run is loaded when the 1-minute load exceeds this plus its own threads.
 LOAD_MARGIN = 1.5
+#: The machine's own load with nothing of ours running (``--baseline``): a desktop's browser and
+#: indexers. A run is loaded above margin + baseline + threads.
+BASELINE = 0.0
 RESULT_TAG = "SCALING_RESULT "
 KEPT_FILES = ("driver.py", "output.txt", "stdout.txt", "stderr.txt")
 
@@ -336,10 +345,27 @@ def load1() -> float:
     return os.getloadavg()[0]
 
 
+def load_line(threads: int) -> float:
+    """The 1-minute load above which a run of ``threads`` threads is loaded: its own threads, the
+    1.5 of margin and the machine's baseline load (``--baseline``, the desktop's own)."""
+    return LOAD_MARGIN + BASELINE + threads
+
+
+def machine_name() -> str:
+    """The processor's name and, where the system reports them, its performance and efficiency
+    cores."""
+    def read(key):
+        done = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else ""
+    brand = read("machdep.cpu.brand_string") or platform.processor() or platform.machine()
+    performance, efficiency = read("hw.perflevel0.physicalcpu"), read("hw.perflevel1.physicalcpu")
+    return f"{brand}, {performance} performance + {efficiency} efficiency cores" if performance and efficiency else brand
+
+
 def settle(threads: int, seconds: float) -> None:
     """Wait, up to ``seconds``, for the 1-minute load to fall under the line of a loaded run."""
     deadline = time.monotonic() + seconds
-    while load1() > LOAD_MARGIN + threads and time.monotonic() < deadline:
+    while load1() > load_line(threads) and time.monotonic() < deadline:
         time.sleep(5.0)
 
 
@@ -363,13 +389,15 @@ def launch(case: Case, threads: int, index: int, args) -> Run:
                               text=True, timeout=args.timeout)
         returncode, out, err = done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired as expired:
-        returncode, out, err = -1, expired.stdout or "", f"timeout after {args.timeout} s\n{expired.stderr or ''}"
+        # The captured output of an expired run is bytes (or None): decode it like the rest.
+        def text(value):
+            return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
+        returncode, out, err = -1, text(expired.stdout), f"timeout after {args.timeout} s\n{text(expired.stderr)}"
     run.process_s = time.perf_counter() - started
     run.load_after = load1()
-    (folder / "stdout.txt").write_text(out if isinstance(out, str) else out.decode())
-    (folder / "stderr.txt").write_text(err if isinstance(err, str) else err.decode())
-    limit = LOAD_MARGIN + threads
-    run.loaded = max(run.load_before, run.load_after) > limit
+    (folder / "stdout.txt").write_text(out)
+    (folder / "stderr.txt").write_text(err)
+    run.loaded = max(run.load_before, run.load_after) > load_line(threads)
     result = [line for line in out.splitlines() if line.startswith(RESULT_TAG)] if isinstance(out, str) else []
     if returncode != 0 or not result:
         run.problem = f"exit {returncode}: {(err or '').strip().splitlines()[-1:] or ['no result line']}"
@@ -405,7 +433,7 @@ def fixed(value, digits=2):
 def table_for(case: Case, runs: list[Run], threads_list: list[int]) -> list[str]:
     """The Markdown section of one case."""
     lines = [f"### `{case.name}`: {case.description}", "",
-             f"Expected one-thread time [E]: {case.expected_s:.0f} s. Tier: local (Apple M3).", ""]
+             f"Expected one-thread time [E]: {case.expected_s:.0f} s. Tier: local ({machine_name()}).", ""]
     proper = {p: [r for r in runs if r.threads == p and r.valid] for p in threads_list}
     discarded = {p: [r for r in runs if r.threads == p and not r.valid] for p in threads_list}
     # A thread count with no valid run is reported from its loaded runs and marked "(loaded)":
@@ -424,7 +452,7 @@ def table_for(case: Case, runs: list[Run], threads_list: list[int]) -> list[str]
         context = median([float(r.block.get("context_peak_MiB", "nan")) for r in valid[p]])
         workers = median([float(r.block.get("workers_peak", "nan")) for r in valid[p]])
         load = max([max(r.load_before, r.load_after) for r in valid[p] + discarded[p]] or [float("nan")])
-        mark = " (uneven: 4 performance + 4 efficiency cores)" if p >= UNEVEN_THREADS else ""
+        mark = " (uneven: beyond the performance cores)" if p >= UNEVEN_THREADS else ""
         mark += " (loaded)" if valid[p] and not proper[p] else ""
         lines.append(f"| {p}{mark} | {len(proper[p])} / {len(discarded[p])} | {fixed(med)} | {span(times)} | "
                      f"{fixed(speedup)} | {fixed(efficiency)} | {fixed(rss, 0)} | {fixed(context, 1)} | "
@@ -434,7 +462,7 @@ def table_for(case: Case, runs: list[Run], threads_list: list[int]) -> list[str]
     if problems or loaded:
         lines += ["", *(f"- invalid: {problem}" for problem in problems),
                   *(f"- discarded as loaded: {r.threads} threads, attempt {r.index}, case {r.case_s:.2f} s, "
-                    f"load {r.load_before:.2f} -> {r.load_after:.2f} (line {LOAD_MARGIN + r.threads:.1f})"
+                    f"load {r.load_before:.2f} -> {r.load_after:.2f} (line {load_line(r.threads):.1f})"
                     for r in loaded)]
     phases = sorted({name for r in runs if r.ok for name in r.phases})
     if phases:
@@ -496,6 +524,8 @@ def main() -> int:
     parser.add_argument("--retries", type=int, default=1)
     parser.add_argument("--settle", type=float, default=90.0)
     parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument("--baseline", type=float, default=0.0,
+                        help="the machine's own 1-minute load with nothing of ours running")
     parser.add_argument("--eight", action="store_true", help="also run 8 threads, reported apart (uneven)")
     parser.add_argument("--smoke", action="store_true", help="one tiny case, once, at 1 and 2 threads")
     parser.add_argument("--list", action="store_true", help="print the registry and exit")
@@ -514,6 +544,12 @@ def main() -> int:
     args.scratch = args.scratch.expanduser().resolve()
     if ROOT in (args.scratch, *args.scratch.parents):
         parser.error("the scratch folder must not be inside the repository")
+    if args.out is not None:
+        args.out = args.out.expanduser().resolve()
+        if ROOT in (args.out, *args.out.parents):
+            parser.error("the table must not be written inside the repository")
+    global BASELINE
+    BASELINE = args.baseline
     if "MANDACARU_PAW_PATH" not in os.environ:
         parser.error("MANDACARU_PAW_PATH is not set: the PAW-LCAO datasets are not found without it")
     args.scratch.mkdir(parents=True, exist_ok=True)
@@ -531,8 +567,8 @@ def main() -> int:
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = args.out or args.scratch / f"scaling-{stamp}.md"
     document = [f"# Strong scaling, {datetime.date.today()}", "",
-                f"Local tier (Apple M3, 4 performance + 4 efficiency cores). Threads {threads_list}, "
-                f"{reps} repetition(s); runs with a 1-minute load above {LOAD_MARGIN} + threads are discarded. "
+                f"Local tier ({machine_name()}). Threads {threads_list}, {reps} repetition(s); runs with a "
+                f"1-minute load above {LOAD_MARGIN} + baseline {BASELINE} + threads are discarded. "
                 f"{'PLUMBING CHECK: the timings are not measurements. ' if args.smoke else ''}", ""]
     failed = False
     for name in names:

@@ -238,3 +238,19 @@ fn the_auto_layout_spreads_the_processors_over_the_tasks_it_has_and_shrinks_to_t
         .unwrap();
     assert!(!arranged.auto_layout());
 }
+
+#[test]
+fn the_free_budget_is_what_a_region_may_still_take_and_never_more_than_the_machine_has() {
+    let ctx = Context::new(Some(1), 1 << 20).unwrap();
+    let before = ctx.free_budget_bytes();
+    assert!(before <= 1 << 20);
+    let held = ctx.reserve(4096).unwrap();
+    assert_eq!(ctx.free_budget_bytes(), before - 4096);
+    drop(held);
+    assert_eq!(ctx.free_budget_bytes(), before);
+    // A budget larger than the machine is cut to what the machine has installed.
+    if let Some(installed) = mandacaru_math::farm::installed_memory_mb() {
+        let huge = Context::new(Some(1), isize::MAX as usize).unwrap();
+        assert!(huge.free_budget_bytes() <= ((installed + 1) as usize) << 20);
+    }
+}

@@ -459,6 +459,7 @@ fn create_setup_with(
     }
 
     // Build minimal SZ basis from datasets
+    let basis_stage = ctx.stage("setup basis tables");
     let mut shells_vec = Vec::new();
     let mut tables = Vec::new();
     let mut function_atom = Vec::new();
@@ -641,7 +642,10 @@ fn create_setup_with(
         potentials.push(pot.clone());
     }
 
+    drop(basis_stage);
+
     // Symmetry operations
+    let symmetry_stage = ctx.stage("setup symmetry and mesh");
     let magnetic = input.atoms.iter().any(|a| a.moment != 0.);
     if !input.spinor
         && directions
@@ -793,6 +797,7 @@ fn create_setup_with(
             }
         }
     }
+    drop(symmetry_stage);
     // A hybrid + U crystal outside the gated cases (a spinor) is refused by name.
     if input.hubbard_u.is_some() {
         mandacaru_models::hubbard_request::check_crystal_case(&input.functional, input.spinor)?;

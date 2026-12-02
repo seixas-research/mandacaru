@@ -986,6 +986,7 @@ impl Crystal {
             // The k-points solved by irrep blocks (the little group of k, scalar or spinor), the
             // projectors held in the memory budget as they are built; a point whose projectors the
             // budget cannot hold solves whole.
+            let blocking_stage = ctx.stage("irrep blocking");
             let (irrep_blocks, _blocks_memory) = {
                 use super::irreps::{KBlocking, WholeReason};
                 if use_double_group_blocking {
@@ -994,10 +995,12 @@ impl Crystal {
                     (vec![KBlocking::Whole(WholeReason::Off); nk], Vec::new())
                 }
             };
+            drop(blocking_stage);
             let mut exchange_energy = 0.0;
             let mut coupled: Vec<Option<f64>> = vec![None; nk];
             let mut previous_y: Vec<Option<Matrix>> = vec![None; c.spins * nk];
             for iteration in 1..=options.max_iterations {
+                let potential_stage = ctx.stage("SCF potential");
                 let LocalPotential {
                     local: v,
                     moments: w,
@@ -1009,6 +1012,7 @@ impl Crystal {
                     q.as_slice(),
                     tau.as_ref().map(|t| t.as_slice()),
                 )?;
+                drop(potential_stage);
                 let hub_operators_per_k: Option<Vec<Vec<Matrix>>> = match hub {
                     Some(h) if active => Some(h.operators_per_k(c, &hub_in)?),
                     _ => None,
@@ -1106,6 +1110,7 @@ impl Crystal {
                     eigenvalues.push(eps);
                     coefficients.push(StoredMatrix::new(ctx, coeff, archive_matrices)?);
                 }
+                let occupations_stage = ctx.stage("SCF occupations");
                 let weights: Vec<_> = (0..c.spins)
                     .flat_map(|_| c.points.iter().map(|p| p.weight))
                     .collect();
@@ -1128,6 +1133,8 @@ impl Crystal {
                             .collect()
                     })
                     .collect();
+                drop(occupations_stage);
+                let matrices_stage = ctx.stage("SCF density matrices");
                 let mut units = vec![(); lanes];
                 let matrices = ctx
                     .map_tasks(Level::Kpts, &mut units, tasks, |_, idx| {
@@ -1142,6 +1149,7 @@ impl Crystal {
                     .into_iter()
                     .map(|d| StoredMatrix::new(ctx, d, archive_matrices))
                     .collect::<Result<Vec<_>>>()?;
+                drop(matrices_stage);
                 // A magnetic spinor: the output state at the spin-orbit-optimal rigid orientation.
                 let (coefficients, matrices) = match super::spinor::optimal_rotation(c, &matrices)?
                 {
@@ -1166,7 +1174,9 @@ impl Crystal {
                     }
                     None => (coefficients, matrices),
                 };
+                let density_stage = ctx.stage("SCF density");
                 let (output, qout) = density(c, &matrices)?;
+                drop(density_stage);
                 let hub_out = match hub {
                     Some(h) if active => Some(h.occupations(c, &matrices)?),
                     _ => None,
@@ -1191,6 +1201,7 @@ impl Crystal {
                 let exchange_residual = hybrid.map(|(_, fraction)| {
                     super::exchange_state::residual(c, fraction, &exchange_in, &exchange_out)
                 });
+                let energy_stage = ctx.stage("SCF energy");
                 let mut terms = energy(
                     c,
                     &mut fft,
@@ -1199,6 +1210,7 @@ impl Crystal {
                     qout.as_slice(),
                     tauout.as_ref().map(|t| t.as_slice()),
                 )?;
+                drop(energy_stage);
                 if hybrid.is_some() {
                     terms.add(EnergySlot::Xc, exchange_energy);
                 }
@@ -1217,6 +1229,7 @@ impl Crystal {
                         })
                         .sum::<f64>();
                 let free = energy + entropy;
+                let packing_stage = ctx.stage("SCF mixer");
                 let mut x = pack(
                     c,
                     rho.as_slice(),
@@ -1282,6 +1295,7 @@ impl Crystal {
                         .map(|(a, b)| (a - b).norm())
                         .fold(moment_residual, f64::max)
                 });
+                drop(packing_stage);
                 let magnetization = if c.spinor {
                     super::spinor::magnetic_moment(c, &matrices)?
                 } else if spin_flips(c)?.is_some() {
@@ -1392,6 +1406,7 @@ impl Crystal {
                         _memory: memory,
                     });
                 }
+                let mixing_stage = ctx.stage("SCF mixer");
                 let next = mixer.next(
                     c,
                     &mut fft,
@@ -1408,6 +1423,7 @@ impl Crystal {
                     q.as_mut_slice(),
                     tau.as_mut().map(|t| t.as_mut_slice()),
                 );
+                drop(mixing_stage);
                 if hub_out.is_some() {
                     super::hubbard::restore(&mut hub_in, &next[unit_from..exchange_from]);
                 }

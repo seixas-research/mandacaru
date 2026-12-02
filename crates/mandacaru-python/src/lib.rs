@@ -16,6 +16,7 @@ mod context;
 mod dipole;
 mod downfold;
 mod excitations;
+mod farm;
 mod finite_size;
 mod geometry;
 mod hubbard;
@@ -159,6 +160,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(real_time::time_spectrum, m)?)?;
     m.add_function(wrap_pyfunction!(context::grid_blas_threads, m)?)?;
     m.add_function(wrap_pyfunction!(context::worker_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(farm::farm_layout, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::optimizer_evaluation_bound, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::shot_noise, m)?)?;
     units::register(m)?;
@@ -176,6 +178,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dipole::dipole_one_body, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::twirled_instances, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::budget_check, m)?)?;
+    m.add_function(wrap_pyfunction!(measurement::run_cost, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::budget_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::pool_gradients_measured, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;

@@ -8,8 +8,8 @@ use mandacaru_math::{Context, Error};
 use mandacaru_periodic::{
     setup::electrostatics::coulomb, setup::electrostatics::couplings, setup::electrostatics::hats,
     setup::electrostatics::ion_charge, setup::electrostatics::kernel,
-    setup::electrostatics::max_wavenumber, setup::shapes::Shapes, setup::shapes::Sites,
-    setup::shapes::COMPENSATION_CUTOFF,
+    setup::electrostatics::max_wavenumber, setup::shapes::radial_transform, setup::shapes::Shapes,
+    setup::shapes::Sites, setup::shapes::COMPENSATION_CUTOFF,
 };
 use nalgebra::DMatrix;
 use num_complex::Complex64;
@@ -65,6 +65,36 @@ fn the_grid_arrays_have_the_shape_of_the_crystal() {
         assert!(k.as_slice().iter().skip(1).all(|x| *x > 0.));
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+/// `F_L(q)` is one integral per `q`: tasks of rows on several lanes, or the whole table in one
+/// task, give the same bits, and the lanes' scratch together stays within the chunk they are
+/// given.
+#[test]
+fn the_shape_transform_is_bitwise_the_same_on_every_thread_count() {
+    let r: Vec<f64> = (0..1201).map(|i| 2.4 * i as f64 / 1200.).collect();
+    let values: Vec<f64> = r.iter().map(|x| (-3. * x * x).exp() * (1. + x)).collect();
+    let q: Vec<f64> = (0..3001).map(|i| 0.01 * i as f64).collect();
+    let chunk = 4 << 20;
+    let run = |threads: usize, chunk: usize| {
+        let ctx = Context::new(Some(threads), 256 << 20).unwrap();
+        let f = radial_transform(&ctx, &r, &values, 2, &q, chunk).unwrap();
+        assert_eq!(ctx.memory_used(), 0, "the transform leaks its budget");
+        assert!(ctx.memory_peak() <= chunk, "the scratch passes its chunk");
+        let bits: Vec<u64> = f.iter().map(|v| v.to_bits()).collect();
+        (bits, ctx.workers_peak())
+    };
+    let (reference, peak) = run(1, chunk);
+    assert_eq!(peak, 0, "the reference ran a parallel region");
+    assert_eq!(reference.len(), q.len());
+    for (threads, chunk) in [(2, chunk), (4, chunk), (4, 3 * 8 * r.len())] {
+        let (bits, peak) = run(threads, chunk);
+        assert!(peak > 1, "{threads} threads: no two workers at once");
+        assert!(
+            bits == reference,
+            "{threads} threads: the transform differs"
+        );
+    }
 }
 
 #[test]
@@ -298,20 +328,23 @@ fn a_small_memory_limit_blocks_the_sums_or_raises_budget_cleanly() {
     };
     println!("256 MiB context: peak {} bytes", big.memory_peak());
     // 4 MiB: the transient budget is limit/16 = 256 KiB, a few hundred columns
-    // per block, many blocks; the answer is the same.
+    // per block, many blocks; the answer is the same bits.
     let small = Context::new(Some(1), 4 << 20).unwrap();
     {
         let shapes = Shapes::new(&small, &sites, 20.).unwrap();
         let c = couplings(&small, &shapes, &sites, COMPENSATION_CUTOFF).unwrap();
         let h = hats(&small, &si.grid, &shapes, &sites).unwrap();
-        let du = relative(c.u.as_slice(), &reference.0);
-        let dh = relative(h.as_slice(), &reference.3);
-        println!(
-            "4 MiB context: peak {} bytes, dU {du:.2e}, dhats {dh:.2e}, dE_ion {:.2e}",
-            small.memory_peak(),
-            (c.e_ion - reference.2).abs()
-        );
-        assert!(du < 1e-12 && dh < 1e-14 && (c.e_ion - reference.2).abs() < 1e-12);
+        println!("4 MiB context: peak {} bytes", small.memory_peak());
+        let bits = |values: &[Complex64]| -> Vec<(u64, u64)> {
+            values
+                .iter()
+                .map(|v| (v.re.to_bits(), v.im.to_bits()))
+                .collect()
+        };
+        assert_eq!(bits(c.u.as_slice()), bits(&reference.0));
+        assert_eq!(bits(c.u_ion.as_slice()), bits(&reference.1));
+        assert_eq!(c.e_ion.to_bits(), reference.2.to_bits());
+        assert_eq!(bits(h.as_slice()), bits(&reference.3));
         assert!(small.memory_peak() <= 4 << 20);
     }
     assert_eq!(small.memory_used(), 0);

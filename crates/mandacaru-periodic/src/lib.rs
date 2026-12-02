@@ -46,6 +46,11 @@ pub mod tetrahedron;
 pub mod unfold;
 pub mod wannier;
 use mandacaru_math::Error;
+/// The bytes of one block of a streamed sum: the arrays of a block of the mesh of a Pulay or
+/// strain pass, of the k-points one call of the setup forms at once, and of the points of a
+/// sphere table's chunk. Every sum over such blocks is cut where the block ends, so the value is a
+/// function of the problem alone: no context's memory limit may change it.
+pub(crate) const BLOCK_BYTES: usize = 256 << 20;
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }

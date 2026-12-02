@@ -153,12 +153,14 @@ impl PeriodicSetup {
         let n_ch = self.channels.len();
 
         // 1. Build state-independent operators
+        let operators_stage = ctx.stage("setup operators");
         let datasets_by_atom = self.atom_datasets()?;
         let ops = if self.dual {
             blocks::operators(&self.projectors, &datasets_by_atom, &self.channels)?
         } else {
             blocks::raw_operators(&self.projectors, &datasets_by_atom, &self.channels)?
         };
+        drop(operators_stage);
 
         // 2. Build k-point matrices
         let assembly = MatrixAssembly {
@@ -181,6 +183,7 @@ impl PeriodicSetup {
 
         // 3. Compensation multipole blocks
         // Reuse the operators already assembled for the k-point matrices.
+        let electrostatics_stage = ctx.stage("setup electrostatics");
         let blocks = blocks::store_multipole_blocks(ctx, &ops.blocks, p)?;
         drop(ops);
 
@@ -214,11 +217,15 @@ impl PeriodicSetup {
         let ion = electrostatics::ion_charge(ctx, &self.grid, &sites)?;
         let raw_hats = electrostatics::hats(ctx, &self.grid, &shapes, &sites)?;
         let hats = ComplexSamples::Float64(raw_hats);
+        let couplings_stage = ctx.stage("setup couplings");
         let couplings = electrostatics::couplings(ctx, &shapes, &sites, self.pins.dense_cutoff)?;
+        drop(couplings_stage);
         let u = couplings.u;
         let uion = couplings.u_ion;
         let eion = couplings.e_ion;
+        drop(electrostatics_stage);
 
+        let fields_stage = ctx.stage("setup fields");
         let valence_sum: f64 = self
             .atoms_species
             .iter()
@@ -355,7 +362,10 @@ impl PeriodicSetup {
             total_constant += value;
         }
 
+        drop(fields_stage);
+
         // 8. Symmetry
+        let maps_stage = ctx.stage("setup symmetry maps");
         let qsym = if let Some(ref sym) = self.symmetry {
             sym.qsym(ctx, &self.channels)?
         } else {
@@ -375,6 +385,7 @@ impl PeriodicSetup {
                 permutations.push(sym.node_map(op)?);
             }
         }
+        drop(maps_stage);
 
         // The PAW spheres of a screened hybrid, built here from the same datasets, centers and
         // moment blocks as the crystal (the `sites` block a snapshot carries holds exactly these).
@@ -455,6 +466,7 @@ impl PeriodicSetup {
             description_unavailable: None,
         };
 
+        let _assembly = ctx.stage("setup assembly");
         Crystal::from_components(ctx, components)
     }
 

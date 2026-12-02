@@ -256,18 +256,18 @@ def test_an_energy_is_one_job_on_the_local_and_the_fake_devices(models, device, 
         optimizer={"method": "COBYLA", "maxiter": 4, "maxfev": 4},
         measurement_scheme=scheme)
     batch = calc.provider.expectation_batch
-    submit = calc.provider._run_pubs
+    submit = calc.provider._run_batches
 
     def counting_batch(n_qubits, occupied, requests, *args, **kwargs):
         batches.append(len(requests))
         return batch(n_qubits, occupied, requests, *args, **kwargs)
 
-    def counting_submit(pubs, bases=None):
-        jobs.append(len(pubs))
-        return submit(pubs, bases=bases)
+    def counting_submit(queued, collect, handles=None):
+        jobs.extend(len(pubs) for pubs, _bases in queued)
+        return submit(queued, collect, handles)
 
     calc.provider.expectation_batch = counting_batch
-    calc.provider._run_pubs = counting_submit
+    calc.provider._run_batches = counting_submit
     calc.run()
     assert len(jobs) == len(batches) >= 2
     assert calc.provider.run_usage()["jobs"] == len(jobs)

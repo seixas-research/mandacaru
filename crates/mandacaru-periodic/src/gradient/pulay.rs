@@ -251,6 +251,8 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
         }
         Ok(())
     };
+    d.prepare()?;
+    let _stage = d.context().map(|c| c.stage("force k-point terms"));
     super::kpoint_windows(d.context(), l.weights.len(), per_lane, produce, consume)?;
     Ok(out)
 }

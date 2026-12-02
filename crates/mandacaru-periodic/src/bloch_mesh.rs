@@ -236,14 +236,16 @@ impl<'a> Sampler<'a> {
         let ctx = &self.crystal.context;
         // The states come from the setup in chunks of points: one call per point repeats the
         // setup's per-call work (the sphere tables, the projector sums) for every point, and the
-        // whole mesh at once can exceed the budget. A chunk takes at most a quarter of the free
-        // budget (each point holds the AO samples and its matrices).
+        // whole mesh at once can exceed the budget. A chunk takes [`crate::BLOCK_BYTES`] (each point
+        // holds the AO samples and its matrices). The size is a function of the problem: the
+        // number of points a call takes at once sizes the setup's sphere chunks
+        // (`setup::spheres::chunk_size`), so it sets where the sums of each point are cut. A
+        // budget that cannot hold a chunk raises `Budget` and never takes a smaller one.
         let c = self.crystal;
         let per_point = product(&[c.m, c.grid.index.points(), 16])?
             .checked_add(product(&[c.m, c.m + c.p, 16, 4])?)
             .ok_or(Error::Overflow)?;
-        let free = ctx.memory_limit().saturating_sub(ctx.memory_used());
-        let chunk = (free / 4 / per_point.max(1)).clamp(1, count.max(1));
+        let chunk = (crate::BLOCK_BYTES / per_point.max(1)).clamp(1, count.max(1));
         ctx.run(|| {
             for first in (0..count).step_by(chunk) {
                 let last = (first + chunk).min(count);

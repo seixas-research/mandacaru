@@ -16,7 +16,7 @@
 use crate::paw_forces_support;
 use crate::paw_molecular_support;
 
-use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Error, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::double_factorized::Representation;
 use mandacaru_molecular::integrals::Eri;
 use mandacaru_molecular::{transform, MeanField, MolecularIntegrals, ScfOptions};
@@ -578,4 +578,86 @@ fn leaf_items(
     let operator = model.operator(ctx, "jordan_wigner").unwrap();
     items.extend(operator_items(&label, &operator));
     items
+}
+
+#[test]
+fn the_replayed_coulomb_pivots_are_bitwise_the_same_on_every_layout() {
+    // The pivots of the first factorization are replayed at the same geometry: the columns are
+    // known in advance and every lane computes the next ones.
+    require_bitwise("HAO H7 replayed Cholesky pivots", |ctx| {
+        let base = chain(ctx, 7, 2, Some(1e-5));
+        let replayed = base
+            .at_geometry_with_fixed_pivots(base.geometry.clone())
+            .unwrap();
+        let items = eri_items(&replayed.eri().unwrap(), false);
+        assert!(items[0].1.len() > 1);
+        items
+    });
+}
+
+/// Every term of a gradient and its total.
+fn gradient_items(label: &str, gradient: &mandacaru_molecular::forces::Gradient) -> Vec<Item> {
+    let mut items = vec![real(&format!("{label} total"), gradient.total.as_slice())];
+    for (name, values) in &gradient.terms {
+        items.push(real(&format!("{label} {name}"), values.as_slice()));
+    }
+    items
+}
+
+#[test]
+fn the_force_of_a_paw_molecule_is_bitwise_the_same_on_every_layout() {
+    // The analytic force of a converged state (the short-range sphere, the projections, the
+    // compensation charges) and the fixed-density gradient of two symmetric densities, which
+    // forms the pair integrals of the spheres and the derivative samples of the projections.
+    require_bitwise("PAW H4 forces, LDA", |ctx| {
+        let base = paw_chain(ctx, 4, "lda");
+        let state = base.kohn_sham("lda", [2, 2], false, &scf()).unwrap();
+        let mut items = gradient_items("lda", &base.gradient(&state).unwrap());
+        let m = base.m();
+        let densities = mandacaru_molecular::variational_gradient::FixedDensities {
+            one: DMatrix::from_fn(m, m, |i, j| 1. / (1. + i.abs_diff(j) as f64)),
+            weighted: DMatrix::from_fn(m, m, |i, j| 0.5 / (1. + (i + j) as f64)),
+            frame: DMatrix::zeros(m, 0),
+            two: Vec::new(),
+            cluster_frame: None,
+        };
+        items.extend(gradient_items(
+            "fixed",
+            &base.fixed_density_gradient(&densities).unwrap(),
+        ));
+        items
+    });
+}
+
+#[test]
+fn a_paw_force_that_does_not_fit_the_budget_raises_budget_and_gives_the_memory_back() {
+    // With 64 KiB of the budget left the force is refused by name (`Budget`, not a panic), the
+    // budget returns to what was held, and the same call gives the same bits once the hold is
+    // dropped. Which reservation refuses first is not pinned here; the spheres' window and nodes
+    // are pinned by the unit tests of `paw::pieces`.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let base = paw_chain(&ctx, 4, "lda");
+    let state = base.kohn_sham("lda", [2, 2], false, &scf()).unwrap();
+    let bits = |gradient: &mandacaru_molecular::forces::Gradient| -> Vec<u64> {
+        gradient
+            .total
+            .as_slice()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect()
+    };
+    let reference = bits(&base.gradient(&state).unwrap());
+    let before = ctx.memory_used();
+    let hold = ctx
+        .reserve(ctx.memory_limit() - before - (64 << 10))
+        .unwrap();
+    let refused = base.gradient(&state);
+    assert!(
+        matches!(refused, Err(Error::Budget { .. })),
+        "a force with 64 KiB of budget left must raise Budget"
+    );
+    assert_eq!(ctx.memory_used(), before + hold.bytes());
+    drop(hold);
+    assert_eq!(ctx.memory_used(), before);
+    assert_eq!(bits(&base.gradient(&state).unwrap()), reference);
 }

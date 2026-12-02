@@ -11,7 +11,7 @@
 //! cutoff radius alone, has zero derivative.
 use super::{
     electrostatics::{coulomb, ion_transform},
-    shapes::{visit_lattice, Shapes, Sites, Transient},
+    shapes::{visit_lattice, Shapes, Sites, Transient, Units},
 };
 use mandacaru_math::{Buffer, Context, Result};
 use num_complex::Complex64;
@@ -42,15 +42,26 @@ impl CouplingsStrain {
 /// any set of vectors, which is how a test sums the vectors that a finite difference of the
 /// piecewise-linear shape tables does not straddle; the production list is the ball of
 /// [`couplings_strain`].
+///
+/// The sums are grouped by the problem, not by the blocks: the terms of each fixed unit of
+/// [`Transient::unit`] vectors (counted along the vectors added, whatever the size of the blocks)
+/// are added one by one to a running sum of the unit, and the running sum joins the total when
+/// the unit is complete, so a block that holds fewer vectors (a smaller memory limit) leaves the
+/// bits of the result alone.
 pub struct CouplingsStrainSum<'a> {
     shapes: &'a Shapes,
     sites: &'a Sites<'a>,
     rows: usize,
     block: usize,
+    units: Units,
     u: Buffer<Complex64>,
     u_ion: Buffer<Complex64>,
     raw_u: Vec<Complex64>,
     raw_ion: Vec<Complex64>,
+    open_u: Buffer<Complex64>,
+    open_ion: Buffer<Complex64>,
+    open_raw_u: Vec<Complex64>,
+    open_raw_ion: Vec<Complex64>,
     e_sum: f64,
     e_raw: [[f64; 3]; 3],
     f: Vec<Complex64>,
@@ -64,16 +75,21 @@ impl<'a> CouplingsStrainSum<'a> {
         let rows = sites.channels.len();
         let size = rows * rows;
         let per_vector = (rows * 13 + 6) * 16 + 64;
-        let block = (Transient::of(ctx).dense_bytes / per_vector).max(1);
+        let block = Transient::of(ctx).chunk(per_vector);
         Ok(Self {
             shapes,
             sites,
             rows,
             block,
+            units: Units::new(Transient::unit(per_vector)),
             u: ctx.allocate(9 * size)?,
             u_ion: ctx.allocate(9 * rows)?,
             raw_u: vec![Complex64::default(); size],
             raw_ion: vec![Complex64::default(); rows],
+            open_u: ctx.allocate(9 * size)?,
+            open_ion: ctx.allocate(9 * rows)?,
+            open_raw_u: vec![Complex64::default(); size],
+            open_raw_ion: vec![Complex64::default(); rows],
             e_sum: 0.,
             e_raw: [[0.; 3]; 3],
             f: vec![Complex64::default(); rows * block],
@@ -88,12 +104,34 @@ impl<'a> CouplingsStrainSum<'a> {
     }
     /// Adds the terms of `vectors` (at most [`CouplingsStrainSum::block`], none zero).
     pub fn add(&mut self, vectors: &[[f64; 3]]) -> Result<()> {
-        let (sites, rows, m) = (self.sites, self.rows, vectors.len());
-        if m > self.block || vectors.contains(&[0.; 3]) {
+        if vectors.len() > self.block || vectors.contains(&[0.; 3]) {
             return Err(crate::invalid(
                 "a block of at most `block` nonzero wave vectors",
             ));
         }
+        for (piece, closes) in self.units.pieces(vectors.len()) {
+            self.add_piece(&vectors[piece])?;
+            if closes {
+                self.close_unit();
+            }
+        }
+        Ok(())
+    }
+    /// Adds the running sums of the unit that is complete to the totals and clears them.
+    fn close_unit(&mut self) {
+        let add = |total: &mut [Complex64], running: &mut [Complex64]| {
+            for (t, r) in total.iter_mut().zip(running) {
+                *t += std::mem::take(r);
+            }
+        };
+        add(self.u.as_mut_slice(), self.open_u.as_mut_slice());
+        add(self.u_ion.as_mut_slice(), self.open_ion.as_mut_slice());
+        add(&mut self.raw_u, &mut self.open_raw_u);
+        add(&mut self.raw_ion, &mut self.open_raw_ion);
+    }
+    /// The terms of `vectors`, all inside one unit, added to the running sums of that unit.
+    fn add_piece(&mut self, vectors: &[[f64; 3]]) -> Result<()> {
+        let (sites, rows, m) = (self.sites, self.rows, vectors.len());
         let sigma2 = sites.sigma * sites.sigma;
         let (f, gradient, dg) = (&mut self.f, &mut self.gradient, &mut self.dg);
         self.shapes
@@ -141,35 +179,35 @@ impl<'a> CouplingsStrainSum<'a> {
             let fa = &f[a * m..(a + 1) * m];
             for b in a..rows {
                 let fb = &f[b * m..(b + 1) * m];
-                self.raw_u[a * rows + b] += (0..m)
+                self.open_raw_u[a * rows + b] = (0..m)
                     .map(|g| fa[g].conj() * k[g] * fb[g])
-                    .sum::<Complex64>();
+                    .fold(self.open_raw_u[a * rows + b], |sum, term| sum + term);
                 for pq in 0..9 {
                     let da = &dg[(pq * rows + a) * m..(pq * rows + a + 1) * m];
                     let db = &dg[(pq * rows + b) * m..(pq * rows + b + 1) * m];
-                    let sum: Complex64 = (0..m)
+                    let open = &mut self.open_u.as_mut_slice()[pq * size + a * rows + b];
+                    *open = (0..m)
                         .map(|g| {
                             da[g].conj() * k[g] * fb[g]
                                 + fa[g].conj() * dk(pq, g) * fb[g]
                                 + fa[g].conj() * k[g] * db[g]
                         })
-                        .sum();
-                    self.u.as_mut_slice()[pq * size + a * rows + b] += sum;
+                        .fold(*open, |sum, term| sum + term);
                 }
             }
-            self.raw_ion[a] += (0..m)
+            self.open_raw_ion[a] = (0..m)
                 .map(|g| fa[g].conj() * k[g] * ion[g])
-                .sum::<Complex64>();
+                .fold(self.open_raw_ion[a], |sum, term| sum + term);
             for pq in 0..9 {
                 let da = &dg[(pq * rows + a) * m..(pq * rows + a + 1) * m];
-                let sum: Complex64 = (0..m)
+                let open = &mut self.open_ion.as_mut_slice()[pq * rows + a];
+                *open = (0..m)
                     .map(|g| {
                         da[g].conj() * k[g] * ion[g]
                             + fa[g].conj() * dk(pq, g) * ion[g]
                             + fa[g].conj() * k[g] * dion(pq, g)
                     })
-                    .sum();
-                self.u_ion.as_mut_slice()[pq * rows + a] += sum;
+                    .fold(*open, |sum, term| sum + term);
             }
         }
         Ok(())
@@ -177,6 +215,9 @@ impl<'a> CouplingsStrainSum<'a> {
     /// The Jacobian `-delta_pq` of `1 / Omega`, the division by the volume and the Hermitian
     /// lower triangle.
     pub fn finish(mut self) -> CouplingsStrain {
+        if self.units.open() {
+            self.close_unit();
+        }
         let (rows, volume) = (self.rows, self.sites.volume());
         let size = rows * rows;
         for pq in 0..9 {

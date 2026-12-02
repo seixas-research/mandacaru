@@ -3,7 +3,7 @@
 //! channel transforms `4 pi (-i)^L Y_LM(G) F_L(|G|) exp(-i G.R)`.
 use crate::invalid;
 use mandacaru_kernels::two_center::spherical_bessel;
-use mandacaru_math::{angular, radial::integrate, Context, Reservation, Result};
+use mandacaru_math::{angular, radial::integrate, Context, Level, Reservation, Result};
 use mandacaru_paw::{multipole::shape_function, pseudize_tables::linspace};
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
@@ -83,18 +83,78 @@ impl Sites<'_> {
 
 /// The setup's transient memory: `min(limit / 16, 20 MiB)`, split into the
 /// dense-sum block (8 of 20), the radial-transform chunk (8 of 20) and scratch.
+///
+/// The budget decides how many wave vectors a sum holds at a time (`chunk`), never where a
+/// partial sum ends. A sum over the reciprocal lattice adds its terms in fixed units of
+/// [`Transient::unit`] vectors, the units fixed by the problem (the unit's bytes are the constant
+/// [`Transient::UNIT_BYTES`], the size of the block of a roomy context), and a smaller chunk only
+/// cuts a unit into pieces over which the running sum of the unit is carried ([`Units`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Transient {
     pub dense_bytes: usize,
     pub radial_bytes: usize,
 }
 impl Transient {
+    /// The transient memory of a roomy context.
+    const TOTAL_BYTES: usize = 20 << 20;
+    /// The bytes of one unit of a dense sum, whatever the context's limit.
+    pub const UNIT_BYTES: usize = Self::TOTAL_BYTES * 2 / 5;
     pub fn of(ctx: &Context) -> Self {
-        let total = (ctx.memory_limit() / 16).min(20 << 20);
+        let total = (ctx.memory_limit() / 16).min(Self::TOTAL_BYTES);
         Self {
             dense_bytes: total * 2 / 5,
             radial_bytes: total * 2 / 5,
         }
+    }
+    /// The vectors of one unit of a sum that holds `per_vector` bytes for each: a function of the
+    /// problem alone.
+    pub fn unit(per_vector: usize) -> usize {
+        (Self::UNIT_BYTES / per_vector.max(1)).max(1)
+    }
+    /// The vectors this context's budget holds at a time of a sum that holds `per_vector` bytes for
+    /// each: at most one unit.
+    pub fn chunk(&self, per_vector: usize) -> usize {
+        (self.dense_bytes / per_vector.max(1))
+            .max(1)
+            .min(Self::unit(per_vector))
+    }
+}
+
+/// The cut of a stream of wave vectors into the fixed units of a sum: the vectors of a unit may
+/// arrive in any number of pieces, and a sum that adds each term to a running sum of its unit
+/// (carried across the pieces) and the unit's sum to its total when the unit closes groups its
+/// additions by the problem, not by the size of the pieces.
+pub struct Units {
+    unit: usize,
+    filled: usize,
+}
+impl Units {
+    pub fn new(unit: usize) -> Self {
+        Self {
+            unit: unit.max(1),
+            filled: 0,
+        }
+    }
+    /// The next `count` vectors of the stream cut into pieces that each stay inside one unit: the
+    /// range of each piece and whether it ends its unit.
+    pub fn pieces(&mut self, count: usize) -> Vec<(std::ops::Range<usize>, bool)> {
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        while start < count {
+            let take = (count - start).min(self.unit - self.filled);
+            self.filled += take;
+            let closes = self.filled == self.unit;
+            if closes {
+                self.filled = 0;
+            }
+            pieces.push((start..start + take, closes));
+            start += take;
+        }
+        pieces
+    }
+    /// Whether vectors of a unit are waiting for its end: the last, short unit of a stream.
+    pub fn open(&self) -> bool {
+        self.filled > 0
     }
 }
 
@@ -141,8 +201,11 @@ pub fn visit_lattice(
 }
 
 /// `F_L(q) = int_0^inf f(r) j_L(q r) r^2 dr` by the trapezoid rule on the table
-/// `r`, for every `q`, `chunk` rows of the Bessel matrix at a time. The chunk is
-/// reserved from the context: a limit too small for one row raises `Budget`.
+/// `r`, for every `q`. The unit of work is one `q`: its integral is one serial sum over `r` and
+/// no integral reads another, so the values do not depend on how the `q` are grouped or on which
+/// lane forms them. The `q` are cut into tasks of rows of the Bessel matrix, run on the
+/// context's lanes with one scratch each; the scratch of every lane together is reserved from the
+/// context within `chunk_bytes` (a limit too small for one row raises `Budget`).
 pub fn radial_transform(
     ctx: &Context,
     r: &[f64],
@@ -151,21 +214,35 @@ pub fn radial_transform(
     q: &[f64],
     chunk_bytes: usize,
 ) -> Result<Vec<f64>> {
-    let rows = (chunk_bytes / (8 * r.len())).clamp(1, q.len().max(1));
-    let mut scratch = ctx.allocate::<f64>(rows * r.len())?;
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_row = 8 * r.len().max(1);
+    let lanes = ctx
+        .lanes(Level::Threads, q.len())
+        .min((chunk_bytes / per_row).max(1));
+    let rows = (chunk_bytes / lanes / per_row).clamp(1, q.len());
+    let tasks = q.len().div_ceil(rows);
+    let lanes = lanes.min(tasks);
+    let mut scratch = (0..lanes)
+        .map(|_| ctx.allocate::<f64>(rows * r.len()))
+        .collect::<Result<Vec<_>>>()?;
     let weighted: Vec<f64> = r.iter().zip(values).map(|(r, v)| v * r * r).collect();
-    let mut out = Vec::with_capacity(q.len());
-    for chunk in q.chunks(rows) {
+    let parts = ctx.map_tasks(Level::Threads, &mut scratch, tasks, |scratch, task| {
+        let chunk = &q[task * rows..((task + 1) * rows).min(q.len())];
         for (row, &x) in scratch.as_mut_slice().chunks_mut(r.len()).zip(chunk) {
             for ((cell, &radius), &w) in row.iter_mut().zip(r).zip(&weighted) {
                 *cell = spherical_bessel(l as i32, x * radius) * w;
             }
         }
-        for row in scratch.as_slice().chunks(r.len()).take(chunk.len()) {
-            out.push(integrate(r, row)?);
-        }
-    }
-    Ok(out)
+        scratch
+            .as_slice()
+            .chunks(r.len())
+            .take(chunk.len())
+            .map(|row| integrate(r, row))
+            .collect::<Result<Vec<f64>>>()
+    })?;
+    Ok(parts.into_iter().flatten().collect())
 }
 
 /// `F_L(q)` of one shape on a smooth C^2 not-a-knot cubic spline table.
@@ -315,6 +392,7 @@ impl Shapes {
         }
 
         if !needed.is_empty() {
+            let _stage = ctx.stage("shape tables");
             let mut newly_computed = Vec::new();
             for (radius, l) in needed {
                 let r = linspace(0., radius, SHAPE_POINTS);

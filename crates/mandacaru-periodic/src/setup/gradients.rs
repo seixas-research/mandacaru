@@ -10,7 +10,7 @@
 use super::{
     electrostatics::coulomb,
     ions::{LocalPotential, ION_PAIR_REACH, SPHERE_AZIMUTHAL, SPHERE_POLAR, SPHERE_RADIAL},
-    shapes::{visit_lattice, Shapes, Sites, Transient},
+    shapes::{visit_lattice, Shapes, Sites, Transient, Units},
 };
 use crate::invalid;
 use mandacaru_math::{angular, reciprocal, Context, Result, SpatialGrid};
@@ -239,10 +239,54 @@ impl DenseGradients {
     }
 }
 
+/// The sums of [`dense_gradients`] over wave vectors, one list per axis: `mx` (the pair matrix),
+/// `px` and `qx` (the ion terms of a channel, of the channel and the atom) and `ex` (the ion
+/// energy of an atom).
+struct AxisSums {
+    mx: Vec<Vec<Complex64>>,
+    px: Vec<Vec<Complex64>>,
+    qx: Vec<Vec<Complex64>>,
+    ex: Vec<Vec<f64>>,
+}
+impl AxisSums {
+    fn zero(rows: usize, atoms: usize) -> Self {
+        Self {
+            mx: vec![vec![ZERO; rows * rows]; 3],
+            px: vec![vec![ZERO; rows]; 3],
+            qx: vec![vec![ZERO; rows * atoms]; 3],
+            ex: vec![vec![0.; atoms]; 3],
+        }
+    }
+    /// Adds the sums of a closed unit of vectors to these totals and clears them.
+    fn absorb(&mut self, unit: &mut Self) {
+        for (total, running) in self.mx.iter_mut().zip(&mut unit.mx) {
+            for (t, r) in total.iter_mut().zip(running.iter_mut()) {
+                *t += std::mem::replace(r, ZERO);
+            }
+        }
+        for (total, running) in self.px.iter_mut().zip(&mut unit.px) {
+            for (t, r) in total.iter_mut().zip(running.iter_mut()) {
+                *t += std::mem::replace(r, ZERO);
+            }
+        }
+        for (total, running) in self.qx.iter_mut().zip(&mut unit.qx) {
+            for (t, r) in total.iter_mut().zip(running.iter_mut()) {
+                *t += std::mem::replace(r, ZERO);
+            }
+        }
+        for (total, running) in self.ex.iter_mut().zip(&mut unit.ex) {
+            for (t, r) in total.iter_mut().zip(running.iter_mut()) {
+                *t += std::mem::replace(r, 0.);
+            }
+        }
+    }
+}
+
 /// The derivative of [`super::electrostatics::couplings`] (same cutoff, same `G` set): with
 /// `g_a(G) ~ exp(-i G.R_owner(a))`, `dU[a,b] = (1/V) sum K (i G) g_a^* g_b (delta_aA - delta_bA)`,
 /// `dU_ion[a]` the same against the ions with the ion of `A` differentiated, and
 /// `dE_ion = (1/V) sum K Re[ion^* (-i G) ion_A]`. The on-site tail beyond the cutoff does not move.
+/// The units of the sums are those of [`super::electrostatics::couplings`].
 pub fn dense_gradients(
     ctx: &Context,
     shapes: &Shapes,
@@ -254,58 +298,78 @@ pub fn dense_gradients(
     let (rows, atoms) = (sites.channels.len(), sites.atoms.len());
     let volume = sites.volume();
     let sigma2 = sites.sigma * sites.sigma;
-    let block = (Transient::of(ctx).dense_bytes / ((rows + atoms + 2) * 16 + 64)).max(1);
-    let _scratch = ctx.reserve(mandacaru_math::product(&[
-        block,
-        (rows + atoms + 2) * 16 + 64,
+    let per_vector = (rows + atoms + 2) * 16 + 64;
+    let block = Transient::of(ctx).chunk(per_vector);
+    let _scratch = ctx.reserve(mandacaru_math::product(&[block, per_vector])?)?;
+    // Two `AxisSums`: the totals and the running sums of the open unit.
+    let _running = ctx.reserve(mandacaru_math::product(&[
+        2,
+        3,
+        rows * rows + rows + rows * atoms + atoms,
+        16,
     ])?)?;
     let mut f = vec![ZERO; rows * block];
     let mut ion_of = vec![ZERO; atoms * block];
-    let mut mx = vec![vec![ZERO; rows * rows]; 3];
-    let mut px = vec![vec![ZERO; rows]; 3];
-    let mut qx = vec![vec![ZERO; rows * atoms]; 3];
-    let mut ex = vec![vec![0.; atoms]; 3];
-    visit_lattice(&sites.reciprocal()?, cutoff, true, block, &mut |vectors| {
-        let m = vectors.len();
-        shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
-        let mut k = vec![0.; m];
-        let mut ion = vec![ZERO; m];
-        for (g, v) in vectors.iter().enumerate() {
-            k[g] = coulomb(*v);
-            let envelope = (-0.5 * sigma2 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).exp();
-            for (a, atom) in sites.atoms.iter().enumerate() {
-                let angle =
-                    -(v[0] * atom.center[0] + v[1] * atom.center[1] + v[2] * atom.center[2]);
-                let value = Complex64::new(angle.cos(), angle.sin()) * (-atom.charge * envelope);
-                ion_of[a * m + g] = value;
-                ion[g] += value;
-            }
-        }
-        for axis in 0..3 {
-            // `-i G_axis` of every vector: the derivative of a phase `exp(-i G.R)`.
-            let down: Vec<Complex64> = vectors.iter().map(|v| MINUS_I * v[axis]).collect();
-            for a in 0..rows {
-                let weighted: Vec<Complex64> = (0..m).map(|g| f[a * m + g].conj() * k[g]).collect();
-                let raised: Vec<Complex64> = (0..m).map(|g| weighted[g] * -down[g]).collect();
-                for b in 0..rows {
-                    mx[axis][a * rows + b] +=
-                        (0..m).map(|g| raised[g] * f[b * m + g]).sum::<Complex64>();
+    let mut total = AxisSums::zero(rows, atoms);
+    // The running sums of the open unit of vectors, added to the totals when the unit closes.
+    let mut open = AxisSums::zero(rows, atoms);
+    let mut units = Units::new(Transient::unit(per_vector));
+    visit_lattice(&sites.reciprocal()?, cutoff, true, block, &mut |all| {
+        for (piece, closes) in units.pieces(all.len()) {
+            let vectors = &all[piece];
+            let m = vectors.len();
+            shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
+            let mut k = vec![0.; m];
+            let mut ion = vec![ZERO; m];
+            for (g, v) in vectors.iter().enumerate() {
+                k[g] = coulomb(*v);
+                let envelope = (-0.5 * sigma2 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).exp();
+                for (a, atom) in sites.atoms.iter().enumerate() {
+                    let angle =
+                        -(v[0] * atom.center[0] + v[1] * atom.center[1] + v[2] * atom.center[2]);
+                    let value =
+                        Complex64::new(angle.cos(), angle.sin()) * (-atom.charge * envelope);
+                    ion_of[a * m + g] = value;
+                    ion[g] += value;
                 }
-                px[axis][a] += (0..m).map(|g| raised[g] * ion[g]).sum::<Complex64>();
+            }
+            for axis in 0..3 {
+                // `-i G_axis` of every vector: the derivative of a phase `exp(-i G.R)`.
+                let down: Vec<Complex64> = vectors.iter().map(|v| MINUS_I * v[axis]).collect();
+                for a in 0..rows {
+                    let weighted: Vec<Complex64> =
+                        (0..m).map(|g| f[a * m + g].conj() * k[g]).collect();
+                    let raised: Vec<Complex64> = (0..m).map(|g| weighted[g] * -down[g]).collect();
+                    for b in 0..rows {
+                        open.mx[axis][a * rows + b] = (0..m)
+                            .map(|g| raised[g] * f[b * m + g])
+                            .fold(open.mx[axis][a * rows + b], |sum, term| sum + term);
+                    }
+                    open.px[axis][a] = (0..m)
+                        .map(|g| raised[g] * ion[g])
+                        .fold(open.px[axis][a], |sum, term| sum + term);
+                    for atom in 0..atoms {
+                        open.qx[axis][a * atoms + atom] = (0..m)
+                            .map(|g| weighted[g] * down[g] * ion_of[atom * m + g])
+                            .fold(open.qx[axis][a * atoms + atom], |sum, term| sum + term);
+                    }
+                }
                 for atom in 0..atoms {
-                    qx[axis][a * atoms + atom] += (0..m)
-                        .map(|g| weighted[g] * down[g] * ion_of[atom * m + g])
-                        .sum::<Complex64>();
+                    open.ex[axis][atom] = (0..m)
+                        .map(|g| k[g] * (ion[g].conj() * down[g] * ion_of[atom * m + g]).re)
+                        .fold(open.ex[axis][atom], |sum, term| sum + term);
                 }
             }
-            for atom in 0..atoms {
-                ex[axis][atom] += (0..m)
-                    .map(|g| k[g] * (ion[g].conj() * down[g] * ion_of[atom * m + g]).re)
-                    .sum::<f64>();
+            if closes {
+                total.absorb(&mut open);
             }
         }
         Ok(())
     })?;
+    if units.open() {
+        total.absorb(&mut open);
+    }
+    let AxisSums { mx, px, qx, ex } = total;
     let mut items = Vec::with_capacity(atoms * 3);
     for atom in 0..atoms {
         for axis in 0..3 {
@@ -350,8 +414,12 @@ fn derivative_sum(
     }
     let shape = grid.index.shape();
     let b = reciprocal::reciprocal_cell(grid)?;
-    let block = (Transient::of(ctx).dense_bytes / ((2 * rows + 1) * 16 + 64)).max(1);
-    let _scratch = ctx.reserve(mandacaru_math::product(&[block, (2 * rows + 1) * 16 + 64])?)?;
+    let per_vector = (2 * rows + 1) * 16 + 64;
+    let (unit, block) = (
+        Transient::unit(per_vector),
+        Transient::of(ctx).chunk(per_vector),
+    );
+    let _scratch = ctx.reserve(mandacaru_math::product(&[block, per_vector])?)?;
     let mut f = vec![ZERO; rows * block];
     let mut accumulate =
         |vectors: &[[f64; 3]], values: &[Complex64], weight: &[Complex64], sign: f64| {
@@ -373,27 +441,32 @@ fn derivative_sum(
         evaluate(&vectors, &mut f[..rows * m])?;
         accumulate(&vectors, &f[..rows * m], &weights[start..start + m], 1.);
     }
+    // The alias entries come in ranges the problem fixes (`unit`): the terms of a range are added
+    // all aliased first, then all in the box, whatever the size of the pieces the budget holds.
     let table = reciprocal::alias_table(ctx, grid)?;
     let mut alias = vec![ZERO; rows * block.min(table.len()).max(1)];
-    for range in table.blocks(block) {
-        let m = range.len();
-        if alias.len() < rows * m {
-            alias.resize(rows * m, ZERO);
+    for range in table.blocks(unit) {
+        for sign in [1., -1.] {
+            for first in (range.start..range.end).step_by(block) {
+                let piece = first..(first + block).min(range.end);
+                let m = piece.len();
+                let scaled: Vec<Complex64> = piece
+                    .clone()
+                    .map(|e| weights[table.index[e]] * table.weights[e])
+                    .collect();
+                if sign > 0. {
+                    let aliased = &table.vectors[piece];
+                    evaluate(aliased, &mut alias[..rows * m])?;
+                    accumulate(aliased, &alias[..rows * m], &scaled, sign);
+                } else {
+                    let boxed: Vec<[f64; 3]> = piece
+                        .map(|e| reciprocal::box_vector(&b, shape, table.index[e]))
+                        .collect();
+                    evaluate(&boxed, &mut alias[..rows * m])?;
+                    accumulate(&boxed, &alias[..rows * m], &scaled, sign);
+                }
+            }
         }
-        let aliased = &table.vectors[range.clone()];
-        let boxed: Vec<[f64; 3]> = range
-            .clone()
-            .map(|e| reciprocal::box_vector(&b, shape, table.index[e]))
-            .collect();
-        let scaled: Vec<Complex64> = range
-            .clone()
-            .map(|e| weights[table.index[e]] * table.weights[e])
-            .collect();
-        evaluate(aliased, &mut alias[..rows * m])?;
-        accumulate(aliased, &alias[..rows * m], &scaled, 1.);
-        let mut at_box = vec![ZERO; rows * m];
-        evaluate(&boxed, &mut at_box)?;
-        accumulate(&boxed, &at_box, &scaled, -1.);
     }
     Ok(out)
 }

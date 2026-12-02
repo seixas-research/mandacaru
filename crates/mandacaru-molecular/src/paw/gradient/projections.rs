@@ -8,12 +8,13 @@
 //! `G = <grad chi_a' | p_q>` on the same rule. Every energy term that depends on
 //! the geometry through `C` is a matrix `Gamma = dE / dC` contracted with `G`.
 use super::{
-    super::{projection, projection_points, scalar_spheres, Setup},
+    super::{projection, projection_points, scalar_spheres, ProjectorSphere, Setup},
     compensation::{Channel, Moments},
     Occupied,
 };
-use crate::MolecularIntegrals;
-use mandacaru_math::Result;
+use crate::{invalid, MolecularIntegrals};
+use mandacaru_basis::RadialMemo;
+use mandacaru_math::{product, Error, Result};
 use nalgebra::{DMatrix, DVector};
 
 fn sym(m: &DMatrix<f64>) -> DMatrix<f64> {
@@ -58,6 +59,11 @@ pub(super) fn project(
 }
 
 /// `G^axis[atom][a', q]`, the derivative samples of the projections.
+///
+/// The unit of work is one projector sphere of one atom. A projector belongs to one sphere, and
+/// `G[a', q]` only receives the points of the sphere of `q`, in the order of that sphere's own
+/// rule, so a sphere's task gives each element of its columns the sum it always had; the columns
+/// are copied into place.
 pub(super) fn derivative_samples(
     setup: &Setup,
     integrals: &MolecularIntegrals,
@@ -65,12 +71,24 @@ pub(super) fn derivative_samples(
     let m = integrals.m();
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
-    let compute_atom = |a: usize| -> Result<[DMatrix<f64>; 3]> {
+    let spheres: Vec<Vec<ProjectorSphere<'_>>> = setup
+        .atoms
+        .iter()
+        .map(|&s| scalar_spheres(&setup.species[s], &setup.species_terms[s]))
+        .collect();
+    // The `3 k m` numbers of sphere `sphere` of atom `a` (`k` columns): `[axis][column][a']`.
+    let compute_sphere = |a: usize, sphere: usize| -> Result<Vec<f64>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
         let terms = &setup.species_terms[s];
         let p = terms.projectors.len();
-        let mut samples = [(); 3].map(|_| DMatrix::<f64>::zeros(m, p));
+        let entries = &spheres[a][sphere].entries;
+        let k = entries.len();
+        let mut slot = vec![usize::MAX; p];
+        for (j, entry) in entries.iter().enumerate() {
+            slot[entry.0] = j;
+        }
+        let mut samples = vec![0.; 3 * k * m];
         let r_proj_max = species
             .channels
             .iter()
@@ -104,15 +122,27 @@ pub(super) fn derivative_samples(
             })
             .collect();
 
+        let mut memo = RadialMemo::default();
         projection_points(
-            &scalar_spheres(species, terms),
+            std::slice::from_ref(&spheres[a][sphere]),
             terms.projectors.len(),
             |offset, target| {
-                let active_targets: Vec<(usize, f64)> = target
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(q, &t)| if t != 0. { Some((q, t)) } else { None })
-                    .collect();
+                // `projection_points` zero-fills `target` at every point and sets only the
+                // entries of the one sphere it is given, which are the entries `slot` numbers
+                // (`scalar_spheres` gives a sphere the projectors of its channel, each once and
+                // below `p`), so a nonzero target always has a column here. The check turns a
+                // broken invariant into an error instead of an index past the samples.
+                let mut active_targets: Vec<(usize, f64)> = Vec::new();
+                for (q, &t) in target.iter().enumerate() {
+                    if t != 0. {
+                        if slot[q] == usize::MAX {
+                            return Err(invalid(format!(
+                                "projector {q} has a nonzero target outside its sphere"
+                            )));
+                        }
+                        active_targets.push((slot[q], t));
+                    }
+                }
                 if active_targets.is_empty() {
                     return Ok(());
                 }
@@ -125,10 +155,10 @@ pub(super) fn derivative_samples(
                     if r2 > support2 {
                         continue;
                     }
-                    let gradient = orbital.gradient(point);
-                    for &(q, t) in &active_targets {
+                    let gradient = orbital.gradient_with(point, &mut memo);
+                    for &(column, t) in &active_targets {
                         for axis in 0..3 {
-                            samples[axis][(i, q)] += gradient[axis] * t;
+                            samples[(axis * k + column) * m + i] += gradient[axis] * t;
                         }
                     }
                 }
@@ -138,11 +168,57 @@ pub(super) fn derivative_samples(
         Ok(samples)
     };
 
-    integrals.context.run(|| {
-        mandacaru_kernels::runtime::run_tasks((0..n_atoms).map(|a| move || compute_atom(a)))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-    })
+    // Reserved before the tasks allocate: every sphere's samples are held until they are copied,
+    // and an atom's three matrices are built while the later spheres' samples still wait, so the
+    // most the function holds at once is all the samples and the widest atom's matrices.
+    let (mut samples_bytes, mut widest) = (0usize, 0usize);
+    for (around, &s) in spheres.iter().zip(&setup.atoms) {
+        let columns: usize = around.iter().map(|sphere| sphere.entries.len()).sum();
+        samples_bytes = samples_bytes
+            .checked_add(product(&[3, m, columns, 8])?)
+            .ok_or(Error::Overflow)?;
+        let projectors = setup.species_terms[s].projectors.len();
+        widest = widest.max(product(&[3, m, projectors, 8])?);
+    }
+    let _held = integrals
+        .context
+        .reserve(samples_bytes.checked_add(widest).ok_or(Error::Overflow)?)?;
+    let tasks: Vec<(usize, usize)> = (0..n_atoms)
+        .flat_map(|a| (0..spheres[a].len()).map(move |sphere| (a, sphere)))
+        .collect();
+    let compute_sphere = &compute_sphere;
+    let parts = integrals.context.run(|| {
+        mandacaru_kernels::runtime::run_tasks(
+            tasks
+                .iter()
+                .map(|&(a, sphere)| move || compute_sphere(a, sphere)),
+        )
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+    })?;
+    // The tasks are in atom order, sphere after sphere: an atom's matrices are made when its first
+    // sphere is reached and each sphere's samples are freed once copied.
+    let mut parts = parts.into_iter();
+    let mut out: Vec<[DMatrix<f64>; 3]> = Vec::with_capacity(n_atoms);
+    for (around, &s) in spheres.iter().zip(&setup.atoms) {
+        let p = setup.species_terms[s].projectors.len();
+        let mut matrices = [(); 3].map(|_| DMatrix::<f64>::zeros(m, p));
+        for sphere in around {
+            let part = parts
+                .next()
+                .ok_or_else(|| invalid("a sphere of the projections has no samples"))?;
+            let k = sphere.entries.len();
+            for (axis, matrix) in matrices.iter_mut().enumerate() {
+                for (j, entry) in sphere.entries.iter().enumerate() {
+                    for i in 0..m {
+                        matrix[(i, entry.0)] = part[(axis * k + j) * m + i];
+                    }
+                }
+            }
+        }
+        out.push(matrices);
+    }
+    Ok(out)
 }
 
 /// `Pi[atom][orbital]`, the derivative of the energy with respect to the

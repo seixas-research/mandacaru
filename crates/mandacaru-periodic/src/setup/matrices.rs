@@ -352,6 +352,7 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
 
     let points_slice = [mesh.points()[0], mesh.points()[1], mesh.points()[2]];
 
+    let spin_orbit_stage = ctx.stage("spin-orbit matrices");
     let so_buffer = if let Some(couplings) = assembly.spin_orbit_couplings {
         if !couplings.is_empty() {
             Some(spin_orbit::matrices(
@@ -373,7 +374,10 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
         None
     };
 
+    drop(spin_orbit_stage);
+
     // Evaluate augmentation projections C once across all k-points: (nk, m, p)
+    let projections_stage = ctx.stage("projector projections");
     let all_c_buf = spheres::projections(
         ctx,
         assembly.shells,
@@ -381,8 +385,10 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
         assembly.kpoints_cart,
         assembly.projectors,
     )?;
+    drop(projections_stage);
 
     // Evaluate short-range local potential matrix V_sr once across all k-points: (nk, m, m)
+    let short_range_stage = ctx.stage("short-range matrices");
     let mut all_v_sr = ctx.allocate::<Complex64>(product(&[nk, m, m])?)?;
     all_v_sr.as_mut_slice().fill(Complex64::new(0., 0.));
     for (a_idx, pot) in assembly.potentials.iter().enumerate() {
@@ -404,6 +410,8 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
             *dst += *src;
         }
     }
+
+    drop(short_range_stage);
 
     let all_c = all_c_buf.as_slice();
     let all_v_sr_slice = all_v_sr.as_slice();

@@ -5,7 +5,7 @@
 //!
 //! Every dense sum runs in column blocks whose bytes are reserved from the
 //! context; the block size follows `Transient::dense_bytes`, never the grid.
-use super::shapes::{visit_lattice, Shapes, Sites, Transient};
+use super::shapes::{visit_lattice, Shapes, Sites, Transient, Units};
 use mandacaru_math::{reciprocal, Buffer, Context, Result, SpatialGrid};
 use num_complex::Complex64;
 use std::f64::consts::PI;
@@ -115,6 +115,10 @@ pub struct Couplings {
 /// `U[a,b] = (1/Omega) sum_{G != 0, |G| <= cutoff} g_a^*(G) (4 pi / G^2) g_b(G)`
 /// plus the on-site tail beyond the cutoff on the diagonal, `U_ion[a]` the same
 /// sum against the Gaussian ions and `E_ion = (1/2 Omega) sum 4 pi/G^2 |ion|^2`.
+///
+/// The sums over `G` add their terms in fixed units of [`Transient::unit`] vectors, each unit
+/// into a running sum joined to the total when the unit is complete; the memory limit only sizes
+/// the blocks of vectors held at a time (`Transient::chunk`), so it leaves the bits alone.
 pub fn couplings(ctx: &Context, shapes: &Shapes, sites: &Sites, cutoff: f64) -> Result<Couplings> {
     sites.check()?;
     let rows = sites.channels.len();
@@ -122,38 +126,61 @@ pub fn couplings(ctx: &Context, shapes: &Shapes, sites: &Sites, cutoff: f64) -> 
     let mut u = ctx.allocate::<Complex64>(rows * rows)?;
     let mut u_ion = ctx.allocate::<Complex64>(rows)?;
     let mut e_ion = 0.;
-    let block = columns(ctx, rows.max(1));
+    let per_vector = rows.max(1) * 16 + 64;
+    let block = Transient::of(ctx).chunk(per_vector);
     let _scratch = ctx.reserve(mandacaru_math::product(&[block, rows * 16 + 64])?)?;
+    let _running = ctx.reserve(mandacaru_math::product(&[rows * rows + rows, 16])?)?;
     let mut f = vec![Complex64::default(); rows * block];
     let mut weighted = vec![Complex64::default(); block];
     let (mut k, mut ion) = (vec![0.; block], vec![Complex64::default(); block]);
-    visit_lattice(&sites.reciprocal()?, cutoff, true, block, &mut |vectors| {
-        let m = vectors.len();
-        shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
-        for (g, v) in vectors.iter().enumerate() {
-            k[g] = coulomb(*v);
-            ion[g] = ion_transform(sites, *v);
-            e_ion += 0.5 * k[g] * ion[g].norm_sqr();
+    // The running sums of the open unit, added to `u` and `u_ion` when it closes.
+    let mut unit_u = vec![Complex64::default(); rows * rows];
+    let mut unit_ion = vec![Complex64::default(); rows];
+    let close = |total: &mut [Complex64], running: &mut [Complex64]| {
+        for (t, r) in total.iter_mut().zip(running.iter_mut()) {
+            *t += *r;
+            *r = Complex64::default();
         }
-        for a in 0..rows {
-            for g in 0..m {
-                weighted[g] = f[a * m + g].conj() * k[g];
+    };
+    let mut units = Units::new(Transient::unit(per_vector));
+    visit_lattice(&sites.reciprocal()?, cutoff, true, block, &mut |all| {
+        for (piece, closes) in units.pieces(all.len()) {
+            let vectors = &all[piece];
+            let m = vectors.len();
+            shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
+            for (g, v) in vectors.iter().enumerate() {
+                k[g] = coulomb(*v);
+                ion[g] = ion_transform(sites, *v);
+                e_ion += 0.5 * k[g] * ion[g].norm_sqr();
             }
-            for b in a..rows {
-                let mut sum = Complex64::default();
+            for a in 0..rows {
                 for g in 0..m {
-                    sum += weighted[g] * f[b * m + g];
+                    weighted[g] = f[a * m + g].conj() * k[g];
                 }
-                u.as_mut_slice()[a * rows + b] += sum;
+                for b in a..rows {
+                    let mut sum = unit_u[a * rows + b];
+                    for g in 0..m {
+                        sum += weighted[g] * f[b * m + g];
+                    }
+                    unit_u[a * rows + b] = sum;
+                }
+                let mut sum = unit_ion[a];
+                for g in 0..m {
+                    sum += weighted[g] * ion[g];
+                }
+                unit_ion[a] = sum;
             }
-            let mut sum = Complex64::default();
-            for g in 0..m {
-                sum += weighted[g] * ion[g];
+            if closes {
+                close(u.as_mut_slice(), &mut unit_u);
+                close(u_ion.as_mut_slice(), &mut unit_ion);
             }
-            u_ion.as_mut_slice()[a] += sum;
         }
         Ok(())
     })?;
+    if units.open() {
+        close(u.as_mut_slice(), &mut unit_u);
+        close(u_ion.as_mut_slice(), &mut unit_ion);
+    }
     for a in 0..rows {
         for b in a..rows {
             let value = u.as_slice()[a * rows + b] / volume;

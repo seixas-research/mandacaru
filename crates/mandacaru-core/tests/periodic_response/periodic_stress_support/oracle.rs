@@ -345,6 +345,16 @@ pub fn xc_wave_derivative(w: &World, a: usize, b: usize, step: f64) -> f64 {
     grid.index.dv() * plus.iter().zip(&minus).map(|(p, m)| p - m).sum::<f64>() / (2. * step)
 }
 
+/// [`xc_wave_derivative`] by a Richardson pair `(4 D(h) - D(2h)) / 3`, whose truncation error is of
+/// order `h^4`: the term is a few 1e-5 Ha on a small cell, so the node differences of a small step
+/// sit on their roundoff floor (about 1e-11 Ha, rising as `1/h`) above the gate, and a larger step
+/// with the pair is accurate to about 1e-13 Ha.
+pub fn xc_wave_richardson(w: &World, a: usize, b: usize, step: f64) -> f64 {
+    let one = xc_wave_derivative(w, a, b, step);
+    let two = xc_wave_derivative(w, a, b, 2. * step);
+    (4. * one - two) / 3.
+}
+
 /// `deg sum_k w_k Re tr[D T]` at the strained cell: the kinetic piece alone (the oracle of the
 /// symbol control, which needs no sphere).
 pub fn kinetic_energy(w: &World, eps: &Eps) -> f64 {
