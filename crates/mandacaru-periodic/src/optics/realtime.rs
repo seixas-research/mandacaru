@@ -29,22 +29,25 @@
 //! with them ([`sym_spin_fields`]) exactly as the SCF does, and the vector sums over k (the
 //! paramagnetic momentum, whose part along `e` is the stars' sum itself) are completed by
 //! `(1/|G|) sum R v` ([`sym_vector`]). The observable along `e` is the whole-mesh one up to
-//! round-off. The band sum of the diamagnetic balance is still taken on the whole mesh (one
-//! pass of the SCF's potential at every k). A run stays on the whole mesh, and says why
-//! ([`CrystalRealTime::whole_because`]), when the SCF used no symmetry (it may hold a broken
-//! symmetry the group would project out; `symmetry="time_reversal"` is one of these, and the
-//! reason says so) or `Request::mesh` is not the SCF's mesh (the group of
-//! another mesh may hold operations the SCF's own mesh dropped), for a spinor crystal with DFT+U
-//! or a meta-GGA and for `formulation="moved"` with DFT+U (their shell occupations and kinetic
-//! current have no symmetrizer there). `direction="all"` prepares each axis on its own mesh.
+//! round-off. The band sum of the diamagnetic balance is taken on the same stars
+//! ([`Prepared::band_stars`], one pass of the SCF's potential at each): its scalars are the
+//! stars' sums, and its vector `N_dia e` is completed by the same group average. A run stays on
+//! the whole mesh, and says why ([`CrystalRealTime::whole_because`]), only when the SCF used no
+//! symmetry (it may hold a broken symmetry the group would project out;
+//! `symmetry="time_reversal"` is one of these, and the reason says so) or `Request::mesh` is
+//! not the SCF's mesh (the group of another mesh may hold operations the SCF's own mesh
+//! dropped). `direction="all"` prepares each axis on its own mesh.
 //!
 //! **A spinor crystal** is reduced by the same unitary operations. Its charge is a scalar and
 //! its magnetization (a magnetic crystal's, four Pauli channels) an axial vector that an
 //! operation maps by `det(R) R`; both are completed where the spinor density is built
 //! (`spinor::density` through `sym_field` and `sym_pauli_fields`), the potentials
 //! likewise, and the spin-orbit term is the same at every k. The SU(2) lift of an operation
-//! acts on the states, which no sum of the propagation reads: it reads the grid fields and the
-//! current. The anti-unitary operations of a magnetic group are dropped like time reversal, so
+//! acts on the states, which the sums over k read only through the grid fields and the current
+//! (none of which needs the lift) and, with DFT+U, through the shell occupations: a spinor
+//! shell's `(2(2l+1))^2` occupation matrix is completed with the lift against the orbital table
+//! (`Averager::apply_spinor`), whose sense only a spin-orbit crystal can tell apart.
+//! The anti-unitary operations of a magnetic group are dropped like time reversal, so
 //! the group of the field is the unitary part of the SCF's magnetic group with `R e = e`; the
 //! setup takes the SCF's moment directions for it.
 //!
@@ -107,7 +110,7 @@
 use super::{
     super::{
         bloch_mesh::{MeshIndex, Sampler},
-        fields::{bloch_gradients, sym_polar_fields},
+        fields::{bloch_gradients, complete_spinor_kinetic, sym_polar_fields, sym_spinor_currents},
         hubbard_symmetry::Averager,
         invalid,
         setup::{
@@ -125,7 +128,7 @@ use super::{
     },
     momentum::{
         basis_momenta_with, basis_momenta_with_hubbard, check_inversion_closed, hubbard_operator,
-        kinetic_potential, one_center_momentum, transitions,
+        kinetic_potential, one_center_momentum, transitions, Stars,
     },
 };
 use mandacaru_math::{
@@ -485,11 +488,11 @@ pub fn scf_mesh(setup: &PeriodicSetup) -> Result<[usize; 3]> {
 /// little group of the field may reduce it (module documentation). The one eligibility rule: a
 /// run is reduced only where every sum over k that the reduction replaces by a sum over stars is
 /// either a scalar field of the grid (symmetrized there with the same operations), a magnetization
-/// (a spinor crystal's axial vector, `sym_pauli_fields`), a polar vector field
-/// ([`sym_polar_fields`]), the shell occupations of DFT+U ([`Averager::in_field`]) or a vector
-/// (symmetrized by [`sym_vector`]).
+/// (a spinor crystal's axial vector, `sym_pauli_fields`), a polar vector field or a spinor's
+/// spin-current tensor ([`sym_polar_fields`], [`sym_spinor_currents`]), the shell occupations of
+/// DFT+U ([`Averager::in_field`]) or a vector (symmetrized by [`sym_vector`]). Every such sum
+/// is completed, so what stays whole is a property of the SCF and the mesh, not of the model.
 pub fn whole_because(sampler: &Sampler<'_>, request: &Request) -> Option<&'static str> {
-    let crystal = sampler.crystal;
     if !request.reduce {
         return Some("the reduction was switched off");
     }
@@ -510,23 +513,6 @@ pub fn whole_because(sampler: &Sampler<'_>, request: &Request) -> Option<&'stati
         .is_some_and(|size| scf_mesh(sampler.setup).ok() != Some(size))
     {
         return Some("the propagation mesh is not the SCF's, whose operations kept its own mesh");
-    }
-    // A spinor crystal's charge (a scalar) and magnetization (an axial vector) are completed by
-    // the unitary operations through the spinor density's own symmetrizers, and its current by
-    // `sym_vector`; what a spinor crystal adds beyond them has no symmetrizer on the spinor.
-    let hubbard = crystal.hubbard.as_ref().is_some_and(|h| h.is_active());
-    if crystal.spinor && hubbard {
-        return Some("the shell occupations of a spinor crystal's DFT+U are not symmetrized");
-    }
-    if crystal.spinor
-        && mandacaru_models::functional(&crystal.functional).is_ok_and(|f| f.requires_tau)
-    {
-        return Some("the kinetic current of a spinor crystal's meta-GGA is not symmetrized");
-    }
-    // The moved basis lists the stars' points shifted by the field, which the shell occupations
-    // of DFT+U are not completed on.
-    if request.formulation == Formulation::Moved && hubbard {
-        return Some("the shell occupations of DFT+U are not symmetrized on the moved mesh");
     }
     None
 }
@@ -934,6 +920,7 @@ impl<'a> CrystalMap<'a> {
 
 impl FockMap for CrystalMap<'_> {
     fn evaluate(&mut self, time: f64, densities: &[Matrix]) -> Result<Evaluation> {
+        let _stage = self.crystal.context.stage("Fock build");
         let (matrices, energy) = self.in_field(densities, self.field(time))?;
         Ok(Evaluation { matrices, energy })
     }
@@ -947,6 +934,9 @@ pub struct Prepared {
     pub crystal: Crystal,
     pub mesh: [usize; 3],
     pub direction: [f64; 3],
+    /// The points of the diamagnetic band sum: the whole mesh, or the stars of the field's little
+    /// group (the propagation's own, unshifted in F2, whose bands sit at `k + A`).
+    pub band_stars: Stars,
     /// `P_o(k)` per k-point along the three axes, Hermitian, in the Loewdin frame.
     pub momenta: Vec<[Matrix; 3]>,
     /// The occupied orbitals of every `(spin, k)` channel (index `s * nk + k`), the lowest bands of
@@ -1176,6 +1166,7 @@ fn prepare_moved(
         crystal: c,
         mesh: fixed.mesh,
         direction: fixed.direction,
+        band_stars: fixed.band_stars,
         momenta,
         channels,
         ground,
@@ -1212,6 +1203,16 @@ fn prepare_on(
         }),
     )?;
     let nk = c.points.len();
+    // The diamagnetic band sum visits the propagation's own points at their own weights: the
+    // stars of the field's little group, or the whole mesh in mesh order.
+    let band_stars = if whole_because.is_none() {
+        Stars::listed(
+            c.points.iter().map(|p| p.fractional).collect(),
+            c.points.iter().map(|p| p.weight).collect(),
+        )?
+    } else {
+        Stars::whole(&MeshIndex::new(size, [0.; 3])?)?
+    };
     let n = c.grid.index.points();
     let bands = c.bands();
     let tasks = product(&[c.spins, nk])?;
@@ -1232,7 +1233,7 @@ fn prepare_on(
         // frozen-Hamiltonian velocity carries the meta-GGA commutator `1/2 (v_tau p + p v_tau)`.
         // For `kernel="adiabatic"`, `gauge_invariant_kinetic` already couples `A` into `tau~`.
         let kin = if request.kernel == Kernel::Independent {
-            kinetic_potential(scf, state, s)
+            kinetic_potential(scf, state, s)?
         } else {
             None
         };
@@ -1363,6 +1364,7 @@ fn prepare_on(
         crystal: c,
         mesh: size,
         direction,
+        band_stars,
         momenta,
         channels,
         ground,

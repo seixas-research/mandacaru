@@ -47,12 +47,22 @@ harmonics are complex, so plain conjugation would be wrong for `m != 0`). This i
 option. A mesh of `N` points then builds `(N + s) / 2` of them, with `s = 2^(number of even axes)`:
 3 to 2 on a `(3, 1, 1)` mesh, 4 to 3 on `(4, 1, 1)`, 9 to 5 on `(3, 3, 1)` and 64 to 36 on
 `(4, 4, 4)`; a mesh of extent 2 along each axis has no pair and gains nothing. Against the build at
-every point the blocks differ by at most 2.7e-15 (the Lowdin matrix, an eigenproblem's rounding), the
-RHF energy per cell of an H2 chain by 1.6e-15 Ha and the one- and two-body forces by 1.8e-16 and
-5.6e-17 Ha/Bohr. A spin-orbit crystal, one with initial moments and a hybrid functional keep every
-point. Only the construction of the blocks is halved: the list of `N` points handed on, the stored
-Bloch samples, the fold onto the supercell and the contraction of the force still visit every point,
-and the saving is a count of blocks, not a time or a memory (neither was measured).
+every point the blocks and the one- and two-body forces agree to 1e-12 and the RHF energy per cell of
+an H2 chain to 1e-11 (the tests' gates); the measured misses are 2.7e-15 for the blocks (the Lowdin matrix,
+an eigenproblem's rounding), 1.6e-15 Ha for the energy per cell and 8.9e-16 and 5.6e-17 Ha/Bohr for
+the one- and two-body forces (the one-body figure depends on the order of the whole-mesh sum). A
+spin-orbit crystal, one with initial moments and a hybrid functional keep every point. The
+construction of the blocks and the contraction of the explicit one-body force visit one point of
+each pair, the pair weighing `2/N` and a self-conjugate point `1/N`; the moments of the
+compensation charge are completed with the conjugate partner's block, so the force equals the
+contraction over every point (H2 and N2 chains on `(3, 1, 1)`, H2 on `(3, 3, 1)`: the tests gate
+1e-12 and the measured misses are 4e-16 or smaller). The two-body force and its pair engine, the
+stored Bloch samples and the fold onto the supercell still visit every point. The saving is a
+count of points. A one-off measurement on Si DZP, which no test gates, took the one-body force on
+one thread 26.1 s over three points against 25.7 s over two, and 28.2 s over nine against 26.8 s
+over five (misses 3.9e-16 and 8.9e-16 Ha/Bohr), because a one-time cost on the first point (25 to
+30 s) dominates and each further point costs 0.38 s. No memory is saved, since the partners' samples
+are still stored.
 
 Because the orbitals and the ion potential are band-limited Fourier series, moving the atoms
 changes only phases: the energy is exactly invariant under any rigid translation of the crystal,
@@ -204,7 +214,8 @@ transfer, and its shot-path measurement plan is read from those parts with compl
 networks). The crystal
 point symmetry is not attached to
 the spinor model, except that `active_space={"symmetry": True}` labels the spinors by the
-double group at one k-point (mesh 1 x 1 x 1, dense two-body tensor) and prunes the
+double group of the operations that keep every momentum of the mesh (a subgroup of the little group
+of each `k`; any mesh, dense two-body tensor) and prunes the
 `adapt-vqe` pool, as for a spinor molecule (every other method keeps the whole pool and the run
 log says why; [the labels](#spinor-active-space-symmetry)); the pool of a spin-free crystal is
 pruned by its momentum and point symmetry for every method. A labeled model is not in the
@@ -471,7 +482,7 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
   (each raises; the PAW-LCAO supercell with the other options runs);
 - on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): `finite_size_correction()`
   (`NotImplementedError`: spin-free density matrices) and the crystal point symmetry of the spinor
-  model (not attached, but for the double-group labels of the active space at one k-point,
+  model (not attached, but for the double-group labels of the active space,
   [the labels](#spinor-active-space-symmetry)); the energy, the analytic forces, the quantum methods under either
   `crystal_orbitals` (including `active_space` and double-factorized `two_body`),
   the unfolded bands and DOS and the spectral function at the mesh points run, see

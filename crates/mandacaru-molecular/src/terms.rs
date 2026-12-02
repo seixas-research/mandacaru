@@ -354,6 +354,7 @@ impl<'a, 's> EnergyTerm<Molecule<'a, 's>> for XcTerm {
     ) -> Result<()> {
         let integrals = system.integrals;
         let ctx = &integrals.context;
+        let _stage = ctx.stage("exchange-correlation");
         let (name, field, orbital_gradients) =
             (system.name, system.field, system.orbital_gradients);
         let n = integrals.grid.index.points();

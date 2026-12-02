@@ -349,6 +349,61 @@ pub fn silicon_scf(
     solve_input(ctx, input, datasets, tolerance)
 }
 
+/// `cell` with the PAW-LCAO basis `size`, solved on its Gamma-centered `mesh` reduced by its
+/// space group (the datasets are `cell.library`'s, a spinor crystal on a spin-orbit library), to
+/// `tolerance`.
+pub fn symmetric_cell_scf(
+    ctx: &Context,
+    cell: &Cell,
+    size: &str,
+    tolerance: ScfTolerance,
+) -> (Arc<PeriodicSetup>, Solved) {
+    let mut species: Vec<&str> = vec![];
+    for symbol in &cell.symbols {
+        if !species.contains(symbol) {
+            species.push(symbol);
+        }
+    }
+    let datasets = species
+        .iter()
+        .map(|symbol| Arc::new(dataset(ctx, cell.library, symbol)))
+        .collect();
+    let input = SetupInput {
+        mesh: Some((cell.mesh, true)),
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: cell.lattice,
+        grid_shape: cell.grid,
+        atoms: cell
+            .symbols
+            .iter()
+            .zip(&cell.fractional)
+            .zip(&cell.moments)
+            .map(|((symbol, fractional), moment)| AtomSpec {
+                species: species.iter().position(|s| s == symbol).unwrap(),
+                symbol: (*symbol).into(),
+                fractional: *fractional,
+                moment: *moment,
+            })
+            .collect(),
+        kpoints_frac: vec![],
+        weights: vec![],
+        functional: cell.functional.into(),
+        precision: "float64".into(),
+        basis_size: size.into(),
+        spinor: cell.spinor,
+        spin: cell.spin,
+        symmetry: true,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: cell.hubbard.map(|text| Request::parse(text).unwrap()),
+        charge: None,
+    };
+    solve_input(ctx, input, datasets, tolerance)
+}
+
 /// H2 (1.4 Bohr bond along x) centered in a 6 x 8 x 8 Bohr cell: a centrosymmetric insulator.
 pub fn h2_chain(library: &'static str, functional: &'static str) -> Cell {
     Cell {

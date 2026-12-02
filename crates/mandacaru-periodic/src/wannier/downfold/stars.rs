@@ -74,8 +74,8 @@ pub struct QReduction {
     pub declined: Option<String>,
 }
 
-/// What the screening computes.
-pub(crate) enum Stars {
+/// What the screening computes: the mesh vectors of its stars, or the reason it takes them all.
+pub(crate) enum ScreeningPlan {
     /// Every mesh vector (cell index) with its representative, and the representatives, ascending.
     Reduced {
         reach: Vec<Reach>,
@@ -165,7 +165,11 @@ pub(crate) fn even_under_inversion(constrained: Constrained<'_>, size: [usize; 3
 
 /// The stars of the screening's mesh vectors under the operations of `crystal` that leave the
 /// constrained weights alone.
-pub(crate) fn find(crystal: &Crystal, cell: &Cell, constrained: Constrained<'_>) -> Result<Stars> {
+pub(crate) fn find(
+    crystal: &Crystal,
+    cell: &Cell,
+    constrained: Constrained<'_>,
+) -> Result<ScreeningPlan> {
     let size = cell.size;
     let cells = cell.cells;
     let uneven = Counter::new(0usize);
@@ -196,7 +200,7 @@ pub(crate) fn find(crystal: &Crystal, cell: &Cell, constrained: Constrained<'_>)
     let time_reversal = even_under_inversion(constrained, size);
     let reduction = match Reduction::admitting(crystal, size, true, time_reversal, &admits) {
         Ok(reduction) => reduction,
-        Err(Error::Unsupported(why)) => return Ok(Stars::Declined(why)),
+        Err(Error::Unsupported(why)) => return Ok(ScreeningPlan::Declined(why)),
         Err(other) => return Err(other),
     };
     // A group of the identity alone is the whole mesh (time reversal on its own is not what this
@@ -207,7 +211,7 @@ pub(crate) fn find(crystal: &Crystal, cell: &Cell, constrained: Constrained<'_>)
         .iter()
         .all(|(action, anti)| !*anti && (action - identity).norm() < 1e-9)
     {
-        return Ok(Stars::Declined(
+        return Ok(ScreeningPlan::Declined(
             "the space group has no operation besides the identity".into(),
         ));
     }
@@ -285,9 +289,9 @@ pub(crate) fn find(crystal: &Crystal, cell: &Cell, constrained: Constrained<'_>)
                 translated.get()
             ));
         }
-        return Ok(Stars::Declined(why));
+        return Ok(ScreeningPlan::Declined(why));
     }
-    Ok(Stars::Reduced {
+    Ok(ScreeningPlan::Reduced {
         reach,
         representatives,
         operations: reduction.operations,

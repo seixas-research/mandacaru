@@ -477,14 +477,17 @@ def append_nested_otoc(
 
 def append_performance(path: str, stages=None, wall_time_s=None,
                        resources=None, step: int | None = None,
-                       extra: dict | None = None) -> None:
-    """Append a ``[PERFORMANCE]`` block to an existing ``output.txt``."""
+                       extra: dict | None = None, native_stages=None) -> None:
+    """Append a ``[PERFORMANCE]`` block to an existing ``output.txt``.
+
+    ``native_stages`` are the exclusive seconds of the phases the native engine timed inside
+    ``stages``: a breakdown of them, not an addition to their sum."""
     if step is None:
         step = log_steps(path) or None
     lines = _R.performance(
         stages=stages,
         wall_time_s=None if wall_time_s is None else float(wall_time_s),
-        resources=resources, step=step, extra=extra,
+        resources=resources, step=step, extra=extra, native_stages=native_stages,
     )
     _write_lines(path, lines)
 

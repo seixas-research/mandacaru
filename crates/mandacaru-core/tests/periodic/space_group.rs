@@ -534,3 +534,491 @@ fn a_hexagonal_structure_gets_the_same_group_whether_it_enters_through_the_log_o
     );
     assert_eq!(cell.symmetry().len(), 24, "the setup keeps 24 operations");
 }
+
+/// The group of a structure is a property of the crystal, not of how it is written down: a rigid
+/// rotation of lattice and atoms, a shift of the origin, another order of the atoms and another
+/// choice of primitive cell vectors (a unimodular change of basis) all describe one crystal.
+mod invariance {
+    use mandacaru_math::Context;
+    use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
+    use nalgebra::{Matrix3, Rotation3, Unit, Vector3};
+
+    /// A rotation matrix of the point operation and the fractional translation that goes with it.
+    type Generator = ([[i32; 3]; 3], [f64; 3]);
+
+    /// The positions `generators` carry `start` to (the general position of a group when `start`
+    /// is generic), fractional, in `[0, 1)`.
+    fn orbit(generators: &[Generator], start: [f64; 3]) -> Vec<[f64; 3]> {
+        let mut points = vec![start];
+        let mut next = 0;
+        while next < points.len() {
+            let p = points[next];
+            next += 1;
+            for (w, t) in generators {
+                let q: [f64; 3] = std::array::from_fn(|i| {
+                    let v = (0..3).map(|j| f64::from(w[i][j]) * p[j]).sum::<f64>() + t[i];
+                    v - v.floor()
+                });
+                let known = points.iter().any(|r| {
+                    r.iter().zip(&q).all(|(a, b)| {
+                        let d = a - b;
+                        (d - d.round()).abs() < 1e-9
+                    })
+                });
+                if !known {
+                    points.push(q);
+                }
+            }
+            assert!(points.len() <= 192, "the generators do not close");
+        }
+        points
+    }
+
+    const INVERSION: [[i32; 3]; 3] = [[-1, 0, 0], [0, -1, 0], [0, 0, -1]];
+
+    /// A crystal as a test builds it: lattice vectors as the columns of `columns` (bohr),
+    /// fractional positions, species and, for a magnetic crystal, one collinear moment per atom
+    /// and the direction `axis` an axial moment of the same pattern points along.
+    #[derive(Clone)]
+    struct Crystal {
+        columns: Matrix3<f64>,
+        fractional: Vec<[f64; 3]>,
+        species: Vec<u32>,
+        moments: Vec<f64>,
+        axis: Vector3<f64>,
+    }
+
+    fn same_site(columns: &Matrix3<f64>, a: &Vector3<f64>, b: &Vector3<f64>) -> bool {
+        let f = columns.try_inverse().expect("a lattice") * (a - b);
+        f.iter().all(|x| (x - x.round()).abs() < 1e-9)
+    }
+
+    /// A seeded permutation of `0..n` (Fisher-Yates over splitmix64), never the identity.
+    fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut uniform = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = ((uniform() * (i + 1) as f64) as usize).min(i);
+            order.swap(i, j);
+        }
+        if n > 1 && order.iter().enumerate().all(|(i, &j)| i == j) {
+            order.rotate_left(1);
+        }
+        order
+    }
+
+    impl Crystal {
+        /// `atoms`: one `(species, positions)` per kind of atom.
+        fn new(columns: Matrix3<f64>, atoms: &[(u32, Vec<[f64; 3]>)]) -> Self {
+            let mut fractional = vec![];
+            let mut species = vec![];
+            for (z, positions) in atoms {
+                for p in positions {
+                    fractional.push(*p);
+                    species.push(*z);
+                }
+            }
+            Self {
+                columns,
+                fractional,
+                species,
+                moments: vec![],
+                axis: Vector3::z(),
+            }
+        }
+
+        fn cartesian(&self) -> Vec<Vector3<f64>> {
+            self.fractional
+                .iter()
+                .map(|f| self.columns * Vector3::from(*f))
+                .collect()
+        }
+
+        /// Lattice and atoms turned rigidly by `q`; the moments' axis turns with them.
+        fn rotated(&self, q: &Matrix3<f64>) -> Self {
+            let out = Self {
+                columns: q * self.columns,
+                axis: q * self.axis,
+                ..self.clone()
+            };
+            for (before, after) in self.cartesian().iter().zip(out.cartesian()) {
+                assert!(
+                    (q * before - after).norm() < 1e-9,
+                    "the rotation moved an atom"
+                );
+            }
+            out
+        }
+
+        /// Every atom moved by `t` (fractional), a shift of the origin that is no lattice vector.
+        fn shifted(&self, t: [f64; 3]) -> Self {
+            let fractional = self
+                .fractional
+                .iter()
+                .map(|f| {
+                    std::array::from_fn(|i| {
+                        let v = f[i] + t[i];
+                        v - v.floor()
+                    })
+                })
+                .collect();
+            let out = Self {
+                fractional,
+                ..self.clone()
+            };
+            let by = self.columns * Vector3::from(t);
+            for (before, after) in self.cartesian().iter().zip(out.cartesian()) {
+                assert!(
+                    same_site(&self.columns, &after, &(before + by)),
+                    "the shift moved an atom by something else than the shift"
+                );
+            }
+            out
+        }
+
+        /// The atoms listed in the order `order[0], order[1], ...`, species and moments with them.
+        fn permuted(&self, order: &[usize]) -> Self {
+            let pick = |i: usize| order[i];
+            let out = Self {
+                fractional: (0..order.len()).map(|i| self.fractional[pick(i)]).collect(),
+                species: (0..order.len()).map(|i| self.species[pick(i)]).collect(),
+                moments: if self.moments.is_empty() {
+                    vec![]
+                } else {
+                    (0..order.len()).map(|i| self.moments[pick(i)]).collect()
+                },
+                ..self.clone()
+            };
+            let before = self.cartesian();
+            for (i, after) in out.cartesian().iter().enumerate() {
+                assert!(
+                    (before[pick(i)] - after).norm() < 1e-12,
+                    "the permutation moved an atom"
+                );
+            }
+            out
+        }
+
+        /// The same lattice and atoms with the lattice vectors `a'_j = sum_i a_i m_ij`: a
+        /// unimodular `m` (determinant 1) makes them the vectors of another primitive cell.
+        fn rebased(&self, m: &Matrix3<i32>) -> Self {
+            let m = m.map(f64::from);
+            assert_eq!(
+                m.determinant().round(),
+                1.,
+                "a change of primitive cell is unimodular"
+            );
+            let columns = self.columns * m;
+            let inverse = m.try_inverse().expect("unimodular");
+            let fractional = self
+                .fractional
+                .iter()
+                .map(|f| {
+                    let g = inverse * Vector3::from(*f);
+                    std::array::from_fn(|i| g[i] - g[i].floor())
+                })
+                .collect();
+            let out = Self {
+                columns,
+                fractional,
+                ..self.clone()
+            };
+            for (before, after) in self.cartesian().iter().zip(out.cartesian()) {
+                assert!(
+                    same_site(&columns, before, &after),
+                    "the change of basis moved an atom"
+                );
+            }
+            out
+        }
+
+        /// The crystal as it is, and written other ways: turned, with its origin moved, with its
+        /// atoms in another order, in two other primitive cells, then four of these at once.
+        fn views(&self, seed: u64) -> Vec<(&'static str, Crystal)> {
+            let q =
+                Rotation3::from_axis_angle(&Unit::new_normalize(Vector3::new(0.3, -0.8, 0.5)), 1.1)
+                    .into_inner();
+            let shift = [0.1234, -0.3071, 0.4411];
+            let order = shuffled(self.species.len(), seed);
+            // The product of three shears (determinant 1) with entries up to 3.
+            let m = Matrix3::new(1, 1, 0, 0, 1, 0, 0, 0, 1)
+                * Matrix3::new(1, 0, 0, 0, 1, 2, 0, 0, 1)
+                * Matrix3::new(1, 0, 0, 0, 1, 0, 1, 0, 1);
+            vec![
+                ("as built", self.clone()),
+                ("rotated", self.rotated(&q)),
+                ("origin shifted", self.shifted(shift)),
+                (
+                    "first atom on the cell boundary",
+                    self.shifted(self.fractional[0].map(|x| -x - 3e-13)),
+                ),
+                ("atoms permuted", self.permuted(&order)),
+                ("another primitive cell", self.rebased(&m)),
+                (
+                    "a strongly skewed primitive cell",
+                    self.rebased(&Matrix3::new(1, 0, 0, 3, 1, 0, 2, 5, 1)),
+                ),
+                (
+                    "rotated, shifted, permuted and in another cell",
+                    self.rotated(&q).shifted(shift).permuted(&order).rebased(&m),
+                ),
+            ]
+        }
+
+        fn structure(&self) -> Structure<'_> {
+            Structure::from_columns(self.columns, &self.fractional, &self.species)
+        }
+
+        fn axial(&self) -> Vec<[f64; 3]> {
+            self.moments
+                .iter()
+                .map(|m| (self.axis * *m).into())
+                .collect()
+        }
+    }
+
+    fn hexagonal(a: f64, c: f64) -> Matrix3<f64> {
+        let hex = Matrix3::new(
+            a,
+            0.0,
+            0.0,
+            -a / 2.0,
+            a * 3.0f64.sqrt() / 2.0,
+            0.0,
+            0.0,
+            0.0,
+            c,
+        );
+        hex.transpose()
+    }
+
+    fn fcc(a: f64) -> Matrix3<f64> {
+        (0.5 * a * Matrix3::new(0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0)).transpose()
+    }
+
+    /// A structure and its group from the tables of crystallography.
+    struct Case {
+        name: &'static str,
+        crystal: Crystal,
+        number: usize,
+        symbol: &'static str,
+        /// Operations of the group in the primitive cell (the point operations).
+        operations: usize,
+        point_group: &'static str,
+    }
+
+    /// One structure of each crystal system, and two cubic ones.
+    fn catalog() -> Vec<Case> {
+        let case = |name, crystal, number, symbol, operations, point_group| Case {
+            name,
+            crystal,
+            number,
+            symbol,
+            operations,
+            point_group,
+        };
+        let bohr = 1.889_726_124_565_062;
+        // Triclinic `P-1`: two kinds of atom at generic positions, each with its image through
+        // the inversion.
+        let triclinic = Crystal::new(
+            Matrix3::new(7.1, 1.3, 0.9, 0.0, 8.2, 1.7, 0.0, 0.0, 9.4),
+            &[
+                (3, orbit(&[(INVERSION, [0.; 3])], [0.13, 0.27, 0.41])),
+                (5, orbit(&[(INVERSION, [0.; 3])], [0.62, 0.18, 0.33])),
+            ],
+        );
+        // Monoclinic `P2_1/c` (unique axis b, beta 105 degrees): a screw axis and an inversion.
+        let beta = 105f64.to_radians();
+        let (a, b, c) = (9.5, 6.7, 11.3);
+        let monoclinic_generators = [
+            ([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], [0., 0.5, 0.5]),
+            (INVERSION, [0.; 3]),
+        ];
+        let monoclinic = Crystal::new(
+            Matrix3::new(
+                a,
+                0.0,
+                c * beta.cos(),
+                0.0,
+                b,
+                0.0,
+                0.0,
+                0.0,
+                c * beta.sin(),
+            ),
+            &[
+                (6, orbit(&monoclinic_generators, [0.12, 0.31, 0.27])),
+                (8, orbit(&monoclinic_generators, [0.41, 0.07, 0.19])),
+            ],
+        );
+        // Orthorhombic `Pnma`: a general position (8 atoms) and one on the mirror plane (4 atoms).
+        let pnma = [
+            ([[-1, 0, 0], [0, -1, 0], [0, 0, 1]], [0.5, 0., 0.5]),
+            ([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], [0., 0.5, 0.]),
+            (INVERSION, [0.; 3]),
+        ];
+        let orthorhombic = Crystal::new(
+            Matrix3::from_diagonal(&Vector3::new(10.5, 6.0, 7.7)),
+            &[
+                (12, orbit(&pnma, [0.137, 0.213, 0.371])),
+                (8, orbit(&pnma, [0.19, 0.25, 0.43])),
+            ],
+        );
+        // Tetragonal `P4_2/mnm`: rutile, titanium on the two corner sites, oxygen at (u, u, 0).
+        let u = 0.305;
+        let rutile = Crystal::new(
+            Matrix3::from_diagonal(&Vector3::new(4.594 * bohr, 4.594 * bohr, 2.959 * bohr)),
+            &[
+                (22, vec![[0., 0., 0.], [0.5, 0.5, 0.5]]),
+                (
+                    8,
+                    vec![
+                        [u, u, 0.],
+                        [-u, -u, 0.],
+                        [0.5 + u, 0.5 - u, 0.5],
+                        [0.5 - u, 0.5 + u, 0.5],
+                    ],
+                ),
+            ],
+        );
+        // Trigonal `R-3m`: the rhombohedral cell of the A7 structure (arsenic), two atoms at
+        // (u, u, u) and (-u, -u, -u) in the vectors of the hexagonal setting's thirds.
+        let (ah, ch, u) = (3.76 * bohr, 10.55 * bohr, 0.227);
+        let s3 = 3.0f64.sqrt();
+        let rhombohedral = Crystal::new(
+            Matrix3::new(
+                ah / 2.0,
+                -ah / (2.0 * s3),
+                ch / 3.0,
+                0.0,
+                ah / s3,
+                ch / 3.0,
+                -ah / 2.0,
+                -ah / (2.0 * s3),
+                ch / 3.0,
+            )
+            .transpose(),
+            &[(33, vec![[u, u, u], [-u, -u, -u]])],
+        );
+        // Hexagonal `P6_3/mmc`: hcp magnesium.
+        let hcp = Crystal::new(
+            hexagonal(3.21, 5.21),
+            &[(12, vec![[1. / 3., 2. / 3., 0.25], [2. / 3., 1. / 3., 0.75]])],
+        );
+        // Cubic `Fd-3m`: diamond silicon, and `Fm-3m`: copper, both in the primitive fcc cell.
+        let diamond = Crystal::new(fcc(5.43), &[(14, vec![[0., 0., 0.], [0.25, 0.25, 0.25]])]);
+        let copper = Crystal::new(fcc(3.61), &[(29, vec![[0., 0., 0.]])]);
+        vec![
+            case("P-1", triclinic, 2, "P-1", 2, "-1"),
+            case("P2_1/c", monoclinic, 14, "P2_1/c", 4, "2/m"),
+            case("Pnma", orthorhombic, 62, "Pnma", 8, "mmm"),
+            case("P4_2/mnm", rutile, 136, "P4_2/mnm", 16, "4/mmm"),
+            case("R-3m", rhombohedral, 166, "R-3m", 12, "-3m"),
+            case("P6_3/mmc", hcp, 194, "P6_3/mmc", 24, "6/mmm"),
+            case("Fd-3m", diamond, 227, "Fd-3m", 48, "m-3m"),
+            case("Fm-3m", copper, 225, "Fm-3m", 48, "m-3m"),
+        ]
+    }
+
+    #[test]
+    fn the_space_group_of_each_crystal_system_is_the_same_however_the_structure_is_written() {
+        let ctx = Context::new(Some(1), 100_000_000).unwrap();
+        let mut wrong = vec![];
+        for (index, case) in catalog().into_iter().enumerate() {
+            let name = case.name;
+            for (view, crystal) in case.crystal.views(index as u64 + 1) {
+                let structure = crystal.structure();
+                let detection =
+                    detect(&ctx, &structure, &Magnetism::None, Tolerances::DEFAULT).unwrap();
+                let identity = detection.identify(&structure).unwrap();
+                let found = &detection.operations;
+                let read = (
+                    identity.number,
+                    identity.symbol.to_string(),
+                    found.rotations.len(),
+                    found.n_pure_translations,
+                    found.point_group.symbol.to_string(),
+                );
+                let wanted = (
+                    case.number,
+                    case.symbol.to_string(),
+                    case.operations,
+                    1,
+                    case.point_group.to_string(),
+                );
+                if read != wanted {
+                    wrong.push(format!("{name} ({view}): {read:?}, expected {wanted:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Type-II nickel oxide in its four-atom rhombohedral cell (the cell of the spin-flip test):
+    /// 24 operations of the species, 12 that keep the moments, 24 with the exchange of the spin
+    /// channels (12 of them flipping), and the axial detection's own count.
+    #[test]
+    fn the_magnetic_operations_of_an_antiferromagnet_are_the_same_however_the_structure_is_written()
+    {
+        let a = 4.17 * 1.889_726_124_565_062;
+        let rows = Matrix3::new(a, a / 2., a / 2., a / 2., a, a / 2., a / 2., a / 2., a);
+        let columns = rows.transpose();
+        let positions = [
+            Vector3::new(0., 0., 0.),
+            Vector3::new(0., a / 2., a / 2.),
+            Vector3::new(a / 2., 0., 0.),
+            Vector3::new(a / 2., a / 2., a / 2.),
+        ];
+        let inverse = columns.try_inverse().unwrap();
+        let mut nickel_oxide = Crystal::new(columns, &[]);
+        for (position, species, moment) in positions
+            .iter()
+            .zip([28, 28, 8, 8])
+            .zip([2., -2., 0., 0.])
+            .map(|((p, z), m)| (p, z, m))
+        {
+            nickel_oxide.fractional.push((inverse * position).into());
+            nickel_oxide.species.push(species);
+            nickel_oxide.moments.push(moment);
+        }
+        let ctx = Context::new(Some(1), 100_000_000).unwrap();
+        let read = |crystal: &Crystal| {
+            let structure = crystal.structure();
+            let run = |magnetism: Magnetism| {
+                detect(&ctx, &structure, &magnetism, Tolerances::DEFAULT).unwrap()
+            };
+            let species = run(Magnetism::None);
+            let plain = run(Magnetism::Collinear(crystal.moments.clone()));
+            let flipping = run(Magnetism::Collinear(crystal.moments.clone()).with_spin_flips());
+            let axial = run(Magnetism::Axial(crystal.axial()));
+            (
+                species.counts(),
+                plain.counts(),
+                flipping.counts(),
+                flipping.flipped_count(),
+                axial.counts(),
+            )
+        };
+        let built = read(&nickel_oxide);
+        assert_eq!(built, ((24, 0), (12, 0), (24, 0), 12, built.4));
+        assert!(
+            built.4 .0 + built.4 .1 > 0,
+            "the axial detection keeps the identity"
+        );
+        let mut wrong = vec![];
+        for (view, crystal) in nickel_oxide.views(11) {
+            let found = read(&crystal);
+            if found != built {
+                wrong.push(format!("{view}: {found:?}, as built {built:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}

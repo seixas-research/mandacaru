@@ -302,10 +302,7 @@ impl Frame {
                 &result.potential.as_slice()[spin * n..(spin + 1) * n]
             },
             result.moment_potential.as_slice(),
-            result
-                .kinetic_potential
-                .as_ref()
-                .map(|v| &v.as_slice()[spin * n..(spin + 1) * n]),
+            crate::optics::momentum::kinetic_potential(c, result, spin)?,
             // The converged DFT+U operator of this spin channel (k-dependent for orthonormal).
             hub_op.as_ref(),
             exchange.as_ref(),

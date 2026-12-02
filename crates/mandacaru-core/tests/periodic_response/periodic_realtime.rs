@@ -21,12 +21,14 @@
 use crate::berry_support;
 use crate::setup_shells_support;
 
+use crate::periodic_response_support::{generic_field, gradient};
 use berry_support::*;
 use mandacaru_math::{linalg::eigen, propagator::Channel, Context, C64};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window};
 use mandacaru_periodic::{
-    bloch_mesh::MeshIndex, optics::momentum::transitions, optics::realtime::prepare,
+    bloch_mesh::MeshIndex, fields::sym_polar_fields, fields::sym_spinor_currents, node_map,
+    optics::momentum::transitions, optics::momentum::Stars, optics::realtime::prepare,
     optics::realtime::propagate, optics::realtime::propagate_axes, optics::realtime::whole_because,
     optics::realtime::Field, optics::realtime::Formulation, optics::realtime::Prepared,
     optics::realtime::Request, setup::parse::AtomSpec, setup::parse::SetupInput,
@@ -147,7 +149,7 @@ fn the_independent_particle_current_is_the_band_sum_series() {
     let sampler = solved.sampler();
     let lines = transitions(
         &sampler,
-        &MeshIndex::new([2, 1, 1], [0.; 3]).unwrap(),
+        &Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )
     .unwrap();
@@ -420,6 +422,10 @@ struct Differences {
     corrected: f64,
     energy: f64,
     statics: f64,
+    /// The diamagnetic band sum along the field, and the share of it above the Nyquist frequency:
+    /// scalars that the stars' sum gives as the whole mesh does.
+    band_sum: f64,
+    aliased: f64,
     /// The static current of a moved basis's ground state (zero for the fixed basis).
     offset: f64,
     /// The reduced run's start against the SCF's density, every channel (a magnetic crystal's
@@ -444,6 +450,8 @@ impl Differences {
             ("along", self.along),
             ("corrected", self.corrected),
             ("N_dia vector", self.statics),
+            ("band sum", self.band_sum),
+            ("aliased share", self.aliased),
             ("energy", self.energy),
             ("static current", self.offset),
         ] {
@@ -506,6 +514,8 @@ fn reduced_against_whole(
     let along = worst(&|r| r.along.clone());
     let corrected = worst(&|r| r.corrected.clone());
     let energy = worst(&|r| r.energy.clone());
+    let band_sum = (reduced.band_sum - whole.band_sum).abs();
+    let aliased = (reduced.aliased_weight - whole.aliased_weight).abs();
     let statics = reduced
         .diamagnetic_vector
         .iter()
@@ -537,7 +547,8 @@ fn reduced_against_whole(
          {:?}); largest |corrected| {scale:.3e}, reduced current across the field {across:.1e}; \
          reduced minus whole: current \
          {current:.2e}, corrected current {vector:.2e}, along {along:.2e}, corrected {corrected:.2e}, \
-         energy {energy:.2e}, N_dia vector {statics:.2e}, initial density {:.2e} / {:.2e}",
+         energy {energy:.2e}, N_dia vector {statics:.2e}, band sum {band_sum:.2e}, aliased {aliased:.2e}, initial density \
+         {:.2e} / {:.2e}",
         request.formulation.name(),
         reduced.kpoints,
         reduced.kpoints_whole,
@@ -562,6 +573,8 @@ fn reduced_against_whole(
         corrected,
         energy,
         statics,
+        band_sum,
+        aliased,
         offset: (reduced.static_current - whole.static_current).abs(),
         initial: reduced.initial_density_change / peak,
         across,
@@ -635,21 +648,61 @@ fn a_spinor_crystal_runs_on_the_little_group_of_the_kick() {
     // the star sum leaves incomplete, and the spin-orbit term is the same at every k. The unitary
     // little group of the field acts through its SU(2) lift on the states, which no sum of this
     // propagation reads: it reads the charge and the current only.
-    spinor_dihydrogen_against_whole(Formulation::Fixed);
+    dihydrogen_against_whole(Formulation::Fixed, LDA, 2);
 }
 
 #[test]
 fn the_moved_basis_of_a_spinor_crystal_runs_on_the_little_group_of_the_kick() {
     // The same crystal in the moved formulation: the spinor bands are transferred to `k + A e`
     // and the static current of that basis is completed by the group average.
-    spinor_dihydrogen_against_whole(Formulation::Moved);
+    dihydrogen_against_whole(Formulation::Moved, LDA, 2);
 }
 
+/// What a hydrogen test crystal is made of: spinor or collinear, its functional and a DFT+U
+/// request.
+#[derive(Clone, Copy)]
+struct Model {
+    spinor: bool,
+    functional: &'static str,
+    hubbard: Option<&'static str>,
+}
+
+/// The local-density approximation alone, as a spinor crystal.
+const LDA: Model = Model {
+    spinor: true,
+    functional: "lda",
+    hubbard: None,
+};
+
+/// A U on the 1s shell of hydrogen: the occupations of a spinor crystal are a 2 x 2 matrix in
+/// spin, complex once the kick drives a current.
+const HYDROGEN_U: Model = Model {
+    spinor: true,
+    functional: "lda",
+    hubbard: Some(r#"{"H": {"l": "s", "U": 4.0}}"#),
+};
+
+/// The same U on a collinear crystal (one spin channel).
+const COLLINEAR_U: Model = Model {
+    spinor: false,
+    functional: "lda",
+    hubbard: Some(r#"{"H": {"l": "s", "U": 4.0}}"#),
+};
+
+/// A meta-GGA, whose kinetic current the propagation reads point by point.
+const R2SCAN: Model = Model {
+    spinor: true,
+    functional: "r2scan",
+    hubbard: None,
+};
+
 /// Hydrogen molecules (bond 1.4 Bohr along `z`, in a 6 Bohr cube; `SZ`, so the occupied bonding
-/// pair and the empty antibonding one) as a spinor crystal solved with its symmetry (the group
-/// of the tetragonal cell) on the Gamma-centered `mesh`.
-fn spinor_dihydrogen(ctx: &Context, mesh: [usize; 3]) -> Solved {
-    let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-fr", "H"))];
+/// pair and the empty antibonding one) as a crystal of `model`, solved with its symmetry (the
+/// group of the tetragonal cell) on the Gamma-centered `mesh`: a spinor crystal on the spin-orbit
+/// datasets, or a collinear one on the scalar-relativistic ones.
+fn dihydrogen(ctx: &Context, mesh: [usize; 3], model: Model) -> Solved {
+    let library = if model.spinor { "lda-fr" } else { "lda-sr" };
+    let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, library, "H"))];
     let half_bond = 0.7 / 6.;
     let input = SetupInput {
         mesh: Some((mesh, true)),
@@ -668,31 +721,38 @@ fn spinor_dihydrogen(ctx: &Context, mesh: [usize; 3]) -> Solved {
             .collect(),
         kpoints_frac: vec![],
         weights: vec![],
-        functional: "lda".into(),
+        functional: model.functional.into(),
         precision: "float64".into(),
         basis_size: "SZ".into(),
-        spinor: true,
+        spinor: model.spinor,
         spin: false,
         symmetry: true,
         collinear: Default::default(),
         filter_cutoff: None,
         sigma: None,
         dataset_files: None,
-        hubbard_u: None,
+        hubbard_u: model
+            .hubbard
+            .map(|text| mandacaru_models::hubbard_request::Request::parse(text).unwrap()),
         charge: None,
     };
     solve_input(ctx, input, datasets, TIGHT).1
 }
 
-/// The spinor hydrogen crystal (a 2 x 2 x 1 mesh: the four points of the plane across the bond,
-/// three stars of the fourfold axis and its mirrors) kicked along its bond: the little group's
-/// run against the whole mesh's (the group of the field is C4v, 8 operations).
-fn spinor_dihydrogen_against_whole(formulation: Formulation) {
+/// The hydrogen crystal of `model` (a 2 x 2 x 1 mesh: the four points of the plane across the
+/// bond, three stars of the fourfold axis and its mirrors) kicked along its bond for `steps`: the
+/// little group's run against the whole mesh's (the group of the field is C4v, 8 operations).
+fn dihydrogen_against_whole(formulation: Formulation, model: Model, steps: usize) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let solved = spinor_dihydrogen(&ctx, [2, 2, 1]);
-    assert!(solved.crystal.spinor && solved.crystal.time_reversal);
-    let mut request = tight_request([0., 0., 1.], 2, formulation);
-    let diff = reduced_against_whole("spinor H2 [2, 2, 1]", &solved, &mut request, 8);
+    let solved = dihydrogen(&ctx, [2, 2, 1], model);
+    assert_eq!(solved.crystal.spinor, model.spinor);
+    assert!(!model.spinor || solved.crystal.time_reversal);
+    let mut request = tight_request([0., 0., 1.], steps, formulation);
+    let label = format!(
+        "{} H2 [2, 2, 1]",
+        if model.spinor { "spinor" } else { "collinear" }
+    );
+    let diff = reduced_against_whole(&label, &solved, &mut request, 8);
     diff.assert_agrees(true);
 }
 
@@ -702,7 +762,12 @@ fn spinor_dihydrogen_against_whole(formulation: Formulation) {
 /// `SZP` basis (the 1s function and one shell of p functions) lets the kick move the state: with
 /// a lone function the momentum matrix is a multiple of the identity and the occupied band does
 /// not evolve.
-fn ferromagnetic_hydrogen(ctx: &Context, mesh: [usize; 3], moment: [f64; 3]) -> Solved {
+fn ferromagnetic_hydrogen(
+    ctx: &Context,
+    mesh: [usize; 3],
+    moment: [f64; 3],
+    model: Model,
+) -> Solved {
     let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, "lda-fr", "H"))];
     let input = SetupInput {
         mesh: Some((mesh, true)),
@@ -718,7 +783,7 @@ fn ferromagnetic_hydrogen(ctx: &Context, mesh: [usize; 3], moment: [f64; 3]) -> 
         }],
         kpoints_frac: vec![],
         weights: vec![],
-        functional: "lda".into(),
+        functional: model.functional.into(),
         precision: "float64".into(),
         basis_size: "SZP".into(),
         spinor: true,
@@ -728,7 +793,9 @@ fn ferromagnetic_hydrogen(ctx: &Context, mesh: [usize; 3], moment: [f64; 3]) -> 
         filter_cutoff: None,
         sigma: None,
         dataset_files: None,
-        hubbard_u: None,
+        hubbard_u: model
+            .hubbard
+            .map(|text| mandacaru_models::hubbard_request::Request::parse(text).unwrap()),
         charge: None,
     };
     solve_directed(ctx, input, datasets, vec![moment], TIGHT).1
@@ -747,14 +814,69 @@ fn a_magnetic_spinor_crystal_is_completed_by_the_unitary_operations_of_the_field
     // hydrogen is negligible, so the kick induces no measurable transverse magnetization here:
     // what the run checks of it is the current and the energy, which read the magnetization
     // through the exchange-correlation field.
-    magnetic_hydrogen_against_whole([0., 0., 1.], 2, &[([1., 0., 0.], 2)], Formulation::Fixed);
+    magnetic_hydrogen_against_whole(
+        [0., 0., 1.],
+        2,
+        &[([1., 0., 0.], 2)],
+        Formulation::Fixed,
+        LDA,
+    );
 }
 
 #[test]
 fn the_moved_basis_of_a_magnetic_spinor_crystal_runs_on_the_little_group_of_the_kick() {
     // The moved basis of the same magnet, kicked across its moment (the mirror keeps `m_z`), on
     // the three points along the moment alone.
-    magnetic_hydrogen_against_whole([0., 0., 1.], 1, &[([1., 0., 0.], 2)], Formulation::Moved);
+    magnetic_hydrogen_against_whole(
+        [0., 0., 1.],
+        1,
+        &[([1., 0., 0.], 2)],
+        Formulation::Moved,
+        LDA,
+    );
+}
+
+#[test]
+fn a_spinor_crystal_with_dft_plus_u_runs_on_the_little_group_of_the_kick() {
+    // The 1s shells of hydrogen carry a spin matrix, `n^a <- (1/|G|) sum_g (U^dagger kron T) n^{g(a)}
+    // (U kron T^dagger)` with the SU(2) lift `U` of each unitary operation and the shell table `T`
+    // (trivial for an s shell). The time-reversal crystal of hydrogen molecules keeps the 8
+    // operations of C4v for a kick along the bond: the two atoms are swapped by the mirrors across
+    // it, so the image atom's block is read.
+    dihydrogen_against_whole(Formulation::Fixed, HYDROGEN_U, 2);
+}
+
+#[test]
+fn the_moved_basis_of_a_spinor_crystal_with_dft_plus_u_runs_on_the_little_group_of_the_kick() {
+    // The moved basis lists the stars shifted by the field; the occupations of its mesh are
+    // completed by the same operations (`R (k + A e) = R k + A e`).
+    dihydrogen_against_whole(Formulation::Moved, HYDROGEN_U, 1);
+}
+
+#[test]
+fn the_moved_basis_of_a_collinear_crystal_with_dft_plus_u_runs_on_the_little_group_of_the_kick() {
+    // The same on one spin channel: the shell occupations are a number per shell, complex once the
+    // kick drives a current, summed on the mesh shifted by the field and completed by the 8
+    // operations of the field's little group.
+    dihydrogen_against_whole(Formulation::Moved, COLLINEAR_U, 2);
+}
+
+#[test]
+fn a_magnetic_spinor_crystal_with_dft_plus_u_is_completed_by_the_unitary_operations_of_the_field() {
+    // Ferromagnetic hydrogen along `z` with a U on its 1s shell, kicked along `x`: the kept group
+    // is {E, M_z}, whose spin matrix is the half-turn about the moment (the mirror is a twofold
+    // axis times the inversion, which leaves the axial spin alone). The spin matrix of the shell
+    // is diagonal along the moment, so this gate reads the atom map and the identity of the
+    // spin block, not the sense of the SU(2) lift: the hydrogen atom has no spin-orbit coupling
+    // to tell it apart (the sense is derived in the doc of `Averager::apply_spinor` and gated by
+    // the hydrogen iodide crystal of `periodic_realtime_little_group`).
+    magnetic_hydrogen_against_whole(
+        [0., 0., 1.],
+        2,
+        &[([1., 0., 0.], 2)],
+        Formulation::Fixed,
+        HYDROGEN_U,
+    );
 }
 
 #[test]
@@ -766,7 +888,117 @@ fn the_little_group_of_a_kick_follows_the_direction_of_the_moments_of_the_scf() 
     // reverse it: the two groups may keep the same number of operations on this mesh (it does not
     // carry the fourfold axis about `z`), so what separates them is the start's density, which
     // the comparison with the SCF's covers in every channel.
-    magnetic_hydrogen_against_whole([1., 0., 0.], 2, &[([0., 0., 1.], 2)], Formulation::Fixed);
+    magnetic_hydrogen_against_whole(
+        [1., 0., 0.],
+        2,
+        &[([0., 0., 1.], 2)],
+        Formulation::Fixed,
+        LDA,
+    );
+}
+
+#[test]
+fn a_spin_current_that_the_group_carries_is_unchanged_by_its_completion() {
+    // `m = grad(phi) x grad(psi)` of two scalars that the kept operations leave alone is an axial
+    // vector field that they leave alone, and `J_{ai} = d_i m_a` a spin current (an axial index
+    // and a polar one) that they do too, with the charge current `grad(phi)` beside it. The
+    // completion must keep all four channels to round-off, under the proper rotations about the
+    // moment (a kick along it: the spin index turns with the space index) and under the mirror
+    // across the moment (a kick across it: the axial index gains the sign of the determinant). Two
+    // negative controls: a generic field changes, and so does the invariant tensor under the rule
+    // of a polar vector per channel, which leaves the spin index alone.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let solved = ferromagnetic_hydrogen(&ctx, [2, 2, 3], [0., 0., 1.], LDA);
+    let sampler = solved.sampler();
+    for (direction, operations) in [([0., 0., 1.], 4), ([1., 0., 0.], 2)] {
+        let prepared = prepare(&sampler, &Request::new(direction, 0.01, 0.2, 1)).unwrap();
+        let c = &prepared.crystal;
+        assert_eq!(c.permutations.len(), operations);
+        let shape = c.grid.index.shape();
+        let n = c.grid.index.points();
+        let invariant = |shift: f64| {
+            let mut out = vec![0f64; n];
+            node_map::average(
+                shape,
+                &c.permutations,
+                &generic_field(shape, shift),
+                &mut out,
+            );
+            out
+        };
+        let (phi, psi) = (invariant(0.), invariant(0.37));
+        let (dphi, dpsi) = (gradient(c, &phi), gradient(c, &psi));
+        let mut current = dphi.clone();
+        for a in 0..3 {
+            let (b, d) = ((a + 1) % 3, (a + 2) % 3);
+            let m: Vec<f64> = (0..n)
+                .map(|r| dphi[b * n + r] * dpsi[d * n + r] - dphi[d * n + r] * dpsi[b * n + r])
+                .collect();
+            current.extend(gradient(c, &m));
+        }
+        let scale = current.iter().fold(0f64, |t, v| t.max(v.abs()));
+        let mut completed = vec![0f64; current.len()];
+        sym_spinor_currents(c, &current, &mut completed).unwrap();
+        let change = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f64, f64::max)
+        };
+        let kept = change(&current, &completed);
+        // The generic field's gradient is a charge current and, in every spin channel, a generic
+        // tensor.
+        let generic: Vec<f64> = (0..4)
+            .flat_map(|a| gradient(c, &generic_field(shape, 0.11 * (a + 1) as f64)))
+            .collect();
+        let mut generic_completed = vec![0f64; generic.len()];
+        sym_spinor_currents(c, &generic, &mut generic_completed).unwrap();
+        let moved = change(&generic, &generic_completed);
+        // Each channel as a polar vector, the spin index left alone.
+        let mut per_channel = vec![0f64; current.len()];
+        sym_polar_fields(c, &current, &mut per_channel).unwrap();
+        let wrong = change(&current, &per_channel);
+        eprintln!(
+            "{direction:?}, {operations} operations: scale {scale:.3e}; invariant change {kept:.2e}; \
+             generic change {moved:.2e}; polar per channel {wrong:.2e}"
+        );
+        assert!(
+            kept < 1e-12 * scale,
+            "the completion moved an invariant spin current: {kept:e}"
+        );
+        assert!(
+            moved > 1e-3 * scale,
+            "the completion left a generic field alone"
+        );
+        assert!(
+            wrong > 1e-3 * scale,
+            "a polar vector per channel carries the tensor: {wrong:e}"
+        );
+    }
+}
+
+#[test]
+fn a_spinor_crystal_with_a_meta_gga_runs_on_the_little_group_of_the_kick() {
+    // r2SCAN on the time-reversal crystal of hydrogen molecules: `tau` is a scalar the setup's
+    // operations complete and the charge current `j` a polar vector, both summed over the stars
+    // only; the kinetic density `tau~` reads them point by point.
+    dihydrogen_against_whole(Formulation::Fixed, R2SCAN, 2);
+}
+
+#[test]
+fn a_magnetic_spinor_crystal_with_a_meta_gga_completes_its_spin_current() {
+    // Ferromagnetic hydrogen with r2SCAN: its three spin currents (an axial index and a polar
+    // one) are completed by `det(R) (R^T kron R^T)`, and its `tau` by the axial rule. A kick along
+    // the moment keeps its four rotations; the convention of the tensor is pinned apart, on a
+    // field that the group carries (`a_spin_current_that_the_group_carries_...`), since the
+    // spin currents of a hydrogen magnet along its moment hold no weight across it.
+    magnetic_hydrogen_against_whole(
+        [0., 0., 1.],
+        2,
+        &[([0., 0., 1.], 4)],
+        Formulation::Fixed,
+        R2SCAN,
+    );
 }
 
 /// Ferromagnetic hydrogen with its moment along `moment`, kicked along each
@@ -778,11 +1010,12 @@ fn magnetic_hydrogen_against_whole(
     across: usize,
     kicks: &[([f64; 3], usize)],
     formulation: Formulation,
+    model: Model,
 ) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let axis = (0..3).position(|a| moment[a] != 0.).unwrap();
     let mesh = std::array::from_fn(|a| if a == axis { 3 } else { across });
-    let solved = ferromagnetic_hydrogen(&ctx, mesh, moment);
+    let solved = ferromagnetic_hydrogen(&ctx, mesh, moment, model);
     assert!(solved.crystal.spinor && !solved.crystal.time_reversal);
     let n = solved.crystal.grid.index.points();
     let total: f64 = solved.state.density.as_slice()[(1 + axis) * n..(2 + axis) * n]
@@ -793,6 +1026,11 @@ fn magnetic_hydrogen_against_whole(
     assert!(total.abs() > 0.5, "the SCF is not magnetic: {total}");
     for &(direction, operations) in kicks {
         let mut request = tight_request(direction, 1, formulation);
+        if model.hubbard.is_some() {
+            // The static response of a magnetic +U shell converges to 3e-11 in the density in 300
+            // iterations, short of its 1e-12 stop; the traces do not read it.
+            request.statics = Some([0.; 3]);
+        }
         let label = format!("ferromagnetic H {mesh:?}");
         let diff = reduced_against_whole(&label, &solved, &mut request, operations);
         diff.assert_agrees(false);
@@ -1060,7 +1298,7 @@ fn silicon_holds_the_frozen_identity_the_band_sum_series_and_the_power_balance()
     // R10: the odd independent-particle current is the band sum's cosine series.
     let lines = transitions(
         &sampler,
-        &MeshIndex::new([2, 2, 2], [0.; 3]).unwrap(),
+        &Stars::whole(&MeshIndex::new([2, 2, 2], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )
     .unwrap();
@@ -1188,7 +1426,7 @@ fn a_magnetic_crystal_sums_its_unequal_spin_channels() {
     let sampler = solved.sampler();
     let lines = transitions(
         &sampler,
-        &MeshIndex::new([1, 1, 1], [0.; 3]).unwrap(),
+        &Stars::whole(&MeshIndex::new([1, 1, 1], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )
     .unwrap();
@@ -1272,7 +1510,7 @@ fn the_energy_route_of_the_static_response_is_its_current_route() {
     let sampler = solved.sampler();
     let band = transitions(
         &sampler,
-        &MeshIndex::new([2, 2, 2], [0.; 3]).unwrap(),
+        &Stars::whole(&MeshIndex::new([2, 2, 2], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )
     .unwrap()
@@ -1511,7 +1749,7 @@ fn the_band_sum_tensor_is_symmetric_on_a_skew_cell() {
     // tensor has nonzero off-diagonal elements, and N_xy from the x column equals N_yx from y.
     let solved = solve(&lih("lda-sr"));
     let sampler = solved.sampler();
-    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+    let mesh = Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap();
     let column = |e: [f64; 3]| {
         transitions(&sampler, &mesh, e)
             .unwrap()

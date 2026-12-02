@@ -232,16 +232,133 @@ fn frame(seed: u64) -> (Operation, Vector3<f64>) {
     (rotation(axis, angle), shift)
 }
 
-fn label_and_order(points: &[[f64; 3]], labels: &[u8]) -> (String, String, usize) {
+/// A seeded permutation of `0..n` (Fisher-Yates), the same on every run, never the identity for
+/// `n > 1`.
+fn shuffled(n: usize, seed: u64) -> Vec<usize> {
+    let mut draws = Draws(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0x5851_f42d_4c95_7f2d);
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = ((draws.uniform() * (i + 1) as f64) as usize).min(i);
+        order.swap(i, j);
+    }
+    if n > 1 && order.iter().enumerate().all(|(i, &j)| i == j) {
+        order.rotate_left(1);
+    }
+    order
+}
+
+/// A molecule seen six ways that change no physics: as built, turned about the origin, moved by
+/// an offset of a few bohr, moved by one of hundreds of bohr, with its atoms in another order
+/// (the labels follow their atoms), and all three at once. Each view is `(name, points, labels)`.
+fn views(
+    points: &[[f64; 3]],
+    labels: &[u8],
+    seed: u64,
+) -> Vec<(&'static str, Vec<[f64; 3]>, Vec<u8>)> {
+    let (q, shift) = frame(seed);
+    let far = Vector3::new(412.7, -873.1, 265.3);
+    let order = shuffled(points.len(), seed);
+    let place = |points: &[[f64; 3]], rotate: bool, by: Vector3<f64>| -> Vec<[f64; 3]> {
+        points
+            .iter()
+            .map(|p| {
+                let v = Vector3::from(*p);
+                let v = if rotate { q * v } else { v };
+                (v + by).into()
+            })
+            .collect()
+    };
+    let permuted: Vec<[f64; 3]> = order.iter().map(|&i| points[i]).collect();
+    let relabeled: Vec<u8> = order.iter().map(|&i| labels[i]).collect();
+    vec![
+        ("built", points.to_vec(), labels.to_vec()),
+        (
+            "rotated",
+            place(points, true, Vector3::zeros()),
+            labels.to_vec(),
+        ),
+        (
+            "translated by a few bohr",
+            place(points, false, shift),
+            labels.to_vec(),
+        ),
+        (
+            "translated by hundreds of bohr",
+            place(points, false, far),
+            labels.to_vec(),
+        ),
+        ("permuted", permuted.clone(), relabeled.clone()),
+        (
+            "rotated, translated far and permuted",
+            place(&permuted, true, far),
+            relabeled,
+        ),
+    ]
+}
+
+/// What the label, the operations and the group of `PointGroup::of` (the one the SCF projects
+/// onto) say of one geometry: only facts that do not depend on the orientation of the frame.
+#[derive(Debug, PartialEq)]
+struct Facts {
+    label: String,
+    reported_order: String,
+    found: usize,
+    group_label: String,
+    group_order: usize,
+    classes: usize,
+    continuous: bool,
+}
+
+fn facts(points: &[[f64; 3]], labels: &[u8]) -> Result<Facts, String> {
     let fields = fields_of(points, labels, None, false, false);
-    let group = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L)
-        .unwrap()
+    let found = operations(points, labels, MOLECULE_TOLERANCE, SHELL_L)
+        .map_err(|e| format!("operations: {e}"))?
         .operations;
-    (
-        fields["point_group"].clone(),
-        fields["point_group_operations"].clone(),
-        group.len(),
-    )
+    let group = PointGroup::of(points, labels, MOLECULE_TOLERANCE, SHELL_L)
+        .map_err(|e| format!("PointGroup::of: {e}"))?;
+    Ok(Facts {
+        label: fields["point_group"].clone(),
+        reported_order: fields["point_group_operations"].clone(),
+        found: found.len(),
+        group_label: group.label.clone(),
+        group_order: group.operations.len(),
+        classes: group.classes.len(),
+        continuous: group.continuous,
+    })
+}
+
+/// Every view of a geometry reads the facts of the built one, which are `expected`: the label and
+/// the operation count of a group are properties of the molecule, not of where it sits, how it is
+/// turned or in which order its atoms are listed. Returns what differs, by view.
+fn invariance_failures(
+    name: &str,
+    points: &[[f64; 3]],
+    labels: &[u8],
+    seed: u64,
+    expected: impl Fn(&Facts) -> Vec<String>,
+) -> Vec<String> {
+    let mut wrong = vec![];
+    let mut built: Option<Facts> = None;
+    for (view, points, labels) in views(points, labels, seed) {
+        match facts(&points, &labels) {
+            Err(message) => wrong.push(format!("{name} ({view}): {message}")),
+            Ok(read) => match &built {
+                None => {
+                    wrong.extend(
+                        expected(&read)
+                            .into_iter()
+                            .map(|e| format!("{name} ({view}): {e}")),
+                    );
+                    built = Some(read);
+                }
+                Some(first) if *first != read => {
+                    wrong.push(format!("{name} ({view}): {read:?}, built {first:?}"));
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    wrong
 }
 
 #[test]
@@ -251,52 +368,92 @@ fn every_finite_point_group_gets_its_own_label_and_order_in_any_orientation() {
         let group = closure(&generators);
         assert_eq!(group.len(), order, "{name}: the generators make this order");
         let (points, labels) = molecule(&group);
-        let (q, shift) = frame(index as u64 + 1);
-        let moved: Vec<[f64; 3]> = points
-            .iter()
-            .map(|p| (q * Vector3::from(*p) + shift).into())
-            .collect();
-        for (view, points) in [("built", &points), ("rotated and translated", &moved)] {
-            let (label, text, count) = label_and_order(points, &labels);
-            if label != name || text != order.to_string() || count != order {
-                wrong.push(format!(
-                    "{name} ({view}): label {label}, reported order {text}, {count} operations, \
-                     expected order {order}"
-                ));
-            }
-        }
+        wrong.extend(invariance_failures(
+            name,
+            &points,
+            &labels,
+            index as u64 + 1,
+            |read| {
+                let mut missing = vec![];
+                if read.label != name
+                    || read.reported_order != order.to_string()
+                    || read.found != order
+                    || read.group_label != name
+                    || read.group_order != order
+                    || read.continuous
+                    || read.classes == 0
+                    || read.classes > order
+                {
+                    missing.push(format!("{read:?}, expected {name} of order {order}"));
+                }
+                missing
+            },
+        ));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
-fn linear_molecules_keep_their_axial_labels_in_any_orientation() {
+fn linear_molecules_and_atoms_keep_their_axial_labels_in_any_orientation() {
     let fold = axial_fold(SHELL_L);
+    // The label, the operations sampled for the basis, and the finite subgroup of the continuous
+    // group that `PointGroup::of` builds (the four elements of `C2v`, the eight of `D2h`).
     let cases = [
         (
             "C*v",
             vec![[0., 0., -1.3], [0., 0., 0.2], [0., 0., 1.9]],
             vec![1, 6, 7],
             2 * fold,
+            4,
         ),
         (
             "D*h",
             vec![[0., 0., -1.7], [0., 0., 0.], [0., 0., 1.7]],
             vec![1, 6, 1],
             4 * fold,
+            8,
         ),
+        (
+            "C*v",
+            vec![[0., 0., -3.4], [0., 0., -1.1], [0., 0., 1.2], [0., 0., 3.1]],
+            vec![1, 6, 6, 9],
+            2 * fold,
+            4,
+        ),
+        (
+            "D*h",
+            vec![[0., 0., -3.4], [0., 0., -1.1], [0., 0., 1.1], [0., 0., 3.4]],
+            vec![1, 6, 6, 1],
+            4 * fold,
+            8,
+        ),
+        ("K_h", vec![[0.3, -0.2, 0.1]], vec![8], 120, 8),
     ];
-    for (index, (name, points, labels, count)) in cases.into_iter().enumerate() {
-        let (q, shift) = frame(100 + index as u64);
-        let moved: Vec<[f64; 3]> = points
-            .iter()
-            .map(|p| (q * Vector3::from(*p) + shift).into())
-            .collect();
-        for points in [&points, &moved] {
-            let (label, _, operations) = label_and_order(points, &labels);
-            assert_eq!((label.as_str(), operations), (name, count));
-        }
+    let mut wrong = vec![];
+    for (index, (name, points, labels, count, group_order)) in cases.into_iter().enumerate() {
+        wrong.extend(invariance_failures(
+            name,
+            &points,
+            &labels,
+            100 + index as u64,
+            |read| {
+                if read.label.starts_with(name)
+                    && read.found == count
+                    && read.group_label == name
+                    && read.group_order == group_order
+                    && read.continuous
+                {
+                    vec![]
+                } else {
+                    vec![format!(
+                        "{read:?}, expected {name} with {count} operations and a group of \
+                         {group_order}"
+                    )]
+                }
+            },
+        ));
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

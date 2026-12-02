@@ -1035,10 +1035,7 @@ pub fn crystal_hamiltonian_and_overlap(
     let n = c.grid.index.points();
     let exchange = point_exchange(c, result, point, spin)?;
     let potential = result.potential.as_slice();
-    let kinetic = result
-        .kinetic_potential
-        .as_ref()
-        .map(|v| &v.as_slice()[spin * n..(spin + 1) * n]);
+    let kinetic = super::optics::momentum::kinetic_potential(c, result, spin)?;
     let hubbard = result.hubbard.as_ref().map(|h| &h.operators[spin]);
     let potentials = |local| super::terms::Potentials {
         local,
@@ -1135,10 +1132,7 @@ fn solve_point_states(
             &potential[spin * n..(spin + 1) * n]
         },
         result.moment_potential.as_slice(),
-        result
-            .kinetic_potential
-            .as_ref()
-            .map(|v| &v.as_slice()[spin * n..(spin + 1) * n]),
+        super::optics::momentum::kinetic_potential(c, result, spin)?,
         result.hubbard.as_ref().map(|h| &h.operators[spin]),
         exchange.as_ref(),
     )?;

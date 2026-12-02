@@ -530,7 +530,7 @@ pub fn default_window(
             &frame,
             k,
             &one_center,
-            velocity_operators(crystal, sampler.state, s),
+            velocity_operators(crystal, sampler.state, s)?,
         )?;
         // The share of one band inside a degenerate set depends on the gauge of the
         // diagonalization, the total of a pair of whole sets does not: each pair of sets puts its
@@ -824,7 +824,7 @@ fn columns_with(
             frame,
             k,
             &one_center,
-            velocity_operators(crystal, sampler.state, s),
+            velocity_operators(crystal, sampler.state, s)?,
         )?;
         residual = residual.max(momenta.residual);
         let (valence, conduction) = window[s];

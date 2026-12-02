@@ -667,14 +667,11 @@ fn the_spectral_function_of_the_spinor_model_has_its_collinear_twin_and_kramers_
     assert!(kramers < 1e-8, "{kramers:e}");
 }
 
-/// The k-space model of the spin-orbit chain: on the `(2, 1, 1)` mesh its one-body operator
+/// The k-space model of the spin-orbit chain on the `(2, 1, 1)` mesh: its one-body operator
 /// conserves crystal momentum (spin-orbit coupling conserves it, not the spin: one label per
-/// spinor); at Gamma the exact state's energy and force through the k-space model (whose spinors
-/// mix each Kramers pair of the reference's, the densities turned back to the reference's
-/// spinors) are the real-space ones. The `(2, 1, 1)` determinant's force through the k-space model
-/// matched the mean field to 1.3e-14 Ha/Bohr (2026-11-27, 140 s with it: `dev_plan/SOC_PLAN.md`).
+/// spinor).
 #[test]
-fn the_k_space_spinor_model_conserves_momentum_and_keeps_the_forces() {
+fn the_k_space_spinor_model_conserves_momentum_on_a_two_cell_mesh() {
     use mandacaru_molecular::double_factorized::Representation;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
@@ -688,7 +685,17 @@ fn the_k_space_spinor_model_conserves_momentum_and_keeps_the_forces() {
         .filter(|k| momentum.orbital_k[k / n] != momentum.orbital_k[k % n])
         .map(|k| one[k].norm())
         .fold(0f64, f64::max);
-    // Gamma: the exact state through either model.
+    eprintln!("HCl chain, k-space spinor model: (2,1,1) one-body across momenta {crossing:.2e} Ha");
+    assert!(crossing < 1e-10, "{crossing:e}");
+}
+
+/// At Gamma the exact state's energy and force through the k-space model of the spin-orbit chain
+/// (whose spinors mix each Kramers pair of the reference's, the densities turned back to the
+/// reference's spinors) are the real-space ones.
+#[test]
+fn the_k_space_spinor_model_keeps_the_energy_and_the_force_at_gamma() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, gamma, reference_state) = ghf_per_cell(&ctx, setup(&ctx, 1), [1, 1, 1]);
     let (real_energy, real_force) = exact_force(&gamma, &reference_state);
     let (bloch, _) = reference_state
@@ -715,11 +722,9 @@ fn the_k_space_spinor_model_conserves_momentum_and_keeps_the_forces() {
         largest_gap(&real_force, &bloch_force),
     );
     eprintln!(
-        "HCl chain, k-space spinor model: (2,1,1) one-body across momenta {crossing:.2e} Ha; \
-         Gamma exact state, k-space against real space: energy {energy:.2e} Ha, force \
-         {force:.2e} Ha/Bohr"
+        "HCl chain, k-space spinor model, Gamma exact state, k-space against real space: energy \
+         {energy:.2e} Ha, force {force:.2e} Ha/Bohr"
     );
-    assert!(crossing < 1e-10, "{crossing:e}");
     assert!(energy < 1e-9, "{energy:e}");
     assert!(force < 1e-8, "{force:e}");
 }

@@ -3,11 +3,8 @@
 //! one adds, whatever the number of workers (the blocks of points go to the workers as they
 //! finish, so the order in which they run must not show). The sphere tables of the crystal force
 //! and stress are built from it.
-use mandacaru_kernels::{
-    bloch::{self, Complex64},
-    runtime::{with_policy, WorkerStats},
-};
-use std::sync::Arc;
+use mandacaru_kernels::bloch::{self, Complex64};
+use mandacaru_math::Context;
 
 const SUPPORT: f64 = 4.5;
 const CUTOFF: f64 = 6.;
@@ -131,9 +128,13 @@ fn the_image_resolved_shell_is_the_single_image_bloch_shell_whatever_the_workers
             .iter()
             .any(|values| values.iter().any(|v| v.re != 0. || v.im != 0.)));
         for threads in [1usize, 2, 3, 4] {
-            let stats = Arc::new(WorkerStats::default());
-            let got = with_policy(threads, stats.clone(), || batched(&problem, derivative));
-            assert!(stats.peak() <= threads, "{} > {threads}", stats.peak());
+            let ctx = Context::new(Some(threads), 1 << 28).unwrap();
+            let got = ctx.run(|| batched(&problem, derivative));
+            assert!(
+                ctx.workers_peak() <= threads,
+                "{} > {threads}",
+                ctx.workers_peak()
+            );
             for (image, values) in expected.iter().enumerate() {
                 assert!(
                     got[image * rows..(image + 1) * rows] == values[..],

@@ -265,6 +265,15 @@ impl Averager {
         }
     }
 
+    /// The spinor completion. The operation `g` acts on the basis functions `p^a_{m s}` of atom
+    /// `a` by `(g p^a)_b = sum_c p^{g(a)}_c D_{cb}` with `D = U kron T^dagger` (`U = su2(R)`
+    /// the active spin rotation, `T` the passive orbital table of `Y_lm(R u)`, whose inverse
+    /// is the active one), so a symmetric `rho` has `n^a = D^dagger n^{g(a)} D`, the
+    /// expression below. The sense of `U` against `T` matters only where the spin couples to the
+    /// orbital (spin-orbit coupling) and only for an operation whose lift is not its own inverse
+    /// up to a sign (a quarter turn, not a half turn or a mirror). Hydrogen cannot tell it; a
+    /// crystal of hydrogen iodide on the spin-orbit datasets does (the opposite sense leaves the
+    /// SCF's occupations not stationary under the propagation's own completion).
     fn apply_spinor(&self, spec: &Spec, n: &mut [Vec<C64>]) {
         let theta = |l: usize, m: &Matrix| -> Matrix {
             let Ok(layout) = SpinorLayout::new(l, false) else {

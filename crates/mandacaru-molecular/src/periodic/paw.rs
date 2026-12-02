@@ -24,7 +24,10 @@
 //! each self-conjugate point, and the partner's are their conjugates
 //! ([`mandacaru_periodic::pairing`]; in the crystal's complex-harmonic rows the conjugation
 //! carries the signed permutation of `m -> -m`). A spin-orbit, a magnetic or a hybrid crystal
-//! builds every point, [`PawSupercell::pairing`] says why. [`PawSupercell::unfold`] is the
+//! builds every point, [`PawSupercell::pairing`] says why. The explicit one-body force
+//! ([`one_body_gradient`]) contracts the same points, each weighted by its pair (`2/N`, or `1/N`
+//! for a self-conjugate point), and the two-body force reads every point of the mesh (its pair
+//! engine takes the list of `N`). [`PawSupercell::unfold`] is the
 //! inverse at a mesh point,
 //! `X(k) = sum_{R'} e^{-ik.(R - R')} X_{R mu, R' nu}` for any `R` (the blocks depend on `R - R'`
 //! only), the gate S4-2 of the plan: the crystal's `S(k)` and `fixed(k)` recovered from the
@@ -506,7 +509,8 @@ fn fold_spinor_to_mesh(
 /// with it) of the PAW-LCAO supercell's one-body energy `tr(P h) - tr(W S) + E_ions` at the
 /// fixed raw-AO density `density` and energy-weighted density `weighted` of the supercell of
 /// `mesh` on `setup` (Bloch-VQE stage 6a, [`mandacaru_periodic::response::supercell`]): the
-/// crystal's force engines at the mesh points, term by term. The two-body terms are not in it.
+/// crystal's force engines at the mesh points (one point of each pair),
+/// term by term. The two-body terms are not in it.
 pub fn one_body_gradient(
     ctx: &Context,
     setup: &PeriodicSetup,
@@ -515,14 +519,15 @@ pub fn one_body_gradient(
     weighted: &DMatrix<f64>,
 ) -> Result<mandacaru_periodic::gradient::Breakdown> {
     require_collinear_force(setup)?;
-    let (crystal, cells, kpoints, harmonics) = mesh_crystal(ctx, setup, mesh)?;
-    let onsite = hartree_fock_onsite(&crystal)?;
+    let mesh = mesh_crystal(ctx, setup, mesh)?;
+    let onsite = hartree_fock_onsite(&mesh.crystal)?;
+    let visited = mesh.visited();
     mandacaru_periodic::response::supercell::one_body_gradient(
-        &crystal,
-        &fold_to_mesh(&cells, &kpoints, &harmonics, density)?,
-        &fold_to_mesh(&cells, &kpoints, &harmonics, weighted)?,
+        &mesh.crystal,
+        &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, density)?,
+        &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, weighted)?,
         &onsite,
-        cells.len(),
+        &mesh.pairing,
     )
 }
 
@@ -542,14 +547,15 @@ pub fn spinor_one_body_gradient(
             "the spinor one-body gradient needs a spin-orbit supercell",
         ));
     }
-    let (crystal, cells, kpoints, harmonics) = mesh_crystal(ctx, setup, mesh)?;
-    let onsite = hartree_fock_onsite(&crystal)?;
+    let mesh = mesh_crystal(ctx, setup, mesh)?;
+    let onsite = hartree_fock_onsite(&mesh.crystal)?;
+    let visited = mesh.visited();
     mandacaru_periodic::response::supercell::one_body_gradient(
-        &crystal,
-        &fold_spinor_to_mesh(&cells, &kpoints, &harmonics, density)?,
-        &fold_spinor_to_mesh(&cells, &kpoints, &harmonics, weighted)?,
+        &mesh.crystal,
+        &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, density)?,
+        &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, weighted)?,
         &onsite,
-        cells.len(),
+        &mesh.pairing,
     )
 }
 
@@ -585,7 +591,12 @@ pub fn two_body_gradient(
     frame: &DMatrix<f64>,
     forms: &dyn CoulombForms,
 ) -> Result<mandacaru_periodic::wannier::downfold::basis::TwoBodyGradient> {
-    let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     let engine = SupercellEngine::new(&crystal, mesh)?;
     mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
@@ -612,7 +623,12 @@ pub fn two_body_gradient_on(
     forms: &dyn CoulombForms,
     engine: &SupercellEngine,
 ) -> Result<mandacaru_periodic::wannier::downfold::basis::TwoBodyGradient> {
-    let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
         &crystal,
@@ -634,7 +650,12 @@ pub fn two_body_energies(
     frame: &DMatrix<f64>,
     forms: &dyn CoulombForms,
 ) -> Result<Vec<f64>> {
-    let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     let engine = SupercellEngine::new(&crystal, mesh)?;
     mandacaru_periodic::wannier::downfold::basis::two_body_energies(
@@ -662,7 +683,12 @@ pub fn metric_gradient(
     frame: &DMatrix<f64>,
     atom: usize,
 ) -> Result<MetricGradient> {
-    let (crystal, cells, _, harmonics) = mesh_crystal(ctx, setup, mesh)?;
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     let engine = SupercellEngine::new(&crystal, mesh)?;
     mandacaru_periodic::wannier::downfold::basis::metric_gradient(
@@ -679,10 +705,7 @@ pub fn metric_gradient(
 /// The model- and geometry-dependent crystal data prepared once for repeated fixed-density
 /// gradients on the same PAW-LCAO supercell (such as the RDM-orbit Jacobian of a device force).
 pub struct PreparedSupercell {
-    crystal: Crystal,
-    cells: Vec<[usize; 3]>,
-    kpoints: Vec<[f64; 3]>,
-    harmonics: DMatrix<C64>,
+    mesh_crystal: MeshCrystal,
     onsite: DMatrix<C64>,
     mesh: [usize; 3],
     spinor: bool,
@@ -694,13 +717,10 @@ impl PreparedSupercell {
             invalid("the supercell's fixed-density gradient needs the PAW-LCAO supercell source")
         })?;
         let (setup, mesh) = (source.setup.as_ref(), source.mesh);
-        let (crystal, cells, kpoints, harmonics) = mesh_crystal(&integrals.context, setup, mesh)?;
-        let onsite = hartree_fock_onsite(&crystal)?;
+        let mesh_crystal = mesh_crystal(&integrals.context, setup, mesh)?;
+        let onsite = hartree_fock_onsite(&mesh_crystal.crystal)?;
         Ok(Self {
-            crystal,
-            cells,
-            kpoints,
-            harmonics,
+            mesh_crystal,
             onsite,
             mesh,
             spinor: setup.spinor,
@@ -778,25 +798,17 @@ fn fixed_with(
     {
         return Err(invalid("fixed densities must match the basis"));
     }
+    let mesh = &prepared.mesh_crystal;
+    let visited = mesh.visited();
     let one = match spin_orbit {
         None => {
             require_collinear_force(source.setup.as_ref())?;
             mandacaru_periodic::response::supercell::one_body_gradient(
-                &prepared.crystal,
-                &fold_to_mesh(
-                    &prepared.cells,
-                    &prepared.kpoints,
-                    &prepared.harmonics,
-                    &densities.one,
-                )?,
-                &fold_to_mesh(
-                    &prepared.cells,
-                    &prepared.kpoints,
-                    &prepared.harmonics,
-                    &densities.weighted,
-                )?,
+                &mesh.crystal,
+                &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.one)?,
+                &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.weighted)?,
                 &prepared.onsite,
-                prepared.cells.len(),
+                &mesh.pairing,
             )?
         }
         Some(p) => {
@@ -822,31 +834,26 @@ fn fixed_with(
             weighted.view_mut((0, 0), (m, m)).copy_from(&half);
             weighted.view_mut((m, m), (m, m)).copy_from(&half);
             mandacaru_periodic::response::supercell::one_body_gradient(
-                &prepared.crystal,
-                &fold_spinor_to_mesh(&prepared.cells, &prepared.kpoints, &prepared.harmonics, p)?,
-                &fold_spinor_to_mesh(
-                    &prepared.cells,
-                    &prepared.kpoints,
-                    &prepared.harmonics,
-                    &weighted,
-                )?,
+                &mesh.crystal,
+                &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, p)?,
+                &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &weighted)?,
                 &prepared.onsite,
-                prepared.cells.len(),
+                &mesh.pairing,
             )?
         }
     };
     let two = if densities.two.is_empty() {
         None
     } else {
-        check_frame(&prepared.crystal, prepared.cells.len(), &densities.frame)?;
+        check_frame(&mesh.crystal, mesh.cells.len(), &densities.frame)?;
         // The streamed pair engine densifies the forms a block at a time, on the grid tables and
-        // the setup of the energy engine this source keeps.
+        // the setup of the energy engine this source keeps. It reads every point of the mesh.
         Some(
             mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
-                &prepared.crystal,
+                &mesh.crystal,
                 prepared.mesh,
-                &prepared.crystal.points,
-                &prepared.harmonics,
+                &mesh.crystal.points,
+                &mesh.harmonics,
                 &densities.frame,
                 &FactoredForms(&densities.two),
                 &source.engine,
@@ -1239,14 +1246,34 @@ fn check_frame(crystal: &Crystal, cells: usize, frame: &DMatrix<f64>) -> Result<
 }
 
 /// The crystal of the supercell's Gamma-centered mesh (one Bloch point per mesh point, in the
-/// Mesh-unfolded crystal, cell indices, fractional k-points, and real-harmonic transform.
-type MeshCrystal = (Crystal, Vec<[usize; 3]>, Vec<[f64; 3]>, DMatrix<C64>);
+/// mesh's order, no symmetry), the cells and fractional points of the mesh, the real harmonics
+/// `U`, and the pairing that says which points are computed and which are conjugates.
+struct MeshCrystal {
+    crystal: Crystal,
+    cells: Vec<[usize; 3]>,
+    kpoints: Vec<[f64; 3]>,
+    harmonics: DMatrix<C64>,
+    pairing: Pairing,
+}
 
-/// mesh's order, no symmetry), the cells and points of the mesh, and the real harmonics `U`.
+impl MeshCrystal {
+    /// The fractional points the pairing computes, in its order: where the force contraction
+    /// visits the mesh.
+    fn visited(&self) -> Vec<[f64; 3]> {
+        self.pairing
+            .computed()
+            .into_iter()
+            .map(|index| self.kpoints[index])
+            .collect()
+    }
+}
+
+/// The [`MeshCrystal`] of the supercell of `mesh` on `setup`.
 ///
 /// The crystal is built at the points the pairing computes ([`mesh_pairing`]) with the weights of
 /// their pairs, then lists every mesh point, each partner the conjugate of its source, with the
-/// weight `1 / N` of a mesh point.
+/// weight `1 / N` of a mesh point. The crystal's own points are all `N` for the pair engine; the
+/// one-body force visits the computed ones with the pair weights ([`MeshCrystal::visited`]).
 fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Result<MeshCrystal> {
     if mesh.contains(&0) {
         return Err(invalid("every mesh size must be a positive integer"));
@@ -1299,7 +1326,13 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
         invalid("the PAW-LCAO supercell needs the description of the crystal's basis")
     })?;
     let harmonics = real_harmonics(description, crystal.m)?;
-    Ok((crystal, cells, kpoints, harmonics))
+    Ok(MeshCrystal {
+        crystal,
+        cells,
+        kpoints,
+        harmonics,
+        pairing,
+    })
 }
 
 /// The points of the supercell's mesh the crystal's blocks are built at and the points that are

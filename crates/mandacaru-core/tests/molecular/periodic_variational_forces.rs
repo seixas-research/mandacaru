@@ -1,7 +1,6 @@
-//! Stage 6a of the Bloch methods (`BLOCH_VQE_PLAN.md` 6.6): the analytic force of a variational
-//! state on the PAW-LCAO supercell, oracle first.
+//! The analytic force of a variational state on the PAW-LCAO supercell, oracle first.
 //!
-//! The oracle of gate G1 is the central difference, under a collective displacement of one
+//! The oracle of the fixed-density force is the central difference, under a collective displacement of one
 //! primitive atom (every image of it moves with it, the only motion a supercell of the crystal
 //! has), of the energy at fixed raw-AO densities: `E(P; R) = tr(P h(R)) + 1/2 P P (ab|cd)(R) -
 //! 1/4 P P (ac|bd)(R) + E_nuc(R)` with the Hamiltonian of the displaced crystal setup. Its
@@ -44,7 +43,7 @@ fn symmetric(size: usize, seed: f64, diagonal: f64) -> DMatrix<f64> {
     })
 }
 
-/// Stage 6a sub-packages (i) and (ii): the one-body explicit derivative of the PAW-LCAO
+/// The one-body explicit derivative of the PAW-LCAO
 /// supercell at a fixed raw-AO density `P` and energy-weighted density `W` (both symmetric, not
 /// positive) is the crystal's force engines at the mesh points (`one_body_gradient`), on s and p
 /// functions (the N2 chain: the complex harmonics `U` count). The
@@ -202,7 +201,7 @@ fn the_one_body_derivative_of_a_paw_supercell_is_the_crystal_engines_at_the_mesh
     );
 }
 
-/// G1's oracle on the H2 chain (2, 1, 1): the fixed-density central differences at 8, 4, 2 and
+/// The fixed-density oracle on the H2 chain (2, 1, 1): the fixed-density central differences at 8, 4, 2 and
 /// 1 mBohr, their Richardson levels (the step error is `h^2`), and the closure against the
 /// relaxed RHF central difference through the overlap term.
 #[test]
@@ -300,76 +299,121 @@ fn richardson(values: &[f64]) -> f64 {
     level[0]
 }
 
-/// Stage 6a (iii), first slice: the derivative functions of the PAW-LCAO supercell (the Bloch
-/// slopes of the moving atom's functions, the projections' `P_X G_C - G_C Q_X`) as extra modes of
-/// the pair engine carry the overlap's own derivative: `M[d a, b] + M[a, d b]` of the pair
-/// densities' metric against central differences of the folded overlap under a collective
-/// displacement, element by element, on s functions (the H2 chain (3,1,1)) and p functions (the
-/// N2 chain (2,1,1), complex harmonics); the `G = 0` charge block (the compensation charges'
-/// monopoles through `B_c`) against the same; the sampled Bloch sums against the crystal's.
-#[test]
-fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative() {
+/// The derivative functions of the PAW-LCAO supercell (the Bloch slopes of the moving atom's
+/// functions, the projections' `P_X G_C - G_C Q_X`) as extra modes of the pair engine carry the
+/// overlap's own derivative: `M[d a, b] + M[a, d b]` of the pair densities' metric against
+/// central differences of the folded overlap under a collective displacement, element by element;
+/// the `G = 0` charge block (the compensation charges' monopoles through `B_c`) against the same;
+/// the sampled Bloch sums against the crystal's. One call checks the primitive atoms `atoms` along
+/// the Cartesian `axes` (a displaced supercell costs one to two seconds and each component needs
+/// six of them, so a test takes the components that fit its time budget).
+fn derivative_functions_sweep(
+    name: &str,
+    cell: paw_supercell_support::Primitive,
+    mesh: [usize; 3],
+    atoms: &[usize],
+    axes: &[usize],
+) {
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     let steps = [4e-3, 2e-3, 1e-3];
-    for (name, cell, mesh) in [
-        ("H2 chain", hydrogen_chain_cell(), [3, 1, 1]),
-        ("N2 chain", nitrogen_chain_cell(), [2, 1, 1]),
-    ] {
-        let setup = cells_of(&ctx, "lda-sr", false, &cell, 1, [0.; 3]);
-        let base = PawSupercell::new(&ctx, &setup, mesh).unwrap();
-        let size = base.overlap.nrows();
-        let frame = DMatrix::<f64>::identity(size, size);
-        let mut worst = (0f64, 0f64, 0f64);
-        for atom in 0..setup.centers.len() {
-            let (metric, charge, samples) =
-                metric_gradient(&ctx, &setup, mesh, &frame, atom).unwrap();
-            worst.2 = worst.2.max(samples);
-            for axis in 0..3 {
-                let mut differences = Vec::new();
-                for &step in &steps {
-                    let mut shift = [0.; 3];
-                    shift[axis] = step;
-                    let plus = PawSupercell::new(&ctx, &moved(&ctx, &setup, atom, shift), mesh)
-                        .unwrap()
-                        .overlap;
-                    shift[axis] = -step;
-                    let minus = PawSupercell::new(&ctx, &moved(&ctx, &setup, atom, shift), mesh)
-                        .unwrap()
-                        .overlap;
-                    differences.push((plus - minus) / (2. * step));
-                }
-                let oracle = DMatrix::from_fn(size, size, |a, b| {
-                    richardson(&differences.iter().map(|d| d[(a, b)]).collect::<Vec<_>>())
-                });
-                let (mut miss, mut charge_miss, mut imaginary) = (0f64, 0f64, 0f64);
-                for a in 0..size {
-                    for b in 0..size {
-                        miss = miss.max((metric[axis][(a, b)].re - oracle[(a, b)]).abs());
-                        charge_miss =
-                            charge_miss.max((charge[axis][(a, b)].re - oracle[(a, b)]).abs());
-                        imaginary = imaginary.max(metric[axis][(a, b)].im.abs());
-                    }
-                }
-                println!(
-                    "{name} {mesh:?} atom {atom} axis {axis}: |dS| largest {:.3e}, metric miss {miss:.2e}, charge miss {charge_miss:.2e}, imaginary {imaginary:.1e} (first two differences {:.1e} apart)",
-                    oracle.amax(),
-                    (&differences[0] - &differences[1]).amax()
-                );
-                worst.0 = worst.0.max(miss);
-                worst.1 = worst.1.max(charge_miss);
+    let setup = cells_of(&ctx, "lda-sr", false, &cell, 1, [0.; 3]);
+    let base = PawSupercell::new(&ctx, &setup, mesh).unwrap();
+    let size = base.overlap.nrows();
+    let frame = DMatrix::<f64>::identity(size, size);
+    let mut worst = (0f64, 0f64, 0f64);
+    for &atom in atoms {
+        let (metric, charge, samples) = metric_gradient(&ctx, &setup, mesh, &frame, atom).unwrap();
+        worst.2 = worst.2.max(samples);
+        for &axis in axes {
+            let mut differences = Vec::new();
+            for &step in &steps {
+                let mut shift = [0.; 3];
+                shift[axis] = step;
+                let plus = PawSupercell::new(&ctx, &moved(&ctx, &setup, atom, shift), mesh)
+                    .unwrap()
+                    .overlap;
+                shift[axis] = -step;
+                let minus = PawSupercell::new(&ctx, &moved(&ctx, &setup, atom, shift), mesh)
+                    .unwrap()
+                    .overlap;
+                differences.push((plus - minus) / (2. * step));
             }
+            let oracle = DMatrix::from_fn(size, size, |a, b| {
+                richardson(&differences.iter().map(|d| d[(a, b)]).collect::<Vec<_>>())
+            });
+            let (mut miss, mut charge_miss, mut imaginary) = (0f64, 0f64, 0f64);
+            for a in 0..size {
+                for b in 0..size {
+                    miss = miss.max((metric[axis][(a, b)].re - oracle[(a, b)]).abs());
+                    charge_miss = charge_miss.max((charge[axis][(a, b)].re - oracle[(a, b)]).abs());
+                    imaginary = imaginary.max(metric[axis][(a, b)].im.abs());
+                }
+            }
+            println!(
+                "{name} {mesh:?} atom {atom} axis {axis}: |dS| largest {:.3e}, metric miss {miss:.2e}, charge miss {charge_miss:.2e}, imaginary {imaginary:.1e} (first two differences {:.1e} apart)",
+                oracle.amax(),
+                (&differences[0] - &differences[1]).amax()
+            );
+            worst.0 = worst.0.max(miss);
+            worst.1 = worst.1.max(charge_miss);
         }
-        println!(
-            "{name}: worst metric miss {:.2e}, charge miss {:.2e}, sampled Bloch sums gap {:.1e}",
-            worst.0, worst.1, worst.2
-        );
-        assert!(
-            worst.2 < 1e-12,
-            "{name}: the sampled Bloch sums are not the crystal's: {:e}",
-            worst.2
-        );
-        assert!(worst.0 < 1e-9, "{name}: {:e}", worst.0);
     }
+    println!(
+        "{name}: worst metric miss {:.2e}, charge miss {:.2e}, sampled Bloch sums gap {:.1e}",
+        worst.0, worst.1, worst.2
+    );
+    assert!(
+        worst.2 < 1e-12,
+        "{name}: the sampled Bloch sums are not the crystal's: {:e}",
+        worst.2
+    );
+    assert!(worst.0 < 1e-9, "{name}: {:e}", worst.0);
+}
+
+/// [`derivative_functions_sweep`] on s functions, the first atom of the H2 chain on a (3,1,1) mesh.
+#[test]
+fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative_of_the_first_s_atom() {
+    derivative_functions_sweep(
+        "H2 chain",
+        hydrogen_chain_cell(),
+        [3, 1, 1],
+        &[0],
+        &[0, 1, 2],
+    );
+}
+
+/// [`derivative_functions_sweep`] on s functions, the second atom of the H2 chain on a (3,1,1)
+/// mesh.
+#[test]
+fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative_of_the_second_s_atom() {
+    derivative_functions_sweep(
+        "H2 chain",
+        hydrogen_chain_cell(),
+        [3, 1, 1],
+        &[1],
+        &[0, 1, 2],
+    );
+}
+
+/// [`derivative_functions_sweep`] on p functions (complex harmonics), both atoms of the N2 chain
+/// on a (2,1,1) mesh, moved along the first Cartesian axis.
+#[test]
+fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative_of_p_atoms_along_x() {
+    derivative_functions_sweep("N2 chain", nitrogen_chain_cell(), [2, 1, 1], &[0, 1], &[0]);
+}
+
+/// [`derivative_functions_sweep`] on p functions, both atoms of the N2 chain, along the second
+/// Cartesian axis.
+#[test]
+fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative_of_p_atoms_along_y() {
+    derivative_functions_sweep("N2 chain", nitrogen_chain_cell(), [2, 1, 1], &[0, 1], &[1]);
+}
+
+/// [`derivative_functions_sweep`] on p functions, both atoms of the N2 chain, along the third
+/// Cartesian axis.
+#[test]
+fn the_derivative_functions_of_a_paw_supercell_carry_the_overlap_derivative_of_p_atoms_along_z() {
+    derivative_functions_sweep("N2 chain", nitrogen_chain_cell(), [2, 1, 1], &[0, 1], &[2]);
 }
 
 /// The Coulomb (J) and exchange (K) parts of the closed-shell two-body energy of the raw-AO
@@ -446,7 +490,7 @@ fn rhf_state(
     (base, occupied, p, h, eri)
 }
 
-/// Stage 6a (iii-a, iii-b) on one supercell: at fixed raw-AO coefficients (the RHF occupied
+/// The two-body forms on one supercell: at fixed raw-AO coefficients (the RHF occupied
 /// orbitals), J and K apart, the forms' energies equal the supercell Hamiltonian's own two-body
 /// energy (its Cholesky-factored integrals in raw AOs), and the derivative (the functions' and the
 /// shapes' motion) equals the Richardson limit of central differences of the forms' energies under
@@ -516,23 +560,16 @@ fn two_body_sweep(
     (worst, identity, tj, tk)
 }
 
-/// Stage 6a (iii) on s functions and G1: the two-body sweep of the H2 chain (2,1,1) on every atom
-/// and axis, then the one-body and two-body layers together against the fixed-density oracle of
-/// the supercell Hamiltonian, and the relaxed RHF force (the overlap term of `W = P F P / 2`
-/// subtracted) against the displaced SCF.
+/// The two-body derivative on s functions: the two-body sweep of the H2 chain (2,1,1) on every atom
+/// and axis against the central differences of the forms' energies.
 #[test]
-fn the_two_body_derivative_of_a_paw_supercell_closes_g1() {
+fn the_two_body_derivative_of_a_paw_supercell_equals_the_central_differences_of_its_forms() {
     let ctx = Context::new(Some(4), 3 << 30).unwrap();
     let mesh = [2, 1, 1];
     let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    let (base, occupied, p, h, eri) = rhf_state(&ctx, &setup, mesh, Some(1e-12));
-    let n = base.neutral_electrons();
-    let options = ScfOptions {
-        tolerance: 1e-12,
-        ..ScfOptions::default()
-    };
+    let (_, occupied, p, _, eri) = rhf_state(&ctx, &setup, mesh, Some(1e-12));
     let every: Vec<(usize, usize)> = (0..2).flat_map(|a| (0..3).map(move |x| (a, x))).collect();
-    let (worst, identity, tj, tk) = two_body_sweep(
+    let (worst, identity, _, _) = two_body_sweep(
         &ctx,
         "H2 chain",
         &setup,
@@ -544,7 +581,31 @@ fn the_two_body_derivative_of_a_paw_supercell_closes_g1() {
         &[4e-3, 2e-3, 1e-3],
     );
     assert!(identity < 1e-9, "{identity:e}");
-    // G1: the one-body layer at (P, W = 0) and the two-body layer against the fixed-density
+    assert!(worst < 1e-9, "two-body: {worst:e}");
+}
+
+/// The one-body and two-body layers of the H2 chain (2,1,1) together against the fixed-density
+/// oracle of the supercell Hamiltonian, and the relaxed RHF force (the overlap term of
+/// `W = P F P / 2` subtracted) against the displaced SCF, on the `(atom, axis)` components
+/// `checked`.
+fn fixed_density_and_relaxed_forces(checked: &[(usize, usize)]) {
+    let ctx = Context::new(Some(4), 3 << 30).unwrap();
+    let mesh = [2, 1, 1];
+    let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+    let (base, occupied, p, h, eri) = rhf_state(&ctx, &setup, mesh, Some(1e-12));
+    let n = base.neutral_electrons();
+    let options = ScfOptions {
+        tolerance: 1e-12,
+        ..ScfOptions::default()
+    };
+    let (coulomb, exchange) = closed_shell_forms(occupied.ncols());
+    let tj = two_body_gradient(&ctx, &setup, mesh, &occupied, &coulomb)
+        .unwrap()
+        .total();
+    let tk = two_body_gradient(&ctx, &setup, mesh, &occupied, &exchange)
+        .unwrap()
+        .total();
+    // The one-body layer at (P, W = 0) and the two-body layer against the fixed-density
     // oracle of the supercell Hamiltonian (its Cholesky-factored integrals, Richardson of 8, 4,
     // 2, 1 mBohr), and the relaxed RHF force through the overlap term.
     let m = h.nrows();
@@ -570,9 +631,9 @@ fn the_two_body_derivative_of_a_paw_supercell_closes_g1() {
     let ions = one_body_gradient(&ctx, &setup, mesh, &zero, &zero)
         .unwrap()
         .gradient();
-    let mut g1 = 0f64;
+    let mut fixed_worst = 0f64;
     let mut net = 0f64;
-    for (atom, axis) in [(0, 0), (0, 1), (1, 0)] {
+    for &(atom, axis) in checked {
         let (mut fixed, mut relaxed) = (Vec::new(), Vec::new());
         for &step in &[8e-3, 4e-3, 2e-3, 1e-3] {
             let mut sides = Vec::new();
@@ -595,15 +656,32 @@ fn the_two_body_derivative_of_a_paw_supercell_closes_g1() {
         let analytic = one[atom][axis] + tj[atom][axis] + tk[atom][axis];
         let force = analytic + (overlap[atom][axis] - ions[atom][axis]);
         let (miss, relaxed_miss) = ((analytic - fixed).abs(), (force - relaxed).abs());
-        println!("G1 atom {atom} axis {axis}: fixed density analytic {analytic:+.12} oracle {fixed:+.12} miss {miss:.2e}; relaxed RHF analytic {force:+.12} oracle {relaxed:+.12} miss {relaxed_miss:.2e} Ha/Bohr");
-        g1 = g1.max(miss);
+        println!("atom {atom} axis {axis}: fixed density analytic {analytic:+.12} oracle {fixed:+.12} miss {miss:.2e}; relaxed RHF analytic {force:+.12} oracle {relaxed:+.12} miss {relaxed_miss:.2e} Ha/Bohr");
+        fixed_worst = fixed_worst.max(miss);
         if axis == 0 {
             net += force;
         }
     }
-    println!("G1 worst miss {g1:.2e} Ha/Bohr; analytic net RHF force along x {net:.2e}");
-    assert!(worst < 1e-9, "two-body: {worst:e}");
-    assert!(g1 < 1e-9, "G1: {g1:e}");
+    println!("worst fixed-density miss {fixed_worst:.2e} Ha/Bohr; analytic net RHF force along x {net:.2e}");
+    assert!(fixed_worst < 1e-9, "fixed-density force: {fixed_worst:e}");
+}
+
+#[test]
+fn the_two_body_derivative_of_a_paw_supercell_closes_against_the_fixed_density_oracle_along_the_chain_on_the_first_atom(
+) {
+    fixed_density_and_relaxed_forces(&[(0, 0)]);
+}
+
+#[test]
+fn the_two_body_derivative_of_a_paw_supercell_closes_against_the_fixed_density_oracle_along_the_chain_on_the_second_atom(
+) {
+    fixed_density_and_relaxed_forces(&[(1, 0)]);
+}
+
+#[test]
+fn the_two_body_derivative_of_a_paw_supercell_closes_against_the_fixed_density_oracle_across_the_chain(
+) {
+    fixed_density_and_relaxed_forces(&[(0, 1)]);
 }
 
 /// `sum gamma h + 1/2 sum Gamma <pq|rs> + E_nn` of the raw-AO orbitals `a` on `integrals`
@@ -635,15 +713,13 @@ fn energy_at_fixed_orbitals(
     energy
 }
 
-/// G2 through the seam (`MolecularIntegrals::fixed_density_gradient` of a PAW-LCAO supercell):
+/// The fixed-density gradient through the seam (`MolecularIntegrals::fixed_density_gradient` of a PAW-LCAO supercell):
 /// the ADAPT-VQE state of the H2 chain (2,1,1) (8 qubits, full space) at fixed raw-AO orbitals,
 /// its spin-summed RDMs as `FixedDensities` (the Coulomb forms of `two_body_forms`), against the
 /// central differences of the energy at fixed orbitals on the collectively displaced supercell
 /// with fixed Cholesky pivots (Richardson of 4, 2, 1 mBohr). The seam returns each image's share
 /// (`1/N` of its primitive atom's derivative), so the images summed are the collective derivative.
-#[test]
-fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_derivative_at_fixed_orbitals(
-) {
+fn fixed_density_gradient_of_an_adapt_state(checked: std::ops::Range<usize>) {
     use mandacaru_math::{Geometry, LengthUnit};
     use mandacaru_molecular::{
         variational_gradient::two_body_forms, variational_gradient::FixedDensities,
@@ -709,7 +785,7 @@ fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_deriva
     let atoms = setup.centers.len();
     let cells = 2;
     let mut worst = 0f64;
-    for atom in 0..atoms {
+    for atom in checked {
         for axis in 0..3 {
             let analytic: f64 = (0..cells)
                 .map(|cell| gradient.total.as_slice()[(cell * atoms + atom) * 3 + axis])
@@ -737,150 +813,208 @@ fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_deriva
             }
             let oracle = richardson(&differences);
             let miss = (analytic - oracle).abs();
-            println!("G2 atom {atom} axis {axis}: analytic {analytic:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr");
+            println!("atom {atom} axis {axis}: analytic {analytic:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr");
             worst = worst.max(miss);
         }
     }
-    println!("G2 worst miss {worst:.2e} Ha/Bohr");
+    println!("worst miss {worst:.2e} Ha/Bohr");
     assert!(worst < 1e-8, "{worst:e}");
 }
 
-/// G4, G5 and G7 of Bloch-VQE stage 6a on the RHF determinant (`MolecularIntegrals::gradient`
-/// of a PAW-LCAO supercell, the derivative of the energy per cell): G4, the net force of the H2
-/// chain (2,1,1) (reported against 1e-10 Ha/Bohr: the grid's egg box sets its floor, S4-6); G5,
-/// the acoustic sum rule `sum_a dF_a/dtau_b`, by central differences of the analytic forces under
-/// a collective displacement of `b` (2 mBohr; reported against 1e-8); G7, the degenerate Fermi
-/// level refused by name: the half-filled H chain on a (4,1,1) mesh (its `+-1/4` pair), and the
-/// same RHF state with its lowest empty level moved onto its highest occupied one.
 #[test]
-fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
-    let ctx = Context::new(Some(4), 3 << 30).unwrap();
-    let options = ScfOptions {
-        tolerance: 1e-12,
-        ..ScfOptions::default()
-    };
-    let mesh = [2, 1, 1];
-    let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    let rhf = |integrals: &mandacaru_molecular::MolecularIntegrals| {
+fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_derivative_at_fixed_orbitals_of_the_first_atom(
+) {
+    fixed_density_gradient_of_an_adapt_state(0..1);
+}
+
+#[test]
+fn the_fixed_density_gradient_of_an_adapt_state_on_a_paw_supercell_is_the_derivative_at_fixed_orbitals_of_the_second_atom(
+) {
+    fixed_density_gradient_of_an_adapt_state(1..2);
+}
+
+/// The per-cell force of the H2 chain (2,1,1) on the PAW-LCAO supercell: its context, setup and the
+/// mesh, the SCF options (tolerance 1e-12) and the converged mean-field state of `integrals`
+/// (`"rhf"`, or `"uhf"` for the triplet) with its gradient
+/// (`MolecularIntegrals::gradient`, the derivative of the energy per cell).
+struct ChainForces {
+    ctx: Context,
+    setup: PeriodicSetup,
+    mesh: [usize; 3],
+    options: ScfOptions,
+}
+
+impl ChainForces {
+    fn new() -> Self {
+        let ctx = Context::new(Some(4), 3 << 30).unwrap();
+        let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+        Self {
+            ctx,
+            setup,
+            mesh: [2, 1, 1],
+            options: ScfOptions {
+                tolerance: 1e-12,
+                ..ScfOptions::default()
+            },
+        }
+    }
+
+    /// The chain with its primitive atom `atom` moved by `shift` (Bohr).
+    fn displaced(&self, atom: usize, shift: [f64; 3]) -> mandacaru_molecular::MolecularIntegrals {
+        displaced(&self.ctx, &self.setup, self.mesh, atom, shift)
+    }
+
+    /// The converged state of `method` (`"rhf"`: closed shell; `"uhf"`: the triplet).
+    fn state(
+        &self,
+        integrals: &mandacaru_molecular::MolecularIntegrals,
+        method: &str,
+    ) -> mandacaru_molecular::MeanField {
         let n = integrals.neutral_electrons();
-        let state = integrals
-            .mean_field("rhf", [n / 2, n / 2], &options)
-            .unwrap();
+        let counts = if method == "uhf" {
+            [n / 2 + 1, n / 2 - 1]
+        } else {
+            [n / 2, n / 2]
+        };
+        let state = integrals.mean_field(method, counts, &self.options).unwrap();
         assert!(state.converged);
         state
-    };
-    let force = |integrals: &mandacaru_molecular::MolecularIntegrals| {
+    }
+
+    /// The per-cell gradient of the state of `method`, atom-major (`3 * atom + axis`).
+    fn force(&self, integrals: &mandacaru_molecular::MolecularIntegrals, method: &str) -> Vec<f64> {
         integrals
-            .gradient(&rhf(integrals))
+            .gradient(&self.state(integrals, method))
             .unwrap()
             .total
             .as_slice()
             .to_vec()
-    };
-    let base = force(&displaced(&ctx, &setup, mesh, 0, [0.; 3]));
-    // The value: the per-cell RHF gradient against Richardson (8, 4, 2, 1 mBohr) of central
-    // differences of displaced RHF energies, the relaxed RHF oracle of G1
-    // (`the_two_body_derivative_of_a_paw_supercell_closes_g1`) taken live, as the UHF branch does.
-    // Constants frozen from G1 went stale twice: the energy surface moved after the library of
-    // 2026-11-16 (a miss of 2.7e-8 Ha/Bohr, then re-frozen) and again with the releases of
-    // 2026-11-17 and 2026-11-18 (cumulative misses of 5.0e-9 and 4.17e-8 against the same
-    // constants), while the analytic gradient followed the surface to 1.4e-11 and the UHF branch's
-    // live oracle to 5e-12 each time: a constant measures the date of its freeze, not the gradient.
+    }
+
+    /// The energy of the state of `method` on the chain displaced by `shift`: electrons and ions.
+    fn energy(&self, atom: usize, shift: [f64; 3], method: &str) -> f64 {
+        let moved = self.displaced(atom, shift);
+        self.state(&moved, method).electronic_energy + moved.nuclear
+    }
+
+    /// The per-cell central difference of the energy of `method` along `axis` of `atom`, the
+    /// Richardson limit of the ladder `steps` (Bohr): the oracle of the analytic gradient.
+    fn oracle(&self, atom: usize, axis: usize, steps: &[f64], method: &str) -> f64 {
+        let differences: Vec<f64> = steps
+            .iter()
+            .map(|&step| {
+                let mut shift = [0.; 3];
+                shift[axis] = step;
+                let plus = self.energy(atom, shift, method);
+                shift[axis] = -step;
+                let minus = self.energy(atom, shift, method);
+                (plus - minus) / (2. * step)
+            })
+            .collect();
+        richardson(&differences) / 2.
+    }
+}
+
+/// The per-cell RHF force of the H2 chain (2,1,1) on the PAW-LCAO supercell against Richardson
+/// (8, 4, 2, 1 mBohr) of central differences of displaced RHF energies, the relaxed RHF oracle of
+/// the closure test above taken live. Constants frozen from that test went stale twice: the
+/// energy surface moved after the library of 2026-11-16 (a miss of 2.7e-8 Ha/Bohr, then re-frozen)
+/// and again with the releases of 2026-11-17 and 2026-11-18 (cumulative misses of 5.0e-9 and
+/// 4.17e-8 against the same constants), while the analytic gradient followed the surface to 1.4e-11
+/// and the UHF test's live oracle to 5e-12 each time: a constant measures the date of its freeze,
+/// not the gradient. The net force of the chain is reported against 1e-10 Ha/Bohr (the grid's egg
+/// box sets its floor).
+#[test]
+fn the_rhf_force_of_a_paw_supercell_is_the_derivative_of_its_energy() {
+    let chain = ChainForces::new();
+    let base = chain.force(&chain.displaced(0, [0.; 3]), "rhf");
     let mut value = 0f64;
     for (atom, axis) in [(0, 0), (0, 1), (1, 0)] {
-        let mut differences = Vec::new();
-        for &step in &[8e-3, 4e-3, 2e-3, 1e-3] {
-            let mut sides = Vec::new();
-            for sign in [1., -1.] {
-                let mut shift = [0.; 3];
-                shift[axis] = sign * step;
-                let moved = displaced(&ctx, &setup, mesh, atom, shift);
-                sides.push(rhf(&moved).electronic_energy + moved.nuclear);
-            }
-            differences.push((sides[0] - sides[1]) / (2. * step));
-        }
-        let oracle = richardson(&differences) / 2.;
+        let oracle = chain.oracle(atom, axis, &[8e-3, 4e-3, 2e-3, 1e-3], "rhf");
         let miss = (base[3 * atom + axis] - oracle).abs();
         println!("RHF value, atom {atom} axis {axis}: per-cell g {:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr", base[3 * atom + axis]);
         value = value.max(miss);
     }
-    // The UHF branch: the triplet H2 chain against central differences of displaced UHF energies,
-    // at the RHF tolerance 1e-12: every displaced triplet converges from each of the three starts
-    // in 23 iterations to residuals of 2e-15 to 1e-13 (measured 2026-11-15; an earlier state of
-    // the integrals stalled one displaced triplet at 2.8e-12, and the branch ran at 1e-11).
-    let uhf_options = options.clone();
-    let uhf = |integrals: &mandacaru_molecular::MolecularIntegrals| {
-        let n = integrals.neutral_electrons();
-        let state = integrals
-            .mean_field("uhf", [n / 2 + 1, n / 2 - 1], &uhf_options)
-            .unwrap();
-        assert!(state.converged);
-        state
-    };
-    let triplet = displaced(&ctx, &setup, mesh, 0, [0.; 3]);
-    let g = triplet
-        .gradient(&uhf(&triplet))
-        .unwrap()
-        .total
-        .as_slice()
-        .to_vec();
+    println!("RHF gradient value worst miss {value:.2e} Ha/Bohr");
+    assert!(value < 1e-9, "{value:e}");
+    let net: Vec<f64> = (0..3).map(|x| base[x] + base[3 + x]).collect();
+    println!(
+        "H2 chain (2,1,1) RHF: per-cell gradient {base:.10?} Ha/Bohr, net {net:.2?} against 1e-10"
+    );
+}
+
+/// The UHF force: the triplet H2 chain (2,1,1) against central differences of displaced UHF
+/// energies, at the RHF tolerance 1e-12: every displaced triplet converges from each of the three
+/// starts in 23 iterations to residuals of 2e-15 to 1e-13 (measured 2026-11-15; an earlier state
+/// of the integrals stalled one displaced triplet at 2.8e-12, and the branch ran at 1e-11).
+#[test]
+fn the_uhf_force_of_a_paw_supercell_is_the_derivative_of_its_energy() {
+    let chain = ChainForces::new();
+    let g = chain.force(&chain.displaced(0, [0.; 3]), "uhf");
+    let mut value = 0f64;
     for (atom, axis) in [(0, 0), (1, 1)] {
-        let mut differences = Vec::new();
-        for &step in &[4e-3, 2e-3, 1e-3] {
-            let mut sides = Vec::new();
-            for sign in [1., -1.] {
-                let mut shift = [0.; 3];
-                shift[axis] = sign * step;
-                let moved = displaced(&ctx, &setup, mesh, atom, shift);
-                sides.push(uhf(&moved).electronic_energy + moved.nuclear);
-            }
-            differences.push((sides[0] - sides[1]) / (2. * step));
-        }
-        let oracle = richardson(&differences) / 2.;
+        let oracle = chain.oracle(atom, axis, &[4e-3, 2e-3, 1e-3], "uhf");
         let miss = (g[3 * atom + axis] - oracle).abs();
         println!("UHF triplet value, atom {atom} axis {axis}: per-cell g {:+.12} oracle {oracle:+.12} miss {miss:.2e} Ha/Bohr", g[3 * atom + axis]);
         value = value.max(miss);
     }
-    println!("mean-field gradient value worst miss {value:.2e} Ha/Bohr");
+    println!("UHF gradient value worst miss {value:.2e} Ha/Bohr");
     assert!(value < 1e-9, "{value:e}");
-    let net: Vec<f64> = (0..3).map(|x| base[x] + base[3 + x]).collect();
-    println!("G4 H2 chain (2,1,1) RHF: per-cell gradient {base:.10?} Ha/Bohr, net {net:.2?} against 1e-10");
+}
+
+/// The acoustic sum rule `sum_a dF_a/dtau_b` of the H2 chain (2,1,1), by central differences of
+/// the analytic RHF forces under a collective displacement of `b` (2 mBohr; reported against 1e-8).
+#[test]
+fn the_acoustic_sum_of_the_forces_of_a_paw_supercell_is_reported() {
+    let chain = ChainForces::new();
+    let force = |atom: usize, shift: [f64; 3]| chain.force(&chain.displaced(atom, shift), "rhf");
     let step = 2e-3;
     let mut worst = 0f64;
     for atom in 0..2 {
         for axis in 0..2 {
             let mut shift = [0.; 3];
             shift[axis] = step;
-            let plus = force(&displaced(&ctx, &setup, mesh, atom, shift));
+            let plus = force(atom, shift);
             shift[axis] = -step;
-            let minus = force(&displaced(&ctx, &setup, mesh, atom, shift));
+            let minus = force(atom, shift);
             let rule: Vec<f64> = (0..3)
                 .map(|x| (plus[x] + plus[3 + x] - minus[x] - minus[3 + x]) / (2. * step))
                 .collect();
             let constant = (plus[3 * atom + axis] - minus[3 * atom + axis]) / (2. * step);
-            println!("G5 b = atom {atom} axis {axis}: sum_a dF_a/dtau_b {rule:.3?} (the force constant d g_b/d tau_b {constant:+.6e}) Ha/Bohr^2");
+            println!("b = atom {atom} axis {axis}: sum_a dF_a/dtau_b {rule:.3?} (the force constant d g_b/d tau_b {constant:+.6e}) Ha/Bohr^2");
             worst = worst.max(rule.iter().fold(0f64, |a, v| a.max(v.abs())));
         }
     }
-    println!("G5 worst acoustic sum {worst:.2e} Ha/Bohr^2 against 1e-8");
-    // G7: the half-filled H chain on a (4,1,1) mesh.
-    let chain = paw_supercell_support::Primitive {
+    println!("worst acoustic sum {worst:.2e} Ha/Bohr^2 against 1e-8");
+}
+
+/// The degenerate Fermi level refused by name: the half-filled H chain on a (4,1,1) mesh (its
+/// `+-1/4` pair), and the same RHF state with its lowest empty level moved onto its highest
+/// occupied one.
+#[test]
+fn a_degenerate_fermi_level_of_a_paw_supercell_has_no_force() {
+    let ctx = &Context::new(Some(4), 3 << 30).unwrap();
+    let options = &ScfOptions {
+        tolerance: 1e-12,
+        ..ScfOptions::default()
+    };
+    let half_filled = paw_supercell_support::Primitive {
         lattice: nalgebra::Matrix3::new(2.8, 0.3, 0.2, 0., 7., 0.4, 0., 0., 7.),
         shape: [8, 20, 20],
         atoms: vec![("H", [0.1, 0.2, 0.15])],
     };
     let metal = displaced(
-        &ctx,
-        &cells_of(&ctx, "lda-sr", false, &chain, 1, [0.; 3]),
+        ctx,
+        &cells_of(ctx, "lda-sr", false, &half_filled, 1, [0.; 3]),
         [4, 1, 1],
         0,
         [0.; 3],
     );
-    let mut rhf = metal.mean_field("rhf", [2, 2], &options).unwrap();
+    let mut rhf = metal.mean_field("rhf", [2, 2], options).unwrap();
     let gap = rhf.energies[0][2] - rhf.energies[0][1];
     let answer = metal.gradient(&rhf);
     println!(
-        "G7 H chain (4,1,1) RHF {:.10} (converged {}), levels {:.6?}, gap {gap:.3e} Ha: {}",
+        "H chain (4,1,1) RHF {:.10} (converged {}), levels {:.6?}, gap {gap:.3e} Ha: {}",
         rhf.electronic_energy,
         rhf.converged,
         &rhf.energies[0][..4],
@@ -897,7 +1031,7 @@ fn g4_g5_g7_the_supercell_force_sums_rules_and_refusals() {
         .gradient(&rhf)
         .err()
         .expect("a degenerate Fermi level is refused");
-    println!("G7 degenerate Fermi level: {error}");
+    println!("degenerate Fermi level: {error}");
     assert!(
         matches!(error, mandacaru_math::Error::Unsupported(_))
             && error.to_string().contains("Fermi level"),

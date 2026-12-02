@@ -434,11 +434,19 @@ odd electron count prunes nothing: the half-filled Kramers pair is a cluster of 
 and an empty spinor, which is not turned, so its spinors have no label. So does any other
 unlabeled spinor, and the `pool_point_group` line gives the reason.
 
-A spinor crystal takes the same key at one k-point only. With `crystal_orbitals="k-space"`
-the labels need a 1 x 1 x 1 mesh and the dense two-body representation; a larger mesh (the
-characters at several momenta are not verified) and a double-factorized spinor model raise
-`NotImplementedError` naming the reason. On an HCl crystal at Gamma (generators C2 and C4) the `spin-orbit` pool goes
-from 88 to 32 operators and the `spin-orbit-generalized` pool from 1350 to 340.
+A spinor crystal takes the same key on any mesh. With `crystal_orbitals="k-space"` the labels
+need the dense two-body representation; a double-factorized spinor model raises
+`NotImplementedError` naming the reason. Every Bloch spinor keeps the crystal momentum it was
+taken at: a degenerate cluster is turned one momentum at a time, with the lifted operations that
+send every momentum of the mesh to itself (the translations and the point operations that do not
+take `k` to `-k`), so the characters are those of that group of operations (a subgroup of the
+little group of each `k`) in its double group and the
+pool is pruned by the momentum and by those characters. The inversion and the mirrors across the
+chain, which swap `+k` and `-k`, carry no label. On an HCl crystal at Gamma (generators C2 and
+C4) the `spin-orbit` pool goes from 88 to 32 operators and the `spin-orbit-generalized` pool from
+1350 to 340. On a three-cell HCl chain (a `3 x 1 x 1` mesh, eight active spinors) the
+`spin-orbit` pool goes from 54 operators to 18 by the momentum and to 10 by the momentum and the
+characters, and the pruned pool reaches the energy of the whole pool.
 
 What a model with labels does not offer:
 

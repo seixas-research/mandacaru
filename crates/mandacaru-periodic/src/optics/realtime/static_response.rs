@@ -384,10 +384,13 @@ impl Prepared {
             request.scheme.name()
         )));
         }
-        // The band sum along e on the same whole mesh, from the SCF's own frames.
-        let lines = transitions(sampler, &MeshIndex::new(size, [0.; 3])?, direction)?;
+        // The band sum along e at the propagation's own points, from the SCF's own frames: its
+        // scalars are the whole mesh's, and its vector, a sum over stars, is completed by the
+        // group like the momentum.
+        let lines = transitions(sampler, &self.band_stars, direction)?;
         momentum_residual = momentum_residual.max(lines.residual);
-        let band_sum = lines.diamagnetic(sampler.channels());
+        let mut band_sum = lines.diamagnetic(sampler.channels());
+        band_sum.vector = sym_vector(c, band_sum.vector)?;
         let nyquist = std::f64::consts::PI / request.time_step;
         let aliased: f64 = lines
             .gaps

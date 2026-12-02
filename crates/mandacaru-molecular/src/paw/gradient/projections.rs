@@ -138,25 +138,10 @@ pub(super) fn derivative_samples(
         Ok(samples)
     };
 
-    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
-    if workers <= 1 {
-        let mut out = Vec::with_capacity(n_atoms);
-        for a in 0..n_atoms {
-            out.push(compute_atom(a)?);
-        }
-        return Ok(out);
-    }
-
     integrals.context.run(|| {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..n_atoms)
-                .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(a)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                .collect::<Result<Vec<_>>>()
-        })
+        mandacaru_kernels::runtime::run_tasks((0..n_atoms).map(|a| move || compute_atom(a)))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
     })
 }
 

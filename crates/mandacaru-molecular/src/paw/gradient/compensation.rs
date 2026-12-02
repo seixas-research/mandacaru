@@ -416,31 +416,16 @@ pub(super) fn electrostatic_force(
         Ok(force)
     };
 
-    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
     let mut total_force = vec![0.; 3 * positions.len()];
-    if workers <= 1 {
-        for b in 0..n_atoms {
-            let part = compute_atom(b)?;
-            for (tot, val) in total_force.iter_mut().zip(part) {
-                *tot += val;
-            }
-        }
-    } else {
-        let parts = integrals.context.run(|| {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..n_atoms)
-                    .map(|b| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(b)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                    .collect::<Result<Vec<_>>>()
-            })
-        })?;
-        for part in parts {
-            for (tot, val) in total_force.iter_mut().zip(part) {
-                *tot += val;
-            }
+    // One task per atom on the context's workers, the parts added in atom order.
+    let parts = integrals.context.run(|| {
+        mandacaru_kernels::runtime::run_tasks((0..n_atoms).map(|b| move || compute_atom(b)))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+    })?;
+    for part in parts {
+        for (tot, val) in total_force.iter_mut().zip(part) {
+            *tot += val;
         }
     }
     Ok(total_force)
@@ -527,32 +512,14 @@ pub(super) fn field_force(
         sum
     };
 
-    let workers = integrals.context.width().max(1).min(nch.max(1));
     let mut force = vec![0.; 3 * positions.len()];
-    if workers <= 1 {
-        for (a, channel) in channels.iter().enumerate() {
-            let sum = compute_channel(a);
-            for axis in 0..3 {
-                force[3 * channel.atom + axis] += dv * sum[axis];
-            }
-        }
-    } else {
-        let sums: Vec<[f64; 3]> = integrals.context.run(|| {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..nch)
-                    .map(|a| mandacaru_kernels::runtime::spawn(scope, move || compute_channel(a)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                    .collect()
-            })
-        });
-        for (a, channel) in channels.iter().enumerate() {
-            let sum = sums[a];
-            for axis in 0..3 {
-                force[3 * channel.atom + axis] += dv * sum[axis];
-            }
+    // One task per multipole channel on the context's workers, the sums added in channel order.
+    let sums: Vec<[f64; 3]> = integrals.context.run(|| {
+        mandacaru_kernels::runtime::run_tasks((0..nch).map(|a| move || compute_channel(a)))
+    });
+    for (channel, sum) in channels.iter().zip(sums) {
+        for axis in 0..3 {
+            force[3 * channel.atom + axis] += dv * sum[axis];
         }
     }
     Ok(force)
@@ -643,30 +610,15 @@ pub(super) fn electrostatic_pairs(
         Ok(pairs)
     };
     let mut total = vec![0.; nch * nch * 3];
-    let workers = integrals.context.width().max(1).min(n_atoms.max(1));
-    if workers <= 1 {
-        for b in 0..n_atoms {
-            for (t, v) in total.iter_mut().zip(compute_atom(b)?) {
-                *t += v;
-            }
-        }
-    } else {
-        integrals
-            .context
-            .run(|| {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..n_atoms)
-                        .map(|b| mandacaru_kernels::runtime::spawn(scope, move || compute_atom(b)))
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                        .collect::<Result<Vec<_>>>()
-                })
-            })?
-            .into_iter()
-            .for_each(|part| total.iter_mut().zip(part).for_each(|(t, v)| *t += v));
-    }
+    integrals
+        .context
+        .run(|| {
+            mandacaru_kernels::runtime::run_tasks((0..n_atoms).map(|b| move || compute_atom(b)))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+        })?
+        .into_iter()
+        .for_each(|part| total.iter_mut().zip(part).for_each(|(t, v)| *t += v));
     // The weights of the Coulomb form are symmetric, so the pair `(i, j)` and `(j, i)` act through
     // `P_ij - P_ji` alone: one antisymmetric entry per pair of multipoles of different atoms.
     let mut packed = Vec::with_capacity(3 * nch * nch.saturating_sub(1) / 2);
@@ -857,22 +809,16 @@ pub(super) fn field_pairs(
                 }
             }
         };
-        if workers <= 1 {
-            advance(0, &mut pairs, scratch[0].as_mut_slice());
-        } else {
-            ctx.run(|| {
-                std::thread::scope(|scope| {
-                    for (g, (group, buffer)) in
-                        pairs.chunks_mut(share).zip(scratch.iter_mut()).enumerate()
-                    {
-                        let advance = &advance;
-                        mandacaru_kernels::runtime::spawn(scope, move || {
-                            advance(g * share, group, buffer.as_mut_slice())
-                        });
-                    }
-                })
+        ctx.run(|| {
+            mandacaru_kernels::runtime::region(|scope| {
+                for (g, (group, buffer)) in
+                    pairs.chunks_mut(share).zip(scratch.iter_mut()).enumerate()
+                {
+                    let advance = &advance;
+                    scope.spawn(move || advance(g * share, group, buffer.as_mut_slice()));
+                }
             });
-        }
+        });
     }
     Ok(pairs)
 }

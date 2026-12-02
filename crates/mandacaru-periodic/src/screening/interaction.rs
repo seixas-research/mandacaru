@@ -73,6 +73,7 @@ pub(crate) fn solve<T>(
     polarizability: impl Fn(usize) -> Result<Response>,
     finish: impl Fn(usize, ScreenedInteraction, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T>,
 ) -> Result<Vec<T>> {
+    let _stage = ctx.stage("screened interaction q loop");
     (0..count)
         .map(|t| {
             let (chi, vectors, g) = polarizability(t)?;

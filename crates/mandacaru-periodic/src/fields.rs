@@ -185,6 +185,7 @@ pub fn evaluate(
     tau: Option<&[f64]>,
     spins: usize,
 ) -> Result<Terms> {
+    let _stage = c.context.stage("exchange-correlation");
     let gradient = models::functional(&c.functional)?.semilocal.gradient();
     let Partials {
         energy,
@@ -449,6 +450,29 @@ pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<
         out.copy_from_slice(fields);
         return Ok(());
     }
+    let rotations = unitary_rotations(c)?;
+    if super::solver::spin_flips(c)?.is_some() {
+        return Err(invalid(
+            "a current is symmetrized by unitary operations that keep each spin channel",
+        ));
+    }
+    let inverse: Vec<nalgebra::Matrix3<f64>> = rotations.iter().map(|r| r.transpose()).collect();
+    for (field, out) in fields.chunks(block).zip(out.chunks_mut(block)) {
+        crate::node_map::average_blocks(
+            c.grid.index.shape(),
+            &c.permutations,
+            &inverse,
+            field,
+            out,
+        );
+    }
+    Ok(())
+}
+
+/// The rotations of the operations a reduced crystal kept, which must all be unitary: a current
+/// is odd under time reversal, so an anti-unitary operation does not complete it as it does a
+/// density.
+fn unitary_rotations(c: &Crystal) -> Result<&[nalgebra::Matrix3<f64>]> {
     let description = c.description.as_ref();
     let group = description
         .and_then(|d| d.point_group.as_ref())
@@ -460,26 +484,90 @@ pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<
         .and_then(|d| d.operations.as_ref())
         .and_then(|o| o.anti_unitary.as_ref())
         .is_some_and(|flags| flags.iter().any(|&anti| anti));
-    if anti_unitary || super::solver::spin_flips(c)?.is_some() {
+    if anti_unitary {
         return Err(invalid(
             "a current is symmetrized by unitary operations that keep each spin channel",
         ));
     }
-    let inverse: Vec<nalgebra::Matrix3<f64>> = group
-        .rotations()
-        .iter()
-        .map(|rotation| rotation.transpose())
-        .collect();
-    for (field, out) in fields.chunks(block).zip(out.chunks_mut(block)) {
-        crate::node_map::average_vectors(
-            c.grid.index.shape(),
+    Ok(group.rotations())
+}
+
+/// The group average of a spinor crystal's current densities (`fields` and `out` hold
+/// `[channel][axis][node]`, `channel` the Pauli channels of [`Crystal::field_channels`]): the
+/// charge current (channel 0) is a polar vector and completed as [`sym_polar_fields`] does; the
+/// spin current of channels 1 to 3 has a spin index (an axial vector) and a space index (a polar
+/// one), so an operation maps its nine components by `det R (R^T kron R^T)`:
+/// `j(r) <- (1/|G|) sum_g det(R_g) (R_g^T kron R_g^T) j(g r)`. Unitary operations only, and the
+/// identity on a crystal that kept none.
+pub fn sym_spinor_currents(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+    let block = 3 * c.grid.index.points();
+    if !c.spinor
+        || fields.len() != out.len()
+        || fields.len() != c.field_channels() * block
+        || !matches!(fields.len() / block, 1 | 4)
+    {
+        return Err(invalid(
+            "spinor currents must be one charge block or four Pauli blocks of [axis][node]",
+        ));
+    }
+    if c.permutations.is_empty() {
+        out.copy_from_slice(fields);
+        return Ok(());
+    }
+    let rotations = unitary_rotations(c)?;
+    let shape = c.grid.index.shape();
+    let polar: Vec<nalgebra::Matrix3<f64>> = rotations.iter().map(|r| r.transpose()).collect();
+    crate::node_map::average_blocks(
+        shape,
+        &c.permutations,
+        &polar,
+        &fields[..block],
+        &mut out[..block],
+    );
+    if fields.len() > block {
+        let tensor: Vec<nalgebra::SMatrix<f64, 9, 9>> = polar
+            .iter()
+            .zip(rotations)
+            .map(|(transposed, rotation)| {
+                let sign = rotation.determinant().signum();
+                // The component of spin axis `a` and space axis `i` sits at `3 a + i`.
+                nalgebra::SMatrix::from_fn(|row, col| {
+                    sign * transposed[(row / 3, col / 3)] * transposed[(row % 3, col % 3)]
+                })
+            })
+            .collect();
+        crate::node_map::average_blocks(
+            shape,
             &c.permutations,
-            &inverse,
-            field,
-            out,
+            &tensor,
+            &fields[block..],
+            &mut out[block..],
         );
     }
     Ok(())
+}
+
+/// `tau` of a spinor crystal summed over its k-points (`raw`, one block per field channel),
+/// completed by the kept operations and clamped: a time-reversal crystal keeps its charge
+/// channel, a magnetic one its four Pauli channels (an axial vector in the last three).
+pub(crate) fn complete_spinor_kinetic(c: &Crystal, raw: &[f64]) -> Result<Buffer<f64>> {
+    let n = c.grid.index.points();
+    let channels = c.field_channels();
+    if raw.len() != channels * n {
+        return Err(invalid(
+            "a spinor kinetic density has one block per field channel",
+        ));
+    }
+    let mut out = c.context.allocate::<f64>(channels * n)?;
+    if c.time_reversal {
+        sym_field(c, &raw[..n], out.as_mut_slice());
+    } else {
+        super::solver::sym_pauli_fields(c, raw, out.as_mut_slice())?;
+    }
+    for value in &mut out.as_mut_slice()[..n] {
+        *value = value.max(0.);
+    }
+    Ok(out)
 }
 
 /// `tau` of the density matrices, one block per field channel: the spin channels of a collinear
@@ -496,7 +584,8 @@ pub fn kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<B
 /// `D_a = models::noncollinear::component(D_k, m, a)`, the components [`super::spinor::density`] builds the
 /// charge and magnetization from, so `tau` and the density share one convention. Like the spinor
 /// density, a time-reversal crystal keeps the symmetrized charge channel only, and a magnetic one
-/// is not symmetrized.
+/// keeps its four Pauli channels, completed by the kept operations ([`complete_spinor_kinetic`]:
+/// the charge channel as a scalar, the last three as an axial vector).
 fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<Buffer<f64>> {
     if matrices.len() != c.points.len() {
         return Err(invalid(
@@ -524,26 +613,7 @@ fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Resul
             }
         }
     }
-    if c.time_reversal {
-        let mut charge = c.context.allocate::<f64>(n)?;
-        sym_field(c, &raw.as_slice()[..n], charge.as_mut_slice());
-        for value in charge.as_mut_slice() {
-            *value = value.max(0.);
-        }
-        return Ok(charge);
-    }
-    if !c.permutations.is_empty() {
-        let mut sym = c.context.allocate::<f64>(4 * n)?;
-        super::solver::sym_pauli_fields(c, raw.as_slice(), sym.as_mut_slice())?;
-        for value in &mut sym.as_mut_slice()[..n] {
-            *value = value.max(0.);
-        }
-        return Ok(sym);
-    }
-    for value in &mut raw.as_mut_slice()[..n] {
-        *value = value.max(0.);
-    }
-    Ok(raw)
+    complete_spinor_kinetic(c, raw.as_slice())
 }
 
 fn scalar_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<Buffer<f64>> {

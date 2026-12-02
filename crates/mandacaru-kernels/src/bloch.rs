@@ -462,11 +462,11 @@ pub unsafe fn real_shell(
         None
     };
 
-    let n_threads = crate::runtime::thread_count();
+    let n_threads = crate::runtime::parallelism();
     let chunk_size = npts_usize.div_ceil(n_threads);
     let out_ptr = out as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let start = t * chunk_size;
             let end = std::cmp::min(start + chunk_size, npts_usize);
@@ -474,7 +474,7 @@ pub unsafe fn real_shell(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let out_raw = out_ptr as *mut f64;
                 for j in start..end {
                     let dx = x_slice[j] - center_slice[0];
@@ -699,7 +699,7 @@ pub unsafe fn bloch_shell_weighted(
     let rows_slice = std::slice::from_raw_parts(rows, nm_usize);
 
     let n_blocks = npts_usize.div_ceil(BLOCK);
-    let n_threads = crate::runtime::thread_count();
+    let n_threads = crate::runtime::parallelism();
     let blocks_per_thread = n_blocks.div_ceil(n_threads);
 
     let out_ptr = out as usize;
@@ -782,14 +782,14 @@ pub unsafe fn bloch_shell_weighted(
         work(0, n_blocks);
         return;
     }
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let b_start = t * blocks_per_thread;
             let b_end = std::cmp::min(b_start + blocks_per_thread, n_blocks);
             if b_start >= b_end {
                 continue;
             }
-            crate::runtime::spawn(s, move || work(b_start, b_end));
+            s.spawn(move || work(b_start, b_end));
         }
     });
 }
@@ -842,7 +842,7 @@ pub unsafe fn bloch_images(
     let ms_slice = std::slice::from_raw_parts(ms, nm_usize);
 
     let n_blocks = npts_usize.div_ceil(BLOCK);
-    let n_threads = crate::runtime::thread_count().min(n_blocks.max(1));
+    let n_threads = crate::runtime::parallelism().min(n_blocks.max(1));
     let next_block = AtomicUsize::new(0);
     let out_ptr = out as usize;
 
@@ -909,9 +909,9 @@ pub unsafe fn bloch_images(
         work();
         return;
     }
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for _ in 0..n_threads {
-            crate::runtime::spawn(s, work);
+            s.spawn(work);
         }
     });
 }
@@ -984,7 +984,7 @@ pub unsafe fn bloch_project(
     let workers = if work < PROJECT_INLINE_WORK {
         1
     } else {
-        crate::runtime::thread_count().min(n_images_usize).max(1)
+        crate::runtime::parallelism().min(n_images_usize).max(1)
     };
     let out_addr = out_slice.as_mut_ptr() as usize;
     let task = move |w: usize| {
@@ -1077,15 +1077,6 @@ pub unsafe fn bloch_project(
     if workers == 1 {
         task(0);
     } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|w| crate::runtime::spawn(s, move || task(w)))
-                .collect();
-            for handle in handles {
-                if let Err(payload) = handle.join() {
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        });
+        crate::runtime::run_tasks((0..workers).map(|w| move || task(w)));
     }
 }

@@ -447,7 +447,11 @@ fn iterate(
     let mut mixer = Diis::new();
     let mut shift = 0.;
     for iteration in 1..=options.max_iterations {
-        let f = fock(integrals.eri()?.as_ref(), h, &d, method);
+        let eri = integrals.eri()?;
+        let f = {
+            let _stage = integrals.context.stage("Fock build");
+            fock(eri.as_ref(), h, &d, method)
+        };
         let current = energy(&d, &f, h, method);
         if !current.is_finite() {
             return Err(mandacaru_math::Error::Kernel("nonfinite SCF energy".into()));

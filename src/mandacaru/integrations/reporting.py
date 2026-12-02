@@ -138,16 +138,19 @@ def write_performance(driver, result, wall_time_s, *, solver_ran):
     targets = _targets(driver)
     if not targets:
         return
-    # The block owns the processor layout: the one place the run log writes it.
-    resources = Timings(parallelization=layout_label(driver.context)).resources()
+    # The block owns the processor layout and the context's high-water marks over its life (the
+    # reservation peak, the most worker threads at once), beside the process peak.
+    resources = Timings(parallelization=layout_label(driver.context)).resources() | driver.context.peaks()
     extra = {}
     if solver_ran and result._problem is not None:
         extra["solver_wall_time_s"] = result.timings["solve_seconds"]
     if driver.provider is not None and driver._shots:
         extra.update(qpu_usage(driver.provider, cumulative=True))
+    # The native stages are the phases the engine timed since this call began: a breakdown of
+    # its time, not an addition to the stages (which hold them).
     for target in targets:
-        append_performance(target, stages=dict(driver._stages), wall_time_s=wall_time_s,
-                           resources=resources, extra=extra or None)
+        append_performance(target, stages=dict(driver._stages), wall_time_s=wall_time_s, resources=resources,
+                           extra=extra or None, native_stages=dict(driver.context.stage_seconds(since=driver._native_marks)))
 
 
 def _write_scf(log, driver, result):

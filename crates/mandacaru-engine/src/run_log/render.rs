@@ -965,13 +965,20 @@ fn performance_value(key: &str, value: &PerfValue) -> String {
     }
 }
 
+/// The heading of the table of native stages in `[PERFORMANCE]` (the parser reads it by its
+/// first words).
+const NATIVE_STAGES_HEADER: &str = "native stages (exclusive wall-clock seconds):";
+
 fn printed_seconds(seconds: f64) -> f64 {
     fixed(seconds, 4).parse::<f64>().unwrap_or(seconds)
 }
 
-/// Render a `[PERFORMANCE]` block.
+/// Render a `[PERFORMANCE]` block. `native_stages` are the exclusive seconds of the phases the
+/// native engine timed during the call (a breakdown of the time, not an addition to the sum of
+/// the `stages`, which hold them).
 pub fn render_performance(
     stages: &[(String, f64)],
+    native_stages: &[(String, f64)],
     wall_time_s: Option<f64>,
     resources: &[(String, PerfValue)],
     step: Option<i64>,
@@ -1012,6 +1019,19 @@ pub fn render_performance(
                 1,
             ));
         }
+    }
+    if !native_stages.is_empty() {
+        let width = native_stages
+            .iter()
+            .map(|(n, _)| n.len())
+            .max()
+            .unwrap_or(0);
+        let rows: Vec<String> = native_stages
+            .iter()
+            .map(|(n, s)| format!("{:<width$} {:>12}", n, fixed(*s, 4)))
+            .collect();
+        out.extend(indent_lines([NATIVE_STAGES_HEADER.to_string()], 1));
+        out.extend(indent_lines(rows, 2));
     }
     if let Some(wt) = wall_time_s {
         out.extend(indent_lines([format!("wall_time_s: {}", fixed(wt, 4))], 1));

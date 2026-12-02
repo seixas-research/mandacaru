@@ -494,6 +494,7 @@ impl QuantumProblem {
     /// ADAPT screening of a register-free problem, exact and `O(pool * terms^2)`, with no state.
     pub(crate) fn reference_gradients(&self) -> Result<Vec<f64>> {
         let reference = self.register_reference();
+        let _stage = self.context.stage("pool commutators");
         self.pool
             .iter()
             .map(|g| {

@@ -34,8 +34,9 @@ impl Complex32 {
     }
 }
 
-pub fn get_num_threads() -> usize {
-    crate::runtime::thread_count()
+/// The tasks a threaded kernel splits its region into ([`crate::runtime::parallelism`]).
+fn get_num_threads() -> usize {
+    crate::runtime::parallelism()
 }
 
 #[inline(always)]
@@ -264,7 +265,7 @@ pub unsafe fn laplacian_real(
     let field_ptr = field as usize;
     let lap_ptr = lap as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let p_start = t * planes_per_thread;
             let p_end = std::cmp::min(p_start + planes_per_thread, total_planes);
@@ -272,7 +273,7 @@ pub unsafe fn laplacian_real(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let f_base = field_ptr as *const f64;
                 let l_base = lap_ptr as *mut f64;
 
@@ -411,7 +412,7 @@ pub unsafe fn laplacian_real_f32(
     let field_ptr = field as usize;
     let lap_ptr = lap as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let p_start = t * planes_per_thread;
             let p_end = std::cmp::min(p_start + planes_per_thread, total_planes);
@@ -419,7 +420,7 @@ pub unsafe fn laplacian_real_f32(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let f_base = field_ptr as *const f32;
                 let l_base = lap_ptr as *mut f32;
 
@@ -550,7 +551,7 @@ pub unsafe fn one_body(
     let out_t_ptr = out_t as usize;
     let out_v_ptr = out_v as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let b_start = t * kets_per_thread;
             let b_end = std::cmp::min(b_start + kets_per_thread, m_usize);
@@ -558,7 +559,7 @@ pub unsafe fn one_body(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let out_t_raw = out_t_ptr as *mut Complex64;
                 let out_v_raw = out_v_ptr as *mut Complex64;
 
@@ -624,7 +625,7 @@ pub unsafe fn one_body_general(
     let out_t_ptr = out_t as usize;
     let out_v_ptr = out_v as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let b_start = t * kets_per_thread;
             let b_end = std::cmp::min(b_start + kets_per_thread, m_usize);
@@ -632,7 +633,7 @@ pub unsafe fn one_body_general(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let out_t_raw = out_t_ptr as *mut Complex64;
                 let out_v_raw = out_v_ptr as *mut Complex64;
 
@@ -694,7 +695,7 @@ pub unsafe fn kb_project(
 
     let out_p_ptr = out_p as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         for t in 0..n_threads {
             let pair_start = t * pairs_per_thread;
             let pair_end = std::cmp::min(pair_start + pairs_per_thread, total_pairs);
@@ -702,7 +703,7 @@ pub unsafe fn kb_project(
                 continue;
             }
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let out_p_raw = out_p_ptr as *mut Complex64;
 
                 for pair in pair_start..pair_end {

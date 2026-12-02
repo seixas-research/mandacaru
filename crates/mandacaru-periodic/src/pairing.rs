@@ -169,6 +169,19 @@ impl Pairing {
             .count()
     }
 
+    /// The number of listed points, computed or conjugate.
+    pub fn listed(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Whether some listed point is the conjugate of another, so that a sum over the computed
+    /// points alone needs [`Conjugation::completed`].
+    pub fn is_paired(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, Source::Conjugate(_)))
+    }
+
     /// The weight of each computed point (in the order of [`Pairing::computed`]) when every
     /// listed point weighs `1 / len`: its own and its partner's.
     pub fn weights(&self) -> Vec<f64> {
@@ -302,6 +315,29 @@ impl Conjugation {
         Ok(DMatrix::from_fn(m, p, |i, j| {
             let ((a, si), (b, sj)) = (self.functions[i], self.projectors[j]);
             c[(a, b)].conj() * (si * sj)
+        }))
+    }
+
+    /// The projector-space sum of a whole mesh from the sum over the computed points alone.
+    ///
+    /// `projected` is `sum_k w_k C(k)^H D(k) C(k)` over the computed points of a [`Pairing`],
+    /// each weighted by [`Pairing::weights`] (a pair's two points together, a self-conjugate
+    /// point alone). A pair's partner contributes the conjugate block through the signed
+    /// permutation of the projectors, so the sum over the whole mesh is the mean of `projected`
+    /// and that conjugate: a pair gives its two blocks once each, and a self-conjugate point,
+    /// whose block is its own conjugate, gives itself. Every moment of the compensation charge
+    /// is linear in this matrix, so the moments `q_{L,-M} = (-1)^M conj(q_{LM})` of the
+    /// conjugate partner follow from it without a rule of their own.
+    pub fn completed(&self, projected: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+        let p = self.projectors.len();
+        if projected.shape() != (p, p) {
+            return Err(invalid(
+                "a projector-space block has one row and one column per projector",
+            ));
+        }
+        Ok(DMatrix::from_fn(p, p, |i, j| {
+            let ((a, si), (b, sj)) = (self.projectors[i], self.projectors[j]);
+            (projected[(i, j)] + projected[(a, b)].conj() * (si * sj)) * 0.5
         }))
     }
 

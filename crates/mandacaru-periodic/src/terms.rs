@@ -393,9 +393,12 @@ impl<'a> EnergyTerm<SpinorPoint<'a>> for KineticTerm {
         match (meta, state.kinetic) {
             (true, Some(v)) => {
                 if v.len() != c.field_channels() * n {
-                    return Err(invalid(
-                        "one kinetic potential block per spinor field channel",
-                    ));
+                    return Err(invalid(format!(
+                        "one kinetic potential block per spinor field channel: {} values for {} \
+                         channels of {n} grid points",
+                        v.len(),
+                        c.field_channels()
+                    )));
                 }
                 for a in 0..c.field_channels() {
                     let t =

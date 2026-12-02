@@ -532,6 +532,7 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
         })
     };
 
+    let _stage = ctx.stage("per-k matrices");
     if nk <= 1 {
         let mut kpoints = Vec::with_capacity(nk);
         if nk == 1 {

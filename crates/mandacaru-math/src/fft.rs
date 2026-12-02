@@ -77,24 +77,20 @@ impl Fft3 {
             };
             if axis == 2 {
                 let chunk = (nx * ny).div_ceil(worker_count) * nz;
-                std::thread::scope(|scope| {
+                mandacaru_kernels::runtime::region(|scope| {
                     for (values, worker) in values.chunks_mut(chunk).zip(&mut self.workers) {
-                        let mut task = move || {
+                        let task = move || {
                             // RustFFT accepts a contiguous batch of complete lines.
                             plan.process_with_scratch(values, worker.scratch.as_mut_slice());
                         };
-                        if worker_count == 1 {
-                            task();
-                        } else {
-                            mandacaru_kernels::runtime::spawn(scope, task);
-                        }
+                        scope.spawn(task);
                     }
                 });
             } else if axis == 1 {
                 let chunk = nx.div_ceil(worker_count) * ny * nz;
-                std::thread::scope(|scope| {
+                mandacaru_kernels::runtime::region(|scope| {
                     for (values, worker) in values.chunks_mut(chunk).zip(&mut self.workers) {
-                        let mut task = move || {
+                        let task = move || {
                             let line = &mut worker.line.as_mut_slice()[..ny];
                             for plane in values.chunks_mut(ny * nz) {
                                 for z in 0..nz {
@@ -108,11 +104,7 @@ impl Fft3 {
                                 }
                             }
                         };
-                        if worker_count == 1 {
-                            task();
-                        } else {
-                            mandacaru_kernels::runtime::spawn(scope, task);
-                        }
+                        scope.spawn(task);
                     }
                 });
             } else {
@@ -125,9 +117,9 @@ impl Fft3 {
                         stripe.push(slice);
                     }
                 }
-                std::thread::scope(|scope| {
+                mandacaru_kernels::runtime::region(|scope| {
                     for (mut stripe, worker) in stripes.into_iter().zip(&mut self.workers) {
-                        let mut task = move || {
+                        let task = move || {
                             let line = &mut worker.line.as_mut_slice()[..nx];
                             for column in 0..stripe[0].len() {
                                 for x in 0..nx {
@@ -139,11 +131,7 @@ impl Fft3 {
                                 }
                             }
                         };
-                        if worker_count == 1 {
-                            task();
-                        } else {
-                            mandacaru_kernels::runtime::spawn(scope, task);
-                        }
+                        scope.spawn(task);
                     }
                 });
             }

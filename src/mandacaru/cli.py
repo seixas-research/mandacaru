@@ -3,6 +3,7 @@
 from __future__ import annotations
 import argparse
 import json
+import sys
 from pathlib import Path
 
 
@@ -24,12 +25,15 @@ def _layout(text):
     return layout
 
 
-def main(argv=None):
+def build_parser():
+    """The parser of one calculation (``mandacaru GEOMETRY ...``); the task farm checks every
+    task of a manifest against it."""
     from .version import __version__
     from .specifications import METHODS, FUNCTIONALS
 
     parser = argparse.ArgumentParser(
-        description="Mandacaru native electronic-structure calculations"
+        description="Mandacaru native electronic-structure calculations",
+        epilog="Many independent calculations: mandacaru farm MANIFEST (mandacaru farm --help).",
     )
     parser.add_argument(
         "geometry",
@@ -67,6 +71,20 @@ def main(argv=None):
         help="orbitals of a quantum method on a crystal: k-space (default), complex Bloch orbitals, "
              "or real-space, the real Born-von Karman supercell orbitals")
     parser.add_argument("--output")
+    parser.add_argument(
+        "--txt", metavar="FILE", default=None,
+        help="write the text run log of the calculation to FILE (Mandacaru(txt=...)); "
+             "without it the command writes no run log")
+    return parser
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "farm":
+        from .farm import main as farm_main
+
+        return farm_main(argv[1:])
+    parser = build_parser()
     options = parser.parse_args(argv)
     from . import Mandacaru
     from .structure import Geometry
@@ -91,6 +109,8 @@ def main(argv=None):
              else {"crystal_orbitals": options.crystal_orbitals})
     if options.parallelization is not None:
         extra["parallelization"] = options.parallelization
+    if options.txt is not None:
+        extra["txt"] = options.txt
     with Mandacaru(
         method=options.method,
         xc=options.xc or ("lda" if options.method == "dft" else None),

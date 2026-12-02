@@ -32,6 +32,7 @@ INTEGRATIONS = {
 LAYERS = [
     "mandacaru-kernels",
     "mandacaru-math",
+    "mandacaru-transport",
     "mandacaru-algebra",
     "mandacaru-parquet",
     "mandacaru-models",

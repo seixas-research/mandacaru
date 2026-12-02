@@ -532,9 +532,41 @@ pub(super) fn density(
     if c.spinor {
         return super::spinor::density(c, matrices);
     }
+    let visits: Vec<(usize, f64)> = c
+        .points
+        .iter()
+        .enumerate()
+        .map(|(k, point)| (k, point.weight))
+        .collect();
+    density_over(c, matrices, &visits, None)
+}
+
+/// [`density`] summed over the listed `visits` (the index of a point of the crystal and the weight
+/// it carries; `matrices` holds one density matrix per visit and spin channel, spin-major). With
+/// `pairs`, the visits are the computed points of a [`Pairing`](super::pairing::Pairing) weighted
+/// by their pairs: the density on the grid is the same at a point and at its partner, so the
+/// weights carry the partner, and the matrix of the compensation moments is completed by the
+/// conjugate partner's ([`Conjugation::completed`](super::pairing::Conjugation::completed)).
+/// A scalar crystal only.
+pub(super) fn density_over(
+    c: &Crystal,
+    matrices: &[StoredMatrix],
+    visits: &[(usize, f64)],
+    pairs: Option<&super::pairing::Conjugation>,
+) -> Result<(Buffer<f64>, Buffer<C64>)> {
+    if c.spinor {
+        return Err(invalid(
+            "a density over chosen points is formed for a scalar crystal only",
+        ));
+    }
     let n = c.grid.index.points();
     let p = c.p;
-    let nk = c.points.len();
+    let nk = visits.len();
+    if matrices.len() != c.spins * nk || visits.iter().any(|&(k, _)| k >= c.points.len()) {
+        return Err(invalid(
+            "a density needs one matrix per visited point and spin channel",
+        ));
+    }
     let mut rho = c.context.allocate::<f64>(c.spins * n)?;
     let mut q = c.context.allocate::<C64>(c.channels)?;
     let mut projected = Matrix::zeros(p, p);
@@ -542,25 +574,29 @@ pub(super) fn density(
     // operations: a spin flip averages the two with each other.
     let mut raw = c.context.allocate::<f64>(c.spins * n)?;
     for s in 0..c.spins {
-        for (k, data) in c.points.iter().enumerate() {
-            let d = matrices[s * nk + k].matrix(&c.context)?;
+        for (visit, &(k, weight)) in visits.iter().enumerate() {
+            let data = &c.points[k];
+            let d = matrices[s * nk + visit].matrix(&c.context)?;
             projected +=
-                data.projections.adjoint() * &*d * &data.projections * C64::new(data.weight, 0.);
+                data.projections.adjoint() * &*d * &data.projections * C64::new(weight, 0.);
         }
         accumulate_densities(
             c,
             nk,
-            |k| {
-                let point = &c.points[k];
+            |visit| {
+                let (k, weight) = visits[visit];
                 Ok((
-                    point,
-                    (*matrices[s * nk + k].matrix(&c.context)?).clone(),
-                    point.weight,
+                    &c.points[k],
+                    (*matrices[s * nk + visit].matrix(&c.context)?).clone(),
+                    weight,
                     0,
                 ))
             },
             &mut raw.as_mut_slice()[s * n..(s + 1) * n],
         )?;
+    }
+    if let Some(pairs) = pairs {
+        projected = pairs.completed(&projected)?;
     }
     sym_spin_fields(c, raw.as_slice(), rho.as_mut_slice())?;
     let mut raw = c.context.allocate::<C64>(c.channels)?;
@@ -1023,6 +1059,7 @@ impl Crystal {
                 // One task per spin channel and k-point (index `s * nk + k`), each today's serial
                 // eigensolve on its own lane; the results are taken in index order, so they do
                 // not depend on the layout.
+                let diagonalizing = ctx.stage("k-point eigensolves");
                 let solved = ctx.map_tasks(Level::Kpts, &mut projector_ws, tasks, |ws, idx| {
                     let (s, k_idx) = (idx / nk, idx % nk);
                     diagonalize_with_solver_ws_irreps(
@@ -1056,6 +1093,7 @@ impl Crystal {
                         ws.as_mut(),
                     )
                 })?;
+                drop(diagonalizing);
                 // The record of the last iteration: the largest part between the blocks of a
                 // point whose Hamiltonian coupled them (over its spin channels).
                 coupled.fill(None);

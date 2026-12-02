@@ -171,6 +171,16 @@ fn declared_magnetic(setup: &mut PeriodicSetup) {
     setup.moments[0] = 1.;
 }
 
+/// The pairing a production route gives the mesh of `setup` declared magnetic: every point
+/// computed, the whole-mesh contraction the paired one is held to.
+fn whole_mesh_pairing(ctx: &Context, mut setup: PeriodicSetup, mesh: [usize; 3]) -> Pairing {
+    declared_magnetic(&mut setup);
+    let whole = Pairing::for_setup(ctx, &setup, mesh, &mesh_points(mesh)).unwrap();
+    assert!(!whole.is_paired());
+    assert_eq!(whole.computed_count(), whole.listed());
+    whole
+}
+
 /// The supercell built at the computed points against the crystal's matrices at every mesh point
 /// (`matrices_at`, an independent build of each) and against the whole build of a magnetic setup:
 /// the folded blocks and the per-k blocks (overlap, `fixed`, projections, Lowdin matrix, Bloch
@@ -268,6 +278,7 @@ fn the_energy_and_the_force_of_the_paired_supercell_equal_the_whole_build() {
     assert_eq!(paired_rank.0, whole_rank.0);
 
     // A translation-invariant density and weighted density of the supercell's raw orbitals.
+    let whole_pairing = whole_mesh_pairing(&ctx, setup(), mesh);
     let setup = setup();
     let cells = PawSupercell::new(&ctx, &setup, mesh).unwrap();
     assert_eq!(cells.pairing.computed_count(), 2);
@@ -285,7 +296,7 @@ fn the_energy_and_the_force_of_the_paired_supercell_equal_the_whole_build() {
         &cells.fold_density(&density).unwrap(),
         &cells.fold_density(&weighted).unwrap(),
         &hartree_fock_onsite(&crystal).unwrap(),
-        3,
+        &whole_pairing,
     )
     .unwrap();
     let mut worst = 0f64;
@@ -427,4 +438,191 @@ fn a_spin_orbit_or_a_magnetic_supercell_keeps_the_whole_mesh_and_says_why() {
     );
     assert_eq!(kept.computed_count(), 3);
     assert!(kept.reason().unwrap().contains("magnetic"));
+}
+
+/// A real symmetric matrix of `size` rows that is not translation invariant (so the folded
+/// blocks at `k` and `-k` are conjugates without being related by anything else).
+fn symmetric_pattern(size: usize, scale: f64, phase: f64) -> DMatrix<f64> {
+    DMatrix::from_fn(size, size, |i, j| {
+        let (a, b) = (i.min(j) as f64, i.max(j) as f64);
+        scale * (0.7 * a + 1.3 * b + phase).sin() / (1. + (a - b).abs())
+    })
+}
+
+/// The largest difference of two breakdowns and the largest entry of the second.
+fn breakdown_gap(
+    a: &mandacaru_periodic::gradient::Breakdown,
+    b: &mandacaru_periodic::gradient::Breakdown,
+) -> (f64, f64) {
+    let mut worst = 0f64;
+    let mut largest = 0f64;
+    for ((_, x), (_, y)) in a.terms().iter().zip(b.terms().iter()) {
+        for (u, v) in x.iter().zip(y.iter()) {
+            for axis in 0..3 {
+                worst = worst.max((u[axis] - v[axis]).abs());
+                largest = largest.max(v[axis].abs());
+            }
+        }
+    }
+    (worst, largest)
+}
+
+/// What [`halved_against_whole`] measures: the largest term, the misses of the production route
+/// and of the engine against the whole contraction, the `dense` term, the points visited before
+/// and after, and the seconds the two contractions took (the whole mesh, the pairs).
+struct Halved {
+    largest: f64,
+    production: f64,
+    engine: f64,
+    dense: f64,
+    visited: [usize; 2],
+    seconds: [f64; 2],
+}
+
+/// The explicit one-body force of the supercell of `mesh` on the setup `make` builds, three ways:
+/// through the production route (a crystal that lists the computed points and their conjugates,
+/// the contraction over one point of each pair), through the crystal engine on a crystal built at
+/// every mesh point and contracted over the computed points of the pairing, and through the same
+/// engine on the same crystal contracted over every point (the pairing of a setup declared
+/// magnetic).
+fn halved_against_whole(
+    ctx: &Context,
+    make: &dyn Fn() -> PeriodicSetup,
+    mesh: [usize; 3],
+) -> Halved {
+    let setup = make();
+    let cells = PawSupercell::new(ctx, &setup, mesh).unwrap();
+    let count = cells.n_cells();
+    let pairing = Pairing::for_setup(ctx, &setup, mesh, &cells.kpoints).unwrap();
+    assert!(pairing.reason().is_none() && pairing.is_paired());
+    let whole = whole_mesh_pairing(ctx, make(), mesh);
+    let size = count * cells.m;
+    let density = symmetric_pattern(size, 0.5, 0.3);
+    let weighted = symmetric_pattern(size, 0.05, 1.1);
+    let crystal = setup
+        .with_kpoints(ctx, &cells.kpoints, &vec![1. / count as f64; count])
+        .unwrap()
+        .build(ctx)
+        .unwrap();
+    let onsite = hartree_fock_onsite(&crystal).unwrap();
+    let (every_density, every_weighted) = (
+        cells.fold_density(&density).unwrap(),
+        cells.fold_density(&weighted).unwrap(),
+    );
+    let chosen = |all: &[DMatrix<C64>]| {
+        pairing
+            .computed()
+            .into_iter()
+            .map(|index| all[index].clone())
+            .collect::<Vec<_>>()
+    };
+    let (half_density, half_weighted) = (chosen(&every_density), chosen(&every_weighted));
+    let run = |pairing: &Pairing, d: &[DMatrix<C64>], w: &[DMatrix<C64>]| {
+        let start = std::time::Instant::now();
+        let out = supercell_gradient(&crystal, d, w, &onsite, pairing).unwrap();
+        (out, start.elapsed().as_secs_f64())
+    };
+    let (reference, whole_seconds) = run(&whole, &every_density, &every_weighted);
+    let (halved, half_seconds) = run(&pairing, &half_density, &half_weighted);
+    let produced = one_body_gradient(ctx, &setup, mesh, &density, &weighted).unwrap();
+    let (engine, largest) = breakdown_gap(&halved, &reference);
+    let (production, _) = breakdown_gap(&produced, &reference);
+    let dense = reference
+        .dense
+        .iter()
+        .flatten()
+        .fold(0f64, |w, v| w.max(v.abs()));
+    Halved {
+        largest,
+        production,
+        engine,
+        dense,
+        visited: [whole.computed_count(), pairing.computed_count()],
+        seconds: [whole_seconds, half_seconds],
+    }
+}
+
+/// The contraction over one point of each pair (weights `2/N` and `1/N`, the moments of the
+/// compensation charge completed with the conjugate partner) equals the contraction over every
+/// point, term by term, on an H2 chain at (3,1,1) and (3,3,1).
+#[test]
+fn the_force_contraction_over_the_pairs_equals_the_whole_contraction_for_s_functions() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let make = || cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+    for (mesh, visited) in [([3, 1, 1], 2), ([3, 3, 1], 5)] {
+        let out = halved_against_whole(&ctx, &make, mesh);
+        println!(
+            "H2 chain {mesh:?}: visited {} before, {} after; largest term {:.3e}, dense {:.3e}; miss: production route {:.2e}, engine on a whole crystal {:.2e} Ha/Bohr; contraction seconds, whole {:.3}, pairs {:.3}",
+            out.visited[0], out.visited[1], out.largest, out.dense, out.production, out.engine,
+            out.seconds[0], out.seconds[1]
+        );
+        assert_eq!(out.visited[1], visited, "{mesh:?}");
+        assert!(
+            out.largest > 1e-3 && out.dense > 1e-6,
+            "{mesh:?}: forces vanish"
+        );
+        assert!(out.production < 1e-12, "{mesh:?}: {:e}", out.production);
+        assert!(out.engine < 1e-12, "{mesh:?}: {:e}", out.engine);
+    }
+}
+
+/// The same on an N2 chain (p functions, the `m != 0` channel moments the completion has to
+/// permute) at (3,1,1).
+#[test]
+fn the_force_contraction_over_the_pairs_equals_the_whole_contraction_for_p_functions() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let make = || cells_of(&ctx, "lda-sr", false, &nitrogen_chain_cell(), 1, [0.; 3]);
+    let mesh = [3, 1, 1];
+    let out = halved_against_whole(&ctx, &make, mesh);
+    println!(
+        "N2 chain {mesh:?}: visited {} before, {} after; largest term {:.3e}, dense {:.3e}; miss: production route {:.2e}, engine on a whole crystal {:.2e} Ha/Bohr; contraction seconds, whole {:.3}, pairs {:.3}",
+        out.visited[0], out.visited[1], out.largest, out.dense, out.production, out.engine,
+        out.seconds[0], out.seconds[1]
+    );
+    assert_eq!(out.visited, [3, 2]);
+    assert!(out.largest > 1e-3 && out.dense > 1e-6, "forces vanish");
+    assert!(out.production < 1e-12, "{:e}", out.production);
+    assert!(out.engine < 1e-12, "{:e}", out.engine);
+}
+
+/// The sum over the computed points weighted by their pairs, completed with the conjugate
+/// partner, is the sum over both points of the pair, and a self-conjugate point's block is its
+/// own completion; the sum without the completion is not (it would miss the partner's `m != 0`
+/// moments).
+#[test]
+fn the_completed_sum_of_a_pair_is_the_sum_over_both_points() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let setup = cells_of(&ctx, "lda-sr", false, &nitrogen_chain_cell(), 1, [0.; 3]);
+    let conjugation = Conjugation::of(setup.description.as_ref().unwrap()).unwrap();
+    let k = [0.3, 0.2, 0.1];
+    let minus = k.map(|x| -x);
+    let built = setup
+        .matrices_at(&ctx, &[k, minus, [0.; 3]], &[0.5, 0.5, 1.])
+        .unwrap();
+    let m = built[0].overlap.nrows();
+    let hermitian = DMatrix::from_fn(m, m, |i, j| {
+        let (a, b) = (i as f64, j as f64);
+        C64::new((a + 2. * b).sin(), (a * b + 0.4).cos() * (a - b))
+    });
+    let at_k = (&hermitian + hermitian.adjoint()) * C64::new(0.5, 0.);
+    let at_minus = conjugation.operator(&at_k).unwrap();
+    let projected = |point: &mandacaru_periodic::KPoint, d: &DMatrix<C64>| {
+        point.projections.adjoint() * d * &point.projections
+    };
+    let (p_k, p_minus) = (projected(&built[0], &at_k), projected(&built[1], &at_minus));
+    // The whole sum of a two-point mesh, one half each, and the computed point alone at weight 1.
+    let both = (&p_k + &p_minus) * C64::new(0.5, 0.);
+    let completed = conjugation.completed(&p_k).unwrap();
+    let completion = miss(&completed, &both);
+    let without = miss(&p_k, &both);
+    // A self-conjugate point (Gamma) with a density that is its own conjugate.
+    let at_gamma = (&at_k + conjugation.operator(&at_k).unwrap()) * C64::new(0.5, 0.);
+    let p_gamma = projected(&built[2], &at_gamma);
+    let alone = miss(&conjugation.completed(&p_gamma).unwrap(), &p_gamma);
+    println!(
+        "N2 chain: completed pair sum misses the two-point sum by {completion:.2e}, the uncompleted by {without:.2e}; a self-conjugate block's completion moves it by {alone:.2e}"
+    );
+    assert!(completion < 1e-12, "{completion:e}");
+    assert!(without > 1e-4, "the partner's moments are not exercised");
+    assert!(alone < 1e-12, "{alone:e}");
 }

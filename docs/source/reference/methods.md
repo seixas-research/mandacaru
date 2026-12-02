@@ -152,8 +152,8 @@ for the first three; `hse06` with it raises): it kicks the orbitals and propagat
 returned view holds the dipole trace and its spectra. An insulating crystal, collinear or
 spinor (`lda`, `pbe`, `pbe+rvv10`, `r2scan` or `r2scan+rvv10`, with or without `hubbard_u`), is
 propagated in the velocity gauge on one k-point per star of the field's little group when its
-SCF used symmetry (the whole mesh otherwise, and for a spinor crystal with `hubbard_u` or a
-meta-GGA; the run log gives the reason), and
+SCF used symmetry (the whole mesh otherwise, or for another `kpts`; the run log gives the
+reason), and
 `get_dielectric_function()` gives its frequency-domain response (it also takes a spinor
 crystal, with or without spin-orbit coupling). A molecule on
 a spin-orbit dataset (a spinor reference) propagates with `lda`, `pbe`, `pbe+rvv10`, `r2scan`,

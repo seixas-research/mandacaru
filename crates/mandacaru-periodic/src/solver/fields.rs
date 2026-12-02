@@ -150,7 +150,7 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
         .into_iter()
         .map(|m| m.transpose())
         .collect();
-    crate::node_map::average_vectors(
+    crate::node_map::average_blocks(
         c.grid.index.shape(),
         &c.permutations,
         &axial_t,

@@ -39,6 +39,7 @@ pub mod sha256;
 pub mod smearing;
 pub mod special;
 pub mod spline;
+mod stages;
 pub mod storage;
 pub mod symmetric_solve;
 pub mod symmetry;
@@ -64,6 +65,7 @@ pub use geometry::Geometry;
 pub use index::Grid;
 pub use mandacaru_kernels::bloch::Complex64;
 pub use mandacaru_kernels::runtime::WorkerStats;
+pub use stages::StageGuard;
 pub use units::LengthUnit;
 
 /// Release freed memory pages back to the operating system.

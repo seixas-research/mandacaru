@@ -136,6 +136,22 @@ impl Setup {
         })
     }
 
+    /// The geometry restricted to the k-points `points` (indices into the crystal's own, in the
+    /// order given): the only point-dependent datum the derivative engines read is the
+    /// Cartesian k of each.
+    pub(crate) fn at_points(mut self, points: &[usize]) -> Result<Self> {
+        let all = std::mem::take(&mut self.kpoints);
+        self.kpoints = points
+            .iter()
+            .map(|&k| {
+                all.get(k)
+                    .copied()
+                    .ok_or_else(|| invalid("a visited k-point is not a point of the crystal"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(self)
+    }
+
     /// The atoms, moment channels and cell of the crystal, as the compensation shapes read them.
     pub(crate) fn sites(&self) -> Sites<'_> {
         Sites {

@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-python", "crates/mandacaru-math", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
-default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-math", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
+members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-python", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
+default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
 resolver = "2"
 
 [workspace.package]
-version = "26.12.1"
+version = "26.12.2"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -32,6 +32,7 @@ type_complexity = "allow"
 mandacaru-kernels = { path = "crates/mandacaru-kernels" }
 mandacaru-core = { path = "crates/mandacaru-core" }
 mandacaru-math = { path = "crates/mandacaru-math" }
+mandacaru-transport = { path = "crates/mandacaru-transport" }
 mandacaru-algebra = { path = "crates/mandacaru-algebra" }
 mandacaru-parquet = { path = "crates/mandacaru-parquet" }
 mandacaru-models = { path = "crates/mandacaru-models" }

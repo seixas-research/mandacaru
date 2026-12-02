@@ -21,11 +21,11 @@ use mandacaru_models::{time_spectrum::dielectric_function, time_spectrum::Window
 use mandacaru_periodic::{
     bloch_mesh::MeshIndex, bloch_mesh::Sampler, optics::dielectric::dielectric,
     optics::dielectric::pairs, optics::dielectric::Dielectric, optics::dielectric::Kernel,
-    optics::dielectric::Request, optics::momentum::transitions, optics::realtime,
-    optics::realtime::propagate, screening::medium::gamma_polarizability,
+    optics::dielectric::Request, optics::momentum::transitions, optics::momentum::Stars,
+    optics::realtime, optics::realtime::propagate, screening::medium::gamma_polarizability,
     screening::medium::within, spectrum::Smearing,
 };
-use std::f64::consts::PI;
+use std::{f64::consts::PI, sync::Arc};
 
 fn axis(a: usize) -> [f64; 3] {
     std::array::from_fn(|i| if i == a { 1. } else { 0. })
@@ -34,8 +34,9 @@ fn axis(a: usize) -> [f64; 3] {
 /// `eps^{ab}(z)` of independent particles from the band sum's transitions:
 /// `delta_ab + (8 pi g / Omega) sum w Re[conj(P^a) P^b] / (D (D^2 - z^2))`.
 fn closed_form(sampler: &Sampler<'_>, mesh: &MeshIndex, z: C64) -> [[C64; 3]; 3] {
+    let stars = Stars::whole(mesh).unwrap();
     let lines: Vec<_> = (0..3)
-        .map(|a| transitions(sampler, mesh, axis(a)).unwrap())
+        .map(|a| transitions(sampler, &stars, axis(a)).unwrap())
         .collect();
     std::array::from_fn(|a| {
         std::array::from_fn(|b| {
@@ -74,9 +75,10 @@ fn the_independent_tensor_is_the_closed_form_of_the_band_sum() {
             }
         }
     }
+    let stars = Stars::whole(&mesh).unwrap();
     let band_sum: Vec<f64> = (0..3)
         .map(|a| {
-            transitions(&sampler, &mesh, axis(a))
+            transitions(&sampler, &stars, axis(a))
                 .unwrap()
                 .diamagnetic(sampler.channels())
                 .total
@@ -453,7 +455,7 @@ fn a_scissor_moves_the_poles_and_keeps_the_dipoles() {
     let mut request = Request::new(vec![0.2 + shift], 0.02, Kernel::Independent);
     request.scissor = shift;
     let moved = dielectric(&sampler, &mesh, &request).unwrap();
-    let lines = transitions(&sampler, &mesh, axis(0)).unwrap();
+    let lines = transitions(&sampler, &Stars::whole(&mesh).unwrap(), axis(0)).unwrap();
     let expected: f64 = lines
         .gaps
         .iter()
@@ -792,7 +794,9 @@ fn meta_gga_velocity_commutator_is_hermitian_and_matches_independent_real_time()
     let points = solved.setup.matrices_at(ctx, &[k_frac], &[1.]).unwrap();
     let bands: Vec<usize> = (0..solved.crystal.bands()).collect();
     let frame = Frame::from_point(&solved.crystal, &solved.state, &points[0], 0, &bands).unwrap();
-    let v_tau = kinetic_potential(&solved.crystal, &solved.state, 0).unwrap();
+    let v_tau = kinetic_potential(&solved.crystal, &solved.state, 0)
+        .unwrap()
+        .unwrap();
     let v_meta = meta_band_velocity(ctx, &solved.setup, &frame, k, v_tau).unwrap();
     let bare = band_momenta(ctx, &solved.setup, &grid_mesh, &frame, k, &one_center).unwrap();
     let mut meta_norm = 0f64;
@@ -862,8 +866,12 @@ fn meta_gga_velocity_commutator_is_hermitian_and_matches_independent_real_time()
         worst < 1e-3 * largest,
         "r2SCAN IP dielectric vs RT mismatch: {worst:e} of {largest:e}"
     );
+}
 
-    // 3. r2scan, r2scan+rvv10 (collinear & spinor) work for independent, hartree, and long-range.
+#[test]
+fn the_dielectric_function_runs_for_meta_gga_crystals_with_every_kernel() {
+    // r2scan, r2scan+rvv10 (collinear & spinor) work for independent, hartree, and long-range.
+    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     for (functional, dataset, spinor) in [
         ("r2scan", "lda-sr", false),
         ("r2scan+rvv10", "pbe-sr", false),
@@ -884,4 +892,30 @@ fn meta_gga_velocity_commutator_is_hermitian_and_matches_independent_real_time()
             );
         }
     }
+}
+
+#[test]
+fn a_kinetic_potential_of_the_wrong_size_raises_instead_of_reading_as_absent() {
+    use mandacaru_periodic::optics::momentum::kinetic_potential;
+    // A functional that is no meta-GGA has no kinetic potential: that is not an error.
+    let plain = solve(&h2_chain("lda-sr", "lda"));
+    assert!(kinetic_potential(&plain.crystal, &plain.state, 0)
+        .unwrap()
+        .is_none());
+    // A meta-GGA's is one block of grid points per spin channel; a slice of any other length is
+    // named, not dropped (which would remove the meta-GGA term from the caller's operator).
+    let mut meta = solve(&h2_chain("lda-sr", "r2scan"));
+    let n = meta.crystal.grid.index.points();
+    let block = kinetic_potential(&meta.crystal, &meta.state, 0)
+        .unwrap()
+        .expect("a meta-GGA state carries its kinetic potential");
+    assert_eq!(block.len(), n);
+    let state = Arc::get_mut(&mut meta.state).expect("the state is not shared");
+    let short = meta.ctx.allocate::<f64>(n - 1).unwrap();
+    state.kinetic_potential = Some(short);
+    let error = kinetic_potential(&meta.crystal, &meta.state, 0).unwrap_err();
+    assert!(
+        error.to_string().contains("kinetic potential"),
+        "the error does not name the potential: {error}"
+    );
 }

@@ -15,7 +15,8 @@ use mandacaru_molecular::{
 use mandacaru_periodic::{
     bloch_mesh::MeshIndex, optics::momentum::check_inversion_closed,
     optics::momentum::diamagnetic_sum, optics::momentum::one_center_momentum,
-    optics::momentum::transitions, optics::realtime, optics::realtime::Formulation,
+    optics::momentum::transitions, optics::momentum::Stars, optics::realtime,
+    optics::realtime::Formulation,
 };
 use nalgebra::{Matrix3, Vector3};
 use paw_molecular_support::{dataset, molecule_with};
@@ -30,7 +31,7 @@ fn sums(
 ) -> Vec<(f64, f64, f64)> {
     let solved = solve_in(cell, basis);
     let sampler = solved.sampler();
-    let index = MeshIndex::new(mesh, [0.; 3]).unwrap();
+    let index = Stars::whole(&MeshIndex::new(mesh, [0.; 3]).unwrap()).unwrap();
     directions
         .iter()
         .map(|d| {
@@ -168,7 +169,7 @@ fn a_molecule_in_a_box_has_the_molecular_velocity_strengths() {
         let cell = h2_in_box(length, spacing);
         let solved = solve_sized(&cell, "raw", "DZP");
         let sampler = solved.sampler();
-        let gamma = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
+        let gamma = Stars::whole(&MeshIndex::new([1, 1, 1], [0.; 3]).unwrap()).unwrap();
         let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
         let along: Vec<_> = axes
             .iter()
@@ -309,7 +310,7 @@ fn the_first_moment_of_the_independent_epsilon2_is_the_band_sum() {
     // independent route are pinned by the real-time run (R10, T6b).
     let solved = solve(&lih("lda-sr"));
     let sampler = solved.sampler();
-    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+    let mesh = Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap();
     for direction in [[1., 0., 0.], [0., 1., 0.]] {
         let lines = transitions(&sampler, &mesh, direction).unwrap();
         let dia = lines.diamagnetic(sampler.channels()).total;
@@ -513,7 +514,7 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
     }
     let velocity = diamagnetic_sum(
         &lih_solved.sampler(),
-        &MeshIndex::new([2, 1, 1], [0.; 3]).unwrap(),
+        &Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )
     .unwrap();

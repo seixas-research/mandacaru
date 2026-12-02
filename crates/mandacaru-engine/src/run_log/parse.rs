@@ -111,7 +111,10 @@ fn setup_alias(key: &str) -> &str {
 }
 
 fn is_performance_count(key: &str) -> bool {
-    matches!(key, "step" | "cpu_count" | "qpu_jobs" | "qpu_submissions")
+    matches!(
+        key,
+        "step" | "cpu_count" | "workers_peak" | "qpu_jobs" | "qpu_submissions"
+    )
 }
 
 fn is_echo_int_key(key: &str) -> bool {
@@ -569,7 +572,16 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             "performance" => {
                 let perf = map_get_or_insert_map(step, "performance");
                 if stripped.ends_with(':') {
-                    table = Some("stages_s".to_string());
+                    // The stages the Python calculator timed, then the phases the native engine
+                    // timed inside them: two tables under their own keys.
+                    table = Some(
+                        if stripped.starts_with("native stages") {
+                            "native_stages_s"
+                        } else {
+                            "stages_s"
+                        }
+                        .to_string(),
+                    );
                 } else if table.is_some() && indent >= deep_indent {
                     if let Some((name, seconds)) = stripped.rsplit_once(' ') {
                         let name = name.trim();
@@ -578,7 +590,8 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                                 if name == "sum of timed stages" {
                                     map_set(perf, "total_s", LogValue::Float(value));
                                 } else {
-                                    let stages = map_get_or_insert_map(perf, "stages_s");
+                                    let key = table.as_deref().unwrap_or("stages_s");
+                                    let stages = map_get_or_insert_map(perf, key);
                                     map_set(stages, name, LogValue::Float(value));
                                 }
                             }

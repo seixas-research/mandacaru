@@ -582,13 +582,14 @@ impl PyRunLogRenderer {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (stages=None, wall_time_s=None, resources=None, step=None, extra=None))]
+    #[pyo3(signature = (stages=None, wall_time_s=None, resources=None, step=None, extra=None, native_stages=None))]
     fn performance(
         stages: Option<&Bound<'_, PyDict>>,
         wall_time_s: Option<f64>,
         resources: Option<&Bound<'_, PyDict>>,
         step: Option<i64>,
         extra: Option<&Bound<'_, PyDict>>,
+        native_stages: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Vec<String>> {
         let mut stage_vec = Vec::new();
         if let Some(st) = stages {
@@ -596,10 +597,17 @@ impl PyRunLogRenderer {
                 stage_vec.push((k.str()?.to_string(), v.extract::<f64>()?));
             }
         }
+        let mut native_vec = Vec::new();
+        if let Some(st) = native_stages {
+            for (k, v) in st.iter() {
+                native_vec.push((k.str()?.to_string(), v.extract::<f64>()?));
+            }
+        }
         let res = extract_perf_entries(resources)?;
         let ext = extract_perf_entries(extra)?;
         Ok(run_log::render_performance(
             &stage_vec,
+            &native_vec,
             wall_time_s,
             &res,
             step,

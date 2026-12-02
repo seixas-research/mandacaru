@@ -171,10 +171,11 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// `mesh`, `kpoints`, `initial_density_change`, and the request. A hybrid crystal, a meta-GGA
 /// with `kernel="hartree"` or `formulation="moved"`, a metal, a charged cell and a snapshot
 /// without a setup raise `NotImplementedError`. DFT+U is not refused, with any kernel or
-/// formulation. The mesh is reduced for a spinor crystal and for `formulation="moved"`, and for
-/// DFT+U and a meta-GGA; it stays whole, with the reason in `symmetry`, for a spinor crystal
-/// with DFT+U or a meta-GGA, for `formulation="moved"` with DFT+U, when the SCF used no symmetry
-/// and when `kpts` is not the SCF's mesh. A `"hartree"` run is the linear response of the
+/// formulation. The mesh is reduced for a spinor crystal, for `formulation="moved"`, for DFT+U and
+/// for a meta-GGA, in every combination the refusals above leave (a meta-GGA with `"moved"` or
+/// with `kernel="hartree"` never runs, so it is never reduced); it stays whole, with the reason in
+/// `symmetry`, only when the SCF used no symmetry or `kpts` is not the SCF's mesh, and the
+/// diamagnetic band sum is taken on the same points. A `"hartree"` run is the linear response of the
 /// functional the SCF minimizes (the on-site remainder of the PAW pair densities absent), which
 /// `get_dielectric_function(kernel="hartree")` agrees with only without that remainder; a
 /// `"moved"` run's first moment is about 1.48 times the fixed one in a finite basis, whatever U.

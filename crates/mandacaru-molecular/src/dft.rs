@@ -330,6 +330,7 @@ fn evaluate_with(
         Use::MolecularScf
     };
     integrals.require_hubbard_scope(name, scope)?;
+    let _stage = integrals.context.stage("Fock build");
     let system = Molecule {
         integrals,
         h,

@@ -15,7 +15,7 @@
 use super::{
     coulomb::{truncated, Cell},
     pairs::{Integrals, Pairs},
-    stars::{self, Constrained, QReduction, Stars},
+    stars::{self, Constrained, QReduction, ScreeningPlan},
     Screening,
 };
 use crate::{
@@ -280,9 +280,9 @@ impl<'a> Rest<'a> {
         // The space group's stars, where they leave fewer vectors than the pairing does.
         let stars = if self.reduce {
             match stars::find(&self.wannier.crystal, cell, constrained)? {
-                Stars::Reduced {
+                ScreeningPlan::Reduced {
                     representatives, ..
-                } if representatives.len() >= paired => Stars::Declined(format!(
+                } if representatives.len() >= paired => ScreeningPlan::Declined(format!(
                     "the operations of the space group leave {} mesh vectors, no fewer than the {paired} \
                      of time reversal",
                     representatives.len()
@@ -290,10 +290,10 @@ impl<'a> Rest<'a> {
                 found => found,
             }
         } else {
-            Stars::Declined("every mesh vector was asked for".into())
+            ScreeningPlan::Declined("every mesh vector was asked for".into())
         };
         let (mut blocks, q_reduction) = match &stars {
-            Stars::Reduced {
+            ScreeningPlan::Reduced {
                 representatives,
                 operations,
                 ..
@@ -307,7 +307,7 @@ impl<'a> Rest<'a> {
                     declined: None,
                 },
             ),
-            Stars::Declined(why) => (
+            ScreeningPlan::Declined(why) => (
                 self.paired_blocks(can_reduce_q)?,
                 QReduction {
                     mesh: cell.cells,
@@ -427,8 +427,8 @@ impl<'a> Rest<'a> {
     /// `W - v` of every mesh point from the star representatives alone: each representative's
     /// block is solved, and a star member's is the same matrix on the rotated vectors
     /// (conjugated after time reversal), `delta_{W^-T Q, W^-T Q'}(W^-T q) = delta_{QQ'}(q)`.
-    fn starred_blocks(&self, stars: &Stars) -> Result<Vec<Block>> {
-        let Stars::Reduced {
+    fn starred_blocks(&self, stars: &ScreeningPlan) -> Result<Vec<Block>> {
+        let ScreeningPlan::Reduced {
             reach,
             representatives,
             ..

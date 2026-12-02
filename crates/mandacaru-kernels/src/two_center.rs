@@ -107,14 +107,14 @@ pub unsafe fn mandacaru_fourier_bessel_transform(
 ) {
     let nr_u = nr as usize;
     let nk_u = nk as usize;
-    let num_threads = crate::runtime::thread_count();
+    let num_threads = crate::runtime::parallelism();
 
     let r_addr = r_ptr as usize;
     let fw_addr = f_weighted_ptr as usize;
     let k_addr = k_ptr as usize;
     let out_addr = out_f_k as usize;
 
-    std::thread::scope(|s| {
+    crate::runtime::region(|s| {
         let chunk_size = nk_u.div_ceil(num_threads);
         for t in 0..num_threads {
             let j_start = t * chunk_size;
@@ -123,7 +123,7 @@ pub unsafe fn mandacaru_fourier_bessel_transform(
             }
             let j_end = (j_start + chunk_size).min(nk_u);
 
-            crate::runtime::spawn(s, move || {
+            s.spawn(move || {
                 let r_slice = std::slice::from_raw_parts(r_addr as *const f64, nr_u);
                 let fw_slice = std::slice::from_raw_parts(fw_addr as *const f64, nr_u);
                 let k_slice = std::slice::from_raw_parts(k_addr as *const f64, nk_u);

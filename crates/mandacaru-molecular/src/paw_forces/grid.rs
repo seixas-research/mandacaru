@@ -18,28 +18,22 @@ pub(crate) fn points(integrals: &MolecularIntegrals) -> Result<Buffer<f64>> {
     let n = integrals.grid.index.points();
     let mut out = integrals.context.allocate::<f64>(product(&[3, n])?)?;
     let workers = integrals.context.width().max(1).min(n.max(1));
-    if workers == 1 {
-        for k in 0..n {
-            out.as_mut_slice()[3 * k..3 * k + 3].copy_from_slice(&integrals.grid.point(k));
-        }
-    } else {
-        let chunk = n.div_ceil(workers);
-        let out_slice = out.as_mut_slice();
-        integrals.context.run(|| {
-            std::thread::scope(|scope| {
-                for (w, part) in out_slice.chunks_mut(3 * chunk).enumerate() {
-                    let start = w * chunk;
-                    let grid = &integrals.grid;
-                    mandacaru_kernels::runtime::spawn(scope, move || {
-                        let count = part.len() / 3;
-                        for i in 0..count {
-                            part[3 * i..3 * i + 3].copy_from_slice(&grid.point(start + i));
-                        }
-                    });
-                }
-            });
+    let chunk = n.div_ceil(workers).max(1);
+    let out_slice = out.as_mut_slice();
+    integrals.context.run(|| {
+        mandacaru_kernels::runtime::region(|scope| {
+            for (w, part) in out_slice.chunks_mut(3 * chunk).enumerate() {
+                let start = w * chunk;
+                let grid = &integrals.grid;
+                scope.spawn(move || {
+                    let count = part.len() / 3;
+                    for i in 0..count {
+                        part[3 * i..3 * i + 3].copy_from_slice(&grid.point(start + i));
+                    }
+                });
+            }
         });
-    }
+    });
     Ok(out)
 }
 
@@ -301,37 +295,17 @@ pub(super) fn contract_combined(
 
     let mut total_out = CombinedOutputs::new(atoms, &inputs);
     let workers = integrals.context.width().max(1).min(num_orbitals.max(1));
-    if workers <= 1 {
-        apply(&mut total_out, &worker_fn(0, num_orbitals));
-        return total_out;
-    }
-
-    let chunk = num_orbitals.div_ceil(workers);
-    integrals.context.run(|| {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .filter_map(|w| {
-                    let start = w * chunk;
-                    let end = (start + chunk).min(num_orbitals);
-                    if start < end {
-                        Some(mandacaru_kernels::runtime::spawn(scope, move || {
-                            worker_fn(start, end)
-                        }))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for handle in handles {
-                apply(
-                    &mut total_out,
-                    &handle
-                        .join()
-                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                );
-            }
-        });
+    let chunk = num_orbitals.div_ceil(workers).max(1);
+    let outputs = integrals.context.run(|| {
+        mandacaru_kernels::runtime::run_tasks((0..workers).filter_map(|w| {
+            let start = w * chunk;
+            let end = (start + chunk).min(num_orbitals);
+            (start < end).then(|| move || worker_fn(start, end))
+        }))
     });
+    for output in &outputs {
+        apply(&mut total_out, output);
+    }
     total_out
 }
 
@@ -443,36 +417,16 @@ pub(crate) fn contract(
 
     let mut total_out = vec![0.; 3 * atoms];
     let workers = integrals.context.width().max(1).min(num_orbitals.max(1));
-    if workers <= 1 {
-        apply(&mut total_out, &worker_fn(0, num_orbitals));
-        return total_out;
-    }
-
-    let chunk = num_orbitals.div_ceil(workers);
-    integrals.context.run(|| {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .filter_map(|w| {
-                    let start = w * chunk;
-                    let end = (start + chunk).min(num_orbitals);
-                    if start < end {
-                        Some(mandacaru_kernels::runtime::spawn(scope, move || {
-                            worker_fn(start, end)
-                        }))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for handle in handles {
-                apply(
-                    &mut total_out,
-                    &handle
-                        .join()
-                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                );
-            }
-        });
+    let chunk = num_orbitals.div_ceil(workers).max(1);
+    let outputs = integrals.context.run(|| {
+        mandacaru_kernels::runtime::run_tasks((0..workers).filter_map(|w| {
+            let start = w * chunk;
+            let end = (start + chunk).min(num_orbitals);
+            (start < end).then(|| move || worker_fn(start, end))
+        }))
     });
+    for output in &outputs {
+        apply(&mut total_out, output);
+    }
     total_out
 }

@@ -145,6 +145,26 @@ def test_all_electron_analytic_forces_are_allowed_under_float32(method):
     assert np.abs(forces["float32"] - forces["float64"]).max() / scale <= 1e-6
 
 
+@pytest.mark.parametrize("method", ["rhf", "dft"])
+def test_a_molecule_is_bitwise_the_same_on_every_thread_count(method):
+    """``parallelization={"threads": N}`` changes no bit of a molecular calculation: the same
+    energy and analytic force on one, two and four threads, and the setting reaches the engine
+    (no worker runs on one thread, more than one runs at once on more)."""
+    def run(threads):
+        atoms = h2()
+        atoms.calc = Mandacaru(method=method, grid_spacing=0.35, trace=False,
+                               parallelization={"threads": threads})
+        return atoms.get_potential_energy(), atoms.get_forces(), atoms.calc.context.worker_peak
+
+    energy, forces, peak = run(1)
+    assert peak == 0
+    for threads in (2, 4):
+        other_energy, other_forces, peak = run(threads)
+        assert peak > 1, threads
+        assert other_energy == energy, threads
+        assert np.array_equal(other_forces, forces), threads
+
+
 @pytest.mark.parametrize("option", [
     {"shots": 100}, {"load_hamiltonian": "unused.json"}])
 def test_classical_options_cannot_silently_request_quantum_work(option):

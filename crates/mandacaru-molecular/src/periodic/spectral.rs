@@ -228,9 +228,11 @@ impl crate::MeanField {
     /// (`[0..m]` first partner, `[m..2m]` second partner), and the model is built on them with one
     /// momentum label per spinor. Supports energy-ordered Kramers-pair active spaces (`frozen`,
     /// `orbitals`) and both dense and double-factorized (`SpinorFactorized`) two-body
-    /// representations. With `symmetry` in the active space (one k-point, the dense two-body
-    /// tensor) each degenerate cluster of spinors is turned into eigenvectors of the supercell's
-    /// point operations lifted to spinors (its double group,
+    /// representations. With `symmetry` in the active space (the dense two-body tensor, any mesh)
+    /// each degenerate cluster of spinors is turned, one crystal momentum at a time, into
+    /// eigenvectors of the supercell's operations that keep the momentum, lifted to spinors (only
+    /// the operations that send every momentum of the mesh to itself are offered, so the group
+    /// is a subgroup of the little group of each `k`, read in its double group,
     /// [`super::symmetry::spinor_periodic_representations`]) and the characters every operation
     /// leaves diagonal and conserved are attached; without it none is.
     fn spinor_bloch_model(
@@ -265,10 +267,10 @@ impl crate::MeanField {
             }
         };
         if wants_symmetry {
-            super::symmetry::require_spinor_label_scope(
-                supercell.n_cells(),
-                matches!(representation, Representation::Dense),
-            )?;
+            super::symmetry::require_dense_spinor_labels(matches!(
+                representation,
+                Representation::Dense
+            ))?;
         }
         let m = integrals.m();
         let n = 2 * m;
@@ -389,11 +391,17 @@ impl crate::MeanField {
             let initial =
                 super::symmetry::spinor_periodic_representations(integrals, &detection, &sorted)?;
             let sorted_momenta: Vec<[i64; 3]> = order.iter().map(|&c| labels[c]).collect();
+            // Every cluster is offered the operations that keep all the momenta, so that two
+            // clusters never pick different spin axes among the lifts that anticommute.
+            let kept = super::symmetry::operations_keeping_every_momentum(
+                &initial.matrices,
+                &sorted_momenta,
+            );
             super::symmetry::symmetrize_degenerate_blocks(
                 &keyed,
                 Some(&sorted_momenta),
                 &mut sorted,
-                &initial.matrices,
+                &kept,
             )?;
             for (a, &c) in order.iter().enumerate() {
                 bloch.set_column(c, &sorted.column(a));

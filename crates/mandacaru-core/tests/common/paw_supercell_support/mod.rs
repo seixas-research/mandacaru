@@ -40,6 +40,17 @@ pub fn hydrogen_chain_cell() -> Primitive {
     }
 }
 
+/// A hydrogen chain along `a1` in an orthorhombic cell with a square cross-section: two atoms on
+/// the axis, the bond center on a grid point (the turns about the chain, its mirrors and the
+/// inversion through the bond center map the grid onto itself).
+pub fn aligned_hydrogen_chain() -> Primitive {
+    Primitive {
+        lattice: Matrix3::from_diagonal(&nalgebra::Vector3::new(5.6, 7., 7.)),
+        shape: [16, 20, 20],
+        atoms: vec![("H", [0.375, 0.5, 0.5]), ("H", [0.625, 0.5, 0.5])],
+    }
+}
+
 /// Silicon (fcc, 10.26 Bohr), two atoms in the primitive cell, a grid of about 0.2 A.
 pub fn silicon_cell() -> Primitive {
     let h = 10.26 / 2.;

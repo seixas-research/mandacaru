@@ -207,10 +207,7 @@ pub fn bands_of_points(
                 &potential[s * n..(s + 1) * n]
             },
             result.moment_potential.as_slice(),
-            result
-                .kinetic_potential
-                .as_ref()
-                .map(|v| &v.as_slice()[s * n..(s + 1) * n]),
+            super::optics::momentum::kinetic_potential(c, result, s)?,
             result.hubbard.as_ref().map(|h| &h.operators[s]),
             exchange.as_ref(),
         )?;

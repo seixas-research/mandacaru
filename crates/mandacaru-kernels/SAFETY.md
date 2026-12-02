@@ -51,8 +51,19 @@ Calculation contexts share atomic byte reservations across their clones.
 Rust-owned workspaces keep reservations alive independently of the creating
 context. Calls on one context serialize kernel execution, while different
 contexts may execute concurrently. The thread-local policy is restored on
-unwind and propagated to every kernel worker; worker counters observe launches
-and peak activity. The same policy parser serves every legacy parallel kernel.
+unwind; worker counters observe launches and peak activity.
+
+A kernel starts no thread. It splits a region into tasks and hands them to
+`runtime::run_tasks` (or `runtime::region`), which runs them on the `Executor`
+of the calling thread's policy: the calculation context's persistent pool, at
+most its width at a time. Without an executor (a thread outside a calculation,
+or a task of a region already) the tasks run one after another on the calling
+thread. The contract the raw kernels rely on: an executor returns from `run`
+only after every task has finished, a panic of a task included (the pool's
+`install` joins all tasks before it resumes the unwind), so a task may hold raw
+pointers into the caller's arrays, passed as addresses, for exactly the call.
+Results are returned through per-task slots (`Mutex<Option<T>>`), in task
+order; the kernels' tasks write disjoint output ranges or private partials.
 
 The byte budget covers checked input snapshots, persistent Rust workspaces,
 kernel output storage, and explicitly estimated large scratch arrays. It is

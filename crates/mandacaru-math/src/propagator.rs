@@ -250,6 +250,7 @@ pub struct Propagator<M: FockMap> {
     current: Vec<Matrix>,
     previous: Option<Vec<Matrix>>,
     _workspace: Reservation,
+    context: Context,
 }
 
 impl<M: FockMap> Propagator<M> {
@@ -324,6 +325,7 @@ impl<M: FockMap> Propagator<M> {
             current,
             previous: None,
             _workspace: workspace,
+            context: ctx.clone(),
         })
     }
 
@@ -369,6 +371,7 @@ impl<M: FockMap> Propagator<M> {
         tau: f64,
         width: &mut f64,
     ) -> Result<Vec<Channel>> {
+        let _stage = self.context.stage("real-time propagator");
         let mut out = Vec::with_capacity(self.channels.len());
         for (s, channel) in self.channels.iter().enumerate() {
             let (mut orbitals, w) = evolve(&first[s], tau, &channel.orbitals)?;

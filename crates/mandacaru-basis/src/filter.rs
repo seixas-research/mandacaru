@@ -178,23 +178,13 @@ fn parallel(ctx: &Context, out: &mut [f64], f: impl Fn(usize, &mut [f64]) + Sync
     let chunk = out.len().div_ceil(workers);
     let f = &f;
     ctx.run(|| {
-        std::thread::scope(|scope| {
-            let handles = out
-                .chunks_mut(chunk)
+        mandacaru_kernels::runtime::run_tasks(
+            out.chunks_mut(chunk)
                 .enumerate()
-                .map(|(i, part)| {
-                    mandacaru_kernels::runtime::spawn(scope, move || f(i * chunk, part))
-                })
-                .collect::<Vec<_>>();
-            let mut outcome = Ok(());
-            for handle in handles {
-                if handle.join().is_err() && outcome.is_ok() {
-                    outcome = Err(Error::Kernel("radial filter worker panicked".into()));
-                }
-            }
-            outcome
-        })
-    })
+                .map(|(i, part)| move || f(i * chunk, part)),
+        );
+    });
+    Ok(())
 }
 
 /// The uniform wave-vector mesh `[0, k_max]` that resolves `j_l(k r_max)`.

@@ -365,18 +365,10 @@ pub fn spatial_transition_rdms(
             vec![block(start, end)]
         } else {
             ctx.run(|| {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (wave..last)
-                        .map(|c| {
-                            let (start, end) = range(c);
-                            mandacaru_kernels::runtime::spawn(scope, move || block(start, end))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                        .collect()
-                })
+                mandacaru_kernels::runtime::run_tasks((wave..last).map(|c| {
+                    let (start, end) = range(c);
+                    move || block(start, end)
+                }))
             })
         };
         for (o, t) in &parts {

@@ -2,13 +2,10 @@
 //! by the policy a `Context` installs, and the sum of their partial arrays depends neither on the
 //! order in which they finish nor on how many there are (the point blocks form fixed groups).
 //!
-//! The policy is the one `Context::run` installs (`runtime::with_policy` with the context's thread
-//! count and its worker statistics). `mandacaru-core` is its only caller.
-use mandacaru_kernels::{
-    bloch::{self, Complex64},
-    runtime::{with_policy, WorkerStats},
-};
-use std::sync::Arc;
+//! The policy is the one `Context::run` installs: the context's pool as the executor of the
+//! kernel's regions, and its worker statistics.
+use mandacaru_kernels::bloch::{self, Complex64};
+use mandacaru_math::Context;
 
 struct Problem {
     x: Vec<f64>,
@@ -92,13 +89,20 @@ fn the_workers_of_a_projection_are_bounded_by_the_context_and_add_in_group_order
     let problem = problem();
     let mut one = None;
     for threads in [1usize, 2, 3, 4] {
-        let stats = Arc::new(WorkerStats::default());
-        let run = || with_policy(threads, stats.clone(), || project(&problem));
+        let ctx = Context::new(Some(threads), 1 << 28).unwrap();
+        let run = || ctx.run(|| project(&problem));
         let first = run();
         assert!(first.iter().any(|v| v.re != 0. || v.im != 0.));
-        assert!(stats.peak() <= threads, "{} > {threads}", stats.peak());
+        assert!(
+            ctx.workers_peak() <= threads,
+            "{} > {threads}",
+            ctx.workers_peak()
+        );
         if threads > 1 {
-            assert!(stats.peak() > 1, "the test must start several workers");
+            assert!(
+                ctx.workers_peak() > 1,
+                "the test must start several workers"
+            );
         }
         // Forty repeats: before the partial arrays were added in worker order, three or more
         // workers disagreed in the last bits in about one run out of six.
@@ -108,7 +112,7 @@ fn the_workers_of_a_projection_are_bounded_by_the_context_and_add_in_group_order
                 "{threads} threads, repeat {repeat}: not bitwise equal"
             );
         }
-        assert!(stats.peak() <= threads);
+        assert!(ctx.workers_peak() <= threads);
         match &one {
             None => one = Some(first),
             // The groups of point blocks and their order of addition are fixed: any number of

@@ -793,24 +793,31 @@ class QiskitProvider(CircuitProvider):
         the run-ledger entry; the job is refused before it is queued when it
         would exceed :attr:`run_budget`.
         """
+        return self._run_batches([(pubs, bases)], lambda *_result: None)[0]
+
+    def _run_batches(self, batches, collect, handles: list | None = None) -> list:
+        """Run independent jobs, ``batches = [(pubs, bases), ...]``: all submitted before the
+        first result is awaited, collected in order and returned
+        (:func:`mandacaru.backends.submission.run_batches`)."""
+        from .submission import run_batches
+
+        return run_batches(self, batches, collect, handles)
+
+    def _job_shots(self, pubs, bases) -> int:
+        """The shots one job of ``pubs`` is charged to the run ledger."""
         from .measurement import resilience_multipliers
 
+        factors, twirls, per_twirl = resilience_multipliers(self)
+        return self._context().measurement_cost(
+            max(int(bases or len(pubs)), 1), shots=max(int(self.shots), 0), noise_factors=factors,
+            randomizations=twirls, shots_per_randomization=per_twirl)[1]
+
+    def _charge_batches(self, batches) -> None:
+        """Charge every job of a run to :attr:`run_budget` before the first is submitted."""
         if not self.is_local and self.shots <= 0:
             raise ValueError(f"{self!r}: a processor needs shots > 0")
-        factors, twirls, per_twirl = resilience_multipliers(self)
-        self._charge(self._context().measurement_cost(
-            max(int(bases or len(pubs)), 1), shots=max(int(self.shots), 0),
-            noise_factors=factors, randomizations=twirls,
-            shots_per_randomization=per_twirl)[1])
-        estimator = self.estimator()
-        if self.is_ibm_device:
-            self.last_job = estimator.run(pubs, precision=self.precision)
-            self._record_job(self.last_job)
-            result = self.last_job.result()
-        else:
-            result = run_local_estimator(estimator, pubs, self.precision)
-        self.last_result = result
-        return result
+        shots = [self._job_shots(pubs, bases) for pubs, bases in batches]
+        self._charge(int(_native.round_total(shots, 0)), jobs=len(batches))
 
     def expectation_values(self, n_qubits: int, occupied, generators, thetas,
                            labels, max_bases_per_job: int | None = None):
@@ -860,6 +867,11 @@ class QiskitProvider(CircuitProvider):
         of the same request (a rerun after a failure) submits only the chunks
         still missing.  Every job
         of the submission is on :attr:`jobs`.
+
+        On a processor the jobs of one call are independent, so they are all
+        submitted -- in one Runtime batch -- before the first result is awaited,
+        and collected in submission order; the run budget is checked against all
+        of them first (:meth:`_run_batches`).
         """
         from qiskit.quantum_info import SparsePauliOp
 
@@ -882,6 +894,7 @@ class QiskitProvider(CircuitProvider):
         jobs = [([pending[i] for i in indices], load)
                 for indices, load in _native.pack_jobs([item[3] for item in pending], limit)]
         self.jobs = []
+        batches = []
         for job, bases in jobs:
             pubs = []
             for index, _chunk_index, chunk, _bases in job:
@@ -891,11 +904,15 @@ class QiskitProvider(CircuitProvider):
                 if layout is not None:
                     observables = [o.apply_layout(layout) for o in observables]
                 pubs.append(self._bound_pub(qc, params, observables, thetas))
-            result = self._run_pubs(pubs, bases=bases)
-            if self.last_job is not None and self.is_ibm_device:
-                self.jobs.append(self.last_job)
-            for position, (index, chunk_index, chunk, _bases) in enumerate(job):
+            batches.append((pubs, bases))
+
+        def keep(job_position, result):
+            for position, (index, chunk_index, chunk, _bases) in enumerate(jobs[job_position][0]):
                 plans[index][1][chunk_index] = self._read_chunk(chunk, result[position].data)
+
+        # Every job is submitted before the first result is awaited (see _run_batches);
+        # each finished job is kept as it arrives, so a failure loses only what is missing.
+        self._run_batches(batches, keep, handles=self.jobs)
         outputs = []
         for key, done, count in plans:
             values: dict[str, float] = {}

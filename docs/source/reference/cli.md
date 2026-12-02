@@ -55,12 +55,13 @@ and `method`. With `--forces` it gains `forces_ev_per_angstrom`, one row per ato
 | `--load-crystal FILE` | none | `load_crystal`: solve a cached crystal; no geometry is needed. |
 | `--crystal-orbitals {k-space,real-space}` | not passed | `crystal_orbitals` of a quantum method on a crystal. The calculator's default is `k-space` (complex Bloch orbitals with momentum-conserving excitations); `real-space` solves the Born-von Karman supercell in real orbitals. Not passed, the calculator's own default and refusals apply. |
 | `--output FILE` | none | Write the JSON report to `FILE`. |
+| `--txt FILE` | none | `txt`: write the calculation's text run log to `FILE`. Without it the command writes no run log. |
 | `--version`, `-h` | | Print the version, or the usage. |
 
 Two defaults differ from the Python class. The command runs `dft` with `lda`, while
 `Mandacaru()` defaults to `adapt-vqe`; a quantum run from the shell therefore needs
-`--method`. And the command never passes `txt=`, so it writes no run log
-([the log format](#run-log-reference) applies to Python runs).
+`--method`. And the command passes `txt=` only with `--txt FILE`, so it writes no run log
+unless asked ([the log format](#run-log-reference) is the one written).
 
 ## More examples
 
@@ -96,6 +97,29 @@ mandacaru --load-crystal si.json
 The command has no k-mesh flag, so the `kpts` level of `--parallelization` (groups of
 k-point tasks) applies to a crystal whose mesh comes from `--load-crystal`; a request for
 more groups than the crystal has k-point tasks raises and names the largest that fits.
+
+(cli-farm)=
+## Many calculations: `mandacaru farm`
+
+`mandacaru farm MANIFEST` runs the independent calculations listed in a JSON or TOML
+manifest, each as its own `mandacaru` process and folder, and prints one summary in the
+manifest's order. It is a mode of the command, chosen by the word `farm` first (a
+geometry file literally named `farm` is written `./farm`); every other call keeps the
+usage above. The manifest, the folders, the cluster form and a scan example are in
+[the task farm guide](#task-farms).
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `MANIFEST` (positional) | required | A `.json` or `.toml` file: a `defaults` table and a `tasks` list of the options above. |
+| `--out DIR` | `./MANIFEST-NAME.farm` | The folder of the task folders (`0000-NAME/`, ...), `summary.json` and `summary.txt`. |
+| `--workers W` | `1` | Tasks that run at once, at most the machine's cores. Each runs on `cores / W` threads. |
+| `--threads T` | `cores / W` | Threads of each worker; `W * T` above the cores is refused. |
+| `--node-memory-mb M` | the machine's memory | The memory the farm may use. The `W` largest `memory_mb` of the tasks must fit in it, or the farm refuses by name. |
+| `--task I` | none | Run only task `I` (counted from 0), for one element of a scheduler's array job. Its threads are `--threads`, else `MANDACARU_NUM_THREADS`, else all the cores. |
+| `--gather` | off | Run nothing: build the summary from the task folders. A task with no result is reported as `missing`. |
+
+A farm exits 0 when every task finished and 1 when any did not (the others still run);
+a refused manifest or layout exits 2 before anything starts.
 
 ## What the command refuses
 

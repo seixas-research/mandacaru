@@ -687,6 +687,7 @@ fn rocksalt(symbols: [&'static str; 2], a: f64, grid: usize, mesh: usize) -> Cel
 fn the_lithium_hydride_sz_momentum_is_hermitian_where_it_vanishes_by_symmetry() {
     use mandacaru_periodic::{
         optics::momentum::one_center_momentum, optics::momentum::transitions,
+        optics::momentum::Stars,
     };
     // Rock-salt LiH in SZ has two s-like bands: at the inversion-invariant points of the mesh
     // `P` vanishes (largest element 4e-16) and was refused for 5.6e-2 of that, rounding, though
@@ -712,7 +713,9 @@ fn the_lithium_hydride_sz_momentum_is_hermitian_where_it_vanishes_by_symmetry() 
             Ok(())
         })
         .unwrap();
-    let residual = transitions(&sampler, &mesh, [1., 0., 0.]).unwrap().residual;
+    let residual = transitions(&sampler, &Stars::whole(&mesh).unwrap(), [1., 0., 0.])
+        .unwrap()
+        .residual;
     eprintln!(
         "LiH SZ grid 16^3, 4^3 mesh: Delta p anti-Hermitian {block:.2e} (relative), sphere part \
          {sphere:.2e} (absolute), P residual {residual:.2e}"

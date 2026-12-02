@@ -1111,6 +1111,23 @@ impl PyContext {
     fn workers_launched(&self) -> usize {
         self.inner.workers_total()
     }
+    /// The exclusive wall seconds of the native stages the context has timed so far, in the
+    /// order they first closed; with `since` (an earlier answer), what each gained after it.
+    #[pyo3(signature = (since=None))]
+    fn stage_seconds(&self, since: Option<Vec<(String, f64)>>) -> Vec<(&'static str, f64)> {
+        match since {
+            Some(marks) => self.inner.stage_seconds_since(&marks),
+            None => self.inner.stage_seconds(),
+        }
+    }
+    /// The context's high-water marks as `[PERFORMANCE]` writes them: `context_peak_MiB` (the
+    /// reservation peak) and `workers_peak` (the most worker threads that ran at once).
+    fn peaks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let peaks = PyDict::new(py);
+        peaks.set_item("context_peak_MiB", self.inner.memory_peak_mib())?;
+        peaks.set_item("workers_peak", self.inner.workers_peak())?;
+        Ok(peaks)
+    }
 
     fn workspace(&self, elements: usize) -> PyResult<Workspace> {
         Ok(Workspace {

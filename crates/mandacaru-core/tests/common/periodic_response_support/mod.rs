@@ -169,3 +169,36 @@ pub fn worst(values: impl IntoIterator<Item = f64>) -> f64 {
         }
     })
 }
+
+/// A smooth field with no symmetry on a grid of `shape` (flat node order), shifted in its phases
+/// by `shift` turns so that two of them are independent.
+pub fn generic_field(shape: [usize; 3], shift: f64) -> Vec<f64> {
+    (0..shape.iter().product::<usize>())
+        .map(|flat| {
+            let a = flat / (shape[1] * shape[2]);
+            let (b, d) = (flat / shape[2] % shape[1], flat % shape[2]);
+            let phase = |i: usize, size: usize, offset: f64| {
+                2. * std::f64::consts::PI * (i as f64 / size as f64 + offset + shift)
+            };
+            phase(a, shape[0], 0.1).cos()
+                + 0.7 * phase(b, shape[1], 0.3).sin()
+                + 0.4 * (phase(d, shape[2], 0.2) + phase(a, shape[0], 0.)).cos()
+                + 0.2 * phase(b, shape[1], 0.).cos() * phase(d, shape[2], 0.6).sin()
+        })
+        .collect()
+}
+
+/// The spectral gradient of the scalar `field` on the crystal's grid, `[axis][node]`: the library's
+/// Bloch gradient of one real function at Gamma.
+pub fn gradient(c: &Crystal, field: &[f64]) -> Vec<f64> {
+    let samples: Vec<mandacaru_math::C64> = field
+        .iter()
+        .map(|&v| mandacaru_math::C64::new(v, 0.))
+        .collect();
+    mandacaru_periodic::fields::bloch_gradients(&c.context, &c.grid, [0.; 3], &samples, 1)
+        .unwrap()
+        .as_slice()
+        .iter()
+        .map(|v| v.re)
+        .collect()
+}

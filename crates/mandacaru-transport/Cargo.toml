@@ -1,0 +1,14 @@
+[package]
+name = "mandacaru-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ranks and their communication: a Transport trait, a fixed-order reduction, the in-process backend"
+
+[dependencies]
+mandacaru-math.workspace = true
+
+[lints]
+workspace = true

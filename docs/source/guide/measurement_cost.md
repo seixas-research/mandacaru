@@ -177,6 +177,13 @@ ansatz is transpiled once and shared by every job. Completed chunks of an
 unfinished `expectation_values` or `expectation_batch` request are kept, keyed by what was
 asked.
 
+On an IBM processor the jobs of one request are independent, so they are submitted
+together in one Runtime batch before the first result is awaited, and the results are read
+in submission order: the queue is waited once, not once per job. The [run budget](#run-budget)
+is checked against all of the jobs before the first is submitted, and `estimator_options`
+(`max_execution_time` included) still applies to each job. If a job fails, the results before it
+are kept and the jobs behind it are cancelled; they stay counted in the ledger.
+
 **A measurement that needs several circuits is still one job.** The Qiskit provider's
 `expectation_batch` sends one Estimator PUB per circuit in a single job, and the limit packs
 whole circuits and chunks into jobs of at most that many bases, so the jobs of one measurement

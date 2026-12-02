@@ -249,6 +249,7 @@ pub fn dense_gradients(
     sites: &Sites,
     cutoff: f64,
 ) -> Result<DenseGradients> {
+    let _stage = ctx.stage("dense gradients");
     sites.check()?;
     let (rows, atoms) = (sites.channels.len(), sites.atoms.len());
     let volume = sites.volume();

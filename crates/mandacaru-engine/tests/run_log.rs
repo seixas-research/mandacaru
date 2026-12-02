@@ -1589,8 +1589,15 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
 
     lines.extend(render_performance(
         &[("scf".into(), 0.1234), ("solve".into(), 0.2345)],
+        &[
+            ("Fock build".into(), 0.0456),
+            ("exchange-correlation".into(), 0.0123),
+        ],
         Some(0.5),
-        &[("cpu_count".into(), PerfValue::Text("8".into()))],
+        &[
+            ("cpu_count".into(), PerfValue::Text("8".into())),
+            ("workers_peak".into(), PerfValue::Text("3".into())),
+        ],
         Some(1),
         &[("solver_wall_time_s".into(), PerfValue::Float(0.2345))],
     ));
@@ -1677,6 +1684,21 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
         panic!("expected performance map");
     };
     assert_eq!(log_map_get(perf, "cpu_count"), &LogValue::Int(8));
+    assert_eq!(log_map_get(perf, "workers_peak"), &LogValue::Int(3));
+    // The native phases are a table of their own: they neither join the stages nor their sum.
+    let LogValue::Map(stages) = log_map_get(perf, "stages_s") else {
+        panic!("expected the stages map");
+    };
+    assert_eq!(stages.len(), 2);
+    let LogValue::Map(native) = log_map_get(perf, "native_stages_s") else {
+        panic!("expected the native stages map");
+    };
+    assert_eq!(log_map_get(native, "Fock build"), &LogValue::Float(0.0456));
+    assert_eq!(
+        log_map_get(native, "exchange-correlation"),
+        &LogValue::Float(0.0123)
+    );
+    assert_eq!(log_map_get(perf, "total_s"), &LogValue::Float(0.3579));
 
     // Check [GEOMETRY OPTIMIZATION SUMMARY] and [RELAXATION COMPLETE]
     let LogValue::Map(opt) = log_map_get(&parsed, "optimization") else {

@@ -929,6 +929,10 @@ class TestPerformanceBlock:
         assert not re.search(r"^\s*threads:|\(\d+ threads\)", text, re.MULTILINE)
         assert isinstance(performance["cpu_count"], int)
         assert performance["peak_memory_MiB"] > 0
+        # The block owns the context's high-water marks too, beside the process peak: what the
+        # context reserved, and the most worker threads that ran at once: the layout's two.
+        assert performance["context_peak_MiB"] > 0
+        assert performance["workers_peak"] == 2
         # There is no distributed parallelism, and the block says so rather
         # than leaving it to be inferred.
         assert "not used" in performance["mpi"]
@@ -957,6 +961,17 @@ class TestPerformanceBlock:
         assert "nuclear gradient" in second and "parameter optimization" not in second
         assert "solver_wall_time_s" in first and "solver_wall_time_s" not in second
         assert text.index("[FORCES]") < text.rindex("[PERFORMANCE]")
+
+    def test_the_native_phases_are_a_table_of_their_own(self, relaxation):
+        performance = parse_output(relaxation)["performance"]
+        native = performance["native_stages_s"]
+        # The H2 relaxation factorizes its integrals from the grid and builds a Fock matrix.
+        assert "Cholesky pivots" in native and "Fock build" in native
+        assert all(seconds >= 0.0 for seconds in native.values())
+        # A breakdown of the native time, not stages of the calculator: they are not in the
+        # stage table or its sum, and they fit in the call that was timed.
+        assert not set(native) & set(performance["stages_s"])
+        assert sum(native.values()) <= performance["wall_time_s"] + 5e-4
 
     def test_the_solver_time_is_the_native_one(self, relaxation):
         performance = parse_output(relaxation)["performance"]

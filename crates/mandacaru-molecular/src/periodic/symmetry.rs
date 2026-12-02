@@ -418,6 +418,74 @@ fn representations_of(
         orbital_symmetry,
     })
 }
+/// The `matrices` that send no orbital to an orbital of another momentum: the operations of the
+/// little group of every momentum of `momenta` at once.
+///
+/// A degenerate cluster is rotated with the operations of its own momenta that commute, taken in
+/// the order of `matrices`. An operation that moves one momentum (the inversion, a mirror across
+/// the chain) is left out of the clusters of that momentum and used in those of a momentum it
+/// keeps (Gamma), so two clusters could choose different spin axes among operations that
+/// anticommute, and no character would be diagonal on all of them. Offering every cluster the same
+/// operations, those that keep all momenta, makes each cluster take the same first of them.
+pub(crate) fn operations_keeping_every_momentum(
+    matrices: &[DMatrix<C64>],
+    momenta: &[[i64; 3]],
+) -> Vec<DMatrix<C64>> {
+    matrices
+        .iter()
+        .filter(|matrix| {
+            (0..momenta.len()).all(|r| {
+                (0..momenta.len())
+                    .all(|c| momenta[r] == momenta[c] || matrix[(r, c)].norm() <= 1e-4)
+            })
+        })
+        .cloned()
+        .collect()
+}
+/// Whether the unitary `b` is a unit phase times the unitary `a` (to the 1e-4 the commutation of
+/// the operations is held to): the same operation up to a phase, as a mirror and its image by a
+/// second mirror (`-1`), or an operation and its copy composed with a translation (a phase on one
+/// momentum).
+fn is_phase_multiple(a: &DMatrix<C64>, b: &DMatrix<C64>) -> bool {
+    let overlap = (a.adjoint() * b).trace() / a.nrows() as f64;
+    if (overlap.norm() - 1.).abs() > 1e-4 {
+        return false;
+    }
+    let phase = overlap / overlap.norm();
+    (b - a.map(|v| v * phase))
+        .iter()
+        .map(|c| c.norm())
+        .fold(0., f64::max)
+        < 1e-4
+}
+
+/// The Hermitian matrix whose eigenvectors are the common eigenvectors of the commuting unitary
+/// `blocks` of one momentum: a sum of their Hermitian and anti-Hermitian parts, each with its own
+/// weight (that of its position in `blocks`, so that a cluster without repeated operations keeps
+/// the sum it always had).
+///
+/// An operation that is a phase times one already summed is left out: it carries the same
+/// eigenvectors, and its weight can only cancel theirs. A mirror `M` and its image `-M` by a
+/// second mirror, each with the three phases of its translation copies, sum to a multiple of the
+/// identity, and the eigenvectors of that are the round-off of the operations, not the
+/// eigenvectors of `M`.
+fn splitting_operator(blocks: &[DMatrix<C64>]) -> DMatrix<C64> {
+    let d = blocks[0].nrows();
+    let mut comb = DMatrix::<C64>::zeros(d, d);
+    let mut summed: Vec<&DMatrix<C64>> = Vec::new();
+    for (k, op) in blocks.iter().enumerate() {
+        if summed.iter().any(|earlier| is_phase_multiple(earlier, op)) {
+            continue;
+        }
+        summed.push(op);
+        let w1 = ((k + 1) as f64) * 0.618_033_988_7 + 0.13;
+        let w2 = ((k + 1) as f64) * 0.381_966_011_3 + 0.07;
+        let herm = (op + op.adjoint()) * C64::new(0.5 * w1, 0.);
+        let skew = (op - op.adjoint()) * C64::new(0., 0.5 * w2);
+        comb += herm + skew;
+    }
+    (&comb + comb.adjoint()) * C64::new(0.5, 0.)
+}
 /// Resolve degeneracies among MOs in `coefficients` (grouped by equal energy/value clusters) so
 /// each orbital becomes an eigenmode of commuting unitary symmetry operators in `matrices`.
 ///
@@ -480,19 +548,10 @@ pub fn symmetrize_degenerate_blocks(
                 }
             }
             if !sub_ops.is_empty() {
-                let mut comb = DMatrix::<C64>::zeros(d, d);
-                for (k, op) in sub_ops.iter().enumerate() {
-                    let w1 = ((k + 1) as f64) * 0.618_033_988_7 + 0.13;
-                    let w2 = ((k + 1) as f64) * 0.381_966_011_3 + 0.07;
-                    let herm = (op + op.adjoint()) * C64::new(0.5 * w1, 0.);
-                    let skew = (op - op.adjoint()) * C64::new(0., 0.5 * w2);
-                    comb += herm + skew;
-                }
-                let comb = (&comb + comb.adjoint()) * C64::new(0.5, 0.);
-                // The kept operations send each momentum to itself, so `comb` has no element
-                // between two momenta: each momentum is diagonalized in its own block. (One
-                // matrix for all of them could mix two momenta of equal eigenvalues.) The columns
-                // of one momentum need not be adjacent: the cluster is sorted by energy.
+                // The kept operations send each momentum to itself, so a combination of them has
+                // no element between two momenta: each momentum is diagonalized in its own block.
+                // (One matrix for all of them could mix two momenta of equal eigenvalues.) The
+                // columns of one momentum need not be adjacent: the cluster is sorted by energy.
                 let mut groups: Vec<([i64; 3], Vec<usize>)> = Vec::new();
                 for c in 0..d {
                     let key = momentum_of(start + c);
@@ -502,8 +561,11 @@ pub fn symmetrize_degenerate_blocks(
                     }
                 }
                 for (_, columns) in groups.iter().filter(|(_, columns)| columns.len() > 1) {
-                    let block = comb.select_rows(columns).select_columns(columns);
-                    let (_, vecs) = mandacaru_math::linalg::eigen(block)?;
+                    let blocks: Vec<DMatrix<C64>> = sub_ops
+                        .iter()
+                        .map(|op| op.select_rows(columns).select_columns(columns))
+                        .collect();
+                    let (_, vecs) = mandacaru_math::linalg::eigen(splitting_operator(&blocks))?;
                     let old_block =
                         DMatrix::from_fn(coefficients.nrows(), columns.len(), |r, c| {
                             coefficients[(r, start + columns[c])]
@@ -522,22 +584,14 @@ pub fn symmetrize_degenerate_blocks(
     Ok(())
 }
 /// The scope of the double-group labels of a spinor Bloch model (`symmetry` in the active space):
-/// one k-point (a mesh of `1 x 1 x 1`; the characters of the double group's little group at
-/// several momenta are not verified) and the dense two-body tensor (a double-factorized spinor
-/// model has none to test the characters on). Anything else raises `Unsupported` by name.
-pub fn require_spinor_label_scope(mesh_points: usize, dense: bool) -> Result<()> {
+/// the dense two-body tensor, on any mesh (a double-factorized spinor model has no tensor to test
+/// the characters on, so it raises `Unsupported` by name).
+pub(crate) fn require_dense_spinor_labels(dense: bool) -> Result<()> {
     if !dense {
         return Err(mandacaru_math::Error::Unsupported(
             "the double-group labels of a spinor Bloch model need the dense two-body \
              representation: a double-factorized spinor model has no tensor to test the \
              characters on"
-                .into(),
-        ));
-    }
-    if mesh_points != 1 {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the double-group labels of a spinor Bloch model are available at one k-point \
-             (mesh 1 x 1 x 1): the characters at several momenta are not verified"
                 .into(),
         ));
     }

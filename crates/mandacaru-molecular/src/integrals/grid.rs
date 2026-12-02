@@ -73,6 +73,7 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             seen[pivot] = true;
         }
     }
+    let _stage = ctx.stage("Cholesky pivots");
     let g = grid.index.points();
     let mut diagonal = ctx.allocate::<f64>(n)?;
     let mut rho = ctx.allocate::<C64>(g)?;

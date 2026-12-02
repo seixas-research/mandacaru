@@ -128,6 +128,7 @@ fn sphere_pieces<T: Send>(
     piece: impl Fn(usize, &SphereNodes, usize) -> Result<T> + Sync,
     mut add: impl FnMut(usize, T) -> Result<()>,
 ) -> Result<()> {
+    let _stage = ctx.stage("PAW sphere pieces");
     let room = ctx.memory_limit().saturating_sub(ctx.memory_used()) / 2;
     let lanes = ctx
         .lanes(mandacaru_math::Level::Threads, SPHERE_PIECES)
@@ -900,39 +901,19 @@ impl Setup {
         let species_terms = &self.species_terms;
         let m = basis.orbitals.len();
         let g = grid.index.points();
-        let c = if atoms.len() <= 1 || ctx.width() <= 1 {
-            atoms
-                .iter()
-                .enumerate()
-                .map(|(a, &s)| {
-                    projection(
-                        ctx,
-                        &basis,
-                        &species[s],
-                        &species_terms[s],
-                        geometry.positions()[a],
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
+        // One task per atom on the context's workers, the frames in atom order.
+        let c = {
             let basis_ref = &basis;
             let geom_ref = &geometry;
             ctx.run(|| {
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(atoms.len());
-                    for (a, &s) in atoms.iter().enumerate() {
-                        let sp = &species[s];
-                        let st = &species_terms[s];
-                        let pos = geom_ref.positions()[a];
-                        handles.push(mandacaru_kernels::runtime::spawn(scope, move || {
-                            projection(ctx, basis_ref, sp, st, pos)
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                        .collect::<Result<Vec<_>>>()
-                })
+                mandacaru_kernels::runtime::run_tasks(atoms.iter().enumerate().map(|(a, &s)| {
+                    let sp = &species[s];
+                    let st = &species_terms[s];
+                    let pos = geom_ref.positions()[a];
+                    move || projection(ctx, basis_ref, sp, st, pos)
+                }))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
             })?
         };
         let mut multipoles = Vec::new();
@@ -984,51 +965,35 @@ impl Setup {
         let sigma = 1.4 * grid.spacings().into_iter().fold(0., f64::max);
         let mut external = ctx.allocate::<f64>(g)?;
         let workers = ctx.width().max(1).min(g.max(1));
-        if workers <= 1 {
-            for k in 0..g {
-                external.as_mut_slice()[k] = atoms
-                    .iter()
-                    .enumerate()
-                    .map(|(a, &s)| {
-                        long_range(
-                            species[s].charge,
-                            sigma,
-                            distance(grid.point(k), geometry.positions()[a]),
-                        )
-                    })
-                    .sum();
-            }
-        } else {
-            let chunk = g.div_ceil(workers);
-            let ext_slice = external.as_mut_slice();
-            let grid_ref = &grid;
-            let geom_ref = &geometry;
-            let species_ref = species;
-            let atoms_ref = atoms;
-            ctx.run(|| {
-                std::thread::scope(|scope| {
-                    for (w, part) in ext_slice.chunks_mut(chunk).enumerate() {
-                        let start = w * chunk;
-                        mandacaru_kernels::runtime::spawn(scope, move || {
-                            for (i, val) in part.iter_mut().enumerate() {
-                                let k = start + i;
-                                *val = atoms_ref
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(a, &s)| {
-                                        long_range(
-                                            species_ref[s].charge,
-                                            sigma,
-                                            distance(grid_ref.point(k), geom_ref.positions()[a]),
-                                        )
-                                    })
-                                    .sum();
-                            }
-                        });
-                    }
-                });
+        let chunk = g.div_ceil(workers).max(1);
+        let ext_slice = external.as_mut_slice();
+        let grid_ref = &grid;
+        let geom_ref = &geometry;
+        let species_ref = species;
+        let atoms_ref = atoms;
+        ctx.run(|| {
+            mandacaru_kernels::runtime::region(|scope| {
+                for (w, part) in ext_slice.chunks_mut(chunk).enumerate() {
+                    let start = w * chunk;
+                    scope.spawn(move || {
+                        for (i, val) in part.iter_mut().enumerate() {
+                            let k = start + i;
+                            *val = atoms_ref
+                                .iter()
+                                .enumerate()
+                                .map(|(a, &s)| {
+                                    long_range(
+                                        species_ref[s].charge,
+                                        sigma,
+                                        distance(grid_ref.point(k), geom_ref.positions()[a]),
+                                    )
+                                })
+                                .sum();
+                        }
+                    });
+                }
             });
-        }
+        });
         // One accumulator per radial piece of each atom's sphere, the partial matrices added in
         // piece order, atom after atom ([`sphere_pieces`]): every route forms and adds the same
         // partials, so the matrix does not depend on the thread count.
@@ -1137,46 +1102,34 @@ impl Setup {
             };
             let mut field = ctx.allocate::<f64>(g)?;
             let workers = ctx.width().max(1).min(g.max(1));
-            let chunk = g.div_ceil(workers);
+            let chunk = g.div_ceil(workers).max(1);
             for (a, ch) in multipoles.iter().enumerate() {
                 let sp = &species[atoms[ch.atom]];
                 let ch_atom_pos = geometry.positions()[ch.atom];
                 let dv = grid.index.dv();
                 let field_slice = field.as_mut_slice();
-                if workers <= 1 {
-                    for k in 0..g {
-                        let offset = std::array::from_fn(|i| grid.point(k)[i] - ch_atom_pos[i]);
-                        field_slice[k] = shape_potential_at(
-                            distance(offset, [0.; 3]),
-                            sp.compensation_radius,
-                            ch.l,
-                        ) * harmonic(ch.l, ch.m, offset)
-                            * dv;
-                    }
-                } else {
-                    let grid_ref = &grid;
-                    ctx.run(|| {
-                        std::thread::scope(|scope| {
-                            for (w, part) in field_slice.chunks_mut(chunk).enumerate() {
-                                let start = w * chunk;
-                                mandacaru_kernels::runtime::spawn(scope, move || {
-                                    for (i, val) in part.iter_mut().enumerate() {
-                                        let k = start + i;
-                                        let offset = std::array::from_fn(|dim| {
-                                            grid_ref.point(k)[dim] - ch_atom_pos[dim]
-                                        });
-                                        *val = shape_potential_at(
-                                            distance(offset, [0.; 3]),
-                                            sp.compensation_radius,
-                                            ch.l,
-                                        ) * harmonic(ch.l, ch.m, offset)
-                                            * dv;
-                                    }
-                                });
-                            }
-                        });
+                let grid_ref = &grid;
+                ctx.run(|| {
+                    mandacaru_kernels::runtime::region(|scope| {
+                        for (w, part) in field_slice.chunks_mut(chunk).enumerate() {
+                            let start = w * chunk;
+                            scope.spawn(move || {
+                                for (i, val) in part.iter_mut().enumerate() {
+                                    let k = start + i;
+                                    let offset = std::array::from_fn(|dim| {
+                                        grid_ref.point(k)[dim] - ch_atom_pos[dim]
+                                    });
+                                    *val = shape_potential_at(
+                                        distance(offset, [0.; 3]),
+                                        sp.compensation_radius,
+                                        ch.l,
+                                    ) * harmonic(ch.l, ch.m, offset)
+                                        * dv;
+                                }
+                            });
+                        }
                     });
-                }
+                });
                 if let Some(projector) = projector.as_mut() {
                     ws[a]
                         .as_mut_slice()
@@ -1254,24 +1207,12 @@ impl Setup {
             )?;
             Ok((electrostatic.finish()?, ionic))
         };
-        let partials: Vec<Result<(mandacaru_math::Buffer<f64>, Vec<f64>)>> = if atoms.len() <= 1
-            || ctx.width() <= 1
-        {
-            (0..atoms.len()).map(&electrostatic_of).collect()
-        } else {
+        let partials: Vec<Result<(mandacaru_math::Buffer<f64>, Vec<f64>)>> = {
             let electrostatic_of = &electrostatic_of;
             ctx.run(|| {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..atoms.len())
-                        .map(|b| {
-                            mandacaru_kernels::runtime::spawn(scope, move || electrostatic_of(b))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                        .collect()
-                })
+                mandacaru_kernels::runtime::run_tasks(
+                    (0..atoms.len()).map(|b| move || electrostatic_of(b)),
+                )
             })
         };
         let mut u = DMatrix::zeros(nch, nch);

@@ -198,20 +198,36 @@ pub fn hubbard_operator<'a>(
 }
 
 /// The converged meta-GGA kinetic potential `v_tau` for spin channel `channel` (collinear: `n`
-/// grid points; spinor: `crystal.field_channels() * n` Pauli channels).
+/// grid points; spinor: `crystal.field_channels() * n` Pauli channels). `Ok(None)` is a state
+/// without one (a functional that is no meta-GGA); a potential of any other length than
+/// `field_channels() * n` raises, so a mis-sized one is never read as absent.
 pub fn kinetic_potential<'a>(
     crystal: &Crystal,
     state: &'a PeriodicResult,
     channel: usize,
-) -> Option<&'a [f64]> {
-    let v = state.kinetic_potential.as_ref()?.as_slice();
+) -> Result<Option<&'a [f64]>> {
+    let Some(v) = state.kinetic_potential.as_ref().map(|v| v.as_slice()) else {
+        return Ok(None);
+    };
+    let n = crystal.grid.index.points();
+    let expected = crystal.field_channels() * n;
+    if v.len() != expected {
+        return Err(invalid(format!(
+            "the kinetic potential of the state has {} values, not the {expected} of {} field \
+             channel(s) on {n} grid points",
+            v.len(),
+            crystal.field_channels()
+        )));
+    }
     if crystal.spinor {
-        Some(v)
+        Ok(Some(v))
+    } else if channel < crystal.field_channels() {
+        Ok(Some(&v[channel * n..(channel + 1) * n]))
     } else {
-        let n = crystal.grid.index.points();
-        let start = channel * n;
-        let end = start + n;
-        v.get(start..end)
+        Err(invalid(format!(
+            "spin channel {channel} is out of range for a kinetic potential of {} channel(s)",
+            crystal.field_channels()
+        )))
     }
 }
 
@@ -227,11 +243,11 @@ pub fn velocity_operators<'a>(
     crystal: &Crystal,
     state: &'a PeriodicResult,
     channel: usize,
-) -> VelocityOperators<'a> {
-    VelocityOperators {
+) -> Result<VelocityOperators<'a>> {
+    Ok(VelocityOperators {
         hubbard: hubbard_operator(crystal, state, channel),
-        kinetic: kinetic_potential(crystal, state, channel),
-    }
+        kinetic: kinetic_potential(crystal, state, channel)?,
+    })
 }
 
 /// The meta-GGA velocity commutator `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in the band basis
@@ -926,9 +942,47 @@ pub fn check_inversion_closed(mesh: &MeshIndex) -> Result<()> {
     Ok(())
 }
 
-/// Every occupied-to-empty transition of the insulator `sampler` holds, on `mesh` (whole, closed
-/// under `-k`, uniform weights), along the unit `direction`: per transition its spin channel, its
-/// gap `e_c - e_v` and its weight `w_k abs(e . P_cv)^2` (no band degeneracy).
+/// The k-points a band sum visits, each with the share of the mesh it stands for (weights add to
+/// one): the whole Gamma-anchored mesh in mesh order on uniform weights, or one representative of
+/// every star of a group that the sum's vector is completed over (the propagation's own stars,
+/// [`super::realtime`]).
+#[derive(Clone, Debug)]
+pub struct Stars {
+    points: Vec<[f64; 3]>,
+    weights: Vec<f64>,
+}
+
+impl Stars {
+    /// Every point of `mesh`, which must be closed under `k -> -k`.
+    pub fn whole(mesh: &MeshIndex) -> Result<Self> {
+        check_inversion_closed(mesh)?;
+        let count = mesh.points();
+        Ok(Self {
+            points: (0..count).map(|i| mesh.point(i)).collect(),
+            weights: vec![1. / count as f64; count],
+        })
+    }
+
+    /// The listed fractional `points` at `weights` (one each, summing to one): a mesh reduced to
+    /// the stars of a group, whose closure under `-k` was checked on the whole mesh it came from.
+    pub fn listed(points: Vec<[f64; 3]>, weights: Vec<f64>) -> Result<Self> {
+        let total: f64 = weights.iter().sum();
+        if points.is_empty() || points.len() != weights.len() || (total - 1.).abs() > 1e-9 {
+            return Err(invalid(
+                "a band sum needs one weight per k-point, adding to one",
+            ));
+        }
+        Ok(Self { points, weights })
+    }
+}
+
+/// Every occupied-to-empty transition of the insulator `sampler` holds, on `stars` (a whole mesh
+/// closed under `-k`, or one point per star of a group), along the unit `direction`: per
+/// transition its spin channel, its gap `e_c - e_v` and its weight `w_k abs(e . P_cv)^2` (no band
+/// degeneracy). The weights are the share of the whole mesh each point stands for, so the sums of
+/// scalars (`total`, the per-line weights) are the whole mesh's when the group carries the field
+/// and `e`; `cross`, a vector, is the whole mesh's only after the group's average
+/// (`solver::sym_vector`).
 #[derive(Clone, Debug)]
 pub struct Transitions {
     pub channels: Vec<usize>,
@@ -945,13 +999,12 @@ pub struct Transitions {
     pub residual: f64,
 }
 
-/// [`Transitions`] of `sampler` on `mesh` along `direction`.
+/// [`Transitions`] of `sampler` on `stars` along `direction`.
 pub fn transitions(
     sampler: &Sampler<'_>,
-    mesh: &MeshIndex,
+    stars: &Stars,
     direction: [f64; 3],
 ) -> Result<Transitions> {
-    check_inversion_closed(mesh)?;
     let norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !norm.is_finite() || norm == 0. {
         return Err(invalid("the direction must be a finite nonzero vector"));
@@ -965,7 +1018,6 @@ pub fn transitions(
     let all: Vec<Vec<usize>> = (0..sampler.channels())
         .map(|_| (0..crystal.bands()).collect())
         .collect();
-    let weight = 1. / mesh.points() as f64;
     let mut out = Transitions {
         channels: vec![],
         gaps: vec![],
@@ -978,9 +1030,10 @@ pub fn transitions(
     };
     let mut point = vec![0usize; sampler.channels()];
     // Streamed: each frame is dropped after its transitions are read, so the mesh costs one
-    // chunk of frames (`Sampler::visit`), never the whole mesh of orbital samples.
-    sampler.visit(mesh, &all, |s, frame| {
-        let fractional = mesh.point(point[s]);
+    // chunk of frames (`Sampler::visit_listed`), never the whole mesh of orbital samples.
+    sampler.visit_listed(&stars.points, &all, |s, frame| {
+        let fractional = stars.points[point[s]];
+        let weight = stars.weights[point[s]];
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -990,7 +1043,7 @@ pub fn transitions(
             &frame,
             k,
             &one_center,
-            velocity_operators(sampler.crystal, sampler.state, s),
+            velocity_operators(sampler.crystal, sampler.state, s)?,
         )?;
         out.residual = out.residual.max(momenta.residual);
         let along = &momenta.matrices[0] * C64::new(e[0], 0.)
@@ -1076,11 +1129,11 @@ impl Transitions {
 }
 
 /// The diamagnetic band sum of the insulator `sampler` holds, along the unit `direction`, on
-/// `mesh` (whole, closed under `-k`, uniform weights).
+/// `stars` ([`transitions`]).
 pub fn diamagnetic_sum(
     sampler: &Sampler<'_>,
-    mesh: &MeshIndex,
+    stars: &Stars,
     direction: [f64; 3],
 ) -> Result<Diamagnetic> {
-    Ok(transitions(sampler, mesh, direction)?.diamagnetic(sampler.channels()))
+    Ok(transitions(sampler, stars, direction)?.diamagnetic(sampler.channels()))
 }

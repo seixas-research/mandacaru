@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 // parallel region, are the runtime's scopes (`mandacaru_kernels::runtime::enter_scope`): a
 // kernel's own scoped workers inherit them, so they see their parent's share, not the
 // processor count, and re-enter the context instead of waiting for it.
-use mandacaru_kernels::runtime::{enter_scope, scope_of};
+use mandacaru_kernels::runtime::{as_worker, enter_scope, scope_of, Executor};
 
 /// How a calculation's processors are arranged: `kpts` groups of k-point (and spin channel)
 /// tasks, each split into `bands` groups of states, each running its kernels on `threads`
@@ -73,6 +73,50 @@ pub struct Context {
     scratch: Arc<ScratchDir>,
     /// The persistent worker pool of the threaded kernels, built on first use ([`Context::pool`]).
     pool: Arc<std::sync::OnceLock<Option<rayon::ThreadPool>>>,
+    /// The pool as the executor the kernels' regions run on ([`Context::run`] hands it down).
+    executor: Arc<PoolExecutor>,
+    /// The exclusive wall time of the stages the calculation has timed ([`Context::stage`]).
+    stages: Arc<crate::stages::StageClock>,
+}
+
+/// The pool of one worker per processor of a layout, with the threads named and sized as the
+/// calculation's kernels expect.
+fn build_pool(workers: usize) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|i| format!("mandacaru-worker-{i}"))
+        .build()
+        .ok()
+}
+
+/// A context's persistent pool as the [`Executor`] of the kernels' regions: the grid kernels, the
+/// FFT stripes and the per-atom regions run their tasks on the pool's threads, never more than
+/// its width at a time and with no thread started per call. Each task runs as one counted
+/// worker with a width of one, in the lane scope of its context: a region it opens runs on its
+/// own thread (no executor), and a call back into the context re-enters it instead of waiting
+/// for the calculation the driving thread holds.
+#[derive(Debug)]
+struct PoolExecutor {
+    id: usize,
+    workers: usize,
+    pool: Arc<std::sync::OnceLock<Option<rayon::ThreadPool>>>,
+    stats: Arc<WorkerStats>,
+}
+impl Executor for PoolExecutor {
+    fn run(&self, count: usize, task: &(dyn Fn(usize) + Sync)) {
+        use rayon::prelude::*;
+        let Some(pool) = self.pool.get_or_init(|| build_pool(self.workers)).as_ref() else {
+            (0..count).for_each(task);
+            return;
+        };
+        pool.install(|| {
+            (0..count).into_par_iter().for_each(|i| {
+                let _lane = enter_scope(self.id, 1, true);
+                as_worker(1, self.stats.clone(), || task(i));
+            });
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -214,6 +258,9 @@ impl Context {
                 "memory budget must be positive and addressable".into(),
             ));
         }
+        let workers: Arc<WorkerStats> = Arc::default();
+        let execution: Arc<Mutex<()>> = Arc::default();
+        let pool: Arc<std::sync::OnceLock<Option<rayon::ThreadPool>>> = Arc::default();
         Ok(Self {
             layout: Layout {
                 kpts: 1,
@@ -228,10 +275,17 @@ impl Context {
                 used: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
             }),
-            workers: Arc::default(),
-            execution: Arc::default(),
+            executor: Arc::new(PoolExecutor {
+                id: Arc::as_ptr(&execution) as usize,
+                workers: threads,
+                pool: pool.clone(),
+                stats: workers.clone(),
+            }),
+            workers,
+            execution,
             scratch: Arc::new(ScratchDir::with_base(scratch_parent)),
-            pool: Arc::default(),
+            pool,
+            stages: Arc::default(),
         })
     }
     /// This context with its processors arranged as `kpts x bands x threads`, `threads` being the
@@ -256,6 +310,12 @@ impl Context {
             threads,
         };
         self.pool = Arc::default();
+        self.executor = Arc::new(PoolExecutor {
+            id: self.id(),
+            workers: self.layout.workers(),
+            pool: self.pool.clone(),
+            stats: self.workers.clone(),
+        });
         self.auto = false;
         Ok(self)
     }
@@ -300,14 +360,7 @@ impl Context {
             return None;
         }
         self.pool
-            .get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(self.layout.workers())
-                    .stack_size(8 * 1024 * 1024)
-                    .thread_name(|i| format!("mandacaru-worker-{i}"))
-                    .build()
-                    .ok()
-            })
+            .get_or_init(|| build_pool(self.layout.workers()))
             .as_ref()
     }
     /// The arrangement of the processors.
@@ -366,18 +419,64 @@ impl Context {
     pub fn workers_total(&self) -> usize {
         self.workers.total()
     }
+    /// Times `name` until the guard drops: its wall time, less that of the stages opened inside
+    /// it, is added to the stage's total ([`Context::stage_seconds`]). Open a stage around a
+    /// phase of the driving thread, never inside an inner loop; on a lane of a parallel region
+    /// the guard times nothing, since the lanes run side by side.
+    pub fn stage(&self, name: &'static str) -> crate::StageGuard {
+        let id = self.id();
+        // Inside a calculation only its driving thread times: a lane, a thread a kernel started
+        // (it inherits the scope, not the mark) and a pool thread would add their own wall time
+        // to the driving thread's. Outside any calculation the calling thread times, unless it
+        // is a pool thread.
+        let driving = match scope_of(id) {
+            Some(scope) => !scope.lane && crate::stages::is_driving(id),
+            None => rayon::current_thread_index().is_none(),
+        };
+        if !driving {
+            return crate::StageGuard::inert();
+        }
+        crate::StageGuard::start(&self.stages, name)
+    }
+    /// The seconds of every stage timed so far, exclusive of the stages inside each, in the order
+    /// the stages first closed. They add up over the calculations the context has run.
+    pub fn stage_seconds(&self) -> Vec<(&'static str, f64)> {
+        self.stages.seconds()
+    }
+    /// What each stage has gained since `marks`, an earlier [`Context::stage_seconds`]: the
+    /// stages that gained nothing are left out.
+    pub fn stage_seconds_since(&self, marks: &[(String, f64)]) -> Vec<(&'static str, f64)> {
+        self.stages.seconds_since(marks)
+    }
+    /// The reservation peak in MiB, as the run log writes it.
+    pub fn memory_peak_mib(&self) -> f64 {
+        self.memory_peak() as f64 / (1u64 << 20) as f64
+    }
     /// Runs `f` as this context's calculation: one at a time per context, the kernels inside on
     /// [`Context::width`] workers. Re-entered from a thread that already runs for this context
     /// (a nested call, or a task of a parallel region) it keeps that thread's width.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         let id = self.id();
-        if let Some(width) = scope_of(id).map(|scope| scope.width) {
-            return mandacaru_kernels::runtime::with_policy(width, self.workers.clone(), f);
+        // The kernels' regions run on the pool only where the thread has the whole width: not on
+        // a lane of a parallel region or a task of a kernel's region, which run their regions on
+        // their own thread.
+        let executor = |width: usize| -> Option<Arc<dyn Executor>> {
+            (width > 1).then(|| self.executor.clone() as Arc<dyn Executor>)
+        };
+        if let Some(scope) = scope_of(id) {
+            let executor = executor(scope.width).filter(|_| !scope.lane);
+            return mandacaru_kernels::runtime::with_policy(
+                scope.width,
+                self.workers.clone(),
+                executor,
+                f,
+            );
         }
         let _execution = self.execution.lock().unwrap_or_else(|e| e.into_inner());
         let width = self.layout.workers();
         let _active = enter_scope(id, width, false);
-        mandacaru_kernels::runtime::with_policy(width, self.workers.clone(), f)
+        let _driving = crate::stages::DriverMark::enter(id);
+        mandacaru_kernels::runtime::with_policy(width, self.workers.clone(), executor(width), f)
     }
     /// The lanes a region of `level` over `count` independent pieces runs on: the level's size in
     /// the layout (for [`Level::Threads`], the calling thread's width), at most `count`, and one

@@ -38,6 +38,7 @@ from mandacaru.backends.measurement import (DEFAULT_MEASUREMENT_BUDGET,
                                             qwc_partition,
                                             resilience_multipliers,
                                             resolve_measurement_budget)
+from mandacaru.backends import providers
 from mandacaru.backends.providers import QiskitProvider, qpu_usage
 from mandacaru.core.mapping import PauliSum
 import itertools
@@ -278,16 +279,16 @@ class TestCompletedChunksAreKept:
     def test_a_retry_submits_only_the_missing_chunks(self, monkeypatch):
         provider = QiskitProvider(max_bases_per_job=1)
         labels = ["XI", "ZI", "IX"]
-        original = provider._run_pubs
+        original = providers.run_local_estimator
         calls = {"n": 0}
 
-        def second_fails(pubs, bases=None):
+        def second_fails(estimator, pubs, precision):
             calls["n"] += 1
             if calls["n"] == 2:
                 raise RuntimeError("chunk 2 failed")
-            return original(pubs, bases=bases)
+            return original(estimator, pubs, precision)
 
-        monkeypatch.setattr(provider, "_run_pubs", second_fails)
+        monkeypatch.setattr(providers, "run_local_estimator", second_fails)
         with pytest.raises(RuntimeError, match="chunk 2"):
             provider.expectation_values(2, [0], [], [], labels)
         assert provider.completed_chunks() == 1
@@ -311,13 +312,13 @@ class TestSeveralCircuitsRideInOneJob:
     def test_the_circuits_are_one_job_with_the_values_one_by_one_would_give(self, monkeypatch):
         provider = QiskitProvider()
         jobs = []
-        original = provider._run_pubs
+        original = provider._run_batches
 
-        def spy(pubs, bases=None):
-            jobs.append((len(pubs), bases))
-            return original(pubs, bases=bases)
+        def spy(batches, collect, handles=None):
+            jobs.extend((len(pubs), bases) for pubs, bases in batches)
+            return original(batches, collect, handles=handles)
 
-        monkeypatch.setattr(provider, "_run_pubs", spy)
+        monkeypatch.setattr(provider, "_run_batches", spy)
         batch = provider.expectation_batch(2, [0], self.REQUESTS)
         assert len(jobs) == 1 and jobs[0][0] == len(self.REQUESTS)
         assert provider.run_usage()["jobs"] == 1
@@ -331,13 +332,13 @@ class TestSeveralCircuitsRideInOneJob:
             self, monkeypatch):
         provider = QiskitProvider(max_bases_per_job=2)
         jobs = []
-        original = provider._run_pubs
+        original = provider._run_batches
 
-        def spy(pubs, bases=None):
-            jobs.append(bases)
-            return original(pubs, bases=bases)
+        def spy(batches, collect, handles=None):
+            jobs.extend(bases for _pubs, bases in batches)
+            return original(batches, collect, handles=handles)
 
-        monkeypatch.setattr(provider, "_run_pubs", spy)
+        monkeypatch.setattr(provider, "_run_batches", spy)
         requests = [([], [], ["ZI"]), ([], [], ["IZ"]), ([], [], ["ZZ"]), ([], [], ["ZI", "IZ"])]
         batch = provider.expectation_batch(2, [0], requests)
         assert jobs == [2, 2]                    # four one-basis circuits, two bases to a job
@@ -347,16 +348,16 @@ class TestSeveralCircuitsRideInOneJob:
     def test_a_failed_job_keeps_what_the_earlier_ones_measured(self, monkeypatch):
         provider = QiskitProvider(max_bases_per_job=1)
         requests = [([], [], ["ZI"]), ([], [], ["XI"])]
-        original = provider._run_pubs
+        original = providers.run_local_estimator
         calls = {"n": 0}
 
-        def second_fails(pubs, bases=None):
+        def second_fails(estimator, pubs, precision):
             calls["n"] += 1
             if calls["n"] == 2:
                 raise RuntimeError("job 2 failed")
-            return original(pubs, bases=bases)
+            return original(estimator, pubs, precision)
 
-        monkeypatch.setattr(provider, "_run_pubs", second_fails)
+        monkeypatch.setattr(providers, "run_local_estimator", second_fails)
         with pytest.raises(RuntimeError, match="job 2"):
             provider.expectation_batch(2, [0], requests)
         assert provider.completed_chunks() == 1

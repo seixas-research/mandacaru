@@ -346,8 +346,7 @@ is on by default; time reversal is not used, because it turns the evolution back
 with a kick along `z`, a 2 x 2 x 2 mesh goes from 8 to 4 k-points and a 3 x 3 x 3 mesh from 27 to
 9, and the current and the energy equal those of the whole-mesh run to below 1e-14. A crystal
 propagates the whole mesh instead (and the run log says why, [the run log](#run-log-real-time))
-when its SCF used no symmetry, when `kpts` is not the SCF's mesh, for a spinor crystal with
-`hubbard_u` or a meta-GGA, and for the engine's `moved` formulation with `hubbard_u`. A spinor
+when its SCF used no symmetry or when `kpts` is not the SCF's mesh; nothing else keeps it whole. A spinor
 crystal is reduced like a collinear one: its charge (a scalar) and, for a magnetic crystal, its
 magnetization (an axial vector, mapped by `det(R) R`) are completed by the unitary operations of
 the little group, and the anti-unitary operations of a magnetic group are dropped like time
@@ -359,13 +358,22 @@ the current and 1e-14 in the energy. The engine's `moved` formulation (the bands
 `k + A e` to `R k + A e`; silicon goes from 8 to 4 k-points, and from 27 to 18 for a field in a
 mirror plane, to the same agreement; the spinor hydrogen crystal gives the same count in this
 formulation, and ferromagnetic hydrogen goes from 3 to 2 on the three points along its moment.
-`hubbard_u` and a meta-GGA of a collinear crystal are reduced too: the shell
-occupations of DFT+U (complex Hermitian, because the kick drives a current through
-the shell) are completed by the same operations, with no time reversal, and so is the current
-density that r2SCAN's gauge-invariant kinetic density reads at each point; the static response
-`N_dia e` that both measure at a fixed field is then the whole mesh's. The band sum of the
-diamagnetic balance is still taken on the whole mesh. The saving is a count of k-points: on
-the short runs of the tests the time is not proportional to the points.
+`hubbard_u` and a meta-GGA are reduced too, for collinear and spinor crystals and in either
+formulation (a meta-GGA is not offered with `moved`): the shell occupations of DFT+U (complex
+Hermitian, because the kick drives a current through the shell; in spin as well for a spinor
+crystal, through the SU(2) lift of each operation) are completed by the same operations, with no
+time reversal. The sense of that lift against the shell's orbital table only matters where the
+spin couples to the orbital, and it is gated on a crystal of hydrogen iodide on the spin-orbit
+datasets with a U on the iodine 5p shell, kicked along the bond (8 operations, Gamma only): the
+reduced run equals the whole-mesh run to 4e-18 in the current, 9e-15 Ha in the energy and 9e-15
+in the static response `N_dia e`, and a lift of the opposite sense is refused because the SCF's
+occupations are not stationary under the propagation's own completion. The same holds for the
+current density that r2SCAN's gauge-invariant kinetic density reads at each point (a polar vector, and for a magnetic spinor crystal also its three spin currents,
+which carry an axial and a polar index); the static response `N_dia e` that both measure at a
+fixed field is then the whole mesh's. The band sum of the diamagnetic balance is taken on the
+same stars, its vector completed by the group average like the momentum, and equals the whole
+mesh's. The saving is a count of k-points: on the short runs of the tests the time is not
+proportional to the points.
 
 **The k-points of the dielectric function.** `get_dielectric_function` diagonalizes the crystal
 at one k-point of each star of the space-group operations the SCF kept (with time reversal), sums

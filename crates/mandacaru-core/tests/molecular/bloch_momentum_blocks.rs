@@ -3,13 +3,14 @@
 //! k-space model equals the full transform of its own orbitals, except for those elements, which
 //! the full transform leaves as the round-off of a Coulomb factorization that is not exactly
 //! translation invariant and the model leaves zero.
+use crate::point_group_support::adapt_options;
 use mandacaru_algebra::{CrystalMomentum, MomentumBlocks};
 use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, C64};
 use mandacaru_molecular::{
     double_factorized::Representation, periodic::symmetry::symmetrize_degenerate_blocks, transform,
     MeanField, MolecularIntegrals, ScfOptions,
 };
-use mandacaru_quantum::{ModelProblem, SolveOptions};
+use mandacaru_quantum::{model::ProblemOptions, ModelProblem, SolveOptions};
 use nalgebra::DMatrix;
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -379,6 +380,62 @@ fn a_cluster_with_several_columns_at_one_momentum_is_rotated_inside_it() {
     );
 }
 
+/// The reflections of a cluster of two columns at one momentum, as a crystal offers them: a mirror
+/// `M` across the chain and its image `-M` by the second mirror, each with its three translation
+/// copies (the translation is a phase on one momentum). The rotation must turn the columns into
+/// eigenvectors of `M`, whatever the weights the routine gives the operations: a sum that cancels
+/// between the mirror and its image, or between the phases of the copies, would leave the basis to
+/// the round-off of the operations.
+#[test]
+fn a_mirror_with_its_image_and_its_translation_copies_is_diagonal_after_the_rotation() {
+    let momenta = [[1, 0, 0], [1, 0, 0]];
+    let values = [0.; 2];
+    // A reflection about an axis 30 degrees from the first column: the columns start off its
+    // eigenbasis.
+    let angle = std::f64::consts::PI / 6.;
+    let (c, s) = (angle.cos(), angle.sin());
+    let m = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            C64::new(c, 0.),
+            C64::new(s, 0.),
+            C64::new(s, 0.),
+            C64::new(-c, 0.),
+        ],
+    );
+    let copies = |sign: f64| -> Vec<DMatrix<C64>> {
+        (0..3)
+            .map(|n| {
+                let phase = C64::from_polar(sign, 2. * std::f64::consts::PI * f64::from(n) / 3.);
+                &m * phase
+            })
+            .collect()
+    };
+    let identity = DMatrix::<C64>::identity(2, 2);
+    let off_diagonal = |matrices: &[DMatrix<C64>]| {
+        let mut coefficients = identity.clone();
+        let mut all = vec![identity.clone()];
+        all.extend_from_slice(matrices);
+        symmetrize_degenerate_blocks(&values, Some(&momenta), &mut coefficients, &all).unwrap();
+        assert!((coefficients.adjoint() * &coefficients - &identity).norm() < 1e-12);
+        let turned = coefficients.adjoint() * &m * &coefficients;
+        turned[(0, 1)].norm().max(turned[(1, 0)].norm())
+    };
+    let with_image: Vec<DMatrix<C64>> = copies(1.).into_iter().chain(copies(-1.)).collect();
+    let alone = off_diagonal(&copies(1.));
+    let with = off_diagonal(&with_image);
+    println!(
+        "mirror turned to its eigenvectors: off-diagonal element {alone:.2e} with its translation \
+         copies, {with:.2e} with the image and its copies added"
+    );
+    assert!(alone < 1e-12, "the mirror and its copies leave {alone:e}");
+    assert!(
+        with < 1e-12,
+        "the mirror, its image and copies leave {with:e}"
+    );
+}
+
 /// The momentum pruning of the pool deletes only what cannot matter: on the three-point chain
 /// (12 qubits, `N_k = 3`, whose `+k`, `-k` pairs are degenerate) the generators the labels prune
 /// have no gradient on a state of zero crystal momentum, and the pruned pool reaches the energy
@@ -395,11 +452,25 @@ fn the_momentum_pruned_pool_reaches_the_energy_of_the_whole_pool() {
         .unwrap();
     let pruned = full.with_momentum(&momentum).unwrap();
     let kept: BTreeSet<&str> = pruned.pool.iter().map(|g| g.label.as_str()).collect();
+    // The pool the momentum and the point characters of the model prune together.
+    let both = model
+        .problem_with(
+            &ctx,
+            &ProblemOptions {
+                bloch_momentum: Some(momentum.clone()),
+                ..adapt_options()
+            },
+        )
+        .unwrap();
+    let kept_both: BTreeSet<&str> = both.pool.iter().map(|g| g.label.as_str()).collect();
     eprintln!(
-        "pool, N_k = 3: {} generators, {} kept by the momentum labels",
+        "pool, N_k = 3: {} generators, {} kept by the momentum labels, {} by the momentum and the \
+         point characters",
         full.pool.len(),
-        pruned.pool.len()
+        pruned.pool.len(),
+        both.pool.len()
     );
+    assert!(kept_both.is_subset(&kept));
 
     // The gradients of the whole pool on the state after one growth step: a generator that
     // changes the crystal momentum has none there.
@@ -410,18 +481,22 @@ fn the_momentum_pruned_pool_reaches_the_energy_of_the_whole_pool() {
     };
     let state = full.solve(&first, None).unwrap().state;
     let gradients = full.pool_gradients(&state, true).unwrap();
-    let (mut lost, mut worst_lost, mut live) = (0usize, 0f64, 0usize);
+    let (mut lost, mut worst_lost, mut live, mut lost_both) = (0usize, 0f64, 0usize, 0usize);
     for (generator, &gradient) in full.pool.iter().zip(&gradients) {
         live += usize::from(gradient.abs() > 1e-8);
         if !kept.contains(generator.label.as_str()) && gradient.abs() > 1e-8 {
             lost += 1;
             worst_lost = worst_lost.max(gradient.abs());
         }
+        lost_both +=
+            usize::from(!kept_both.contains(generator.label.as_str()) && gradient.abs() > 1e-8);
     }
     eprintln!(
         "pool, N_k = 3: {live} generators have a gradient above 1e-8 on the state of one \
-         growth step; {lost} of them are pruned by the labels (largest {worst_lost:.3e})"
+         growth step; {lost} of them are pruned by the labels (largest {worst_lost:.3e}), \
+         {lost_both} by the labels and the point characters"
     );
+    assert_eq!(lost_both, 0);
 
     let adapt = SolveOptions {
         adapt: true,

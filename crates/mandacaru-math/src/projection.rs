@@ -679,32 +679,19 @@ impl<'a, T: Sample> RealProjector<'a, T> {
                         ..input
                     })?;
                 } else {
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(last - wave);
+                    let outcomes = mandacaru_kernels::runtime::region(|scope| {
                         for (group, worker) in (wave..last).zip(self.workers.iter_mut()) {
                             let (begin, end) = range(group);
-                            handles.push(mandacaru_kernels::runtime::spawn(scope, move || {
+                            scope.spawn(move || {
                                 worker.compute(RealTile {
                                     begin,
                                     end,
                                     ..input
                                 })
-                            }));
+                            });
                         }
-                        let mut outcome = Ok(());
-                        for handle in handles {
-                            let result = handle
-                                .join()
-                                .map_err(|_| {
-                                    Error::Kernel("local projection worker panicked".into())
-                                })
-                                .and_then(|r| r);
-                            if outcome.is_ok() {
-                                outcome = result;
-                            }
-                        }
-                        outcome
-                    })?;
+                    });
+                    outcomes.into_iter().collect::<Result<()>>()?;
                 }
                 for worker in &self.workers[..last - wave] {
                     for (to, from) in self

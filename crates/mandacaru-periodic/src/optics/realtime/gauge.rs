@@ -234,11 +234,15 @@ fn spinor_gauge_invariant_kinetic(
             }
         }
     }
-    let mut tau = c.context.allocate::<f64>(channels * n)?;
-    tau.as_mut_slice().copy_from_slice(&raw);
-    for value in &mut tau.as_mut_slice()[..n] {
-        *value = value.max(0.);
-    }
+    // A mesh reduced to the stars of a group lists one point of each: `tau` (a scalar and an axial
+    // vector) and the currents (a polar vector and the spin-current tensor) are completed by the
+    // group before `tau~` and the Fock matrix read them point by point.
+    let mut tau = complete_spinor_kinetic(c, &raw)?;
+    let mut current = {
+        let mut complete = vec![0f64; current.len()];
+        sym_spinor_currents(c, &current, &mut complete)?;
+        complete
+    };
     let mut density = vec![0f64; channels * n];
     let square: f64 = field.iter().map(|a| a * a).sum();
     for r in 0..n {

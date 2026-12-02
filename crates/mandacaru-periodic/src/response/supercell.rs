@@ -26,6 +26,7 @@ use super::{
     super::{
         gradient::{pulay::contract_matrices, Breakdown, Derivatives, Matrix},
         invalid,
+        pairing::{Conjugation, Pairing},
         setup::provider::{Fields, SetupDerivatives},
         solver, Crystal,
     },
@@ -34,10 +35,21 @@ use super::{
 use mandacaru_math::{fft::Fft3, storage::StoredMatrix, Error, Result, C64};
 
 /// `dE/dtau` per primitive atom of `sum_k w_k Re tr[D(k) h(k) - W(k) S(k)] + N (e_ion + c_ion)`
-/// on the crystal `c` of the supercell's mesh (one point per mesh point, weights `1/N`, one scalar
-/// spin channel): `densities[k]` and `weighted[k]` are `D(k)` and `W(k)` in the crystal's rows,
-/// `onsite` the Hartree-Fock one-center operator (`p x p`), `cells` the `N` of the supercell. The
-/// terms of the [`Breakdown`] that belong to the electron-electron energy are zero.
+/// on the crystal `c` of the supercell's mesh (one point per mesh point, one scalar spin
+/// channel), `N` the number of points `pairing` lists: `densities[v]` and `weighted[v]` are `D(k)`
+/// and `W(k)` in the crystal's rows at the point `v` of the visit list, `onsite` the Hartree-Fock
+/// one-center operator (`p x p`). The terms of the [`Breakdown`] that belong to the
+/// electron-electron energy are zero.
+///
+/// The contraction visits the points `pairing` computes, one of each `{k, -k}` and each
+/// self-conjugate point, in [`Pairing::computed`] order, with the weights of [`Pairing::weights`]
+/// (`2/N` for a point that stands for its pair, `1/N` otherwise). A pair's two points contribute
+/// the same to every term, since the operators, derivatives and densities of `-k` are the
+/// conjugates of those of `k` through a signed permutation inside each atom's shell, which leaves
+/// the real part of a trace and the atom that owns a row or a projector unchanged: the grid
+/// density is the same at both points, and the moments of the compensation charge are completed
+/// with the conjugate partner ([`Conjugation::completed`]). A pairing of every point (spin-orbit,
+/// magnetic and hybrid crystals, and a mesh of self-conjugate points) is the whole-mesh sum.
 ///
 /// A spinor crystal (a spin-orbit dataset) takes the spinor `D(k)` and `W(k)` (`2m x 2m`,
 /// spin-major): its provider works in the doubled frame (`I2 x` the scalar operators, the
@@ -48,7 +60,7 @@ pub fn one_body_gradient(
     densities: &[Matrix],
     weighted: &[Matrix],
     onsite: &Matrix,
-    cells: usize,
+    pairing: &Pairing,
 ) -> Result<Breakdown> {
     if c.spins != 1 || c.hubbard.is_some() || c.hybrid.is_some() {
         return Err(Error::Unsupported(
@@ -57,7 +69,9 @@ pub fn one_body_gradient(
                 .into(),
         ));
     }
-    let nk = c.points.len();
+    let cells = pairing.listed();
+    let visited = pairing.computed();
+    let nk = visited.len();
     let (m, p) = (c.m, c.p);
     let side = if c.spinor { 2 * m } else { m };
     if densities.len() != nk
@@ -67,17 +81,21 @@ pub fn one_body_gradient(
             .chain(weighted)
             .any(|d| d.shape() != (side, side))
         || onsite.shape() != (p, p)
-        || cells != nk
+        || cells != c.points.len()
+        || (c.spinor && pairing.is_paired())
     {
         return Err(invalid(
-            "the supercell's force takes one density and energy-weighted density per mesh point \
-             of the crystal (m x m, 2m x 2m for a spinor), and a p x p one-center operator",
+            "the supercell's force takes one density and energy-weighted density per point the \
+             pairing computes, of a crystal that lists the pairing's points (m x m, 2m x 2m for \
+             a spinor, never paired), and a p x p one-center operator",
         ));
     }
     let ctx = &c.context;
-    let setup = Setup::new(c)?;
+    let weights = pairing.weights();
+    let setup = Setup::new(c)?.at_points(&visited)?;
     let cores = setup.cores()?;
     let mut layout = setup.layout(c);
+    layout.weights = weights.clone();
     // The densities carry both spins; the bare operator has no exchange-correlation term, so the
     // matrix terms are the four of a semilocal functional.
     layout.degeneracy = 1.;
@@ -93,7 +111,16 @@ pub fn one_body_gradient(
         .map(|d| StoredMatrix::new(ctx, d.clone(), false))
         .collect::<Result<Vec<_>>>()?;
     let n = c.grid.index.points();
-    let (rho, q) = solver::density(c, &stored)?;
+    let (rho, q) = if c.spinor {
+        solver::density(c, &stored)?
+    } else {
+        let at: Vec<(usize, f64)> = visited.iter().copied().zip(weights).collect();
+        let pairs = pairing
+            .is_paired()
+            .then(|| Conjugation::of(super::description(c)?))
+            .transpose()?;
+        solver::density_over(c, &stored, &at, pairs.as_ref())?
+    };
     let mut fft = Fft3::new(ctx, c.grid.index.shape())?;
     let mut weights = solver::reciprocal(c, &mut fft, &rho.as_slice()[..n])?;
     let volume = n as f64 * c.grid.index.dv();

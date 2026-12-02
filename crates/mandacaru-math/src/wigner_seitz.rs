@@ -167,13 +167,13 @@ pub fn minimum_image_kernel(
     let workers = ctx.width().min(nx);
     let planes = nx.div_ceil(workers);
     ctx.run(|| {
-        std::thread::scope(|scope| {
+        mandacaru_kernels::runtime::region(|scope| {
             for (c, block) in kernel
                 .as_mut_slice()
                 .chunks_mut(planes * ny * nz)
                 .enumerate()
             {
-                let mut task = move || {
+                let task = move || {
                     for (p, plane) in block.chunks_mut(ny * nz).enumerate() {
                         let sx = signed(c * planes + p, nx);
                         for (q, line) in plane.chunks_mut(nz).enumerate() {
@@ -190,11 +190,7 @@ pub fn minimum_image_kernel(
                         }
                     }
                 };
-                if workers == 1 {
-                    task();
-                } else {
-                    mandacaru_kernels::runtime::spawn(scope, task);
-                }
+                scope.spawn(task);
             }
         })
     });

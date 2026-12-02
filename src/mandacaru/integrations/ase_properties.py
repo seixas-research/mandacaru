@@ -320,7 +320,7 @@ class ASEProperties:
         Gamma-anchored mesh ``kpts`` (default: the SCF's), kept to the stars of the field's little group
         when the SCF used symmetry (``hubbard_u`` and r2SCAN included, a spinor crystal too). The
         whole mesh is propagated instead, with the reason in the run log, when the SCF used no
-        symmetry, for another ``kpts`` and for a spinor crystal with ``hubbard_u`` or r2SCAN.
+        symmetry or for another ``kpts``.
         ``kernel="hartree"`` freezes the exchange-correlation potential at the ground state
         (TD-Hartree: RPA with local fields) and ``kernel="independent"`` the whole Hamiltonian
         (independent particles). The view's ``dielectric_function`` is the spectrum, from the current without

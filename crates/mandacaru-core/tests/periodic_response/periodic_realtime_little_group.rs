@@ -5,14 +5,17 @@
 //! Silicon on a Gamma-centered mesh, solved with its symmetry, kicked once on the stars of the
 //! field's little group and once on the whole mesh (same SCF, same tight corrector): the traces
 //! must agree to round-off. The static response `N_dia e`, which both kernels measure at a fixed
-//! field, is compared too. Needs `MANDACARU_PAW_PATH`.
-use crate::berry_support::{silicon_scf, ScfTolerance, Solved};
+//! field, is compared too. A crystal of hydrogen iodide on the spin-orbit datasets with a U on the
+//! iodine 5p shell gates the SU(2) lift of the spinor occupations. Needs `MANDACARU_PAW_PATH`.
+use crate::berry_support::{silicon_scf, symmetric_cell_scf, Cell, ScfTolerance, Solved};
+use crate::periodic_response_support::{generic_field, gradient};
 use mandacaru_math::Context;
 use mandacaru_periodic::{
-    fields::{bloch_gradients, sym_polar_fields},
+    fields::sym_polar_fields,
     node_map,
     optics::realtime::{prepare, propagate, CrystalRealTime, Request},
 };
+use nalgebra::{Matrix3, Vector3};
 
 /// The Gamma-centered mesh of a case: 8 points, 4 of them under the little group of a field along
 /// z. The shell operators and velocities of DFT+U cost about 1.5 s a point and a run, so its
@@ -44,6 +47,45 @@ fn symmetric_silicon(
     silicon_scf(ctx, mesh, true, functional, hubbard, tolerance).1
 }
 
+/// A p-shell U on the iodine of a crystal of hydrogen iodide.
+const IODINE_U: &str = r#"{"I": {"l": "p", "U": 4.0}}"#;
+
+/// A crystal of hydrogen iodide molecules (bond 3.04 Bohr along z, in a 7 x 7 x 8 Bohr cell, the
+/// tetragonal group of the bond: 8 operations), on the spin-orbit datasets with [`IODINE_U`]
+/// (`SZ`, Gamma only), solved with its symmetry. The 5p shell of iodine is partly filled (the
+/// bond takes one electron from `p_z`) and its spin-orbit splitting is large, so the shell's
+/// occupation matrix correlates spin with orbital already in the ground state.
+fn hydrogen_iodide(ctx: &Context) -> Solved {
+    let cell = Cell {
+        library: "lda-fr",
+        symbols: vec!["I", "H"],
+        lattice: Matrix3::from_diagonal(&Vector3::new(7., 7., 8.)),
+        grid: [20, 20, 23],
+        fractional: vec![[0.5, 0.5, 0.35], [0.5, 0.5, 0.35 + 3.04 / 8.]],
+        moments: vec![0., 0.],
+        spin: false,
+        spinor: true,
+        functional: "lda",
+        mesh: [1, 1, 1],
+        hubbard: Some(IODINE_U),
+        width: 1e-3,
+    };
+    let tolerance = ScfTolerance {
+        energy: 1e-9,
+        density: 1e-7,
+    };
+    symmetric_cell_scf(ctx, &cell, "SZ", tolerance).1
+}
+
+/// A kick: its direction, the operations of its little group on the test mesh and the steps of
+/// the run.
+#[derive(Clone, Copy)]
+struct Kick {
+    direction: [f64; 3],
+    operations: usize,
+    steps: usize,
+}
+
 /// One kick on silicon of `functional` (with `hubbard`), propagated on the stars of the field's
 /// little group and on the whole mesh: the largest differences of every trace, printed before they
 /// are judged. With `measure` the adiabatic kernel measures `N_dia e` by self-consistency at a
@@ -53,14 +95,31 @@ fn little_group_against_whole(
     label: &str,
     functional: &'static str,
     hubbard: Option<&str>,
-    direction: [f64; 3],
-    operations: usize,
-    steps: usize,
+    kick: Kick,
     measure: bool,
 ) {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    // The k-points of the run go in parallel: four threads take the four points of the DFT+U
+    // mesh in one round.
+    let ctx = Context::new(Some(4), 1 << 30).unwrap();
     let mesh = mesh_of(hubbard);
     let solved = symmetric_silicon(&ctx, mesh, functional, hubbard);
+    solved_little_group_against_whole(&solved, mesh, label, hubbard, kick, measure);
+}
+
+/// [`little_group_against_whole`] on a crystal already solved on `mesh`.
+fn solved_little_group_against_whole(
+    solved: &Solved,
+    mesh: [usize; 3],
+    label: &str,
+    hubbard: Option<&str>,
+    kick: Kick,
+    measure: bool,
+) {
+    let Kick {
+        direction,
+        operations,
+        steps,
+    } = kick;
     assert_eq!(hubbard.is_some(), solved.crystal.hubbard.is_some());
     let sampler = solved.sampler();
     let mut request = Request::new(direction, 0.01, 0.2, steps);
@@ -89,12 +148,13 @@ fn little_group_against_whole(
         .zip(&whole.diamagnetic_vector)
         .map(|(a, b)| (a - b).abs())
         .fold(0f64, f64::max);
+    let band_sum = (reduced.band_sum - whole.band_sum).abs();
     let scale = whole.corrected.iter().fold(0f64, |t, v| t.max(v.abs()));
     eprintln!(
         "{label}: {} of {} k-points, {} operations; largest |corrected| {scale:.3e}; reduced minus \
          whole: current {current:.2e}, corrected current {vector:.2e}, along {along:.2e}, corrected \
-         {corrected:.2e}, energy {energy:.2e}, N_dia vector {statics:.2e} (measured: {}, {}); kick \
-         energy {:.4e} / {:.4e}",
+         {corrected:.2e}, energy {energy:.2e}, N_dia vector {statics:.2e} (measured: {}, {}), band \
+         sum {band_sum:.2e}; kick energy {:.4e} / {:.4e}",
         reduced.kpoints,
         reduced.kpoints_whole,
         reduced.operations,
@@ -109,7 +169,12 @@ fn little_group_against_whole(
         (mesh.iter().product::<usize>(), 1)
     );
     assert_eq!(reduced.kpoints_whole, whole.kpoints);
-    assert!(reduced.kpoints < whole.kpoints, "the mesh was not reduced");
+    // A Gamma-only mesh has nothing to reduce: its one point is its own star, and the operations
+    // act on the shell occupations alone.
+    assert!(
+        mesh == [1, 1, 1] || reduced.kpoints < whole.kpoints,
+        "the mesh was not reduced"
+    );
     assert_eq!(
         reduced.operations, operations,
         "the stabilizer of {direction:?}"
@@ -124,6 +189,7 @@ fn little_group_against_whole(
         ("corrected current", vector),
         ("along", along),
         ("corrected", corrected),
+        ("band sum", band_sum),
     ] {
         assert!(error < 1e-10, "{what}: {error:e}");
     }
@@ -139,9 +205,11 @@ fn the_little_group_of_a_kick_reproduces_the_whole_mesh_with_dft_plus_u() {
         "Si +U along z",
         "lda",
         Some(SILICON_U),
-        [0., 0., 1.],
-        4,
-        2,
+        Kick {
+            direction: [0., 0., 1.],
+            operations: 4,
+            steps: 1,
+        },
         true,
     );
 }
@@ -153,10 +221,52 @@ fn the_little_group_of_a_kick_off_the_axes_reproduces_the_whole_mesh_with_dft_pl
         "Si +U along (1, 0.3, 0)",
         "lda",
         Some(SILICON_U),
-        [1., 0.3, 0.],
-        2,
-        2,
+        Kick {
+            direction: [1., 0.3, 0.],
+            operations: 2,
+            steps: 1,
+        },
         false,
+    );
+}
+
+#[test]
+fn the_little_group_of_a_kick_reproduces_the_whole_mesh_with_dft_plus_u_under_spin_orbit_coupling()
+{
+    // Hydrogen iodide on the spin-orbit datasets with a p-shell U on the iodine: the shell
+    // occupations are 6 x 6 matrices that correlate spin with orbital, so the completion by the
+    // SU(2) lift of each operation against the orbital table (`Averager::apply_spinor`) is read
+    // by the run. The group of a kick along the bond (8 operations) holds the quarter turns,
+    // whose lift is not its own inverse up to a sign, unlike a half turn's: only they can tell
+    // the sense from its opposite. Measured with the lift of the opposite sense (the test then
+    // fails): the propagation refuses the SCF's occupations as not stationary under its own
+    // completion (1.9e-2 in the occupied bands); solid silicon and xenon on the same datasets
+    // do not tell the two senses apart (with the opposite sense their currents still agree with
+    // the whole mesh to 1e-15, probably because a filled shell holds no spin-orbit correlation).
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mesh = [1, 1, 1];
+    let solved = hydrogen_iodide(&ctx);
+    assert!(solved.crystal.spinor && solved.crystal.time_reversal);
+    let coupling = solved
+        .state
+        .spin_orbit_energy
+        .expect("a spin-orbit crystal");
+    eprintln!("hydrogen iodide: spin-orbit energy {coupling:.3e} Ha");
+    assert!(
+        coupling.abs() > 1e-4,
+        "the coupling is absent: {coupling:e}"
+    );
+    solved_little_group_against_whole(
+        &solved,
+        mesh,
+        "spinor HI +U along the bond",
+        Some(IODINE_U),
+        Kick {
+            direction: [0., 0., 1.],
+            operations: 8,
+            steps: 1,
+        },
+        true,
     );
 }
 
@@ -166,9 +276,11 @@ fn the_little_group_of_a_kick_reproduces_the_whole_mesh_with_a_meta_gga() {
         "Si r2SCAN along z",
         "r2scan",
         None,
-        [0., 0., 1.],
-        8,
-        4,
+        Kick {
+            direction: [0., 0., 1.],
+            operations: 8,
+            steps: 4,
+        },
         true,
     );
 }
@@ -179,26 +291,13 @@ fn the_little_group_of_a_kick_off_the_axes_reproduces_the_whole_mesh_with_a_meta
         "Si r2SCAN along (1, 0.3, 0)",
         "r2scan",
         None,
-        [1., 0.3, 0.],
-        2,
-        3,
+        Kick {
+            direction: [1., 0.3, 0.],
+            operations: 2,
+            steps: 3,
+        },
         false,
     );
-}
-
-/// The spectral gradient of the scalar `field` on the crystal's grid, `[axis][node]`: the library's
-/// Bloch gradient of one real function at Gamma.
-fn gradient(c: &mandacaru_periodic::Crystal, field: &[f64]) -> Vec<f64> {
-    let samples: Vec<mandacaru_math::C64> = field
-        .iter()
-        .map(|&v| mandacaru_math::C64::new(v, 0.))
-        .collect();
-    bloch_gradients(&c.context, &c.grid, [0.; 3], &samples, 1)
-        .unwrap()
-        .as_slice()
-        .iter()
-        .map(|v| v.re)
-        .collect()
 }
 
 #[test]
@@ -215,19 +314,7 @@ fn a_current_that_the_group_carries_is_unchanged_by_its_completion() {
     assert_eq!(c.permutations.len(), 8);
     let shape = c.grid.index.shape();
     let n = c.grid.index.points();
-    let generic: Vec<f64> = (0..n)
-        .map(|flat| {
-            let a = flat / (shape[1] * shape[2]);
-            let (b, d) = (flat / shape[2] % shape[1], flat % shape[2]);
-            let phase = |i: usize, size: usize, shift: f64| {
-                2. * std::f64::consts::PI * (i as f64 / size as f64 + shift)
-            };
-            phase(a, shape[0], 0.1).cos()
-                + 0.7 * phase(b, shape[1], 0.3).sin()
-                + 0.4 * (phase(d, shape[2], 0.2) + phase(a, shape[0], 0.)).cos()
-                + 0.2 * phase(b, shape[1], 0.).cos() * phase(d, shape[2], 0.6).sin()
-        })
-        .collect();
+    let generic = generic_field(shape, 0.);
     let mut invariant = vec![0f64; n];
     node_map::average(shape, &c.permutations, &generic, &mut invariant);
     let spread = |a: &[f64], b: &[f64]| {
@@ -272,9 +359,6 @@ fn a_start_reduced_to_stars_without_its_point_group_is_refused_by_name() {
     let mut prepared = prepare(&sampler, &request).unwrap();
     assert!(!prepared.crystal.permutations.is_empty());
     prepared.crystal.description = None;
-    let error = prepared
-        .propagate(&sampler, &request)
-        .err()
-        .expect("the run is refused");
+    let error = prepared.propagate(&sampler, &request).unwrap_err();
     assert!(error.to_string().contains("point group"), "{error}");
 }

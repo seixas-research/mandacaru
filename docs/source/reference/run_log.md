@@ -431,8 +431,8 @@ after `[ELECTRONS]`. A molecule:
   operation and keep a smaller group that does close; that is read as the smaller group, with
   no warning. A run that symmetrizes with an unresolved molecule is refused by name (the
   operations "are not a group"). `orbital_symmetry_group` reads `unresolved` in the same way
-  at its own tolerance, but `active_space={"symmetry": True}` keeps representing the orbitals
-  with the operations as found and does not raise.
+  at its own tolerance, and `active_space={"symmetry": True}` then reads the molecule as having
+  no point group (the identity alone: every orbital is its own multiplet) and does not raise.
 * A linear molecule is `C*v` or, with an inversion center, `D*h`, and its order reads
   `continuous axial (C*v)`; an atom is `K_h (spherical atom)` with `continuous SO(3) x C_i`.
   The continuous group has no finite list, so the operations the program applies
@@ -1190,6 +1190,9 @@ exists write a second block that holds only the gradient stage.
         -----------------------------------------------------------
         sum of timed stages                                  0.0596
     untimed_s: 0.4153
+    native stages (exclusive wall-clock seconds):
+        Cholesky pivots                                      0.0025
+        Fock build                                           0.0003
     wall_time_s: 0.4749
     solver_wall_time_s: 0.0000
     integration_backend: Rust
@@ -1197,6 +1200,8 @@ exists write a second block that holds only the gradient stage.
     cpu_count: 8
     mpi: not used (single process, shared-memory scoped threads)
     peak_memory_MiB: 194.7
+    context_peak_MiB: 6.9
+    workers_peak: 2
 ========================================================================
 ```
 
@@ -1209,7 +1214,46 @@ clock, next to `wall_time_s`. `parallelization` is the calculation's processor l
 (`kpts`, `bands` and `threads` levels and the workers they make; [Parallel
 layout](#dft-parallel-layout)) and the one place the log writes it, once per block;
 `cpu_count` is what the machine offers. `peak_memory_MiB` is the process's peak resident
-size. A classical run has no `solver_wall_time_s`.
+size. `context_peak_MiB` is the most memory the calculation's context had reserved at once
+(the budget `resources={"memory_limit_bytes": ...}` bounds), and `workers_peak` the most
+worker threads that ran at once (the driving thread is not one: a one-thread run says 0);
+both are high-water marks over the context's whole life, not of the call (the stage tables
+are per call), so a second block of the same calculator can only show the same or larger
+values. A classical
+run has no `solver_wall_time_s`.
+
+The `native stages` table breaks the native engine's time down; it does not add to the sum
+of the stages above, which hold it (a phase that runs while the calculator keeps no clock,
+as the Hamiltonian is built, falls in `untimed_s`, and so does every phase no row names).
+Each row is exclusive wall time (a stage opened inside another is subtracted from it, so no
+second is counted twice), timed on the thread that drives the calculation: work on the lanes
+of a parallel region is part of the stage that opened it. The rows are the ones the
+calculation reached since the call began, in the order they first finished; a row is
+absent when its phase did not run:
+
+- `Cholesky pivots`: the factorization of the two-electron integrals from the grid
+  (diagonal, pivot solves, row update, packing).
+- `Fock build`: a Hartree-Fock Fock matrix, a Kohn-Sham one (its Hartree, local and exchange
+  terms), or a crystal's Hamiltonian build at each step of a real-time propagation. A
+  crystal's SCF Hamiltonian is not in it.
+- `exchange-correlation`: the semilocal functional's fields on the grid, a molecule's
+  (inside the Fock build) or a crystal's SCF.
+- `PAW sphere pieces`: the radial pieces of the PAW spheres (the one-center terms), whichever
+  call asks for them.
+- `per-k matrices`: a crystal's overlap, projection and Loewdin matrices at every k-point.
+- `k-point eigensolves`: the per-(spin, k-point) diagonalizations of a crystal's SCF
+  iterations, the irrep blocks included.
+- `dense gradients`: the derivative of a crystal's dense electrostatic couplings, in its forces.
+- `real-time propagator`: the matrix exponentials of a propagation.
+- `screened interaction q loop`: the loop over the mesh vectors of a screened interaction
+  (the full RPA, and the Wannier downfold's constrained RPA).
+- `pool commutators`: the commutators of the Hamiltonian with the operator pool, formed for a
+  measured pool gradient (a shot-based or device run, from its second step; the first step's
+  gradients are exact from Pauli terms, in the same row).
+
+A request that is not an ASE calculation (a real-time propagation, a dielectric function, a
+downfold) writes no block; its native stages stay in the context
+(`calc.context.stage_seconds()`, cumulative since the context was made).
 On a processor, `qpu_*` lines account for the jobs that ran there. The block is
 timing data: the stdout and the file carry the same report up to it.
 
@@ -1430,8 +1474,8 @@ standard output. It is appended where the log ends, one block per request, and c
 - A crystal's block adds `kernel`, `mesh`, `kpoints` (the points propagated), the electrons and
   the diamagnetic sum, and `symmetry`: what the run used of the space group, `operations: <n>,
   k-points propagated: <k> of <m>` when it kept one point per star of the field's little group,
-  or `whole mesh (<reason>)` with the reason it did not (the SCF used no symmetry, `kpts` is not
-  the SCF's mesh, a spinor crystal with DFT+U or a meta-GGA, the `moved` formulation with DFT+U).
+  or `whole mesh (<reason>)` with the reason it did not (the SCF used no symmetry, or `kpts` is
+  not the SCF's mesh).
   With `direction="all"` the line gives one text, or one per axis (`x: ...; y: ...; z: ...`)
   when the axes' little groups differ.
 - The block does not repeat the ground-state energy or the orbital energies, which
@@ -1524,7 +1568,7 @@ owner.
 | Force vectors and their convention | `[FORCES]` |
 | An excited-state request: approximation, spin, kernel, roots, solver work, energies, strengths in both gauges, dominant transitions (with their spin on an open shell), `<S^2>` of the roots and of the reference on an open shell, the one-center Hartree diagnostic and, for `lda` and `pbe`, its exchange-correlation part | `[EXCITED STATES]` |
 | A real-time request: propagator, time step, steps, corrector tolerance requested and applied, Fock builds, kick, reference, basis width and `dt W` with its bound, aliased weight, kick energy, energy drift, worst norm error | `[REAL TIME]` |
-| Stage timings, wall times, peak memory | `[PERFORMANCE]` |
+| Stage timings, the native engine's phase timings, wall times, process peak memory, the context's reservation peak and its peak workers | `[PERFORMANCE]` |
 | Trajectory, relaxed geometry, verdict | `[GEOMETRY OPTIMIZATION SUMMARY]`, `[RELAXATION COMPLETE]` |
 
 `reference_energy_*` is written only in `[OPTIMIZATION SETUP]`, and the orbital count
@@ -1543,7 +1587,8 @@ not look for them in a log, and do not parse for them:
 - A crystal's `[BASIS]` states only the precision: the resolved recipe, the datasets
   and the orbitals are written for a molecule.
 - The `time` column of `[SCF ITERATIONS]`: the native SCF records no clock. Likewise
-  `[PERFORMANCE]` times the native solve as one stage (`parameter optimization`), and
+  `[PERFORMANCE]` times the native solve as one stage (`parameter optimization`; its
+  `native stages` table breaks the engine's phases down, not each SCF iteration), and
   the log is written when the run ends, not while the SCF iterates.
 - `[MEASUREMENT]` and the quantum-echo and nested-OTOC helper blocks. The helper
   functions `append_block`, `append_quantum_echoes` and `append_nested_otoc` are still

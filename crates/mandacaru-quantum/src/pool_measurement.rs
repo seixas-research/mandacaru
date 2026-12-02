@@ -139,6 +139,8 @@ impl QuantumProblem {
     ) -> Result<bool> {
         let mut batch: Vec<Operator> = Vec::new();
         let mut held = 0;
+        // Forming the commutators of a batch is one stage; the visit (the caller's work) is not.
+        let mut forming = Some(self.context.stage("pool commutators"));
         for generator in &self.pool {
             let operator = self
                 .hamiltonian
@@ -146,13 +148,16 @@ impl QuantumProblem {
             held += operator.terms.len().max(1) * TERM_BYTES;
             batch.push(operator);
             if held >= bound {
+                drop(forming.take());
                 if visit(&batch)?.is_break() {
                     return Ok(true);
                 }
                 batch.clear();
                 held = 0;
+                forming = Some(self.context.stage("pool commutators"));
             }
         }
+        drop(forming.take());
         if !batch.is_empty() && visit(&batch)?.is_break() {
             return Ok(true);
         }

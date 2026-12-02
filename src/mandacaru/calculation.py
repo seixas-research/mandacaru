@@ -219,7 +219,7 @@ class Mandacaru(ASEProperties, Calculator):
         self._geometry = self._attached_atoms = self._force_grid = None
         self.integrals = self.native_reference = self.problem = self._solver_instance = None
         self.result = self.checkpoint = self._resume_lineage = self._basis_report = None
-        self.results, self._stages, self._exit_hook_armed = {}, {}, False
+        self.results, self._stages, self._native_marks, self._exit_hook_armed = {}, {}, [], False
         load_crystal = opts["load_crystal"]
         self._load_crystal, self._save_crystal = load_crystal, opts["save_crystal"]
         self._kpts_spec, self._crystal_orbitals = _native.Session.kpts(opts["kpts"]), _native.Session.crystal_orbitals(opts["crystal_orbitals"])
@@ -808,7 +808,7 @@ class Mandacaru(ASEProperties, Calculator):
         with self.resources.lock:
             if self.resources.closed:
                 raise RuntimeError("calculator is closed")
-            started, self._stages = time.perf_counter(), {}
+            started, self._stages, self._native_marks = time.perf_counter(), {}, self.context.stage_seconds()
             source = atoms if atoms is not None else (self._attached_atoms if self._attached_atoms is not None else self._geometry)
             geometry = geometry_value(source)
             if isinstance(source, Atoms):
