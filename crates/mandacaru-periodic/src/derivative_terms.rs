@@ -6,6 +6,7 @@
 //! [`Breakdown`]s keep their slots and their declared sum order (`terms()`, like
 //! `System::MATRIX_ORDER`), so the totals are what they were bit for bit.
 use crate::gradient::{self, Breakdown, Derivatives, Frozen};
+use crate::ranks::Ranks;
 use crate::stress_terms::{self, Strain, Tensor};
 use mandacaru_math::{Error, Result};
 use mandacaru_models::term::{
@@ -144,10 +145,14 @@ fn flat(v: Vec<[f64; 3]>) -> Vec<f64> {
 }
 
 /// The term-by-term force of a consistent frozen state, before the point-group average.
-pub(crate) fn forces<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Breakdown> {
+pub(crate) fn forces<D: Derivatives>(
+    d: &D,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<D::Fields>,
+) -> Result<Breakdown> {
     let atoms = d.layout().atoms;
     // The shared passes, computed once.
-    let matrix = gradient::pulay::contract(d, frozen)?;
+    let matrix = gradient::pulay::contract_on(d, ranks, frozen)?;
     let explicit = {
         let _stage = d.context().map(|c| c.stage("force explicit terms"));
         gradient::hellmann_feynman::explicit(d, frozen)?
@@ -249,6 +254,7 @@ pub(crate) fn forces<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Resul
 /// directions (the exact exchange of a hybrid enters after, [`stress_terms::stress_hybrid`]).
 pub(crate) fn stress<S: Strain>(
     s: &S,
+    ranks: Ranks<'_>,
     frozen: &Frozen<S::Fields>,
 ) -> Result<stress_terms::Breakdown> {
     let directions = s.directions();
@@ -256,7 +262,7 @@ pub(crate) fn stress<S: Strain>(
         return Err(Error::Invalid("crystal stress: no strain direction".into()));
     }
     // The shared implicit pass, computed once.
-    let matrix = stress_terms::pulay::contract(s, frozen)?;
+    let matrix = stress_terms::pulay::contract_on(s, ranks, frozen)?;
     let claims = Claims {
         strain: vec![
             ("overlap", matrix.overlap),

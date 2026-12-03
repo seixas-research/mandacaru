@@ -9,6 +9,7 @@ description = "Snapshots and the top of the engine; the integration tests of eve
 
 [dependencies]
 mandacaru-math.workspace = true
+mandacaru-transport.workspace = true
 mandacaru-algebra.workspace = true
 mandacaru-parquet.workspace = true
 mandacaru-models.workspace = true

@@ -18,7 +18,8 @@
 //! (`0..=1`); the solver's own occupations carry the degeneracy.
 use super::{Bands, Matrix, Request};
 use crate::{
-    invalid, screened_exchange::ExxDivTreatment, solver, solver::Options, spectrum, Crystal,
+    invalid, ranks::Ranks, screened_exchange::ExxDivTreatment, solver, solver::Options, spectrum,
+    Crystal,
 };
 use mandacaru_math::{fft::Fft3, storage::StoredMatrix, Buffer, Error, Result, C64};
 use mandacaru_models::term::EnergySlot;
@@ -232,8 +233,20 @@ pub struct OutputFields {
 
 /// The potentials of the density of `densities` with the channel moments `q`.
 pub fn output_fields(c: &Crystal, densities: &[StoredMatrix], q: &[C64]) -> Result<OutputFields> {
+    output_fields_on(c, Ranks::whole(), densities, q)
+}
+
+/// [`output_fields`] of a crystal split across `ranks`: `densities` holds the density matrices of
+/// the points this rank owns, and the density on the grid is the sum over all of them, in the
+/// order of the points ([`solver::density_on`]).
+pub(crate) fn output_fields_on(
+    c: &Crystal,
+    ranks: Ranks<'_>,
+    densities: &[StoredMatrix],
+    q: &[C64],
+) -> Result<OutputFields> {
     let n = c.grid.index.points();
-    let (rho, _) = solver::density(c, densities)?;
+    let (rho, _) = solver::density_on(c, ranks, densities)?;
     let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the SCF does,
     // in the local potential and in the xc terms alike.
@@ -336,6 +349,21 @@ pub fn rediagonalize_per_k(
     exchange: &[Matrix],
     hubbard: &[Vec<Matrix>],
 ) -> Result<Vec<Vec<Bands>>> {
+    rediagonalize_per_k_on(c, Ranks::whole(), fields, options, exchange, hubbard)
+}
+
+/// [`rediagonalize_per_k`] of a crystal split across `ranks`: every rank diagonalizes the points
+/// it owns, the eigenvalues of all of them are gathered for the Fermi level, and the bands of the
+/// points of other ranks are empty ([`Bands::elsewhere`]).
+pub(crate) fn rediagonalize_per_k_on(
+    c: &Crystal,
+    ranks: Ranks<'_>,
+    fields: &OutputFields,
+    options: &Options,
+    exchange: &[Matrix],
+    hubbard: &[Vec<Matrix>],
+) -> Result<Vec<Vec<Bands>>> {
+    ranks.agree(&c.share)?;
     let n = c.grid.index.points();
     let hybrid = c.screened_exchange()?.is_some();
     if exchange.len() != if hybrid { c.spins * c.points.len() } else { 0 } {
@@ -352,7 +380,16 @@ pub fn rediagonalize_per_k(
     // One task per spin channel and k-point (`s * nk + k`) on the k-point lanes, each the serial
     // diagonalization; the bands come back in that order, whatever the layout.
     let nk = c.points.len();
-    let tasks = c.spins * nk;
+    if !ranks.is_whole() && (c.spinor || hybrid || active_hubbard) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "only a scalar semilocal crystal re-diagonalizes on a group of ranks".into(),
+        ));
+    }
+    // The tasks this rank owns, in the order of the whole crystal's.
+    let owned_tasks: Vec<usize> = (0..c.spins)
+        .flat_map(|s| c.share.points.clone().map(move |k| s * nk + k))
+        .collect();
+    let tasks = owned_tasks.len();
     let per_lane = mandacaru_math::product(&[c.m, c.m, 16, 4])?;
     let lane_count = c.context.fit_lanes(
         mandacaru_math::Level::Kpts,
@@ -362,7 +399,8 @@ pub fn rediagonalize_per_k(
     let mut lanes = vec![(); lane_count];
     let solved =
         c.context
-            .map_tasks(mandacaru_math::Level::Kpts, &mut lanes, tasks, |_, idx| {
+            .map_tasks(mandacaru_math::Level::Kpts, &mut lanes, tasks, |_, task| {
+                let idx = owned_tasks[task];
                 let (s, k) = (idx / nk, idx % nk);
                 // A spinor diagonalization takes every Pauli field channel at once, as `solve` does.
                 let local = if c.spinor {
@@ -389,7 +427,28 @@ pub fn rediagonalize_per_k(
                 )?;
                 Ok((eps, coefficient))
             })?;
-    let (eigenvalues, coefficients): (Vec<_>, Vec<_>) = solved.into_iter().unzip();
+    // The eigenvalues of every task for the Fermi level: this rank's own, and the other ranks'
+    // gathered in the order of the whole crystal's.
+    let mut eigenvalues: Vec<Vec<f64>> = vec![Vec::new(); c.spins * nk];
+    for (&idx, (eps, _)) in owned_tasks.iter().zip(&solved) {
+        eigenvalues[idx] = eps.clone();
+    }
+    if !ranks.is_whole() {
+        let bands = c.bands();
+        let mut own = Vec::with_capacity(owned_tasks.len() * bands);
+        for &idx in &owned_tasks {
+            if eigenvalues[idx].len() != bands {
+                return Err(invalid("a k-point returned the wrong number of bands"));
+            }
+            own.extend_from_slice(&eigenvalues[idx]);
+        }
+        let all = ranks.gather_tasks(&c.share, c.spins, bands, &own)?;
+        for (idx, eps) in eigenvalues.iter_mut().enumerate() {
+            if !c.share.owns(idx % nk) {
+                *eps = all[idx * bands..(idx + 1) * bands].to_vec();
+            }
+        }
+    }
     let weights: Vec<f64> = (0..c.spins)
         .flat_map(|_| c.points.iter().map(|p| p.weight))
         .collect();
@@ -401,11 +460,14 @@ pub fn rediagonalize_per_k(
         options.width,
         c.degeneracy(),
     )?;
-    let mut flat = eigenvalues.into_iter().zip(coefficients);
+    let mut flat = solved.into_iter();
     (0..c.spins)
         .map(|_| {
             (0..c.points.len())
-                .map(|_| {
+                .map(|k| {
+                    if !c.share.owns(k) {
+                        return Ok(Bands::elsewhere(c.m));
+                    }
                     let (eps, coefficients): (Vec<f64>, Matrix) = flat
                         .next()
                         .ok_or_else(|| invalid("missing eigensystem entry for (s, k)"))?;
@@ -430,10 +492,19 @@ pub fn densities(c: &Crystal, bands: &[Vec<Bands>]) -> Result<Vec<StoredMatrix>>
         return Err(invalid("one set of bands per spin and k-point"));
     }
     let degeneracy = C64::new(c.degeneracy(), 0.);
+    let nk = c.points.len();
     bands
         .iter()
         .flatten()
-        .map(|b| StoredMatrix::new(&c.context, b.density() * degeneracy, false))
+        .enumerate()
+        .map(|(i, b)| {
+            // The points of other ranks have no band and no density matrix.
+            if c.share.owns(i % nk) {
+                StoredMatrix::new(&c.context, b.density() * degeneracy, false)
+            } else {
+                StoredMatrix::new(&c.context, Matrix::zeros(0, 0), false)
+            }
+        })
         .collect()
 }
 

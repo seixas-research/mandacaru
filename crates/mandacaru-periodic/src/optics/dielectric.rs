@@ -43,6 +43,16 @@
 //! itself and answered by the whole mesh ([`super::zone::declining`]); any other failure of the
 //! reduction raises.
 //!
+//! **The matrices of the two passes.** A run that chooses its band window visits the points of its
+//! zone twice, once for the window ([`default_window`]) and once for the transitions. The matrices
+//! of a point are the expensive part of both, so [`dielectric_in_default_window`] has the first
+//! pass keep the chunks of points it visits and the second read them
+//! ([`crate::bloch_mesh::Kept`]): each point's matrices are formed once, as far as a quarter of
+//! the free memory holds them, and the rest is formed again by the second pass. A chunk is kept
+//! whole and under the list of its points, the setup cuts its sphere sums by the number of points
+//! a call takes, so what is read is what would have been formed: the result is the bits of
+//! `default_window` followed by [`dielectric`], whatever the budget kept.
+//!
 //! Every transition is computed alone and every frequency on its own lane, each a serial
 //! computation, so the result depends neither on the thread count nor on the k-point lanes.
 //!
@@ -63,7 +73,7 @@
 use super::{
     super::{
         berry::{Bands, Metal},
-        bloch_mesh::{check_isolated, degenerate_sets, MeshIndex, Sampler},
+        bloch_mesh::{check_isolated, degenerate_sets, Kept, MeshIndex, Sampler},
         hubbard::OpticalKernel,
         invalid,
         response::setup::Setup,
@@ -332,7 +342,64 @@ pub fn dielectric(
     mesh: &MeshIndex,
     request: &Request,
 ) -> Result<Dielectric> {
-    tensor_of(sampler, mesh, request, true)
+    tensor_of(sampler, mesh, request, true, &mut Kept::none())
+}
+
+/// [`dielectric`] of a request whose band window is the default one when it names none
+/// ([`default_window`] at the highest of its frequencies, `scissor` included, and
+/// [`STATIC_TOLERANCE`]). The window pass and the transitions pass visit the same points of the
+/// zone, so the first keeps the matrices of what it visits and the second reads them (each
+/// point's matrices are formed once), as far as the memory budget holds them: a chunk of points
+/// that is not kept is formed again, the same bits, and a pass the kept matrices left without
+/// memory runs again without them. The result is `default_window` followed by [`dielectric`], to
+/// the bit, whatever is kept.
+pub fn dielectric_in_default_window(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    request: &Request,
+) -> Result<Dielectric> {
+    if request.window.is_some() {
+        return dielectric(sampler, mesh, request);
+    }
+    let ctx = &sampler.crystal.context;
+    let highest = request
+        .frequencies
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let zone = Zone::of(sampler, mesh, request.kernel, request.reduce)?;
+    // The Bethe-Salpeter kernel reads its own frames, not these matrices.
+    let mut kept = if request.kernel == Kernel::Bse {
+        Kept::none()
+    } else {
+        Kept::within(ctx)
+    };
+    let window = sharing(&mut kept, |kept| {
+        default_window(
+            sampler,
+            &zone,
+            highest,
+            request.scissor,
+            STATIC_TOLERANCE,
+            kept,
+        )
+    })?;
+    let mut request = request.clone();
+    request.window = Some(window);
+    tensor_of(sampler, mesh, &request, true, &mut kept)
+}
+
+/// Runs `pass` with `kept`; a pass the budget refused while `kept` could hold memory (the matrices
+/// of a chunk it reserved, or the chunks it holds) gives it back and runs again without keeping
+/// anything, so keeping matrices never refuses a run that would have fit without it.
+fn sharing<T>(kept: &mut Kept, mut pass: impl FnMut(&mut Kept) -> Result<T>) -> Result<T> {
+    match pass(kept) {
+        Err(Error::Budget { .. } | Error::LayoutBudget(_)) if kept.keeping() => {
+            kept.release();
+            pass(kept)
+        }
+        other => other,
+    }
 }
 
 /// [`dielectric`] with the pair densities of the self-consistent field: the smooth part and the
@@ -354,14 +421,17 @@ pub fn dielectric_without_remainders(
                 .into(),
         ));
     }
-    tensor_of(sampler, mesh, request, false)
+    tensor_of(sampler, mesh, request, false, &mut Kept::none())
 }
 
+/// `kept` holds the matrices of a window pass over the zone, which the pass over the transitions
+/// reads ([`dielectric_in_default_window`]).
 fn tensor_of(
     sampler: &Sampler<'_>,
     mesh: &MeshIndex,
     request: &Request,
     on_site_remainder: bool,
+    kept: &mut Kept,
 ) -> Result<Dielectric> {
     if request.kernel == Kernel::Bse {
         return super::bse::dielectric(sampler, mesh, request);
@@ -372,14 +442,26 @@ fn tensor_of(
         ));
     }
     let mut zone = Zone::of(sampler, mesh, request.kernel, request.reduce)?;
-    let pairs = match columns_with(sampler, mesh, &zone, request, None, on_site_remainder) {
+    let pairs = match sharing(kept, |kept| {
+        columns_with(sampler, mesh, &zone, request, None, on_site_remainder, kept)
+    }) {
         // A window that cuts a degenerate set at a representative (which states of the set it
         // holds depends on the gauge of each diagonalization), or local-field vectors a cutoff
         // left open under the operations: the stars cannot complete the sum, and the whole mesh
         // answers, as it did before the reduction existed. Any other error is not the request's.
+        // The matrices kept for the stars are not the whole mesh's.
         Err(error) if declining(&error).is_some() => {
+            kept.release();
             zone = Zone::whole(mesh, declining(&error));
-            columns_with(sampler, mesh, &zone, request, None, on_site_remainder)?
+            columns_with(
+                sampler,
+                mesh,
+                &zone,
+                request,
+                None,
+                on_site_remainder,
+                &mut Kept::none(),
+            )?
         }
         other => other?,
     };
@@ -465,12 +547,17 @@ pub const STATIC_TOLERANCE: f64 = 1e-5;
 /// the gauge of its diagonalization, so each pair of whole sets (valence set, conduction set)
 /// deposits its total, which does not, evenly on its pairs of bands, and the stars' weights make
 /// the sum the whole mesh's.
+///
+/// `kept` is handed the matrices of the points the pass visits, for the pass over the same zone
+/// that follows ([`dielectric_in_default_window`]); [`Kept::none`] keeps nothing, and the window
+/// is the same either way.
 pub fn default_window(
     sampler: &Sampler<'_>,
     zone: &Zone,
     highest: f64,
     scissor: f64,
     tolerance: f64,
+    kept: &mut Kept,
 ) -> Result<(usize, usize)> {
     if !(highest.is_finite() && scissor.is_finite()) {
         return Err(invalid("the energy range and the scissor must be finite"));
@@ -509,7 +596,7 @@ pub fn default_window(
         .collect();
     let mut point = vec![0usize; sampler.channels()];
     let window_stage = ctx.stage("dielectric window");
-    sampler.visit_listed(&zone.points, &all, |s, frame| {
+    sampler.visit_listed_keeping(&zone.points, &all, kept, |s, frame| {
         let hi = manifold.ranges[s].1;
         let levels = frame.energies.as_slice();
         let (top, bottom) = (levels[hi - 1], levels[hi]);
@@ -636,7 +723,7 @@ pub fn pairs_in(
     zone: &Zone,
     request: &Request,
 ) -> Result<Pairs> {
-    columns_with(sampler, mesh, zone, request, None, true)
+    columns_with(sampler, mesh, zone, request, None, true, &mut Kept::none())
 }
 
 /// [`pairs`] from the states the mesh is sampled into, or from `held` (`held[s][k]`, every band
@@ -648,12 +735,21 @@ pub(super) fn columns(
     request: &Request,
     held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
 ) -> Result<Pairs> {
-    columns_with(sampler, mesh, &Zone::whole(mesh, None), request, held, true)
+    columns_with(
+        sampler,
+        mesh,
+        &Zone::whole(mesh, None),
+        request,
+        held,
+        true,
+        &mut Kept::none(),
+    )
 }
 
 /// [`columns`] over `zone` (the whole mesh, or one point per star: [`Zone`]), the on-site
 /// remainders of the pair densities left out when `on_site_remainder` is false
-/// ([`dielectric_without_remainders`]).
+/// ([`dielectric_without_remainders`]). The matrices of the points that `kept` holds are read,
+/// not formed again.
 fn columns_with(
     sampler: &Sampler<'_>,
     mesh: &MeshIndex,
@@ -661,6 +757,7 @@ fn columns_with(
     request: &Request,
     held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
     on_site_remainder: bool,
+    kept: &mut Kept,
 ) -> Result<Pairs> {
     check_crystal(sampler)?;
     check_inversion_closed(mesh)?;
@@ -737,7 +834,17 @@ fn columns_with(
     let rows = 3 + body.len() + mu;
     let per_point: usize = window.iter().map(|(v, c)| v * c).sum();
     let total = product(&[per_point, zone.points.len()])?;
-    let stored = ctx.reserve(product(&[total, 2, rows, 16])?).map_err(|_| {
+    // A refusal while matrices are kept for this pass gives them back and asks again: the kept
+    // matrices only save work, they never take a run's memory from it.
+    let columns_bytes = product(&[total, 2, rows, 16])?;
+    let stored = match ctx.reserve(columns_bytes) {
+        Err(_) if kept.holds() => {
+            kept.release();
+            ctx.reserve(columns_bytes)
+        }
+        reserved => reserved,
+    }
+    .map_err(|_| {
         let valence = manifold.ranges.iter().map(|r| r.1).min().unwrap_or(1);
         let conduction = manifold
             .ranges
@@ -952,7 +1059,9 @@ fn columns_with(
     };
     let transitions_stage = ctx.stage("dielectric transitions");
     match held {
-        None => sampler.visit_listed(&zone.points, &selections, |s, frame| add(s, &frame, 0))?,
+        None => sampler.visit_listed_kept(&zone.points, &selections, kept, |s, frame| {
+            add(s, &frame, 0)
+        })?,
         Some(frames) => {
             if zone.points.len() != mesh.points()
                 || frames.len() != sampler.channels()

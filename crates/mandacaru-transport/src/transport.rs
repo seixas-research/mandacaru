@@ -18,7 +18,8 @@ use std::ops::Range;
 /// | `broadcast` of `n` numbers | root `8 n (p - 1)`, others 0 | root 0, others `8 n` |
 /// | `all_gather` of `n_r` numbers on rank `r` | `8 n_r (p - 1)` | `8 (sum of n_s) - 8 n_r` |
 /// | `send` or `receive` of `n` numbers | `8 n` on the sender | `8 n` on the receiver |
-/// | `sum_units` | its `all_gather` of the rank's units | its `all_gather` |
+/// | `sum_units`, `gather_units` | its `all_gather` of the rank's units | its `all_gather` |
+/// | `fold_in_rank_order` of `n` numbers | `8 n` to the next rank, plus on the last rank `8 n (p - 1)` | `8 n` from the previous rank (ranks above 0), plus `8 n` from the last rank (all but the last) |
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
     pub bytes_sent: u64,
@@ -60,12 +61,24 @@ pub trait Transport {
     /// Collective: every rank's `local` (the lengths may differ, an empty one is allowed) to all
     /// ranks; element `r` of the result is rank `r`'s.
     fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>>;
+    /// Hands `data` to rank `to` on `channel`; it does not wait for the receiver. A rank cannot
+    /// send to itself. A backend implements this and [`Transport::receive_on`]; a caller uses
+    /// [`Transport::send`], whose tags can never reach the channel of an ordered operation.
+    fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()>;
+    /// Waits for the next message of rank `from`, which must come on `channel`: messages between
+    /// two ranks arrive in the order they were sent.
+    fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>>;
+
     /// Hands `data` to rank `to` under `tag`; it does not wait for the receiver. A rank cannot
     /// send to itself.
-    fn send(&self, to: usize, tag: u32, data: &[f64]) -> Result<()>;
+    fn send(&self, to: usize, tag: u32, data: &[f64]) -> Result<()> {
+        self.send_on(to, Channel::Tag(tag), data)
+    }
     /// Waits for the next message of rank `from`, which must carry `tag`: messages between two
     /// ranks arrive in the order they were sent.
-    fn receive(&self, from: usize, tag: u32) -> Result<Vec<f64>>;
+    fn receive(&self, from: usize, tag: u32) -> Result<Vec<f64>> {
+        self.receive_on(from, Channel::Tag(tag))
+    }
 
     /// The units of `units` this rank computes ([`unit_range`] for this rank and group).
     fn unit_range(&self, units: usize) -> Range<usize> {
@@ -80,24 +93,7 @@ pub trait Transport {
     /// [`tree_sum`] in the fixed tree over the unit indices. The communication is that of an
     /// `all_gather` of the rank's own units.
     fn sum_units(&self, units: usize, len: usize, local: &[f64]) -> Result<Vec<f64>> {
-        if units == 0 {
-            return Err(Error::Invalid(
-                "a reduction needs at least one partial-sum unit".into(),
-            ));
-        }
-        let own = self.unit_range(units);
-        if own.len().checked_mul(len) != Some(local.len()) {
-            return Err(Error::Invalid(format!(
-                "rank {} of {} computes units {}..{} of {units}, {} numbers of {len} each; \
-                 it passed {} numbers",
-                self.rank(),
-                self.size(),
-                own.start,
-                own.end,
-                own.len(),
-                local.len()
-            )));
-        }
+        check_units(self, units, len, local)?;
         // The gathered units, their concatenation and the tree's scratch (one vector per level)
         // are reserved from this rank's budget before they are allocated.
         let levels = (usize::BITS - units.leading_zeros()) as usize;
@@ -107,18 +103,137 @@ pub trait Transport {
             .and_then(|n| n.checked_mul(len))
             .ok_or(Error::Overflow)?;
         let _held = self.context().reserve(payload_bytes(numbers) as usize)?;
-        let gathered = self.all_gather(local)?;
-        let mut all = Vec::with_capacity(units * len);
-        for (rank, part) in gathered.iter().enumerate() {
-            let expected = unit_range(units, rank, self.size()).len() * len;
-            if part.len() != expected {
-                return Err(Error::Invalid(format!(
-                    "rank {rank} sent {} numbers for its units of the reduction; {expected} expected",
-                    part.len()
-                )));
-            }
-            all.extend_from_slice(part);
-        }
+        let all = gathered_units(self, units, len, local)?;
         tree_sum(units, len, &all)
     }
+
+    /// Collective: every rank's units of a problem of `units` units of `len` numbers, all of them,
+    /// on every rank, in the order of the unit indices (the raw gather [`Transport::sum_units`]
+    /// starts with, without its combination).
+    ///
+    /// A caller whose own sum is a fold in a fixed order that the fixed tree would regroup (so
+    /// the bits of the serial route would change) folds the returned units itself, in index order:
+    /// the bits are those of the serial fold at any rank count, because each unit is formed by the
+    /// rank that owns it alone. `local` holds this rank's units, `self.unit_range(units)`, one
+    /// after the other.
+    fn gather_units(&self, units: usize, len: usize, local: &[f64]) -> Result<Vec<f64>> {
+        check_units(self, units, len, local)?;
+        let numbers = units
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(len))
+            .ok_or(Error::Overflow)?;
+        let _held = self.context().reserve(payload_bytes(numbers) as usize)?;
+        gathered_units(self, units, len, local)
+    }
+
+    /// Collective: `work` runs on one accumulator, rank after rank in rank order, and every rank
+    /// ends with the final accumulator.
+    ///
+    /// Rank 0 runs `work` on `state` as it is, rank `r` receives the accumulator rank `r - 1`
+    /// ended with, runs `work` on it and hands it on, and the last rank broadcasts the result.
+    /// What a rank's `work` adds is therefore added after everything the lower ranks added, in
+    /// the order of one serial loop over the units `0..units` split into the ranks' contiguous
+    /// blocks ([`Transport::unit_range`]): the floating-point operations are the serial loop's,
+    /// so the bits do not depend on the rank count. The ranks do their expensive, independent
+    /// work before they enter; only the (cheap) accumulation waits for its turn. The
+    /// accumulators of the ranks above 0 hold what they are given: their `state` on entry is
+    /// overwritten. One rank runs `work` once on `state`, with no communication.
+    fn fold_in_rank_order(
+        &self,
+        state: &mut [f64],
+        work: &mut dyn FnMut(&mut [f64]) -> Result<()>,
+    ) -> Result<()> {
+        let (rank, size) = (self.rank(), self.size());
+        // The copy a rank receives is held from this rank's budget while it is copied in.
+        let copy = payload_bytes(state.len()) as usize;
+        let _held = if rank > 0 {
+            Some(self.context().reserve(copy)?)
+        } else {
+            None
+        };
+        if rank > 0 {
+            let received = self.receive_on(rank - 1, Channel::Fold)?;
+            if received.len() != state.len() {
+                return Err(Error::Invalid(format!(
+                    "rank {rank} holds an accumulator of {} numbers; rank {} handed on {}",
+                    state.len(),
+                    rank - 1,
+                    received.len()
+                )));
+            }
+            state.copy_from_slice(&received);
+        }
+        work(state)?;
+        if rank + 1 < size {
+            self.send_on(rank + 1, Channel::Fold, state)?;
+        }
+        if size > 1 {
+            self.broadcast(size - 1, state)?;
+        }
+        Ok(())
+    }
+}
+
+/// Where a message between two ranks travels. The ordered operations have a channel of their own,
+/// so no tag a caller picks (the largest included) can be mistaken for what they hand on: a
+/// message of one channel received as another raises, naming both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// The messages of [`Transport::send`] and [`Transport::receive`] under a caller's tag.
+    Tag(u32),
+    /// The accumulator [`Transport::fold_in_rank_order`] hands from rank to rank.
+    Fold,
+}
+
+/// The arguments of a reduction against this rank's block of units, before any memory is
+/// reserved for it.
+fn check_units<T: Transport + ?Sized>(
+    transport: &T,
+    units: usize,
+    len: usize,
+    local: &[f64],
+) -> Result<()> {
+    if units == 0 {
+        return Err(Error::Invalid(
+            "a reduction needs at least one partial-sum unit".into(),
+        ));
+    }
+    let own = transport.unit_range(units);
+    if own.len().checked_mul(len) != Some(local.len()) {
+        return Err(Error::Invalid(format!(
+            "rank {} of {} computes units {}..{} of {units}, {} numbers of {len} each; \
+             it passed {} numbers",
+            transport.rank(),
+            transport.size(),
+            own.start,
+            own.end,
+            own.len(),
+            local.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The units of every rank, in unit order, from this rank's own: the raw gather behind
+/// [`Transport::sum_units`] and [`Transport::gather_units`], after [`check_units`] (the caller
+/// reserves its memory).
+fn gathered_units<T: Transport + ?Sized>(
+    transport: &T,
+    units: usize,
+    len: usize,
+    local: &[f64],
+) -> Result<Vec<f64>> {
+    let gathered = transport.all_gather(local)?;
+    let mut all = Vec::with_capacity(units * len);
+    for (rank, part) in gathered.iter().enumerate() {
+        let expected = unit_range(units, rank, transport.size()).len() * len;
+        if part.len() != expected {
+            return Err(Error::Invalid(format!(
+                "rank {rank} sent {} numbers for its units of the reduction; {expected} expected",
+                part.len()
+            )));
+        }
+        all.extend_from_slice(part);
+    }
+    Ok(all)
 }

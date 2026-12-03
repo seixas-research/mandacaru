@@ -64,10 +64,19 @@ pub fn all_electron_count(
 }
 
 /// `{l: eps}` for every angular momentum *without* projectors (up to one above the highest
-/// channel) in which the screened local potential alone binds more states below
-/// `-EXCITED_GHOST_MARGIN` than the scalar-relativistic all-electron atom has valence states of
-/// that `l`. Both counts use the same `-EXCITED_GHOST_MARGIN` threshold; the all-electron count
-/// uses [`all_electron_count`] (oscillation theorem under `ae.scalar_treatment()`).
+/// channel) in which the screened local potential alone binds more states below zero than the
+/// scalar-relativistic all-electron atom has valence states of that `l` below zero, and the
+/// depth of the deepest smooth level (the extra state of a local potential is its nodeless
+/// lowest one). Both counts are the eigenvalues below zero of a Dirichlet box, the atom's own
+/// radial grid, so a level the box decides is on both sides; the all-electron one is
+/// [`all_electron_count`] (oscillation theorem under `ae.scalar_treatment()`).
+///
+/// [`EXCITED_GHOST_MARGIN`] is deliberately *not* applied here. On both sides it reports a
+/// valence level the unprojected channel only displaces across the margin as a ghost (iron's 4p,
+/// -0.055 Ha in the atom and -0.147 Ha under the local potential). On the smooth side alone it
+/// hides a ghost behind a shallow atomic state the local potential keeps shallow (beryllium's
+/// local potential with a deep well binds p levels at -4.64 and -0.033 Ha against the atom's one
+/// 2p: one level below the margin against one atomic state).
 pub fn local_potential_ghosts(
     ctx: &Context,
     smooth: &Smooth,
@@ -82,17 +91,16 @@ pub fn local_potential_ghosts(
         if constructed.contains(&l) {
             continue;
         }
-        let mut ps = bound_levels(r, &local, l, None, -EXCITED_GHOST_MARGIN).map_err(|e| {
+        let mut ps = bound_levels(r, &local, l, None, 0.).map_err(|e| {
             Error::Unevaluated(format!(
                 "{}: the screened local potential (l={l}) is not finite: {e}",
                 smooth.symbol
             ))
         })?;
         ps.sort_by(f64::total_cmp);
-        let allowed =
-            all_electron_count(ctx, smooth, ae, l, -EXCITED_GHOST_MARGIN)?.max(0) as usize;
+        let allowed = all_electron_count(ctx, smooth, ae, l, 0.)?.max(0) as usize;
         if ps.len() > allowed {
-            out.insert(l, ps[allowed]);
+            out.insert(l, ps[0]);
         }
     }
     Ok(out)

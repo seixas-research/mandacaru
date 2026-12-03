@@ -27,18 +27,22 @@
 //! reloads as the plain functional, and the DFT+U density of the result is not its density.
 use super::{
     description::Description,
-    gradient::{contract as contract_forces, scf, Bands, Breakdown, Derivatives, Frozen, State},
+    gradient::{
+        contract as contract_forces, contract_on as contract_forces_on, freeze_on, scf, Bands,
+        Breakdown, Derivatives, Frozen, State,
+    },
     invalid,
     point_group::PointGroup,
+    ranks::{Distributed, Ranks, SharedState},
     scope::{check_request, Derivative},
     setup::{
         projection_table::SetupTables,
         provider::{Fields, SetupDerivatives},
     },
     stress_terms::{
-        crystal::{crystal_strain_reusing, crystal_stress_along, Reuse, SpinOrbitInputs},
+        crystal::{crystal_strain_reusing_on, crystal_stress_along, Reuse, SpinOrbitInputs},
         directions::Directions,
-        stress as stress_of, Stress,
+        stress_on, Stress,
     },
     Crystal, PeriodicResult,
 };
@@ -106,6 +110,10 @@ fn state(c: &Crystal, r: &PeriodicResult) -> Result<State> {
         .map(|s| {
             (0..nk)
                 .map(|k| {
+                    // A point another rank owns has no bands here.
+                    if !c.share.owns(k) {
+                        return Ok(Bands::elsewhere(c.m));
+                    }
                     Ok(Bands {
                         coefficients: (*r.coefficients[s * nk + k].matrix(&c.context)?).clone(),
                         eigenvalues: r.eigenvalues[s * nk + k].clone(),
@@ -125,7 +133,7 @@ fn state(c: &Crystal, r: &PeriodicResult) -> Result<State> {
 fn reserve_state(c: &Crystal) -> Result<mandacaru_math::Reservation> {
     c.context.reserve(product(&[
         c.spins,
-        c.points.len(),
+        c.share.points.len(),
         c.bands(),
         c.bands(),
         16,
@@ -183,6 +191,7 @@ impl Response {
     /// The frozen state of the output density of `r`, formed once with `provider`.
     fn frozen<'s>(
         &'s self,
+        ranks: Ranks<'_>,
         c: &Crystal,
         r: &PeriodicResult,
         provider: &SetupDerivatives<'_>,
@@ -190,7 +199,7 @@ impl Response {
         let state = self.state(c, r)?;
         let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
         if self.frozen.get().is_none() {
-            let frozen = crate::gradient::freeze(provider, state, c.hubbard_hook())?;
+            let frozen = freeze_on(provider, ranks, state, c.hubbard_hook())?;
             let _ = self.frozen.set(frozen);
         }
         self.frozen
@@ -206,7 +215,27 @@ impl Response {
 
     /// The per-term [`Breakdown`] (`dF/dtau`) behind [`Response::forces`].
     pub fn breakdown(&self, c: &Crystal, r: &PeriodicResult) -> Result<Breakdown> {
-        self.breakdown_with_group(c, r, own_group(c))
+        self.breakdown_with_group(Ranks::whole(), c, r, own_group(c))
+    }
+
+    /// [`Response::breakdown`] of a crystal split across `ranks` ([`PeriodicSetup::build_on`],
+    /// [`Distributed::solve_on`]): every rank differentiates the points it owns and the sums over
+    /// the points are taken in the order of the points, so every rank returns the breakdown of one
+    /// process, bit for bit. A scalar semilocal crystal only. The engine is the one of the same
+    /// crystal ([`Distributed::response`]).
+    ///
+    /// [`PeriodicSetup::build_on`]: crate::setup::PeriodicSetup::build_on
+    /// [`Distributed::solve_on`]: crate::ranks::Distributed::solve_on
+    /// [`Distributed::response`]: crate::ranks::Distributed::response
+    pub fn breakdown_on(
+        &self,
+        ranks: Ranks<'_>,
+        d: &Distributed,
+        r: &SharedState,
+    ) -> Result<Breakdown> {
+        d.require_splittable(ranks)?;
+        let c = d.crystal();
+        self.breakdown_with_group(ranks, c, r.result(), own_group(c))
     }
 
     /// Runs `f` on the force provider of the setup, tied to the SCF crystal, with the shared
@@ -239,23 +268,30 @@ impl Response {
         f(&provider)
     }
 
-    fn ensure_frozen(&self, c: &Crystal, r: &PeriodicResult) -> Result<&Frozen<Fields>> {
+    fn ensure_frozen(
+        &self,
+        ranks: Ranks<'_>,
+        c: &Crystal,
+        r: &PeriodicResult,
+    ) -> Result<&Frozen<Fields>> {
         match self.frozen.get() {
             Some(frozen) => Ok(frozen),
-            None => self.with_provider(c, r, None, |provider| self.frozen(c, r, provider)),
+            None => self.with_provider(c, r, None, |provider| self.frozen(ranks, c, r, provider)),
         }
     }
 
     fn breakdown_with_group(
         &self,
+        ranks: Ranks<'_>,
         c: &Crystal,
         r: &PeriodicResult,
         group: Option<PointGroup>,
     ) -> Result<Breakdown> {
+        ranks.agree(&c.share)?;
         let _stage = c.context.stage("crystal forces");
         self.with_provider(c, r, group, |provider| {
             check_request(&provider.layout().request, Derivative::Force)?;
-            contract_forces(provider, self.frozen(c, r, provider)?)
+            contract_forces_on(provider, ranks, self.frozen(ranks, c, r, provider)?)
         })
     }
 
@@ -263,17 +299,26 @@ impl Response {
     /// ion width, basis): `g_ab = dF/d eps_ab` and `sigma = (g + g^T) / (2 Omega)`, averaged over
     /// the symmetry operations of a reduced mesh.
     pub fn stress(&self, c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
-        self.stress_along(c, r, own_group(c), None, None)
+        self.stress_along(Ranks::whole(), c, r, own_group(c), None, None)
+    }
+
+    /// [`Response::stress`] of a crystal split across `ranks` (see [`Response::breakdown_on`]).
+    pub fn stress_on(&self, ranks: Ranks<'_>, d: &Distributed, r: &SharedState) -> Result<Stress> {
+        d.require_splittable(ranks)?;
+        let c = d.crystal();
+        self.stress_along(ranks, c, r.result(), own_group(c), None, None)
     }
 
     fn stress_along(
         &self,
+        ranks: Ranks<'_>,
         c: &Crystal,
         r: &PeriodicResult,
         group: Option<PointGroup>,
         entries: Option<Directions>,
         frozen: Option<&Frozen<Fields>>,
     ) -> Result<Stress> {
+        ranks.agree(&c.share)?;
         belongs(c, r)?;
         crate::scope::stress(c)?;
         let _held = reserve_state(c)?;
@@ -288,7 +333,7 @@ impl Response {
         let reuse = Reuse {
             frozen: Some(match frozen {
                 Some(frozen) => frozen,
-                None => self.ensure_frozen(c, r)?,
+                None => self.ensure_frozen(ranks, c, r)?,
             }),
             projections: Some(self.projections.clone()),
         };
@@ -313,8 +358,9 @@ impl Response {
                 reuse,
             );
         }
-        let mut strain = crystal_strain_reusing(
+        let mut strain = crystal_strain_reusing_on(
             &c.context,
+            ranks,
             inputs,
             (layout, operators),
             c,
@@ -326,7 +372,7 @@ impl Response {
             Some(entries) => strain.strain.set_directions(entries),
             None => strain.strain.set_point_group(group)?,
         }
-        stress_of(&strain.strain, &strain.frozen)
+        stress_on(&strain.strain, ranks, &strain.frozen)
     }
 }
 
@@ -348,7 +394,7 @@ pub fn forces_with_group(
     group: Option<PointGroup>,
 ) -> Result<Vec<[f64; 3]>> {
     Ok(Response::new(c)?
-        .breakdown_with_group(c, r, group)?
+        .breakdown_with_group(Ranks::whole(), c, r, group)?
         .forces())
 }
 
@@ -373,7 +419,7 @@ pub fn stress_with_group(
     r: &PeriodicResult,
     group: Option<PointGroup>,
 ) -> Result<Stress> {
-    Response::new(c)?.stress_along(c, r, group.clone(), None, None)
+    Response::new(c)?.stress_along(Ranks::whole(), c, r, group.clone(), None, None)
 }
 
 /// The stress along the nine unit strain tensors ([`Directions::all_entries`]): every entry of
@@ -384,6 +430,7 @@ pub fn stress_with_group(
 pub fn stress_all_entries(c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
     let group = own_group(c);
     Response::new(c)?.stress_along(
+        Ranks::whole(),
         c,
         r,
         group.clone(),
@@ -439,6 +486,7 @@ pub fn stress_damaged(c: &Crystal, r: &PeriodicResult, damage: &Damage<'_>) -> R
     let frozen = response.damaged(c, r, damage)?;
     let group = own_group(c);
     response.stress_along(
+        Ranks::whole(),
         c,
         r,
         group.clone(),

@@ -11,7 +11,7 @@
 //! The wave function samples `psi` are written once at the requested precision ([`Precision`]).
 
 use super::{
-    basis_gradient::{short_range_cross, ShortRange},
+    basis_gradient::{short_range_cross_among, ShortRange},
     ions::LocalPotential,
     provider::Operators,
     pulay::{kinetic_self, Mesh},
@@ -19,7 +19,10 @@ use super::{
     spheres::{self, Projector},
     spin_orbit,
 };
-use crate::input::KPoint;
+use crate::{
+    input::KPoint,
+    ranks::{refuse_on_group, Features, Share},
+};
 use mandacaru_math::{
     linalg::eigen, product, storage::ComplexSamples, storage::Precision, Context, Result,
     SpatialGrid,
@@ -343,7 +346,36 @@ pub fn assemble_paw_matrices(
 
 /// Compute all k-point matrices and package them as [`KPoint`]s for [`crate::Crystal`].
 pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<Vec<KPoint>> {
+    kpoint_matrices_for(ctx, assembly, &Share::whole(assembly.kpoints_cart.len()))
+}
+
+/// [`kpoint_matrices`] of the points `share` owns: the other points are placeholders that keep
+/// their label and weight (`KPoint::elsewhere`). A point's matrices are the ones the whole list
+/// gives, bit for bit: every quadrature that depends on how many points are formed at once is
+/// chunked by the count of the whole list.
+pub(crate) fn kpoint_matrices_for(
+    ctx: &Context,
+    assembly: &MatrixAssembly<'_>,
+    share: &Share,
+) -> Result<Vec<KPoint>> {
     let nk = assembly.kpoints_cart.len();
+    // The whole list may be empty (the formation of no point is no error); a share of a group
+    // owns at least one point.
+    if share.total != nk || (share.points.is_empty() && !share.is_whole()) {
+        return Err(mandacaru_math::Error::Invalid(format!(
+            "a share of {} k-points over {} cannot form the matrices of a list of {nk}",
+            share.points.len(),
+            share.total
+        )));
+    }
+    if !share.is_whole() {
+        refuse_on_group(Features {
+            spinor: assembly.spin_orbit_couplings.is_some(),
+            ..Default::default()
+        })?;
+    }
+    let owned = share.points.clone();
+    let held = &assembly.kpoints_cart[owned.clone()];
     let m = assembly.shells.functions();
     let p = assembly.projectors.len();
     let mesh = Mesh::new(ctx, assembly.grid)?;
@@ -382,14 +414,14 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
         ctx,
         assembly.shells,
         assembly.lattice,
-        assembly.kpoints_cart,
+        held,
         assembly.projectors,
     )?;
     drop(projections_stage);
 
-    // Evaluate short-range local potential matrix V_sr once across all k-points: (nk, m, m)
+    // Evaluate short-range local potential matrix V_sr once across the held k-points.
     let short_range_stage = ctx.stage("short-range matrices");
-    let mut all_v_sr = ctx.allocate::<Complex64>(product(&[nk, m, m])?)?;
+    let mut all_v_sr = ctx.allocate::<Complex64>(product(&[owned.len(), m, m])?)?;
     all_v_sr.as_mut_slice().fill(Complex64::new(0., 0.));
     for (a_idx, pot) in assembly.potentials.iter().enumerate() {
         let sr = ShortRange {
@@ -397,10 +429,10 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
             potential: pot,
             sigma: assembly.sigma,
         };
-        let cross = short_range_cross(
+        let cross = short_range_cross_among(
             ctx,
             assembly.lattice,
-            assembly.kpoints_cart,
+            (held, nk),
             &sr,
             assembly.shells,
             None,
@@ -438,7 +470,8 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
 
         // 2. Projections C of basis onto augmentation projectors: (m, p)
         let c_stride = m * p;
-        let c_slice = &all_c[k_idx * c_stride..(k_idx + 1) * c_stride];
+        let held_idx = k_idx - owned.start;
+        let c_slice = &all_c[held_idx * c_stride..(held_idx + 1) * c_stride];
         let c_mat = DMatrix::from_row_slice(m, p, c_slice);
 
         // 3. Grid overlap S_grid = dV * sum_x conj(psi_mu(x)) psi_nu(x)
@@ -510,7 +543,7 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
 
         // 5. Short-range local potential matrix V_sr summed over atoms
         let v_stride = m * m;
-        let v_slice = &all_v_sr_slice[k_idx * v_stride..(k_idx + 1) * v_stride];
+        let v_slice = &all_v_sr_slice[held_idx * v_stride..(held_idx + 1) * v_stride];
         let v_sr = DMatrix::from_row_slice(m, m, v_slice);
 
         // 6. Nonlocal ionic term C @ D_ion @ C^H
@@ -541,26 +574,51 @@ pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<V
     };
 
     let _stage = ctx.stage("per-k matrices");
-    if nk <= 1 {
-        let mut kpoints = Vec::with_capacity(nk);
-        if nk == 1 {
-            kpoints.push(build_kpoint(0)?);
-        }
-        return Ok(kpoints);
+    let held_count = owned.len();
+    // One point in all is formed on the calling thread's whole width; two or more on the lanes,
+    // for the share as for the whole list.
+    let built = if nk == 1 {
+        vec![build_kpoint(0)?]
+    } else {
+        let level = if ctx.layout().kpts > 1 || ctx.auto_layout() {
+            mandacaru_math::Level::Kpts
+        } else {
+            mandacaru_math::Level::Threads
+        };
+        let lane_count = if level == mandacaru_math::Level::Kpts {
+            let per_lane = product(&[m.saturating_mul(2).max(1), n_points, 16])?;
+            ctx.fit_lanes(level, ctx.lanes(level, held_count), per_lane)?
+        } else {
+            ctx.lanes(level, held_count)
+        };
+        ctx.map_tasks(level, &mut vec![(); lane_count], held_count, |_, i| {
+            build_kpoint(owned.start + i)
+        })?
+    };
+    if share.is_whole() {
+        return Ok(built);
     }
-
-    let level = if ctx.layout().kpts > 1 || ctx.auto_layout() {
-        mandacaru_math::Level::Kpts
-    } else {
-        mandacaru_math::Level::Threads
+    // The points of the other ranks keep their labels and carry no matrices, so that every index
+    // of the crystal (a weight, a Fermi sum, a result's `spin * nk + k`) means what it does on
+    // one process.
+    let elsewhere = |k_idx: usize| {
+        KPoint::elsewhere(
+            ctx,
+            assembly.precision,
+            (
+                assembly.kpoints_cart[k_idx],
+                assembly.kpoints_frac[k_idx],
+                assembly.weights[k_idx],
+            ),
+        )
     };
-    let lane_count = if level == mandacaru_math::Level::Kpts {
-        let per_lane = product(&[m.saturating_mul(2).max(1), n_points, 16])?;
-        ctx.fit_lanes(level, ctx.lanes(level, nk), per_lane)?
-    } else {
-        ctx.lanes(level, nk)
-    };
-    ctx.map_tasks(level, &mut vec![(); lane_count], nk, |_, k_idx| {
-        build_kpoint(k_idx)
-    })
+    let mut points = Vec::with_capacity(nk);
+    for k_idx in 0..owned.start {
+        points.push(elsewhere(k_idx)?);
+    }
+    points.extend(built);
+    for k_idx in owned.end..nk {
+        points.push(elsewhere(k_idx)?);
+    }
+    Ok(points)
 }

@@ -1240,8 +1240,16 @@ absent when its phase did not run:
   (inside the Fock build) or a crystal's SCF.
 - `PAW sphere pieces`: the radial pieces of the PAW spheres (the one-center terms), whichever
   call asks for them.
+- `basis states`: the bound levels of the empty channels of an element, which decide whether a
+  channel is a state of its basis (one task per channel; a crystal's setup and a molecule's
+  basis recipe both reach it, and `setup basis tables` holds it for a crystal).
+- `basis confinement`: the confined orbitals of the basis states and of the reference of the
+  Gaussian polarization shell, and the zetas split from each: one task per state on the
+  calculation's workers.
+- `basis filters`: the Fourier filter of every shell of an element's basis, one shell after
+  another (each filter spreads its transforms over the calculation's workers).
 - `setup basis tables`: a crystal's basis shells (the basis recipe of each species), projectors
-  and local potentials, from the datasets.
+  and local potentials, from the datasets, less the three rows above.
 - `setup symmetry and mesh`: the space-group detection and the reduction of the k mesh.
 - `setup operators`: the state-independent PAW operators of the projectors.
 - `spin-orbit matrices`: a spinor crystal's spin-orbit matrices at every k-point.
@@ -1271,9 +1279,13 @@ absent when its phase did not run:
 - `SCF energy`: the energy terms of an iteration.
 - `SCF mixer`: the packing of the mixed state, the residual and the mixer step.
 - `dielectric window`: the pass over the mesh that chooses the band window of a dielectric
-  function (the matrices and diagonalizations at each point, less their own rows).
+  function (the matrices and diagonalizations at each point, less their own rows). It keeps the
+  matrices of the points it visits, as far as a quarter of the free memory holds them, for the
+  next row.
 - `dielectric transitions`: the pass over the mesh that forms the pair densities of the
-  transitions (the matrices and diagonalizations at each point, less their own rows).
+  transitions (the diagonalizations at each point, and the matrices of the points the window
+  pass did not keep, less their own rows). A request that names its band window has no window
+  pass, and this row forms all the matrices.
 - `crystal forces`: the force of a converged crystal, less the rows below (the setup it rebuilds
   from its snapshot, the contraction of the Hellmann-Feynman and symmetrization terms).
 - `force state`: the crystal force's output-density state: the channel moments, the potentials

@@ -482,9 +482,7 @@ pub fn crystal_dielectric_function<'py>(
     alpha: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
-    use mandacaru_periodic::{
-        bloch_mesh::MeshIndex, optics::dielectric as optics, optics::zone::Zone,
-    };
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics};
     let direction = match direction.map(directions).transpose()? {
         Some(None) => {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -524,23 +522,7 @@ pub fn crystal_dielectric_function<'py>(
             let mesh = MeshIndex::new(size, [0.; 3])?;
             // `bands=None`: the smallest window holding every transition up to the highest
             // requested energy and the independent-particle `eps(0)` to `STATIC_TOLERANCE`.
-            let mut request = request.clone();
-            if request.window.is_none() {
-                let highest = request
-                    .frequencies
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let zone = Zone::of(&sampler, &mesh, request.kernel, request.reduce)?;
-                request.window = Some(optics::default_window(
-                    &sampler,
-                    &zone,
-                    highest,
-                    request.scissor,
-                    optics::STATIC_TOLERANCE,
-                )?);
-            }
-            optics::dielectric(&sampler, &mesh, &request)
+            optics::dielectric_in_default_window(&sampler, &mesh, &request)
         })
         .map_err(error)?;
     let along = out.along(direction).map_err(error)?;

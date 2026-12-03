@@ -36,7 +36,7 @@ use crate::periodic_reduced_mesh_support::{
 };
 use mandacaru_math::{Context, C64};
 use mandacaru_periodic::{
-    bloch_mesh::{MeshIndex, Sampler},
+    bloch_mesh::{Kept, MeshIndex, Sampler},
     optics::{
         bse,
         dielectric::{
@@ -214,8 +214,8 @@ fn silicon_independent_tensor_default_window_and_cut_windows_follow_the_zone() {
     let all = Zone::whole(&mesh, None);
     let top = 0.05;
     assert_eq!(
-        default_window(&sampler, &zone, top, 0., 1e-5).unwrap(),
-        default_window(&sampler, &all, top, 0., 1e-5).unwrap(),
+        default_window(&sampler, &zone, top, 0., 1e-5, &mut Kept::none()).unwrap(),
+        default_window(&sampler, &all, top, 0., 1e-5, &mut Kept::none()).unwrap(),
     );
     // A window that cuts a degenerate set (the valence triplet at Gamma, the pairs at X and L)
     // holds states that depend on the gauge of each diagonalization: the stars' sum would miss
@@ -402,8 +402,10 @@ fn a_run_the_reduction_cannot_carry_keeps_the_whole_mesh_and_says_why() {
     let stars = Zone::of(&sampler, &mesh, Kernel::Hartree, true).unwrap();
     assert!(stars.points.len() < zone.points.len());
     for tolerance in [1e-1, 1e-2, 1e-5] {
-        let on_stars = default_window(&sampler, &stars, 0.05, 0., tolerance).unwrap();
-        let on_mesh = default_window(&sampler, &zone, 0.05, 0., tolerance).unwrap();
+        let on_stars =
+            default_window(&sampler, &stars, 0.05, 0., tolerance, &mut Kept::none()).unwrap();
+        let on_mesh =
+            default_window(&sampler, &zone, 0.05, 0., tolerance, &mut Kept::none()).unwrap();
         eprintln!("default window, tolerance {tolerance:e}: stars {on_stars:?}, whole {on_mesh:?}");
         assert_eq!(on_stars, on_mesh, "tolerance {tolerance:e}");
     }

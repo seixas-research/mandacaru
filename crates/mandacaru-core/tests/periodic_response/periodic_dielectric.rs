@@ -638,7 +638,7 @@ fn the_spin_orbit_velocity_is_the_field_derivative_of_the_gauge_transformed_term
 #[test]
 fn the_default_window_holds_the_range_and_the_static_limit() {
     use mandacaru_periodic::{
-        optics::dielectric::default_window, optics::dielectric::Pairs,
+        bloch_mesh::Kept, optics::dielectric::default_window, optics::dielectric::Pairs,
         optics::dielectric::STATIC_TOLERANCE, optics::zone::Zone,
     };
     let solved = solve_sized(&h2_chain("lda-sr", "lda"), "raw", "DZP");
@@ -667,7 +667,7 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
         sorted[2 * sorted.len() / 3],
         last,
     ] {
-        let window = default_window(&sampler, &zone, top, 0., 1.).unwrap();
+        let window = default_window(&sampler, &zone, top, 0., 1., &mut Kept::none()).unwrap();
         let held = windowed(window);
         let lost: Vec<usize> = [(window.0 - 1, window.1), (window.0, window.1 - 1)]
             .into_iter()
@@ -689,11 +689,19 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
         assert!(lost.iter().all(|&n| n > 0), "{lost:?}");
     }
     assert_eq!(
-        default_window(&sampler, &zone, last + 1., 0., 1.).unwrap(),
+        default_window(&sampler, &zone, last + 1., 0., 1., &mut Kept::none()).unwrap(),
         all.window[0]
     );
     for tolerance in [1e-1, 1e-2, 1e-3, STATIC_TOLERANCE] {
-        let window = default_window(&sampler, &zone, sorted[0] + 1e-9, 0., tolerance).unwrap();
+        let window = default_window(
+            &sampler,
+            &zone,
+            sorted[0] + 1e-9,
+            0.,
+            tolerance,
+            &mut Kept::none(),
+        )
+        .unwrap();
         let omitted = 1. - trace(&windowed(window)) / whole;
         let fewer = (window.1 > 1).then(|| 1. - trace(&windowed((window.0, window.1 - 1))) / whole);
         eprintln!(

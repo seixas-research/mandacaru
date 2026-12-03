@@ -13,7 +13,7 @@
 use super::confinement::{orbital, ChannelData, Orbital, Prepared};
 use super::record::PawDataset;
 use mandacaru_basis::filter;
-use mandacaru_math::{Context, Error, Result};
+use mandacaru_math::{Buffer, Context, Error, Level, Result};
 
 /// The default energy shift (eV) and confining wall `(amplitude Ha, r_i / r_c)` of the basis.
 pub const DEFAULT_ENERGY_SHIFT: f64 = 0.1;
@@ -240,78 +240,180 @@ pub struct Report {
     pub diffuse: Vec<mandacaru_basis::diffuse::Row>,
 }
 
+/// A shell before its Fourier filter: its labels and the values the filter takes.
+struct Unfiltered {
+    n: usize,
+    l: usize,
+    zeta: usize,
+    polarization: bool,
+    values: Buffer<f64>,
+}
+
+/// What one task of the confinement region returns.
+enum Part {
+    /// A basis state: its confined orbital (if the recipe confines), the radial it splits and its
+    /// zetas.
+    State {
+        confined: Option<Orbital>,
+        radial: Vec<f64>,
+        zetas: Vec<Buffer<f64>>,
+    },
+    /// The reference orbital the Gaussian polarization shell is sized from.
+    Reference(Orbital),
+}
+
+/// `task(i)` for every `i` in `0..count`, the results in index order, on the context's workers:
+/// at most as many lanes as half of what is free holds `per_lane` bytes of (an estimate; one lane
+/// always). A lane only schedules, so no result depends on the lane count; a refusal by the
+/// budget while several lanes ran is retried on one lane, so that a memory limit that holds the
+/// serial run never refuses the parallel one.
+fn tasks_within<T: Send>(
+    ctx: &Context,
+    count: usize,
+    per_lane: usize,
+    task: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let lanes = ctx
+        .lanes(Level::Threads, count)
+        .min((ctx.free_budget_bytes() / 2 / per_lane.max(1)).max(1));
+    let run =
+        |lanes: usize| ctx.map_tasks(Level::Threads, &mut vec![(); lanes], count, |_, i| task(i));
+    match run(lanes) {
+        Err(Error::Budget { .. }) if lanes > 1 => run(1),
+        outcome => outcome,
+    }
+}
+
+/// An upper bound of the bytes the confinement of one orbital of `ds` holds at once: its two
+/// uniform grids (the nodes of the table's reach at the finest spacing) carry the potential,
+/// the projectors and the solver's vectors.
+fn confinement_bytes(ds: &PawDataset) -> usize {
+    let reach = ds.r.as_slice().last().copied().unwrap_or(0.);
+    let nodes = (reach / mandacaru_basis::confinement::SPACING).ceil() as usize + 2;
+    let rank = ds.channels.values().map(|c| c.projectors.len()).max();
+    nodes
+        .saturating_mul(rank.unwrap_or(0) + 16)
+        .saturating_mul(2 * size_of::<f64>())
+}
+
 /// The basis shells of the element of `ds`, in build order (states, then polarization).
+///
+/// The states are independent of each other (the confined orbital and the zetas of each): each
+/// is one task on the context's workers, as is the reference orbital of the polarization shell
+/// and the bound level of each empty channel. The shells are assembled in the order of the
+/// states, so the result does not depend on the thread count. The filters run one after another,
+/// each on all the workers.
 pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<Shell>, Report)> {
     recipe.check()?;
     let r = ds.r.as_slice();
-    let band_limit = |values: &[f64], l: usize| -> Result<Vec<f64>> {
-        match recipe.cutoff {
-            None => Ok(values.to_vec()),
-            Some(k_c) => Ok(filter::filter(ctx, r, values, l, k_c, &filter::Options::default())?.0),
-        }
-    };
     let states = basis_states(ctx, ds)?;
     let tails = recipe.tail_norms.as_deref();
-    let (mut shells, mut report) = (Vec::new(), Report::default());
+    let mut report = Report::default();
     let mut valence = std::collections::BTreeMap::new();
-    let mut cutoffs = std::collections::BTreeMap::new();
-    let mut first_radials = std::collections::BTreeMap::new();
-    for BasisState {
-        l,
-        state,
-        n,
-        semicore,
-        empty,
-        ..
-    } in states
-    {
-        let lu = l as usize;
-        let radial = match recipe.energy_shift {
+    for state in states.iter().filter(|s| !s.semicore) {
+        valence.insert(state.l, state.state);
+    }
+    // The Gaussian polarization shell is sized from a reference orbital that no state's result
+    // enters: it is one more task beside the states.
+    let reference_job = gaussian_target(recipe, &valence).and_then(|(_, base)| base);
+    let confinement = ctx.stage("basis confinement");
+    let tasks = states.len() + usize::from(reference_job.is_some());
+    let mut parts = tasks_within(ctx, tasks, confinement_bytes(ds), |i| -> Result<Part> {
+        let Some(&BasisState {
+            l,
+            state,
+            semicore,
+            empty,
+            ..
+        }) = states.get(i)
+        else {
+            let (l, state) = reference_job.expect("a task beyond the states is the reference");
+            return confined_orbital(
+                ctx,
+                ds,
+                l,
+                state,
+                POLARIZATION_REFERENCE_SHIFT,
+                DEFAULT_WALL,
+            )
+            .map(Part::Reference);
+        };
+        let (confined, radial) = match recipe.energy_shift {
             Some(shift) => {
                 let confined = confined_orbital(ctx, ds, l, state, shift, recipe.wall)?;
                 let radial = confined.radial.clone();
-                if !semicore {
-                    cutoffs.insert((l, state), confined.r_c);
-                }
-                report.confined.push(Confined {
-                    n,
-                    l: lu,
-                    state,
-                    orbital: confined,
-                });
-                radial
+                (Some(confined), radial)
             }
-            None if empty => empty_channel_radial(ctx, ds, l)?,
-            None => ds.channels[&l]
-                .pseudo_waves
-                .get(state)
-                .ok_or_else(|| invalid("occupied state has no pseudo wave"))?
-                .as_slice()
-                .to_vec(),
+            None if empty => (None, empty_channel_radial(ctx, ds, l)?),
+            None => (
+                None,
+                ds.channels[&l]
+                    .pseudo_waves
+                    .get(state)
+                    .ok_or_else(|| invalid("occupied state has no pseudo wave"))?
+                    .as_slice()
+                    .to_vec(),
+            ),
         };
-        if !semicore {
-            valence.insert(l, state);
-            first_radials.entry(l).or_insert_with(|| radial.clone());
-        }
         let count = if semicore { 1 } else { recipe.zetas };
         let zetas = mandacaru_basis::radial::zeta_values(
             ctx,
             r,
             &radial,
-            lu,
+            l as usize,
             count,
             recipe.split_norm,
             tails,
         )?;
-        for (index, zeta) in zetas.iter().enumerate() {
-            shells.push(Shell {
-                n,
+        Ok(Part::State {
+            confined,
+            radial,
+            zetas,
+        })
+    })?;
+    drop(confinement);
+    let reference = match (reference_job, parts.pop()) {
+        (Some(_), Some(Part::Reference(orbital))) => Some(orbital),
+        (None, Some(state)) => {
+            parts.push(state);
+            None
+        }
+        _ => unreachable!("the last task is the reference orbital exactly when one was asked"),
+    };
+    let mut unfiltered = Vec::new();
+    let mut cutoffs = std::collections::BTreeMap::new();
+    let mut first_radials = std::collections::BTreeMap::new();
+    for (basis_state, part) in states.iter().zip(parts) {
+        let Part::State {
+            confined,
+            radial,
+            zetas,
+        } = part
+        else {
+            unreachable!("the tasks of the states return states");
+        };
+        let (l, lu) = (basis_state.l, basis_state.l as usize);
+        if let Some(confined) = confined {
+            if !basis_state.semicore {
+                cutoffs.insert((l, basis_state.state), confined.r_c);
+            }
+            report.confined.push(Confined {
+                n: basis_state.n,
+                l: lu,
+                state: basis_state.state,
+                orbital: confined,
+            });
+        }
+        if !basis_state.semicore {
+            first_radials.entry(l).or_insert(radial);
+        }
+        for (index, values) in zetas.into_iter().enumerate() {
+            unfiltered.push(Unfiltered {
+                n: basis_state.n,
                 l: lu,
                 zeta: index + 1,
                 polarization: false,
-                diffuse: false,
-                r: r.to_vec(),
-                values: band_limit(zeta.as_slice(), lu)?,
+                values,
             });
         }
     }
@@ -319,11 +421,11 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
         ctx,
         ds,
         recipe,
-        (&valence, &cutoffs, &first_radials),
-        &band_limit,
-        &mut shells,
+        (&valence, &cutoffs, &first_radials, reference),
+        &mut unfiltered,
         &mut report,
     )?;
+    let mut shells = band_limit(ctx, r, recipe.cutoff, unfiltered)?;
     if let Some((channels, sizing)) = &recipe.diffuse {
         add_diffuse(
             ctx,
@@ -338,17 +440,80 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
     Ok((shells, report))
 }
 
+/// The shells of `unfiltered` band-limited at `cutoff` (Bohr^-1; `None`: as they are), in the
+/// order given. One filter at a time: each runs its transforms on all the context's workers
+/// (`filter::filter` splits the wave-vectors and the radii over them), which a task per shell
+/// would not do for a basis of fewer shells than workers.
+fn band_limit(
+    ctx: &Context,
+    r: &[f64],
+    cutoff: Option<f64>,
+    unfiltered: Vec<Unfiltered>,
+) -> Result<Vec<Shell>> {
+    let _stage = ctx.stage("basis filters");
+    let options = filter::Options::default();
+    let values = unfiltered
+        .iter()
+        .map(|shell| match cutoff {
+            None => Ok(shell.values.as_slice().to_vec()),
+            Some(k_c) => filter::filter(ctx, r, shell.values.as_slice(), shell.l, k_c, &options)
+                .map(|(values, _)| values),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(unfiltered
+        .into_iter()
+        .zip(values)
+        .map(|(shell, values)| Shell {
+            n: shell.n,
+            l: shell.l,
+            zeta: shell.zeta,
+            polarization: shell.polarization,
+            diffuse: false,
+            r: r.to_vec(),
+            values,
+        })
+        .collect())
+}
+
+/// The Gaussian polarization shell's `l` (the first channel above the valence ones that has no
+/// valence state of its own) and the valence state of the channel below it, if the recipe asks
+/// for that shell and has the valence channels it is sized from; `None` for a recipe without
+/// one (no polarization, the `r^k` shell, an unconfined basis, no valence channel).
+fn gaussian_target(
+    recipe: &Recipe,
+    valence: &std::collections::BTreeMap<u32, usize>,
+) -> Option<(u32, Option<(u32, usize)>)> {
+    if recipe.polarizations == 0
+        || recipe.energy_shift.is_none()
+        || !recipe
+            .gaussian_polarization
+            .unwrap_or(recipe.energy_shift.is_some())
+    {
+        return None;
+    }
+    let l_max = *valence.keys().max()?;
+    let l = (0..=l_max)
+        .find(|l| !valence.contains_key(l))
+        .unwrap_or(l_max + 1);
+    Some((
+        l,
+        l.checked_sub(1)
+            .and_then(|l| valence.get(&l).map(|&state| (l, state))),
+    ))
+}
+
+/// The polarization shells of the recipe, appended unfiltered to `shells`.
 fn polarize(
     ctx: &Context,
     ds: &PawDataset,
     recipe: &Recipe,
-    (valence, cutoffs, first_radials): (
+    (valence, cutoffs, first_radials, reference): (
         &std::collections::BTreeMap<u32, usize>,
         &std::collections::BTreeMap<(u32, usize), f64>,
         &std::collections::BTreeMap<u32, Vec<f64>>,
+        Option<Orbital>,
     ),
-    band_limit: &dyn Fn(&[f64], usize) -> Result<Vec<f64>>,
-    shells: &mut Vec<Shell>,
+    shells: &mut Vec<Unfiltered>,
     report: &mut Report,
 ) -> Result<()> {
     let r = ds.r.as_slice();
@@ -369,17 +534,15 @@ fn polarize(
         for offset in 0..recipe.polarizations {
             let l = l_max as usize + 1 + offset;
             let shape = mandacaru_basis::pao::power_shape(r, outermost, offset + 1)?;
-            for zeta in
+            for values in
                 mandacaru_basis::radial::zeta_values(ctx, r, &shape, l, 1, recipe.split_norm, None)?
             {
-                shells.push(Shell {
+                shells.push(Unfiltered {
                     n: l + 1,
                     l,
                     zeta: 1,
                     polarization: true,
-                    diffuse: false,
-                    r: r.to_vec(),
-                    values: band_limit(zeta.as_slice(), l)?,
+                    values,
                 });
             }
         }
@@ -391,23 +554,12 @@ fn polarize(
             ds.symbol
         )));
     }
-    let l = (0..=l_max)
-        .find(|l| !valence.contains_key(l))
-        .unwrap_or(l_max + 1);
-    let base = l
-        .checked_sub(1)
-        .and_then(|l| valence.get(&l).map(|&state| (l, state)))
-        .ok_or_else(|| invalid("polarization needs the preceding valence channel"))?;
+    let (l, base) = gaussian_target(recipe, valence).expect("the valence channels were checked");
+    let base = base.ok_or_else(|| invalid("polarization needs the preceding valence channel"))?;
     let r_cut = cutoffs[&base];
-    let reference = confined_orbital(
-        ctx,
-        ds,
-        base.0,
-        base.1,
-        POLARIZATION_REFERENCE_SHIFT,
-        DEFAULT_WALL,
-    )?
-    .r_c;
+    let reference = reference
+        .expect("the reference orbital was formed beside the states")
+        .r_c;
     let r_char = POLARIZATION_CHARACTER_FRACTION * reference;
     let shape = mandacaru_basis::pao::polarization_radial(r, l as usize, r_cut, r_char)?;
     let zetas = mandacaru_basis::radial::zeta_values_by_fraction(
@@ -419,15 +571,13 @@ fn polarize(
         recipe.split_norm,
         tails,
     )?;
-    for (index, zeta) in zetas.iter().enumerate() {
-        shells.push(Shell {
+    for (index, values) in zetas.into_iter().enumerate() {
+        shells.push(Unfiltered {
             n: l as usize + 1,
             l: l as usize,
             zeta: index + 1,
             polarization: true,
-            diffuse: false,
-            r: r.to_vec(),
-            values: band_limit(zeta.as_slice(), l as usize)?,
+            values,
         });
     }
     report.polarization = Some(GaussianShell {
@@ -568,13 +718,21 @@ pub fn basis_states(ctx: &Context, ds: &PawDataset) -> Result<Vec<BasisState>> {
             }
         }
     }
-    for (&l, channel) in &ds.channels {
-        if channel.occupations.data().iter().any(|&o| o > 0.)
-            || (l == 1 && (ds.symbol == "Li" || ds.symbol == "Be"))
-        {
-            continue;
-        }
-        let level = empty_channel_level(ctx, ds, l)?;
+    // The levels of the empty channels are independent searches.
+    let _stage = ctx.stage("basis states");
+    let empty: Vec<u32> = ds
+        .channels
+        .iter()
+        .filter(|&(&l, channel)| {
+            !(channel.occupations.data().iter().any(|&o| o > 0.)
+                || (l == 1 && (ds.symbol == "Li" || ds.symbol == "Be")))
+        })
+        .map(|(&l, _)| l)
+        .collect();
+    let levels = tasks_within(ctx, empty.len(), confinement_bytes(ds), |i| {
+        empty_channel_level(ctx, ds, empty[i])
+    })?;
+    for (&l, level) in empty.iter().zip(levels) {
         if level < -1e-3 {
             states.push(state_of(l, 0, Some(level)));
         }

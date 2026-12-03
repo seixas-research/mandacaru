@@ -10,51 +10,61 @@
 use mandacaru_math::{product, Context, Error, Level, Reservation, Result};
 use mandacaru_paw::local_split::radial_rule_panels;
 use mandacaru_paw::pair_tables::angular_rule;
+use std::sync::Arc;
 
 /// The radial pieces a split sphere is summed in: a fixed count, so that a sum formed piece by
 /// piece and added in piece order does not depend on the thread count.
 pub(crate) const SPHERE_PIECES: usize = 16;
+
+/// The directions and weights of the angular rule of a sphere, one for every sphere of a run: the
+/// rule depends on the point counts alone, so the spheres share it.
+pub(super) type AngularRule = Arc<Vec<([f64; 3], f64)>>;
 
 /// The nodes of one sphere, visited one radial piece at a time so that the pieces of a sphere can
 /// run on separate workers ([`sphere_pieces`]).
 pub(super) struct SphereNodes {
     radii: Vec<f64>,
     weights: Vec<f64>,
-    angular: Vec<([f64; 3], f64)>,
+    angular: AngularRule,
 }
 impl SphereNodes {
+    /// The angular rule of `polar x azimuthal` points that spheres share.
+    pub(super) fn angular_rule(polar: usize, azimuthal: usize) -> Result<AngularRule> {
+        Ok(Arc::new(angular_rule(polar, azimuthal)?))
+    }
     pub(super) fn new(
         radius: f64,
         panels: &[f64],
         radial: usize,
-        polar: usize,
-        azimuthal: usize,
+        angular: &AngularRule,
     ) -> Result<Self> {
-        let angular = angular_rule(polar, azimuthal)?;
         let (radii, weights) = radial_rule_panels(radius, panels, radial)?;
         Ok(Self {
             radii,
             weights,
-            angular,
+            angular: Arc::clone(angular),
         })
+    }
+    /// An upper bound of the bytes [`SphereNodes::angular_rule`] holds at once while it builds the
+    /// rule: per angular point the three lists of the grid and the directions, 56 bytes.
+    fn rule_build_bytes(polar: usize, azimuthal: usize) -> Result<usize> {
+        product(&[polar, azimuthal, 56])
+    }
+    /// The bytes a finished rule keeps.
+    fn rule_bytes(rule: &AngularRule) -> usize {
+        size_of::<([f64; 3], f64)>() * rule.capacity()
     }
     /// An upper bound of the bytes [`SphereNodes::new`] holds at once while it builds a sphere
     /// whose radial rule has at most `edges` panel edges: per radial node the rule's point, the
-    /// radii and raw weights (each possibly doubled by growth) and the final weights, 40 bytes;
-    /// per angular point the three lists of the grid and the directions, 56 bytes.
-    fn build_bytes(radial: usize, polar: usize, azimuthal: usize, edges: usize) -> Result<usize> {
+    /// radii and raw weights (each possibly doubled by growth) and the final weights, 40 bytes.
+    fn build_bytes(radial: usize, edges: usize) -> Result<usize> {
         let radial_part = product(&[radial, edges + 1, 40])?;
         let rule = product(&[radial, 16])?;
-        let angular_part = product(&[polar, azimuthal, 56])?;
-        radial_part
-            .checked_add(rule)
-            .and_then(|bytes| bytes.checked_add(angular_part))
-            .ok_or(Error::Overflow)
+        radial_part.checked_add(rule).ok_or(Error::Overflow)
     }
-    /// The bytes the finished nodes keep.
+    /// The bytes the finished nodes keep of their own: the radial rule (the angular one is shared).
     fn resident_bytes(&self) -> usize {
         8 * (self.radii.capacity() + self.weights.capacity())
-            + size_of::<([f64; 3], f64)>() * self.angular.capacity()
     }
     /// The radial nodes of piece `piece` of [`SPHERE_PIECES`] (contiguous, in the rule's order).
     fn range(&self, piece: usize) -> std::ops::Range<usize> {
@@ -69,7 +79,7 @@ impl SphereNodes {
     ) -> Result<()> {
         for node in self.range(piece) {
             let (r, w) = (self.radii[node], self.weights[node]);
-            for (u, v) in &self.angular {
+            for (u, v) in self.angular.iter() {
                 visit(u.map(|x| x * r), r, w * v)?;
             }
         }
@@ -133,19 +143,18 @@ pub(super) fn sphere_pieces<T: Send>(
     if total == 0 {
         return Ok(());
     }
-    // The spheres' nodes: each is reserved at the most its construction holds, then cut to what
-    // it keeps.
+    // The angular rule is one for all the spheres, held once. The spheres' radial rules: each is
+    // reserved at the most its construction holds, then cut to what it keeps.
     let _table = ctx.reserve(product(&[atoms, size_of::<Charged>()])?)?;
+    let mut charge = ctx.reserve(SphereNodes::rule_build_bytes(polar, azimuthal)?)?;
+    let rule = SphereNodes::angular_rule(polar, azimuthal)?;
+    charge.shrink_to(SphereNodes::rule_bytes(&rule))?;
+    let _rule_bytes = charge;
     let mut nodes = Vec::with_capacity(atoms);
     for a in 0..atoms {
         let (radius, edges) = sphere(a);
-        let mut charge = ctx.reserve(SphereNodes::build_bytes(
-            radial,
-            polar,
-            azimuthal,
-            edges.len(),
-        )?)?;
-        let built = SphereNodes::new(radius, &edges, radial, polar, azimuthal)?;
+        let mut charge = ctx.reserve(SphereNodes::build_bytes(radial, edges.len())?)?;
+        let built = SphereNodes::new(radius, &edges, radial, &rule)?;
         charge.shrink_to(built.resident_bytes())?;
         nodes.push(Charged {
             nodes: built,
@@ -195,7 +204,7 @@ mod tests {
     }
 
     /// [`run`] with the error of the run returned. While a piece runs, the context holds at least
-    /// the nodes of every sphere.
+    /// the radial nodes of every sphere and the one angular rule.
     fn try_run(ctx: &Context, atoms: usize, held: usize) -> Result<(f64, Vec<usize>)> {
         let (mut sum, mut order) = (0., Vec::new());
         sphere_pieces(
@@ -205,7 +214,10 @@ mod tests {
             PieceBytes { running: 0, held },
             |_| (2., vec![1.]),
             |a, nodes, p| {
-                assert!(ctx.memory_used() >= atoms * nodes.resident_bytes());
+                assert!(
+                    ctx.memory_used()
+                        >= atoms * nodes.resident_bytes() + SphereNodes::rule_bytes(&nodes.angular)
+                );
                 let mut points = 0usize;
                 nodes.visit(p, |_, _, _| {
                     points += 1;
@@ -260,11 +272,120 @@ mod tests {
     fn a_budget_too_small_for_the_window_floor_or_the_nodes_raises_budget() {
         // The floor is 16 results of 1 MiB; 8 MiB are free (the list of three atoms is the same).
         assert_refused(3, 8 << 20, 1 << 20);
-        // The nodes of one sphere take more than the 2000 bytes of the budget.
-        assert_refused(3, 2000, 0);
-        // The nodes of the first spheres fit and are kept while the next are built: the fourth
-        // does not (about 2.6 KB each while built, 1.3 KB kept).
-        assert_refused(5, 6000, 0);
+        // The figures of the nodes of the test's spheres: the table of the spheres, the angular
+        // rule (while built and kept) and a sphere's radial rule (while built and kept).
+        let atoms = 4;
+        let table = atoms * size_of::<Charged>();
+        let rule = SphereNodes::angular_rule(4, 8).unwrap();
+        let sphere = SphereNodes::new(2., &[1.], 8, &rule).unwrap();
+        let (rule_built, rule_kept) = (
+            SphereNodes::rule_build_bytes(4, 8).unwrap(),
+            SphereNodes::rule_bytes(&rule),
+        );
+        let (built, kept) = (
+            SphereNodes::build_bytes(8, 1).unwrap(),
+            sphere.resident_bytes(),
+        );
+        // One byte short of the angular rule's construction.
+        assert_refused(atoms, table + rule_built - 1, 0);
+        // The rule and the first spheres fit and are kept while the next are built: the third
+        // sphere's radial rule is one byte short.
+        assert_refused(atoms, table + rule_kept + 2 * kept + built - 1, 0);
+    }
+
+    /// A run of two spheres whose pieces each reserve `running` bytes while they work, as the
+    /// pieces of the gradient do.
+    fn run_reserving(threads: usize, limit: usize, running: usize) -> (Result<()>, Context) {
+        let ctx = Context::new(Some(threads), limit).unwrap();
+        let outcome = sphere_pieces(
+            &ctx,
+            2,
+            [8, 4, 8],
+            PieceBytes { running, held: 0 },
+            |_| (2., vec![1.]),
+            |_, _, _| {
+                let _scratch = ctx.reserve(running)?;
+                Ok(())
+            },
+            |_, ()| Ok(()),
+        );
+        (outcome, ctx)
+    }
+
+    #[test]
+    fn the_scratch_of_the_pieces_cuts_the_lanes_and_a_budget_below_one_lane_raises_budget() {
+        let running = 1 << 20;
+        // About 4.5 MiB are free once the nodes and the window are held: half of it holds two
+        // lanes of the four the context has.
+        let (outcome, ctx) = run_reserving(4, (9 << 19) + 4096, running);
+        outcome.unwrap();
+        assert!(ctx.workers_peak() <= 2, "{} lanes", ctx.workers_peak());
+        assert_eq!(ctx.memory_used(), 0);
+        // Not even one lane's scratch is free: the run is refused by name, and every byte is
+        // given back.
+        let (outcome, ctx) = run_reserving(4, running / 2, running);
+        match outcome {
+            Err(Error::Budget {
+                requested,
+                available,
+            }) => assert!(requested > available),
+            other => panic!("expected a refusal by the budget, got {other:?}"),
+        }
+        assert_eq!(ctx.memory_used(), 0);
+    }
+
+    #[test]
+    fn the_spheres_share_one_angular_rule_and_visit_the_nodes_of_an_unshared_one() {
+        let (radial, polar, azimuthal, radius, edges) = (8, 4, 8, 2., vec![1.]);
+        let atoms = 16;
+        let ctx = Context::new(Some(2), 1 << 30).unwrap();
+        // The nodes of every piece as bits, with the address of the rule the sphere holds.
+        let mut visited = vec![Vec::new(); atoms * SPHERE_PIECES];
+        let mut rules = std::collections::BTreeSet::new();
+        sphere_pieces(
+            &ctx,
+            atoms,
+            [radial, polar, azimuthal],
+            PieceBytes {
+                running: 0,
+                held: 0,
+            },
+            |_| (radius, edges.clone()),
+            |a, nodes, p| {
+                // One rule: the run's and one share of each sphere, not a rule per sphere.
+                assert_eq!(Arc::strong_count(&nodes.angular), atoms + 1);
+                let mut bits = Vec::new();
+                nodes.visit(p, |offset, r, weight| {
+                    bits.extend(offset.map(f64::to_bits));
+                    bits.extend([r.to_bits(), weight.to_bits()]);
+                    Ok(())
+                })?;
+                Ok((a, p, Arc::as_ptr(&nodes.angular) as usize, bits))
+            },
+            |_, (a, p, rule, bits)| {
+                rules.insert(rule);
+                visited[a * SPHERE_PIECES + p] = bits;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1, "every sphere holds the same rule");
+        assert_eq!(ctx.memory_used(), 0);
+        // The nodes of a sphere that built its own rule, as the spheres did before they shared it.
+        let (r, w) = radial_rule_panels(radius, &edges, radial).unwrap();
+        let own = angular_rule(polar, azimuthal).unwrap();
+        for (task, bits) in visited.iter().enumerate() {
+            let range = (task % SPHERE_PIECES) * r.len() / SPHERE_PIECES
+                ..(task % SPHERE_PIECES + 1) * r.len() / SPHERE_PIECES;
+            let mut expected = Vec::new();
+            for node in range {
+                for (u, v) in &own {
+                    expected.extend(u.map(|x| x * r[node]).map(f64::to_bits));
+                    expected.extend([r[node].to_bits(), (w[node] * v).to_bits()]);
+                }
+            }
+            assert_eq!(bits, &expected, "task {task}");
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod node_map;
 pub mod optics;
 pub mod pairing;
 pub mod point_group;
+pub mod ranks;
 pub mod response;
 pub mod response_scf;
 pub mod scope;
@@ -56,4 +57,5 @@ pub fn invalid(message: impl Into<String>) -> Error {
 }
 pub use hubbard_response::{hubbard_response, PeriodicProbe, ResponseResult};
 pub use input::{Crystal, KPoint};
+pub use ranks::{Distributed, Ranks, SharedState};
 pub use solver::{Eigensolver, Options, PeriodicResult, ScfAlgorithm};

@@ -9,7 +9,7 @@
 use super::{
     ions::LocalPotential,
     shells::{Shell, Shells},
-    spheres::{weighted_cross, Sphere},
+    spheres::{weighted_cross_among, Sphere},
 };
 use crate::invalid;
 use mandacaru_basis::table;
@@ -119,6 +119,29 @@ pub fn short_range_cross(
     bra_axis: Option<usize>,
     ket: &Shells,
 ) -> Result<Buffer<Complex64>> {
+    short_range_cross_among(
+        ctx,
+        lattice,
+        (kpoints, kpoints.len()),
+        sphere,
+        bra,
+        bra_axis,
+        ket,
+    )
+}
+
+/// [`short_range_cross`] for the `kpoints` that are some of the `among` points of a crystal: the
+/// quadrature is chunked as the whole list's is ([`weighted_cross_among`]), so each point's
+/// matrix is the one the whole list gives, bit for bit.
+pub(crate) fn short_range_cross_among(
+    ctx: &Context,
+    lattice: &Matrix3<f64>,
+    (kpoints, among): (&[[f64; 3]], usize),
+    sphere: &ShortRange<'_>,
+    bra: &Shells,
+    bra_axis: Option<usize>,
+    ket: &Shells,
+) -> Result<Buffer<Complex64>> {
     let (nk, nb, nc) = (kpoints.len(), bra.functions(), ket.functions());
     let mut out = ctx.allocate::<Complex64>(product(&[nk, nb, nc])?)?;
     let rule = Sphere::short_range(ctx, lattice, sphere.center, sphere.potential, sphere.sigma)?;
@@ -134,13 +157,13 @@ pub fn short_range_cross(
         .collect();
     // A plain bra over the ket's own set is the same Bloch sums twice: form them once.
     let same = bra_axis.is_none() && std::ptr::eq(bra, ket);
-    let gram = weighted_cross(
+    let gram = weighted_cross_among(
         ctx,
         bra,
         bra_axis,
         (!same).then_some(ket),
         lattice,
-        kpoints,
+        (kpoints, among),
         &rule,
         &weights,
     )?;

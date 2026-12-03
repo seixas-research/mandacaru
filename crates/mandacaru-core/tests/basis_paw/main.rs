@@ -17,6 +17,7 @@ mod basis_sampling;
 mod basis_table;
 mod paw_basis_blocks;
 mod paw_basis_recipe;
+mod paw_basis_recipe_layout;
 mod paw_checks;
 mod paw_core_correction;
 mod paw_diagnose_controls;

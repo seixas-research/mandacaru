@@ -173,6 +173,10 @@ pub struct Crystal {
     pub description: Option<super::description::Description>,
     /// Why the setup cannot be described (a `setup` block carrying `unavailable`), if so.
     pub description_unavailable: Option<String>,
+    /// The k-points of `points` this process holds: all of them, unless the crystal was built
+    /// on a group of ranks ([`crate::setup::PeriodicSetup::build_on`]), where the points of the
+    /// other ranks are placeholders that keep their labels and carry no matrices.
+    pub(crate) share: super::ranks::Share,
     source: Source,
     _memory: Reservation,
 }
@@ -495,6 +499,7 @@ impl Crystal {
                 })
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
+        let share = super::ranks::Share::whole(c.points.len());
         let crystal = Self {
             context: ctx.clone(),
             grid: c.grid,
@@ -535,6 +540,7 @@ impl Crystal {
             hybrid: c.hybrid,
             description: c.description,
             description_unavailable: c.description_unavailable,
+            share,
             source,
             _memory: memory,
         };
@@ -904,6 +910,7 @@ impl Crystal {
         } else {
             None
         };
+        let share = super::ranks::Share::whole(points.len());
         let result = Self {
             context: ctx.clone(),
             grid,
@@ -973,6 +980,7 @@ impl Crystal {
             hybrid,
             description,
             description_unavailable,
+            share,
             source: kept,
             _memory: memory,
         };
@@ -1206,5 +1214,45 @@ impl Crystal {
     }
     pub fn degeneracy(&self) -> f64 {
         mandacaru_math::derived::level_degeneracy(self.spins, self.spinor)
+    }
+
+    /// Refuses a crystal that holds only its share of the k-points (built on a group of ranks)
+    /// where `what` needs every point: the other ranks' points carry no matrices, so a routine
+    /// that visits all of them would calculate another crystal without any other symptom.
+    pub(crate) fn require_whole(&self, what: &str) -> Result<()> {
+        if self.share.is_whole() {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Unsupported(format!(
+            "{what} needs every k-point of the crystal; this one holds the points {}..{} of {} \
+             (rank {} of {}). Only the self-consistent state, the force and the stress run on \
+             a group of ranks",
+            self.share.points.start,
+            self.share.points.end,
+            self.share.total,
+            self.share.rank,
+            self.share.size
+        )))
+    }
+}
+
+impl KPoint {
+    /// The record of a point another rank holds: its label and weight, and no matrices.
+    pub(crate) fn elsewhere(
+        ctx: &Context,
+        precision: Precision,
+        (k, fractional, weight): ([f64; 3], [f64; 3], f64),
+    ) -> Result<Self> {
+        Ok(Self {
+            k,
+            fractional,
+            weight,
+            psi: ComplexSamples::zeros(ctx, precision, 0)?,
+            overlap: DMatrix::zeros(0, 0),
+            fixed: DMatrix::zeros(0, 0),
+            projections: DMatrix::zeros(0, 0),
+            lowdin: DMatrix::zeros(0, 0),
+            spin_orbit: None,
+        })
     }
 }

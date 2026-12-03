@@ -90,12 +90,14 @@ pub mod spin_orbit;
 pub mod spinor;
 pub mod state;
 
-use super::{hybrid_gradient, invalid, point_group::PointGroup};
-use mandacaru_math::{product, Context, Error, Level, Result, C64};
+use super::{hybrid_gradient, invalid, point_group::PointGroup, ranks::Ranks};
+use mandacaru_math::{product, Context, Error, Level, Reservation, Result, C64};
 use mandacaru_models as models;
 use nalgebra::DMatrix;
+use std::ops::Range;
 
 pub use spin_orbit::SpinOrbit;
+pub(crate) use state::freeze_on;
 pub use state::{freeze, Bands, Frozen, OrthonormalHubbard, State};
 
 pub type Matrix = DMatrix<C64>;
@@ -311,6 +313,18 @@ pub trait Derivatives: Sync {
     fn hubbard(&self) -> Option<&dyn Hubbard> {
         None
     }
+
+    /// [`Derivatives::fields`] and the re-diagonalized bands of the k-points this rank owns, for
+    /// a crystal split across `ranks` (`state` holds the bands of those points, empty ones for
+    /// the others). A provider that does not split its k-points raises on a group of ranks.
+    fn fields_on(&self, ranks: Ranks<'_>, state: &State, q: &[C64]) -> Result<Self::Fields> {
+        if !ranks.is_whole() {
+            return Err(Error::Unsupported(
+                "this geometry provider does not split its k-points across ranks".into(),
+            ));
+        }
+        self.fields(state, q)
+    }
 }
 
 fn no_spin_orbit() -> Error {
@@ -487,10 +501,21 @@ pub fn gradient<D: Derivatives>(
 
 /// The contraction algebra on a consistent frozen state (no re-diagonalization).
 pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Breakdown> {
+    contract_on(d, Ranks::whole(), frozen)
+}
+
+/// [`contract`] with the k-points split across `ranks`: each rank contracts the points it owns,
+/// and the running sums of the matrix terms pass from rank to rank in rank order, so that every
+/// addition happens in the order of the points, as on one process.
+pub(crate) fn contract_on<D: Derivatives>(
+    d: &D,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<D::Fields>,
+) -> Result<Breakdown> {
     validate(d)?;
     frozen.state.check(d)?;
     // The term loop of the force (`derivative_terms`): the shared passes once, each term's pieces.
-    let mut breakdown = crate::derivative_terms::forces(d, frozen)?;
+    let mut breakdown = crate::derivative_terms::forces(d, ranks, frozen)?;
     if let Some(group) = d.point_group() {
         breakdown.symmetrize(group);
     }
@@ -509,15 +534,28 @@ pub(crate) fn kpoint_windows<T: Send>(
     nk: usize,
     per_lane: usize,
     produce: impl Fn(usize) -> Result<T> + Sync,
+    consume: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    kpoint_windows_range(ctx, 0..nk, per_lane, produce, consume)
+}
+
+/// [`kpoint_windows`] over the points `points` only.
+pub(crate) fn kpoint_windows_range<T: Send>(
+    ctx: Option<&Context>,
+    points: Range<usize>,
+    per_lane: usize,
+    produce: impl Fn(usize) -> Result<T> + Sync,
     mut consume: impl FnMut(usize, T) -> Result<()>,
 ) -> Result<()> {
-    let mut lanes = ctx.map_or(1, |ctx| ctx.lanes(Level::Kpts, nk)).max(1);
+    let mut lanes = ctx
+        .map_or(1, |ctx| ctx.lanes(Level::Kpts, points.len()))
+        .max(1);
     if let Some(ctx) = ctx {
         lanes = ctx.fit_lanes(Level::Kpts, lanes, per_lane)?;
     }
     let mut units = vec![(); lanes];
-    for first in (0..nk).step_by(lanes) {
-        let count = lanes.min(nk - first);
+    for first in points.clone().step_by(lanes) {
+        let count = lanes.min(points.end - first);
         let window = match ctx {
             Some(ctx) => ctx.map_tasks(Level::Kpts, &mut units[..count], count, |_, i| {
                 produce(first + i)
@@ -531,6 +569,75 @@ pub(crate) fn kpoint_windows<T: Send>(
         }
     }
     Ok(())
+}
+
+/// A running sum a fold over the k-points passes from rank to rank: its numbers, in a fixed
+/// order and length.
+pub(crate) trait Accumulator {
+    /// How many numbers [`Accumulator::pack`] writes.
+    fn numbers(&self) -> usize;
+    fn pack(&self, into: &mut Vec<f64>);
+    fn unpack(&mut self, from: &[f64]) -> Result<()>;
+}
+
+/// [`kpoint_windows`] over the points `points` this rank owns, with the running sum `sum` that
+/// `consume` adds to. On one process this is [`kpoint_windows`]. On a group of ranks every rank
+/// forms the derivative data of its own points at once, on its lanes, then the ranks take their
+/// turn in rank order: a rank receives the sum of the points before its own, adds its points in
+/// order, and passes the sum on, so every addition happens in the order of the serial loop and
+/// every rank ends with the whole sum. The first rank streams its points in windows; the others
+/// hold the data of all their points until their turn, each point's `held(&data)` bytes reserved
+/// from their own context as it is kept (the figure of the data itself, not an estimate of it).
+pub(crate) fn kpoint_fold<T: Send, A: Accumulator>(
+    ranks: Ranks<'_>,
+    ctx: Option<&Context>,
+    points: Range<usize>,
+    per_lane: usize,
+    (produce, held): (impl Fn(usize) -> Result<T> + Sync, impl Fn(&T) -> usize),
+    sum: &mut A,
+    mut consume: impl FnMut(&mut A, usize, T) -> Result<()>,
+) -> Result<()> {
+    if ranks.is_whole() {
+        return kpoint_windows_range(ctx, points, per_lane, produce, |k, data| {
+            consume(sum, k, data)
+        });
+    }
+    let first = ranks.rank() == 0;
+    let mut ahead: Vec<T> = Vec::new();
+    let mut kept: Vec<Reservation> = Vec::new();
+    if !first {
+        kpoint_windows_range(ctx, points.clone(), per_lane, &produce, |_, data| {
+            if let Some(ctx) = ctx {
+                kept.push(ctx.reserve(held(&data))?);
+            }
+            ahead.push(data);
+            Ok(())
+        })?;
+    }
+    // The running sum, packed for the hand-over, and the copy the work packs back into.
+    let _payload = ranks.hold(2 * sum.numbers())?;
+    let mut numbers = Vec::new();
+    sum.pack(&mut numbers);
+    ranks.fold(&mut numbers, &mut |numbers| {
+        sum.unpack(numbers)?;
+        if first {
+            kpoint_windows_range(ctx, points.clone(), per_lane, &produce, |k, data| {
+                consume(sum, k, data)
+            })?;
+        } else {
+            for (k, data) in points.clone().zip(ahead.drain(..)) {
+                consume(sum, k, data)?;
+            }
+        }
+        let mut packed = Vec::with_capacity(numbers.len());
+        sum.pack(&mut packed);
+        if packed.len() != numbers.len() {
+            return Err(invalid("a running sum changed length during a fold"));
+        }
+        numbers.copy_from_slice(&packed);
+        Ok(())
+    })?;
+    sum.unpack(&numbers)
 }
 
 /// The bytes of `count` complex `rows x columns` matrices, for a [`kpoint_windows`] estimate.

@@ -1,7 +1,7 @@
 //! The stress of a REAL converged SCF crystal (AS-6): the entry that ties the strain provider to
 //! the SCF crystal the way the force engine ties its provider ([`SetupDerivatives::with_scf`]).
 //!
-//! The state is frozen by the force engine's own [`freeze`]: the channel moments, the potentials
+//! The state is frozen by the force engine's own [`crate::gradient::freeze`]: the channel moments, the potentials
 //! and the +U operator of the OUTPUT density of the converged bands, and the bands re-diagonalized
 //! with them (the Fermi level over the whole mesh, Mermin occupations, eigenvalues unshifted). The
 //! geometry tie of `with_scf` (sizes, k-points and weights, reference, functional, the lattice
@@ -26,11 +26,12 @@ use super::{
     check_hybrid_request, check_request, hybrid, stress, stress_hybrid, Directions, Strain, Stress,
 };
 use crate::{
-    gradient::freeze, gradient::Frozen, gradient::Layout, gradient::State, invalid,
-    setup::projection_table::SetupTables, setup::provider::Fields, setup::provider::Inputs,
-    setup::provider::Operators, setup::provider::SetupDerivatives, setup::spheres::Projector,
-    setup::strain_provider::StrainFields, setup::strain_provider::StrainSetup,
-    setup::strain_provider::XcFields, solver, Crystal, Options,
+    gradient::freeze_on, gradient::Frozen, gradient::Layout, gradient::State, invalid,
+    ranks::Ranks, setup::projection_table::SetupTables, setup::provider::Fields,
+    setup::provider::Inputs, setup::provider::Operators, setup::provider::SetupDerivatives,
+    setup::spheres::Projector, setup::strain_provider::StrainFields,
+    setup::strain_provider::StrainSetup, setup::strain_provider::XcFields, solver, Crystal,
+    Options,
 };
 use mandacaru_math::{fft::Fft3, Context, Error, Reservation, Result, C64};
 use std::{collections::BTreeMap, sync::Arc};
@@ -62,10 +63,10 @@ struct OutputData {
 }
 
 /// `rho_G`, the xc energy, the gradients and the flux of the density matrices of `state`.
-fn output_data(c: &Crystal, state: &State) -> Result<OutputData> {
+fn output_data(c: &Crystal, ranks: Ranks<'_>, state: &State) -> Result<OutputData> {
     let n = c.grid.index.points();
     let densities = crate::gradient::scf::densities(c, &state.bands)?;
-    let (rho, _) = solver::density(c, &densities)?;
+    let (rho, _) = solver::density_on(c, ranks, &densities)?;
     let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the force's fields are.
     let tau = if mandacaru_models::functional(&c.functional)?.requires_tau {
@@ -172,6 +173,31 @@ pub fn crystal_strain_reusing<'a>(
     spin_orbit: Option<SpinOrbitInputs<'a>>,
     reuse: Reuse<'_>,
 ) -> Result<CrystalStrain<'a>> {
+    crystal_strain_reusing_on(
+        ctx,
+        Ranks::whole(),
+        inputs,
+        (layout, operators),
+        crystal,
+        (options, state),
+        spin_orbit,
+        reuse,
+    )
+}
+
+/// [`crystal_strain_reusing`] of a crystal split across `ranks`: `state` holds the bands of the
+/// points this rank owns, and the frozen state and the density of the strain terms are formed on
+/// the group.
+pub(crate) fn crystal_strain_reusing_on<'a>(
+    ctx: &'a Context,
+    ranks: Ranks<'_>,
+    inputs: Inputs<'a>,
+    (layout, operators): (Layout, Operators),
+    crystal: &'a Crystal,
+    (options, state): (&Options, &State),
+    spin_orbit: Option<SpinOrbitInputs<'a>>,
+    reuse: Reuse<'_>,
+) -> Result<CrystalStrain<'a>> {
     if hybrid::is_hybrid(&layout)? {
         check_hybrid_request(&layout)?;
     } else {
@@ -202,14 +228,14 @@ pub fn crystal_strain_reusing<'a>(
                 forces = forces.with_spin_orbit(so.projectors, so.couplings)?;
             }
             let forces = forces.with_scf(crystal, options.clone())?;
-            formed = freeze(&forces, state, crystal.hubbard_hook())?;
+            formed = freeze_on(&forces, ranks, state, crystal.hubbard_hook())?;
             &formed
         }
     };
     let n = crystal.grid.index.points();
     // The copies the strain terms keep: the density, the xc gradients and flux (a GGA).
     let held = ctx.reserve(mandacaru_math::product(&[n, 8 * 18])?)?;
-    let output = output_data(crystal, state)?;
+    let output = output_data(crystal, ranks, state)?;
     let fields = StrainFields {
         local: frozen.fields.local.clone(),
         moments: frozen.fields.moments.clone(),

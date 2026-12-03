@@ -13,11 +13,120 @@ use super::{
     wannier::sampling::{self, Augmentation, Frame},
     Crystal, PeriodicResult,
 };
-use mandacaru_math::{product, Error, Result, C64};
+use mandacaru_math::{product, Context, Error, Reservation, Result, C64};
 use nalgebra::{DMatrix, Matrix3};
 use std::f64::consts::PI;
 
 type Matrix = DMatrix<C64>;
+
+/// The matrices of the points a pass visits, kept for a second pass over the same list of points
+/// (the window pass and the transitions pass of the dielectric function), so that each point's
+/// matrices are formed once.
+///
+/// What the second pass reads is what it would have formed itself: a point's matrices depend on
+/// the chunk of points it was formed in (the setup cuts its sphere sums by the number of points a
+/// call takes), so a chunk is kept whole, under the exact list of its points, and the chunks
+/// themselves are fixed by the problem alone ([`Sampler::visit_listed_keeping`]). Which chunks are
+/// kept is the only thing the budget decides: a chunk that does not fit is formed again by the
+/// second pass, the same bits. What is kept is reserved before it is formed: the matrices of a
+/// chunk from the context, its Bloch samples by their own buffers. The kept chunks together stay
+/// within a quarter of the memory that is free when the store is made; [`Kept::release`] gives
+/// them all back, for a pass that needs the memory.
+#[derive(Default)]
+pub struct Kept {
+    cap: usize,
+    bytes: usize,
+    chunks: Vec<KeptChunk>,
+}
+
+struct KeptChunk {
+    fractional: Vec<[f64; 3]>,
+    points: Vec<super::KPoint>,
+    /// What the chunk's matrices hold of the context's budget.
+    hold: Reservation,
+    /// The chunk's share of the cap: its samples and its matrices.
+    bytes: usize,
+}
+
+impl Kept {
+    /// Keeps nothing: a pass that is handed it forms every chunk and reads none.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Keeps up to a quarter of the memory `ctx` has free now (the rule of the setup's other
+    /// tables that size themselves by the free memory).
+    pub fn within(ctx: &Context) -> Self {
+        Self {
+            cap: ctx.free_budget_bytes() / 4,
+            ..Self::default()
+        }
+    }
+
+    /// Whether any chunk is held.
+    pub fn holds(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
+    /// Whether the store may still keep a chunk, one of which is not held until its points have
+    /// been visited, though its matrices are reserved before they are formed.
+    pub fn keeping(&self) -> bool {
+        self.cap > 0
+    }
+
+    /// Gives back every chunk and keeps no more: for the pass that needs the memory.
+    pub fn release(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        self.cap = 0;
+    }
+
+    /// The reservation of the matrices of `points` points to be formed, when their chunk (`per_point`
+    /// bytes each with its samples) fits what the store may still hold; `None` otherwise.
+    fn admit(
+        &self,
+        ctx: &Context,
+        points: usize,
+        per_point: usize,
+        matrices: usize,
+    ) -> Result<Option<Reservation>> {
+        let bytes = product(&[points, per_point])?;
+        if self
+            .bytes
+            .checked_add(bytes)
+            .is_none_or(|all| all > self.cap)
+        {
+            return Ok(None);
+        }
+        Ok(ctx.reserve(product(&[points, matrices])?).ok())
+    }
+
+    fn push(&mut self, chunk: KeptChunk) {
+        self.bytes += chunk.bytes;
+        self.chunks.push(chunk);
+    }
+
+    /// The chunk formed at exactly these points, taken out of the store.
+    fn take(&mut self, fractional: &[[f64; 3]]) -> Option<KeptChunk> {
+        let at = self
+            .chunks
+            .iter()
+            .position(|c| c.fractional == fractional)?;
+        let chunk = self.chunks.remove(at);
+        self.bytes -= chunk.bytes;
+        Some(chunk)
+    }
+}
+
+/// What a pass of [`Sampler::visit_at`] does with the matrices of its chunks.
+enum Reuse<'k> {
+    /// Forms them and drops them after the chunk.
+    No,
+    /// Keeps the chunks the store admits.
+    Keep(&'k mut Kept),
+    /// Reads the chunks the store holds, forms the others.
+    Read(&'k mut Kept),
+}
 
 /// The smallest gap (Hartree) that separates a band group from its neighbors.
 pub const SEPARATION: f64 = 1e-6;
@@ -202,7 +311,7 @@ impl<'a> Sampler<'a> {
         bands: &[Vec<usize>],
         visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
     ) -> Result<()> {
-        self.visit_at(mesh.points(), |i| mesh.point(i), bands, visit)
+        self.visit_at(mesh.points(), |i| mesh.point(i), bands, Reuse::No, visit)
     }
 
     /// [`Self::visit`] at the listed fractional `points` instead of a whole mesh: the zone of a
@@ -217,6 +326,46 @@ impl<'a> Sampler<'a> {
             points.len(),
             |i| points[i],
             bands,
+            Reuse::No,
+            |s, frame, _| visit(s, frame),
+        )
+    }
+
+    /// [`Self::visit_listed`] that keeps the matrices of the chunks `kept` admits, for
+    /// [`Self::visit_listed_kept`] over the same `points`. The frames are the same, whatever is
+    /// kept.
+    pub fn visit_listed_keeping(
+        &self,
+        points: &[[f64; 3]],
+        bands: &[Vec<usize>],
+        kept: &mut Kept,
+        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_at(
+            points.len(),
+            |i| points[i],
+            bands,
+            Reuse::Keep(kept),
+            |s, frame, _| visit(s, frame),
+        )
+    }
+
+    /// [`Self::visit_listed`] that reads the matrices of the chunks `kept` holds from a pass of
+    /// [`Self::visit_listed_keeping`] over the same `points` (each is dropped when its chunk has
+    /// been visited) and forms the others: the frames are the bits of [`Self::visit_listed`]'s,
+    /// whatever `kept` holds.
+    pub fn visit_listed_kept(
+        &self,
+        points: &[[f64; 3]],
+        bands: &[Vec<usize>],
+        kept: &mut Kept,
+        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_at(
+            points.len(),
+            |i| points[i],
+            bands,
+            Reuse::Read(kept),
             |s, frame, _| visit(s, frame),
         )
     }
@@ -228,6 +377,7 @@ impl<'a> Sampler<'a> {
         count: usize,
         at: impl Fn(usize) -> [f64; 3],
         bands: &[Vec<usize>],
+        mut reuse: Reuse<'_>,
         mut visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
     ) -> Result<()> {
         if bands.len() != self.channels() {
@@ -246,25 +396,69 @@ impl<'a> Sampler<'a> {
             .checked_add(product(&[c.m, c.m + c.p, 16, 4])?)
             .ok_or(Error::Overflow)?;
         let chunk = (crate::BLOCK_BYTES / per_point.max(1)).clamp(1, count.max(1));
+        // The matrices of a point the pass may keep: the overlap, the fixed and Löwdin matrices
+        // and the projections, and the spin-orbit block of a spinor crystal.
+        let matrices = product(&[c.m, 3 * c.m + c.p + if c.spinor { 4 * c.m } else { 0 }, 16])?;
         ctx.run(|| {
             for first in (0..count).step_by(chunk) {
                 let last = (first + chunk).min(count);
                 let fractional: Vec<[f64; 3]> = (first..last).map(&at).collect();
-                let weights = vec![1. / fractional.len() as f64; fractional.len()];
-                let points = self.setup.matrices_at(ctx, &fractional, &weights)?;
-                if points.len() != fractional.len() {
-                    return Err(invalid("the setup made the wrong number of mesh k-points"));
-                }
-                for point in points {
+                let served = match &mut reuse {
+                    Reuse::Read(kept) => kept.take(&fractional),
+                    _ => None,
+                };
+                let (points, hold) = match served {
+                    Some(chunk) => (chunk.points, Some(chunk.hold)),
+                    None => {
+                        // Reserved before the points are formed; refused, the chunk is formed
+                        // and dropped, and a pass that wants it again forms it again.
+                        let hold = match &mut reuse {
+                            Reuse::Keep(kept) => {
+                                kept.admit(ctx, fractional.len(), per_point, matrices)?
+                            }
+                            _ => None,
+                        };
+                        let weights = vec![1. / fractional.len() as f64; fractional.len()];
+                        let points = self.setup.matrices_at(ctx, &fractional, &weights)?;
+                        if points.len() != fractional.len() {
+                            return Err(invalid(
+                                "the setup made the wrong number of mesh k-points",
+                            ));
+                        }
+                        (points, hold)
+                    }
+                };
+                let mut each = |point: &super::KPoint| -> Result<()> {
                     for (s, selection) in bands.iter().enumerate() {
                         if selection.is_empty() {
                             continue;
                         }
                         visit(
                             s,
-                            Frame::from_point(self.crystal, self.state, &point, s, selection)?,
-                            &point,
+                            Frame::from_point(self.crystal, self.state, point, s, selection)?,
+                            point,
                         )?;
+                    }
+                    Ok(())
+                };
+                match (&mut reuse, hold) {
+                    (Reuse::Keep(kept), Some(hold)) => {
+                        for point in &points {
+                            each(point)?;
+                        }
+                        let bytes = product(&[fractional.len(), per_point])?;
+                        kept.push(KeptChunk {
+                            fractional,
+                            points,
+                            hold,
+                            bytes,
+                        });
+                    }
+                    // Each point is dropped once it has been visited, as before the store.
+                    _ => {
+                        for point in points {
+                            each(&point)?;
+                        }
                     }
                 }
             }

@@ -10,8 +10,80 @@ use super::{
 };
 use crate::MolecularIntegrals;
 use mandacaru_basis::RadialMemo;
-use mandacaru_math::Result;
+use mandacaru_math::{product, Context, Error, Reservation, Result};
 use nalgebra::{DMatrix, DMatrixView};
+
+/// The bytes of the list of the `reached` functions that reach a sphere (one index and one
+/// squared support radius each), which a piece builds for itself.
+fn list_bytes(reached: usize) -> Result<usize> {
+    product(&[reached, size_of::<(usize, f64)>()])
+}
+
+/// The bytes a piece of [`local_force`] holds besides its result (one force): the amplitudes of
+/// the `m` basis functions at a point and their weighted sums, and the list of the `reached`
+/// functions that reach the sphere.
+fn force_scratch(m: usize, reached: usize) -> Result<usize> {
+    product(&[m, 2, size_of::<f64>()])?
+        .checked_add(list_bytes(reached)?)
+        .ok_or(Error::Overflow)
+}
+
+/// The bytes a piece of [`local_pairs`] holds besides its result (three matrices of the `reached`
+/// functions, which the window of the run reserves): the block of values and the three blocks of
+/// slopes of [`LOCAL_BLOCK`] points, the transposed block that each product forms, and the list
+/// of the functions that reach the sphere.
+fn pair_scratch(reached: usize) -> Result<usize> {
+    product(&[reached, LOCAL_BLOCK, 5, size_of::<f64>()])?
+        .checked_add(list_bytes(reached)?)
+        .ok_or(Error::Overflow)
+}
+
+/// The scratch of one piece of [`local_force`]: reserved from the context at [`force_scratch`]
+/// before anything is allocated, and reachable only through this type, so a piece cannot hold
+/// buffers it has not reserved. `reached` yields the functions that reach the sphere.
+struct ForceScratch {
+    phi: Vec<f64>,
+    half: Vec<f64>,
+    active: Vec<(usize, f64)>,
+    _bytes: Reservation,
+}
+impl ForceScratch {
+    fn new(
+        ctx: &Context,
+        m: usize,
+        reached: impl Iterator<Item = (usize, f64)> + Clone,
+    ) -> Result<Self> {
+        let bytes = ctx.reserve(force_scratch(m, reached.clone().count())?)?;
+        Ok(Self {
+            phi: vec![0.; m],
+            half: vec![0.; m],
+            active: reached.collect(),
+            _bytes: bytes,
+        })
+    }
+}
+
+/// The scratch of one piece of [`local_pairs`], reserved at [`pair_scratch`] before it is
+/// allocated and reachable only through this type: the list of the functions that reach the
+/// sphere, the block of values and the three blocks of slopes.
+struct PairScratch {
+    active: Vec<(usize, f64)>,
+    values: Vec<f64>,
+    slopes: [Vec<f64>; 3],
+    _bytes: Reservation,
+}
+impl PairScratch {
+    fn new(ctx: &Context, reached: impl Iterator<Item = (usize, f64)> + Clone) -> Result<Self> {
+        let count = reached.clone().count();
+        let bytes = ctx.reserve(pair_scratch(count)?)?;
+        Ok(Self {
+            active: reached.collect(),
+            values: vec![0.; count * LOCAL_BLOCK],
+            slopes: [(); 3].map(|_| vec![0.; count * LOCAL_BLOCK]),
+            _bytes: bytes,
+        })
+    }
+}
 
 /// The width of the Gaussian that splits the ionic potential in the setup.
 pub(super) fn sigma(integrals: &MolecularIntegrals) -> f64 {
@@ -36,10 +108,19 @@ pub(super) fn local_force(
         let s = setup.atoms[a];
         let species = &setup.species[s];
         let (radius, _) = local_sphere(species, sigma);
+        // The scratch is reserved before it is allocated; the force is the result, which the
+        // window of the run reserves.
+        let ForceScratch {
+            mut phi,
+            mut half,
+            active: active_orbitals,
+            _bytes: _scratch,
+        } = ForceScratch::new(
+            &integrals.context,
+            m,
+            reach(integrals, positions[a], radius),
+        )?;
         let mut local_force = vec![0.; 3 * positions.len()];
-        let mut phi = vec![0.; m];
-        let mut half = vec![0.; m];
-        let active_orbitals = active(integrals, positions[a], radius);
         let mut memo = RadialMemo::default();
         // `g(r)` is radial: formed once per radius, not once per direction.
         let mut radial = (f64::NAN, 0.);
@@ -98,13 +179,19 @@ pub(super) fn local_force(
     };
 
     let mut total = vec![0.; 3 * positions.len()];
+    let mut running = 0;
+    for a in 0..n_atoms {
+        let (radius, _) = local_sphere(&setup.species[setup.atoms[a]], sigma);
+        let reached = reach(integrals, positions[a], radius).count();
+        running = running.max(force_scratch(m, reached)?);
+    }
     sphere_pieces(
         &integrals.context,
         n_atoms,
         LOCAL,
         PieceBytes {
-            // The pieces reserve nothing from the budget; a result is one force.
-            running: 0,
+            running,
+            // A result is one force.
             held: 8 * total.len(),
         },
         |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
@@ -122,12 +209,21 @@ pub(super) fn local_force(
 /// The basis functions some image of which reaches the sphere of radius `radius` about `center`,
 /// each with the square of its support radius.
 fn active(integrals: &MolecularIntegrals, center: [f64; 3], radius: f64) -> Vec<(usize, f64)> {
+    reach(integrals, center, radius).collect()
+}
+
+/// The functions of [`active`], one at a time: a count of them allocates nothing.
+fn reach(
+    integrals: &MolecularIntegrals,
+    center: [f64; 3],
+    radius: f64,
+) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
     integrals
         .basis
         .orbitals
         .iter()
         .enumerate()
-        .filter_map(|(i, orbital)| {
+        .filter_map(move |(i, orbital)| {
             let r_cut = match &orbital.radial {
                 mandacaru_basis::Radial::Tabulated(table) => {
                     *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
@@ -148,7 +244,6 @@ fn active(integrals: &MolecularIntegrals, center: [f64; 3], radius: f64) -> Vec<
                 None
             }
         })
-        .collect()
 }
 
 /// The short-range local potential's pair integrals around one atom: the basis functions that reach
@@ -182,16 +277,26 @@ pub(super) fn local_pairs(
         let species = &setup.species[setup.atoms[a]];
         active(integrals, positions[a], local_sphere(species, sigma).0)
     };
+    let reached_in = |a: usize| {
+        let species = &setup.species[setup.atoms[a]];
+        reach(integrals, positions[a], local_sphere(species, sigma).0)
+    };
+    let reached_of = |a: usize| reached_in(a).count();
     let compute_piece = |a: usize,
                          nodes: &SphereNodes,
                          piece: usize|
      -> Result<[DMatrix<f64>; 3]> {
         let species = &setup.species[setup.atoms[a]];
-        let active = active_of(a);
+        // The scratch is reserved before it is allocated; the three matrices are the result,
+        // which the window of the run reserves.
+        let PairScratch {
+            active,
+            mut values,
+            mut slopes,
+            _bytes: _scratch,
+        } = PairScratch::new(&integrals.context, reached_in(a))?;
         let na = active.len();
         let mut pairs = [(); 3].map(|_| DMatrix::<f64>::zeros(na, na));
-        let mut values = vec![0.; na * LOCAL_BLOCK];
-        let mut slopes = [(); 3].map(|_| vec![0.; na * LOCAL_BLOCK]);
         let mut held = 0;
         let flush =
             |held: usize, values: &[f64], slopes: &[Vec<f64>; 3], pairs: &mut [DMatrix<f64>; 3]| {
@@ -256,14 +361,17 @@ pub(super) fn local_pairs(
             }
         })
         .collect();
+    let mut running = 0;
+    for a in 0..n_atoms {
+        running = running.max(pair_scratch(reached_of(a))?);
+    }
     sphere_pieces(
         &integrals.context,
         n_atoms,
         LOCAL,
         PieceBytes {
-            // The pieces reserve nothing from the budget; a result is three matrices of the
-            // functions that reach the sphere.
-            running: 0,
+            running,
+            // A result is three matrices of the functions that reach the sphere.
             held: out
                 .iter()
                 .map(|around| 24 * around.orbitals.len().pow(2))
@@ -435,4 +543,72 @@ pub(super) fn core_force(
         }
     }
     force
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scratch_of_a_piece_is_its_blocks_and_its_list() {
+        // The pair integrals: the values, three axes of slopes and the transposed values that
+        // each product forms, five blocks of `reached x 256` doubles, and the list.
+        assert_eq!(pair_scratch(10).unwrap(), 5 * 10 * 256 * 8 + 10 * 16);
+        // The force: two vectors of the `m` functions, and the list.
+        assert_eq!(force_scratch(100, 10).unwrap(), 2 * 100 * 8 + 10 * 16);
+        assert_eq!(pair_scratch(0).unwrap(), 0);
+        assert!(matches!(pair_scratch(usize::MAX), Err(Error::Overflow)));
+        assert!(matches!(force_scratch(usize::MAX, 1), Err(Error::Overflow)));
+    }
+
+    /// Ten functions that reach a sphere, as the pieces' `reach` yields them.
+    fn reached() -> impl Iterator<Item = (usize, f64)> + Clone {
+        (0..10).map(|i| (i, 1.5))
+    }
+
+    /// What a context with exactly `bytes` free does with a piece's scratch: the figure is held
+    /// while the scratch lives and given back with it, and one byte less refuses by name.
+    fn assert_reserved<T>(bytes: usize, build: impl Fn(&Context) -> Result<T>, hold: impl Fn(&T)) {
+        let ctx = Context::new(Some(1), bytes).unwrap();
+        let scratch = build(&ctx).unwrap();
+        assert_eq!(ctx.memory_used(), bytes);
+        hold(&scratch);
+        drop(scratch);
+        assert_eq!(ctx.memory_used(), 0);
+        let ctx = Context::new(Some(1), bytes - 1).unwrap();
+        match build(&ctx) {
+            Err(Error::Budget {
+                requested,
+                available,
+            }) => assert_eq!((requested, available), (bytes, bytes - 1)),
+            Err(other) => panic!("expected a refusal by the budget, got {other:?}"),
+            Ok(_) => panic!("a budget one byte short held the scratch"),
+        }
+        assert_eq!(ctx.memory_used(), 0);
+    }
+
+    #[test]
+    fn the_scratch_of_a_piece_of_the_pairs_is_reserved_at_its_figure_before_it_is_allocated() {
+        assert_reserved(
+            pair_scratch(10).unwrap(),
+            |ctx| PairScratch::new(ctx, reached()),
+            |scratch| {
+                assert_eq!(scratch.active.len(), 10);
+                assert_eq!(scratch.values.len(), 10 * LOCAL_BLOCK);
+                assert!(scratch.slopes.iter().all(|s| s.len() == 10 * LOCAL_BLOCK));
+            },
+        );
+    }
+
+    #[test]
+    fn the_scratch_of_a_piece_of_the_force_is_reserved_at_its_figure_before_it_is_allocated() {
+        assert_reserved(
+            force_scratch(100, 10).unwrap(),
+            |ctx| ForceScratch::new(ctx, 100, reached()),
+            |scratch| {
+                assert_eq!(scratch.active.len(), 10);
+                assert_eq!((scratch.phi.len(), scratch.half.len()), (100, 100));
+            },
+        );
+    }
 }

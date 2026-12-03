@@ -3,6 +3,7 @@ mod berry_support;
 #[path = "../common/hubbard_support/mod.rs"]
 mod hubbard_support;
 mod periodic_hubbard_hybrid_support;
+mod periodic_ranks_support;
 mod periodic_reduced_mesh_support;
 #[path = "../common/periodic_screened_augmentation_support/mod.rs"]
 mod periodic_screened_augmentation_support;
@@ -27,6 +28,7 @@ mod double_group;
 mod kpath;
 mod node_map;
 mod periodic;
+mod periodic_dielectric_matrices;
 mod periodic_fields;
 mod periodic_hubbard;
 mod periodic_hubbard_hybrid;
@@ -42,6 +44,11 @@ mod periodic_layout;
 mod periodic_magnetic_symmetry;
 mod periodic_offload;
 mod periodic_point_group;
+mod periodic_ranks_derivatives;
+mod periodic_ranks_failure;
+mod periodic_ranks_memory;
+mod periodic_ranks_retry;
+mod periodic_ranks_scf;
 mod periodic_scalar_reduced_mesh;
 mod periodic_screened_augmentation;
 mod periodic_screened_augmentation_controls;

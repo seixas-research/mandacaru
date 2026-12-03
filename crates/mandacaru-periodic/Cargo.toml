@@ -13,6 +13,7 @@ mandacaru-models.workspace = true
 mandacaru-basis.workspace = true
 mandacaru-paw.workspace = true
 mandacaru-parquet.workspace = true
+mandacaru-transport.workspace = true
 nalgebra.workspace = true
 num-complex.workspace = true
 serde_json.workspace = true

@@ -63,7 +63,12 @@ fn sphere_panels(
     azimuthal: usize,
     mut visit: impl FnMut([f64; 3], f64, f64) -> Result<()>,
 ) -> Result<()> {
-    let nodes = SphereNodes::new(radius, panels, radial, polar, azimuthal)?;
+    let nodes = SphereNodes::new(
+        radius,
+        panels,
+        radial,
+        &SphereNodes::angular_rule(polar, azimuthal)?,
+    )?;
     for piece in 0..SPHERE_PIECES {
         nodes.visit(piece, &mut visit)?;
     }

@@ -1,7 +1,7 @@
 //! The reduction of fixed partial-sum units is bit-identical at every rank count.
 
 use super::group;
-use crate::{tree_sum, unit_range, Transport};
+use crate::{tree_sum, unit_range, InProcess, Transport};
 use mandacaru_math::Error;
 
 const UNITS: usize = 13;
@@ -143,5 +143,35 @@ fn a_reduction_over_no_units_or_the_wrong_shape_raises() {
     assert!(matches!(
         one.run(|rank| rank.sum_units(2, LEN, &[0.0; 5])),
         Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_malformed_reduction_is_refused_before_its_memory_is_asked_for() {
+    // A size no budget holds: the shape is checked first, so the error is the shape's, not an
+    // overflow of the reservation or a refusal of the budget.
+    let one = group(1);
+    assert!(matches!(
+        one.run(|rank| rank.sum_units(0, usize::MAX, &[])),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        one.run(|rank| rank.gather_units(0, usize::MAX, &[])),
+        Err(Error::Invalid(_))
+    ));
+    // A budget of a few bytes: the wrong number of units is still the shape's error.
+    let tiny = InProcess::new(1, 64).unwrap();
+    assert!(matches!(
+        tiny.run(|rank| rank.sum_units(2, LEN, &[0.0; 5])),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        tiny.run(|rank| rank.gather_units(2, LEN, &[0.0; 5])),
+        Err(Error::Invalid(_))
+    ));
+    // The same calls with the right shape reach the reservation and are refused by it.
+    assert!(matches!(
+        tiny.run(|rank| rank.sum_units(2, LEN, &[0.0; 6])),
+        Err(Error::Budget { .. })
     ));
 }

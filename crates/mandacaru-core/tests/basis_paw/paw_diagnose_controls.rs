@@ -326,3 +326,48 @@ fn local_potential_ghosts_uses_scalar_relativistic_all_electron_count() {
     let d_ghost = *found.get(&2).expect("unprojected l=2 ghost detected");
     assert!(d_ghost < -EXCITED_GHOST_MARGIN, "{d_ghost}");
 }
+
+/// `local_potential_ghosts` of `element` with the channel of angular momentum `l` taken away
+/// (so the local potential alone must account for it) and a Gaussian well of `depth` Hartree and
+/// 1/e radius 0.45 Bohr added; the reported depth of `l`, if any.
+fn unprojected_ghost(set: &str, element: &str, l: usize, depth: f64) -> Option<f64> {
+    use mandacaru_paw::diagnose::ghosts::local_potential_ghosts;
+    let mut b = bench(set, element);
+    b.smooth
+        .channels
+        .remove(&Key { l, kappa: None })
+        .expect("the channel exists");
+    add_well(&mut b.smooth, depth, 0.45);
+    let ae = AllElectron::new(
+        &b.atom,
+        b.smooth.atomic_number,
+        &b.smooth.frozen,
+        &b.smooth.semicore,
+    );
+    local_potential_ghosts(&b.ctx, &b.smooth, &ae)
+        .unwrap()
+        .get(&l)
+        .copied()
+}
+
+/// A valence level the unprojected channel merely displaces is no extra state: strontium's 4d
+/// (an atomic state below zero, which the bare local potential binds at -0.03 Ha) sits at
+/// -0.124 Ha under a deep narrow well, 24 mHa past `-EXCITED_GHOST_MARGIN`, with its atomic
+/// partner still at the shallow side of it. Counting only past the margin on both sides reported
+/// it as a ghost.
+#[test]
+fn a_valence_level_displaced_past_the_margin_is_no_ghost() {
+    assert_eq!(unprojected_ghost("lda-sr", "Sr", 2, 0.), None);
+    assert_eq!(unprojected_ghost("lda-sr", "Sr", 2, 40.), None);
+}
+
+/// A ghost is not hidden by the shallow atomic state of the channel: beryllium's local potential
+/// with a deep well binds its p levels at -4.64 and -0.033 Ha, the atom has its one 2p. Counting
+/// the smooth levels past the margin only (one) against the atomic states below zero (one) lost
+/// it; counting both below zero (two against one) reports the deepest level.
+#[test]
+fn a_ghost_is_not_hidden_behind_a_shallow_atomic_state() {
+    assert_eq!(unprojected_ghost("lda-sr", "Be", 1, 0.), None);
+    let ghost = unprojected_ghost("lda-sr", "Be", 1, 40.).expect("the p ghost is reported");
+    assert!(ghost < -4., "{ghost}");
+}

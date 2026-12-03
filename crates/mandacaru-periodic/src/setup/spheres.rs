@@ -694,7 +694,32 @@ pub fn weighted_cross(
     sphere: &Sphere,
     weights: &[f64],
 ) -> Result<Gram> {
-    if weights.len() != sphere.len() || kpoints.is_empty() {
+    weighted_cross_among(
+        ctx,
+        bra,
+        bra_axis,
+        ket,
+        lattice,
+        (kpoints, kpoints.len()),
+        sphere,
+        weights,
+    )
+}
+
+/// [`weighted_cross`] for the `kpoints` that are some of the `among` points of a crystal: the
+/// chunk size of the quadrature is that of the whole list ([`chunk_size`]), so a point's matrix
+/// is the one the whole list gives, bit for bit, whichever points the call holds.
+pub(crate) fn weighted_cross_among(
+    ctx: &Context,
+    bra: &Shells,
+    bra_axis: Option<usize>,
+    ket: Option<&Shells>,
+    lattice: &Matrix3<f64>,
+    (kpoints, among): (&[[f64; 3]], usize),
+    sphere: &Sphere,
+    weights: &[f64],
+) -> Result<Gram> {
+    if weights.len() != sphere.len() || kpoints.is_empty() || among < kpoints.len() {
         return Err(Error::Invalid(
             "a sphere matrix needs one weight per point and a k-point".into(),
         ));
@@ -726,7 +751,7 @@ pub fn weighted_cross(
         kpoints,
     };
     let functions = nb + if right.is_some() { nc } else { 0 };
-    let size = chunk_size(nk, functions);
+    let size = chunk_size(among, functions);
     // One chunk's `nk` blocks `<bra_k| w |ket_k>`, its Bloch sums formed by single-threaded
     // kernels on the lane that runs it.
     let chunk = |range: Range<usize>| -> Result<Vec<DMatrix<Complex64>>> {

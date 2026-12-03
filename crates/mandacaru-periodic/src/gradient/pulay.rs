@@ -8,6 +8,7 @@
 //! added to the owner of `mu` (the rows) and subtracted from the owner of `p` (the columns).
 //! The +U operator joins `D_ion` here and nowhere else.
 use super::{invalid, spin_orbit::Gradient, Derivatives, Frozen, Matrix, Term};
+use crate::ranks::Ranks;
 use mandacaru_math::{Result, C64};
 
 /// `dE/dtau` per atom, matrix terms only.
@@ -102,10 +103,87 @@ struct KData {
     spin_orbit: Option<(Matrix, [Matrix; 3])>,
 }
 
+impl KData {
+    /// The bytes this point's derivative data holds, from the shapes of its matrices.
+    fn bytes(&self) -> usize {
+        let matrix = |m: &Matrix| m.len() * std::mem::size_of::<C64>();
+        let triple = |ms: &[Matrix; 3]| ms.iter().map(matrix).sum::<usize>();
+        let spins: usize = self
+            .spins
+            .iter()
+            .map(|(crosses, spheres)| {
+                crosses.iter().map(|(_, g)| triple(g)).sum::<usize>()
+                    + spheres.iter().map(triple).sum::<usize>()
+            })
+            .sum();
+        let spin_orbit = self
+            .spin_orbit
+            .as_ref()
+            .map_or(0, |(c, g)| matrix(c) + triple(g));
+        matrix(&self.c) + triple(&self.gc) + spins + spin_orbit
+    }
+}
+
+impl super::Accumulator for Pulay {
+    fn numbers(&self) -> usize {
+        7 * self.overlap.len() * 3
+    }
+
+    /// The seven per-atom sums the points add to, in a fixed order (a spinor's sum, which no group
+    /// of ranks forms, is not among them).
+    fn pack(&self, into: &mut Vec<f64>) {
+        for part in [
+            &self.overlap,
+            &self.kinetic,
+            &self.local,
+            &self.short_range,
+            &self.kinetic_density,
+            &self.rows,
+            &self.columns,
+        ] {
+            into.extend(part.iter().flatten());
+        }
+    }
+
+    fn unpack(&mut self, from: &[f64]) -> Result<()> {
+        let atoms = self.overlap.len();
+        if from.len() != 7 * atoms * 3 {
+            return Err(invalid("a force sum arrived with the wrong length"));
+        }
+        let mut numbers = from.iter().copied();
+        for part in [
+            &mut self.overlap,
+            &mut self.kinetic,
+            &mut self.local,
+            &mut self.short_range,
+            &mut self.kinetic_density,
+            &mut self.rows,
+            &mut self.columns,
+        ] {
+            for atom in part.iter_mut() {
+                for value in atom.iter_mut() {
+                    *value = numbers.next().unwrap_or(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Pulay> {
+    contract_on(d, Ranks::whole(), frozen)
+}
+
+/// [`contract`] with the k-points split across `ranks` ([`super::kpoint_fold`]).
+pub(crate) fn contract_on<D: Derivatives>(
+    d: &D,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<D::Fields>,
+) -> Result<Pulay> {
     let reference = d.layout().reference;
     contract_matrices_with_orthonormal(
         d,
+        ranks,
         &frozen.fields,
         frozen.hubbard.as_deref(),
         frozen.hubbard_orthonormal.as_ref(),
@@ -127,17 +205,24 @@ pub fn contract_matrices<D: Derivatives>(
     extra: Option<&[Matrix]>,
     matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
 ) -> Result<Pulay> {
-    contract_matrices_with_orthonormal(d, fields, extra, None, matrices)
+    contract_matrices_with_orthonormal(d, Ranks::whole(), fields, extra, None, matrices)
 }
 
 fn contract_matrices_with_orthonormal<D: Derivatives>(
     d: &D,
+    ranks: Ranks<'_>,
     fields: &D::Fields,
     extra: Option<&[Matrix]>,
     orthonormal: Option<&super::OrthonormalHubbard>,
     matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
 ) -> Result<Pulay> {
     let l = d.layout();
+    if !ranks.is_whole() && (l.request.spinor || extra.is_some() || orthonormal.is_some()) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the force of a spin-orbit or DFT+U crystal does not split its k-points across ranks"
+                .into(),
+        ));
+    }
     let mut out = Pulay::new(l.atoms);
     let terms = Term::of(&l.request.functional)?;
     // What one point holds: C, G_C (m x p), per spin the term crosses and the spheres (m x m).
@@ -176,7 +261,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
         })
     };
     // The contraction of each point in k order, as the serial loop ran it.
-    let consume = |k: usize, data: KData| -> Result<()> {
+    let consume = |out: &mut Pulay, k: usize, data: KData| -> Result<()> {
         let KData {
             c,
             gc,
@@ -253,6 +338,14 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
     };
     d.prepare()?;
     let _stage = d.context().map(|c| c.stage("force k-point terms"));
-    super::kpoint_windows(d.context(), l.weights.len(), per_lane, produce, consume)?;
+    super::kpoint_fold(
+        ranks,
+        d.context(),
+        ranks.share(l.weights.len()).points,
+        per_lane,
+        (produce, KData::bytes),
+        &mut out,
+        consume,
+    )?;
     Ok(out)
 }

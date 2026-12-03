@@ -7,8 +7,8 @@
 //! `dE_C = 2 Re sum_{mu,p} dC_ab[mu,p] Z[p,mu]`. Nothing is owner-masked; the +U operator joins
 //! `D_ion` here and nowhere else, so `-W dS` carries it through the bands.
 use super::{spin_orbit, SpinMatrices, Strain, Tensor};
-use crate::{gradient::Frozen, gradient::Matrix, gradient::Term};
-use mandacaru_math::{Result, C64};
+use crate::{gradient::Frozen, gradient::Matrix, gradient::Term, ranks::Ranks};
+use mandacaru_math::{product, Result, C64};
 
 /// The five matrix terms, `dE/d eps_ab`.
 pub struct Terms {
@@ -62,8 +62,61 @@ struct KData {
     spin_orbit: Vec<Vec<f64>>,
 }
 
+impl KData {
+    /// The numbers of one point in a fixed order: per spin channel, its terms by direction, then
+    /// its projection by direction (a spinor's share is not among them: no group of ranks forms
+    /// it).
+    fn flatten(&self, into: &mut Vec<f64>) {
+        for (per_term, projection) in self.terms.iter().zip(&self.projection) {
+            for values in per_term {
+                into.extend_from_slice(values);
+            }
+            into.extend_from_slice(projection);
+        }
+    }
+
+    /// The inverse of [`KData::flatten`] for `spins` channels, `terms` terms and `n` directions.
+    fn unflatten(numbers: &[f64], (spins, terms, n): (usize, usize, usize)) -> Result<Self> {
+        if numbers.len() != spins * (terms + 1) * n {
+            return Err(mandacaru_math::Error::Invalid(
+                "a k-point's strain terms arrived with the wrong length".into(),
+            ));
+        }
+        let mut chunks = numbers.chunks(n);
+        let mut data = KData {
+            terms: Vec::with_capacity(spins),
+            projection: Vec::with_capacity(spins),
+            spin_orbit: Vec::new(),
+        };
+        for _ in 0..spins {
+            data.terms
+                .push(chunks.by_ref().take(terms).map(<[f64]>::to_vec).collect());
+            data.projection
+                .push(chunks.next().map(<[f64]>::to_vec).unwrap_or_default());
+        }
+        Ok(data)
+    }
+}
+
 pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
+    contract_on(s, Ranks::whole(), frozen)
+}
+
+/// [`contract`] with the k-points split across `ranks`: every rank forms the terms of the points
+/// it owns, the ranks gather them in the order of the points, and each adds them as one process
+/// does.
+pub(crate) fn contract_on<S: Strain>(
+    s: &S,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<S::Fields>,
+) -> Result<Terms> {
     let l = s.layout();
+    if !ranks.is_whole() && (l.request.spinor || frozen.hubbard_orthonormal.is_some()) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the stress of a spin-orbit or DFT+U crystal does not split its k-points across ranks"
+                .into(),
+        ));
+    }
     let directions = s.directions();
     let n = directions.len();
     let terms = Term::of(&l.request.functional)?;
@@ -157,7 +210,33 @@ pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
         Ok(())
     };
     s.prepare()?;
-    crate::gradient::kpoint_windows(s.context(), l.weights.len(), per_lane, produce, consume)?;
+    let (nk, mut consume) = (l.weights.len(), consume);
+    if ranks.is_whole() {
+        crate::gradient::kpoint_windows(s.context(), nk, per_lane, produce, consume)?;
+    } else {
+        let width = (l.spins, terms.len(), n);
+        let share = ranks.share(nk);
+        let each = l.spins * (terms.len() + 1) * n;
+        // The flattened data of this rank's points and, after the gather, those of every rank:
+        // both reserved before they are built (the gather holds its own copies while it runs).
+        let _own = ranks.hold(product(&[share.points.len(), each])?)?;
+        let _all = ranks.hold(product(&[nk, each])?)?;
+        let mut own = Vec::with_capacity(share.points.len() * each);
+        crate::gradient::kpoint_windows_range(
+            s.context(),
+            share.points.clone(),
+            per_lane,
+            produce,
+            |_, data: KData| {
+                data.flatten(&mut own);
+                Ok(())
+            },
+        )?;
+        let all = ranks.gather(nk, each, &own)?;
+        for (k, numbers) in all.chunks(each).enumerate() {
+            consume(k, KData::unflatten(numbers, width)?)?;
+        }
+    }
     let [overlap, kinetic, local, short_range, projection, kinetic_density, spin_orbit] =
         std::array::from_fn(|i| directions.assemble(&sums[i]));
     Ok(Terms {

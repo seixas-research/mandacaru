@@ -11,7 +11,7 @@
 //! the group. Sends never block (the channels are unbounded), so a collective in which every
 //! rank sends before it receives cannot deadlock.
 
-use crate::transport::{payload_bytes, Traffic, Transport};
+use crate::transport::{payload_bytes, Channel, Traffic, Transport};
 use mandacaru_math::{Context, Error, Result};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -44,7 +44,7 @@ pub fn rank_memory(node_bytes: usize, ranks_per_node: usize) -> Result<usize> {
 enum Kind {
     Broadcast(usize),
     AllGather,
-    Point(u32),
+    Point(Channel),
 }
 
 impl std::fmt::Display for Kind {
@@ -52,7 +52,10 @@ impl std::fmt::Display for Kind {
         match self {
             Self::Broadcast(root) => write!(f, "a broadcast from rank {root}"),
             Self::AllGather => f.write_str("an all-gather"),
-            Self::Point(tag) => write!(f, "a point-to-point message with tag {tag}"),
+            Self::Point(Channel::Tag(tag)) => {
+                write!(f, "a point-to-point message with tag {tag}")
+            }
+            Self::Point(Channel::Fold) => f.write_str("the hand-over of an ordered fold"),
         }
     }
 }
@@ -384,13 +387,13 @@ impl Transport for InProcessRank {
             .collect()
     }
 
-    fn send(&self, to: usize, tag: u32, data: &[f64]) -> Result<()> {
+    fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
         self.check_peer(to, "send to")?;
-        self.post(to, Kind::Point(tag), data)
+        self.post(to, Kind::Point(channel), data)
     }
 
-    fn receive(&self, from: usize, tag: u32) -> Result<Vec<f64>> {
+    fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
         self.check_peer(from, "receive from")?;
-        self.take(from, Kind::Point(tag))
+        self.take(from, Kind::Point(channel))
     }
 }

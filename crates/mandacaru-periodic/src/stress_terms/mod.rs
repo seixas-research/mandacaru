@@ -75,6 +75,7 @@ pub use directions::{Direction, Directions};
 use super::{
     gradient::{Frozen, Layout, Matrix, SpinOrbit, Term},
     invalid,
+    ranks::Ranks,
 };
 use mandacaru_math::{Error, Result, C64};
 use mandacaru_models as models;
@@ -385,10 +386,19 @@ fn validate<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<()> {
 /// The stress of a consistent frozen state (no re-diagonalization): refuses what is not
 /// differentiated, contracts every term.
 pub fn stress<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Stress> {
+    stress_on(s, Ranks::whole(), frozen)
+}
+
+/// [`stress`] with the k-points split across `ranks`.
+pub(crate) fn stress_on<S: Strain>(
+    s: &S,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<S::Fields>,
+) -> Result<Stress> {
     check_request(s.layout())?;
     validate(s, frozen)?;
     Ok(Stress::new(
-        contract(s, frozen)?,
+        contract_on(s, ranks, frozen)?,
         s.volume(),
         s.directions().is_all_entries(),
     ))
@@ -416,7 +426,16 @@ pub fn stress_hybrid<S: Strain>(
 
 /// The term-by-term contraction on a consistent frozen state.
 pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Breakdown> {
+    contract_on(s, Ranks::whole(), frozen)
+}
+
+/// [`contract`] with the k-points split across `ranks` ([`pulay::contract_on`]).
+pub(crate) fn contract_on<S: Strain>(
+    s: &S,
+    ranks: Ranks<'_>,
+    frozen: &Frozen<S::Fields>,
+) -> Result<Breakdown> {
     validate(s, frozen)?;
     // The term loop of the strain derivative (`derivative_terms`).
-    crate::derivative_terms::stress(s, frozen)
+    crate::derivative_terms::stress(s, ranks, frozen)
 }

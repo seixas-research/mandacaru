@@ -49,7 +49,7 @@ use crate::{
     gradient::scf, gradient::scf::OutputFields, gradient::spinor::doubled,
     gradient::spinor::doubled_layout, gradient::Bands, gradient::Dense, gradient::Derivatives,
     gradient::Hubbard, gradient::Layout, gradient::SpinOrbit, gradient::State, gradient::Term,
-    hybrid_gradient, invalid, point_group::PointGroup, Crystal, Options,
+    hybrid_gradient, invalid, point_group::PointGroup, ranks::Ranks, Crystal, Options,
 };
 use mandacaru_math::{Context, Error, Reservation, Result, SpatialGrid, C64};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -682,6 +682,10 @@ impl Derivatives for SetupDerivatives<'_> {
     }
 
     fn fields(&self, state: &State, q: &[C64]) -> Result<Fields> {
+        self.fields_on(Ranks::whole(), state, q)
+    }
+
+    fn fields_on(&self, ranks: Ranks<'_>, state: &State, q: &[C64]) -> Result<Fields> {
         let Some((crystal, options)) = &self.scf else {
             return Err(Error::Unsupported(
                 "the potentials of a density need the SCF crystal: tie the geometry to it with \
@@ -696,7 +700,7 @@ impl Derivatives for SetupDerivatives<'_> {
         let mesh_bytes =
             mandacaru_math::product(&[crystal.field_channels() * n + n + 2 * n + 2 * q.len(), 8])?;
         let band_bytes = mandacaru_math::product(&[
-            self.layout.spins * self.layout.weights.len(),
+            self.layout.spins * crystal.share.points.len(),
             m * m * 16 + 2 * m * 8,
         ])?;
         let held = self.ctx.reserve(mesh_bytes + band_bytes)?;
@@ -708,10 +712,11 @@ impl Derivatives for SetupDerivatives<'_> {
         };
         let _transient = self.ctx.reserve(exchange_bytes)?;
         let densities = scf::densities(crystal, &state.bands)?;
-        let output = scf::output_fields(crystal, &densities, q)?;
+        let output = scf::output_fields_on(crystal, ranks, &densities, q)?;
         let exchange = scf::exchange_operators(crystal, &densities, options.exxdiv_treatment)?;
         let hubbard = scf::hubbard_operators_per_k(crystal, &densities)?;
-        let bands = scf::rediagonalize_per_k(crystal, &output, options, &exchange, &hubbard)?;
+        let bands =
+            scf::rediagonalize_per_k_on(crystal, ranks, &output, options, &exchange, &hubbard)?;
         let OutputFields {
             local,
             moments,

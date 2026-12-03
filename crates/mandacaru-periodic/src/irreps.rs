@@ -98,6 +98,9 @@ pub enum WholeReason {
     /// The blocks were built, but the Hamiltonian of the last iteration has a part between them
     /// above [`COUPLING_TOLERANCE`], so that iteration solved the point whole.
     HamiltonianCoupled { coupling: f64 },
+    /// The point belongs to another rank of a group the crystal is split across: this rank did
+    /// not solve it, so it holds no record of how.
+    OtherRank,
 }
 
 impl std::fmt::Display for WholeReason {
@@ -126,6 +129,7 @@ impl std::fmt::Display for WholeReason {
                 "the Hamiltonian couples the blocks by {coupling:.2e} Ha (more than \
                  {COUPLING_TOLERANCE:.0e})"
             ),
+            Self::OtherRank => write!(f, "the point belongs to another rank"),
         }
     }
 }
@@ -528,7 +532,29 @@ impl IrrepProjectors {
 /// reservations are returned with the record (hold them as long as the blocks are used); a point
 /// whose projectors do not fit in what the budget has left is whole, [`WholeReason::Budget`].
 pub fn irrep_blocking(c: &Crystal) -> Result<(Vec<KBlocking>, Vec<Reservation>)> {
-    let points = c.context.map_independent(c.points.len(), |index| {
+    irrep_blocking_among(c, 0..c.points.len())
+}
+
+/// [`irrep_blocking`] of the points `owned` of a crystal split across ranks: the other points are
+/// [`WholeReason::OtherRank`], with no projectors. `owned` is within the crystal's share.
+pub(crate) fn irrep_blocking_among(
+    c: &Crystal,
+    owned: std::ops::Range<usize>,
+) -> Result<(Vec<KBlocking>, Vec<Reservation>)> {
+    if owned.start > owned.end || owned.end > c.points.len() {
+        return Err(invalid(format!(
+            "the points {}..{} are not points of a crystal of {} k-points",
+            owned.start,
+            owned.end,
+            c.points.len()
+        )));
+    }
+    if owned.start < c.share.points.start || owned.end > c.share.points.end {
+        c.require_whole("the irrep blocking of points this rank does not hold")?;
+    }
+    let first = owned.start;
+    let points = c.context.map_independent(owned.len(), |offset| {
+        let index = first + offset;
         let how = IrrepProjectors::for_crystal_point(c, &c.points[index])?;
         let KBlocking::Blocked(projectors) = &how else {
             return Ok((how, None));
@@ -541,12 +567,15 @@ pub fn irrep_blocking(c: &Crystal) -> Result<(Vec<KBlocking>, Vec<Reservation>)>
             Err(error) => Err(error),
         }
     })?;
-    let mut blocking = Vec::with_capacity(points.len());
+    let elsewhere = || KBlocking::Whole(WholeReason::OtherRank);
+    let mut blocking = Vec::with_capacity(c.points.len());
+    blocking.extend((0..owned.start).map(|_| elsewhere()));
     let mut held = Vec::new();
     for (how, reservation) in points {
         blocking.push(how);
         held.extend(reservation);
     }
+    blocking.extend((owned.end..c.points.len()).map(|_| elsewhere()));
     Ok((blocking, held))
 }
 

@@ -13,6 +13,12 @@
 //!   of them, the units are gathered raw, and every rank combines all of them in one fixed tree
 //!   over the unit indices ([`tree_sum`]). Nothing is summed per rank, so the bits are those of
 //!   the serial sum at 1, 2, 3, 4 or 7 ranks, and every rank holds the same bits.
+//! - **A sum that is a fixed-order fold keeps its bits.** The fixed tree regroups the additions
+//!   of a serial loop, so a calculation whose single-process result must not change uses the
+//!   two ordered operations instead: [`Transport::gather_units`] hands every rank all the units
+//!   in index order for it to fold itself, and [`Transport::fold_in_rank_order`] passes one
+//!   accumulator from rank to rank so that each rank's additions follow the lower ranks', which
+//!   is the serial loop's order of floating-point operations at any rank count.
 //! - **Every operation is counted.** [`Transport::traffic`] reports the payload bytes and messages
 //!   a rank sent and received, by the formulas of [`Traffic`]; they depend on the operations
 //!   called and not on the backend, which is what a cluster run is predicted from.
@@ -70,7 +76,7 @@ mod transport;
 pub mod units;
 
 pub use in_process::{rank_memory, InProcess, InProcessRank, MAX_RANKS};
-pub use transport::{Traffic, Transport};
+pub use transport::{Channel, Traffic, Transport};
 pub use units::{tree_sum, unit_range};
 
 #[cfg(test)]

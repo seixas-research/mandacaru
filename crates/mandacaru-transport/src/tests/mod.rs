@@ -4,6 +4,7 @@ mod budget;
 mod counters;
 mod exchange;
 mod failure;
+mod ordered;
 mod reduction;
 
 use crate::InProcess;

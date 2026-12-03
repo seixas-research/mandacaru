@@ -277,7 +277,11 @@ class TestCrystalFilePrecision:
 
 
 class TestMemoryBudget:
-    """With 0.85 x the float64 peak, float64 cannot run and float32 can."""
+    """With 0.85 x the float64 peak, float64 cannot run and float32 can.
+
+    One thread: with more, the Cholesky step gives up a lane to fit a smaller
+    budget, so float64 would fit too and the comparison would test the lanes.
+    """
 
     @staticmethod
     def _run(precision, limit):
@@ -285,7 +289,7 @@ class TestMemoryBudget:
         atoms.center(vacuum=4.0)
         with Mandacaru(method="rhf", basis={"name": "NAO", "size": "DZ"},
                        grid_spacing=.25, precision=precision,
-                       parallelization={"threads": 2}, resources={"memory_limit_bytes": limit}) as calc:
+                       parallelization={"threads": 1}, resources={"memory_limit_bytes": limit}) as calc:
             atoms.calc = calc
             energy = atoms.get_potential_energy()
             return energy / HARTREE_TO_EV, calc.context.memory_peak_bytes

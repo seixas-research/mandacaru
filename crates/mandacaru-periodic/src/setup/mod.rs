@@ -42,7 +42,13 @@ pub use parse::{
 pub use provider::{Core, Inputs, Operators, SetupDerivatives};
 pub use symmetry::Symmetry;
 
-use crate::{input::Crystal, input::CrystalComponents, input::KPoint, invalid};
+use crate::{
+    input::Crystal,
+    input::CrystalComponents,
+    input::KPoint,
+    invalid,
+    ranks::{refuse_on_group, Distributed, Features, Ranks, Share},
+};
 use mandacaru_math::{
     product, storage::ComplexSamples, storage::Precision, Context, Result, SpatialGrid,
 };
@@ -148,6 +154,41 @@ impl PeriodicSetup {
 
     /// Build the full [`Crystal`] structure ready for the Kohn-Sham SCF solver.
     pub fn build(&self, ctx: &Context) -> Result<Crystal> {
+        self.build_share(ctx, &Share::whole(self.kpoints_cart.len()))
+    }
+
+    /// Build the crystal of this rank of `ranks`: the matrices of the k-points the rank owns
+    /// ([`Ranks::share`]) on the rank's own context, placeholders for the other ranks' points.
+    /// Every rank builds from the same setup; the crystal is solved and differentiated on the
+    /// same group ([`Distributed::solve_on`](crate::ranks::Distributed::solve_on),
+    /// [`Response::breakdown_on`](crate::response::Response::breakdown_on)). One rank builds
+    /// the whole crystal, on its context. A group of more ranks than k-points raises.
+    pub fn build_on(&self, ranks: Ranks<'_>) -> Result<Distributed> {
+        let ctx = ranks
+            .context()
+            .ok_or_else(|| invalid("a crystal built on one process takes its own context"))?;
+        let points = self.kpoints_cart.len();
+        if ranks.size() > points {
+            return Err(invalid(format!(
+                "{} ranks cannot share {points} k-points: a rank owns at least one point",
+                ranks.size()
+            )));
+        }
+        let share = ranks.share(points);
+        if !share.is_whole() {
+            let definition = mandacaru_models::functional(&self.functional)?;
+            refuse_on_group(Features {
+                spinor: self.spinor,
+                hubbard: self.hubbard.as_ref().is_some_and(|h| h.is_active()),
+                hybrid: definition.screened_exchange.is_some(),
+                meta_gga: definition.requires_tau,
+                shifts: false,
+            })?;
+        }
+        Ok(Distributed::new(self.build_share(ctx, &share)?))
+    }
+
+    fn build_share(&self, ctx: &Context, share: &Share) -> Result<Crystal> {
         let m = self.shells.functions();
         let p = self.projectors.len();
         let n_ch = self.channels.len();
@@ -179,7 +220,7 @@ impl PeriodicSetup {
             sigma: self.sigma,
             precision: self.precision,
         };
-        let points = matrices::kpoint_matrices(ctx, &assembly)?;
+        let points = matrices::kpoint_matrices_for(ctx, &assembly, share)?;
 
         // 3. Compensation multipole blocks
         // Reuse the operators already assembled for the k-point matrices.
@@ -467,7 +508,9 @@ impl PeriodicSetup {
         };
 
         let _assembly = ctx.stage("setup assembly");
-        Crystal::from_components(ctx, components)
+        let mut crystal = Crystal::from_components(ctx, components)?;
+        crystal.share = share.clone();
+        Ok(crystal)
     }
 
     /// The Cartesian wave vectors (1/Bohr) of fractional ones, `k = 2 pi L^-T f`: the vectors
