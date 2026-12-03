@@ -537,3 +537,61 @@ fn the_momentum_pruned_pool_reaches_the_energy_of_the_whole_pool() {
         "the pruned pool reaches {e_pruned}, the whole pool {e_full}"
     );
 }
+
+#[test]
+fn k_space_tapering_recovers_momentum_parity_and_preserves_fci_energy() {
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    let (integrals, rhf) = chain(&ctx, 4, PLAIN);
+    let active = r#"{"orbitals": 4, "method": "energy"}"#;
+    let (model, momentum) = rhf
+        .bloch_model(&integrals, Some(active), Representation::Dense)
+        .unwrap();
+    let untapered = model
+        .problem_with(
+            &ctx,
+            &ProblemOptions {
+                bloch_momentum: Some(momentum.clone()),
+                taper: false,
+                ..adapt_options()
+            },
+        )
+        .unwrap();
+    let tapered = model
+        .problem_with(
+            &ctx,
+            &ProblemOptions {
+                bloch_momentum: Some(momentum),
+                taper: true,
+                ..adapt_options()
+            },
+        )
+        .unwrap();
+    let taper_info = tapered
+        .taper
+        .as_ref()
+        .expect("expected Z2 tapering on (4,1,1) k-space model");
+    assert!(tapered.n_qubits() < untapered.n_qubits());
+    assert!(
+        taper_info.generators.len() >= 3,
+        "expected momentum-parity + spin-parity generators, got {:?}",
+        taper_info.generators
+    );
+    let ground_energy = |prob: &mandacaru_quantum::QuantumProblem| {
+        let basis = prob.register("exact").unwrap();
+        let dense = prob.hamiltonian.dense(&ctx, basis).unwrap();
+        let d = basis.len();
+        let matrix = DMatrix::from_fn(d, d, |r, c| dense.as_slice()[r * d + c]);
+        matrix
+            .symmetric_eigen()
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+    };
+    let e_untapered = ground_energy(&untapered);
+    let e_tapered = ground_energy(&tapered);
+    assert!(
+        (e_tapered - e_untapered).abs() < 1e-10,
+        "tapered {e_tapered} vs untapered {e_untapered}"
+    );
+}

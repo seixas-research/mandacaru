@@ -47,7 +47,7 @@ pub fn radii_of(first: &PawDataset) -> BTreeMap<usize, f64> {
 /// `own`, in the order they are tried.
 pub fn plan(recipe: &Recipe, own: &BTreeMap<usize, f64>) -> Vec<Attempt> {
     let unitary = || Recipe {
-        norm_deficit: 0.,
+        norm_deficit: Some(0.),
         ..recipe.clone()
     };
     let mut out = vec![Attempt {

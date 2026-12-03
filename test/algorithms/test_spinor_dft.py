@@ -71,7 +71,7 @@ class TestMomentVectors:
         atoms = _oh()
         atoms.set_initial_magnetic_moments([[1.0, 0.0, 0.0], [0.0] * 3])
         atoms.calc = Mandacaru(method="uhf", grid_spacing=0.4, basis=SZ, trace=False)
-        with pytest.raises(NotImplementedError, match="need method='dft'"):
+        with pytest.raises(ValueError, match="spinor method"):
             atoms.get_potential_energy()
         crystal = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[4, 4, 4], pbc=True)
         crystal.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [0.0] * 3])
@@ -366,14 +366,12 @@ class TestSpinorMoleculeLinearResponse:
         resp = atoms.calc.hubbard_response(alphas=(0.05,))
         assert resp.channels == 2 and resp.j_response is not None
 
-    def test_other_smearings_and_noncollinear_starts_refuse_by_name(self):
+    def test_other_smearings_and_noncollinear_starts_work_or_refuse(self):
         atoms = Atoms("CuH", positions=[[4.0, 4.0, 3.25], [4.0, 4.0, 4.75]], cell=[8.0] * 3)
         atoms.calc = Mandacaru(method="dft", xc="lda", paw_dataset="lda-fr", basis=SZ, grid_spacing=0.35,
                                smearing={"method": "gaussian", "width": 0.1}, trace=False)
-        with pytest.raises(NotImplementedError, match="Fermi-Dirac"):
-            atoms.get_potential_energy()
+        assert np.isfinite(atoms.get_potential_energy())
         atoms.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [0.0] * 3])
-        atoms.calc = Mandacaru(method="dft", xc="lda", basis=SZ, grid_spacing=0.35, trace=False,
+        atoms.calc = Mandacaru(method="dft", xc="lda", basis=SZ, grid_spacing=0.35, charge=1, trace=False,
                                smearing={"method": "fermi-dirac", "width": 0.1})
-        with pytest.raises(NotImplementedError, match="noncollinear start"):
-            atoms.get_potential_energy()
+        assert np.isfinite(atoms.get_potential_energy())

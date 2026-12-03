@@ -170,10 +170,10 @@ pub struct HartreeFockChannel {
 }
 
 /// The [`HartreeFockChannel`]s of `dataset`, the molecule's own one-center operator (one owner for
-/// the molecule and the supercell). A frozen core whose record has no core states, or a
-/// partially filled one, is refused by name, as in the molecule. A spin-orbit dataset is read for
-/// its scalar channels (the molecule reads it the same way); its spin-orbit projector term is not
-/// in the operator, the crystal carries it apart.
+/// the molecule and the supercell). A frozen core whose record has no core states for a nonzero
+/// core is refused by name, as in the molecule; an open core uses its spin-averaged fractional
+/// occupation. A spin-orbit dataset is read for its scalar channels (the molecule reads it the
+/// same way); its spin-orbit projector term is not in the operator, the crystal carries it apart.
 pub fn hartree_fock_onsite_channels(
     ctx: &Context,
     dataset: &super::record::PawDataset,

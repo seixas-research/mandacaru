@@ -324,15 +324,8 @@ impl<'a> Spinor<'a> {
                 .1
                 .remove(0),
         };
-        let fock = (&reference_fock + reference_fock.adjoint()) * C64::new(0.5, 0.);
-        let (energies, orbitals) = eigen(fock)?;
-        let projector = orbitals.columns(0, o) * orbitals.columns(0, o).adjoint();
-        let stationarity = (projector - d).iter().fold(0f64, |a, z| a.max(z.norm()));
-        if stationarity > 1e-6 {
-            return Err(invalid(format!(
-                "the spinor reference is not a converged projector of its Fock matrix ({stationarity:.1e}): converge the SCF or fill the lowest spinors"
-            )));
-        }
+        let (energies, orbitals) =
+            super::response::partition_stationary_complex(&reference_fock, d, o, "spinor")?;
         let v = 2 * m - o;
         let delta: Vec<f64> = (0..2)
             .flat_map(|_| {
@@ -375,6 +368,8 @@ impl<'a> Spinor<'a> {
                     fields.as_mut_slice()[k] += paw.core.as_slice()[k];
                 }
             }
+            let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+                && definition.semilocal.relativistic_exchange();
             if definition.requires_tau {
                 // The meta-GGA's kernel on the SCF's own fields: the kinetic channels and the
                 // product-rule gradients, the partial core in the charge, optional rVV10, and the
@@ -382,13 +377,14 @@ impl<'a> Spinor<'a> {
                 let gradients = crate::dft::orbital_gradients(integrals)?;
                 let (tau, slopes) =
                     spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
-                let built = SpinorMetaKernel::new(
+                let built = SpinorMetaKernel::new_relativistic(
                     ctx,
                     &integrals.grid,
                     fields.as_slice(),
                     tau.as_slice(),
                     slopes.as_slice(),
                     definition.nonlocal_b,
+                    relativistic,
                 )?;
                 let evaluated = mandacaru_models::noncollinear_xc::evaluate_meta_on(
                     ctx,
@@ -396,7 +392,7 @@ impl<'a> Spinor<'a> {
                     &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
                     (fields.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
                     name,
-                    (false, false),
+                    (relativistic, false),
                 )?;
                 let grad_samples =
                     super::meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
@@ -407,8 +403,6 @@ impl<'a> Spinor<'a> {
                     v_tau: evaluated.kinetic,
                 });
             } else {
-                let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
-                    && definition.semilocal.relativistic_exchange();
                 let built = NoncollinearKernel::new(
                     ctx,
                     &integrals.grid,
@@ -561,9 +555,9 @@ impl<'a> Spinor<'a> {
         } else if let Some(meta) = &self.meta {
             Ok(meta.kernel.unpolarized())
         } else {
-            Err(invalid(
-                "a spinor excited-state gradient needs a Kohn-Sham kernel",
-            ))
+            let co = self.orbitals.columns(0, self.o);
+            let d = co * co.adjoint();
+            Ok((1..4).all(|a| noncollinear::component(&d, self.m, a).map(|z| z.re).amax() < 1e-11))
         }
     }
 
@@ -647,7 +641,7 @@ impl<'a> Spinor<'a> {
     /// The first-order Fock `F1[x]` (`2m x 2m`) of a Hermitian change `x` (Hartree of the
     /// charge, the compensation pairs and the kernel of the four Pauli channels), and the
     /// kernel's exchange-correlation potential change (`ChannelPotentials`).
-    pub(super) fn first_order_fock(
+    pub(crate) fn first_order_fock(
         &self,
         x: &DMatrix<C64>,
     ) -> Result<(DMatrix<C64>, spinor_dft::ChannelPotentials)> {

@@ -219,6 +219,77 @@ impl<'a> Motion<'a> {
         })
     }
 
+    /// The strain tangent `d phi_p / d eps_ab` of the frame's functions (`x -> (1 + eps) x`,
+    /// `d chi / d eps_ab = sum_T e^{ik.T} (d_a phi)(y) y_b` and `dC_ab` with rigid spheres).
+    #[allow(clippy::too_many_arguments)]
+    fn strain(
+        crystal: &'a Crystal,
+        setup: &response::setup::Setup,
+        cell: &'a Cell,
+        points: &[KPoint],
+        gauges: &[DMatrix<C64>],
+        strains: &[[[DMatrix<C64>; 3]; 3]],
+        a: usize,
+        b: usize,
+    ) -> Result<Self> {
+        use crate::setup::{
+            pulay::Mesh,
+            shells::{DenseRows, Sampling},
+            strain_samples::weighted_derivatives,
+        };
+        use mandacaru_math::storage::ComplexSamples;
+        let ctx = &crystal.context;
+        let n = crystal.grid.index.points();
+        let m = crystal.m;
+        if a > 2 || b > 2 {
+            return Err(invalid("strain indices must be in 0..=2"));
+        }
+        let mesh = Mesh::new(ctx, &crystal.grid)?;
+        let mut samples = Vec::with_capacity(points.len());
+        let mut slopes = Vec::with_capacity(points.len());
+        for (point, point_strains) in points.iter().zip(strains) {
+            let mut moving = ctx.allocate::<C64>(product(&[m, n])?)?;
+            weighted_derivatives(
+                ctx,
+                setup.shells(),
+                &Sampling {
+                    lattice: setup.lattice(),
+                    region: mesh.region(),
+                    kpoints: &[point.k],
+                },
+                mesh.points(),
+                a,
+                b,
+                &mut DenseRows::new(moving.as_mut_slice(), m, n),
+            )?;
+            samples.push(ComplexSamples::Float64(moving));
+            slopes.push(point_strains[a][b].clone());
+        }
+        let frame_functions = gauges.first().map_or(0, |g| g.ncols());
+        let ids: Vec<usize> = (0..frame_functions).collect();
+        let sources: Vec<ProjectorSource<'_>> = points
+            .iter()
+            .zip(gauges)
+            .zip(&slopes)
+            .map(|((point, gauge), projections)| ProjectorSource {
+                fractional: point.fractional,
+                projections,
+                gauge,
+                components: 1,
+            })
+            .collect();
+        let coefficients = bloch_coefficients(crystal, cell, &sources, &ids)?;
+        Ok(Self {
+            crystal,
+            cell,
+            fractional: points.iter().map(|p| p.fractional).collect(),
+            samples,
+            owned_gauges: gauges.to_vec(),
+            coefficients,
+            gap: 0.,
+        })
+    }
+
     /// The grid values of the functions `ids` (supercell values, `[pt]`).
     fn values(&self, ids: std::ops::Range<usize>) -> Result<Vec<Buffer<C64>>> {
         let sources: Vec<GridSource<'_>> = self
@@ -254,6 +325,7 @@ struct Moving<'a> {
     coefficients: Functions,
     grid: Arc<Grid>,
     gradients: std::sync::OnceLock<Vec<[DMatrix<C64>; 3]>>,
+    strain_projections: std::sync::OnceLock<Vec<[[DMatrix<C64>; 3]; 3]>>,
 }
 
 /// The number of blocks a pass splits its `r` moving functions into: a set forms the frame's `r`
@@ -338,6 +410,7 @@ impl<'a> Moving<'a> {
             coefficients,
             grid,
             gradients: std::sync::OnceLock::new(),
+            strain_projections: std::sync::OnceLock::new(),
         })
     }
 
@@ -353,6 +426,51 @@ impl<'a> Moving<'a> {
             atom,
             axis,
         )
+    }
+
+    /// The strain tangent functions `d phi_p / d eps_ab`.
+    fn strain_motion(&self, a: usize, b: usize) -> Result<Motion<'_>> {
+        Motion::strain(
+            self.crystal,
+            &self.setup,
+            &self.cell,
+            self.points,
+            &self.gauges,
+            self.projection_strains()?,
+            a,
+            b,
+        )
+    }
+
+    /// `dC_ab` at every Bloch point, formed once via [`ProjectionTable`] and shared across all 9
+    /// strain entries.
+    fn projection_strains(&self) -> Result<&[[[DMatrix<C64>; 3]; 3]]> {
+        if let Some(strains) = self.strain_projections.get() {
+            return Ok(strains);
+        }
+        let table = crate::setup::projection_table::ProjectionTable::new(
+            &self.crystal.context,
+            self.setup.shells(),
+            self.setup.lattice(),
+            self.setup.projectors(),
+            &[Some(0), Some(1), Some(2)],
+        )?;
+        let directions: Vec<[[f64; 3]; 3]> = (0..9)
+            .map(|index| {
+                let mut e = [[0.; 3]; 3];
+                e[index / 3][index % 3] = 1.;
+                e
+            })
+            .collect();
+        let mut built = Vec::with_capacity(self.points.len());
+        for point in self.points {
+            let mut tangents = table.strain(point.k, &directions)?.into_iter();
+            let entry: [[DMatrix<C64>; 3]; 3] = std::array::from_fn(|_| {
+                std::array::from_fn(|_| tangents.next().unwrap_or_else(|| DMatrix::zeros(0, 0)))
+            });
+            built.push(entry);
+        }
+        Ok(self.strain_projections.get_or_init(|| built))
     }
 
     /// The derivative of the projections of the crystal's basis with respect to the row function's
@@ -620,6 +738,36 @@ pub fn two_body_gradient(
     forms: &dyn CoulombForms,
     engine: &SupercellEngine,
 ) -> Result<TwoBodyGradient> {
+    two_body_gradient_with(crystal, size, points, harmonics, frame, forms, engine, true)
+}
+
+/// [`two_body_gradient`] without the one-center remainder (`onsite_contracted`), differentiating
+/// the smooth + compensation pair integrals of [`BasisCoulomb`] alone.
+pub fn two_body_gradient_without_onsite(
+    crystal: &Crystal,
+    size: [usize; 3],
+    points: &[KPoint],
+    harmonics: &DMatrix<C64>,
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<TwoBodyGradient> {
+    two_body_gradient_with(
+        crystal, size, points, harmonics, frame, forms, engine, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn two_body_gradient_with(
+    crystal: &Crystal,
+    size: [usize; 3],
+    points: &[KPoint],
+    harmonics: &DMatrix<C64>,
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+    include_onsite: bool,
+) -> Result<TwoBodyGradient> {
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let ctx = &crystal.context;
     let r = frame.ncols();
@@ -654,48 +802,129 @@ pub fn two_body_gradient(
         for axis in 0..3 {
             let motion = moving.motion(atom, axis)?;
             out.samples = out.samples.max(motion.gap);
-            let mut sum = C64::default();
-            for range in pass_blocks(count) {
-                // The potentials of the densities of these forms come from the frame's functions
-                // alone: formed once, then held while the moving functions pass in blocks.
-                let block = Block::new(ctx, forms, range, r, r + moving_size(r))?;
-                let potentials = base.potentials(&block.weights(r))?;
-                for moved in moving_blocks(r) {
-                    let streamed = moving.streamed(&motion, moved.clone())?;
-                    // The moving functions `d phi_p`, `p` in `moved`, are the set's functions
-                    // `r + p - moved.start`. Rows `(d phi_p, phi_q)` for every `q`, then `(phi_p,
-                    // d phi_q)` for every `p`: by the symmetry of the forms the second family,
-                    // summed over `q` in `moved` and every `p`, is the second term of the
-                    // derivative of a product.
-                    let n = r + moved.len();
-                    let rows: Vec<usize> = (0..moved.len())
-                        .flat_map(|j| {
-                            (0..r)
-                                .map(move |q| (r + j) * n + q)
-                                .chain((0..r).map(move |p| p * n + r + j))
-                        })
-                        .collect();
-                    let values = streamed.contracted_with(
-                        &moving.setup,
-                        &rows,
-                        &block.weights(n),
-                        &potentials,
-                    )?;
-                    let width = block.x.len();
-                    for (j, x) in block.x.iter().enumerate() {
-                        let lambda = block.lambda[j];
-                        for (k, p) in moved.clone().enumerate() {
-                            for q in 0..r {
-                                let first = (k * 2 * r + q) * width + j;
-                                let second = (k * 2 * r + r + q) * width + j;
-                                sum += lambda
-                                    * (x[(p, q)] * values[first] + x[(q, p)] * values[second]);
-                            }
-                        }
+            let sum = contract_motion(&moving, &base, &motion, r, forms, include_onsite)?;
+            out.functions[atom][axis] = sum.re;
+            out.imaginary = out.imaginary.max(sum.im.abs());
+        }
+    }
+    Ok(out)
+}
+
+fn contract_motion(
+    moving: &Moving<'_>,
+    base: &Streamed<'_>,
+    motion: &Motion<'_>,
+    r: usize,
+    forms: &dyn CoulombForms,
+    include_onsite: bool,
+) -> Result<C64> {
+    let ctx = &moving.crystal.context;
+    let count = forms.count();
+    let mut sum = C64::default();
+    for range in pass_blocks(count) {
+        // The potentials of the densities of these forms come from the frame's functions
+        // alone: formed once, then held while the moving functions pass in blocks.
+        let block = Block::new(ctx, forms, range, r, r + moving_size(r))?;
+        let potentials = base.potentials(&block.weights(r))?;
+        for moved in moving_blocks(r) {
+            let streamed = moving.streamed(motion, moved.clone())?;
+            // The moving functions `d phi_p`, `p` in `moved`, are the set's functions
+            // `r + p - moved.start`. Rows `(d phi_p, phi_q)` for every `q`, then `(phi_p,
+            // d phi_q)` for every `p`: by the symmetry of the forms the second family,
+            // summed over `q` in `moved` and every `p`, is the second term of the
+            // derivative of a product.
+            let n = r + moved.len();
+            let rows: Vec<usize> = (0..moved.len())
+                .flat_map(|j| {
+                    (0..r)
+                        .map(move |q| (r + j) * n + q)
+                        .chain((0..r).map(move |p| p * n + r + j))
+                })
+                .collect();
+            let values = if include_onsite {
+                streamed.contracted_with(&moving.setup, &rows, &block.weights(n), &potentials)?
+            } else {
+                streamed.contracted_without_onsite(&rows, &block.weights(n), &potentials)?
+            };
+            let width = block.x.len();
+            for (j, x) in block.x.iter().enumerate() {
+                let lambda = block.lambda[j];
+                for (k, p) in moved.clone().enumerate() {
+                    for q in 0..r {
+                        let first = (k * 2 * r + q) * width + j;
+                        let second = (k * 2 * r + r + q) * width + j;
+                        sum += lambda * (x[(p, q)] * values[first] + x[(q, p)] * values[second]);
                     }
                 }
             }
-            out.functions[atom][axis] = sum.re;
+        }
+    }
+    Ok(sum)
+}
+
+/// The explicit strain derivative of the two-body energy of the PAW-LCAO supercell at fixed
+/// raw-AO coefficients, Hartree, all 9 entries `dE_2 / d eps_ab`.
+pub struct TwoBodyStress {
+    pub functions: [[f64; 3]; 3],
+    pub jacobian: [[f64; 3]; 3],
+    pub kernel: [[f64; 3]; 3],
+    pub shapes: [[f64; 3]; 3],
+    pub imaginary: f64,
+}
+
+impl TwoBodyStress {
+    pub fn total(&self) -> [[f64; 3]; 3] {
+        std::array::from_fn(|a| {
+            std::array::from_fn(|b| {
+                self.functions[a][b] + self.jacobian[a][b] + self.kernel[a][b] + self.shapes[a][b]
+            })
+        })
+    }
+}
+
+/// `d/d eps_ab [1/2 sum_k lambda_k (rho_k|rho_k)]` at fixed frame coefficients (counterpart of
+/// [`two_body_gradient`] for crystal strain).
+pub fn two_body_stress(
+    crystal: &Crystal,
+    size: [usize; 3],
+    points: &[KPoint],
+    harmonics: &DMatrix<C64>,
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<TwoBodyStress> {
+    let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
+    let ctx = &crystal.context;
+    let r = frame.ncols();
+    let count = forms.count();
+    let mut out = TwoBodyStress {
+        functions: [[0.; 3]; 3],
+        jacobian: [[0.; 3]; 3],
+        kernel: [[0.; 3]; 3],
+        shapes: [[0.; 3]; 3],
+        imaginary: 0.,
+    };
+    let base = moving.base_streamed()?;
+    for range in blocks(count) {
+        let block = Block::new(ctx, forms, range, r, r)?;
+        let grid_terms = base.grid_strain(&moving.setup, &block.weights(r))?;
+        for (term, lambda) in grid_terms.iter().zip(&block.lambda) {
+            for a in 0..3 {
+                for b in 0..3 {
+                    out.jacobian[a][b] += lambda * term.jacobian[a][b];
+                    out.kernel[a][b] += lambda * term.kernel[a][b];
+                    let s = term.shapes[a][b] * *lambda;
+                    out.shapes[a][b] += s.re;
+                    out.imaginary = out.imaginary.max(s.im.abs());
+                }
+            }
+        }
+    }
+    for a in 0..3 {
+        for b in 0..3 {
+            let motion = moving.strain_motion(a, b)?;
+            let sum = contract_motion(&moving, &base, &motion, r, forms, true)?;
+            out.functions[a][b] = sum.re;
             out.imaginary = out.imaginary.max(sum.im.abs());
         }
     }
@@ -908,6 +1137,74 @@ impl BasisCoulomb {
             self.streamed.cell(),
             self.streamed.charges(),
         )
+    }
+
+    /// Contracts the Lowdin-frame pivot-pair derivatives `sum_s [(phi_c phi_{b_s} | kappa_s) e_a_s
+    /// + (phi_c phi_{a_s} | kappa_s) e_b_s]` into the `m x m` matrix `M^low` (`(c, a)`), for
+    /// `kappas[s]` (`m x m` symmetric in the Lowdin frame) and `pivots[s] = (a_s, b_s)`.
+    pub fn pair_frame_gradient(
+        &self,
+        kappas: &[DMatrix<f64>],
+        pivots: &[(usize, usize)],
+    ) -> Result<DMatrix<f64>> {
+        let m = self.packing.n;
+        if kappas.len() != pivots.len()
+            || kappas.iter().any(|k| k.shape() != (m, m))
+            || pivots.iter().any(|&(a, b)| a >= m || b >= m)
+        {
+            return Err(invalid(
+                "the pair-frame kernels and pivots must match the Lowdin basis",
+            ));
+        }
+        let mut out = DMatrix::<f64>::zeros(m, m);
+        if kappas.is_empty() {
+            return Ok(out);
+        }
+        let mut row_pos = vec![usize::MAX; m * m];
+        for start in (0..kappas.len()).step_by(FORM_BLOCK) {
+            let end = (start + FORM_BLOCK).min(kappas.len());
+            let batch = end - start;
+            let weights: Vec<Vec<C64>> = kappas[start..end]
+                .iter()
+                .map(|k| {
+                    let mut w = Vec::with_capacity(m * m);
+                    for p in 0..m {
+                        for q in 0..m {
+                            w.push(C64::new(k[(p, q)], 0.));
+                        }
+                    }
+                    w
+                })
+                .collect();
+            let potentials = self.streamed.potentials(&weights)?;
+            let mut rows = Vec::new();
+            for &(a, b) in &pivots[start..end] {
+                for c in 0..m {
+                    for d in [a, b] {
+                        let idx = c * m + d;
+                        if row_pos[idx] == usize::MAX {
+                            row_pos[idx] = rows.len();
+                            rows.push(idx);
+                        }
+                    }
+                }
+            }
+            let values = self
+                .streamed
+                .contracted_without_onsite(&rows, &weights, &potentials)?;
+            for (f, &(a, b)) in pivots[start..end].iter().enumerate() {
+                for c in 0..m {
+                    let pos_cb = row_pos[c * m + b];
+                    let pos_ca = row_pos[c * m + a];
+                    out[(c, a)] += values[pos_cb * batch + f].re;
+                    out[(c, b)] += values[pos_ca * batch + f].re;
+                }
+            }
+            for &idx in &rows {
+                row_pos[idx] = usize::MAX;
+            }
+        }
+        Ok(out)
     }
 }
 

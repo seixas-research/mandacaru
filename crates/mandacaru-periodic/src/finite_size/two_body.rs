@@ -327,6 +327,115 @@ pub fn spatial_rdms(
     Ok((d, g))
 }
 
+/// Transform spinor-MO density matrices (`(2M, 2M)` and optional `(2M)^4`) into the
+/// spin-summed Loewdin-orthonormalized spatial basis (`(M, M)` and optional `M^4`) using
+/// the spinor MO coefficients `v` (`(2M, 2M)` row-major, alpha rows first then beta rows).
+pub fn spinor_spatial_rdms(
+    gamma: &[num_complex::Complex64],
+    gamma2: Option<&[num_complex::Complex64]>,
+    v: &[num_complex::Complex64],
+    m: usize,
+) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+    use num_complex::Complex64 as C64;
+    let dim = 2 * m;
+    if gamma.len() != dim * dim
+        || v.len() != dim * dim
+        || gamma2.is_some_and(|g| g.len() != dim.pow(4))
+    {
+        return Err(invalid(
+            "spinor density matrices and coefficients must have dimension 2M",
+        ));
+    }
+    // D_{mu, nu} = Re sum_{p,q} gamma_{p,q} (V_{alpha, mu, p}^* V_{alpha, nu, q} + V_{beta, mu, p}^* V_{beta, nu, q})
+    //            = Re sum_s (V_s * gamma * V_s^dagger)_{mu, nu}
+    let mut d = vec![0.0_f64; m * m];
+    for spin in 0..2 {
+        let off = spin * m;
+        // tmp_{mu, q} = sum_p V_{s, mu, p} * gamma_{p, q}
+        let mut tmp = vec![C64::new(0., 0.); m * dim];
+        for mu in 0..m {
+            for p in 0..dim {
+                let v_mp = v[(off + mu) * dim + p];
+                if v_mp == C64::new(0., 0.) {
+                    continue;
+                }
+                for q in 0..dim {
+                    tmp[mu * dim + q] += v_mp * gamma[p * dim + q];
+                }
+            }
+        }
+        // D_{mu, nu} += Re sum_q tmp_{mu, q} * V_{s, nu, q}^*
+        for mu in 0..m {
+            for nu in 0..m {
+                let mut sum = C64::new(0., 0.);
+                for q in 0..dim {
+                    sum += tmp[mu * dim + q] * v[(off + nu) * dim + q].conj();
+                }
+                d[mu * m + nu] += sum.re;
+            }
+        }
+    }
+    let g = gamma2.map(|g2| {
+        // `gamma2[p, q, r, s]` is in physicist's notation: electron 1 is `(p, r)`, electron 2 is `(q, s)`.
+        // Pair-transformation matrix T[(mu, lambda), (p, r)] = V_{a,mu,p}^* V_{a,lambda,r} + V_{b,mu,p}^* V_{b,lambda,r}.
+        let mm = m * m;
+        let dd = dim * dim;
+        let mut t = vec![C64::new(0., 0.); mm * dd];
+        for mu in 0..m {
+            for lambda in 0..m {
+                let ml = mu * m + lambda;
+                for p in 0..dim {
+                    let va_mp = v[mu * dim + p].conj();
+                    let vb_mp = v[(m + mu) * dim + p].conj();
+                    for r in 0..dim {
+                        t[ml * dd + p * dim + r] =
+                            va_mp * v[lambda * dim + r] + vb_mp * v[(m + lambda) * dim + r];
+                    }
+                }
+            }
+        }
+        // First contraction over electron 1 `(p, r) -> (mu, lambda)`:
+        // half[ml, q, s] = sum_{p, r} T[ml, p, r] * g2[p, q, r, s]
+        let mut half = vec![C64::new(0., 0.); mm * dd];
+        for ml in 0..mm {
+            for p in 0..dim {
+                for r in 0..dim {
+                    let w = t[ml * dd + p * dim + r];
+                    if w == C64::new(0., 0.) {
+                        continue;
+                    }
+                    for q in 0..dim {
+                        for s in 0..dim {
+                            half[ml * dd + q * dim + s] +=
+                                w * g2[((p * dim + q) * dim + r) * dim + s];
+                        }
+                    }
+                }
+            }
+        }
+        // Second contraction over electron 2 `(q, s) -> (nu, sigma)`:
+        // out[mu, nu, lambda, sigma] = Re sum_{q, s} half[ml, q, s] * T[ns, q, s]
+        let mut out = vec![0.0_f64; mm * mm];
+        for mu in 0..m {
+            for lambda in 0..m {
+                let ml = mu * m + lambda;
+                for nu in 0..m {
+                    for sigma in 0..m {
+                        let ns = nu * m + sigma;
+                        let mut sum = C64::new(0., 0.);
+                        for qs in 0..dd {
+                            sum += half[ml * dd + qs] * t[ns * dd + qs];
+                        }
+                        out[((mu * m + nu) * m + lambda) * m + sigma] = sum.re;
+                    }
+                }
+            }
+        }
+        out
+    });
+    Ok((d, g))
+}
+
 /// The pair densities `psi_b psi_d` of `m` orbitals on `points` grid points (rows `b * m + d`).
 pub fn pair_densities(psi: &[f64], m: usize, points: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; m * m * points];
@@ -341,4 +450,53 @@ pub fn pair_densities(psi: &[f64], m: usize, points: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex64 as C64;
+
+    #[test]
+    fn spinor_spatial_rdms_with_block_diagonal_v_matches_collinear_spatial_rdms() {
+        let m = 2;
+        let dim = 2 * m;
+        let mut g1 = vec![0.0_f64; dim * dim];
+        g1[0] = 0.8;
+        g1[1] = 0.2;
+        g1[dim] = 0.2;
+        g1[dim + 1] = 0.2;
+        g1[2 * dim + 2] = 0.7;
+        g1[2 * dim + 3] = -0.1;
+        g1[3 * dim + 2] = -0.1;
+        g1[3 * dim + 3] = 0.3;
+        let mut g2 = vec![0.0_f64; dim.pow(4)];
+        for p in 0..dim {
+            for q in 0..dim {
+                for r in 0..dim {
+                    for s in 0..dim {
+                        g2[((p * dim + q) * dim + r) * dim + s] = g1[p * dim + q] * g1[r * dim + s]
+                            - 0.5 * g1[p * dim + s] * g1[r * dim + q];
+                    }
+                }
+            }
+        }
+        let (d_col, g_col) = spatial_rdms(&g1, Some(&g2), m).unwrap();
+        let g_col = g_col.unwrap();
+
+        let mut v = vec![C64::new(0., 0.); dim * dim];
+        for i in 0..dim {
+            v[i * dim + i] = C64::new(1., 0.);
+        }
+        let g1_c: Vec<C64> = g1.iter().map(|&x| C64::new(x, 0.)).collect();
+        let g2_c: Vec<C64> = g2.iter().map(|&x| C64::new(x, 0.)).collect();
+        let (d_sp, g_sp) = spinor_spatial_rdms(&g1_c, Some(&g2_c), &v, m).unwrap();
+        let g_sp = g_sp.unwrap();
+        for (a, b) in d_col.iter().zip(&d_sp) {
+            assert!((a - b).abs() < 1e-13);
+        }
+        for (a, b) in g_col.iter().zip(&g_sp) {
+            assert!((a - b).abs() < 1e-13);
+        }
+    }
 }

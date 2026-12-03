@@ -40,6 +40,24 @@ pub(crate) fn diagnosis_dict<'py>(py: Python<'py>, d: &Diagnosis) -> PyResult<Bo
         ghosts.set_item(label(key), depth)?;
     }
     out.set_item("branch_ghosts", ghosts)?;
+    let sp_roots = PyDict::new(py);
+    for (l, root) in &d.sp_roots {
+        let entry = PyDict::new(py);
+        entry.set_item("l", root.l)?;
+        entry.set_item("wave_index", root.wave_index)?;
+        entry.set_item("r_cut", root.r_cut)?;
+        entry.set_item("occupied", root.occupied)?;
+        entry.set_item("smooth_nodes", root.smooth_nodes)?;
+        entry.set_item("ae_nodes", root.ae_nodes)?;
+        entry.set_item("kind", root.kind.as_str())?;
+        entry.set_item("inner_peak_ratio", root.inner_peak_ratio)?;
+        entry.set_item("tail_slope", root.tail_slope)?;
+        entry.set_item("tail_slope_mismatch", root.tail_slope_mismatch)?;
+        entry.set_item("inner_kinetic_proxy", root.inner_kinetic_proxy)?;
+        entry.set_item("stable", root.stable)?;
+        sp_roots.set_item(*l, entry)?;
+    }
+    out.set_item("sp_roots", sp_roots)?;
     out.set_item(
         "wrong_phases",
         d.wrong_phases()

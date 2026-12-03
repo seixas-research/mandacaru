@@ -253,13 +253,19 @@ def test_bad_z2_requests_raise_value_error(chain, call):
         call(chain.calc)
 
 
-def test_a_spin_polarized_crystal_has_no_z2_index_and_a_metal_none_either(metal):
+def test_a_spin_polarized_crystal_has_no_z2_index_and_a_metal_none_either(chain, metal):
     polarized = _chain(spin=True)
     for method in ("flow", "parity"):
         with pytest.raises(NotImplementedError, match="spin-polarized"):
             polarized.calc.get_z2_invariant(kpts=MESH_3, method=method)
-    with pytest.raises(NotImplementedError, match="spin-polarized"):
-        polarized.calc.get_wannier_charge_center_flow(2, 0, kpts=MESH_3)
+    ref_flow = chain.calc.get_wannier_charge_center_flow(2, 0, kpts=MESH_3, offset=0.25)
+    pol_flow = polarized.calc.get_wannier_charge_center_flow(2, 0, kpts=MESH_3, offset=0.25)
+    assert not pol_flow.half and not pol_flow.spin_degenerate and pol_flow.z2 is None
+    assert len(pol_flow.channels) == 2 and pol_flow.winding == 0
+    for ch in pol_flow.channels:
+        assert ch.winding == 0
+        np.testing.assert_allclose(ch.k_perp, ref_flow.k_perp, atol=1e-12)
+        np.testing.assert_allclose(ch.wannier_charge_centers, ref_flow.wannier_charge_centers, atol=1e-12)
     with pytest.raises(ValueError, match="insulator"):
         metal.calc.get_z2_invariant(kpts=MESH_3)
     with pytest.raises(ValueError, match="insulator"):

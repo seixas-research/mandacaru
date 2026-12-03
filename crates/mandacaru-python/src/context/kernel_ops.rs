@@ -1,4 +1,5 @@
 use super::*;
+use numpy::PyArrayMethods;
 
 impl PyContext {
     pub(super) fn solve_atom_impl<'py>(
@@ -484,5 +485,84 @@ impl PyContext {
             dict.set_item("stress_ha_bohr3", array(py, &[3, 3], flat)?)?;
         }
         Ok(dict)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mbd_impl<'py>(
+        &self,
+        py: Python<'py>,
+        geometry: &PyGeometry,
+        functional: &str,
+        options: &Bound<'py, PyDict>,
+        periodic: Option<&crate::periodic::PyPeriodicResult>,
+        reference: Option<&crate::molecular::PyMeanField>,
+        crystal: Option<&crate::periodic::PyCrystal>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let opt = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
+            Ok(options.get_item(key)?.filter(|v| !v.is_none()))
+        };
+        let beta: Option<f64> = opt("beta")?.map(|v| v.extract()).transpose()?;
+        let gradients: bool = opt("gradients")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or(true);
+        let expansion: Option<usize> = opt("expansion")?.map(|v| v.extract()).transpose()?;
+        let eigenvalue_remapping: bool = opt("eigenvalue_remapping")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or(true);
+        let kpts: Option<[usize; 3]> = opt("kpts")?.map(|v| v.extract()).transpose()?;
+        let r_sr_cut: Option<f64> = opt("r_sr_cut")?.map(|v| v.extract()).transpose()?;
+        let n_freq: usize = opt("n_freq")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or(15);
+
+        let volume_ratios: Option<Vec<f64>> = match opt("volume_ratios")? {
+            Some(v) => Some(v.extract()?),
+            None => match periodic {
+                Some(per) => Some(
+                    per.hirshfeld_volume_ratios(py, None, None, None)?
+                        .to_vec()?,
+                ),
+                None => match reference {
+                    Some(mf) => Some(
+                        mf.hirshfeld_volume_ratios(py, None, None, Vec::new(), None, None)?
+                            .to_vec()?,
+                    ),
+                    None => None,
+                },
+            },
+        };
+        let k_points = if geometry.inner.pbc().iter().any(|&p| p) && kpts.is_none() {
+            crystal.and_then(|c| {
+                let kp = c.kpoints()?;
+                let wt = c.weights()?;
+                Some(
+                    kp.into_iter()
+                        .zip(wt)
+                        .map(|(k_cart, weight)| mandacaru_models::mbd::MbdKPoint { k_cart, weight })
+                        .collect(),
+                )
+            })
+        } else {
+            None
+        };
+        let mbd_opts = mandacaru_models::mbd::MbdOptions {
+            beta,
+            volume_ratios: volume_ratios.clone(),
+            gradients,
+            expansion,
+            eigenvalue_remapping,
+            n_freq,
+            kpts,
+            k_points,
+            r_sr_cut_angstrom: r_sr_cut,
+        };
+        let n = geometry.inner.numbers().len();
+        let out = py
+            .detach(|| mandacaru_models::mbd::mbd_rsscs(&geometry.inner, functional, &mbd_opts))
+            .map_err(error)?;
+        crate::models::mbd_result_to_pydict(py, out, n, expansion, volume_ratios.as_deref())
     }
 }

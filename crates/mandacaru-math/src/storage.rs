@@ -30,24 +30,32 @@ impl Precision {
 /// A stored real sample component. Row kernels are generic over it and widen
 /// one element (or one block, see [`SampleBlocks`]) to float64 as they
 /// accumulate; no operation expands a whole stack.
-pub trait Sample: Copy + Send + Sync + Into<f64> + 'static {
+pub trait Sample: Copy + Default + Send + Sync + Into<f64> + 'static {
     const PRECISION: Precision;
     /// Round once from the float64 value.
     fn narrow(value: f64) -> Self;
     fn widen(self) -> f64 {
         self.into()
     }
+    /// Wrap a buffer of this sample type into [`RealSamples`].
+    fn into_samples(buffer: Buffer<Self>) -> RealSamples;
 }
 impl Sample for f64 {
     const PRECISION: Precision = Precision::Float64;
     fn narrow(value: f64) -> Self {
         value
     }
+    fn into_samples(buffer: Buffer<Self>) -> RealSamples {
+        RealSamples::Float64(buffer)
+    }
 }
 impl Sample for f32 {
     const PRECISION: Precision = Precision::Float32;
     fn narrow(value: f64) -> Self {
         value as f32
+    }
+    fn into_samples(buffer: Buffer<Self>) -> RealSamples {
+        RealSamples::Float32(buffer)
     }
 }
 /// Typed view of a stored stack: a kernel matches once and runs generic over
@@ -555,6 +563,38 @@ impl ComplexSamples {
             Self::ArchivedFloat32(values) => {
                 values.read_range_with(start, scratch, |v| {
                     C64::new(f64::from(v.re), f64::from(v.im))
+                })?;
+                Ok(scratch)
+            }
+        }
+    }
+
+    /// Single-precision variant of [`Self::slice`]: borrows directly from `Float32`, reads
+    /// directly from `ArchivedFloat32`, or narrows into `scratch`.
+    pub fn slice_c32<'a>(
+        &'a self,
+        start: usize,
+        scratch: &'a mut [Complex32],
+    ) -> Result<&'a [Complex32]> {
+        let end = start
+            .checked_add(scratch.len())
+            .filter(|end| *end <= self.len())
+            .ok_or_else(|| Error::Invalid("sample read range is out of bounds".into()))?;
+        match self {
+            Self::Float32(values) => Ok(&values.as_slice()[start..end]),
+            Self::Float64(values) => {
+                for (to, from) in scratch.iter_mut().zip(&values.as_slice()[start..end]) {
+                    *to = Complex32::new(from.re as f32, from.im as f32);
+                }
+                Ok(scratch)
+            }
+            Self::ArchivedFloat32(values) => {
+                values.read_range_into(start, scratch)?;
+                Ok(scratch)
+            }
+            Self::ArchivedFloat64(values) => {
+                values.read_range_with(start, scratch, |v| {
+                    Complex32::new(v.re as f32, v.im as f32)
                 })?;
                 Ok(scratch)
             }

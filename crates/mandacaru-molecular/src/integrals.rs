@@ -2,7 +2,7 @@ use super::{growing_rows::GrowingRows, invalid, SpatialGrid};
 use mandacaru_basis::Basis;
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::C64;
-use mandacaru_math::{fft::spectral_laplacian, fft::Poisson};
+use mandacaru_math::{fft::spectral_laplacian, fft::Poisson, fft::PoissonF32};
 use mandacaru_math::{product, Buffer, Context, Geometry, Reservation, Result};
 use mandacaru_math::{
     storage::Precision, storage::RealSamples, storage::Sample, storage::SampleBlocks, with_rows,
@@ -22,6 +22,17 @@ pub const DEFAULT_CHOLESKY_TOLERANCE_HA: f64 =
 pub fn pair(a: usize, b: usize) -> usize {
     let (a, b) = (a.max(b), a.min(b));
     a * (a + 1) / 2 + b
+}
+
+pub(crate) fn unpack_pair(p: usize) -> (usize, usize) {
+    let mut a = (((8 * p + 1) as f64).sqrt() as usize).saturating_sub(1) / 2;
+    while a * (a + 1) / 2 > p {
+        a -= 1;
+    }
+    while (a + 1) * (a + 2) / 2 <= p {
+        a += 1;
+    }
+    (a, p - a * (a + 1) / 2)
 }
 
 pub(crate) fn packed_len(n: usize) -> Result<usize> {
@@ -72,7 +83,7 @@ pub enum Eri {
     Cholesky {
         m: usize,
         rank: usize,
-        factors: Buffer<f64>,
+        factors: RealSamples,
         /// Maximum unused diagonal when measured by adaptive pivot selection.
         /// Fixed-pivot response does not scan unused Coulomb columns.
         residual: Option<f64>,
@@ -116,15 +127,7 @@ impl PivotPlan {
     }
     /// The orbital pair `(a, b)`, `a >= b`, of pivot `s`.
     pub fn orbitals(&self, s: usize) -> (usize, usize) {
-        let p = self.pivots[s];
-        let mut a = (((8 * p + 1) as f64).sqrt() as usize).saturating_sub(1) / 2;
-        while a * (a + 1) / 2 > p {
-            a -= 1;
-        }
-        while (a + 1) * (a + 2) / 2 <= p {
-            a += 1;
-        }
-        (a, p - a * (a + 1) / 2)
+        unpack_pair(self.pivots[s])
     }
 }
 /// The lattice translations of a Born-von Karman supercell as permutations of its orbitals:
@@ -215,11 +218,9 @@ impl Eri {
         }
     }
     /// The fixed-pivot plan of a Cholesky base (through an augmentation): the packed pivot pairs
-    /// in pivot order and the triangle `T` with `W[S,S] = T T^T`, which is the pivot rows of the
-    /// factors (`L[S,:] = T`). The analytic force of a fixed-pivot model differentiates the
-    /// factors through this plan (`cholesky_force`). A factorization stored per translation orbit
-    /// (a supercell) has a pseudo-inverse in place of `T` and is refused by name, and so is a
-    /// packed table.
+    /// in pivot order and the triangle `T` with `W[S,S] = T T^T` (empty for [`Self::Translated`],
+    /// whose factors use the orbit eigenprojectors instead of `T`). Refused by name for a packed
+    /// table.
     pub fn fixed_pivot_plan(&self) -> Result<PivotPlan> {
         match self {
             Self::Augmented { base, .. } => base.fixed_pivot_plan(),
@@ -231,12 +232,14 @@ impl Eri {
                 ..
             } => {
                 let pivots = pivots.as_slice()[..*rank].to_vec();
-                let triangle = DMatrix::from_fn(*rank, *rank, |s, l| {
-                    if l <= s {
-                        factors.as_slice()[pivots[s] * rank + l]
-                    } else {
-                        0.
-                    }
+                let triangle = with_rows!(factors.rows(), |rows| {
+                    DMatrix::from_fn(*rank, *rank, |s, l| {
+                        if l <= s {
+                            rows[pivots[s] * rank + l].widen()
+                        } else {
+                            0.
+                        }
+                    })
                 });
                 Ok(PivotPlan {
                     m: *m,
@@ -244,12 +247,27 @@ impl Eri {
                     triangle,
                 })
             }
-            Self::Translated { .. } => Err(mandacaru_math::Error::Unsupported(
-                "the derivative of a Cholesky factorization stored per translation orbit (a PAW \
-                 supercell) needs the derivative of its orbit blocks' eigenprojectors and is not \
-                 implemented; use the dense two-body representation"
-                    .into(),
-            )),
+            Self::Translated {
+                m,
+                stored,
+                translations,
+                columns,
+                pivots,
+                ..
+            } => {
+                let stored_pivots = &pivots.as_slice()[..*stored];
+                let mut all_pivots = Vec::with_capacity(columns.len());
+                for &(o, t) in columns {
+                    let (pa, pb) = unpack_pair(stored_pivots[o]);
+                    let map = &translations.orbital[t];
+                    all_pivots.push(pair(map[pa], map[pb]));
+                }
+                Ok(PivotPlan {
+                    m: *m,
+                    pivots: all_pivots,
+                    triangle: DMatrix::zeros(0, 0),
+                })
+            }
             Self::Packed { .. } => Err(mandacaru_math::Error::Unsupported(
                 "a packed Coulomb table has no pivots to differentiate".into(),
             )),
@@ -286,8 +304,8 @@ impl Eri {
         match self {
             Self::Cholesky {
                 m, rank, factors, ..
-            } => DMatrix::from_fn(*m, *m, |p, q| {
-                factors.as_slice()[pair(p, q) * rank + column]
+            } => with_rows!(factors.rows(), |rows| {
+                DMatrix::from_fn(*m, *m, |p, q| rows[pair(p, q) * rank + column].widen())
             }),
             Self::Translated {
                 m,
@@ -314,9 +332,11 @@ impl Eri {
                 base, correction, ..
             } => base.value(p, q, r, s) + correction.value(p, r, q, s),
             Self::Packed { values, .. } => values.as_slice()[pair(a, b)],
-            Self::Cholesky { rank, factors, .. } => (0..*rank)
-                .map(|k| factors.as_slice()[a * rank + k] * factors.as_slice()[b * rank + k])
-                .sum(),
+            Self::Cholesky { rank, factors, .. } => with_rows!(factors.rows(), |rows| {
+                (0..*rank)
+                    .map(|k| rows[a * rank + k].widen() * rows[b * rank + k].widen())
+                    .sum()
+            }),
             Self::Translated {
                 stored,
                 factors,
@@ -348,45 +368,68 @@ impl Eri {
         Ok(out)
     }
     pub fn cholesky(self, ctx: &Context, tolerance: f64) -> Result<Self> {
+        self.cholesky_with_precision(ctx, tolerance, Precision::Float64)
+    }
+    pub fn cholesky_with_precision(
+        self,
+        ctx: &Context,
+        tolerance: f64,
+        precision: Precision,
+    ) -> Result<Self> {
+        match precision {
+            Precision::Float64 => self.cholesky_as::<f64>(ctx, tolerance),
+            Precision::Float32 => self.cholesky_as::<f32>(ctx, tolerance),
+        }
+    }
+    fn cholesky_as<T: Sample>(self, ctx: &Context, tolerance: f64) -> Result<Self> {
         if !tolerance.is_finite() || tolerance <= 0. {
             return Err(invalid("Cholesky tolerance must be finite and positive"));
         }
         let m = self.m();
         let n = packed_len(m)?;
         let mut residual = ctx.allocate::<f64>(n)?;
-        let mut columns = ctx.allocate::<f64>(product(&[n, n])?)?;
+        let mut columns = ctx.allocate::<T>(product(&[n, n])?)?;
         let indices: Vec<_> = (0..m).flat_map(|p| (0..=p).map(move |q| (p, q))).collect();
         for (a, &(p, q)) in indices.iter().enumerate() {
             residual.as_mut_slice()[a] = self.value(p, p, q, q);
         }
+        let max_initial_diag = residual.as_slice().iter().copied().fold(0f64, f64::max);
+        let (effective_tol, psd_slack) = match T::PRECISION {
+            Precision::Float64 => (tolerance, -1e-9),
+            Precision::Float32 => (tolerance.max(1e-7), -(1e-5 * max_initial_diag.max(1.0))),
+        };
         let mut rank = 0;
         let mut pivots = ctx.allocate::<usize>(n)?;
         while let Some(pivot) =
             (0..n).max_by(|&a, &b| residual.as_slice()[a].total_cmp(&residual.as_slice()[b]))
         {
             let diagonal = residual.as_slice()[pivot];
-            if diagonal <= tolerance || rank == n {
+            if diagonal <= effective_tol || rank == n {
                 break;
             }
             let (p, r) = indices[pivot];
             pivots.as_mut_slice()[rank] = pivot;
             for (a, &(q, s)) in indices.iter().enumerate() {
                 let previous: f64 = (0..rank)
-                    .map(|k| columns.as_slice()[a * n + k] * columns.as_slice()[pivot * n + k])
+                    .map(|k| {
+                        columns.as_slice()[a * n + k].widen()
+                            * columns.as_slice()[pivot * n + k].widen()
+                    })
                     .sum();
-                let value = (self.value(p, q, r, s) - previous) / diagonal.sqrt();
-                columns.as_mut_slice()[a * n + rank] = value;
+                let rounded = T::narrow((self.value(p, q, r, s) - previous) / diagonal.sqrt());
+                columns.as_mut_slice()[a * n + rank] = rounded;
+                let value = rounded.widen();
                 residual.as_mut_slice()[a] -= value * value;
             }
             rank += 1;
         }
         let error = residual.as_slice().iter().copied().fold(0f64, f64::max);
-        if residual.as_slice().iter().any(|d| *d < -1e-9) {
+        if residual.as_slice().iter().any(|d| *d < psd_slack) {
             return Err(invalid(
                 "Coulomb pair matrix is not positive semidefinite at the requested accuracy",
             ));
         }
-        let mut factors = ctx.allocate(product(&[n, rank])?)?;
+        let mut factors = ctx.allocate::<T>(product(&[n, rank])?)?;
         for a in 0..n {
             for k in 0..rank {
                 factors.as_mut_slice()[a * rank + k] = columns.as_slice()[a * n + k];
@@ -395,7 +438,7 @@ impl Eri {
         Ok(Self::Cholesky {
             m,
             rank,
-            factors,
+            factors: T::into_samples(factors),
             residual: Some(error),
             pivots,
         })
@@ -574,13 +617,22 @@ impl MolecularIntegrals {
             *cache = Some(factors.clone());
             return Ok(factors);
         }
-        let mut solver = if self.grid.periodic {
-            Poisson::periodic(&self.context, &self.grid)?
-        } else {
-            Poisson::isolated(&self.context, &self.grid)?
+        let mut solver = match (self.precision(), self.grid.periodic) {
+            (Precision::Float64, true) => {
+                grid::GridPoisson::Float64(Poisson::periodic(&self.context, &self.grid)?)
+            }
+            (Precision::Float64, false) => {
+                grid::GridPoisson::Float64(Poisson::isolated(&self.context, &self.grid)?)
+            }
+            (Precision::Float32, true) => {
+                grid::GridPoisson::Float32(PoissonF32::periodic(&self.context, &self.grid)?)
+            }
+            (Precision::Float32, false) => {
+                grid::GridPoisson::Float32(PoissonF32::isolated(&self.context, &self.grid)?)
+            }
         };
         let base = Arc::new(with_rows!(self.orthonormal_samples.rows(), |samples| {
-            cholesky_from_grid(
+            grid::cholesky_from_grid_with_solver(
                 &self.context,
                 &self.grid,
                 samples,
@@ -628,11 +680,6 @@ impl MolecularIntegrals {
         let total = electrons
             .map(|n| n as i128)
             .unwrap_or_else(|| neutral - charge as i128);
-        if self.supercell.is_some() && total != neutral {
-            return Err(invalid(
-                    "a periodic cell must be neutral: the periodic Coulomb kernel drops G = 0 against a uniform background, and a charged supercell needs a background correction that is not implemented",
-                ));
-        }
         if total < 0 || total > 2 * self.m() as i128 {
             return Err(invalid("electron count does not fit the spatial basis"));
         }
@@ -672,6 +719,20 @@ impl MolecularIntegrals {
             || self.geometry.numbers().iter().map(|&z| z as usize).sum(),
             |c| c.electrons,
         )
+    }
+    /// Nuclear repulsion plus the Madelung term for `electrons` (identical to `self.nuclear` for
+    /// a neutral cell or an isolated molecule; for a charged periodic supercell, replaces
+    /// `0.5 * N_neutral * v_M` with `0.5 * electrons * v_M`).
+    pub fn nuclear_for(&self, electrons: usize) -> f64 {
+        if self.supercell.is_none() {
+            return self.nuclear;
+        }
+        let neutral = self.neutral_electrons();
+        if electrons == neutral || neutral == 0 {
+            return self.nuclear;
+        }
+        let v_m = 2. * self.madelung / neutral as f64;
+        self.nuclear + 0.5 * (electrons as f64 - neutral as f64) * v_m
     }
     /// `v_M` (Hartree): the exchange's dropped `G = 0` term of a periodic Hamiltonian (an HAO or
     /// PAW-LCAO supercell), the Madelung constant of its own lattice; zero for a molecule. The

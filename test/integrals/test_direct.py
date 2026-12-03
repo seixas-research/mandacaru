@@ -128,8 +128,10 @@ class TestRefusals:
         assert np.all(np.diff(virtual) <= 1e-14)
         assert chosen.mp2_correlation_energy < 0
         assert list(chosen.num_particles) == [n_alpha, n_beta]
-        with pytest.raises(ValueError, match="closed-shell only"):
-            hydroxyl.active_model(json.dumps({"orbitals": 6, "method": "dlpno-mp2"}))
+        dlpno = hydroxyl.active_model(json.dumps({"orbitals": 6, "method": "dlpno-mp2"}))
+        assert len(dlpno.orbital_indices) == 6
+        assert dlpno.mp2_correlation_energy < 0
+        assert list(dlpno.num_particles) == [n_alpha, n_beta]
 
     def test_correlating_pairs_keep_each_active_pair_together(self, system):
         _kind, reference, _selected, _no_tensor = system

@@ -3,7 +3,7 @@
 //! a process-wide thread setting or introduce a second scientific engine.
 use crate::{Error, Result};
 use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut};
-use num_complex::Complex64;
+use num_complex::{Complex32, Complex64};
 
 /// Hermitian Gram matrix of column-major complex samples, with no adjoint copy.
 pub fn complex_gram(
@@ -23,6 +23,39 @@ pub fn complex_gram(
     for i in 0..columns {
         for j in i..columns {
             let value = input.column(i).dotc(&input.column(j)) * scale;
+            out[(i, j)] = value;
+            out[(j, i)] = value.conj();
+        }
+    }
+    Ok(out)
+}
+
+/// Float32-input variant of [`complex_gram`], accumulating inner products in `Complex64` without
+/// allocating a `Complex64` copy of the input.
+pub fn complex_gram_f32(
+    values: &[Complex32],
+    rows: usize,
+    columns: usize,
+    scale: f64,
+) -> Result<DMatrix<Complex64>> {
+    validate(values.len(), rows, columns, rows)?;
+    if rows == 0 || columns == 0 || !scale.is_finite() {
+        return Err(Error::Invalid(
+            "invalid complex Gram dimensions or scale".into(),
+        ));
+    }
+    let mut out = DMatrix::zeros(columns, columns);
+    for i in 0..columns {
+        let col_i = &values[i * rows..(i + 1) * rows];
+        for j in i..columns {
+            let col_j = &values[j * rows..(j + 1) * rows];
+            let mut sum = Complex64::new(0., 0.);
+            for (&a, &b) in col_i.iter().zip(col_j) {
+                let ca = Complex64::new(f64::from(a.re), f64::from(a.im));
+                let cb = Complex64::new(f64::from(b.re), f64::from(b.im));
+                sum += ca.conj() * cb;
+            }
+            let value = sum * scale;
             out[(i, j)] = value;
             out[(j, i)] = value.conj();
         }

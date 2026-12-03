@@ -11,8 +11,9 @@
 //!   (the zero-mean Ewald potential truncated at the grid, with no real-space sum and no
 //!   softening); the ion-ion energy is the jellium-convention Ewald energy (`periodic::ewald`).
 //!   Each of the three electrostatic terms drops its own `G = 0` against a uniform background;
-//!   for a neutral cell the backgrounds cancel. A charged cell is refused
-//!   (`MolecularIntegrals::particles`).
+//!   for a neutral cell the backgrounds cancel, and for a charged cell the dropped `G = 0`
+//!   provides the uniform neutralizing background (`MolecularIntegrals::nuclear_for` adjusts the
+//!   Madelung term to `1/2 N_e v_M`).
 //! - **Madelung term.** Dropping `G = 0` also removes every point electron's interaction with its
 //!   own periodic images and the background, which nothing cancels: `1/2 N_e v_M`, with `v_M`
 //!   twice the Ewald energy of one unit charge in the supercell. It is a constant in a fixed
@@ -510,6 +511,49 @@ impl Supercell {
         }
         Ok((home, images))
     }
+
+    /// Minimum-image Wigner-Seitz supercell vectors `R` (fractional primitive coordinates) and
+    /// their tie-breaking weights (summing to 1 per primitive cell translation).
+    pub(crate) fn wigner_seitz_vectors(&self) -> Vec<([f64; 3], f64)> {
+        let super_lattice = lattice(&std::array::from_fn(|axis| {
+            std::array::from_fn(|c| self.primitive.cell()[axis][c] * self.mesh[axis] as f64)
+        }));
+        let prim_lattice = lattice(self.primitive.cell());
+        let mut out = Vec::new();
+        for t in self.cell_translations() {
+            let d0 = prim_lattice * Vector3::new(t[0], t[1], t[2]);
+            let mut best = f64::INFINITY;
+            let mut chosen = Vec::new();
+            for l0 in -2i32..=2 {
+                for l1 in -2i32..=2 {
+                    for l2 in -2i32..=2 {
+                        let l = [l0, l1, l2];
+                        if (0..3)
+                            .any(|a| self.mesh[a] == 1 && l[a] != 0 && !self.primitive.pbc()[a])
+                        {
+                            continue;
+                        }
+                        let d = d0 + super_lattice * Vector3::new(l0 as f64, l1 as f64, l2 as f64);
+                        let length = d.norm();
+                        let shift =
+                            std::array::from_fn(|a| t[a] + (l[a] as f64) * self.mesh[a] as f64);
+                        if length < best - 1e-6 {
+                            best = length;
+                            chosen.clear();
+                            chosen.push(shift);
+                        } else if (length - best).abs() <= 1e-6 {
+                            chosen.push(shift);
+                        }
+                    }
+                }
+            }
+            let weight = 1.0 / (chosen.len() as f64);
+            for shift in chosen {
+                out.push((shift, weight));
+            }
+        }
+        out
+    }
 }
 
 /// `sum_R exp(2 pi i k.R) X_{(0,nu),(R,nu')}` of the supercell matrix `source(i, j)` over the
@@ -949,4 +993,4 @@ pub fn mean_field_bands(
 }
 
 mod spectral;
-pub use spectral::{bloch_spectral, BlochSpectral};
+pub use spectral::{bloch_spectral, correlated_bands, BlochSpectral, CorrelatedBands};

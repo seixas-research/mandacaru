@@ -80,7 +80,7 @@ fn every_tabulated_upaw_dataset_resolves_to_a_valid_recipe_without_a_norm_defici
         let recipe = Recipe::upaw(symbol, functional, Treatment::Scalar)
             .unwrap_or_else(|e| panic!("{symbol}/{functional}: {e}"));
         assert_eq!(recipe.family, Family::UpawLcao);
-        assert_eq!(recipe.norm_deficit, 0., "{symbol}/{functional}");
+        assert_eq!(recipe.norm_deficit, Some(0.), "{symbol}/{functional}");
         recipe.validate().unwrap();
         checked += 1;
     }
@@ -111,15 +111,15 @@ fn what_the_generator_cannot_honor_is_refused() {
     };
     assert!(broken(&|r| r.q_cut = 0.).contains("q_cut"));
     assert!(broken(&|r| r.q_cut = f64::NAN).contains("q_cut"));
-    assert!(broken(&|r| r.norm_deficit = 1.).contains("norm_deficit"));
-    assert!(broken(&|r| r.norm_deficit = -0.1).contains("norm_deficit"));
+    assert!(broken(&|r| r.norm_deficit = Some(1.)).contains("norm_deficit"));
+    assert!(broken(&|r| r.norm_deficit = Some(-0.1)).contains("norm_deficit"));
     assert!(broken(&|r| r.n_bessel = 0).contains("Bessel"));
     assert!(broken(&|r| r.local_radius = Some(-1.)).contains("r_cut_local"));
     assert!(broken(&|r| r.cutoffs = Cutoffs::Uniform(0.)).contains("r_cut"));
     assert!(broken(&|r| r.nlcc = Nlcc::Radius(f64::INFINITY)).contains("nlcc"));
     assert!(broken(&|r| r.functional = "hse06".into()).contains("lda and pbe"));
     let mut upaw = Recipe::upaw("O", "lda", Treatment::Scalar).unwrap();
-    upaw.norm_deficit = 0.05;
+    upaw.norm_deficit = Some(0.05);
     assert!(upaw
         .validate()
         .unwrap_err()

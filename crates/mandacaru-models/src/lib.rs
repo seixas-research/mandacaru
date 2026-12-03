@@ -10,6 +10,8 @@ pub mod hubbard_request;
 pub mod hubbard_response;
 pub mod hubbard_slater;
 pub mod hubbard_spinor;
+pub mod mbd;
+pub mod mbd_periodic;
 pub mod method;
 pub mod mixing;
 pub mod noncollinear;
@@ -48,16 +50,17 @@ pub const HSE06_EXACT_FRACTION: f64 = 0.25;
 pub enum Semilocal {
     Lda,
     Pbe,
+    RegPbe,
     R2scan,
     Hse06,
 }
 
 impl Semilocal {
-    /// The point function named `name` (`lda`, `pbe`, `r2scan`, `hse06`): the one place a
+    /// The point function named `name` (`lda`, `pbe`, `reg-pbe`, `r2scan`, `hse06`): the one place a
     /// point-function name is read. A registry functional reaches its point function through
     /// [`functional`] instead.
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Lda, Self::Pbe, Self::R2scan, Self::Hse06]
+        [Self::Lda, Self::Pbe, Self::RegPbe, Self::R2scan, Self::Hse06]
             .into_iter()
             .find(|k| k.name() == name)
     }
@@ -65,6 +68,7 @@ impl Semilocal {
         match self {
             Self::Lda => "lda",
             Self::Pbe => "pbe",
+            Self::RegPbe => "reg-pbe",
             Self::R2scan => "r2scan",
             Self::Hse06 => "hse06",
         }
@@ -73,17 +77,21 @@ impl Semilocal {
     pub const fn gradient(self) -> bool {
         !matches!(self, Self::Lda)
     }
+    /// Uses a smooth spin-polarization regularization at `|zeta| = 1`.
+    pub const fn smooth_polarization(self) -> bool {
+        matches!(self, Self::RegPbe)
+    }
     /// Depends on the kinetic-energy density (the meta-GGA).
     pub const fn meta(self) -> bool {
         matches!(self, Self::R2scan)
     }
     /// Has the noncollinear (Pauli) point function of a spinor state.
     pub const fn noncollinear(self) -> bool {
-        matches!(self, Self::Lda | Self::Pbe | Self::Hse06)
+        matches!(self, Self::Lda | Self::Pbe | Self::RegPbe | Self::Hse06)
     }
-    /// Has the relativistic exchange correction (defined for LDA and PBE exchange).
+    /// Has the relativistic exchange correction (defined for LDA, PBE, and r2SCAN exchange).
     pub const fn relativistic_exchange(self) -> bool {
-        matches!(self, Self::Lda | Self::Pbe)
+        matches!(self, Self::Lda | Self::Pbe | Self::RegPbe | Self::R2scan)
     }
 }
 
@@ -97,6 +105,9 @@ pub struct Functional {
     /// The Tkatchenko-Scheffler damping range `s_R` (`vdw="ts"`); `None` where it is not
     /// parametrized (the hybrid, and a functional that already carries nonlocal correlation).
     pub ts_range: Option<f64>,
+    /// The MBD@rsSCS range-separation parameter `\beta` (`vdw="mbd"`); `None` where it is not
+    /// parametrized (requires explicit `mbd_beta`).
+    pub mbd_beta: Option<f64>,
 }
 
 pub const FUNCTIONALS: &[Functional] = &[
@@ -107,6 +118,7 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: None,
         nonlocal_b: None,
         ts_range: Some(1.000),
+        mbd_beta: None,
     },
     Functional {
         name: "pbe",
@@ -115,6 +127,16 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: None,
         nonlocal_b: None,
         ts_range: Some(0.940),
+        mbd_beta: Some(0.83),
+    },
+    Functional {
+        name: "reg-pbe",
+        semilocal: Semilocal::RegPbe,
+        requires_tau: false,
+        screened_exchange: None,
+        nonlocal_b: None,
+        ts_range: Some(0.940),
+        mbd_beta: Some(0.83),
     },
     Functional {
         name: "r2scan",
@@ -123,6 +145,7 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: None,
         nonlocal_b: None,
         ts_range: Some(1.000),
+        mbd_beta: None,
     },
     Functional {
         name: "hse06",
@@ -131,6 +154,7 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: Some((HSE06_OMEGA, HSE06_EXACT_FRACTION)),
         nonlocal_b: None,
         ts_range: None,
+        mbd_beta: None,
     },
     Functional {
         name: "pbe+rvv10",
@@ -139,6 +163,7 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: None,
         nonlocal_b: Some(6.3),
         ts_range: None,
+        mbd_beta: None,
     },
     Functional {
         name: "r2scan+rvv10",
@@ -147,6 +172,7 @@ pub const FUNCTIONALS: &[Functional] = &[
         screened_exchange: None,
         nonlocal_b: Some(11.95),
         ts_range: None,
+        mbd_beta: None,
     },
 ];
 

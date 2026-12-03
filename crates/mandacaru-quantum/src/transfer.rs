@@ -17,6 +17,7 @@ pub struct Handover {
     coefficients: DMatrix<C64>,
     numbers: Vec<u8>,
     particles: [usize; 2],
+    spinor: bool,
     mapping: String,
     labels: Vec<String>,
     parameters: Vec<f64>,
@@ -38,6 +39,28 @@ impl Handover {
         Ok(self)
     }
 }
+fn lowdin_coefficients(
+    lowdin: &DMatrix<f64>,
+    orbitals: &DMatrix<C64>,
+    spinor: bool,
+) -> DMatrix<C64> {
+    let lowdin_c = lowdin.map(|v| C64::new(v, 0.));
+    if !spinor {
+        return lowdin_c * orbitals;
+    }
+    let m = lowdin.nrows();
+    let cols = orbitals.ncols();
+    let top = &lowdin_c * orbitals.rows(0, m);
+    let bottom = &lowdin_c * orbitals.rows(m, m);
+    DMatrix::from_fn(2 * m, cols, |r, c| {
+        if r < m {
+            top[(r, c)]
+        } else {
+            bottom[(r - m, c)]
+        }
+    })
+}
+
 pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Result<Handover> {
     if indices.len() != parameters.len()
         || indices.iter().any(|i| *i >= previous.problem.pool.len())
@@ -49,7 +72,7 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
     }
     let ctx = &previous.integrals.context;
     ctx.run(|| {
-        let m = previous.integrals.m();
+        let orb = response::orbitals(previous.reference, previous.model)?;
         let labels_memory = indices
             .iter()
             .map(|&i| previous.problem.pool[i].label.len() + std::mem::size_of::<String>() + 8)
@@ -68,7 +91,7 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
             })
             .sum::<usize>();
         let memory = ctx.reserve(
-            product(&[m, previous.model.m, 16])?
+            product(&[orb.nrows(), orb.ncols(), 16])?
                 .checked_add(labels_memory)
                 .and_then(|v| v.checked_add(radial_memory))
                 .and_then(|v| {
@@ -79,15 +102,16 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
                 })
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
-        let _work = ctx.reserve(product(&[m, m, 16, 8])?)?;
-        let coefficients = previous.integrals.lowdin.map(|v| C64::new(v, 0.))
-            * response::orbitals(previous.reference, previous.model)?;
+        let _work = ctx.reserve(product(&[orb.nrows(), orb.nrows(), 16, 8])?)?;
+        let coefficients =
+            lowdin_coefficients(&previous.integrals.lowdin, &orb, previous.model.spinor);
         let basis = Basis::from_orbitals(ctx, previous.integrals.basis.orbitals.clone())?;
         Ok(Handover {
             basis,
             coefficients,
             numbers: previous.integrals.geometry.numbers().to_vec(),
             particles: previous.model.particles,
+            spinor: previous.model.spinor,
             mapping: previous.problem.encoding.mapping.clone(),
             labels: indices
                 .iter()
@@ -171,11 +195,28 @@ fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatri
     let old_metric = old_metric * dv;
     let new_metric = new_metric * dv;
     let old_coeff = &previous.coefficients;
-    let new_coeff = current.integrals.lowdin.map(|v| C64::new(v, 0.))
-        * response::orbitals(current.reference, current.model)?;
-    let mut overlap = old_coeff.adjoint() * cross.map(|v| C64::new(v, 0.)) * &new_coeff;
-    let old_norm = old_coeff.adjoint() * old_metric.map(|v| C64::new(v, 0.)) * old_coeff;
-    let new_norm = new_coeff.adjoint() * new_metric.map(|v| C64::new(v, 0.)) * new_coeff;
+    let new_orb = response::orbitals(current.reference, current.model)?;
+    let new_coeff = lowdin_coefficients(&current.integrals.lowdin, &new_orb, current.model.spinor);
+    let cross_c = cross.map(|v| C64::new(v, 0.));
+    let old_m_c = old_metric.map(|v| C64::new(v, 0.));
+    let new_m_c = new_metric.map(|v| C64::new(v, 0.));
+    let (mut overlap, old_norm, new_norm) = if previous.spinor {
+        let oa = old_coeff.rows(0, a);
+        let ob = old_coeff.rows(a, a);
+        let na = new_coeff.rows(0, b);
+        let nb = new_coeff.rows(b, b);
+        (
+            oa.adjoint() * &cross_c * na + ob.adjoint() * &cross_c * nb,
+            oa.adjoint() * &old_m_c * oa + ob.adjoint() * &old_m_c * ob,
+            na.adjoint() * &new_m_c * na + nb.adjoint() * &new_m_c * nb,
+        )
+    } else {
+        (
+            old_coeff.adjoint() * &cross_c * &new_coeff,
+            old_coeff.adjoint() * &old_m_c * old_coeff,
+            new_coeff.adjoint() * &new_m_c * &new_coeff,
+        )
+    };
     for i in 0..overlap.nrows() {
         for j in 0..overlap.ncols() {
             let norm = (old_norm[(i, i)].re * new_norm[(j, j)].re).sqrt();
@@ -261,12 +302,76 @@ fn rename(label: &str, permutation: &[usize], signs: &[f64]) -> Option<(String, 
         sign,
     ))
 }
+/// Phase-aware renaming of a spin-orbit excitation (`S`, `iS`, `D`, `iD`).
+/// Under `|old_k> = p_k |new_{perm[k]}>`, `E_old = a†_a a_i = (p_a p_i*) E_new = omega E_new`,
+/// so `S = E - E†` maps to `Re(omega) S' + Im(omega) iS'` and `iS = i(E + E†)` maps to
+/// `-Im(omega) S' + Re(omega) iS'` (and similarly for doubles `D` and `iD`).
+fn rename_spinor(label: &str, permutation: &[usize], phases: &[C64]) -> Option<Vec<(String, f64)>> {
+    let (prefix, body) = label.split_once('(')?;
+    let (is_imag, base_prefix, arity) = match prefix {
+        "S" => (false, "S", 1),
+        "iS" => (true, "S", 1),
+        "D" => (false, "D", 2),
+        "iD" => (true, "D", 2),
+        _ => return None,
+    };
+    let (occupied, virtuals) = body.strip_suffix(')')?.split_once("->")?;
+    let n = permutation.len();
+    let mut omega = C64::new(1., 0.);
+    let map = |part: &str, is_virt: bool, omega: &mut C64| -> Option<Vec<usize>> {
+        part.split(',')
+            .map(|v| {
+                let i = v.parse::<usize>().ok()?;
+                if i >= n {
+                    return None;
+                }
+                *omega *= if is_virt { phases[i] } else { phases[i].conj() };
+                Some(permutation[i])
+            })
+            .collect()
+    };
+    let mut occupied = map(occupied, false, &mut omega)?;
+    let mut virtuals = map(virtuals, true, &mut omega)?;
+    if occupied.len() != arity || virtuals.len() != arity {
+        return None;
+    }
+    for indices in [&mut occupied, &mut virtuals] {
+        if indices.len() == 2 && indices[0] > indices[1] {
+            indices.swap(0, 1);
+            omega = -omega;
+        }
+    }
+    let list = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let occ_str = list(&occupied);
+    let virt_str = list(&virtuals);
+    let real_label = format!("{base_prefix}({occ_str}->{virt_str})");
+    let imag_label = format!("i{base_prefix}({occ_str}->{virt_str})");
+    let (c_real, c_imag) = if is_imag {
+        (-omega.im, omega.re)
+    } else {
+        (omega.re, omega.im)
+    };
+    let mut out = Vec::with_capacity(2);
+    if c_real.abs() > 1e-12 || c_imag.abs() <= 1e-12 {
+        out.push((real_label, c_real));
+    }
+    if c_imag.abs() > 1e-12 {
+        out.push((imag_label, c_imag));
+    }
+    Some(out)
+}
+
 /// Match the orbitals of `previous` to those of `current` and rename its operators and angles
 /// onto them, refusing (`accepted` false, with the reason) where the smallest matched overlap is
-/// below `threshold`, where the matched orbital phases are complex (which covers the orbitals of a
-/// k-space Bloch calculation: verified on molecules only), or where an operator cannot follow the
-/// matching. Only a different atomic composition, register, occupation or mapping is
-/// `incompatible`.
+/// below `threshold`, where the matched orbital phases of a collinear model are complex, or where
+/// an operator cannot follow the matching. Only a different atomic composition, spinor kind,
+/// active register, occupation or mapping is `incompatible`.
 pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<Seed> {
     if !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
         return Err(Error::Invalid(
@@ -275,14 +380,15 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         ));
     }
     if previous.numbers != current.integrals.geometry.numbers()
-        || previous.coefficients.ncols() != current.model.m
+        || previous.spinor != current.model.spinor
+        || previous.coefficients.ncols() != current.model.orbital_indices.len()
         || previous.particles != current.model.particles
         || previous.mapping != current.problem.encoding.mapping
     {
         return Ok(Seed {
             incompatible: true,
             ..refused(
-                "geometry changes the atomic composition, active register, occupations or mapping",
+                "geometry changes the atomic composition, spinor representation, active register, occupations or mapping",
                 0.,
             )
         });
@@ -292,13 +398,23 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
     }
     let overlap = normalized_overlap(previous, &current)?;
     let identity = DMatrix::identity(overlap.nrows(), overlap.ncols());
-    let (permutation, phases) = response::match_orbitals(
-        &current.integrals.context,
-        &identity,
-        &overlap,
-        current.model.particles,
-        0.,
-    )?;
+    let (permutation, phases) = if current.model.spinor {
+        response::match_spinor_orbitals(
+            &current.integrals.context,
+            &identity,
+            &overlap,
+            current.model.particles,
+            0.,
+        )?
+    } else {
+        response::match_orbitals(
+            &current.integrals.context,
+            &identity,
+            &overlap,
+            current.model.particles,
+            0.,
+        )?
+    };
     let confidence = permutation
         .iter()
         .enumerate()
@@ -310,7 +426,7 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
             confidence,
         ));
     }
-    if phases.iter().any(|p| p.im.abs() > 1e-9) {
+    if !current.model.spinor && phases.iter().any(|p| p.im.abs() > 1e-9) {
         return Ok(refused(
             "complex orbital phases require a complex excitation-frame handover",
             confidence,
@@ -320,8 +436,14 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         .iter()
         .map(|p| if p.re < 0. { -1. } else { 1. })
         .collect();
-    let unchanged =
-        permutation.iter().enumerate().all(|(i, &j)| i == j) && signs.iter().all(|s| *s == 1.);
+    let unchanged = if current.model.spinor {
+        permutation.iter().enumerate().all(|(i, &j)| i == j)
+            && phases
+                .iter()
+                .all(|p| (p.re - 1.).abs() <= 1e-12 && p.im.abs() <= 1e-12)
+    } else {
+        permutation.iter().enumerate().all(|(i, &j)| i == j) && signs.iter().all(|s| *s == 1.)
+    };
     let available: BTreeMap<_, _> = current
         .problem
         .pool
@@ -331,33 +453,42 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         .collect();
     let mut moved = Vec::with_capacity(previous.labels.len());
     let mut angles = Vec::with_capacity(previous.labels.len());
-    let mut flips = Vec::with_capacity(previous.labels.len());
-    for (label, &angle) in previous.labels.iter().zip(&previous.parameters) {
-        let renamed = if unchanged {
-            Some((label.clone(), 1.))
+    let mut jacobian: Vec<(usize, f64)> = Vec::with_capacity(previous.labels.len());
+    for (old_idx, (label, &angle)) in previous.labels.iter().zip(&previous.parameters).enumerate() {
+        let renamed: Option<Vec<(String, f64)>> = if unchanged {
+            Some(vec![(label.clone(), 1.)])
+        } else if current.model.spinor {
+            rename_spinor(label, &permutation, &phases)
         } else {
-            rename(label, &permutation, &signs)
+            rename(label, &permutation, &signs).map(|pair| vec![pair])
         };
-        let Some((label, sign)) = renamed else {
+        let Some(terms) = renamed else {
             return Ok(refused(
                 format!("operator {label} cannot follow this orbital matching"),
                 confidence,
             ));
         };
-        let Some(&index) = available.get(label.as_str()) else {
-            return Ok(refused(
-                format!("renamed operator {label} is absent from the current pool"),
-                confidence,
-            ));
-        };
-        moved.push(index);
-        angles.push(angle * sign);
-        flips.push(sign);
+        for (new_label, weight) in terms {
+            let Some(&index) = available.get(new_label.as_str()) else {
+                return Ok(refused(
+                    format!("renamed operator {new_label} is absent from the current pool"),
+                    confidence,
+                ));
+            };
+            moved.push(index);
+            angles.push(angle * weight);
+            jacobian.push((old_idx, weight));
+        }
     }
-    let n = flips.len();
+    let n_old = previous.labels.len();
+    let n_new = jacobian.len();
     let hessian = previous.hessian.as_ref().map(|h| {
-        (0..n * n)
-            .map(|k| h[k] * flips[k / n] * flips[k % n])
+        (0..n_new * n_new)
+            .map(|k| {
+                let (oi, wi) = jacobian[k / n_new];
+                let (oj, wj) = jacobian[k % n_new];
+                h[oi * n_old + oj] * wi * wj
+            })
             .collect::<Vec<_>>()
     });
     Ok(Seed {indices:moved,parameters:angles,hessian,confidence,accepted:true,incompatible:false,

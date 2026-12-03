@@ -46,6 +46,32 @@ impl ProatomicRadial {
         };
         ((1. - t) * self.density[i0] + t * self.density[i1]).max(0.)
     }
+
+    /// Free-atom radial volume $V_i^{\text{free}} = 4\pi \int_0^\infty r^5 \rho_i^0(r)\,dr$
+    /// (i.e. $\int |\mathbf{r}|^3 \rho_i^0(|\mathbf{r}|)\,d^3r$).
+    pub fn free_volume(&self) -> f64 {
+        if self.r.is_empty() || self.density.is_empty() {
+            let s = self.fallback_scale.max(0.2);
+            return 60.0 * self.valence_charge * s * s * s;
+        }
+        let mut integral = 0.0;
+        if self.r[0] > 0.0 {
+            let d0 = self.density[0].max(0.0);
+            integral += d0 * self.r[0].powi(6) / 6.0;
+        }
+        for i in 0..self.r.len().saturating_sub(1) {
+            let r0 = self.r[i].max(0.0);
+            let r1 = self.r[i + 1].max(0.0);
+            let dr = r1 - r0;
+            if dr <= 0.0 {
+                continue;
+            }
+            let f0 = r0.powi(5) * self.density[i].max(0.0);
+            let f1 = r1.powi(5) * self.density[i + 1].max(0.0);
+            integral += 0.5 * (f0 + f1) * dr;
+        }
+        4.0 * PI * integral
+    }
 }
 
 /// Atomic partial charges and electron populations from real-space density partitioning.
@@ -847,6 +873,176 @@ pub fn compute_partial_charges(
     })
 }
 
+/// Partition spin-density components (`[m_z]` for collinear or `[m_x, m_y, m_z]` for spinor)
+/// into per-atom scalar magnetic moments using Hirshfeld proatomic weights plus PAW on-site
+/// spin augmentation moments.
+pub fn compute_magnetic_moments(
+    grid: &SpatialGrid,
+    spin_densities: &[&[f64]],
+    positions: &[[f64; 3]],
+    augmentation: &[Vec<f64>],
+    proatomic: &[ProatomicRadial],
+) -> Result<Vec<f64>> {
+    let n_atoms = positions.len();
+    if n_atoms == 0 {
+        return Err(invalid("positions must be nonempty"));
+    }
+    if spin_densities.is_empty() {
+        return Ok(vec![0.0; n_atoms]);
+    }
+    if proatomic.len() != n_atoms || augmentation.len() != spin_densities.len() {
+        return Err(invalid(
+            "proatomic densities and augmentation must match atom and spin-component counts",
+        ));
+    }
+    let n_pts = grid.index.points();
+    for &s in spin_densities {
+        if s.len() != n_pts {
+            return Err(invalid("spin density length must match grid points"));
+        }
+        finite(s, "spin density")?;
+    }
+    for p in positions {
+        finite(p, "atom position")?;
+    }
+    let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
+    let kernel = DistanceKernel::new(grid)?;
+    let mut comp_moments = Vec::with_capacity(spin_densities.len());
+    for (s, aug) in spin_densities.iter().zip(augmentation) {
+        if aug.len() != n_atoms {
+            return Err(invalid(
+                "PAW spin augmentation length must match atom count",
+            ));
+        }
+        finite(aug, "PAW spin augmentation")?;
+        let mut pops = accumulate_hirshfeld(grid, &kernel, s, &centers, proatomic);
+        for (p, &a) in pops.iter_mut().zip(aug) {
+            *p += a;
+        }
+        comp_moments.push(pops);
+    }
+    if comp_moments.len() == 1 {
+        return Ok(comp_moments.remove(0));
+    }
+    if comp_moments.len() != 3 {
+        return Err(invalid(
+            "spinor magnetic moments require 3 Pauli components",
+        ));
+    }
+    let total = [
+        comp_moments[0].iter().sum::<f64>(),
+        comp_moments[1].iter().sum::<f64>(),
+        comp_moments[2].iter().sum::<f64>(),
+    ];
+    let total_norm = (total[0] * total[0] + total[1] * total[1] + total[2] * total[2]).sqrt();
+    let axis = if total_norm > 1e-10 {
+        [
+            total[0] / total_norm,
+            total[1] / total_norm,
+            total[2] / total_norm,
+        ]
+    } else {
+        let mut best_norm = 0.0;
+        let mut best_vec = [0.0; 3];
+        for a in 0..n_atoms {
+            let v = [comp_moments[0][a], comp_moments[1][a], comp_moments[2][a]];
+            let nrm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if nrm > best_norm {
+                best_norm = nrm;
+                best_vec = v;
+            }
+        }
+        if best_norm <= 1e-10 {
+            return Ok(vec![0.0; n_atoms]);
+        }
+        [
+            best_vec[0] / best_norm,
+            best_vec[1] / best_norm,
+            best_vec[2] / best_norm,
+        ]
+    };
+    Ok((0..n_atoms)
+        .map(|a| {
+            comp_moments[0][a] * axis[0]
+                + comp_moments[1][a] * axis[1]
+                + comp_moments[2][a] * axis[2]
+        })
+        .collect())
+}
+
+/// Compute Hirshfeld effective-to-free atomic volume ratios
+/// $v_i = V_i^{\text{AIM}} / V_i^{\text{free}}$ on `grid` from smooth electron `density`:
+/// $$V_i^{\text{AIM}} = \int r_i^3 w_i(\mathbf{r}) \rho(\mathbf{r})\,d^3r, \qquad
+///   w_i(\mathbf{r}) = \frac{\rho_i^0(r_i)}{\sum_j \rho_j^0(r_j)}.$$
+pub fn compute_hirshfeld_volume_ratios(
+    grid: &SpatialGrid,
+    density: &[f64],
+    positions: &[[f64; 3]],
+    proatomic: &[ProatomicRadial],
+) -> Result<Vec<f64>> {
+    let n_pts = grid.index.points();
+    if density.len() != n_pts {
+        return Err(invalid(format!(
+            "density length ({}) must match grid points ({n_pts})",
+            density.len()
+        )));
+    }
+    let n_atoms = positions.len();
+    if n_atoms == 0 || proatomic.len() != n_atoms {
+        return Err(invalid(
+            "positions and proatomic densities must be nonempty and match atom count",
+        ));
+    }
+    finite(density, "electron density")?;
+    for p in positions {
+        finite(p, "atom position")?;
+    }
+    let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
+    let kernel = DistanceKernel::new(grid)?;
+    let dv = grid.index.dv();
+    let mut aim_volumes = vec![0.0f64; n_atoms];
+    let mut dists = vec![0.0f64; n_atoms];
+    let mut weights = vec![0.0f64; n_atoms];
+    let mut scratch = vec![(0usize, 0.0f64); n_atoms];
+
+    for (k, &rho) in density.iter().enumerate() {
+        let p = Vector3::from(grid.point(k));
+        let mut total = 0.0;
+        for a in 0..n_atoms {
+            let d = kernel.distance(p, centers[a]);
+            dists[a] = d;
+            let w = proatomic[a].evaluate(d);
+            weights[a] = w;
+            total += w;
+        }
+        if total > PROATOMIC_FLOOR {
+            let scale = rho * dv / total;
+            for a in 0..n_atoms {
+                let d = dists[a];
+                aim_volumes[a] += d * d * d * weights[a] * scale;
+            }
+        } else {
+            let ties = nearest_weights(&kernel, p, &centers, &mut scratch);
+            let share = rho * dv / ties as f64;
+            for &(atom, d) in &scratch[..ties] {
+                aim_volumes[atom] += d * d * d * share;
+            }
+        }
+    }
+
+    let mut ratios = Vec::with_capacity(n_atoms);
+    for (a, pro) in proatomic.iter().enumerate() {
+        let v_free = pro.free_volume();
+        if !v_free.is_finite() || v_free <= 0.0 {
+            return Err(invalid(format!(
+                "free-atom Hirshfeld volume must be finite and positive for atom {a}, got {v_free}"
+            )));
+        }
+        ratios.push(aim_volumes[a] / v_free);
+    }
+    Ok(ratios)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +1081,89 @@ mod tests {
             let expected = 1.5 + 0.7 * (0.5 * k as f64);
             assert!((out_lin[k] - expected).abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn hirshfeld_volume_ratios_recover_free_atom_and_compressive_trends() {
+        // Isolated atom on a molecular box: promolecule density reproduces v_i -> 1.0.
+        let n = 37usize;
+        let h = 0.45;
+        let origin = [-0.5 * (n - 1) as f64 * h; 3];
+        let step = [h, 0.0, 0.0, 0.0, h, 0.0, 0.0, 0.0, h];
+        let grid = SpatialGrid::new([n, n, n], origin, step, false).unwrap();
+        let pro = ProatomicRadial {
+            r: Vec::new(),
+            density: Vec::new(),
+            valence_charge: 4.0,
+            fallback_scale: 0.5,
+        };
+        let centers = [[0.0, 0.0, 0.0]];
+        let density: Vec<f64> = (0..grid.index.points())
+            .map(|k| {
+                let p = grid.point(k);
+                let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                pro.evaluate(d)
+            })
+            .collect();
+        let ratios =
+            compute_hirshfeld_volume_ratios(&grid, &density, &centers, std::slice::from_ref(&pro))
+                .unwrap();
+        assert_eq!(ratios.len(), 1);
+        assert!(ratios[0] > 0.0);
+        assert!(
+            (ratios[0] - 1.0).abs() < 5e-3,
+            "isolated free atom ratio = {} (expected ~1.0)",
+            ratios[0]
+        );
+
+        // Heteronuclear dimer: charge transfer from atom 0 (cationic) to atom 1 (anionic)
+        // contracts v_0 < 1 and expands v_1 > 1.
+        let pos = [[-1.5, 0.0, 0.0], [1.5, 0.0, 0.0]];
+        let pros = [pro.clone(), pro.clone()];
+        let polar_density: Vec<f64> = (0..grid.index.points())
+            .map(|k| {
+                let p = grid.point(k);
+                let d0 = ((p[0] - pos[0][0]).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt();
+                let d1 = ((p[0] - pos[1][0]).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt();
+                0.8 * pro.evaluate(d0) + 1.2 * pro.evaluate(d1)
+            })
+            .collect();
+        let dimer_ratios =
+            compute_hirshfeld_volume_ratios(&grid, &polar_density, &pos, &pros).unwrap();
+        assert!(dimer_ratios[0] < 1.0, "cationic site: {}", dimer_ratios[0]);
+        assert!(dimer_ratios[1] > 1.0, "anionic site: {}", dimer_ratios[1]);
+
+        // Periodic crystal: compressed cell yields smaller v_i than expanded cell.
+        let make_crystal = |a: f64| {
+            let np = 16usize;
+            let dh = a / np as f64;
+            let cgrid = SpatialGrid::new(
+                [np, np, np],
+                [0.0, 0.0, 0.0],
+                [dh, 0.0, 0.0, 0.0, dh, 0.0, 0.0, 0.0, dh],
+                true,
+            )
+            .unwrap();
+            let k = DistanceKernel::new(&cgrid).unwrap();
+            let c = Vector3::new(0.5 * a, 0.5 * a, 0.5 * a);
+            let rho: Vec<f64> = (0..cgrid.index.points())
+                .map(|idx| pro.evaluate(k.distance(Vector3::from(cgrid.point(idx)), c)))
+                .collect();
+            let r = compute_hirshfeld_volume_ratios(
+                &cgrid,
+                &rho,
+                &[[0.5 * a, 0.5 * a, 0.5 * a]],
+                std::slice::from_ref(&pro),
+            )
+            .unwrap();
+            r[0]
+        };
+        let v_compressed = make_crystal(4.0);
+        let v_expanded = make_crystal(10.0);
+        assert!(v_compressed > 0.0 && v_expanded > 0.0);
+        assert!(
+            v_compressed < v_expanded,
+            "compressed={v_compressed} should be < expanded={v_expanded}"
+        );
     }
 }

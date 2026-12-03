@@ -168,7 +168,7 @@ fn one_center_xc(
     ) else {
         return Ok(None);
     };
-    if !["lda", "pbe"].contains(&functional) {
+    if !["lda", "pbe", "pbe+rvv10", "r2scan", "r2scan+rvv10"].contains(&functional) {
         return Ok(None);
     }
     let spheres = setup.xc_spheres(functional)?;

@@ -185,3 +185,25 @@ def test_quantum_result_retains_selected_orbitals_for_every_state_after_close(me
         ) @ natural.coefficients.conj().T
         assert np.allclose(actual, density, atol=1e-11)
         assert sum(natural.occupations) == pytest.approx(2.0, abs=1e-11)
+
+
+def test_kohn_sham_mp2_and_dlpno_mp2_selection_produces_valid_occupations():
+    atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3)
+    for method_name in ("mp2", "dlpno-mp2"):
+        with Mandacaru(
+            method="dft",
+            xc="lda",
+            atoms=atoms,
+            basis={"name": "HAO", "virtual_orbitals": 1},
+            grid_spacing=0.5,
+            parallelization={"threads": 1},
+        ) as calc:
+            atoms.get_potential_energy()
+            selected = calc.native_reference.active_model(
+                json.dumps({"method": method_name, "orbitals": 3})
+            )
+            assert selected.n_spatial_orbitals == 3
+            occs = selected.selection_occupations
+            assert occs is not None
+            assert np.all((occs >= -1e-12) & (occs <= 2.0 + 1e-12))
+            assert np.sum(occs) == pytest.approx(2.0, abs=1e-10)

@@ -197,7 +197,7 @@ struct Channel {
 
 /// The energy model whose excited state is differentiated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Model {
+pub(crate) enum Model {
     /// Kohn-Sham with a semilocal kernel (`"lda"`, `"pbe"`, the semilocal part of `"hse06"`,
     /// whose screened exact exchange is [`Hybrid`], or the meta-GGA `"r2scan"`).
     Semilocal(Kind),
@@ -216,11 +216,15 @@ struct Semilocal {
     kernel: Option<Kernel>,
     /// A meta-GGA's ground fields, kernel and current-density weights.
     meta: Option<meta::MetaGround>,
+    /// The rVV10 nonlocal correlation reference, when the functional carries it.
+    nonlocal: Option<mandacaru_models::nonlocal::Reference>,
     kind: Kind,
     relativistic: bool,
     /// The ground-state XC potentials of both spins: `[spin][point]`, or for a meta-GGA
     /// `[local 2n | tau 2n | flux 6n]` (the packing of every potential change here).
     potentials: Buffer<f64>,
+    /// The Kohn-Sham Fock matrices in the orthonormal frame (per spin).
+    pub(crate) focks: Vec<DMatrix<f64>>,
     /// The isolated Poisson solver reused across [`Ground::fock1`] calls.
     poisson: std::cell::RefCell<Poisson>,
 }
@@ -243,7 +247,7 @@ struct Hybrid {
 }
 
 /// The ground-state pieces the Lagrangian reuses, in the canonical orbitals of the reference.
-struct Ground<'a> {
+pub(crate) struct Ground<'a> {
     integrals: &'a MolecularIntegrals,
     m: usize,
     /// One channel (closed shell) or alpha and beta (unrestricted).
@@ -274,7 +278,7 @@ fn packed(ctx: &mandacaru_math::Context, terms: &xc::Xc, meta: bool) -> Result<B
 }
 
 /// Why `reference` has no excited-state gradient here, if it has none.
-fn check(
+pub(crate) fn check(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     request: &Request,
@@ -297,9 +301,8 @@ fn check(
             return unsupported("Hartree-Fock excited-state forces with hubbard_u are not implemented (the ground-state Hartree-Fock gradient has no +U term)");
         }
         if reference.method == SpinRep::Spinor {
-            return Err(invalid(
-                "excited-state forces of two-component Hartree-Fock (method='ghf') are not implemented",
-            ));
+            integrals.require_hartree_fock_core()?;
+            return Ok(Model::Spinor);
         }
         return Ok(Model::HartreeFock);
     };
@@ -307,7 +310,9 @@ fn check(
     let definition = mandacaru_models::functional(name)?;
     if reference.method == SpinRep::Spinor {
         return match definition.semilocal {
-            Kind::Lda | Kind::Pbe | Kind::R2scan if definition.screened_exchange.is_none() => {
+            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan
+                if definition.screened_exchange.is_none() =>
+            {
                 Ok(Model::Spinor)
             }
             _ => unsupported(
@@ -316,13 +321,12 @@ fn check(
         };
     }
     match definition.semilocal {
-        Kind::Lda | Kind::Pbe | Kind::Hse06 | Kind::R2scan
-            if definition.nonlocal_b.is_none() =>
-        {
+        Kind::Pbe | Kind::RegPbe | Kind::R2scan => Ok(Model::Semilocal(definition.semilocal)),
+        Kind::Lda | Kind::Hse06 if definition.nonlocal_b.is_none() => {
             Ok(Model::Semilocal(definition.semilocal))
         }
         _ => unsupported(
-            "excited-state forces are implemented for Hartree-Fock, xc='lda', xc='pbe', xc='hse06' and xc='r2scan'",
+            "excited-state forces are implemented for Hartree-Fock, xc='lda', xc='pbe', xc='pbe+rvv10', xc='hse06', xc='r2scan', and xc='r2scan+rvv10'",
         ),
     }
 }
@@ -340,7 +344,7 @@ pub(super) fn frozen_contraction(
     setup: &crate::paw::Setup,
     valence: Buffer<f64>,
     matrices: &[(&DMatrix<f64>, &DMatrix<f64>, usize, bool)],
-    v: &[f64],
+    v: Option<&[f64]>,
     hubbard: bool,
 ) -> Result<Gradient> {
     let ctx = &integrals.context;
@@ -379,19 +383,23 @@ pub(super) fn frozen_contraction(
     let frozen = Frozen {
         functional: None,
         unrestricted: true,
-        hf: false,
+        hf: v.is_none(),
         valence,
         hartree,
-        xc: Some(xc::Xc {
-            energy: 0.,
-            potentials: ctx.copy_slice(&v[..2 * n])?,
-            tau_potentials: (v.len() > 2 * n)
-                .then(|| ctx.copy_slice(&v[2 * n..4 * n]))
-                .transpose()?,
-            gradient_potentials: (v.len() > 2 * n)
-                .then(|| ctx.copy_slice(&v[4 * n..]))
-                .transpose()?,
-        }),
+        xc: v
+            .map(|v| -> Result<xc::Xc> {
+                Ok(xc::Xc {
+                    energy: 0.,
+                    potentials: ctx.copy_slice(&v[..2 * n])?,
+                    tau_potentials: (v.len() > 2 * n)
+                        .then(|| ctx.copy_slice(&v[2 * n..4 * n]))
+                        .transpose()?,
+                    gradient_potentials: (v.len() > 2 * n)
+                        .then(|| ctx.copy_slice(&v[4 * n..]))
+                        .transpose()?,
+                })
+            })
+            .transpose()?,
         orbitals,
         stationarity: 0.,
         exact_exchange: false,
@@ -402,7 +410,7 @@ pub(super) fn frozen_contraction(
 
 impl<'a> Ground<'a> {
     /// The pieces of a closed shell, in the canonical orbitals of its singlet response.
-    fn closed(
+    pub(crate) fn closed(
         integrals: &'a MolecularIntegrals,
         reference: &MeanField,
         model: Model,
@@ -422,7 +430,7 @@ impl<'a> Ground<'a> {
     }
     /// `channels`: the occupied count, orbital energies and orthonormal-frame orbitals of one
     /// spin (closed shell) or of alpha and beta.
-    fn new(
+    pub(crate) fn new(
         integrals: &'a MolecularIntegrals,
         reference: &MeanField,
         channels: Vec<(usize, Vec<f64>, DMatrix<f64>)>,
@@ -442,7 +450,7 @@ impl<'a> Ground<'a> {
                 } else {
                     None
                 };
-                let (_, fields, _, _) = dft::response_with_shared(
+                let (focks, fields, _, _) = dft::response_with_shared(
                     integrals,
                     &reference.densities,
                     functional,
@@ -481,11 +489,24 @@ impl<'a> Ground<'a> {
                     )?;
                     (Some(kernel), None)
                 };
+                let nonlocal = mandacaru_models::functional(functional)?
+                    .nonlocal_b
+                    .map(|b| {
+                        super::lane::nonlocal_reference(
+                            integrals,
+                            fields.valence.as_slice(),
+                            paw.map(|p| p.core.as_slice()),
+                            b,
+                        )
+                    })
+                    .transpose()?;
                 Some(Semilocal {
                     potentials: packed(ctx, &fields.terms, meta.is_some())?,
+                    focks: focks.into_iter().map(|f| f.map(|z| z.re)).collect(),
                     kernel_density,
                     kernel,
                     meta,
+                    nonlocal,
                     kind,
                     relativistic,
                     poisson: std::cell::RefCell::new(Poisson::isolated(ctx, &integrals.grid)?),
@@ -904,7 +925,10 @@ impl<'a> Ground<'a> {
     /// matrices), in the canonical orbitals: Hartree of the total change, the compensation pairs and
     /// the XC kernel and the +U map. Also its XC potential change (`[spin][point]`).
     /// Hartree-Fock: `J - K` of its pair factors, and no potential change.
-    fn fock1(&self, v: [&DMatrix<f64>; 2]) -> Result<([DMatrix<f64>; 2], Option<Buffer<f64>>)> {
+    pub(crate) fn fock1(
+        &self,
+        v: [&DMatrix<f64>; 2],
+    ) -> Result<([DMatrix<f64>; 2], Option<Buffer<f64>>)> {
         let Some(semilocal) = self.semilocal.as_ref() else {
             return Ok((self.exchange_fock(v, true), None));
         };
@@ -913,7 +937,7 @@ impl<'a> Ground<'a> {
         let mut spins = ctx.allocate::<f64>(2 * n)?;
         self.density(0, v[0], &mut spins.as_mut_slice()[..n])?;
         self.density(1, v[1], &mut spins.as_mut_slice()[n..])?;
-        let xc_change = match (&semilocal.kernel, &semilocal.meta) {
+        let mut xc_change = match (&semilocal.kernel, &semilocal.meta) {
             (Some(kernel), _) => {
                 let mut xc_change = ctx.allocate::<f64>(2 * n)?;
                 let mut scratch = kernel.scratch(ctx)?;
@@ -944,6 +968,26 @@ impl<'a> Ground<'a> {
             }
             (None, None) => return Err(invalid("a Kohn-Sham reference has no XC kernel")),
         };
+        if let Some(nonlocal) = &semilocal.nonlocal {
+            let mut total = ctx.allocate::<f64>(n)?;
+            for k in 0..n {
+                total.as_mut_slice()[k] = spins.as_slice()[k] + spins.as_slice()[n + k];
+            }
+            let change = nonlocal.potential_change(
+                ctx,
+                &self.integrals.grid,
+                &mut mandacaru_models::grid_xc::Stencil(&self.integrals.grid),
+                total.as_slice(),
+            )?;
+            for s in 0..2 {
+                for (dst, &src) in xc_change.as_mut_slice()[s * n..(s + 1) * n]
+                    .iter_mut()
+                    .zip(change.as_slice())
+                {
+                    *dst += src;
+                }
+            }
+        }
         let mut poisson = semilocal
             .poisson
             .try_borrow_mut()
@@ -1035,6 +1079,15 @@ impl<'a> Ground<'a> {
             for k in 0..2 * n {
                 out.as_mut_slice()[k] -= weights[k] * tau2.as_slice()[k];
             }
+            if let Some(nonlocal) = &semilocal.nonlocal {
+                Self::add_nonlocal_second(
+                    ctx,
+                    &self.integrals.grid,
+                    nonlocal,
+                    density.as_slice(),
+                    out.as_mut_slice(),
+                )?;
+            }
             for v in out.as_mut_slice() {
                 *v *= 2.;
             }
@@ -1051,11 +1104,49 @@ impl<'a> Ground<'a> {
             semilocal.relativistic,
             spins.as_slice(),
         )?;
+        if let Some(nonlocal) = &semilocal.nonlocal {
+            Self::add_nonlocal_second(
+                ctx,
+                &self.integrals.grid,
+                nonlocal,
+                spins.as_slice(),
+                out.as_mut_slice(),
+            )?;
+        }
         for v in out.as_mut_slice() {
             *v *= 2.;
         }
         Ok(out)
     }
+    /// Adds the rVV10 nonlocal half-second potential change `1/2 d^2 v / dt^2` of `dn` (`[spin][point]`)
+    /// to both spin channels of `out`.
+    fn add_nonlocal_second(
+        ctx: &mandacaru_math::Context,
+        grid: &mandacaru_math::SpatialGrid,
+        nonlocal: &mandacaru_models::nonlocal::Reference,
+        dn: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let n = grid.index.points();
+        let mut total = ctx.allocate::<f64>(n)?;
+        for k in 0..n {
+            total.as_mut_slice()[k] = dn[k] + dn[n + k];
+        }
+        let (_, dv2) = nonlocal.second_change(
+            ctx,
+            grid,
+            &mut mandacaru_models::grid_xc::Stencil(grid),
+            total.as_slice(),
+            None,
+        )?;
+        for s in 0..2 {
+            for (dst, &src) in out[s * n..(s + 1) * n].iter_mut().zip(dv2.as_slice()) {
+                *dst += src;
+            }
+        }
+        Ok(())
+    }
+
     /// The fixed-density gradient of the spin densities `d` (orbital matrices of each spin), with
     /// the energy-weighted densities `w` (orbital matrices of each spin) in the overlap term and
     /// the XC potentials `v` (`[spin][point]`) in the exchange-correlation terms: the ground-state
@@ -1094,7 +1185,80 @@ impl<'a> Ground<'a> {
             matrices.push((w[0], &self.channel(0).raw, 0, true));
             matrices.push((w[1], &self.channel(1).raw, 1, true));
         }
-        frozen_contraction(integrals, setup, valence, &matrices, v, true)
+        frozen_contraction(integrals, setup, valence, &matrices, Some(v), true)
+    }
+
+    /// The Kohn-Sham Fock matrices in the orthonormal frame (per spin).
+    pub(crate) fn focks(&self) -> Result<&[DMatrix<f64>]> {
+        Ok(&self.semilocal()?.focks)
+    }
+
+    /// The explicit nuclear gradient `tr(L F_KS^{(x)}[D_0])` of the symmetric orbital-response
+    /// matrices `l` (in each spin's canonical orbitals) on the Kohn-Sham reference.
+    pub(crate) fn ks_orbital_gradient(&self, l: [&DMatrix<f64>; 2]) -> Result<Vec<f64>> {
+        let semilocal = self.semilocal()?;
+        let (_, dv) = self.fock1(l)?;
+        let dv = dv.ok_or_else(|| invalid("a Kohn-Sham reference has no XC potential change"))?;
+        let v0 = semilocal.potentials.as_slice();
+        let along = |sign: f64| -> Vec<f64> {
+            (0..v0.len())
+                .map(|k| v0[k] + sign * dv.as_slice()[k])
+                .collect()
+        };
+        let d0 = [0, 1].map(|s| {
+            let o = self.channel(s).o;
+            DMatrix::from_fn(self.m, self.m, |p, q| if p == q && p < o { 1. } else { 0. })
+        });
+        let plus_d = [&d0[0] + l[0], &d0[1] + l[1]];
+        let minus_d = [&d0[0] - l[0], &d0[1] - l[1]];
+        let plus = self.fixed([&plus_d[0], &plus_d[1]], None, &along(1.))?;
+        let minus = self.fixed([&minus_d[0], &minus_d[1]], None, &along(-1.))?;
+        let mut total: Vec<f64> = plus
+            .iter()
+            .zip(&minus)
+            .map(|(p, m)| 0.5 * (p - m))
+            .collect();
+        if let Some(hybrid) = &self.hybrid {
+            let setup = self
+                .integrals
+                .paw_setup
+                .as_ref()
+                .ok_or_else(|| invalid("Kohn-Sham forces need a PAW setup"))?;
+            let zero = DMatrix::zeros(self.m, self.m);
+            let p = [l[0].clone(), l[1].clone()];
+            let t = [zero.clone(), zero.clone()];
+            let v = [
+                DMatrix::zeros(self.channel(0).o, self.m - self.channel(0).o),
+                DMatrix::zeros(self.channel(1).o, self.m - self.channel(1).o),
+            ];
+            let (orbitals, couplings) = self.coupled_directions(&p, &t, &v)?;
+            let ao = |x: [&DMatrix<f64>; 2]| {
+                [0, 1].map(|s| {
+                    let c = &self.channel(s).raw;
+                    c * x[s] * c.transpose()
+                })
+            };
+            let (d0_ao, p_ao, t_ao) = (ao([&d0[0], &d0[1]]), ao(l), ao([&zero, &zero]));
+            let spheres = setup.hybrid_sphere_derivative(
+                self.integrals,
+                hybrid.omega,
+                hybrid.fraction,
+                [&d0_ao[0], &d0_ao[1]],
+                [&p_ao[0], &p_ao[1]],
+                [&t_ao[0], &t_ao[1]],
+            )?;
+            let exchange = self.integrals.coupled_exchange_gradient(
+                setup,
+                &orbitals,
+                &couplings,
+                hybrid.omega,
+                hybrid.fraction,
+            )?;
+            for (dst, (a, b)) in total.iter_mut().zip(spheres.iter().zip(&exchange)) {
+                *dst += a + b;
+            }
+        }
+        Ok(total)
     }
     /// The orbitals (raw atomic basis) and couplings of a hybrid's exchange along the directions
     /// ([`MolecularIntegrals::coupled_exchange_gradient`]):

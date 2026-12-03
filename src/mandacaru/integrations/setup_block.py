@@ -74,8 +74,10 @@ def setup_request(driver, atoms, family, options, moments, spinor):
 
     size, gamma, _ = monkhorst_pack_kpts(driver._kpts_spec)
     symbols = list(atoms.symbols)
+    ghosts_opt = options.get("ghosts")
+    extra = {g["symbol"] for g in (ghosts_opt or ()) if isinstance(g, dict)}
     load = get_upaw if family.name == "upaw-lcao" else get_paw
-    unique_species = sorted(list(set(symbols)))
+    unique_species = sorted(set(symbols) | extra)
     datasets = [load(s, options.get("paw_dataset"), xc=driver.xc) for s in unique_species]
     from ..models.datasets import _warn_functional_mismatch
     _warn_functional_mismatch(datasets, driver.xc)
@@ -102,19 +104,13 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     named = options.get("size", "SZ")
     basis_size = named.upper() if isinstance(named, str) else "SZ"
     request = {
-        'lattice': lattice_bohr,
-        'grid_shape': list(g.shape),
-        'atoms': atoms_spec,
+        'lattice': lattice_bohr, 'grid_shape': list(g.shape), 'atoms': atoms_spec,
         # The Rust setup reduces the mesh itself: by the operations that keep it, then time
         # reversal; a magnetic crystal by the operations that keep its moments (its magnetic
         # group, for a spinor one). A hybrid too, when they beat time reversal.
-        'mesh': {'size': list(map(int, size)), 'gamma': bool(gamma)},
-        'functional': driver.xc,
-        'precision': driver._precision,
-        'basis_size': basis_size,
-        'spinor': spinor,
-        'spin': driver._unrestricted,
-        'symmetry': driver._periodic_symmetry,
+        'mesh': {'size': list(map(int, size)), 'gamma': bool(gamma)}, 'functional': driver.xc,
+        'precision': driver._precision, 'basis_size': basis_size, 'spinor': spinor,
+        'spin': driver._unrestricted, 'symmetry': driver._periodic_symmetry,
         'charge': float(getattr(driver, "_charge", 0.0)),
         # raw (default) or dual projectors; the option is validated with the family's options
         'projector_basis': options.get("projector_basis", "raw"),
@@ -131,4 +127,6 @@ def setup_request(driver, atoms, family, options, moments, spinor):
         request["sigma"] = float(width)
     if (hubbard_u := getattr(driver, "_hubbard_u", None)) is not None:
         request["hubbard_u"] = json.loads(hubbard_u) if isinstance(hubbard_u, str) else hubbard_u
+    if ghosts_opt is not None:
+        request["ghosts"] = [{"species": unique_species.index(g["symbol"]), "symbol": g["symbol"], "fractional": [float(x) for x in g["fractional"]]} if isinstance(g, dict) else int(g) for g in ghosts_opt]
     return request, dataset_paths

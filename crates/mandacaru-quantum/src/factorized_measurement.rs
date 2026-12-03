@@ -32,7 +32,7 @@
 //! parts are the momentum-conserving ones. Each part is a Hermitian one-body matrix `P`, measured
 //! as `(sum_k c_k n_k)^2` after the orbital rotation that diagonalizes `P`.
 use super::factorization::{spatial_double_factorization, DoubleFactorizationData};
-use super::{Operator, C64};
+use super::{algebra::Term, tapering::Taper, Encoding, Operator, C64};
 use mandacaru_math::{product, Context, Error, Result};
 use nalgebra::DMatrix;
 
@@ -759,4 +759,135 @@ impl FactorizedMeasurement {
         }
         Ok(self.constant + values.iter().sum::<f64>())
     }
+
+    /// Map this Jordan-Wigner plan onto `encoding` (`jordan_wigner`, `parity`, `parity_reduced`,
+    /// or `bravyi_kitaev`). Every diagonal observable stays diagonal (`I`/`Z` only), and each
+    /// Givens rotation maps to the corresponding Pauli rotation on `encoding.n_qubits()`.
+    pub fn map_encoding(&self, ctx: &Context, encoding: &Encoding) -> Result<Self> {
+        if encoding.mapping == "jordan_wigner" {
+            return self.copy_into(ctx);
+        }
+        let mut bases = Vec::with_capacity(self.bases.len());
+        for basis in &self.bases {
+            if basis.observable.n != encoding.modes {
+                return Err(invalid("the measurement plan is not for this register"));
+            }
+            let observable = encoding.map_operator(ctx, &basis.observable)?;
+            let mut rotation = Vec::with_capacity(basis.rotation.len());
+            for (label, angle) in &basis.rotation {
+                let op = Operator::new(ctx, encoding.modes, &[(label.clone(), C64::new(1., 0.))])?;
+                let mapped = encoding.map_operator(ctx, &op)?;
+                if let Some(t) = mapped.terms.first() {
+                    if (t.x, t.z) != (0, 0) {
+                        rotation.push((t.label(encoding.n_qubits()), *angle * t.coefficient.re));
+                    }
+                }
+            }
+            bases.push(FactorizedBasis {
+                rotation,
+                observable,
+            });
+        }
+        Ok(Self {
+            constant: self.constant,
+            bases,
+            truncation_error: self.truncation_error,
+        })
+    }
+
+    /// Map this plan onto the Z2-tapered register `taper`. Bases whose Givens rotations commute
+    /// with all Z2 symmetries keep their rotated diagonal measurement on `taper.width()` qubits;
+    /// bases with a rotation that leaves the Z2 sector are conjugated back into the tapered
+    /// operator so only commuting terms remain.
+    pub fn map_taper(&self, ctx: &Context, taper: &Taper) -> Result<Self> {
+        let mut bases = Vec::with_capacity(self.bases.len());
+        let width = taper.width();
+        for basis in &self.bases {
+            if basis.observable.n != taper.n {
+                return Err(invalid("the measurement plan is not for this register"));
+            }
+            let mut mapped_rot = Vec::with_capacity(basis.rotation.len());
+            let mut all_commute = true;
+            for (label, angle) in &basis.rotation {
+                let op = Operator::new(ctx, taper.n, &[(label.clone(), C64::new(1., 0.))])?;
+                let Some(term) = op.terms.first() else {
+                    continue;
+                };
+                match taper.map_term(term)? {
+                    Some(mapped) => {
+                        if (mapped.x, mapped.z) != (0, 0) {
+                            mapped_rot.push((mapped.label(width), *angle * mapped.coefficient.re));
+                        }
+                    }
+                    None => {
+                        all_commute = false;
+                        break;
+                    }
+                }
+            }
+            if all_commute {
+                let mut terms = Vec::with_capacity(basis.observable.terms.len());
+                for t in &basis.observable.terms {
+                    if let Some(m) = taper.map_term(t)? {
+                        terms.push(m);
+                    }
+                }
+                bases.push(FactorizedBasis {
+                    rotation: mapped_rot,
+                    observable: Operator::from_terms(ctx, width, terms)?,
+                });
+            } else {
+                let rotated = conjugate_by_rotations(ctx, &basis.observable, &basis.rotation)?;
+                let mut terms = Vec::with_capacity(rotated.terms.len());
+                for t in &rotated.terms {
+                    if let Some(m) = taper.map_term(t)? {
+                        terms.push(m);
+                    }
+                }
+                bases.push(FactorizedBasis {
+                    rotation: Vec::new(),
+                    observable: Operator::from_terms(ctx, width, terms)?,
+                });
+            }
+        }
+        Ok(Self {
+            constant: self.constant,
+            bases,
+            truncation_error: self.truncation_error,
+        })
+    }
+}
+
+/// Conjugate `op` by the circuit `rotation` (`exp(-i angle P) op exp(i angle P)` for each
+/// `(label, angle)` in reverse circuit order).
+fn conjugate_by_rotations(
+    ctx: &Context,
+    op: &Operator,
+    rotation: &[(String, f64)],
+) -> Result<Operator> {
+    let mut current = op.copy_into(ctx)?;
+    for (label, angle) in rotation.iter().rev() {
+        let rot_op = Operator::new(ctx, current.n, &[(label.clone(), C64::new(1., 0.))])?;
+        let Some(&p) = rot_op.terms.first() else {
+            continue;
+        };
+        let (sin2, cos2) = (2. * *angle).sin_cos();
+        let mut next_terms = Vec::with_capacity(current.terms.len() * 2);
+        for q in &current.terms {
+            let anticommutes = ((p.x & q.z).count_ones() + (p.z & q.x).count_ones()) % 2 == 1;
+            if !anticommutes {
+                next_terms.push(*q);
+            } else {
+                next_terms.push(Term {
+                    coefficient: q.coefficient * cos2,
+                    ..*q
+                });
+                let mut pq = p.times(q);
+                pq.coefficient *= C64::new(0., -sin2);
+                next_terms.push(pq);
+            }
+        }
+        current = Operator::from_terms(ctx, current.n, next_terms)?;
+    }
+    Ok(current)
 }

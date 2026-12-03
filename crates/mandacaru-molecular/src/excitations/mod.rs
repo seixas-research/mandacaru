@@ -26,13 +26,14 @@
 //! [`math::davidson::lowest`]: mandacaru_math::davidson::lowest
 //! [`math::davidson::lowest_paired`]: mandacaru_math::davidson::lowest_paired
 mod blocks;
+mod ensemble;
 pub mod gradient;
 mod hubbard;
 mod lane;
 mod meta;
 mod packed;
 mod properties;
-mod response;
+pub(crate) mod response;
 mod restricted;
 pub mod spinor;
 mod two_body;
@@ -364,6 +365,74 @@ impl Excitations {
         let (plus, c) = self.amplitude(root, channel)?;
         properties::natural_transition_orbitals(plus, &c.atomic_orbitals, c.occupied)
     }
+    /// Sample an occupied (hole) or empty (particle) natural transition orbital of `root` on
+    /// `grid` as a volumetric field, returning `(weight, field)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn natural_transition_orbital_field(
+        &self,
+        integrals: &MolecularIntegrals,
+        root: usize,
+        index: usize,
+        kind: &str,
+        channel: usize,
+        grid: &mandacaru_math::SpatialGrid,
+        component: &str,
+        spin_component: Option<usize>,
+    ) -> Result<(f64, super::observables::Field)> {
+        use mandacaru_math::C64;
+        let is_occupied = match kind {
+            "occupied" | "hole" => true,
+            "empty" | "virtual" | "particle" => false,
+            _ => return Err(invalid(
+                "NTO kind must be \"occupied\" (\"hole\") or \"empty\" (\"virtual\", \"particle\")",
+            )),
+        };
+        if self.spinor.is_some() {
+            if channel != 0 {
+                return Err(invalid("a spinor reference has one channel (channel=0)"));
+            }
+            let (weights, holes, particles) = self.spinor_natural_transition_orbitals(root)?;
+            if index >= weights.len() {
+                return Err(invalid("NTO pair index out of range"));
+            }
+            let m = integrals.m();
+            let col = if is_occupied {
+                holes.column(index)
+            } else {
+                particles.column(index)
+            };
+            let alpha: Vec<C64> = col.rows(0, m).iter().copied().collect();
+            let beta: Vec<C64> = col.rows(m, m).iter().copied().collect();
+            let field = super::observables::sample_atomic_orbital(
+                integrals,
+                grid,
+                &alpha,
+                Some(&beta),
+                component,
+                spin_component,
+            )?;
+            return Ok((weights[index], field));
+        }
+        let (weights, holes, particles) = self.natural_transition_orbitals(root, channel)?;
+        if index >= weights.len() {
+            return Err(invalid("NTO pair index out of range"));
+        }
+        let col = if is_occupied {
+            holes.column(index)
+        } else {
+            particles.column(index)
+        };
+        let alpha: Vec<C64> = col.iter().map(|&v| C64::new(v, 0.)).collect();
+        let field = super::observables::sample_atomic_orbital(
+            integrals,
+            grid,
+            &alpha,
+            None,
+            component,
+            spin_component,
+        )?;
+        Ok((weights[index], field))
+    }
 }
 
 /// The Fock matrices of the energy `reference` minimizes, at the density matrices `densities`
@@ -640,6 +709,9 @@ pub fn excitations(
         integrals.require_hartree_fock_core()?;
     }
     integrals.context.run(|| {
+        if reference.is_ensemble() {
+            return ensemble::excitations(integrals, reference, request);
+        }
         if reference.method == SpinRep::Spinor {
             return spinor::spinor_excitations(integrals, reference, request);
         }

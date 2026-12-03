@@ -54,7 +54,7 @@ def build_parser():
              "state vector; the Poisson/FFT workspace, the Cholesky factors and "
              "two-body model, the small matrices, the SCF iteration, the Hamiltonian "
              "coefficients and every sum over many terms stay float64. Forces of "
-             "PAW-LCAO and quantum methods are refused under float32; settings "
+             "quantum methods are refused under float32; settings "
              "float32 cannot resolve raise an error")
     parser.add_argument(
         "--parallelization", type=_layout, default=None, metavar="kpts=K,bands=B,threads=T",

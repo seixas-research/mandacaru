@@ -67,6 +67,12 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= TOLERANCE
 }
 
+fn rec_cosine(rec: &Matrix3<f64>, i: usize, j: usize) -> f64 {
+    let ri = rec.row(i);
+    let rj = rec.row(j);
+    ri.dot(&rj) / (ri.norm() * rj.norm())
+}
+
 fn table(
     name: &'static str,
     points: &[(&'static str, [f64; 3])],
@@ -133,6 +139,37 @@ pub fn convention(lattice: &Matrix3<f64>, periodic: [bool; 3]) -> Result<Convent
                         ("K", [1. / 3., -1. / 3., 0.]),
                     ],
                     "GMKG",
+                ))
+            } else if close(a, b) && c > 0. {
+                let sin2 = 1. - c * c;
+                let sin2_half = 0.5 * (1. - c);
+                let eta = sin2_half / sin2;
+                let xi = eta * c;
+                Ok(table(
+                    "centered-rectangular",
+                    &[
+                        (g, [0.; 3]),
+                        ("X", [eta, -eta, 0.]),
+                        ("A1", [0.5 + xi, 0.5 - xi, 0.]),
+                        ("Y", [0.5, 0.5, 0.]),
+                    ],
+                    "GXA1YG",
+                ))
+            } else if !close(a, b) && c > 0. && a < b {
+                let sin2 = 1. - c * c;
+                let eta = (1. - a * c / b) / (2. * sin2);
+                let nu = 0.5 - eta * b * c / a;
+                Ok(table(
+                    "oblique",
+                    &[
+                        (g, [0.; 3]),
+                        ("Y", [0., 0.5, 0.]),
+                        ("H", [eta, 1. - nu, 0.]),
+                        ("C", [0.5, 0.5, 0.]),
+                        ("H1", [1. - eta, nu, 0.]),
+                        ("X", [0.5, 0., 0.]),
+                    ],
+                    "GYHCH1XG",
                 ))
             } else {
                 Err(refusal("two-dimensional", &[a, b], &[c]))
@@ -277,8 +314,224 @@ pub fn convention(lattice: &Matrix3<f64>, periodic: [bool; 3]) -> Result<Convent
                         "GPZQGFP1Q1LZ",
                     ))
                 }
+            } else if close(l[0], l[1]) && near(cos[1], 0.) && near(cos[2], 0.) && cos[0] < 0. {
+                // Base-centered orthorhombic (ORCC): a < b, cos[0] = (a^2 - b^2) / (a^2 + b^2) < 0.
+                let zeta = 0.5 / (1. - cos[0]);
+                Ok(table(
+                    "base-centered-orthorhombic",
+                    &[
+                        (g, [0.; 3]),
+                        ("A", [zeta, zeta, 0.5]),
+                        ("A1", [-zeta, 1. - zeta, 0.5]),
+                        ("R", [0., 0.5, 0.5]),
+                        ("S", [0., 0.5, 0.]),
+                        ("T", [-0.5, 0.5, 0.5]),
+                        ("X", [zeta, zeta, 0.]),
+                        ("X1", [-zeta, 1. - zeta, 0.]),
+                        ("Y", [-0.5, 0.5, 0.]),
+                        ("Z", [0., 0., 0.5]),
+                    ],
+                    "GXSRAZGYX1A1TY,ZT",
+                ))
+            } else if near(cos[0], 0.)
+                && near(cos[1], 0.)
+                && cos[2] > 0.
+                && l[1] <= l[2] + TOLERANCE * l[2]
+            {
+                // Primitive monoclinic (MCL): b <= c, alpha < 90 (cos[2] > 0).
+                let (b, c, cosa) = (l[1], l[2], cos[2]);
+                let sin2 = 1. - cosa * cosa;
+                let eta = (1. - b * cosa / c) / (2. * sin2);
+                let nu = 0.5 - eta * c * cosa / b;
+                Ok(table(
+                    "monoclinic",
+                    &[
+                        (g, [0.; 3]),
+                        ("A", [0.5, 0.5, 0.]),
+                        ("C", [0., 0.5, 0.5]),
+                        ("D", [0.5, 0., 0.5]),
+                        ("D1", [0.5, 0., -0.5]),
+                        ("E", [0.5, 0.5, 0.5]),
+                        ("H", [0., eta, 1. - nu]),
+                        ("H1", [0., 1. - eta, nu]),
+                        ("H2", [0., eta, -nu]),
+                        ("M", [0.5, eta, 1. - nu]),
+                        ("M1", [0.5, 1. - eta, nu]),
+                        ("M2", [0.5, eta, -nu]),
+                        ("X", [0., 0.5, 0.]),
+                        ("Y", [0., 0., 0.5]),
+                        ("Y1", [0., 0., -0.5]),
+                        ("Z", [0.5, 0., 0.]),
+                    ],
+                    "GYHCEM1AXH1,MDZ,YD",
+                ))
+            } else if close(l[0], l[1]) && near(cos[1], cos[2]) && !near(cos[1], 0.) {
+                // Base-centered monoclinic (MCLC).
+                let l0 = l[0];
+                let a2 = 2. * l0 * l0 * (1. - cos[0]);
+                let b2 = 2. * l0 * l0 * (1. + cos[0]);
+                let b = b2.sqrt();
+                let c = l[2];
+                let cosa = 2. * l0 * cos[1] / b;
+                if b > c + TOLERANCE * c || cosa <= 0. || cosa >= 1. {
+                    return Err(refusal("three-dimensional", &l, &cos));
+                }
+                let sin2 = 1. - cosa * cosa;
+                let rec = lattice
+                    .try_inverse()
+                    .ok_or_else(|| invalid("singular lattice matrix"))?
+                    .transpose();
+                let kgamma_cos = rec_cosine(&rec, 0, 1);
+                if near(kgamma_cos, 0.) || kgamma_cos < 0. {
+                    let zeta = (2. - b * cosa / c) / (4. * sin2);
+                    let eta = 0.5 + 2. * zeta * c * cosa / b;
+                    let psi = 0.75 - a2 / (4. * b2 * sin2);
+                    let phi = psi + (0.75 - psi) * b * cosa / c;
+                    let (name, path) = if near(kgamma_cos, 0.) {
+                        ("base-centered-monoclinic-2", "GYFLI,I1ZF1,NGM")
+                    } else {
+                        ("base-centered-monoclinic-1", "GYFLI,I1ZF1,YX1,XGN,MG")
+                    };
+                    Ok(table(
+                        name,
+                        &[
+                            (g, [0., 0., 0.]),
+                            ("N", [0.5, 0., 0.]),
+                            ("N1", [0., -0.5, 0.]),
+                            ("F", [1. - zeta, 1. - zeta, 1. - eta]),
+                            ("F1", [zeta, zeta, eta]),
+                            ("F2", [-zeta, -zeta, 1. - eta]),
+                            ("F3", [1. - zeta, -zeta, 1. - eta]),
+                            ("I", [phi, 1. - phi, 0.5]),
+                            ("I1", [1. - phi, phi - 1., 0.5]),
+                            ("L", [0.5, 0.5, 0.5]),
+                            ("M", [0.5, 0., 0.5]),
+                            ("X", [1. - psi, psi - 1., 0.]),
+                            ("X1", [psi, 1. - psi, 0.]),
+                            ("X2", [psi - 1., -psi, 0.]),
+                            ("Y", [0.5, 0.5, 0.]),
+                            ("Y1", [-0.5, -0.5, 0.]),
+                            ("Z", [0., 0., 0.5]),
+                        ],
+                        path,
+                    ))
+                } else {
+                    let num = b * cosa / c + b2 * sin2 / a2;
+                    if near(num, 1.) || num < 1. {
+                        let mu = 0.25 * (1. + b2 / a2);
+                        let delta = b * c * cosa / (2. * a2);
+                        let zeta = mu - 0.25 + (1. - b * cosa / c) / (4. * sin2);
+                        let eta = 0.5 + 2. * zeta * c * cosa / b;
+                        let phi = 1. + zeta - 2. * mu;
+                        let psi = eta - 2. * delta;
+                        let (name, path) = if near(num, 1.) {
+                            ("base-centered-monoclinic-4", "GYFHZI,H1Y1XGN,MG")
+                        } else {
+                            ("base-centered-monoclinic-3", "GYFHZIF1,H1Y1XGN,MG")
+                        };
+                        Ok(table(
+                            name,
+                            &[
+                                (g, [0., 0., 0.]),
+                                ("F", [1. - phi, 1. - phi, 1. - psi]),
+                                ("F1", [phi, phi - 1., psi]),
+                                ("F2", [1. - phi, -phi, 1. - psi]),
+                                ("H", [zeta, zeta, eta]),
+                                ("H1", [1. - zeta, -zeta, 1. - eta]),
+                                ("H2", [-zeta, -zeta, 1. - eta]),
+                                ("I", [0.5, -0.5, 0.5]),
+                                ("M", [0.5, 0., 0.5]),
+                                ("N", [0.5, 0., 0.]),
+                                ("N1", [0., -0.5, 0.]),
+                                ("X", [0.5, -0.5, 0.]),
+                                ("Y", [mu, mu, delta]),
+                                ("Y1", [1. - mu, -mu, -delta]),
+                                ("Y2", [-mu, -mu, -delta]),
+                                ("Y3", [mu, mu - 1., delta]),
+                                ("Z", [0., 0., 0.5]),
+                            ],
+                            path,
+                        ))
+                    } else {
+                        let zeta = 0.25 * (b2 / a2 + (1. - b * cosa / c) / sin2);
+                        let eta = 0.5 + 2. * zeta * c * cosa / b;
+                        let mu = 0.5 * eta + b2 / (4. * a2) - b * c * cosa / (2. * a2);
+                        let nu = 2. * mu - zeta;
+                        let omega = (4. * nu - 1. - b2 * sin2 / a2) * c / (2. * b * cosa);
+                        let delta = zeta * c * cosa / b + omega / 2. - 0.25;
+                        let rho = 1. - zeta * a2 / b2;
+                        Ok(table(
+                            "base-centered-monoclinic-5",
+                            &[
+                                (g, [0., 0., 0.]),
+                                ("F", [nu, nu, omega]),
+                                ("F1", [1. - nu, 1. - nu, 1. - omega]),
+                                ("F2", [nu, nu - 1., omega]),
+                                ("H", [zeta, zeta, eta]),
+                                ("H1", [1. - zeta, -zeta, 1. - eta]),
+                                ("H2", [-zeta, -zeta, 1. - eta]),
+                                ("I", [rho, 1. - rho, 0.5]),
+                                ("I1", [1. - rho, rho - 1., 0.5]),
+                                ("L", [0.5, 0.5, 0.5]),
+                                ("M", [0.5, 0., 0.5]),
+                                ("N", [0.5, 0., 0.]),
+                                ("N1", [0., -0.5, 0.]),
+                                ("X", [0.5, -0.5, 0.]),
+                                ("Y", [mu, mu, delta]),
+                                ("Y1", [1. - mu, -mu, -delta]),
+                                ("Y2", [-mu, -mu, -delta]),
+                                ("Y3", [mu, mu - 1., delta]),
+                                ("Z", [0., 0., 0.5]),
+                            ],
+                            "GYFLI,I1ZHF1,H1Y1XGN,MG",
+                        ))
+                    }
+                }
             } else {
-                Err(refusal("three-dimensional", &l, &cos))
+                let rec = lattice
+                    .try_inverse()
+                    .ok_or_else(|| invalid("singular lattice matrix"))?
+                    .transpose();
+                let kcos = [
+                    rec_cosine(&rec, 1, 2),
+                    rec_cosine(&rec, 0, 2),
+                    rec_cosine(&rec, 0, 1),
+                ];
+                let type_a = &[
+                    (g, [0., 0., 0.]),
+                    ("L", [0.5, 0.5, 0.]),
+                    ("M", [0., 0.5, 0.5]),
+                    ("N", [0.5, 0., 0.5]),
+                    ("R", [0.5, 0.5, 0.5]),
+                    ("X", [0.5, 0., 0.]),
+                    ("Y", [0., 0.5, 0.]),
+                    ("Z", [0., 0., 0.5]),
+                ];
+                let type_b = &[
+                    (g, [0., 0., 0.]),
+                    ("L", [0.5, -0.5, 0.]),
+                    ("M", [0., 0., 0.5]),
+                    ("N", [-0.5, -0.5, 0.5]),
+                    ("R", [0., -0.5, 0.5]),
+                    ("X", [0., -0.5, 0.]),
+                    ("Y", [0.5, 0., 0.]),
+                    ("Z", [-0.5, 0., 0.5]),
+                ];
+                if near(kcos[2], 0.) && kcos[0] < 0. && kcos[1] < 0. {
+                    Ok(table("triclinic-2a", type_a, "XGY,LGZ,NGM,RG"))
+                } else if near(kcos[2], 0.) && kcos[0] > 0. && kcos[1] > 0. {
+                    Ok(table("triclinic-2b", type_b, "XGY,LGZ,NGM,RG"))
+                } else if kcos.iter().all(|&c| c < 0.)
+                    && kcos[2] >= kcos[0].max(kcos[1]) - TOLERANCE
+                {
+                    Ok(table("triclinic-1a", type_a, "XGY,LGZ,NGM,RG"))
+                } else if kcos.iter().all(|&c| c > 0.)
+                    && kcos[2] <= kcos[0].min(kcos[1]) + TOLERANCE
+                {
+                    Ok(table("triclinic-1b", type_b, "XGY,LGZ,NGM,RG"))
+                } else {
+                    Err(refusal("three-dimensional", &l, &cos))
+                }
             }
         }
     }

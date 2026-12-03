@@ -8,9 +8,9 @@ use mandacaru_paw::{
     generate::build::build, generate::build::build_at_library_stride,
     generate::build::Error as BuildError, generate::build::Format, generate::recipe::Cutoffs,
     generate::recipe::Nlcc, generate::recipe::Recipe, generate::request::resolve,
-    generate::request::Overrides, generate::search::search, generate::search::Error as SearchError,
-    generate::search::Mode, generate::search::Options, generate::search::Searched,
-    generate::tables_elements::Subshell, record::Family,
+    generate::request::Overrides, generate::search::search, generate::search::search_with_atom,
+    generate::search::Error as SearchError, generate::search::Mode, generate::search::Options,
+    generate::search::Searched, generate::tables_elements::Subshell, record::Family,
 };
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -50,7 +50,7 @@ fn overrides(options: &Bound<'_, PyDict>) -> PyResult<Overrides> {
                 .map_err(|_| bad(&name, "a non-negative integer"))
         };
         match name.as_str() {
-            "family" | "xc" | "relativity" | "ghosts" => {}
+            "family" | "xc" | "relativity" | "ghosts" | "atom" => {}
             "r_cut" => {
                 out.r_cut = Some(if value.cast::<PyDict>().is_ok() {
                     Cutoffs::PerChannel(by_l(&name, &value)?)
@@ -67,7 +67,13 @@ fn overrides(options: &Bound<'_, PyDict>) -> PyResult<Overrides> {
             "energy_offset" => out.energy_offset = Some(float()?),
             "second_reference" => out.second_reference = Some(by_l(&name, &value)?),
             "n_bessel" => out.n_bessel = Some(count()?),
-            "norm_deficit" => out.norm_deficit = Some(float()?),
+            "norm_deficit" => {
+                out.norm_deficit = Some(if value.is_none() {
+                    None
+                } else {
+                    Some(float()?)
+                })
+            }
             "points" => out.points = Some(count()?),
             "r_max" => out.r_max = Some(float()?),
             "nlcc" => {
@@ -129,7 +135,23 @@ fn paw_generate<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let (recipe, search_options) = request(symbol, options)?;
-    let found = py.detach(|| search(ctx, &recipe, &search_options));
+    let external_atom = match options.get_item("atom")? {
+        Some(obj) if !obj.is_none() => {
+            let (atom_z, atom) = crate::atom::from_py(ctx, &obj)?;
+            if atom_z != recipe.atomic_number {
+                return Err(PyValueError::new_err(format!(
+                    "the atom passed in has atomic_number={atom_z}, but {symbol} has atomic_number={}",
+                    recipe.atomic_number
+                )));
+            }
+            Some(atom)
+        }
+        _ => None,
+    };
+    let found = match external_atom.as_ref() {
+        Some(atom) => py.detach(|| search_with_atom(ctx, &recipe, &search_options, atom)),
+        None => py.detach(|| search(ctx, &recipe, &search_options)),
+    };
     let out = PyDict::new(py);
     match found {
         Ok(searched) => {

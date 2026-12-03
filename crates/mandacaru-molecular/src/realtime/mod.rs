@@ -25,9 +25,10 @@
 //! derivative the amended linear-response kernel is. The rVV10 correlation propagates on the same
 //! builder, which carries it. The run refuses what it cannot do: a periodic supercell, float32, an
 //! unconverged reference, fractional occupations, a state that is not aufbau, and a step above the
-//! scheme's `dt W` bound. A spinor (`ghf`) reference runs under the same checks, with the density
-//! kick and an `lda` or `pbe` functional (with or without +U); a spin kick, a hybrid, a meta-GGA
-//! and rVV10 are refused for it. In the velocity
+//! scheme's `dt W` bound. A spinor Kohn-Sham reference runs under the same checks, with the
+//! density kick and `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, or `hse06` (with or
+//! without +U for the semilocal and meta-GGA functionals); a spin kick and plain `method="ghf"`
+//! without a functional are refused for it. In the velocity
 //! gauge the spinor's momentum is the scalar `P` on both spin blocks, as for a scalar PAW
 //! molecule; the spin-orbit term is not given its own `A` dependence.
 mod fock;
@@ -94,19 +95,18 @@ pub struct RealTime {
 fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
     let unsupported = |what: String| Err(Error::Unsupported(what));
     if reference.method == SpinRep::Spinor {
-        let Some(name) = reference.functional.as_deref() else {
-            return Err(invalid(
-                "real-time propagation needs an rhf, uhf or dft reference; method='ghf' without \
-                 a functional is not supported",
-            ));
-        };
-        let definition = mandacaru_models::functional(name)?;
-        if !definition.requires_tau && !definition.semilocal.noncollinear() {
-            return unsupported(format!(
-                "spinor real-time propagation supports 'lda', 'pbe', 'pbe+rvv10', 'r2scan', \
-                 'r2scan+rvv10' and 'hse06' (the semilocal and meta-GGA ones with or without \
-                 hubbard_u), not xc='{name}'"
-            ));
+        match reference.functional.as_deref() {
+            Some(name) => {
+                let definition = mandacaru_models::functional(name)?;
+                if !definition.requires_tau && !definition.semilocal.noncollinear() {
+                    return unsupported(format!(
+                        "spinor real-time propagation supports 'lda', 'pbe', 'pbe+rvv10', \
+                         'r2scan', 'r2scan+rvv10' and 'hse06' (the semilocal and meta-GGA ones \
+                         with or without hubbard_u), not xc='{name}'"
+                    ));
+                }
+            }
+            None => integrals.require_hartree_fock_core()?,
         }
     }
     if integrals.grid.periodic || integrals.supercell.is_some() {
@@ -114,23 +114,10 @@ fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Res
             "molecular real-time propagation needs an isolated molecule, not a periodic supercell",
         ));
     }
-    if integrals.precision() == mandacaru_math::storage::Precision::Float32 {
-        return Err(invalid(
-            "real-time propagation runs in float64 only; precision='float32' is not supported",
-        ));
-    }
     if !reference.converged {
         return Err(invalid(
             "real-time propagation needs a converged reference; the SCF did not converge",
         ));
-    }
-    reference.require_determinant("real-time propagation")?;
-    if reference.aufbau_inversion.is_some() {
-        return unsupported(
-            "real-time propagation needs an aufbau reference; this state holds an occupied level \
-             above an empty one"
-                .into(),
-        );
     }
     if let Some(name) = reference.functional.as_deref() {
         // rVV10 needs nothing of its own here: the propagation reads the ground state's Fock
@@ -148,6 +135,21 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
         ));
     }
     Ok(direction.map(|v| v / norm))
+}
+
+fn build_map<'a>(
+    integrals: &'a MolecularIntegrals,
+    reference: &MeanField,
+    spinor: bool,
+) -> Result<fock::MolecularMap<'a>> {
+    if spinor {
+        match reference.functional.as_deref() {
+            Some(name) => fock::MolecularMap::new_spinor(integrals, name),
+            None => fock::MolecularMap::new_spinor_hf(integrals),
+        }
+    } else {
+        fock::MolecularMap::new(integrals, reference.functional.as_deref())
+    }
 }
 
 /// Propagates `reference` after the kick of `request`.
@@ -192,15 +194,7 @@ pub fn fock_matrices(
         ));
     }
     integrals.context.run(|| {
-        let mut map = if spinor {
-            let name = reference
-                .functional
-                .as_deref()
-                .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
-            fock::MolecularMap::new_spinor(integrals, name)?
-        } else {
-            fock::MolecularMap::new(integrals, reference.functional.as_deref())?
-        };
+        let mut map = build_map(integrals, reference, spinor)?;
         map.set_potential(field);
         map.bare(densities)
     })
@@ -241,15 +235,7 @@ pub fn momentum(
         } else {
             raw_gradients
         };
-        let mut map = if spinor {
-            let name = reference
-                .functional
-                .as_deref()
-                .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
-            fock::MolecularMap::new_spinor(integrals, name)?
-        } else {
-            fock::MolecularMap::new(integrals, reference.functional.as_deref())?
-        };
+        let mut map = build_map(integrals, reference, spinor)?;
         map.set_potential(field);
         map.bare(densities)?;
         Ok(kinetic_momentum(
@@ -316,11 +302,6 @@ pub fn propagate(
     let m = integrals.m();
     let spinor = reference.method == SpinRep::Spinor;
     let unrestricted = reference.method == SpinRep::Unrestricted;
-    if spinor && request.kick == Kick::Spin {
-        return Err(invalid(
-            "a spin kick splits collinear alpha/beta channels; a spinor reference takes kick='density'",
-        ));
-    }
     if !spinor && !unrestricted && reference.particles[0] != reference.particles[1] {
         return Err(invalid(
             "a restricted reference must be a closed shell; an open shell runs unrestricted",
@@ -351,9 +332,13 @@ pub fn propagate(
 }
 
 fn block2(m: usize, mat: &DMatrix<f64>) -> DMatrix<f64> {
+    block2_with_sign(m, mat, 1.)
+}
+
+fn block2_with_sign(m: usize, mat: &DMatrix<f64>, down_sign: f64) -> DMatrix<f64> {
     let mut out = DMatrix::<f64>::zeros(2 * m, 2 * m);
     out.view_mut((0, 0), (m, m)).copy_from(mat);
-    out.view_mut((m, m), (m, m)).copy_from(mat);
+    out.view_mut((m, m), (m, m)).copy_from(&(mat * down_sign));
     out
 }
 
@@ -368,15 +353,7 @@ fn run(
     let ctx = &integrals.context;
     let m = integrals.m();
     let state_m = if spinor { 2 * m } else { m };
-    let mut map = if spinor {
-        let name = reference
-            .functional
-            .as_deref()
-            .ok_or_else(|| invalid("spinor real-time requires a functional"))?;
-        fock::MolecularMap::new_spinor(integrals, name)?
-    } else {
-        fock::MolecularMap::new(integrals, reference.functional.as_deref())?
-    };
+    let mut map = build_map(integrals, reference, spinor)?;
     // A spin kick of a closed shell propagates two equal channels.
     let expand = !spinor && !unrestricted && request.kick == Kick::Spin;
     let densities: Vec<Matrix> = if expand {
@@ -390,7 +367,7 @@ fn run(
     let (focks, ground_energy) = map.bare(&densities)?;
     // The kernel masks the builder's terms at the reference (`models::realtime::Kernel`); the
     // ground energy is the masked builder's, which the kick energy and the drift are measured by.
-    map.freeze(request.kernel, &densities, &focks)?;
+    map.freeze(request.kernel, &densities, &focks, ground_energy)?;
     let ground_energy = match request.kernel {
         mandacaru_models::realtime::Kernel::Adiabatic => ground_energy,
         _ => map.bare(&densities)?.1,
@@ -400,34 +377,57 @@ fn run(
     let mut channels = Vec::with_capacity(densities.len());
     let mut levels = Vec::with_capacity(densities.len());
     let mut width = 0f64;
+    let ensemble = reference.is_ensemble();
     for (s, (fock, density)) in focks.iter().zip(&densities).enumerate() {
-        let o = if spinor {
-            reference.particles[0] + reference.particles[1]
+        let label = format!("channel {s}");
+        let (energies, vectors, occs, occupied) = if ensemble {
+            let (energies, vectors, occs) =
+                crate::excitations::response::stationary_eigenstates_complex(
+                    fock, density, &label,
+                )?;
+            let active: Vec<usize> = (0..state_m).filter(|&k| occs[k] > 1e-12).collect();
+            let mut occupied = Matrix::zeros(state_m, active.len());
+            let mut active_occs = Vec::with_capacity(active.len());
+            for (dst, &src) in active.iter().enumerate() {
+                occupied.column_mut(dst).copy_from(&vectors.column(src));
+                active_occs.push(occs[src]);
+            }
+            channels.push(Channel {
+                orbitals: occupied,
+                occupations: active_occs,
+            });
+            (energies, vectors, occs, active.len())
         } else {
-            reference.particles[if unrestricted { s } else { 0 }]
+            let o = if spinor {
+                reference.particles[0] + reference.particles[1]
+            } else {
+                reference.particles[if unrestricted { s } else { 0 }]
+            };
+            if o > state_m {
+                return Err(invalid("a spin channel holds more electrons than orbitals"));
+            }
+            let (energies, vectors) = crate::excitations::response::partition_stationary_complex(
+                fock, density, o, &label,
+            )?;
+            let occupied = vectors.columns(0, o).into_owned();
+            let mut occs = vec![0.; state_m];
+            for f in occs.iter_mut().take(o) {
+                *f = 1.;
+            }
+            channels.push(Channel {
+                orbitals: occupied,
+                occupations: vec![1.; o],
+            });
+            (energies, vectors, occs, o)
         };
-        if o > state_m {
-            return Err(invalid("a spin channel holds more electrons than orbitals"));
-        }
-        let (energies, vectors) =
-            mandacaru_math::linalg::eigen((fock + fock.adjoint()) * C64::new(0.5, 0.))?;
-        let occupied = vectors.columns(0, o).into_owned();
-        let stationarity = (&occupied * occupied.adjoint() - density)
+        let _ = occupied;
+        let (min_e, max_e) = energies
             .iter()
-            .map(|v| v.norm())
-            .fold(0., f64::max);
-        if stationarity > 1e-6 {
-            return Err(invalid(format!(
-                "the reference is not stationary: the occupied orbitals of channel {s} differ \
-                 from the lowest eigenvectors of its Fock matrix by {stationarity:.2e} (above 1e-6)"
-            )));
-        }
-        width = width.max(energies[state_m - 1] - energies[0]);
-        channels.push(Channel {
-            orbitals: occupied,
-            occupations: vec![1.; o],
-        });
-        levels.push((energies, vectors, o));
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &e| {
+                (lo.min(e), hi.max(e))
+            });
+        width = width.max(max_e - min_e);
+        levels.push((energies, vectors, occs));
     }
     let limit = request.scheme.step_width_bound();
     if request.time_step * width > limit {
@@ -439,9 +439,10 @@ fn run(
             request.scheme.name()
         )));
     }
+    let down_sign = if request.kick == Kick::Spin { -1. } else { 1. };
     let raw_positions = multipoles::position_integrals(integrals, [0.; 3])?;
     let positions: [DMatrix<f64>; 3] = if spinor {
-        std::array::from_fn(|k| block2(m, &raw_positions[k]))
+        std::array::from_fn(|k| block2_with_sign(m, &raw_positions[k], down_sign))
     } else {
         raw_positions
     };
@@ -459,7 +460,7 @@ fn run(
     let aliased_weight = aliased(&levels, &x, request.time_step);
     let raw_gradients = multipoles::gradient_integrals(integrals)?;
     let gradients: [DMatrix<f64>; 3] = if spinor {
-        std::array::from_fn(|k| block2(m, &raw_gradients[k]))
+        std::array::from_fn(|k| block2_with_sign(m, &raw_gradients[k], down_sign))
     } else {
         raw_gradients
     };
@@ -578,17 +579,21 @@ fn run(
     })
 }
 
-/// The bare oscillator weight `sum 2 (e_a - e_i) abs(X_ia)^2` above `pi / dt`, as a fraction of
-/// the whole bare weight (0 when it is all below).
-fn aliased(levels: &[(Vec<f64>, Matrix, usize)], x: &Matrix, time_step: f64) -> f64 {
+/// The bare oscillator weight `sum 2 (f_i - f_a) (e_a - e_i) abs(X_ia)^2` above `pi / dt`, as a
+/// fraction of the whole bare weight (0 when it is all below).
+fn aliased(levels: &[(Vec<f64>, Matrix, Vec<f64>)], x: &Matrix, time_step: f64) -> f64 {
     let nyquist = std::f64::consts::PI / time_step;
     let (mut above, mut total) = (0f64, 0f64);
-    for (energies, vectors, o) in levels {
+    for (energies, vectors, occs) in levels {
         let transformed = vectors.adjoint() * x * vectors;
-        for i in 0..*o {
-            for a in *o..energies.len() {
+        for i in 0..energies.len() {
+            for a in 0..energies.len() {
+                let df = occs[i] - occs[a];
                 let gap = energies[a] - energies[i];
-                let weight = 2. * gap * transformed[(a, i)].norm_sqr();
+                if df <= 1e-12 || gap <= 0. {
+                    continue;
+                }
+                let weight = 2. * df * gap * transformed[(a, i)].norm_sqr();
                 total += weight;
                 if gap > nyquist {
                     above += weight;

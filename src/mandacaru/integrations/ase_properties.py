@@ -35,6 +35,14 @@ class ASEProperties:
         return np.asarray(self._calculation_owner().result.partial_charges(
             method, state=state, grid=grid, interpolate=interpolate)["charges"], dtype=float)
 
+    def get_charges(self, atoms=None):
+        """ASE ``get_charges()`` hook mapped to :meth:`get_partial_charges` (in e)."""
+        return self._calculation_owner().get_property("charges", atoms)
+
+    def get_magnetic_moments(self, atoms=None):
+        """ASE ``get_magnetic_moments()`` hook returning per-atom magnetic moments (in Bohr magnetons)."""
+        return self._calculation_owner().get_property("magmoms", atoms)
+
     def get_berry_phase(self, direction, kpts=None, bands=None):
         """Berry phases of closed k-point strings along ``G_direction``
         (:class:`~mandacaru.analysis.berry.BerryPhase`).
@@ -173,12 +181,8 @@ class ASEProperties:
         from .berry import born_effective_charges
 
         return born_effective_charges(
-            self._calculation_owner(),
-            displacement=displacement,
-            kpts=kpts,
-            richardson=richardson,
-            acoustic_sum_rule=acoustic_sum_rule,
-        )
+            self._calculation_owner(), displacement=displacement, kpts=kpts,
+            richardson=richardson, acoustic_sum_rule=acoustic_sum_rule)
 
     def get_piezoelectric_tensor(self, strain=0.005, kpts=None, ions="clamped", richardson=False,
                                  displacement=0.01):
@@ -236,8 +240,8 @@ class ASEProperties:
         ``one_center_xc`` are ``None``. ``xc="hse06"`` (the screened exchange of the four spin
         blocks) needs a Kramers-unpolarized reference (no magnetization) and raises
         ``NotImplementedError`` at a magnetized one; ``method="ghf"`` (two-component
-        Hartree-Fock, no functional) gives CIS (``"tda"``) or TDHF (``"casida"``). r2SCAN, rVV10,
-        fractional occupations and ``precision="float32"`` raise.
+        Hartree-Fock, no functional) gives CIS (``"tda"``) or TDHF (``"casida"``). r2SCAN, rVV10
+        and fractional occupations raise (``precision="float32"`` widens orbitals on the fly).
         ``kernel=None`` is ``"adiabatic"`` on a molecule.
 
         On a crystal (``method="dft"``, ``xc="lda"`` or ``"pbe"``; closed shell, spin-polarized or
@@ -330,7 +334,7 @@ class ASEProperties:
         For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is measured first
         by self-consistency at a static field (``diamagnetic_source``; ``kernel="adiabatic"`` or ``"hartree"``).
         r2SCAN with ``kernel="hartree"``, fractional occupations, metals,
-        charged cells, hybrid crystals and ``precision="float32"`` raise; DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
+        charged cells and hybrid crystals raise; ``precision="float32"`` widens orbitals per step, and DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
         and +U Fock derivative (its spectrum differs from the dielectric function's by the on-site remainder, a model difference). Each call appends a ``[REAL TIME]`` block to the run log.
         """
         from .real_time import real_time
@@ -355,7 +359,9 @@ class ASEProperties:
         long-wavelength head uses the momentum matrix of the static PAW-LCAO basis, the matrix
         :meth:`get_real_time` reads. ``kernel`` is ``"hartree"`` (the random-phase
         approximation with local fields on the reciprocal vectors ``|G| <= cutoff``,
-        1/Angstrom; default 3 / Bohr), ``"independent"`` (independent particles), ``"bse"``
+        1/Angstrom; default 3 / Bohr), ``"adiabatic"`` (local fields and the ALDA/PBE
+        exchange-correlation kernel for closed-shell LDA/GGA crystals), ``"independent"``
+        (independent particles), ``"bse"``
         (the Tamm-Dancoff Bethe-Salpeter equation of the singlets: local fields and the
         statically screened electron-hole attraction, on the same window; see
         :meth:`get_excitations`) or ``"long-range"`` (local fields and the model kernel
@@ -378,7 +384,7 @@ class ASEProperties:
         (every kernel but ``"independent"`` adds the adiabatic +U kernel; no test gates DFT+U here).
         A meta-GGA crystal's momentum matrix carries the exact ``i [V_tau, r]`` velocity of its
         kinetic-density operator. Metals, fractional occupations, hybrid crystals (the velocity of
-        their nonlocal exchange is not in the momentum matrix), ``precision="float32"``,
+        their nonlocal exchange is not in the momentum matrix),
         a mesh not closed under ``k -> -k`` and a molecule raise; so do ``kernel="adiabatic"``,
         which is not built. Each call appends a ``[DIELECTRIC FUNCTION]`` block to the run log.
         """
@@ -600,8 +606,8 @@ class ASEProperties:
         native = periodic.bands_at([list(map(float, k)) for k in fractional])
         return np.asarray(native["eigenvalues"])
 
-    def band_structure(self, path=None, npoints=100):
-        """The mean-field band structure along a band path (eV), as an ASE ``BandStructure``.
+    def band_structure(self, path=None, npoints=100, correlated=False, *, krylov=200, root=0):
+        """The mean-field or correlated band structure along a band path (eV), as an ASE ``BandStructure``.
 
         ``path`` is a string of the lattice's high-symmetry labels (see :meth:`band_path`), a
         sequence of fractional points (each optionally a ``(label, point)`` pair: any lattice) or
@@ -610,30 +616,31 @@ class ASEProperties:
 
         A DFT crystal is diagonalized at every path point. A quantum method on a crystal
         reports the bands of its supercell mean-field reference unfolded onto the primitive
-        cell: exact at the mesh points, a Fourier interpolation of the supercell Fock matrix
-        between them. The correlated quasiparticle energies are those of
-        :meth:`get_spectral_function`, at the mesh points only.
+        cell when ``correlated=False`` (exact at the mesh points, a Fourier interpolation of the
+        supercell Fock matrix between them). When ``correlated=True``, the quasiparticle shift
+        ``E^QP(k_mesh) - eps^MF(k_mesh)`` from :meth:`get_spectral_function` is
+        Fourier-interpolated over the minimum-image Wigner-Seitz supercell vectors and added to
+        the unfolded mean-field bands (with ``reference`` set to the correlated chemical potential).
         """
         from ase.dft.kpoints import BandPath
         from ase.spectrum.band_structure import BandStructure
 
         calculation = self._calculation_owner()
-        if not _bloch.is_supercell(calculation):
+        is_supercell = _bloch.is_supercell(calculation)
+        if correlated and not is_supercell:
+            raise NotImplementedError("correlated band structure requires a periodic quantum supercell")
+        if not is_supercell:
             self._periodic_snapshot()
         atoms = calculation.atoms if calculation.atoms is not None else self.atoms
-        # The k-path, its labels and the named points are the engine's; ASE only holds them.
         text, points = _kspace.path_arguments(path)
-        raw = _native.ase_band_path(
-            np.ascontiguousarray(atoms.cell.array, dtype=float), [bool(p) for p in atoms.pbc],
-            int(npoints), text, points)
-        bandpath = BandPath(atoms.cell, kpts=raw["kpoints"], special_points=raw["special_points"],
-                            path=raw["path"])
-        return BandStructure(
-            bandpath,
-            energies=_native.to_user_units(
-                np.ascontiguousarray(self._bands_at(bandpath.kpts), dtype=float), "energy"),
-            reference=self.get_fermi_level(),
-        )
+        raw = _native.ase_band_path(np.ascontiguousarray(atoms.cell.array, dtype=float),
+                                    [bool(p) for p in atoms.pbc], int(npoints), text, points)
+        bandpath = BandPath(atoms.cell, kpts=raw["kpoints"], special_points=raw["special_points"], path=raw["path"])
+        energies_ha, ref_ha = (_bloch.correlated_bands_at(calculation, bandpath.kpts, krylov=krylov, root=root)
+                               if correlated else (self._bands_at(bandpath.kpts), None))
+        return BandStructure(bandpath,
+            energies=_native.to_user_units(np.ascontiguousarray(energies_ha, dtype=float), "energy"),
+            reference=self.get_fermi_level() if ref_ha is None else _native.to_user_units(ref_ha, "energy"))
 
     def dos(self, width=0.1, npoints=2001, energies=None, kpts=None, integration="gaussian", irreducible=False):
         """Density of states ``(energies, values)`` in eV and states per eV per cell.

@@ -72,6 +72,32 @@ impl Setup {
         pseudo: &[Occupied],
         psi: &[f64],
     ) -> Result<SpinorExchange> {
+        self.spinor_hybrid_coupled(integrals, omega, fraction, pseudo, psi, None)
+    }
+
+    /// [`Self::spinor_hybrid`] with optional real symmetric pair couplings `couplings`
+    /// (`count x count`, `count = pseudo.len() / 4`): `-(fraction/2) sum_ij c_ij (rho_ij | rho_ji)`.
+    pub fn spinor_coupled_exchange(
+        &self,
+        integrals: &MolecularIntegrals,
+        omega: f64,
+        fraction: f64,
+        pseudo: &[Occupied],
+        psi: &[f64],
+        couplings: &DMatrix<f64>,
+    ) -> Result<SpinorExchange> {
+        self.spinor_hybrid_coupled(integrals, omega, fraction, pseudo, psi, Some(couplings))
+    }
+
+    fn spinor_hybrid_coupled(
+        &self,
+        integrals: &MolecularIntegrals,
+        omega: f64,
+        fraction: f64,
+        pseudo: &[Occupied],
+        psi: &[f64],
+        couplings: Option<&DMatrix<f64>>,
+    ) -> Result<SpinorExchange> {
         let ctx = &integrals.context;
         let (n, dv) = (integrals.grid.index.points(), integrals.grid.index.dv());
         if pseudo.len() % 4 != 0 || psi.len() != pseudo.len() * n {
@@ -80,6 +106,15 @@ impl Setup {
             ));
         }
         let count = pseudo.len() / 4;
+        if let Some(c) = couplings {
+            if c.shape() != (count, count) || (c - c.transpose()).amax() > 1e-12 * c.amax().max(1.)
+            {
+                return Err(invalid(
+                    "coupled spinor exchange needs symmetric couplings matching the spinor count",
+                ));
+            }
+        }
+        let coupling = |i: usize, j: usize| couplings.map_or(1., |c| c[(i, j)]);
         let e = pseudo_index;
         let wave = |i: usize, s: usize, k: usize| {
             C64::new(psi[e(i, s, 0) * n + k], psi[e(i, s, 1) * n + k])
@@ -95,6 +130,10 @@ impl Setup {
             let mut solved = ctx.allocate::<C64>(n)?;
             for i in 0..count {
                 for j in 0..=i {
+                    let w = coupling(i, j);
+                    if w == 0. {
+                        continue;
+                    }
                     for k in 0..n {
                         source.as_mut_slice()[k] =
                             (0..2).map(|s| wave(j, s, k).conj() * wave(i, s, k)).sum();
@@ -102,7 +141,7 @@ impl Setup {
                     poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
                     for s in 0..2 {
                         for k in 0..n {
-                            let v = solved.as_slice()[k];
+                            let v = solved.as_slice()[k] * w;
                             action[(2 * i + s) * n + k] -= wave(j, s, k) * v;
                             if i != j {
                                 action[(2 * j + s) * n + k] -= wave(i, s, k) * v.conj();
@@ -197,11 +236,15 @@ impl Setup {
                     xw[pair(a, i, j)] = value * dv;
                 }
             }
-            // t_is(k) = sum_j Q^A_ji psi_js(k).
+            // t_is(k) = sum_j c_ij Q^A_ji psi_js(k).
             t.fill(C64::new(0., 0.));
             for i in 0..count {
                 for j in 0..count {
-                    let element = q[pair(a, j, i)];
+                    let w = coupling(i, j);
+                    if w == 0. {
+                        continue;
+                    }
+                    let element = q[pair(a, j, i)] * w;
                     if element.norm() == 0. {
                         continue;
                     }
@@ -271,11 +314,16 @@ impl Setup {
             for o in 0..count {
                 let mut pi: [CVector; 2] = std::array::from_fn(|_| CVector::zeros(p));
                 for j in 0..count {
+                    let w_oj = coupling(o, j);
+                    if w_oj == 0. {
+                        continue;
+                    }
                     for &a in &own {
-                        let coefficient = (0..nch)
+                        let coefficient = ((0..nch)
                             .map(|b| q[pair(b, j, o)] * usym[(a, b)])
                             .sum::<C64>()
-                            + xw[pair(a, j, o)];
+                            + xw[pair(a, j, o)])
+                            * w_oj;
                         for s in 0..2 {
                             pi[s] += &blocks[a] * &xa[j][s] * coefficient;
                         }
@@ -284,7 +332,7 @@ impl Setup {
                         let element: C64 =
                             (0..2).map(|s| xa[j][s].dotc(&(factor * &xa[o][s]))).sum();
                         for s in 0..2 {
-                            pi[s] += factor * &xa[j][s] * (element * w);
+                            pi[s] += factor * &xa[j][s] * (element * w * w_oj);
                         }
                     }
                 }
@@ -303,7 +351,10 @@ impl Setup {
                 let mut sum = 0.;
                 for i in 0..count {
                     for j in 0..count {
-                        sum += (q[pair(a, i, j)] * q[pair(b, j, i)]).re;
+                        let w = coupling(i, j);
+                        if w != 0. {
+                            sum += w * (q[pair(a, i, j)] * q[pair(b, j, i)]).re;
+                        }
                     }
                 }
                 exchange[(a, b)] = -0.5 * sum;

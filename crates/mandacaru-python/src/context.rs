@@ -1345,6 +1345,23 @@ impl PyContext {
         )
     }
 
+    #[pyo3(signature=(geometry, functional, options, *, periodic=None, reference=None, crystal=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mbd<'py>(
+        &self,
+        py: Python<'py>,
+        geometry: &PyGeometry,
+        functional: &str,
+        options: &Bound<'py, PyDict>,
+        periodic: Option<&crate::periodic::PyPeriodicResult>,
+        reference: Option<&crate::molecular::PyMeanField>,
+        crystal: Option<&crate::periodic::PyCrystal>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.mbd_impl(
+            py, geometry, functional, options, periodic, reference, crystal,
+        )
+    }
+
     #[pyo3(signature=(lattice_columns))]
     fn periodic_reciprocal_vectors<'py>(
         &self,

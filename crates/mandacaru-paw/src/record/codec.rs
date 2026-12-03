@@ -300,7 +300,10 @@ pub(crate) fn assemble(
     };
     let q_cut = float(&mut payload, "q_cut", what)?;
     let energy_offset = float(&mut payload, "energy_offset", what)?;
-    let norm_deficit = float(&mut payload, "norm_deficit", what)?;
+    let norm_deficit = match take(&mut payload, "norm_deficit", what)? {
+        Value::Null => None,
+        v => Some(number(&v, "norm_deficit")?),
+    };
     let xc = text(&mut payload, "xc", what)?;
     let relativity = text(&mut payload, "relativity", what)?;
     let relativistic_exchange = boolean(&mut payload, "relativistic_exchange", what)?;

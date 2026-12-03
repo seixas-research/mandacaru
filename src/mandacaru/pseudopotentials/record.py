@@ -113,7 +113,7 @@ def dataset_from_record(payload: str, tables: dict, *, warn: bool = True):
         one_center_energy=float(meta["one_center_energy"]),
         energies={k: float(v) for k, v in meta["energies"].items()},
         q_cut=float(meta["q_cut"]), energy_offset=float(meta["energy_offset"]),
-        norm_deficit=float(meta["norm_deficit"]), xc=str(meta["xc"]),
+        norm_deficit=None if meta.get("norm_deficit") is None else float(meta["norm_deficit"]), xc=str(meta["xc"]),
         relativity=str(meta["relativity"]),
         relativistic_exchange=bool(meta["relativistic_exchange"]),
         extra_l=int(meta["extra_l"]),

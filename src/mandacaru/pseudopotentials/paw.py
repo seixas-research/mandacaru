@@ -379,7 +379,7 @@ PAW_DEFAULT_OPTIONS = {"filter_cutoff": "auto", **CONFINEMENT_DEFAULT_OPTIONS}
 #: options: which projector set is sampled, the confinement options every
 #: pseudopotential family shares (:data:`~.confinement.CONFINEMENT_OPTIONS`)
 #: and the diffuse shells (:mod:`.diffuse`; off unless written).
-PAW_EXTRA_OPTIONS = ("projector_basis",) + CONFINEMENT_OPTIONS + ("diffuse",)
+PAW_EXTRA_OPTIONS = ("projector_basis",) + CONFINEMENT_OPTIONS + ("diffuse", "ghosts")
 
 
 def _register():

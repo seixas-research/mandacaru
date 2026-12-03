@@ -379,14 +379,7 @@ fn every_use_names_itself_and_no_two_share_a_name() {
 #[test]
 fn the_precision_branch_is_the_same_for_every_use() {
     for scope in Use::ALL {
-        match check_scope("lda", "float32", scope) {
-            Err(Error::Invalid(m)) => {
-                assert!(m.contains("hubbard_u needs precision='float64'"), "{m}")
-            }
-            other => panic!("{scope:?}: {other:?}"),
-        }
-        // A hybrid the use refuses is refused as a hybrid first; a lifted one reaches the
-        // precision.
+        check_scope("lda", "float32", scope).unwrap();
         let expected_hybrid = !LIFTED.contains(&scope);
         assert_eq!(
             matches!(
@@ -402,15 +395,9 @@ fn the_precision_branch_is_the_same_for_every_use() {
 #[test]
 fn the_request_checks_the_scope_of_a_crystal_and_takes_a_hybrid_there() {
     let request = Request::parse(r#"{"Ni": {"l": "d", "U": 3.0}}"#).unwrap();
-    for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10", "hse06"] {
-        request.require_scope(xc, "float64").unwrap();
-    }
-    for xc in ["lda", "hse06"] {
-        match request.require_scope(xc, "float32") {
-            Err(Error::Invalid(m)) => {
-                assert!(m.contains("hubbard_u needs precision='float64'"), "{m}")
-            }
-            other => panic!("{xc}: {other:?}"),
+    for precision in ["float64", "float32"] {
+        for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10", "hse06"] {
+            request.require_scope(xc, precision).unwrap();
         }
     }
 }

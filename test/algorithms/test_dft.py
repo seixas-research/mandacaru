@@ -762,10 +762,9 @@ class TestUnrestricted:
         with pytest.raises(NotImplementedError, match="integer-occupation reference"):
             atoms.calc.native_reference.active_model('{"method": "energy", "orbitals": 3}')
 
-    def test_a_molecule_takes_fermi_dirac_occupations_only(self):
-        """``smearing=`` sets the width of a molecular Kohn-Sham run; a scheme
-        built for a continuous density of states raises, and a Hartree-Fock
-        calculation refuses the option."""
+    def test_a_molecule_takes_fermi_dirac_gaussian_and_methfessel_paxton_smearing(self):
+        """``smearing=`` sets the method and width of a molecular Kohn-Sham run;
+        a Hartree-Fock calculation refuses the option."""
         def run(method, smearing):
             atoms = _oxygen([0.0, 0.0])
             atoms.calc = Mandacaru(method=method, xc="lda", grid_spacing=0.3, trace=False,
@@ -773,10 +772,12 @@ class TestUnrestricted:
                                    basis={"name": "PAW-LCAO", "size": "SZ"})
             return atoms
         wide = run("dft", {"method": "fermi-dirac", "width": 1e-3 * 27.211386245988})
-        assert wide.get_potential_energy() == pytest.approx(-860.0362, abs=1e-3)
+        e_fd = wide.get_potential_energy()
+        assert e_fd == pytest.approx(-860.0362, abs=1e-3)
         assert "width 1.0e-3 Ha" in wide.calc.native_reference.occupation
-        with pytest.raises(NotImplementedError, match="Fermi-Dirac occupations only"):
-            run("dft", ("gaussian", 0.01)).get_potential_energy()
+        for method in ("gaussian", "methfessel-paxton"):
+            smeared = run("dft", (method, 1e-3 * 27.211386245988))
+            assert smeared.get_potential_energy() == pytest.approx(e_fd, abs=1e-3)
         with pytest.raises(ValueError, match="does not use: xc .*smearing"):
             run("rhf", 0.01)
 

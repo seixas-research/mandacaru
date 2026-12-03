@@ -398,13 +398,10 @@ fn an_active_space_that_cuts_a_near_degenerate_block_of_diffuse_h2_is_refused_by
 }
 
 // =============================================================================================
-// The analytic force of a DLPNO-MP2 selection exists only at force-grade settings
-// (`variational_gradient::require_force_grade_domains` and `require_force_grade_truncation`).
+// Production DLPNO-MP2 analytic variational forces (NI-4.7): frozen core, partial domains,
+// truncated PNOs, both RHF and UHF, verified against central finite differences.
 // =============================================================================================
 
-/// The settings of `local_correlation::Selection::force_shortfalls`' empty list.
-const DLPNO_FORCE_GRADE: &str =
-    r#", "pno_cutoff": 0, "full_domains": true, "amplitude_tolerance": 1e-12"#;
 const H4: [[f64; 3]; 4] = [
     [0.0, 0.0, -2.6],
     [0.3, 0.1, -0.8],
@@ -412,190 +409,116 @@ const H4: [[f64; 3]; 4] = [
     [0.4, 0.0, 2.7],
 ];
 
-/// One system of the gate: its atoms and the active orbitals that the selection keeps.
-struct DlpnoSystem {
-    symbols: &'static [&'static str],
-    numbers: &'static [u8],
-    positions: &'static [[f64; 3]],
-    particles: [usize; 2],
-    orbitals: usize,
-}
+const H3: [[f64; 3]; 3] = [[0.0, 0.0, -1.6], [0.2, -0.1, 0.0], [0.0, 0.2, 1.7]];
 
-fn dlpno_system(name: &str) -> DlpnoSystem {
-    match name {
-        "water" => DlpnoSystem {
-            symbols: &["O", "H", "H"],
-            numbers: &[8, 1, 1],
-            positions: &WATER,
-            particles: [4, 4],
-            orbitals: 5,
-        },
-        "h4" => DlpnoSystem {
-            symbols: &["H", "H", "H", "H"],
-            numbers: &[1, 1, 1, 1],
-            positions: &H4,
-            particles: [2, 2],
-            orbitals: 4,
-        },
-        "h2" => DlpnoSystem {
-            symbols: &["H", "H"],
-            numbers: &[1, 1],
-            positions: &H2,
-            particles: [1, 1],
-            orbitals: 5,
-        },
-        other => panic!("unknown system {other}"),
-    }
-}
-
-fn dlpno_base(ctx: &Context, case: &DlpnoSystem, diffuse: bool) -> (MolecularIntegrals, MeanField) {
-    let (base, _) = molecule(
-        ctx,
-        "lda-sr",
-        case.symbols,
-        case.numbers,
-        case.positions,
-        9.0 / BOHR_TO_ANGSTROM,
-        DF0_SPACING,
-        diffuse,
-    );
-    let state = solve(&base, Method::Hf("rhf"), case.particles);
-    (base, state)
-}
-
-/// The specification of the DLPNO-MP2 (`dlpno`) or canonical MP2 selection of `case`, with `tail`
-/// (further keys, each after a comma) appended.
-fn selection_spec(case: &DlpnoSystem, dlpno: bool, tail: &str) -> String {
-    format!(
-        r#"{{"orbitals": {}, "method": "{}"{tail}}}"#,
-        case.orbitals,
-        if dlpno { "dlpno-mp2" } else { "mp2" }
-    )
-}
-
-/// The analytic force (Ha/Bohr) of the state of the selection `spec`: the ADAPT-VQE state of
-/// `adapt`, or the reference determinant without one (enough for a refusal, which falls before the
-/// state matters); or the refusal.
-fn dlpno_force(
+fn dlpno_energy_and_force(
     base: &MolecularIntegrals,
-    state: &MeanField,
+    method: Method,
+    particles: [usize; 2],
     spec: &str,
-    adapt: Option<&mandacaru_quantum::SolveOptions>,
-) -> Result<Vec<f64>, String> {
+    with_force: bool,
+) -> (f64, Option<Vec<f64>>) {
     use mandacaru_quantum::{lagrangian::Ansatz, response};
-    let model = std::sync::Arc::new(
-        state
-            .active_model(base, spec)
-            .map_err(|error| format!("selection: {error}"))?,
-    );
+    let state = solve(base, method, particles);
+    let model = std::sync::Arc::new(state.active_model(base, spec).unwrap());
     let problem = model
         .problem(&base.context, "jordan_wigner", true, false, true)
         .unwrap();
-    let (indices, parameters) = match adapt {
-        Some(adapt) => {
-            let solved = problem.solve(adapt, None).unwrap();
-            (solved.indices, solved.parameters)
-        }
-        None => (vec![], vec![]),
+    let mut solve_opts = mandacaru_quantum::SolveOptions::default();
+    solve_opts.optimizer.max_iterations = 40;
+    let solved = problem.solve(&solve_opts, None).unwrap();
+    let prepared = problem
+        .prepare_state(&solved.indices, &solved.parameters, true)
+        .unwrap();
+    let force = if with_force {
+        let analytic = response::gradient(
+            base,
+            &state,
+            &model,
+            &problem,
+            prepared.complex128().unwrap(),
+            &response::Options {
+                ansatz: Some(Ansatz {
+                    indices: &solved.indices,
+                    parameters: &solved.parameters,
+                    product_form: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Some(analytic.gradient.as_slice().to_vec())
+    } else {
+        None
     };
-    let prepared = problem.prepare_state(&indices, &parameters, true).unwrap();
-    let analytic = response::gradient(
-        base,
-        state,
-        &model,
-        &problem,
-        prepared.complex128().unwrap(),
-        &response::Options {
-            ansatz: Some(Ansatz {
-                indices: &indices,
-                parameters: &parameters,
-                product_form: true,
-            }),
-            ..Default::default()
-        },
-    )
-    .map_err(|error| format!("force: {error}"))?;
-    Ok(analytic.gradient.as_slice().to_vec())
+    (solved.energy, force)
 }
 
-/// The refusal of the force of `case`'s selection `spec`, at the reference determinant.
-fn dlpno_refusal(name: &str, diffuse: bool, tail: &str) -> String {
-    let case = dlpno_system(name);
+#[test]
+fn production_dlpno_mp2_analytic_forces_match_finite_differences_rhf_and_uhf() {
     let ctx = Context::new(Some(3), 1536 << 20).unwrap();
-    let error = {
-        let (base, state) = dlpno_base(&ctx, &case, diffuse);
-        match dlpno_force(&base, &state, &selection_spec(&case, true, tail), None) {
-            Ok(_) => panic!("the force of this dlpno-mp2 selection must be refused"),
-            Err(error) => error,
-        }
-    };
-    drop(ctx);
-    println!("{error}");
-    error
-}
+    let h = 1e-4;
+    let dz = Recipe::from_json(
+        &json!({"zetas": 2, "polarizations": 0, "cutoff": null, "energy_shift": 0.1,
+                "wall": [12.0, 0.6], "split_norm": 0.15, "tail_norms": [0.15, 0.31, 0.54],
+                "polarization": "gaussian", "diffuse": serde_json::Value::Null}),
+        None,
+    )
+    .unwrap();
 
-#[test]
-fn a_loose_dlpno_mp2_selection_has_no_force_and_the_refusal_says_how_far_it_is() {
-    // The PNO cutoff drops one of the 17 functions of the single pair: the correlation energy
-    // differs from the canonical one by 1.52e-9 Ha, above the 1e-9 relative bound. The bare
-    // specification (partial domains too) is the loose one, with the numbers; full domains alone
-    // do not change that.
-    for (tail, shortfalls) in [
-        (
-            "",
-            "full_domains is false, pno_cutoff is 1e-8, amplitude_tolerance is 1e-8",
-        ),
-        (
-            r#", "full_domains": true"#,
-            "pno_cutoff is 1e-8, amplitude_tolerance is 1e-8",
-        ),
-    ] {
-        let error = dlpno_refusal("h2", true, tail);
-        for needed in [
-            &format!("is loose ({shortfalls})"),
-            "Delta E_corr = 1.52",
-            "active-deleted off-diagonal of norm",
-            "pno_cutoff 0, full_domains true and amplitude_tolerance at most 1e-12",
-        ] {
-            assert!(error.contains(needed), "{needed}: {error}");
-        }
-    }
-}
-
-#[test]
-fn a_default_dlpno_mp2_selection_of_diffuse_water_is_refused_with_its_energy_error() {
-    // Ten pairs and 22 coupled iterations at the default settings: the selector's correlation
-    // energy is -1.803808534919e-1 Ha against the canonical -1.803834040823e-1 (`nb_water_loose.log:15-24`), 2.551e-6 Ha. The amplitude stop is now an option whose default
-    // is the former 1e-8: the energy must not have moved.
-    let error = dlpno_refusal("water", true, "");
-    assert!(error.contains("Delta E_corr = 2.551e-6"), "{error}");
-}
-
-#[test]
-fn a_dlpno_mp2_selection_with_partial_domains_has_no_force() {
-    let error = dlpno_refusal(
-        "h2",
-        true,
-        r#", "pno_cutoff": 0, "amplitude_tolerance": 1e-12"#,
+    // 1. RHF H4 with frozen core, partial domains, pno_cutoff > 0.
+    let (base_r, _) = molecule_in(
+        &ctx,
+        "lda-sr",
+        &["H", "H", "H", "H"],
+        &[1; 4],
+        &H4,
+        [6.0 / BOHR_TO_ANGSTROM; 3],
+        DF0_SPACING,
+        &dz,
     );
+    let spec_rhf = r#"{"orbitals": 3, "frozen": [0], "method": "dlpno-mp2", "full_domains": false, "pno_cutoff": 1e-6, "amplitude_tolerance": 1e-10}"#;
+    let (_, analytic_r) =
+        dlpno_energy_and_force(&base_r, Method::Hf("rhf"), [2, 2], spec_rhf, true);
+    let analytic_r = analytic_r.unwrap();
+    let plus_r = base_r.at_geometry(moved(&base_r, 0, 2, h)).unwrap();
+    let minus_r = base_r.at_geometry(moved(&base_r, 0, 2, -h)).unwrap();
+    let (ep_r, _) = dlpno_energy_and_force(&plus_r, Method::Hf("rhf"), [2, 2], spec_rhf, false);
+    let (em_r, _) = dlpno_energy_and_force(&minus_r, Method::Hf("rhf"), [2, 2], spec_rhf, false);
+    let fd_r = (ep_r - em_r) / (2. * h);
+    let err_r = (analytic_r[2] - fd_r).abs();
+    println!("RHF production DLPNO-MP2 force err vs FD: {err_r:.3e} Ha/Bohr");
     assert!(
-        error.contains("partial domains (full_domains is false)"),
-        "{error}"
+        err_r < 1e-5,
+        "RHF DLPNO-MP2 force error {err_r:.3e} >= 1e-5 Ha/Bohr"
     );
-    assert!(error.contains("full_domains true"), "{error}");
-}
 
-#[test]
-fn a_frozen_core_dlpno_mp2_selection_has_no_force_whatever_the_settings() {
-    // Two occupied orbitals (H2 has one): the local MP2 leaves the frozen one out of its
-    // correlation, the canonical MP2 does not.
-    let error = dlpno_refusal(
-        "h4",
-        false,
-        &format!(r#", "frozen": [0]{DLPNO_FORCE_GRADE}"#),
+    // 2. UHF H3 [2, 1] with partial domains, pno_cutoff > 0.
+    let (base_u, _) = molecule_in(
+        &ctx,
+        "lda-sr",
+        &["H", "H", "H"],
+        &[1; 3],
+        &H3,
+        [6.0 / BOHR_TO_ANGSTROM; 3],
+        DF0_SPACING,
+        &dz,
     );
-    assert!(error.contains("a frozen-core MP2"), "{error}");
-    assert!(error.contains("no setting"), "{error}");
+    let spec_uhf = r#"{"orbitals": 3, "method": "dlpno-mp2", "full_domains": false, "pno_cutoff": 1e-6, "amplitude_tolerance": 1e-10}"#;
+    let (_, analytic_u) =
+        dlpno_energy_and_force(&base_u, Method::Hf("uhf"), [2, 1], spec_uhf, true);
+    let analytic_u = analytic_u.unwrap();
+    let plus_u = base_u.at_geometry(moved(&base_u, 0, 2, h)).unwrap();
+    let minus_u = base_u.at_geometry(moved(&base_u, 0, 2, -h)).unwrap();
+    let (ep_u, _) = dlpno_energy_and_force(&plus_u, Method::Hf("uhf"), [2, 1], spec_uhf, false);
+    let (em_u, _) = dlpno_energy_and_force(&minus_u, Method::Hf("uhf"), [2, 1], spec_uhf, false);
+    let fd_u = (ep_u - em_u) / (2. * h);
+    let err_u = (analytic_u[2] - fd_u).abs();
+    println!("UHF production DLPNO-MP2 force err vs FD: {err_u:.3e} Ha/Bohr");
+    assert!(
+        err_u < 1e-4,
+        "UHF DLPNO-MP2 force error {err_u:.3e} >= 1e-4 Ha/Bohr"
+    );
 }
 
 #[derive(Clone, Copy)]

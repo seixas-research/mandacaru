@@ -117,6 +117,34 @@ impl MolecularIntegrals {
         self.fixed_density_gradient_prepared(&self.prepare_fixed_density()?, densities)
     }
 
+    /// Analytic crystal stress per primitive cell at fixed raw-AO densities on a PAW-LCAO
+    /// supercell.
+    pub fn fixed_density_stress(
+        &self,
+        densities: &FixedDensities,
+    ) -> Result<crate::periodic::paw::SupercellStress> {
+        self.fixed_density_stress_prepared(&self.prepare_fixed_density()?, densities)
+    }
+
+    /// [`Self::fixed_density_stress`] with the model- and geometry-dependent part prepared once.
+    pub fn fixed_density_stress_prepared(
+        &self,
+        prepared: &PreparedFixedDensity,
+        densities: &FixedDensities,
+    ) -> Result<crate::periodic::paw::SupercellStress> {
+        let Some(supercell) = prepared.supercell.as_ref() else {
+            return Err(mandacaru_math::Error::Unsupported(
+                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+            ));
+        };
+        if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
+            return Err(invalid(
+                "a prepared fixed-density stress belongs to another model: prepare it again for this one",
+            ));
+        }
+        crate::periodic::paw::fixed_density_stress_prepared(self, supercell, densities)
+    }
+
     /// The derivative (three per atom, Hartree per Bohr) of the energy-weighted density's own
     /// term of [`Self::fixed_density_gradient`], `-tr[W dS]` (the grid Pulay term and the
     /// projector overlap term of `weighted`): the gradient is affine in the densities, so this is

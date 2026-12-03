@@ -1488,12 +1488,44 @@ fn a_meta_gga_crystal_propagates_with_the_gauge_invariant_kinetic_density() {
         drifts.push(run.energy_drift);
     }
     assert!(drifts[1] < drifts[0] / 2.5, "{drifts:?}");
-    let mut hartree = Request::new([1., 0., 0.], 0.01, 0.2, 2);
-    hartree.kernel = Kernel::Hartree;
-    assert!(propagate(&sampler, &hartree)
-        .unwrap_err()
-        .to_string()
-        .contains("meta-GGA"));
+
+    // NI-3.5: meta-GGA with kernel="hartree" (frozen V_xc and V_tau) and formulation="moved".
+    for (label, kernel, formulation) in [
+        ("hartree+fixed", Kernel::Hartree, Formulation::Fixed),
+        ("adiabatic+moved", Kernel::Adiabatic, Formulation::Moved),
+        ("hartree+moved", Kernel::Hartree, Formulation::Moved),
+    ] {
+        let mut req1 = Request::new([1., 0., 0.], 0.005, 0.2, 20);
+        req1.kernel = kernel;
+        req1.formulation = formulation;
+        req1.statics = Some([0.; 3]);
+        let run1 = propagate(&sampler, &req1).unwrap();
+        assert!(
+            run1.worst_norm_error < 1e-11,
+            "{label} norm error {:e}",
+            run1.worst_norm_error
+        );
+        assert!(
+            run1.energy_drift < 1e-3,
+            "{label} energy drift {:e}",
+            run1.energy_drift
+        );
+
+        let mut req2 = req1.clone();
+        req2.strength = 0.01;
+        let run2 = propagate(&sampler, &req2).unwrap();
+        let mut max_rel = 0f64;
+        for (j1, j2) in run1.corrected.iter().zip(&run2.corrected) {
+            let expected = 2.0 * j1;
+            let denom = expected.abs().max(1e-6);
+            max_rel = max_rel.max((j2 - expected).abs() / denom);
+        }
+        eprintln!(
+            "LiH r2SCAN {label}: norm {:.2e}, drift {:.2e}, weak-kick linearity {:.2e}",
+            run1.worst_norm_error, run1.energy_drift, max_rel
+        );
+        assert!(max_rel < 1e-2, "{label} linearity {:e}", max_rel);
+    }
 }
 
 /// The energy route of the static response (R9b, `StaticResponse::energy`): at a fixed field the
@@ -1842,4 +1874,98 @@ fn rvv10_crystal_propagates_and_conserves_norm_energy_and_linearity() {
             assert!(lin_err < 1e-4, "weak-kick linearity error {lin_err:e}");
         }
     }
+}
+
+#[test]
+fn charged_crystal_realtime_conserves_norm_and_energy() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let datasets = vec![Arc::new(setup_shells_support::dataset(&ctx, "lda-sr", "H"))];
+    // H3+ in a 6 Bohr cube (charge +1, 2 valence electrons, 1 occupied band, gapped insulator).
+    let input = SetupInput {
+        mesh: Some(([2, 2, 1], true)),
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
+        grid_shape: [15, 15, 15],
+        atoms: [[0.5, 0.5, 0.42], [0.42, 0.5, 0.56], [0.58, 0.5, 0.56]]
+            .iter()
+            .map(|&fractional| AtomSpec {
+                species: 0,
+                symbol: "H".into(),
+                fractional,
+                moment: 0.,
+            })
+            .collect(),
+        kpoints_frac: vec![],
+        weights: vec![],
+        functional: "lda".into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: false,
+        spin: false,
+        symmetry: false,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: None,
+        charge: Some(1.0),
+    };
+    let (_, solved) = solve_input(&ctx, input, datasets, TIGHT);
+    let sampler = solved.sampler();
+    let request = Request::new([0., 0., 1.], 0.005, 0.2, 20);
+    let run = propagate(&sampler, &request).unwrap();
+    assert!(
+        run.worst_norm_error < 1e-11,
+        "charged crystal RT norm error: {:e}",
+        run.worst_norm_error
+    );
+    assert!(
+        run.energy_drift < 1e-3,
+        "charged crystal RT energy drift: {:e}",
+        run.energy_drift
+    );
+}
+
+#[test]
+fn snapshot_loaded_crystal_propagates_identically_to_in_memory() {
+    let solved = solve(&lih("lda-sr"));
+    let request = Request::new([1., 0., 0.], 0.005, 0.2, 20);
+    let in_mem = propagate(&solved.sampler(), &request).unwrap();
+
+    let snapshot = crate::setup_support::snapshot_json(&solved.crystal);
+    let loaded =
+        mandacaru_periodic::Crystal::from_json(&solved.ctx, &snapshot.to_string()).unwrap();
+    let rebuilt =
+        Arc::new(mandacaru_periodic::setup::PeriodicSetup::from_crystal(&loaded).unwrap());
+    let snap_sampler =
+        mandacaru_periodic::bloch_mesh::Sampler::new(&loaded, &solved.state, &rebuilt).unwrap();
+    let from_snap = propagate(&snap_sampler, &request).unwrap();
+
+    let max_diff = in_mem
+        .corrected
+        .iter()
+        .zip(&from_snap.corrected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f64, f64::max);
+    eprintln!("Snapshot RT vs in-memory max diff: {max_diff:.2e}");
+    assert!(max_diff < 1e-10, "snapshot RT mismatch: {max_diff:e}");
+
+    // Legacy snapshot without setup.recipe still raises the clear error.
+    let mut legacy_val = snapshot;
+    legacy_val["setup"]["recipe"] = serde_json::Value::Null;
+    let legacy =
+        mandacaru_periodic::Crystal::from_json(&solved.ctx, &legacy_val.to_string()).unwrap();
+    let legacy_setup =
+        Arc::new(mandacaru_periodic::setup::PeriodicSetup::from_crystal(&legacy).unwrap());
+    let legacy_sampler =
+        mandacaru_periodic::bloch_mesh::Sampler::new(&legacy, &solved.state, &legacy_setup)
+            .unwrap();
+    let err = propagate(&legacy_sampler, &request)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("needs the crystal's setup recipe"),
+        "unexpected legacy error: {err}"
+    );
 }

@@ -309,12 +309,8 @@ fn the_double_factorized_model_of_a_two_cell_chain_is_the_dense_hamiltonian() {
         )
         .unwrap();
     let masked = masked_model.factorized.as_ref().unwrap();
-    let message = masked
-        .split_leaves(&eri, &c.map(|v| v.re))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(message.contains("over Bloch orbitals"), "{message}");
+    let splits = masked.split_leaves(&eri, &c.map(|v| v.re)).unwrap();
+    assert!(!splits.is_empty());
 }
 
 /// The spinor route on the chains whose orbitals are complex (three and four cells), the spin-free
@@ -447,4 +443,56 @@ fn the_spinor_double_factorized_model_of_a_complex_chain_is_the_dense_hamiltonia
             }
         }
     }
+}
+
+#[test]
+fn k_space_bloch_mp2_preserves_momentum_and_matches_real_space() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let (integrals, state) = chain(&ctx, 2, PLAIN);
+        let spec = r#"{"method":"mp2","orbitals":3}"#;
+        let (bloch_model, momentum) = state
+            .bloch_model(&integrals, Some(spec), Representation::Dense)
+            .unwrap();
+        assert_eq!(momentum.orbital_k.len(), 3);
+        let rot = bloch_model.orbital_rotation.as_ref().unwrap();
+        assert!(rot.correlation_energy < 0.);
+        assert!(rot
+            .occupations
+            .iter()
+            .all(|&n| (-1e-12..=2. + 1e-12).contains(&n)));
+        // Check momentum conservation on the dense two-body tensor (< 1e-12 leak).
+        let n = bloch_model.orbital_indices.len();
+        let mesh = momentum.mesh;
+        let mut max_leak = 0f64;
+        for p in 0..n {
+            for q in 0..n {
+                for r in 0..n {
+                    for s in 0..n {
+                        let conserves = (0..3).all(|a| {
+                            let m = mesh[a] as i64;
+                            (momentum.orbital_k[p][a] + momentum.orbital_k[q][a]
+                                - momentum.orbital_k[r][a]
+                                - momentum.orbital_k[s][a])
+                                .rem_euclid(m)
+                                == 0
+                        });
+                        if !conserves {
+                            max_leak = max_leak.max(bloch_model.two.get(p, q, r, s).norm());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(max_leak < 1e-12, "momentum leak: {max_leak:e}");
+        // Compare against real-space MP2 active-space FCI energy.
+        let real_model = state.active_model(&integrals, spec).unwrap();
+        let e_bloch = ground(&ctx, &bloch_model);
+        let e_real = ground(&ctx, &real_model);
+        assert!(
+            (e_bloch - e_real).abs() < 1e-6,
+            "bloch={e_bloch} real={e_real}"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
 }

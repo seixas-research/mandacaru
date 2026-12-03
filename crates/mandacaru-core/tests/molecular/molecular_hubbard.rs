@@ -26,7 +26,7 @@ use mandacaru_molecular::{
     MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::{DMatrix, DVector};
-use paw_molecular_support::{analytic_shells, dataset, molecule_with};
+use paw_molecular_support::{analytic_shells, dataset, molecule_with, molecule_with_precision};
 
 struct Lcg(u64);
 impl Lcg {
@@ -833,4 +833,111 @@ fn orthonormal_projector_filled_shell_parity_and_analytic_forces() {
         spinor_force_diff < 1e-10,
         "spinor vs collinear orthonormal force parity: {spinor_force_diff:.3e}"
     );
+}
+
+#[test]
+fn float32_molecular_dft_plus_u_scf_and_forces_match_float64_and_fd() {
+    use mandacaru_math::{storage::Precision, Geometry, LengthUnit};
+    use mandacaru_molecular::paw::Arrays;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let root = std::path::PathBuf::from(
+        std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
+    );
+    let electrons = (dataset::read(&ctx, "lda-sr", "Cu").valence_charge
+        + dataset::read(&ctx, "lda-sr", "H").valence_charge)
+        .round() as usize;
+    let base_pos = [[7.0, 7.0, 5.62], [7.0, 7.0, 8.38]];
+    let file = |sym: &str| {
+        root.join("lda-sr")
+            .join(format!("{sym}.parquet"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let build_cuh = |spec: &str, precision: Precision| -> MolecularIntegrals {
+        let extra = vec![("hubbard", serde_json::Value::String(spec.to_string()))];
+        molecule_with_precision(
+            &ctx,
+            &[29, 1],
+            &base_pos,
+            14.0,
+            0.4,
+            (
+                vec![
+                    serde_json::json!({ "file": file("Cu") }),
+                    serde_json::json!({ "file": file("H") }),
+                ],
+                vec![0, 1],
+                Arrays::new(),
+            ),
+            "raw",
+            &analytic_shells(&[0, 1, 2]),
+            &extra,
+            precision,
+        )
+    };
+    let opts = ScfOptions {
+        max_iterations: 200,
+        tolerance: 1e-12,
+        ..ScfOptions::default()
+    };
+    let pair = [electrons / 2, electrons / 2];
+
+    for (label, spec) in [
+        (
+            "dudarev",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "dudarev"}}"#,
+        ),
+        (
+            "liechtenstein",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "liechtenstein"}}"#,
+        ),
+        (
+            "amf",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "amf"}}"#,
+        ),
+        (
+            "orthonormal",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.0, "projector": "orthonormal"}}"#,
+        ),
+    ] {
+        let m64 = build_cuh(spec, Precision::Float64);
+        let m32 = build_cuh(spec, Precision::Float32);
+        let s64 = m64.kohn_sham("lda", pair, false, &opts).unwrap();
+        let s32 = m32.kohn_sham("lda", pair, false, &opts).unwrap();
+        assert!(s64.converged && s32.converged, "{label} did not converge");
+        let e64 = s64.electronic_energy + m64.nuclear;
+        let e32 = s32.electronic_energy + m32.nuclear;
+        let de = (e32 - e64).abs();
+        assert!(de < 1e-5, "{label} |dE| = {de:.3e} Ha");
+
+        let g64 = m64.gradient(&s64).unwrap();
+        let g32 = m32.gradient(&s32).unwrap();
+        let df = (g32.total.as_slice()[5] - g64.total.as_slice()[5]).abs();
+        assert!(df < 1e-4, "{label} |dF| = {df:.3e} Ha/Bohr");
+
+        if label == "dudarev" {
+            let h = 2e-3;
+            let displace = |dz: f64| {
+                let mut pos = base_pos;
+                pos[1][2] += dz;
+                let geom = Geometry::new(
+                    m32.geometry.numbers().to_vec(),
+                    pos.to_vec(),
+                    *m32.geometry.cell(),
+                    m32.geometry.pbc(),
+                    LengthUnit::Bohr,
+                )
+                .unwrap();
+                let moved = m32.at_geometry(geom).unwrap();
+                let st = moved.kohn_sham("lda", pair, false, &opts).unwrap();
+                st.electronic_energy + moved.nuclear
+            };
+            let fd = (displace(h) - displace(-h)) / (2.0 * h);
+            let fd_err = (g32.total.as_slice()[5] - fd).abs();
+            assert!(
+                fd_err < 5e-4,
+                "float32 dudarev |F - FD| = {fd_err:.3e} Ha/Bohr"
+            );
+        }
+    }
 }

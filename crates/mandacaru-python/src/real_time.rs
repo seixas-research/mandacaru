@@ -74,16 +74,16 @@ pub fn molecular_real_time<'py>(
     kpts: Option<[usize; 3]>,
 ) -> PyResult<Bound<'py, PyDict>> {
     realtime::check_molecular_options(kpts).map_err(error)?;
-    let direction = directions(direction)?.ok_or_else(|| {
-        pyo3::exceptions::PyNotImplementedError::new_err(
-            "direction='all' is offered for a crystal; a molecule is kicked along one direction \
-             per run ('x', 'y', 'z' or a 3-vector)",
-        )
-    })?;
+    let single = directions(direction)?;
     let gauge = gauge.unwrap_or("length");
-    let mut request =
-        Request::from_user_units(direction, strength, time_step, duration, atomic_units)
-            .map_err(error)?;
+    let mut request = Request::from_user_units(
+        single.unwrap_or([1., 0., 0.]),
+        strength,
+        time_step,
+        duration,
+        atomic_units,
+    )
+    .map_err(error)?;
     request.kick = Kick::parse(kick).map_err(error)?;
     request.gauge = Gauge::parse(gauge).map_err(error)?;
     request.kernel = mandacaru_models::realtime::Kernel::parse(kernel).map_err(error)?;
@@ -92,35 +92,101 @@ pub fn molecular_real_time<'py>(
     request.max_corrector_iterations = max_corrector_iterations;
     request.max_energy_drift = max_energy_drift;
     let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
-    let run = py
-        .detach(|| realtime::propagate(&integrals, &reference, &request))
+    let runs = py
+        .detach(|| match single {
+            Some(_) => Ok(vec![realtime::propagate(&integrals, &reference, &request)?]),
+            None => [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+                .into_iter()
+                .map(|axis| {
+                    let mut req = request.clone();
+                    req.direction = axis;
+                    realtime::propagate(&integrals, &reference, &req)
+                })
+                .collect::<mandacaru_math::Result<Vec<_>>>(),
+        })
         .map_err(error)?;
-    let nt = run.times.len();
+    let runs = runs.as_slice();
+    let run = &runs[0];
+    let (nt, columns) = (run.times.len(), runs.len());
+    let tensor = single.is_none();
+    let table = |value: &dyn Fn(&realtime::RealTime, usize) -> f64| -> Vec<f64> {
+        (0..nt)
+            .flat_map(|t| runs.iter().map(move |r| value(r, t)))
+            .collect()
+    };
+    let vectors_of = |value: &dyn Fn(&realtime::RealTime, usize) -> [f64; 3]| -> Vec<f64> {
+        (0..nt)
+            .flat_map(|t| (0..3).flat_map(move |a| runs.iter().map(move |r| value(r, t)[a])))
+            .collect()
+    };
+    let shape = |inner: &[usize]| -> Vec<usize> {
+        let mut out = vec![nt];
+        out.extend_from_slice(inner);
+        if tensor {
+            out.push(columns);
+        }
+        out
+    };
+    let worst = |value: &dyn Fn(&realtime::RealTime) -> f64| {
+        runs.iter().map(value).fold(f64::NEG_INFINITY, f64::max)
+    };
     let out = PyDict::new(py);
     out.set_item("times_au", array(py, &[nt], run.times.clone())?)?;
-    out.set_item("dipole_au", vectors(py, &run.dipole)?)?;
-    out.set_item("momentum_au", vectors(py, &run.momentum)?)?;
-    out.set_item("along_au", array(py, &[nt], run.along.clone())?)?;
-    out.set_item("energy_ha", array(py, &[nt], run.energy.clone())?)?;
-    out.set_item("norm_error", array(py, &[nt], run.norm_error.clone())?)?;
+    out.set_item(
+        "dipole_au",
+        if tensor {
+            let arr = array(py, &shape(&[3]), vectors_of(&|r, t| r.dipole[t]))?;
+            out.set_item("spectrum_au", &arr)?;
+            arr
+        } else {
+            vectors(py, &run.dipole)?
+        },
+    )?;
+    out.set_item(
+        "momentum_au",
+        if tensor {
+            array(py, &shape(&[3]), vectors_of(&|r, t| r.momentum[t]))?
+        } else {
+            vectors(py, &run.momentum)?
+        },
+    )?;
+    out.set_item(
+        "along_au",
+        array(py, &shape(&[]), table(&|r, t| r.along[t]))?,
+    )?;
+    out.set_item(
+        "energy_ha",
+        array(py, &shape(&[]), table(&|r, t| r.energy[t]))?,
+    )?;
+    out.set_item(
+        "norm_error",
+        array(py, &shape(&[]), table(&|r, t| r.norm_error[t]))?,
+    )?;
     out.set_item("ground_energy_ha", run.ground_energy)?;
-    out.set_item("kick_energy_ha", run.kick_energy)?;
-    out.set_item("energy_drift", run.energy_drift)?;
-    out.set_item("width_ha", run.width)?;
-    out.set_item("largest_width_ha", run.largest_width)?;
-    out.set_item("step_width", run.step_width)?;
-    out.set_item("worst_norm_error", run.worst_norm_error)?;
+    out.set_item("kick_energy_ha", worst(&|r| r.kick_energy))?;
+    out.set_item("energy_drift", worst(&|r| r.energy_drift))?;
+    out.set_item("width_ha", worst(&|r| r.width))?;
+    out.set_item("largest_width_ha", worst(&|r| r.largest_width))?;
+    out.set_item("step_width", worst(&|r| r.step_width))?;
+    out.set_item("worst_norm_error", worst(&|r| r.worst_norm_error))?;
     out.set_item("step_width_bound", request.scheme.step_width_bound())?;
-    out.set_item("aliased_weight", run.aliased_weight)?;
-    out.set_item("builds", run.builds)?;
-    out.set_item("corrector_iterations", run.corrector_iterations)?;
+    out.set_item("aliased_weight", worst(&|r| r.aliased_weight))?;
+    out.set_item("builds", runs.iter().map(|r| r.builds).sum::<usize>())?;
+    out.set_item(
+        "corrector_iterations",
+        runs.iter().map(|r| r.corrector_iterations).max(),
+    )?;
     out.set_item("functional", mean_field.inner.functional.clone())?;
     out.set_item("propagator", request.scheme.name())?;
     out.set_item("kick", request.kick.name())?;
     out.set_item("gauge", request.gauge.name())?;
     out.set_item("kernel", request.kernel.name())?;
     out.set_item("strength_au", request.strength)?;
-    out.set_item("direction", request.direction.to_vec())?;
+    let direction: Vec<f64> = match single {
+        Some(_) => request.direction.to_vec(),
+        None => (0..9).map(|i| if i % 4 == 0 { 1. } else { 0. }).collect(),
+    };
+    out.set_item("direction", direction)?;
     out.set_item("time_step_au", request.time_step)?;
     out.set_item("steps", request.steps)?;
     out.set_item("corrector_tolerance", request.corrector_tolerance)?;

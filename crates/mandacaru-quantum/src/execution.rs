@@ -415,7 +415,7 @@ impl CircuitExecution<'_> {
 fn error_plan(problem: &QuantumProblem) -> Result<super::energy_error::Plan> {
     match &problem.factorized {
         None => super::energy_error::Plan::commuting(&problem.context, &problem.hamiltonian),
-        Some(plan) => super::energy_error::Plan::factorized(plan),
+        Some(plan) => super::energy_error::Plan::factorized(&problem.context, plan),
     }
 }
 impl Execution for CircuitExecution<'_> {

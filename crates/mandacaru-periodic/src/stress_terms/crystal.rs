@@ -33,7 +33,7 @@ use crate::{
     setup::strain_provider::StrainSetup, setup::strain_provider::XcFields, solver, Crystal,
     Options,
 };
-use mandacaru_math::{fft::Fft3, Context, Error, Reservation, Result, C64};
+use mandacaru_math::{Context, Error, Reservation, Result, C64};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// The spin-orbit union projectors (every atom's, `Projector::atom` the owner) and the radial
@@ -67,7 +67,7 @@ fn output_data(c: &Crystal, ranks: Ranks<'_>, state: &State) -> Result<OutputDat
     let n = c.grid.index.points();
     let densities = crate::gradient::scf::densities(c, &state.bands)?;
     let (rho, _) = solver::density_on(c, ranks, &densities)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = solver::GridFft::for_crystal(c)?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the force's fields are.
     let tau = if mandacaru_models::functional(&c.functional)?.requires_tau {
         Some(crate::fields::kinetic_density(c, &densities)?)

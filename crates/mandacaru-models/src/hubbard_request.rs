@@ -509,16 +509,11 @@ fn refuse_hybrid(xc: &str, what: &str) -> Error {
 }
 
 /// Refuses DFT+U combinations outside the engine's supported scope for the consumer `scope`: a
-/// screened hybrid functional where [`Use`] does not lift it, and a precision other than
-/// `float64`.
-pub fn check_scope(xc: &str, precision: &str, scope: Use) -> Result<()> {
+/// screened hybrid functional where [`Use`] does not lift it. Both `float64` and `float32`
+/// precisions are supported (Hubbard shell matrices stay in `float64` internally).
+pub fn check_scope(xc: &str, _precision: &str, scope: Use) -> Result<()> {
     if !scope.takes_hybrid() && is_hybrid(xc) {
         return Err(refuse_hybrid(xc, scope.name()));
-    }
-    if precision != "float64" {
-        return Err(invalid(
-            "hubbard_u needs precision='float64' (single precision is unvalidated)",
-        ));
     }
     Ok(())
 }

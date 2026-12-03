@@ -101,7 +101,7 @@
 //!
 //! Refused: hybrids (Q24), a meta-GGA with
 //! `formulation="moved"` or `kernel="hartree"`, `formulation="moved"` with a time-dependent `A`,
-//! metals and fractional occupations (Q25), a charged cell, float32, a mesh not closed under
+//! metals and fractional occupations (Q25), float32, a mesh not closed under
 //! `-k`, and a snapshot without a setup recipe. DFT+U is not refused with `formulation="moved"`
 //! or `kernel="hartree"`: `periodic_realtime_hubbard.rs` gates the Hartree run against the linear
 //! response of the pair densities of the self-consistent field (`dielectric_without_remainders`)
@@ -127,15 +127,14 @@ use super::{
         Crystal, KPoint, PeriodicResult,
     },
     momentum::{
-        basis_momenta_with, basis_momenta_with_hubbard, check_inversion_closed, hubbard_operator,
-        kinetic_potential, one_center_momentum, transitions, Stars,
+        basis_momenta_with, check_inversion_closed, hubbard_operator, kinetic_potential,
+        one_center_momentum, transitions, Stars,
     },
 };
 use mandacaru_math::{
-    fft::Fft3, gemm::complex_product, linalg::eigen, product, propagator::Channel,
-    propagator::Evaluation, propagator::FockMap, propagator::Options, propagator::Propagator,
-    propagator::Scheme, storage::MatrixSource, storage::Precision, storage::StoredMatrix, Buffer,
-    Error, Level, Result, C64,
+    gemm::complex_product, linalg::eigen, product, propagator::Channel, propagator::Evaluation,
+    propagator::FockMap, propagator::Options, propagator::Propagator, propagator::Scheme,
+    storage::MatrixSource, storage::StoredMatrix, Buffer, Error, Level, Result, C64,
 };
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::term::EnergySlot;
@@ -387,8 +386,7 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
 }
 
 /// The refusals of the module documentation that a crystal decides by itself.
-fn check_crystal(crystal: &Crystal, setup: &PeriodicSetup) -> Result<()> {
-    let unsupported = |what: &str| Err(Error::Unsupported(what.into()));
+fn check_crystal(crystal: &Crystal, _setup: &PeriodicSetup) -> Result<()> {
     let definition = mandacaru_models::functional(&crystal.functional)?;
     {
         use mandacaru_models::capability::{check, Feature, Property::RealTime, System::Crystal};
@@ -396,14 +394,6 @@ fn check_crystal(crystal: &Crystal, setup: &PeriodicSetup) -> Result<()> {
         if definition.screened_exchange.is_some() {
             check(Feature::Hybrid, Crystal, RealTime, xc)?;
         }
-    }
-    if setup.charge.is_some_and(|q| q != 0.) {
-        return unsupported("real-time propagation of a charged crystal is not offered");
-    }
-    if crystal.precision != Precision::Float64 {
-        return Err(invalid(
-            "real-time propagation runs in float64 only (precision='float32' is refused)",
-        ));
     }
     Ok(())
 }
@@ -631,6 +621,15 @@ mod static_response;
 use gauge::{gauge_invariant_kinetic, meta_operator, Gradients};
 pub use static_response::{KineticFields, StaticResponse, STATIC_ITERATIONS, STATIC_TOLERANCE};
 
+/// The ground state's frozen exchange-correlation fields, for `kernel="hartree"`.
+struct FrozenXc {
+    local: Buffer<f64>,
+    kinetic: Option<Buffer<f64>>,
+    energy: f64,
+    density: Buffer<f64>,
+    tau: Option<Buffer<f64>>,
+}
+
 /// The Fock map of the propagation: every `(spin, k)` channel's `H_o(k; A(t))`.
 struct CrystalMap<'a> {
     crystal: &'a Crystal,
@@ -640,14 +639,15 @@ struct CrystalMap<'a> {
     momenta: &'a [[Matrix; 3]],
     /// The ground-state `H_o` of each channel, for the independent kernel.
     frozen: Option<Vec<Matrix>>,
-    /// The ground state's exchange-correlation potential (`[spin][point]`), energy and spin
-    /// densities, for the Hartree kernel: `E_xc` is then linear in the density about them.
-    frozen_xc: Option<(Buffer<f64>, f64, Buffer<f64>)>,
+    /// The ground state's exchange-correlation potential (`[spin][point]`), kinetic potential,
+    /// energy, density, and kinetic density, for the Hartree kernel: `E_xc` is then linear in
+    /// `rho` and `tau~` about them.
+    frozen_xc: Option<FrozenXc>,
     /// Whether `A` enters the Hamiltonian (F1); F2 propagates field-free in the moved basis.
     field_on: bool,
     /// A meta-GGA: the kinetic density is the gauge-invariant `tau~` of the propagated state.
     meta: bool,
-    fft: Fft3,
+    fft: super::super::solver::GridFft,
     workspaces: Vec<Option<mandacaru_math::projection::ComplexProjectorWorkspace>>,
     /// What completes the shell occupations of DFT+U on a mesh reduced to the stars of the
     /// field's little group (`None`: a whole mesh, or no +U).
@@ -688,7 +688,7 @@ impl<'a> CrystalMap<'a> {
             frozen_xc: None,
             field_on: request.formulation == Formulation::Fixed,
             meta,
-            fft: Fft3::new(ctx, crystal.grid.index.shape())?,
+            fft: super::super::solver::GridFft::for_crystal(crystal)?,
             workspaces: (0..lanes)
                 .map(|_| mandacaru_math::projection::ComplexProjectorWorkspace::new(ctx, m, n).ok())
                 .collect(),
@@ -731,13 +731,17 @@ impl<'a> CrystalMap<'a> {
         // The Hartree kernel masks the exchange-correlation term: the ground state's potentials
         // in place of this density's (the moment potentials are electrostatic only).
         let mut potential = match &self.frozen_xc {
-            Some((v0, _, _)) => local_potential_with(
+            Some(frozen) => local_potential_with(
                 c,
                 &mut self.fft,
                 rho.as_slice(),
                 q.as_slice(),
-                c.context.copy_slice(v0.as_slice())?,
-                None,
+                c.context.copy_slice(frozen.local.as_slice())?,
+                frozen
+                    .kinetic
+                    .as_ref()
+                    .map(|t| c.context.copy_slice(t.as_slice()))
+                    .transpose()?,
             )?,
             None => local_potential(
                 c,
@@ -846,18 +850,31 @@ impl<'a> CrystalMap<'a> {
             q.as_slice(),
             meta.as_ref().map(|m| m.tau.as_slice()),
         )?;
-        if let Some((v0, e0, rho0)) = &self.frozen_xc {
+        if let Some(frozen) = &self.frozen_xc {
             let dv = c.grid.index.dv();
             // The frozen kernel: the exchange-correlation term at its ground-state expansion.
-            let frozen = e0
-                + dv * v0
+            let mut frozen_energy = frozen.energy
+                + dv * frozen
+                    .local
                     .as_slice()
                     .iter()
                     .zip(rho.as_slice())
-                    .zip(rho0.as_slice())
+                    .zip(frozen.density.as_slice())
                     .map(|((v, r), r0)| v * (r - r0))
                     .sum::<f64>();
-            terms.set(EnergySlot::Xc, frozen);
+            if let (Some(v_tau), Some(tau0), Some(meta_fields)) =
+                (&frozen.kinetic, &frozen.tau, meta.as_ref())
+            {
+                frozen_energy += dv
+                    * v_tau
+                        .as_slice()
+                        .iter()
+                        .zip(meta_fields.tau.as_slice())
+                        .zip(tau0.as_slice())
+                        .map(|((v, t), t0)| v * (t - t0))
+                        .sum::<f64>();
+            }
+            terms.set(EnergySlot::Xc, frozen_energy);
         }
         terms.add(EnergySlot::Hubbard, hubbard.map_or(0., |(_, e)| e));
         Ok((focks, terms.total()))
@@ -987,21 +1004,6 @@ pub fn prepare(sampler: &Sampler<'_>, request: &Request) -> Result<Prepared> {
         Some(size) => size,
         None => scf_mesh(sampler.setup)?,
     };
-    let meta = mandacaru_models::functional(&sampler.crystal.functional)?.requires_tau;
-    if meta && request.formulation == Formulation::Moved {
-        return Err(Error::Unsupported(
-            "formulation='moved' with a meta-GGA is not offered: its static current is taken from \
-             the bands, which the current term of tau~ moves (the ramp measures it; F1 only)"
-                .into(),
-        ));
-    }
-    if request.kernel == Kernel::Hartree && meta {
-        return Err(Error::Unsupported(
-            "kernel='hartree' with a meta-GGA is not offered (its kinetic potential is not frozen \
-             with the exchange-correlation potential); use kernel='adiabatic' or 'independent'"
-                .into(),
-        ));
-    }
     if request.formulation == Formulation::Moved && request.field != Field::Kick {
         return Err(invalid(
             "formulation='moved' takes a kick (a constant A); a time-dependent A needs \
@@ -1075,8 +1077,9 @@ fn prepare_moved(
     let mut momenta = Vec::with_capacity(c.spins * nk);
     for s in 0..c.spins {
         let hub = hubbard_operator(sampler.crystal, state, s).map(|(op, _)| op);
+        let kin = kinetic_potential(sampler.crystal, state, s)?;
         for point in &c.points {
-            let basis = basis_momenta_with_hubbard(
+            let basis = basis_momenta_with(
                 ctx,
                 &setup,
                 &grid_mesh,
@@ -1084,6 +1087,7 @@ fn prepare_moved(
                 &one_center,
                 c.spinor,
                 hub,
+                kin,
             )?;
             momentum_residual = momentum_residual.max(basis.residual);
             let lowdin = lowdin_block(point, c.m, c.spinor);

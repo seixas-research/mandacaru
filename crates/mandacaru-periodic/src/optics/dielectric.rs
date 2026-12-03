@@ -88,7 +88,7 @@ use super::{
     },
     zone::{declining, Completion, Zone, CUT_WINDOW},
 };
-use mandacaru_math::{gemm::complex_product, product, storage::Precision, Error, Result, C64};
+use mandacaru_math::{gemm::complex_product, product, Error, Result, C64};
 use nalgebra::{DMatrix, DMatrixView};
 use std::f64::consts::PI;
 
@@ -106,6 +106,9 @@ pub enum Kernel {
     Independent,
     /// The Coulomb kernel with local fields (RPA).
     Hartree,
+    /// The Coulomb kernel with local fields and the adiabatic exchange-correlation kernel
+    /// (`v + f_xc`, ALDA / PBE).
+    Adiabatic,
     /// The Bethe-Salpeter equation (Tamm-Dancoff, singlets): local fields and the statically
     /// screened electron-hole attraction ([`super::bse`]).
     Bse,
@@ -119,17 +122,13 @@ impl Kernel {
         match name {
             "independent" => Ok(Self::Independent),
             "hartree" => Ok(Self::Hartree),
-            "adiabatic" => Err(Error::Unsupported(
-                "kernel='adiabatic' (the exchange-correlation kernel in the crystal's Dyson \
-                 equation) is not built; get_real_time propagates with it"
-                    .into(),
-            )),
+            "adiabatic" => Ok(Self::Adiabatic),
             "bse" => Ok(Self::Bse),
             "long-range" => Ok(Self::LongRange),
             other => Err(invalid(format!(
                 "unknown kernel {other:?}; expected 'independent', 'hartree' (the RPA with \
-                 local fields), 'bse' (the Bethe-Salpeter equation) or 'long-range' (the \
-                 long-range kernel)"
+                 local fields), 'adiabatic' (ALDA / PBE), 'bse' (the Bethe-Salpeter equation) or \
+                 'long-range' (the long-range kernel)"
             ))),
         }
     }
@@ -137,6 +136,7 @@ impl Kernel {
         match self {
             Self::Independent => "independent",
             Self::Hartree => "hartree",
+            Self::Adiabatic => "adiabatic",
             Self::Bse => "bse",
             Self::LongRange => "long-range",
         }
@@ -300,6 +300,9 @@ pub struct Pairs {
     pub vectors: Vec<[f64; 3]>,
     /// `sqrt(4 pi) / |G|` of each local-field vector.
     coulomb: Vec<f64>,
+    /// Reciprocal-space adiabatic XC kernel `f_xc(G, G')` on the local-field vectors, when
+    /// `kernel == Kernel::Adiabatic`.
+    fxc: Option<DMatrix<C64>>,
     /// Adiabatic DFT+U finite-rank kernel `dV / dn`, when the crystal carries active DFT+U.
     hubbard: Option<OpticalKernel>,
     /// Band degeneracy `g` (`2` restricted, `1` spin-polarized/spinor).
@@ -326,11 +329,6 @@ fn check_crystal(sampler: &Sampler<'_>) -> Result<()> {
             "the dielectric function of a hybrid crystal is not offered: the velocity of the \
              nonlocal exchange potential is not in the momentum matrix"
                 .into(),
-        ));
-    }
-    if crystal.precision != Precision::Float64 {
-        return Err(invalid(
-            "the dielectric function runs in float64 only (precision='float32' is refused)",
         ));
     }
     Ok(())
@@ -436,6 +434,23 @@ fn tensor_of(
     if request.kernel == Kernel::Bse {
         return super::bse::dielectric(sampler, mesh, request);
     }
+    if request.kernel == Kernel::Adiabatic {
+        if mandacaru_models::functional(&sampler.crystal.functional)?.requires_tau {
+            return Err(Error::Unsupported(
+                "kernel='adiabatic' in the frequency-domain dielectric function is not built for \
+                 meta-GGAs (whose kernel depends on the kinetic-energy density); use \
+                 get_real_time with kernel='adiabatic'"
+                    .into(),
+            ));
+        }
+        if sampler.crystal.spins != 1 {
+            return Err(Error::Unsupported(
+                "kernel='adiabatic' in the frequency-domain dielectric function is not built for \
+                 spin-polarized (spins=2) crystals; use get_real_time with kernel='adiabatic'"
+                    .into(),
+            ));
+        }
+    }
     if request.kernel != Kernel::LongRange && request.alpha.is_some() {
         return Err(invalid(
             "alpha is the long-range kernel's: pass kernel='long-range'",
@@ -492,6 +507,7 @@ fn tensor_of(
         macroscopic(
             &pairs.polarizability(z)?,
             &pairs.coulomb,
+            pairs.fxc.as_ref(),
             alpha.unwrap_or(0.),
             pairs.hubbard.as_ref(),
             pairs.volume / pairs.degeneracy,
@@ -1086,6 +1102,11 @@ fn columns_with(
         return Err(invalid("the mesh made the wrong number of transitions"));
     }
     let vectors = engine.map(|e| e.vectors).unwrap_or_default();
+    let fxc = if request.kernel == Kernel::Adiabatic && !body.is_empty() {
+        Some(adiabatic_kernel(crystal, sampler.state, &body, &vectors)?)
+    } else {
+        None
+    };
     let coulomb = vectors
         .iter()
         .map(|v| (4. * PI / v.iter().map(|x| x * x).sum::<f64>()).sqrt())
@@ -1102,6 +1123,7 @@ fn columns_with(
         completion,
         vectors,
         coulomb,
+        fxc,
         hubbard: hubbard_kernel,
         degeneracy,
         scale: degeneracy * weight / volume,
@@ -1157,6 +1179,7 @@ impl Pairs {
         macroscopic(
             &self.polarizability(z)?,
             &self.coulomb,
+            self.fxc.as_ref(),
             0.,
             self.hubbard.as_ref(),
             self.volume / self.degeneracy,
@@ -1205,6 +1228,7 @@ fn polarizability(columns: &Pairs, z: C64, scale: f64) -> Result<DMatrix<C64>> {
 fn macroscopic(
     chi: &DMatrix<C64>,
     coulomb: &[f64],
+    fxc: Option<&DMatrix<C64>>,
     alpha: f64,
     hubbard: Option<&OpticalKernel>,
     hubbard_volume: f64,
@@ -1214,7 +1238,7 @@ fn macroscopic(
     let shrink = (1. - alpha / (4. * PI)).sqrt();
     let coulomb: Vec<f64> = coulomb.iter().map(|c| c * shrink).collect();
     let mut bar = chi.view((0, 0), (3, 3)).into_owned();
-    if mu == 0 && nb > 0 {
+    if mu == 0 && fxc.is_none() && nb > 0 {
         // (1 - v^1/2 chi_body v^1/2) X = v^1/2 chi_{G, b}; chibar = chi_00 + chi_{a, G} v^1/2 X.
         let system = DMatrix::from_fn(nb, nb, |g, h| {
             C64::new(f64::from(g == h), 0.) - coulomb[g] * chi[(3 + g, 3 + h)] * coulomb[h]
@@ -1231,7 +1255,7 @@ fn macroscopic(
                     .sum::<C64>();
             }
         }
-    } else if let Some(hk) = hubbard.filter(|_| mu > 0) {
+    } else if nb + mu > 0 {
         let rest = nb + mu;
         let chi_rest = chi.view((3, 3), (rest, rest));
         let chi_rb = chi.view((3, 0), (rest, 3));
@@ -1239,15 +1263,21 @@ fn macroscopic(
         for g in 0..nb {
             kernel[(g, g)] = C64::new(coulomb[g] * coulomb[g], 0.);
         }
-        kernel
-            .view_mut((nb, nb), (mu, mu))
-            .copy_from(&(&hk.singlet * C64::new(hubbard_volume, 0.)));
+        if let Some(fxc) = fxc {
+            let mut body = kernel.view_mut((0, 0), (nb, nb));
+            body += fxc;
+        }
+        if let Some(hk) = hubbard.filter(|_| mu > 0) {
+            kernel
+                .view_mut((nb, nb), (mu, mu))
+                .copy_from(&(&hk.singlet * C64::new(hubbard_volume, 0.)));
+        }
         let system = DMatrix::<C64>::identity(rest, rest) - &kernel * chi_rest;
         let wings = &kernel * chi_rb;
         let solved = system
             .lu()
             .solve(&wings)
-            .ok_or_else(|| invalid("the local-field and Hubbard dielectric matrix is singular"))?;
+            .ok_or_else(|| invalid("the local-field dielectric matrix is singular"))?;
         let head_corr = chi.view((0, 3), (3, rest)) * solved;
         bar += head_corr;
     }
@@ -1271,4 +1301,180 @@ fn macroscopic(
         return Err(invalid("the dielectric tensor is not finite"));
     }
     Ok(out)
+}
+
+/// Reciprocal-space adiabatic exchange-correlation kernel `f_xc(G, G')` on the local-field
+/// vectors `body` (with Cartesian `vectors`), from the converged crystal density via
+/// `mandacaru_models::xc::point_hessian` and FFT convolution.
+fn adiabatic_kernel(
+    crystal: &super::super::Crystal,
+    state: &super::super::PeriodicResult,
+    body: &[[i64; 3]],
+    vectors: &[[f64; 3]],
+) -> Result<DMatrix<C64>> {
+    use super::super::solver::{reciprocal, GridFft, Spectral};
+    use mandacaru_models::{grid_xc, xc};
+
+    let ctx = &crystal.context;
+    let definition = mandacaru_models::functional(&crystal.functional)?;
+    let gradient = definition.semilocal.gradient();
+    let relativistic = crystal.relativistic && definition.semilocal.relativistic_exchange();
+    let n = crystal.grid.index.points();
+    let shape = crystal.grid.index.shape();
+    let volume = n as f64 * crystal.grid.index.dv();
+    let rho = state.density.as_slice();
+    if rho.len() < n {
+        return Err(invalid(
+            "the converged density does not match the crystal grid",
+        ));
+    }
+
+    let mut densities = ctx.allocate::<f64>(2 * n)?;
+    let core = crystal.core.as_slice();
+    for k in 0..n {
+        let half = (0.5 * rho[k] + 0.5 * core[k]).max(0.);
+        densities.as_mut_slice()[k] = half;
+        densities.as_mut_slice()[n + k] = half;
+    }
+
+    let mut fft = GridFft::for_crystal(crystal)?;
+    let mut gradients = if gradient {
+        let mut g = ctx.allocate::<f64>(6 * n)?;
+        grid_xc::field_gradients(
+            &mut Spectral::new(crystal, fft.as_ref())?,
+            densities.as_slice(),
+            2,
+            n,
+            g.as_mut_slice(),
+        )?;
+        Some(g)
+    } else {
+        None
+    };
+
+    let mut f_rr = vec![0.; n];
+    let mut f_rg = gradient.then(|| [vec![0.; n], vec![0.; n], vec![0.; n]]);
+    let mut f_gg = gradient.then(|| {
+        [
+            [vec![0.; n], vec![0.; n], vec![0.; n]],
+            [vec![0.; n], vec![0.; n], vec![0.; n]],
+            [vec![0.; n], vec![0.; n], vec![0.; n]],
+        ]
+    });
+
+    let dens = densities.as_slice();
+    for k in 0..n {
+        let (up, dn) = (dens[k], dens[n + k]);
+        if up + dn <= grid_xc::WEIGHT_CUTOFF {
+            continue;
+        }
+        let s = match gradients.as_ref() {
+            Some(g) => grid_xc::contractions(g.as_slice(), n, k),
+            None => [0.; 3],
+        };
+        let (_, first, second) = xc::point_hessian(
+            definition.semilocal,
+            [up, dn, s[0], s[1], s[2]],
+            relativistic,
+        )?;
+        f_rr[k] = 0.25 * (second[0][0] + 2. * second[0][1] + second[1][1]);
+        if let (Some(g), Some(frg), Some(fgg)) = (gradients.as_mut(), f_rg.as_mut(), f_gg.as_mut())
+        {
+            let gs = g.as_slice();
+            let grad_rho = [2. * gs[k], 2. * gs[n + k], 2. * gs[2 * n + k]];
+            let f_rs = 0.25
+                * (second[0][2]
+                    + second[0][3]
+                    + second[0][4]
+                    + second[1][2]
+                    + second[1][3]
+                    + second[1][4]);
+            for c in 0..3 {
+                frg[c][k] = f_rs * grad_rho[c];
+            }
+            let diag = 0.5 * (first[2] + first[3] + first[4]);
+            let cross = 0.25
+                * (second[2][2]
+                    + second[2][3]
+                    + second[2][4]
+                    + second[3][2]
+                    + second[3][3]
+                    + second[3][4]
+                    + second[4][2]
+                    + second[4][3]
+                    + second[4][4]);
+            for a in 0..3 {
+                for b in a..3 {
+                    fgg[a][b][k] =
+                        if a == b { diag } else { 0. } + cross * grad_rho[a] * grad_rho[b];
+                }
+            }
+        }
+    }
+
+    let inv_vol = 1. / volume;
+    let to_rec = |field: &[f64], fft: &mut GridFft| -> Result<Vec<C64>> {
+        let buf = reciprocal(crystal, fft, field)?;
+        Ok(buf.as_slice().iter().map(|v| *v * inv_vol).collect())
+    };
+
+    let f_rr_g = to_rec(&f_rr, &mut fft)?;
+    let f_rg_g = match f_rg.as_ref() {
+        Some(frg) => Some([
+            to_rec(&frg[0], &mut fft)?,
+            to_rec(&frg[1], &mut fft)?,
+            to_rec(&frg[2], &mut fft)?,
+        ]),
+        None => None,
+    };
+    let f_gg_g = match f_gg.as_ref() {
+        Some(fgg) => {
+            let mut out = Vec::with_capacity(6);
+            for a in 0..3 {
+                for b in a..3 {
+                    out.push(to_rec(&fgg[a][b], &mut fft)?);
+                }
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let sym_idx = |a: usize, b: usize| -> usize {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        match (lo, hi) {
+            (0, 0) => 0,
+            (0, 1) => 1,
+            (0, 2) => 2,
+            (1, 1) => 3,
+            (1, 2) => 4,
+            _ => 5,
+        }
+    };
+
+    let nb = body.len();
+    let mut fxc = DMatrix::<C64>::zeros(nb, nb);
+    for g in 0..nb {
+        for h in 0..nb {
+            let i0 = (body[g][0] - body[h][0]).rem_euclid(shape[0] as i64) as usize;
+            let i1 = (body[g][1] - body[h][1]).rem_euclid(shape[1] as i64) as usize;
+            let i2 = (body[g][2] - body[h][2]).rem_euclid(shape[2] as i64) as usize;
+            let idx = (i0 * shape[1] + i1) * shape[2] + i2;
+            let mut val = f_rr_g[idx];
+            if let (Some(frg), Some(fgg)) = (f_rg_g.as_ref(), f_gg_g.as_ref()) {
+                let gv = vectors[g];
+                let hv = vectors[h];
+                for a in 0..3 {
+                    val += C64::new(0., hv[a] - gv[a]) * frg[a][idx];
+                }
+                for a in 0..3 {
+                    for b in 0..3 {
+                        val += C64::new(gv[a] * hv[b], 0.) * fgg[sym_idx(a, b)][idx];
+                    }
+                }
+            }
+            fxc[(g, h)] = val;
+        }
+    }
+    Ok(fxc)
 }

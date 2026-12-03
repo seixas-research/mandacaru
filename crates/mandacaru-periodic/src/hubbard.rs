@@ -308,13 +308,10 @@ impl Spec {
         projectors: usize,
         spins: usize,
         spinor: bool,
-        precision: Precision,
+        _precision: Precision,
     ) -> Result<Option<Self>> {
         if value.is_null() {
             return Ok(None);
-        }
-        if precision != Precision::Float64 {
-            return Err(invalid("DFT+U needs float64 precision"));
         }
         let form = Form::parse(
             value["form"]

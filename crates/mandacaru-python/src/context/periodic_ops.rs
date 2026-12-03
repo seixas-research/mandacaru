@@ -510,6 +510,7 @@ pub(crate) fn setup_from_request(
         ));
     }
     let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
-    mandacaru_periodic::setup::create_setup_directed(ctx, input, directions, datasets)
+    let ghosts = mandacaru_periodic::setup::parse_ghosts_json(v).map_err(error)?;
+    mandacaru_periodic::setup::create_setup_with_ghosts(ctx, input, directions, ghosts, datasets)
         .map_err(error)
 }

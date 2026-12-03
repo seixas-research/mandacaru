@@ -120,9 +120,49 @@ fn an_open_shell_reference_is_ranked_by_open_shell_mp2() {
         assert!(virtual_occupations.windows(2).all(|w| w[0] >= w[1]));
         assert!(rotation.correlation_energy < 0.);
         assert_eq!(model.particles, [2, 1]);
-        assert!(state
+        let dlpno = state
             .active_model(&integrals, r#"{"method": "dlpno-mp2", "orbitals": 4}"#)
-            .is_err());
+            .unwrap();
+        let dlpno_rot = dlpno
+            .orbital_rotation
+            .as_ref()
+            .expect("an open-shell DLPNO-MP2 ranking rotates");
+        assert!(dlpno_rot.correlation_energy < 0.);
+        assert_eq!(dlpno.particles, [2, 1]);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn kohn_sham_mp2_and_dlpno_mp2_select_valid_natural_orbitals() {
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    {
+        let integrals = chain(&ctx, 2);
+        let options = ScfOptions::default();
+        for xc in ["lda", "pbe"] {
+            let ks = integrals.kohn_sham(xc, [1, 1], false, &options).unwrap();
+            let mp2 = ks
+                .active_model(&integrals, r#"{"method":"mp2","orbitals":3}"#)
+                .unwrap();
+            let rot = mp2.orbital_rotation.as_ref().unwrap();
+            assert!(
+                rot.occupations
+                    .iter()
+                    .all(|&n| (-1e-12..=2. + 1e-12).contains(&n)),
+                "occupations out of [0, 2] for {xc}: {:?}",
+                rot.occupations
+            );
+            let dlpno = ks
+                .active_model(&integrals, r#"{"method":"dlpno-mp2","orbitals":3}"#)
+                .unwrap();
+            assert_eq!(dlpno.orbital_indices.len(), 3);
+        }
+        // On HF orbitals, KS path (when functional is None) matches HF+MP2 identically.
+        let rhf = integrals.mean_field("rhf", [1, 1], &options).unwrap();
+        let hf_mp2 = rhf
+            .active_model(&integrals, r#"{"method":"mp2","orbitals":3}"#)
+            .unwrap();
+        assert!(hf_mp2.orbital_rotation.as_ref().unwrap().correlation_energy < 0.);
     }
     assert_eq!(ctx.memory_used(), 0);
 }

@@ -487,6 +487,8 @@ impl PySession {
                 dict.get_item("width")?
                     .unwrap_or_else(|| PyFloat::new(py, 0.1).into_any()),
             )
+        } else if smearing.is_instance_of::<PyString>() {
+            (smearing.clone(), PyFloat::new(py, 0.1).into_any())
         } else if smearing.is_instance(&real)? {
             (
                 PyString::new(py, "fermi-dirac").into_any(),
@@ -824,6 +826,193 @@ impl PySession {
         vdw: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Option<String>, Option<&'static str>)> {
         crate::models::parse_method(xc, vdw)
+    }
+
+    /// Validates MBD@rsSCS options and returns a normalized dictionary.
+    #[staticmethod]
+    #[pyo3(signature = (*, xc=None, vdw=None, mbd_beta=None, mbd_gradients=None, mbd_expansion=None, mbd_eigenvalue_remapping=None, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=None, mbd_volume_ratios=None, mbd_params=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mbd_options<'py>(
+        py: Python<'py>,
+        xc: Option<&str>,
+        vdw: Option<&str>,
+        mbd_beta: Option<&Bound<'_, PyAny>>,
+        mbd_gradients: Option<&Bound<'_, PyAny>>,
+        mbd_expansion: Option<&Bound<'_, PyAny>>,
+        mbd_eigenvalue_remapping: Option<&Bound<'_, PyAny>>,
+        mbd_kpts: Option<&Bound<'_, PyAny>>,
+        mbd_r_sr_cut: Option<&Bound<'_, PyAny>>,
+        mbd_n_freq: Option<&Bound<'_, PyAny>>,
+        mbd_volume_ratios: Option<&Bound<'_, PyAny>>,
+        mbd_params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let extract_float = |v: Option<&Bound<'_, PyAny>>, name: &str| -> PyResult<Option<f64>> {
+            let Some(val) = v else { return Ok(None) };
+            if val.is_none() {
+                return Ok(None);
+            }
+            if val.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} must be a float or None"
+                )));
+            }
+            val.extract::<f64>()
+                .map(Some)
+                .map_err(|_| PyTypeError::new_err(format!("{name} must be a float or None")))
+        };
+        let extract_bool =
+            |v: Option<&Bound<'_, PyAny>>, default: bool, name: &str| -> PyResult<bool> {
+                let Some(val) = v else { return Ok(default) };
+                if val.is_instance_of::<PyBool>() {
+                    val.extract::<bool>()
+                } else {
+                    Err(PyTypeError::new_err(format!(
+                        "{name} must be True or False"
+                    )))
+                }
+            };
+        let extract_int = |v: Option<&Bound<'_, PyAny>>, name: &str| -> PyResult<Option<i64>> {
+            let Some(val) = v else { return Ok(None) };
+            if val.is_none() {
+                return Ok(None);
+            }
+            if val.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} must be an int or None"
+                )));
+            }
+            if let Ok(i) = val.extract::<i64>() {
+                return Ok(Some(i));
+            }
+            if let Ok(i) = val
+                .call_method0("__index__")
+                .and_then(|x| x.extract::<i64>())
+            {
+                return Ok(Some(i));
+            }
+            Err(PyTypeError::new_err(format!(
+                "{name} must be an int or None"
+            )))
+        };
+
+        let beta = extract_float(mbd_beta, "mbd_beta")?;
+        let gradients = extract_bool(mbd_gradients, true, "mbd_gradients")?;
+        let expansion = extract_int(mbd_expansion, "mbd_expansion")?;
+        let eigenvalue_remapping =
+            extract_bool(mbd_eigenvalue_remapping, true, "mbd_eigenvalue_remapping")?;
+        let r_sr_cut = extract_float(mbd_r_sr_cut, "mbd_r_sr_cut")?;
+        let n_freq = extract_int(mbd_n_freq, "mbd_n_freq")?.unwrap_or(15);
+
+        let kpts = match mbd_kpts {
+            Some(val) if !val.is_none() => {
+                if val.is_instance_of::<PyString>() || val.is_instance_of::<PyBool>() {
+                    return Err(PyTypeError::new_err(
+                        "mbd_kpts must be a 3-tuple of positive integers or None",
+                    ));
+                }
+                let items: Vec<Bound<'_, PyAny>> = val
+                    .try_iter()
+                    .map_err(|_| {
+                        PyTypeError::new_err(
+                            "mbd_kpts must be a 3-tuple of positive integers or None",
+                        )
+                    })?
+                    .collect::<PyResult<_>>()?;
+                if items.len() != 3 {
+                    return Err(PyValueError::new_err(
+                        "mbd_kpts must have exactly 3 entries (kx, ky, kz)",
+                    ));
+                }
+                let mut arr = [0usize; 3];
+                for (i, item) in items.iter().enumerate() {
+                    if item.is_instance_of::<PyBool>() {
+                        return Err(PyTypeError::new_err(
+                            "mbd_kpts entries must be positive integers",
+                        ));
+                    }
+                    let k = item.extract::<isize>().map_err(|_| {
+                        PyTypeError::new_err("mbd_kpts entries must be positive integers")
+                    })?;
+                    if k < 1 {
+                        return Err(PyValueError::new_err(
+                            "mbd_kpts entries must be positive integers",
+                        ));
+                    }
+                    arr[i] = k as usize;
+                }
+                Some(arr)
+            }
+            _ => None,
+        };
+
+        let volume_ratios = match mbd_volume_ratios {
+            Some(val) if !val.is_none() => {
+                if val.is_instance_of::<PyString>() {
+                    return Err(PyTypeError::new_err(
+                        "mbd_volume_ratios must be a sequence of floats or None",
+                    ));
+                }
+                let items: Vec<Bound<'_, PyAny>> = val
+                    .try_iter()
+                    .map_err(|_| {
+                        PyTypeError::new_err(
+                            "mbd_volume_ratios must be a sequence of floats or None",
+                        )
+                    })?
+                    .collect::<PyResult<_>>()?;
+                let mut ratios = Vec::with_capacity(items.len());
+                for item in &items {
+                    if item.is_instance_of::<PyBool>() {
+                        return Err(PyTypeError::new_err(
+                            "mbd_volume_ratios entries must be floats",
+                        ));
+                    }
+                    ratios.push(item.extract::<f64>().map_err(|_| {
+                        PyTypeError::new_err("mbd_volume_ratios entries must be floats")
+                    })?);
+                }
+                Some(ratios)
+            }
+            _ => None,
+        };
+
+        if let Some(params) = mbd_params {
+            if !params.is_none() && !params.is_instance_of::<PyDict>() {
+                return Err(PyTypeError::new_err("mbd_params must be a dict or None"));
+            }
+        }
+
+        let validated = request::validate_mbd_options(request::MbdOptionsRequest {
+            xc,
+            vdw,
+            mbd_beta: beta,
+            mbd_gradients: gradients,
+            mbd_expansion: expansion,
+            mbd_eigenvalue_remapping: eigenvalue_remapping,
+            mbd_kpts: kpts,
+            mbd_r_sr_cut: r_sr_cut,
+            mbd_n_freq: n_freq,
+            mbd_volume_ratios: volume_ratios.as_deref(),
+        })
+        .map_err(raise)?;
+
+        let out = PyDict::new(py);
+        out.set_item("beta", validated.beta)?;
+        out.set_item("gradients", validated.gradients)?;
+        out.set_item("expansion", validated.expansion)?;
+        out.set_item("eigenvalue_remapping", validated.eigenvalue_remapping)?;
+        out.set_item("kpts", validated.kpts.map(|k| (k[0], k[1], k[2])))?;
+        out.set_item("r_sr_cut", validated.r_sr_cut)?;
+        out.set_item("n_freq", validated.n_freq)?;
+        out.set_item("volume_ratios", validated.volume_ratios)?;
+        out.set_item(
+            "params",
+            match mbd_params {
+                Some(p) if !p.is_none() => p.clone().into_any(),
+                _ => py.None().into_bound(py),
+            },
+        )?;
+        Ok(out)
     }
 
     /// Parses `excited_state=` into SCF keyword arguments.

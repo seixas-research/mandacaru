@@ -25,9 +25,9 @@ mod open_shell;
 mod spinor;
 
 pub use forms::{two_body_forms, Form};
-pub use spinor::relaxed_spinor_densities;
+pub use spinor::{relaxed_spinor_densities, relaxed_spinor_densities_with_bloch_truncation};
 
-use super::{frame::DEGENERACY_TOLERANCE, invalid, local_correlation::Selection as LocalSelection};
+use super::{frame::DEGENERACY_TOLERANCE, invalid};
 use mandacaru_math::Result;
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
@@ -133,59 +133,18 @@ pub(super) fn eigenframe_residual(rotated: &DMatrix<f64>, labels: &[f64]) -> f64
 /// is refused all the same.
 pub const CUT_GAP: f64 = 1e-5;
 
-/// What every refusal of a local selection names: the settings at which its force is available.
-const FORCE_GRADE: &str = "a dlpno-mp2 force needs the force-grade settings pno_cutoff 0, \
-     full_domains true and amplitude_tolerance at most 1e-12 (the energy of the same selection \
-     does not)";
-
-/// Refuse a local (dlpno-mp2) selection by its settings alone, before any amplitude exists: a
-/// frozen-core MP2 (a frozen orbital is left out of the local correlation, the canonical MP2 the
-/// natural-orbital response is derived for correlates every occupied one) and partial domains
-/// when they are the only setting short of force grade (a PNO cutoff or an amplitude stop that is
-/// also loose falls through to [`require_force_grade_truncation`], whose message has the numbers).
-pub(super) fn require_force_grade_domains(selection: &LocalSelection) -> Result<()> {
-    if selection.frozen_core > 0 {
+/// Refuse a local selection whose PNO truncation cuts between a kept and a dropped PNO
+/// eigenvalue that are nearly degenerate (relative gap below `1e-8`).
+pub(super) fn require_resolved_pno(pno_gap: f64) -> Result<()> {
+    const PNO_CROSSING_GAP: f64 = 1e-8;
+    if pno_gap < PNO_CROSSING_GAP {
         return Err(mandacaru_math::Error::Unsupported(format!(
-            "the analytic variational force is refused: this dlpno-mp2 selection is a frozen-core \
-             MP2 ('frozen' leaves {} of its orbitals out of the correlation), which differs from the \
-             all-electron canonical MP2 whose natural-orbital response the force uses, and no \
-             setting of the local correlation closes that; drop 'frozen' (a threshold or an \
-             occupied count still shortens the active space), or take method 'mp2'",
-            selection.frozen_core
-        )));
-    }
-    if !selection.options.full_domains && selection.force_shortfalls().len() == 1 {
-        return Err(mandacaru_math::Error::Unsupported(format!(
-            "the analytic variational force is refused: this dlpno-mp2 selection uses partial \
-             domains (full_domains is false), so its natural orbitals are not those of canonical \
-             MP2; {FORCE_GRADE}"
+            "the analytic variational force is refused: a kept PNO eigenvalue and a dropped one \
+             coincide to a relative gap of {pno_gap:.2e} (below {PNO_CROSSING_GAP:.0e}), so the \
+             truncated PNO subspace is not a smooth function of the geometry"
         )));
     }
     Ok(())
-}
-
-/// Refuse a local selection with a loose PNO truncation or amplitude stop (and, if the domains
-/// are partial too, those as well), naming how far its natural orbitals are from the canonical ones the force is derived for:
-/// `delta` (the selector's correlation energy minus the canonical MP2 one, Ha) and `cut` (the
-/// Frobenius norm of the canonical MP2 densities' elements between an active and a deleted
-/// natural orbital).
-pub(super) fn require_force_grade_truncation(
-    selection: &LocalSelection,
-    delta: f64,
-    cut: f64,
-) -> Result<()> {
-    let shortfalls = selection.force_shortfalls();
-    if shortfalls.is_empty() {
-        return Ok(());
-    }
-    Err(mandacaru_math::Error::Unsupported(format!(
-        "the analytic variational force is refused: this dlpno-mp2 selection is loose ({}): \
-         its correlation energy differs from canonical MP2 by Delta E_corr = {delta:.3e} Ha and \
-         the canonical MP2 densities have an active-deleted off-diagonal of norm {cut:.3e} in \
-         its natural orbitals, so the canonical response is not its force (an error of order \
-         sqrt(Delta E_corr)); {FORCE_GRADE}",
-        shortfalls.join(", ")
-    )))
 }
 
 /// Refuse a selection whose cut falls inside a near-degenerate block: two natural orbitals of one
@@ -239,6 +198,163 @@ pub(super) fn sym(x: &DMatrix<f64>) -> DMatrix<f64> {
     (x + x.transpose()) * 0.5
 }
 
+pub(super) struct BoysResponse {
+    pub g_mo: DMatrix<f64>,
+    pub pulay: DMatrix<f64>,
+    pub ao_gradient: Vec<f64>,
+}
+
+/// Adjoint of Boys localization (`dU_boys / dR` via the `P x P` Boys Hessian, `P = n(n-1)/2`):
+/// given `g_kappa[(i, j)] = dL / d(kappa_{ij})` for `i < j`, returns the MO orbital-response
+/// contribution `g_mo`, the Lowdin `S^{-1/2}` overlap Pulay matrix `pulay` (added to
+/// `densities.weighted`), and the explicit AO dipole-matrix derivative `ao_gradient`.
+pub(super) fn boys_response(
+    integrals: &super::MolecularIntegrals,
+    c_frame: &DMatrix<f64>,
+    centers: &[DMatrix<f64>],
+    rotation: &DMatrix<f64>,
+    position: &[DMatrix<f64>; 3],
+    correlated: &[usize],
+    g_kappa: &DMatrix<f64>,
+) -> Result<BoysResponse> {
+    let m = position[0].nrows();
+    let atoms = integrals.geometry.numbers().len();
+    let n = correlated.len();
+    if n <= 1 {
+        return Ok(BoysResponse {
+            g_mo: DMatrix::zeros(m, m),
+            pulay: DMatrix::zeros(m, m),
+            ao_gradient: vec![0.; 3 * atoms],
+        });
+    }
+    let np = n * (n - 1) / 2;
+    let mut pairs = Vec::with_capacity(np);
+    let mut rhs = nalgebra::DVector::<f64>::zeros(np);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            rhs[pairs.len()] = g_kappa[(i, j)];
+            pairs.push((i, j));
+        }
+    }
+    if rhs.amax() == 0. {
+        return Ok(BoysResponse {
+            g_mo: DMatrix::zeros(m, m),
+            pulay: DMatrix::zeros(m, m),
+            ao_gradient: vec![0.; 3 * atoms],
+        });
+    }
+    let mut hess = DMatrix::<f64>::zeros(np, np);
+    for (col, &(k, l)) in pairs.iter().enumerate() {
+        let mut ek = DMatrix::<f64>::zeros(n, n);
+        ek[(k, l)] = 1.;
+        ek[(l, k)] = -1.;
+        let dl: Vec<DMatrix<f64>> = centers.iter().map(|la| la * &ek - &ek * la).collect();
+        for (row, &(i, j)) in pairs.iter().enumerate() {
+            let mut val = 0.;
+            for (la, dla) in centers.iter().zip(&dl) {
+                val -= 4.
+                    * (dla[(i, j)] * (la[(j, j)] - la[(i, i)])
+                        + la[(i, j)] * (dla[(j, j)] - dla[(i, i)]));
+            }
+            hess[(row, col)] = val;
+        }
+    }
+    let z = hess
+        .lu()
+        .solve(&rhs)
+        .ok_or_else(|| invalid("Boys localization Hessian is singular"))?;
+    let mut g_mo = DMatrix::<f64>::zeros(m, m);
+    let mut b_ortho: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let mut b_raw: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let a_corr = &integrals.lowdin * DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
+    let c_corr = DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
+    let mut r_ortho: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    for axis in 0..3 {
+        r_ortho[axis] = c_frame * &position[axis] * c_frame.transpose();
+        let la = &centers[axis];
+        let mut m_a = DMatrix::<f64>::zeros(n, n);
+        for (p, &(i, j)) in pairs.iter().enumerate() {
+            let zp = z[p];
+            let off = 2. * zp * (la[(j, j)] - la[(i, i)]);
+            m_a[(i, j)] += off;
+            m_a[(j, i)] += off;
+            let diag = 4. * zp * la[(i, j)];
+            m_a[(j, j)] += diag;
+            m_a[(i, i)] -= diag;
+        }
+        let b_a = rotation * m_a * rotation.transpose();
+        b_ortho[axis] = &c_corr * &b_a * c_corr.transpose();
+        b_raw[axis] = &a_corr * &b_a * a_corr.transpose();
+        for (ii, &ci) in correlated.iter().enumerate() {
+            for (jj, &cj) in correlated.iter().enumerate() {
+                let b = b_a[(ii, jj)];
+                if b != 0. {
+                    for p in 0..m {
+                        g_mo[(p, ci)] += 2. * position[axis][(p, cj)] * b;
+                    }
+                }
+            }
+        }
+    }
+    // Lowdin S^{-1/2} derivative: 2 sum_a tr((S^{1/2} R_{a,ortho} B_{a,ortho}) d(S^{-1/2})).
+    let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
+    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * 0.5)?;
+    let root: Vec<f64> = values.iter().map(|x| x.sqrt()).collect();
+    let mut w_mat = DMatrix::<f64>::zeros(m, m);
+    for axis in 0..3 {
+        w_mat += u.transpose() * (&r_ortho[axis] * &b_ortho[axis]) * &u;
+    }
+    let prime = DMatrix::from_fn(m, m, |i, j| {
+        -(root[i] * w_mat[(i, j)] + root[j] * w_mat[(j, i)])
+            / (root[i] * root[j] * (root[i] + root[j]))
+    });
+    let pulay = &u * prime * u.transpose();
+    // Explicit AO basis derivative: -2 sum_{mu in A, nu} sum_a B_{a,raw}[mu,nu] sum_g r_a (grad_dir chi_mu) chi_nu dv.
+    let mut ao_gradient = vec![0.; 3 * atoms];
+    let g_pts = integrals.grid.index.points();
+    let dv = integrals.grid.index.dv();
+    for start in (0..g_pts).step_by(4096) {
+        let size = (g_pts - start).min(4096);
+        let mut chi = DMatrix::<f64>::zeros(size, m);
+        for k in 0..size {
+            let pt = integrals.grid.point(start + k);
+            for mu in 0..m {
+                chi[(k, mu)] = integrals.basis.orbitals[mu].evaluate(pt);
+            }
+        }
+        let mut r_chi_b: [DMatrix<f64>; 3] = std::array::from_fn(|axis| {
+            let mut weighted = DMatrix::<f64>::zeros(size, m);
+            for k in 0..size {
+                let ra = integrals.grid.point(start + k)[axis];
+                for nu in 0..m {
+                    weighted[(k, nu)] = chi[(k, nu)] * ra * dv;
+                }
+            }
+            weighted * &b_raw[axis]
+        });
+        for k in 0..size {
+            let pt = integrals.grid.point(start + k);
+            for mu in 0..m {
+                let atom = integrals.basis.orbitals[mu].atom;
+                let grad = integrals.basis.orbitals[mu].gradient(pt);
+                let mut weight_r = 0.;
+                for axis in 0..3 {
+                    weight_r += r_chi_b[axis][(k, mu)];
+                }
+                for dir in 0..3 {
+                    ao_gradient[atom * 3 + dir] -= 2. * grad[dir] * weight_r;
+                }
+            }
+        }
+        let _ = &mut r_chi_b;
+    }
+    Ok(BoysResponse {
+        g_mo,
+        pulay,
+        ao_gradient,
+    })
+}
+
 /// The density matrices, frames and labels the analytic gradient consumes.
 pub struct VariationalDensities {
     /// The densities of the explicit derivative at fixed raw-AO coefficients.
@@ -261,6 +377,12 @@ pub struct VariationalDensities {
     /// for a state invariant under orbital rotations, whose force has no response); `None` for a
     /// collinear reference.
     pub orbital_response: Option<f64>,
+    /// Explicit AO-basis derivative of the Boys localization dipole matrices (`3 * atoms`), when
+    /// a DLPNO-MP2 active space has at least two correlated occupied orbitals of one spin.
+    pub boys_gradient: Option<Vec<f64>>,
+    /// Explicit nuclear gradient (`3 * atoms`) from a Kohn-Sham reference's orbital response
+    /// (`tr(L F_KS^{(x)}[D_0])`), added to the fixed-density gradient.
+    pub kohn_sham_gradient: Option<Vec<f64>>,
 }
 
 /// The truncated leaves of `model` whose derivative the relaxation adds to the dense one: its
@@ -294,15 +416,47 @@ pub fn relaxed_densities(
     active_one: &[f64],
     active_two: &[f64],
 ) -> Result<VariationalDensities> {
+    relaxed_densities_with_bloch_truncation(
+        integrals, reference, model, active_one, active_two, None,
+    )
+}
+
+/// [`relaxed_densities`] with an optional precomputed double-factorized truncation response over
+/// Bloch orbitals `(truncation, u_act)` where `u_act = C_ref^T c_act`.
+pub fn relaxed_densities_with_bloch_truncation(
+    integrals: &super::MolecularIntegrals,
+    reference: &super::MeanField,
+    model: &super::transform::Model,
+    active_one: &[f64],
+    active_two: &[f64],
+    bloch_truncation: Option<(super::cholesky_force::Truncation, DMatrix<f64>)>,
+) -> Result<VariationalDensities> {
+    if reference.functional.is_some()
+        && integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell
+    {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the analytic variational force on a Kohn-Sham PAW-LCAO supercell reference is not \
+             implemented yet"
+                .into(),
+        ));
+    }
     let truncated = truncated_leaves(model, active_two);
-    if reference.method == SpinRep::Unrestricted && reference.functional.is_none() {
-        integrals.require_hartree_fock_core()?;
+    if reference.method == SpinRep::Unrestricted {
+        if reference.functional.is_none() {
+            integrals.require_hartree_fock_core()?;
+        }
         open_shell::relax(
             integrals, reference, model, active_one, active_two, truncated,
         )
     } else {
         closed(
-            integrals, reference, model, active_one, active_two, truncated,
+            integrals,
+            reference,
+            model,
+            active_one,
+            active_two,
+            truncated,
+            bloch_truncation,
         )
     }
 }
@@ -314,16 +468,20 @@ fn closed(
     active_one: &[f64],
     active_two: &[f64],
     truncated: Option<&super::double_factorized::DoubleFactorized>,
+    bloch_truncation: Option<(super::cholesky_force::Truncation, DMatrix<f64>)>,
 ) -> Result<VariationalDensities> {
     let unsupported = |what: &str| {
         mandacaru_math::Error::Unsupported(format!(
             "the analytic variational force does not support {what} yet"
         ))
     };
-    integrals.require_hartree_fock_core()?;
-    if reference.method != SpinRep::Restricted || reference.functional.is_some() {
+    if reference.functional.is_none() {
+        integrals.require_hartree_fock_core()?;
+    }
+    if reference.method != SpinRep::Restricted {
         return Err(unsupported(
-            "a reference other than Hartree-Fock (a Kohn-Sham or spinor reference)",
+            "a reference other than collinear RHF/UHF or Kohn-Sham (use relaxed_spinor_densities \
+             for spinor)",
         ));
     }
     reference.require_determinant("the analytic variational force")?;
@@ -357,7 +515,7 @@ fn closed(
     }
     let eri = integrals.eri()?;
     let one = DMatrix::from_row_slice(m, m, integrals.one.as_slice());
-    let mut relaxed = closed_shell::relax_truncated(
+    let mut relaxed = closed_shell::relax_with_ks_and_columns(
         &integrals.context,
         &closed_shell::ClosedShell {
             eri: &eri,
@@ -383,7 +541,14 @@ fn closed(
         model
             .orbital_rotation
             .as_ref()
-            .and_then(|rotation| rotation.local.as_ref()),
+            .and_then(|rotation| rotation.local.as_ref())
+            .map(|local| (integrals, local)),
+        reference
+            .functional
+            .is_some()
+            .then_some((integrals, reference)),
+        integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
+        bloch_truncation,
     )?;
     // The explicit densities at fixed raw-AO coefficients A = lowdin C.
     let a = &integrals.lowdin * &c;
@@ -391,10 +556,17 @@ fn closed(
         let frame = &integrals.lowdin * &truncation.orbitals;
         truncation.into_action(frame)
     });
+    let boys_pulay = relaxed.boys_pulay.take();
+    let boys_gradient = relaxed.boys_gradient.take();
+    let kohn_sham_gradient = relaxed.kohn_sham_gradient.take();
+    let mut weighted = -(&a * sym(&relaxed.sigma) * a.transpose()
+        + lowdin_gauge(integrals, &c, &relaxed.cluster)?);
+    if let Some(pulay) = boys_pulay {
+        weighted += pulay;
+    }
     let densities = FixedDensities {
         one: &a * sym(&relaxed.gamma) * a.transpose(),
-        weighted: -(&a * sym(&relaxed.sigma) * a.transpose()
-            + lowdin_gauge(integrals, &c, &relaxed.cluster)?),
+        weighted,
         frame: a,
         two: relaxed.forms,
         cluster_frame: None,
@@ -407,6 +579,8 @@ fn closed(
         factorized,
         spin_orbit: None,
         orbital_response: None,
+        boys_gradient,
+        kohn_sham_gradient,
     })
 }
 

@@ -311,6 +311,16 @@ impl MetaKernel {
         kinetic: &[f64],
         gradients: &[f64],
     ) -> Result<Self> {
+        Self::new_relativistic(ctx, densities, kinetic, gradients, false)
+    }
+
+    pub fn new_relativistic(
+        ctx: &Context,
+        densities: &[f64],
+        kinetic: &[f64],
+        gradients: &[f64],
+        relativistic: bool,
+    ) -> Result<Self> {
         let n = densities.len() / 2;
         if densities.len() != 2 * n
             || kinetic.len() != 2 * n
@@ -340,15 +350,18 @@ impl MetaKernel {
                 sigma[1] += u * d;
                 sigma[2] += d * d;
             }
-            let (_, partials, hessian) = xc::point_hessian_meta([
-                densities[k],
-                densities[n + k],
-                sigma[0],
-                sigma[1],
-                sigma[2],
-                kinetic[k],
-                kinetic[n + k],
-            ])?;
+            let (_, partials, hessian) = xc::point_hessian_meta_relativistic(
+                [
+                    densities[k],
+                    densities[n + k],
+                    sigma[0],
+                    sigma[1],
+                    sigma[2],
+                    kinetic[k],
+                    kinetic[n + k],
+                ],
+                relativistic,
+            )?;
             let row = &mut second.as_mut_slice()[k * PACKED_META..(k + 1) * PACKED_META];
             for i in 0..7 {
                 for j in i..7 {
@@ -431,6 +444,20 @@ pub fn second_change_meta(
     (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),
     (density, gradient, tau, tau2): (&[f64], &[f64], &[f64], &[f64]),
 ) -> Result<Buffer<f64>> {
+    second_change_meta_relativistic(
+        ctx,
+        (densities, kinetic, gradients),
+        (density, gradient, tau, tau2),
+        false,
+    )
+}
+
+pub fn second_change_meta_relativistic(
+    ctx: &Context,
+    (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),
+    (density, gradient, tau, tau2): (&[f64], &[f64], &[f64], &[f64]),
+    relativistic: bool,
+) -> Result<Buffer<f64>> {
     use xc::Taylor2;
     let n = densities.len() / 2;
     if densities.len() != 2 * n
@@ -465,15 +492,18 @@ pub fn second_change_meta(
         let line = |base: &[f64], change: &[f64], s: usize| {
             Taylor2::new([base[s * n + k], change[s * n + k], 0.])
         };
-        let p = xc::curve_partials_meta([
-            line(densities, density, 0),
-            line(densities, density, 1),
-            sigma[0],
-            sigma[1],
-            sigma[2],
-            Taylor2::new([kinetic[k], tau[k], tau2[k]]),
-            Taylor2::new([kinetic[n + k], tau[n + k], tau2[n + k]]),
-        ])?;
+        let p = xc::curve_partials_meta_relativistic(
+            [
+                line(densities, density, 0),
+                line(densities, density, 1),
+                sigma[0],
+                sigma[1],
+                sigma[2],
+                Taylor2::new([kinetic[k], tau[k], tau2[k]]),
+                Taylor2::new([kinetic[n + k], tau[n + k], tau2[n + k]]),
+            ],
+            relativistic,
+        )?;
         local[k] = p[0].c[2];
         local[n + k] = p[1].c[2];
         kinetic_out[k] = p[5].c[2];

@@ -73,6 +73,7 @@ pub(super) struct Mixer {
     pub(super) history: Vec<(StoredMatrix, StoredMatrix)>,
     pub(super) gram: Vec<Vec<f64>>,
     pub(super) spec: Option<Buffer<C64>>,
+    pub(super) spec32: Option<Buffer<num_complex::Complex32>>,
     /// `Some(factor)`: start the history again when the residual grows past `factor` times the
     /// smallest squared residual in it. `None` is the plain mixer.
     pub(super) restart: Option<f64>,
@@ -81,7 +82,7 @@ impl Mixer {
     pub(super) fn next(
         &mut self,
         c: &Crystal,
-        fft: &mut Fft3,
+        fft: &mut super::GridFft,
         input: Vec<C64>,
         output: Vec<C64>,
         options: &Options,
@@ -199,18 +200,41 @@ impl Mixer {
             (x, r)
         };
         let n = c.grid.index.points();
-        let spec = match self.spec.as_mut() {
-            Some(b) if b.as_slice().len() == n => b,
-            _ => self.spec.insert(c.context.allocate::<C64>(n)?),
-        };
-        spec.as_mut_slice().copy_from_slice(&r[..n]);
-        fft.transform(spec.as_mut_slice(), false)?;
-        for k in 0..n {
-            spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
-        }
-        fft.transform(spec.as_mut_slice(), true)?;
-        for (k, r) in r.iter_mut().enumerate().take(n) {
-            *r = C64::new(spec.as_slice()[k].re, 0.);
+        match fft {
+            super::GridFft::Float64(fft) => {
+                let spec = match self.spec.as_mut() {
+                    Some(b) if b.as_slice().len() == n => b,
+                    _ => self.spec.insert(c.context.allocate::<C64>(n)?),
+                };
+                spec.as_mut_slice().copy_from_slice(&r[..n]);
+                fft.transform(spec.as_mut_slice(), false)?;
+                for k in 0..n {
+                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
+                }
+                fft.transform(spec.as_mut_slice(), true)?;
+                for (k, r) in r.iter_mut().enumerate().take(n) {
+                    *r = C64::new(spec.as_slice()[k].re, 0.);
+                }
+            }
+            super::GridFft::Float32(fft) => {
+                let spec = match self.spec32.as_mut() {
+                    Some(b) if b.as_slice().len() == n => b,
+                    _ => self
+                        .spec32
+                        .insert(c.context.allocate::<num_complex::Complex32>(n)?),
+                };
+                for (dst, &src) in spec.as_mut_slice().iter_mut().zip(&r[..n]) {
+                    *dst = num_complex::Complex32::new(src.re as f32, src.im as f32);
+                }
+                fft.transform(spec.as_mut_slice(), false)?;
+                for k in 0..n {
+                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k] as f32;
+                }
+                fft.transform(spec.as_mut_slice(), true)?;
+                for (k, r) in r.iter_mut().enumerate().take(n) {
+                    *r = C64::new(f64::from(spec.as_slice()[k].re), 0.);
+                }
+            }
         }
         let spin_beta = options.spin_mixing.unwrap_or(options.mixing);
         if c.spins == 2 && (spin_beta - options.mixing).abs() > 1e-12 {

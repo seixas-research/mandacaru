@@ -14,7 +14,7 @@ use super::{
     VariationalDensities,
 };
 use crate::{
-    cholesky_force::truncation_response, double_factorized::DoubleFactorized,
+    cholesky_force::truncation_response_with, double_factorized::DoubleFactorized,
     frame::DEGENERACY_TOLERANCE, invalid,
 };
 use mandacaru_math::Result;
@@ -145,7 +145,14 @@ pub(super) fn relax(
         Some(factorized) => {
             let frozen = model.frozen_indices.len();
             let active = ct.columns(frozen, model.orbital_indices.len()).into_owned();
-            let response = truncation_response(ctx, &eri, factorized, &active, active_two)?;
+            let response = truncation_response_with(
+                ctx,
+                &eri,
+                integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
+                factorized,
+                &active,
+                active_two,
+            )?;
             let delta = v.tr_mul(&response.fock);
             for a in 0..model.orbital_indices.len() {
                 for r in 0..m {
@@ -166,6 +173,9 @@ pub(super) fn relax(
     // `correlation::open_shell_natural_orbitals` on the determinant of the lowest n_a, n_b V
     // orbitals), so its response is a pair of effective densities in V added to the state's,
     // after which V's own response below is unchanged.
+    let mut boys_g_mo: Option<DMatrix<f64>> = None;
+    let mut boys_pulay: Option<DMatrix<f64>> = None;
+    let mut boys_gradient: Option<Vec<f64>> = None;
     let (gamma, fock) = match rotation {
         None => {
             let fock = &h * &gamma + &model_fock;
@@ -224,7 +234,7 @@ pub(super) fn relax(
                 }
             }
             let mut bar = FormSet::new();
-            let p_bar = open_shell_mp2_lagrangian(
+            let (p_bar, boys) = open_shell_mp2_lagrangian(
                 &factors,
                 &eri,
                 (&v, &h),
@@ -235,6 +245,7 @@ pub(super) fn relax(
                     occupations,
                     keep: &keep,
                     correlation_energy: rotation.correlation_energy,
+                    local: rotation.local.as_ref().map(|l| (integrals, l)),
                 },
                 &mut bar,
             )?;
@@ -248,23 +259,56 @@ pub(super) fn relax(
             set.extend(bar);
             let gamma = gamma + p_bar;
             let fock = &h * &gamma + &model_fock + bar_fock;
+            if let Some(boys) = boys {
+                boys_g_mo = Some(boys.g_mo);
+                boys_pulay = Some(boys.pulay);
+                boys_gradient = Some(boys.ao_gradient);
+            }
             (gamma, fock)
         }
     };
     // Everything in the natural-orbital frame: T_s = V^T C_s maps spin-frame matrices into it.
     let tmap = [v.tr_mul(&c[0]), v.tr_mul(&c[1])];
-    let occupied_density = |s: usize| {
-        let occupied = c[s].columns(0, nocc[s]).into_owned();
-        &occupied * occupied.transpose()
+    // Reference Fock matrix and KS response (when `reference.functional.is_some()`).
+    let ks = if reference.functional.is_some() {
+        let model_kind = crate::excitations::gradient::check(
+            integrals,
+            reference,
+            &crate::excitations::Request::new(1),
+        )?;
+        let ground = crate::excitations::gradient::Ground::new(
+            integrals,
+            reference,
+            vec![
+                (nocc[0], eps[0].to_vec(), c[0].clone()),
+                (nocc[1], eps[1].to_vec(), c[1].clone()),
+            ],
+            model_kind,
+        )?;
+        Some(ground)
+    } else {
+        None
     };
-    let p_ortho = [occupied_density(0), occupied_density(1)];
-    let (j0, k0) = crate::scf::real_jk(&eri, m, &p_ortho[0]);
-    let (j1, k1) = crate::scf::real_jk(&eri, m, &p_ortho[1]);
-    let j_total = &j0 + &j1;
-    let k_spin = [k0, k1];
-    let spin_fock: Vec<DMatrix<f64>> = (0..2)
-        .map(|s| c[s].tr_mul(&(&one_ortho + &j_total - &k_spin[s])) * &c[s])
-        .collect();
+    let spin_fock: Vec<DMatrix<f64>> = match &ks {
+        Some(ground) => {
+            let focks = ground.focks()?;
+            (0..2).map(|s| c[s].tr_mul(&focks[s]) * &c[s]).collect()
+        }
+        None => {
+            let occupied_density = |s: usize| {
+                let occupied = c[s].columns(0, nocc[s]).into_owned();
+                &occupied * occupied.transpose()
+            };
+            let p_ortho = [occupied_density(0), occupied_density(1)];
+            let (j0, k0) = crate::scf::real_jk(&eri, m, &p_ortho[0]);
+            let (j1, k1) = crate::scf::real_jk(&eri, m, &p_ortho[1]);
+            let j_total = &j0 + &j1;
+            let k_spin = [k0, k1];
+            (0..2)
+                .map(|s| c[s].tr_mul(&(&one_ortho + &j_total - &k_spin[s])) * &c[s])
+                .collect()
+        }
+    };
     let stationarity = (0..2)
         .flat_map(|s| (0..nocc[s]).flat_map(move |i| (nocc[s]..m).map(move |a| (s, i, a))))
         .fold(0f64, |w, (s, i, a)| w.max(spin_fock[s][(a, i)].abs()));
@@ -275,7 +319,10 @@ pub(super) fn relax(
         )));
     }
     let g_phi = &fock * 2.;
-    let antisymmetric = &g_phi - g_phi.transpose();
+    let mut antisymmetric = &g_phi - g_phi.transpose();
+    if let Some(g_mo) = &boys_g_mo {
+        antisymmetric += g_mo - g_mo.transpose();
+    }
     // The deterministic frame of a cut cluster: its orbitals follow the lab-frame operators, which
     // couple them to the off-cluster rotations (added to A here) and move with the geometry.
     let cluster_frame = crate::frame::frame_response(integrals, reference, &v, &antisymmetric)?;
@@ -310,67 +357,126 @@ pub(super) fn relax(
         .collect();
     let mut sigma_spin: Vec<DMatrix<f64>> = g_spin.iter().map(|g| -g * 0.5).collect();
     let mut lambda_spin = [DMatrix::<f64>::zeros(m, m), DMatrix::<f64>::zeros(m, m)];
-    // CPHF over both spins' occupied-virtual rotations.
-    let hessian = cphf::Open {
-        eri: &eri,
-        c: [&c[0], &c[1]],
-        nocc,
-        energies: [eps[0].as_slice(), eps[1].as_slice()],
-    };
-    let pairs = hessian.pairs();
-    let rhs = DVector::from_fn(pairs.len(), |row, _| {
-        let (s, a, i) = pairs[row];
-        g_spin[s][(a, i)] - g_spin[s][(i, a)]
-    });
-    let (z, cphf_residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
+    // CPHF / CPKS over both spins' occupied-virtual rotations.
     let mut z_spin = [DMatrix::<f64>::zeros(m, m), DMatrix::<f64>::zeros(m, m)];
-    for (row, &(s, a, i)) in pairs.iter().enumerate() {
-        z_spin[s][(a, i)] = z[row];
-        z_spin[s][(i, a)] = z[row];
-    }
+    let cphf_residual = if pairs == 0 {
+        0.
+    } else if ks.is_some() {
+        let unrestricted = crate::excitations::Unrestricted::new(
+            integrals,
+            reference,
+            mandacaru_models::realtime::Kernel::Adiabatic,
+        )?;
+        let maps = [0, 1].map(|s| unrestricted.orbitals(s).tr_mul(&c[s]));
+        let mut rhs_sia = Vec::with_capacity(pairs);
+        for s in 0..2 {
+            let (o, v_s) = (nocc[s], m - nocc[s]);
+            let map_o = maps[s].view((0, 0), (o, o));
+            let map_v = maps[s].view((o, o), (v_s, v_s));
+            let rhs_c =
+                DMatrix::from_fn(v_s, o, |a, i| g_spin[s][(o + a, i)] - g_spin[s][(i, o + a)]);
+            let rhs_u = map_v * rhs_c * map_o.transpose();
+            for i in 0..o {
+                for a in 0..v_s {
+                    rhs_sia.push(rhs_u[(a, i)]);
+                }
+            }
+        }
+        let (z_sia, residual) = cphf::solve(
+            &unrestricted,
+            &DVector::from_vec(rhs_sia),
+            cphf::MATRIX_FREE_ABOVE,
+        )?;
+        let mut offset = 0;
+        for s in 0..2 {
+            let (o, v_s) = (nocc[s], m - nocc[s]);
+            let map_o = maps[s].view((0, 0), (o, o));
+            let map_v = maps[s].view((o, o), (v_s, v_s));
+            let z_u = DMatrix::from_fn(v_s, o, |a, i| z_sia[offset + i * v_s + a]);
+            offset += o * v_s;
+            let z_c = map_v.transpose() * z_u * map_o;
+            for a in 0..v_s {
+                for i in 0..o {
+                    z_spin[s][(o + a, i)] = z_c[(a, i)];
+                    z_spin[s][(i, o + a)] = z_c[(a, i)];
+                }
+            }
+        }
+        residual
+    } else {
+        let hessian = cphf::Open {
+            eri: &eri,
+            c: [&c[0], &c[1]],
+            nocc,
+            energies: [eps[0].as_slice(), eps[1].as_slice()],
+        };
+        let open_pairs = hessian.pairs();
+        let rhs = DVector::from_fn(open_pairs.len(), |row, _| {
+            let (s, a, i) = open_pairs[row];
+            g_spin[s][(a, i)] - g_spin[s][(i, a)]
+        });
+        let (z, residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
+        for (row, &(s, a, i)) in open_pairs.iter().enumerate() {
+            z_spin[s][(a, i)] = z[row];
+            z_spin[s][(i, a)] = z[row];
+        }
+        residual
+    };
     // -z . R: the explicit Fock derivative, the overlap terms and the Fock response's overlap part.
-    let z_ortho = [
-        &c[0] * &z_spin[0] * c[0].transpose(),
-        &c[1] * &z_spin[1] * c[1].transpose(),
-    ];
-    let (jz0, kz0) = crate::scf::real_jk(&eri, m, &z_ortho[0]);
-    let (jz1, kz1) = crate::scf::real_jk(&eri, m, &z_ortho[1]);
-    let jz = &jz0 + &jz1;
-    let kz = [kz0, kz1];
+    let f1_spin = match &ks {
+        Some(ground) => ground.fock1([&z_spin[0], &z_spin[1]])?.0,
+        None => {
+            let z_ortho = [
+                &c[0] * &z_spin[0] * c[0].transpose(),
+                &c[1] * &z_spin[1] * c[1].transpose(),
+            ];
+            let (jz0, kz0) = crate::scf::real_jk(&eri, m, &z_ortho[0]);
+            let (jz1, kz1) = crate::scf::real_jk(&eri, m, &z_ortho[1]);
+            let jz = &jz0 + &jz1;
+            let kz = [kz0, kz1];
+            [0, 1].map(|s| c[s].tr_mul(&(&jz - &kz[s])) * &c[s])
+        }
+    };
     for s in 0..2 {
         lambda_spin[s] -= &z_spin[s] * 0.5;
         sigma_spin[s] += DMatrix::from_fn(m, m, |p, q| {
             0.25 * z_spin[s][(p, q)] * (eps[s][p] + eps[s][q])
         });
-        let response = c[s].tr_mul(&(&jz - &kz[s])) * &c[s];
         for r in 0..m {
             for k in 0..nocc[s] {
-                sigma_spin[s][(r, k)] += 0.5 * response[(r, k)];
+                sigma_spin[s][(r, k)] += 0.5 * f1_spin[s][(r, k)];
             }
         }
     }
-    // The explicit densities in the natural-orbital frame: the Fock-type response of each spin,
-    // sum L f_s^(x) with f_s = h + J(P) - K(P_s), is a Coulomb cross density with the total
-    // density and one exchange form per eigenpair of L and occupied orbital of that spin.
+    // The explicit densities in the natural-orbital frame: for HF, fold `lambda_spin` into
+    // `gamma_phi` and Coulomb/exchange forms; for KS, contract `lambda_spin` with `F_KS^(x)`.
     let mut gamma_phi = gamma;
-    let mut coulomb = DMatrix::<f64>::zeros(m, m);
-    let mut exchange = Vec::with_capacity(2);
-    for s in 0..2 {
-        let mapped = &tmap[s] * &lambda_spin[s] * tmap[s].transpose();
-        gamma_phi += &mapped;
-        coulomb += &mapped;
-        exchange.push((mapped, tmap[s].columns(0, nocc[s]).into_owned()));
-    }
-    let p_total = &tmap[0]
-        * DMatrix::from_fn(m, m, |p, q| if p == q && p < nocc[0] { 1. } else { 0. })
-        * tmap[0].transpose()
-        + &tmap[1]
-            * DMatrix::from_fn(m, m, |p, q| if p == q && p < nocc[1] { 1. } else { 0. })
-            * tmap[1].transpose();
-    cross_forms(&mut set, &coulomb, &p_total, 1.);
-    for (mapped, occupied) in &exchange {
-        exchange_forms(&mut set, mapped, occupied, -1.)?;
-    }
+    let kohn_sham_gradient = match &ks {
+        Some(ground) => {
+            Some(ground.ks_orbital_gradient([&sym(&lambda_spin[0]), &sym(&lambda_spin[1])])?)
+        }
+        None => {
+            let mut coulomb = DMatrix::<f64>::zeros(m, m);
+            let mut exchange = Vec::with_capacity(2);
+            for s in 0..2 {
+                let mapped = &tmap[s] * &lambda_spin[s] * tmap[s].transpose();
+                gamma_phi += &mapped;
+                coulomb += &mapped;
+                exchange.push((mapped, tmap[s].columns(0, nocc[s]).into_owned()));
+            }
+            let p_total = &tmap[0]
+                * DMatrix::from_fn(m, m, |p, q| if p == q && p < nocc[0] { 1. } else { 0. })
+                * tmap[0].transpose()
+                + &tmap[1]
+                    * DMatrix::from_fn(m, m, |p, q| if p == q && p < nocc[1] { 1. } else { 0. })
+                    * tmap[1].transpose();
+            cross_forms(&mut set, &coulomb, &p_total, 1.);
+            for (mapped, occupied) in &exchange {
+                exchange_forms(&mut set, mapped, occupied, -1.)?;
+            }
+            None
+        }
+    };
     let phi = &integrals.lowdin * &v;
     let mut sigma_ao = &phi * sym(&sigma_phi) * phi.transpose();
     for s in 0..2 {
@@ -387,9 +493,13 @@ pub(super) fn relax(
         let frame = &integrals.lowdin * &truncation.orbitals;
         truncation.into_action(frame)
     });
+    let mut weighted = -sigma_ao;
+    if let Some(pulay) = boys_pulay {
+        weighted += pulay;
+    }
     let densities = FixedDensities {
         one: &phi * sym(&gamma_phi) * phi.transpose(),
-        weighted: -sigma_ao,
+        weighted,
         frame: phi,
         two: set.finish()?,
         cluster_frame: cluster_frame.map(|response| response.explicit),
@@ -402,6 +512,8 @@ pub(super) fn relax(
         factorized,
         spin_orbit: None,
         orbital_response: None,
+        boys_gradient,
+        kohn_sham_gradient,
     })
 }
 
@@ -653,6 +765,10 @@ struct Mp2State<'a> {
     occupations: &'a [f64],
     keep: &'a [usize],
     correlation_energy: f64,
+    local: Option<(
+        &'a crate::MolecularIntegrals,
+        &'a crate::local_correlation::Selection,
+    )>,
 }
 
 fn open_shell_mp2_lagrangian(
@@ -661,7 +777,7 @@ fn open_shell_mp2_lagrangian(
     (v_frame, h): (&DMatrix<f64>, &DMatrix<f64>),
     state: Mp2State<'_>,
     forms: &mut FormSet,
-) -> Result<DMatrix<f64>> {
+) -> Result<(DMatrix<f64>, Option<super::BoysResponse>)> {
     let Mp2State {
         nocc,
         d_bar,
@@ -669,7 +785,22 @@ fn open_shell_mp2_lagrangian(
         occupations,
         keep,
         correlation_energy,
+        local,
     } = state;
+    if let Some((integrals, local_sel)) = local {
+        return open_shell_dlpno_mp2_lagrangian(
+            factors,
+            integrals,
+            v_frame,
+            nocc,
+            d_bar,
+            rotation,
+            occupations,
+            correlation_energy,
+            local_sel,
+            forms,
+        );
+    }
     let m = factors.m();
     let high = nocc[0].max(nocc[1]);
     let OpenShellMp2 {
@@ -892,5 +1023,816 @@ fn open_shell_mp2_lagrangian(
         }
     });
     cross_forms(forms, &coulomb, &total, 1.);
-    Ok(p_bar)
+    Ok((p_bar, None))
+}
+
+fn pno_density_adjoint(
+    spin: &crate::local_correlation::SpinPno,
+    g_c: &DMatrix<f64>,
+) -> DMatrix<f64> {
+    let drop_c = &spin.q * &spin.v_drop;
+    let g_sub = drop_c.transpose() * g_c * spin.w.transpose();
+    let (nd, nk) = (spin.occ_drop.len(), spin.occ_keep.len());
+    let y = DMatrix::from_fn(nd, nk, |d, k| {
+        g_sub[(d, k)] / (spin.occ_keep[k] - spin.occ_drop[d])
+    });
+    let bar_d = &spin.v_drop * y * spin.v_keep.transpose();
+    (&bar_d + bar_d.transpose()) * 0.5
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_shell_dlpno_mp2_lagrangian(
+    factors: &Factors<'_>,
+    integrals: &crate::MolecularIntegrals,
+    v_frame: &DMatrix<f64>,
+    nocc: [usize; 2],
+    d_bar: &DMatrix<f64>,
+    rotation: &DMatrix<f64>,
+    occupations: &[f64],
+    correlation_energy: f64,
+    local_sel: &crate::local_correlation::Selection,
+    forms: &mut FormSet,
+) -> Result<(DMatrix<f64>, Option<super::BoysResponse>)> {
+    use crate::local_correlation::{open_shell_state, same_spin_amplitude};
+    let m = integrals.m();
+    let high = nocc[0].max(nocc[1]);
+    let state = open_shell_state(
+        integrals,
+        v_frame,
+        nocc,
+        &local_sel.frozen,
+        &local_sel.options,
+    )?
+    .0;
+    super::require_resolved_pno(state.pno_gap)?;
+    if (state.correlation_energy - correlation_energy).abs()
+        > 1e-9 * correlation_energy.abs().max(1e-3)
+    {
+        return Err(invalid(format!(
+            "the rebuilt open-shell DLPNO-MP2 correlation energy {:.12e} is not the selector's \
+             {correlation_energy:.12e}",
+            state.correlation_energy
+        )));
+    }
+    let k = m - high;
+    let rb = DMatrix::from_fn(k, k, |i, j| rotation[(high + i, high + j)]);
+    let rotated = rb.transpose() * state.virtual_density.view((high, high), (k, k)) * &rb;
+    let residual = eigenframe_residual(&rotated, &occupations[high..]);
+    if residual > 1e-11 {
+        return Err(invalid(format!(
+            "the natural orbitals of the unrestricted active space do not diagonalize its \
+             DLPNO-MP2 density (off-diagonal {residual:.2e}): the eigenvector response needs \
+             exact eigenvectors"
+        )));
+    }
+
+    let mut l_fock = [DMatrix::<f64>::zeros(m, m), DMatrix::<f64>::zeros(m, m)];
+    for s in 0..2 {
+        if let Some(sb) = &state.singles[s] {
+            let bar_v = sb.vir_s.transpose() * d_bar * &sb.vir_s;
+            let bar_o = sb.occ_s.transpose() * d_bar * &sb.occ_s;
+            let x1 = &sb.t1 * &bar_v * 2. - &bar_o * &sb.t1 * 2.;
+            let (no, nv) = (sb.e_occ.len(), sb.e_vir.len());
+            let tbar1 = DMatrix::from_fn(no, nv, |i, a| x1[(i, a)] / (sb.e_occ[i] - sb.e_vir[a]));
+            l_fock[s] += &sb.occ_s * &tbar1 * sb.vir_s.transpose()
+                + &sb.vir_s * (sb.t1.transpose() * &tbar1) * sb.vir_s.transpose()
+                - &sb.occ_s * (&tbar1 * sb.t1.transpose()) * sb.occ_s.transpose();
+        }
+    }
+
+    let (n0, n1) = (state.correlated[0].len(), state.correlated[1].len());
+    let mut f_occ_total = [DMatrix::<f64>::zeros(n0, n0), DMatrix::<f64>::zeros(n1, n1)];
+    let mut g_pair_occ = [
+        DMatrix::<f64>::zeros(nocc[0], nocc[0]),
+        DMatrix::<f64>::zeros(nocc[1], nocc[1]),
+    ];
+    let mut same_rhs: [Vec<DMatrix<f64>>; 2] = [Vec::new(), Vec::new()];
+    let mut same_tilde: [Vec<DMatrix<f64>>; 2] = [Vec::new(), Vec::new()];
+    for s in 0..2 {
+        let occ_f = &state.occupied_focks[s];
+        for pair in &state.same_pairs[s] {
+            let bar_b = pair.c.transpose() * d_bar * &pair.c;
+            let r = &bar_b * &pair.t + &pair.t * &bar_b;
+            let size = pair.eps.len();
+            let init = DMatrix::from_fn(size, size, |a, b| {
+                r[(a, b)]
+                    / (pair.eps[a] + pair.eps[b]
+                        - occ_f[(pair.i, pair.i)]
+                        - occ_f[(pair.j, pair.j)])
+            });
+            same_rhs[s].push(r);
+            same_tilde[s].push(init);
+        }
+    }
+    let mut ab_rhs = Vec::with_capacity(state.ab_pairs.len());
+    let mut ab_tilde = Vec::with_capacity(state.ab_pairs.len());
+    for pair in &state.ab_pairs {
+        let bar_a = pair.ca.transpose() * d_bar * &pair.ca;
+        let bar_b = pair.cb.transpose() * d_bar * &pair.cb;
+        let r = (&bar_a * &pair.t + &pair.t * &bar_b) * 2.;
+        let (sa, sb) = (pair.eps_a.len(), pair.eps_b.len());
+        let init = DMatrix::from_fn(sa, sb, |a, b| {
+            r[(a, b)]
+                / (pair.eps_a[a] + pair.eps_b[b]
+                    - state.occupied_focks[0][(pair.i, pair.i)]
+                    - state.occupied_focks[1][(pair.j, pair.j)])
+        });
+        ab_rhs.push(r);
+        ab_tilde.push(init);
+    }
+
+    let mut converged = state.same_pairs[0].is_empty()
+        && state.same_pairs[1].is_empty()
+        && state.ab_pairs.is_empty();
+    for _ in 0..200 {
+        let mut largest = 0_f64;
+        let mut next_same: [Vec<DMatrix<f64>>; 2] = [Vec::new(), Vec::new()];
+        for s in 0..2 {
+            let n_s = state.correlated[s].len();
+            let occ_f = &state.occupied_focks[s];
+            for (idx_p, pair) in state.same_pairs[s].iter().enumerate() {
+                let size = pair.eps.len();
+                let mut residual = -&same_rhs[s][idx_p]
+                    + DMatrix::from_fn(size, size, |a, b| {
+                        (pair.eps[a] + pair.eps[b]) * same_tilde[s][idx_p][(a, b)]
+                    });
+                for k in 0..n_s {
+                    if k != pair.j && occ_f[(pair.i, k)].abs() > 1e-6 {
+                        let other_idx = state.same_lookup[s][k * n_s + pair.j];
+                        let other = &state.same_pairs[s][other_idx];
+                        let s_ov = pair.c.transpose() * &other.c;
+                        let tkj = if k < pair.j {
+                            same_tilde[s][other_idx].clone()
+                        } else {
+                            -same_tilde[s][other_idx].transpose()
+                        };
+                        residual -= (&s_ov * tkj * s_ov.transpose()) * occ_f[(pair.i, k)];
+                    }
+                    if k != pair.i && occ_f[(k, pair.j)].abs() > 1e-6 {
+                        let other_idx = state.same_lookup[s][pair.i * n_s + k];
+                        let other = &state.same_pairs[s][other_idx];
+                        let s_ov = pair.c.transpose() * &other.c;
+                        let tik = if pair.i < k {
+                            same_tilde[s][other_idx].clone()
+                        } else {
+                            -same_tilde[s][other_idx].transpose()
+                        };
+                        residual -= (&s_ov * tik * s_ov.transpose()) * occ_f[(k, pair.j)];
+                    }
+                }
+                largest = largest.max(residual.amax());
+                next_same[s].push(
+                    &same_tilde[s][idx_p]
+                        - DMatrix::from_fn(size, size, |a, b| {
+                            residual[(a, b)]
+                                / (pair.eps[a] + pair.eps[b]
+                                    - occ_f[(pair.i, pair.i)]
+                                    - occ_f[(pair.j, pair.j)])
+                        }),
+                );
+            }
+        }
+        let mut next_ab = Vec::with_capacity(state.ab_pairs.len());
+        for (idx_p, pair) in state.ab_pairs.iter().enumerate() {
+            let (sa, sb) = (pair.eps_a.len(), pair.eps_b.len());
+            let mut residual = -&ab_rhs[idx_p]
+                + DMatrix::from_fn(sa, sb, |a, b| {
+                    (pair.eps_a[a] + pair.eps_b[b]) * ab_tilde[idx_p][(a, b)]
+                });
+            for k in 0..n0 {
+                if state.occupied_focks[0][(pair.i, k)].abs() > 1e-6 {
+                    let other_idx = state.ab_lookup[k * n1 + pair.j];
+                    let other = &state.ab_pairs[other_idx];
+                    let s_a = pair.ca.transpose() * &other.ca;
+                    let s_b = pair.cb.transpose() * &other.cb;
+                    residual -= (&s_a * &ab_tilde[other_idx] * s_b.transpose())
+                        * state.occupied_focks[0][(pair.i, k)];
+                }
+            }
+            for k in 0..n1 {
+                if state.occupied_focks[1][(k, pair.j)].abs() > 1e-6 {
+                    let other_idx = state.ab_lookup[pair.i * n1 + k];
+                    let other = &state.ab_pairs[other_idx];
+                    let s_a = pair.ca.transpose() * &other.ca;
+                    let s_b = pair.cb.transpose() * &other.cb;
+                    residual -= (&s_a * &ab_tilde[other_idx] * s_b.transpose())
+                        * state.occupied_focks[1][(k, pair.j)];
+                }
+            }
+            largest = largest.max(residual.amax());
+            next_ab.push(
+                &ab_tilde[idx_p]
+                    - DMatrix::from_fn(sa, sb, |a, b| {
+                        residual[(a, b)]
+                            / (pair.eps_a[a] + pair.eps_b[b]
+                                - state.occupied_focks[0][(pair.i, pair.i)]
+                                - state.occupied_focks[1][(pair.j, pair.j)])
+                    }),
+            );
+        }
+        for s in 0..2 {
+            for (dst, src) in same_tilde[s].iter_mut().zip(next_same[s].drain(..)) {
+                *dst = (&src - src.transpose()) * 0.5;
+            }
+        }
+        ab_tilde = next_ab;
+        if largest < 1e-12 {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(invalid(
+            "coupled open-shell DLPNO-MP2 Lagrangian did not converge",
+        ));
+    }
+
+    let co = [
+        DMatrix::<f64>::identity(m, nocc[0]),
+        DMatrix::<f64>::identity(m, nocc[1]),
+    ];
+    let cv = [
+        DMatrix::from_fn(m, m - nocc[0], |p, a| f64::from(p == nocc[0] + a)),
+        DMatrix::from_fn(m, m - nocc[1], |p, a| f64::from(p == nocc[1] + a)),
+    ];
+    for s in 0..2 {
+        if state.same_pairs[s].is_empty() {
+            continue;
+        }
+        let o_s = nocc[s];
+        let v_s = m - o_s;
+        let mut pair_mat = DMatrix::<f64>::zeros(o_s * v_s, o_s * v_s);
+        for (idx_p, pair) in state.same_pairs[s].iter().enumerate() {
+            let tt = &same_tilde[s][idx_p];
+            l_fock[s] -=
+                &pair.c * (tt * pair.t.transpose() + &pair.t * tt.transpose()) * pair.c.transpose();
+            let t_canon = &pair.c * (-tt) * pair.c.transpose();
+            for ip in 0..o_s {
+                let wi = state.lmos[s][(ip, pair.i)];
+                if wi == 0. {
+                    continue;
+                }
+                for jp in 0..o_s {
+                    let wj = state.lmos[s][(jp, pair.j)];
+                    if wj == 0. {
+                        continue;
+                    }
+                    let wij = wi * wj;
+                    for a in 0..v_s {
+                        for b in 0..v_s {
+                            pair_mat[(ip * v_s + a, jp * v_s + b)] +=
+                                wij * (t_canon[(o_s + a, o_s + b)] - t_canon[(o_s + b, o_s + a)]);
+                        }
+                    }
+                }
+            }
+        }
+        let n_s = state.correlated[s].len();
+        let occ_f = &state.occupied_focks[s];
+        for (idx_p, pair) in state.same_pairs[s].iter().enumerate() {
+            let Some(resp) = &pair.pno_resp else {
+                continue;
+            };
+            let tt = &same_tilde[s][idx_p];
+            let mut g_c = d_bar * &pair.c * (&pair.t * pair.t.transpose()) * 2.
+                - &resp.spin.q * (&resp.k_q * (&resp.spin.v_keep * &resp.spin.w) * tt) * 2.
+                - &state.focks[s]
+                    * &pair.c
+                    * (tt * pair.t.transpose() + &pair.t * tt.transpose())
+                    * 2.;
+            for k in 0..n_s {
+                if k != pair.i && k != pair.j && occ_f[(pair.i, k)].abs() > 1e-6 {
+                    let other_idx = state.same_lookup[s][k * n_s + pair.j];
+                    let other = &state.same_pairs[s][other_idx];
+                    let tkj = same_spin_amplitude(other, k, pair.j);
+                    g_c -= &other.c
+                        * (tkj * (other.c.transpose() * &pair.c) * tt)
+                        * (2. * occ_f[(pair.i, k)]);
+                }
+                if k != pair.i && k != pair.j && occ_f[(k, pair.j)].abs() > 1e-6 {
+                    let other_idx = state.same_lookup[s][pair.i * n_s + k];
+                    let other = &state.same_pairs[s][other_idx];
+                    let tik = same_spin_amplitude(other, pair.i, k);
+                    g_c -= &other.c
+                        * (tik * (other.c.transpose() * &pair.c) * tt)
+                        * (2. * occ_f[(k, pair.j)]);
+                }
+                if k != pair.i && k != pair.j && occ_f[(k, pair.i)].abs() > 1e-6 {
+                    let other_idx = state.same_lookup[s][k * n_s + pair.j];
+                    let other = &state.same_pairs[s][other_idx];
+                    let tt_kj = if k < pair.j {
+                        same_tilde[s][other_idx].clone()
+                    } else {
+                        -same_tilde[s][other_idx].transpose()
+                    };
+                    let t_ij = same_spin_amplitude(pair, pair.i, pair.j);
+                    g_c -= &other.c
+                        * (tt_kj * (other.c.transpose() * &pair.c) * t_ij)
+                        * (2. * occ_f[(k, pair.i)]);
+                }
+                if k != pair.i && k != pair.j && occ_f[(pair.j, k)].abs() > 1e-6 {
+                    let other_idx = state.same_lookup[s][pair.i * n_s + k];
+                    let other = &state.same_pairs[s][other_idx];
+                    let tt_ik = if pair.i < k {
+                        same_tilde[s][other_idx].clone()
+                    } else {
+                        -same_tilde[s][other_idx].transpose()
+                    };
+                    let t_ij = same_spin_amplitude(pair, pair.i, pair.j);
+                    g_c -= &other.c
+                        * (tt_ik * (other.c.transpose() * &pair.c) * t_ij)
+                        * (2. * occ_f[(pair.j, k)]);
+                }
+            }
+            let bar_d = pno_density_adjoint(&resp.spin, &g_c);
+            let r0 = &bar_d * &resp.t0_q + &resp.t0_q * &bar_d;
+            let sq = resp.spin.eps_q.len();
+            let t0_tilde = DMatrix::from_fn(sq, sq, |a, b| {
+                r0[(a, b)]
+                    / (resp.spin.eps_q[a] + resp.spin.eps_q[b]
+                        - occ_f[(pair.i, pair.i)]
+                        - occ_f[(pair.j, pair.j)])
+            });
+            let t0_tilde = (&t0_tilde - t0_tilde.transpose()) * 0.5;
+            l_fock[s] -= &resp.spin.q
+                * (&t0_tilde * resp.t0_q.transpose() + &resp.t0_q * t0_tilde.transpose())
+                * resp.spin.q.transpose();
+            let e_occ = t0_tilde.component_mul(&resp.t0_q).sum();
+            f_occ_total[s][(pair.i, pair.i)] += e_occ;
+            f_occ_total[s][(pair.j, pair.j)] += e_occ;
+            l_fock[s] += (state.lmos[s].column(pair.i) * state.lmos[s].column(pair.i).transpose()
+                + state.lmos[s].column(pair.j) * state.lmos[s].column(pair.j).transpose())
+                * e_occ;
+            let t_canon = &resp.spin.q * (-&t0_tilde) * resp.spin.q.transpose();
+            for ip in 0..o_s {
+                let wi = state.lmos[s][(ip, pair.i)];
+                if wi == 0. {
+                    continue;
+                }
+                for jp in 0..o_s {
+                    let wj = state.lmos[s][(jp, pair.j)];
+                    if wj == 0. {
+                        continue;
+                    }
+                    let wij = wi * wj;
+                    for a in 0..v_s {
+                        for b in 0..v_s {
+                            pair_mat[(ip * v_s + a, jp * v_s + b)] +=
+                                wij * (t_canon[(o_s + a, o_s + b)] - t_canon[(o_s + b, o_s + a)]);
+                        }
+                    }
+                }
+            }
+        }
+        pair_forms(forms, &[(&co[s], &cv[s])], &pair_mat, 0.5)?;
+        let pair_sym = (&pair_mat + pair_mat.transpose()) * 0.5;
+        let co_v = v_frame * &co[s];
+        let cv_v = v_frame * &cv[s];
+        factors.blocks(&[(&co_v, &cv_v)], |weight, blocks| {
+            let ia = &blocks[0];
+            let mut y = DMatrix::<f64>::zeros(o_s, v_s);
+            for ip in 0..o_s {
+                for a in 0..v_s {
+                    let mut sum = 0.;
+                    for jp in 0..o_s {
+                        for b in 0..v_s {
+                            sum += pair_sym[(ip * v_s + a, jp * v_s + b)] * ia[(jp, b)];
+                        }
+                    }
+                    y[(ip, a)] = sum;
+                }
+            }
+            g_pair_occ[s] += ia * y.transpose() * (2. * weight);
+        });
+        let mut f_occ_lmo = DMatrix::<f64>::zeros(n_s, n_s);
+        for i in 0..n_s {
+            for k in 0..n_s {
+                let mut val = 0.;
+                for j in 0..n_s {
+                    if j != i && j != k {
+                        let ij_idx = state.same_lookup[s][i * n_s + j];
+                        let kj_idx = state.same_lookup[s][k * n_s + j];
+                        let pij = &state.same_pairs[s][ij_idx];
+                        let pkj = &state.same_pairs[s][kj_idx];
+                        let s_ov = pij.c.transpose() * &pkj.c;
+                        let tt_ij = if i < j {
+                            same_tilde[s][ij_idx].clone()
+                        } else {
+                            -same_tilde[s][ij_idx].transpose()
+                        };
+                        let t_kj = same_spin_amplitude(pkj, k, j);
+                        val += tt_ij
+                            .component_mul(&(&s_ov * t_kj * s_ov.transpose()))
+                            .sum();
+                    }
+                }
+                f_occ_lmo[(i, k)] = val;
+            }
+        }
+        f_occ_total[s] += &f_occ_lmo;
+        l_fock[s] += &state.lmos[s] * f_occ_lmo * state.lmos[s].transpose();
+    }
+
+    if !state.ab_pairs.is_empty() {
+        let (oa, ob) = (nocc[0], nocc[1]);
+        let (va, vb) = (m - oa, m - ob);
+        let na = oa * va;
+        let nb = ob * vb;
+        let mut pair_mat = DMatrix::<f64>::zeros(na + nb, na + nb);
+        for (idx_p, pair) in state.ab_pairs.iter().enumerate() {
+            let tt = &ab_tilde[idx_p];
+            l_fock[0] -= &pair.ca * (tt * pair.t.transpose()) * pair.ca.transpose();
+            l_fock[1] -= &pair.cb * (tt.transpose() * &pair.t) * pair.cb.transpose();
+            let t_canon = &pair.ca * (-tt) * pair.cb.transpose();
+            for ip in 0..oa {
+                let wi = state.lmos[0][(ip, pair.i)];
+                if wi == 0. {
+                    continue;
+                }
+                for jp in 0..ob {
+                    let wj = state.lmos[1][(jp, pair.j)];
+                    if wj == 0. {
+                        continue;
+                    }
+                    let wij = wi * wj;
+                    for a in 0..va {
+                        for b in 0..vb {
+                            let val = wij * t_canon[(oa + a, ob + b)];
+                            pair_mat[(ip * va + a, na + jp * vb + b)] += val;
+                            pair_mat[(na + jp * vb + b, ip * va + a)] += val;
+                        }
+                    }
+                }
+            }
+        }
+        for (idx_p, pair) in state.ab_pairs.iter().enumerate() {
+            let Some(resp) = &pair.pno_resp else {
+                continue;
+            };
+            let tt = &ab_tilde[idx_p];
+            let (sa_q, sb_q) = (resp.eps_a.len(), resp.eps_b.len());
+            let mut bar_da = DMatrix::<f64>::zeros(sa_q, sa_q);
+            let mut bar_db = DMatrix::<f64>::zeros(sb_q, sb_q);
+            if let Some(spin_a) = &resp.a {
+                let mut g_ca = d_bar * &pair.ca * (&pair.t * pair.t.transpose()) * 2.
+                    - &resp.qa * (&resp.k_q * (resp.qb.transpose() * &pair.cb) * tt.transpose())
+                    - &state.focks[0]
+                        * &pair.ca
+                        * (tt * pair.t.transpose() + &pair.t * tt.transpose());
+                for k in 0..n0 {
+                    if state.occupied_focks[0][(pair.i, k)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[k * n1 + pair.j];
+                        let other = &state.ab_pairs[other_idx];
+                        g_ca += &other.ca
+                            * (&other.t * (other.cb.transpose() * &pair.cb) * tt.transpose())
+                            * state.occupied_focks[0][(pair.i, k)];
+                    }
+                    if state.occupied_focks[0][(k, pair.i)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[k * n1 + pair.j];
+                        let other = &state.ab_pairs[other_idx];
+                        g_ca += &other.ca
+                            * (&ab_tilde[other_idx]
+                                * (other.cb.transpose() * &pair.cb)
+                                * pair.t.transpose())
+                            * state.occupied_focks[0][(k, pair.i)];
+                    }
+                }
+                for k in 0..n1 {
+                    if state.occupied_focks[1][(k, pair.j)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[pair.i * n1 + k];
+                        let other = &state.ab_pairs[other_idx];
+                        g_ca += &other.ca
+                            * (&other.t * (other.cb.transpose() * &pair.cb) * tt.transpose())
+                            * state.occupied_focks[1][(k, pair.j)];
+                    }
+                    if state.occupied_focks[1][(pair.j, k)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[pair.i * n1 + k];
+                        let other = &state.ab_pairs[other_idx];
+                        g_ca += &other.ca
+                            * (&ab_tilde[other_idx]
+                                * (other.cb.transpose() * &pair.cb)
+                                * pair.t.transpose())
+                            * state.occupied_focks[1][(pair.j, k)];
+                    }
+                }
+                bar_da = pno_density_adjoint(spin_a, &g_ca);
+            }
+            if let Some(spin_b) = &resp.b {
+                let mut g_cb = d_bar * &pair.cb * (pair.t.transpose() * &pair.t) * 2.
+                    - &resp.qb * (resp.k_q.transpose() * (resp.qa.transpose() * &pair.ca) * tt)
+                    - &state.focks[1]
+                        * &pair.cb
+                        * (tt.transpose() * &pair.t + pair.t.transpose() * tt);
+                for k in 0..n0 {
+                    if state.occupied_focks[0][(pair.i, k)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[k * n1 + pair.j];
+                        let other = &state.ab_pairs[other_idx];
+                        g_cb += &other.cb
+                            * (other.t.transpose() * (other.ca.transpose() * &pair.ca) * tt)
+                            * state.occupied_focks[0][(pair.i, k)];
+                    }
+                    if state.occupied_focks[0][(k, pair.i)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[k * n1 + pair.j];
+                        let other = &state.ab_pairs[other_idx];
+                        g_cb += &other.cb
+                            * (ab_tilde[other_idx].transpose()
+                                * (other.ca.transpose() * &pair.ca)
+                                * &pair.t)
+                            * state.occupied_focks[0][(k, pair.i)];
+                    }
+                }
+                for k in 0..n1 {
+                    if state.occupied_focks[1][(k, pair.j)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[pair.i * n1 + k];
+                        let other = &state.ab_pairs[other_idx];
+                        g_cb += &other.cb
+                            * (other.t.transpose() * (other.ca.transpose() * &pair.ca) * tt)
+                            * state.occupied_focks[1][(k, pair.j)];
+                    }
+                    if state.occupied_focks[1][(pair.j, k)].abs() > 1e-6 {
+                        let other_idx = state.ab_lookup[pair.i * n1 + k];
+                        let other = &state.ab_pairs[other_idx];
+                        g_cb += &other.cb
+                            * (ab_tilde[other_idx].transpose()
+                                * (other.ca.transpose() * &pair.ca)
+                                * &pair.t)
+                            * state.occupied_focks[1][(pair.j, k)];
+                    }
+                }
+                bar_db = pno_density_adjoint(spin_b, &g_cb);
+            }
+            let r0 = (&bar_da * &resp.t0_q + &resp.t0_q * &bar_db) * 2.;
+            let t0_tilde = DMatrix::from_fn(sa_q, sb_q, |a, b| {
+                r0[(a, b)]
+                    / (resp.eps_a[a] + resp.eps_b[b]
+                        - state.occupied_focks[0][(pair.i, pair.i)]
+                        - state.occupied_focks[1][(pair.j, pair.j)])
+            });
+            l_fock[0] -= &resp.qa * (&t0_tilde * resp.t0_q.transpose()) * resp.qa.transpose();
+            l_fock[1] -= &resp.qb * (t0_tilde.transpose() * &resp.t0_q) * resp.qb.transpose();
+            let e_occ = t0_tilde.component_mul(&resp.t0_q).sum();
+            f_occ_total[0][(pair.i, pair.i)] += e_occ;
+            f_occ_total[1][(pair.j, pair.j)] += e_occ;
+            l_fock[0] +=
+                (state.lmos[0].column(pair.i) * state.lmos[0].column(pair.i).transpose()) * e_occ;
+            l_fock[1] +=
+                (state.lmos[1].column(pair.j) * state.lmos[1].column(pair.j).transpose()) * e_occ;
+            let t_canon = &resp.qa * (-&t0_tilde) * resp.qb.transpose();
+            for ip in 0..oa {
+                let wi = state.lmos[0][(ip, pair.i)];
+                if wi == 0. {
+                    continue;
+                }
+                for jp in 0..ob {
+                    let wj = state.lmos[1][(jp, pair.j)];
+                    if wj == 0. {
+                        continue;
+                    }
+                    let wij = wi * wj;
+                    for a in 0..va {
+                        for b in 0..vb {
+                            let val = wij * t_canon[(oa + a, ob + b)];
+                            pair_mat[(ip * va + a, na + jp * vb + b)] += val;
+                            pair_mat[(na + jp * vb + b, ip * va + a)] += val;
+                        }
+                    }
+                }
+            }
+        }
+        pair_forms(
+            forms,
+            &[(&co[0], &cv[0]), (&co[1], &cv[1])],
+            &pair_mat,
+            0.25,
+        )?;
+        let co0_v = v_frame * &co[0];
+        let cv0_v = v_frame * &cv[0];
+        let co1_v = v_frame * &co[1];
+        let cv1_v = v_frame * &cv[1];
+        factors.blocks(&[(&co0_v, &cv0_v), (&co1_v, &cv1_v)], |weight, blocks| {
+            let (ia, jb) = (&blocks[0], &blocks[1]);
+            let mut y0 = DMatrix::<f64>::zeros(oa, va);
+            let mut y1 = DMatrix::<f64>::zeros(ob, vb);
+            for ip in 0..oa {
+                for a in 0..va {
+                    let mut sum = 0.;
+                    for jp in 0..ob {
+                        for b in 0..vb {
+                            let val = pair_mat[(ip * va + a, na + jp * vb + b)];
+                            sum += val * jb[(jp, b)];
+                            y1[(jp, b)] += val * ia[(ip, a)];
+                        }
+                    }
+                    y0[(ip, a)] = sum;
+                }
+            }
+            g_pair_occ[0] += ia * y0.transpose() * weight;
+            g_pair_occ[1] += jb * y1.transpose() * weight;
+        });
+
+        let mut f_occ_0 = DMatrix::<f64>::zeros(n0, n0);
+        for i in 0..n0 {
+            for k in 0..n0 {
+                let mut val = 0.;
+                for j in 0..n1 {
+                    let ij_idx = state.ab_lookup[i * n1 + j];
+                    let kj_idx = state.ab_lookup[k * n1 + j];
+                    let pij = &state.ab_pairs[ij_idx];
+                    let pkj = &state.ab_pairs[kj_idx];
+                    let sa = pij.ca.transpose() * &pkj.ca;
+                    let sb = pij.cb.transpose() * &pkj.cb;
+                    val += ab_tilde[ij_idx]
+                        .component_mul(&(&sa * &pkj.t * sb.transpose()))
+                        .sum();
+                }
+                f_occ_0[(i, k)] = val;
+            }
+        }
+        f_occ_total[0] += &f_occ_0;
+        l_fock[0] += &state.lmos[0] * f_occ_0 * state.lmos[0].transpose();
+
+        let mut f_occ_1 = DMatrix::<f64>::zeros(n1, n1);
+        for i in 0..n1 {
+            for k in 0..n1 {
+                let mut val = 0.;
+                for j in 0..n0 {
+                    let ji_idx = state.ab_lookup[j * n1 + i];
+                    let jk_idx = state.ab_lookup[j * n1 + k];
+                    let pji = &state.ab_pairs[ji_idx];
+                    let pjk = &state.ab_pairs[jk_idx];
+                    let sa = pji.ca.transpose() * &pjk.ca;
+                    let sb = pji.cb.transpose() * &pjk.cb;
+                    val += ab_tilde[ji_idx]
+                        .component_mul(&(&sa * &pjk.t * sb.transpose()))
+                        .sum();
+                }
+                f_occ_1[(i, k)] = val;
+            }
+        }
+        f_occ_total[1] += &f_occ_1;
+        l_fock[1] += &state.lmos[1] * f_occ_1 * state.lmos[1].transpose();
+    }
+
+    let atoms = integrals.geometry.numbers().len();
+    let mut g_boys = DMatrix::<f64>::zeros(m, m);
+    let mut boys_pulay = DMatrix::<f64>::zeros(m, m);
+    let mut boys_ao = vec![0.; 3 * atoms];
+    for s in 0..2 {
+        let m_occ = &state.occupied_focks[s] * (&f_occ_total[s] + f_occ_total[s].transpose());
+        let lmo_occ = state.lmos[s].rows(0, nocc[s]);
+        let m_pair = lmo_occ.transpose() * &g_pair_occ[s] * lmo_occ;
+        let g_kappa = &m_occ - m_occ.transpose() + &m_pair - m_pair.transpose();
+        let boys = super::boys_response(
+            integrals,
+            v_frame,
+            &state.boys_centers[s],
+            &state.boys_rotations[s],
+            &state.position,
+            &state.correlated[s],
+            &g_kappa,
+        )?;
+        g_boys += boys.g_mo;
+        boys_pulay += boys.pulay;
+        for (dst, src) in boys_ao.iter_mut().zip(&boys.ao_gradient) {
+            *dst += src;
+        }
+    }
+
+    let mut p_bar = DMatrix::<f64>::zeros(m, m);
+    let mut coulomb = DMatrix::<f64>::zeros(m, m);
+    for s in 0..2 {
+        let l = sym(&l_fock[s]);
+        p_bar += &l;
+        coulomb += &l;
+        exchange_forms(forms, &l, &DMatrix::identity(m, nocc[s]), -1.)?;
+    }
+    let total = DMatrix::from_fn(m, m, |p, q| {
+        if p == q {
+            (p < nocc[0]) as usize as f64 + (p < nocc[1]) as usize as f64
+        } else {
+            0.
+        }
+    });
+    cross_forms(forms, &coulomb, &total, 1.);
+    Ok((
+        p_bar,
+        Some(super::BoysResponse {
+            g_mo: g_boys,
+            pulay: boys_pulay,
+            ao_gradient: boys_ao,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{MolecularIntegrals, ScfOptions};
+    use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+
+    #[test]
+    fn uhf_dlpno_pno_response_matches_h_perturbation() {
+        let ctx = Context::new(Some(1), 64 << 20).unwrap();
+        let h4 = Geometry::new(
+            vec![1; 4],
+            vec![
+                [3.0, 3.0, 1.9],
+                [3.0, 3.0, 2.6],
+                [3.0, 3.0, 3.4],
+                [3.0, 3.0, 4.2],
+            ],
+            [[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 6.0]],
+            [false; 3],
+            LengthUnit::Angstrom,
+        )
+        .unwrap();
+        let make_int = || {
+            let grid = SpatialGrid::from_geometry(&h4, [0.9; 3], false, false).unwrap();
+            MolecularIntegrals::new(
+                &ctx,
+                h4.clone(),
+                grid,
+                r#"{"name":"HAO"}"#,
+                "spectral",
+                Some(1e-10),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let integrals = make_int();
+        let uhf = integrals
+            .mean_field("uhf", [2, 1], &ScfOptions::default())
+            .unwrap();
+        for pno_cut in [0.0, 1e-4] {
+            let spec_str = format!(
+                r#"{{"orbitals": 3, "method": "dlpno-mp2", "full_domains": true, "pno_cutoff": {pno_cut}, "amplitude_tolerance": 1e-12}}"#
+            );
+            let spec = spec_str.as_str();
+            let model = uhf.active_model(&integrals, spec).unwrap();
+            let m = integrals.m();
+            let n_act = model.orbital_indices.len();
+            let mut active_one = vec![0.0; n_act * n_act];
+            for i in 0..n_act {
+                active_one[i * n_act + i] = if i < 2 { 1.0 } else { 0.1 };
+            }
+            let active_two = vec![0.0; n_act * n_act * n_act * n_act];
+            let relaxed =
+                super::super::relaxed_densities(&integrals, &uhf, &model, &active_one, &active_two)
+                    .unwrap();
+            let mut integrals_p = make_int();
+            let mut integrals_m = make_int();
+            let eps = 1e-5;
+            let mut dh = vec![0.0; m * m];
+            for i in 0..m {
+                for j in 0..m {
+                    dh[i * m + j] = ((i + 1) * (j + 2)) as f64 * 0.01;
+                    dh[j * m + i] = dh[i * m + j];
+                }
+            }
+            for (idx, v) in integrals_p.one.as_mut_slice().iter_mut().enumerate() {
+                *v += eps * dh[idx];
+            }
+            for (idx, v) in integrals_m.one.as_mut_slice().iter_mut().enumerate() {
+                *v -= eps * dh[idx];
+            }
+            let uhf_p = integrals_p
+                .mean_field("uhf", [2, 1], &ScfOptions::default())
+                .unwrap();
+            let uhf_m = integrals_m
+                .mean_field("uhf", [2, 1], &ScfOptions::default())
+                .unwrap();
+            let mod_p = uhf_p.active_model(&integrals_p, spec).unwrap();
+            let mod_m = uhf_m.active_model(&integrals_m, spec).unwrap();
+            let e_of = |mo: &crate::transform::Model| -> f64 {
+                let mut e = 0.0;
+                for i in 0..n_act {
+                    for j in 0..n_act {
+                        e += active_one[i * n_act + j] * mo.one.as_slice()[i * n_act + j].re;
+                    }
+                }
+                e
+            };
+            let fd = (e_of(&mod_p) - e_of(&mod_m)) / (2.0 * eps);
+            let a_one = &relaxed.densities.one;
+            let s = nalgebra::DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
+            let (vals, vecs) = mandacaru_math::linalg::real_eigen(s).unwrap();
+            let s_half = &vecs
+                * nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+                    m,
+                    vals.iter().map(|v| v.sqrt()),
+                ))
+                * vecs.transpose();
+            let p_ortho = &s_half * a_one * &s_half;
+            let mut analytic = 0.0;
+            for i in 0..m {
+                for j in 0..m {
+                    analytic += p_ortho[(i, j)] * dh[i * m + j];
+                }
+            }
+            let diff = (analytic - fd).abs();
+            assert!(
+                diff < 1e-8,
+                "UHF DLPNO-MP2 pno_cut={pno_cut} diff={diff:.3e} >= 1e-8"
+            );
+        }
+    }
 }

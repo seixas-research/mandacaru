@@ -17,13 +17,27 @@ from mandacaru.pseudopotentials.generation import generate_paw, generate_upaw
 
 
 class TestOptions:
-    def test_a_pre_solved_atom_cannot_cross_the_boundary(self):
-        with pytest.raises(NotImplementedError, match="cannot be handed to the generator"):
-            generate_paw("H", atom=object())
+    def test_a_pre_solved_atom_can_be_handed_to_the_generator(self):
+        from mandacaru.basis.atomic_solver import solve_atom
 
-    def test_free_waves_are_not_available(self):
-        with pytest.raises(NotImplementedError, match="free smooth waves"):
-            generate_paw("H", norm_deficit=None)
+        atom = solve_atom(1, xc="lda", relativity="scalar", r_max=30.0)
+        pp = generate_paw("H", atom=atom, xc="lda", relativity="scalar")
+        assert pp.symbol == "H"
+        assert pp.atomic_number == 1
+        assert pp.energies["atom_total"] == pytest.approx(atom.total_energy, rel=1e-12)
+
+        wrong_z = solve_atom(2, xc="lda", relativity="scalar", r_max=30.0)
+        with pytest.raises(ValueError, match="atomic_number"):
+            generate_paw("H", atom=wrong_z, xc="lda", relativity="scalar")
+
+        with pytest.raises(ValueError, match="solved with xc="):
+            generate_paw("H", atom=atom, xc="pbe", relativity="scalar")
+
+    def test_free_waves_generate_valid_dataset(self):
+        pp = generate_paw("C", norm_deficit=None, ghosts="keep")
+        assert pp.symbol == "C"
+        assert pp.norm_deficit is None
+        assert len(pp.channels) >= 2
 
     def test_an_unknown_mode_raises(self):
         with pytest.raises(ValueError, match="ghosts must be one of"):

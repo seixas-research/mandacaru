@@ -158,7 +158,9 @@ built in. Their response is solved, not displaced: the natural-orbital rotation
 of an MP2 active space by its eigenvector adjoint (zero inside an exactly
 degenerate pair), the MP2 amplitudes by their Lagrangian, the canonical
 occupied-occupied and virtual-virtual rotations from the canonical condition,
-and the occupied-virtual ones by one CPHF solve. On an unrestricted reference the
+and the occupied-virtual ones by one CPHF solve (or CPKS with the XC kernel on a
+Kohn-Sham reference: `lda`, `pbe`, `reg-pbe`, `r2scan`, `pbe+rvv10`,
+`r2scan+rvv10`, and collinear `hse06`). On an unrestricted reference the
 model orbitals are the natural orbitals of the total density; their eigenvector
 response and one CPHF solve over both spins take that place. An unrestricted MP2
 active space adds the response of its open-shell MP2 natural orbitals (the
@@ -413,11 +415,13 @@ reconverged exact energy to 1.4e-7 eV/A (HBr on `pbe-fr`).
 (forces-dlpno)=
 ### The force of a `dlpno-mp2` active space
 
-The force of the natural-orbital rotation is derived for canonical MP2, so a
-`dlpno-mp2` active space ([active spaces](active_space.md)) gives a force only at
-settings where its natural orbitals are the canonical ones: `pno_cutoff=0`,
-`full_domains=True` and `amplitude_tolerance` of at most $10^{-12}$, with no
-`frozen` orbitals.
+The analytic variational force of a `dlpno-mp2` active space ([active spaces](active_space.md))
+is implemented for both closed-shell (`rhf`) and unrestricted (`uhf`) Hartree-Fock
+references at force-grade and production settings: `frozen` core, partial domains
+(`full_domains=False`), and `pno_cutoff > 0`. The Lagrangian differentiates the
+coupled PNO-domain amplitude equations, the PNO-truncation eigenvector subspace
+response, and the Boys localization rotation (Hessian, overlap Pulay, and AO
+dipole-matrix derivatives).
 
 ```python
 from mandacaru import Mandacaru
@@ -425,28 +429,16 @@ from mandacaru import Mandacaru
 calc = Mandacaru(method="adapt-vqe",
                  basis={"name": "PAW-LCAO", "size": "DZP"},
                  active_space={"method": "dlpno-mp2", "orbitals": 5,
-                               "pno_cutoff": 0.0, "full_domains": True,
-                               "amplitude_tolerance": 1e-12})
+                               "frozen": [0], "pno_cutoff": 1e-6})
 ```
 
-At those settings the force equals the force of the canonical MP2 selection to
-$2.1\times10^{-12}$ eV/Å on water, $2.1\times10^{-13}$ on H₄ and $1.1\times10^{-13}$
-on H₂. Otherwise the force raises `NotImplementedError`, and the energy of the
-same selection runs at its own settings:
-
-- a loose selection (`pno_cutoff` above 0, or `amplitude_tolerance` above
-  $10^{-12}$, with or without full domains) is refused with every short setting
-  listed, the correlation-energy difference $\Delta E_\mathrm{corr}$ from canonical MP2
-  and the norm of the active–deleted block of the canonical densities in its natural
-  orbitals; the bare default selection is refused this way, with the numbers;
-- partial domains (`full_domains` false) as the only short setting;
-- `frozen` orbitals, whatever the other settings: a frozen-core local MP2 differs
-  from the all-electron canonical MP2 that the response is derived for.
-
-Nothing tightens a setting on its own. The generic checks of the natural-orbital
-response (the eigenvector frame to $10^{-11}$, the MP2 energy to $10^{-9}$) still apply to a
-force-grade selection, and the occupied-Fock screen and the PAO cutoff of the local
-MP2 are not options, so a larger system can still trip them with their generic message.
+At force-grade settings (`pno_cutoff=0`, `full_domains=True`,
+`amplitude_tolerance <= 1e-12`, no `frozen` orbitals) the force equals the
+canonical MP2 selection's force to $2.1\times10^{-12}$ eV/Å on water,
+$2.1\times10^{-13}$ on H₄, and $1.1\times10^{-13}$ on H₂. The force refuses
+with `NotImplementedError` only when a PNO truncation cuts between a kept and
+a dropped PNO eigenvalue with relative gap below $10^{-8}$, or when the
+active-space cut itself falls inside a nearly degenerate natural-orbital block.
 
 (forces-polish)=
 ### A loose stop is continued before the force

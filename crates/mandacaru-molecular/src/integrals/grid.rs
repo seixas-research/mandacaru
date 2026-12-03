@@ -11,6 +11,9 @@ pub struct PawSupercellSource {
     pub mesh: [usize; 3],
     pub electrons: usize,
     pub columns: Box<dyn PairColumns>,
+    /// The concrete PAW-LCAO supercell Coulomb source backing `columns`, used by the analytic
+    /// pair-action gradient to contract Lowdin-frame derivatives with the PAW compensation charges.
+    pub coulomb: Arc<mandacaru_periodic::wannier::downfold::basis::BasisCoulomb>,
     /// The grid tables and the PAW setup the columns are built on (the same objects, shared, not
     /// copies): the analytic force's pair engine of this supercell reads them instead of building
     /// its own.
@@ -73,14 +76,41 @@ struct RawColumn {
     exchange: f64,
 }
 
+/// The Poisson solver used by [`cholesky_from_grid_with_solver`].
+pub(super) enum GridPoisson {
+    Float64(Poisson),
+    Float32(PoissonF32),
+}
+
+impl GridPoisson {
+    fn padded(&self) -> [usize; 3] {
+        match self {
+            Self::Float64(p) => p.padded,
+            Self::Float32(p) => p.padded,
+        }
+    }
+    fn fork(&self, ctx: &Context) -> Result<Self> {
+        Ok(match self {
+            Self::Float64(p) => Self::Float64(p.fork(ctx)?),
+            Self::Float32(p) => Self::Float32(p.fork(ctx)?),
+        })
+    }
+    fn fork_bytes(&self) -> usize {
+        match self {
+            Self::Float64(p) => p.fork_bytes(),
+            Self::Float32(p) => p.fork_bytes(),
+        }
+    }
+}
+
 /// The solver a lane transforms with: the caller's, or a fork that shares its kernel.
 enum Transform<'a> {
-    Parent(&'a mut Poisson),
-    Own(Box<Poisson>),
+    Parent(&'a mut GridPoisson),
+    Own(Box<GridPoisson>),
 }
 
 impl Transform<'_> {
-    fn solver(&mut self) -> &mut Poisson {
+    fn solver(&mut self) -> &mut GridPoisson {
         match self {
             Self::Parent(solver) => solver,
             Self::Own(solver) => solver,
@@ -94,6 +124,7 @@ struct Lane<'a, T: Sample> {
     transform: Transform<'a>,
     /// The pair density of a diagonal entry (dropped after the diagonal).
     density: Option<Buffer<C64>>,
+    density_f32: Option<Buffer<f32>>,
     /// The pair density of a pivot, which its Hartree potential replaces.
     field: Option<Buffer<f64>>,
     projector: Option<RealProjector<'a, T>>,
@@ -107,6 +138,7 @@ impl<'a, T: Sample> Lane<'a, T> {
         Self {
             transform,
             density: None,
+            density_f32: None,
             field: None,
             projector: None,
             job: 0,
@@ -117,18 +149,35 @@ impl<'a, T: Sample> Lane<'a, T> {
     /// `(pair | pair)` of the pair `i` with itself: one entry of the diagonal.
     fn diagonal_entry(&mut self, source: &Source<'a, T>, i: usize) -> Result<f64> {
         let g = source.points;
-        if self.density.is_none() {
-            self.density = Some(source.ctx.allocate::<C64>(g)?);
-        }
         let (a, b) = source.indices[i];
-        let density = self.density.as_mut().expect("allocated").as_mut_slice();
-        for k in 0..g {
-            density[k] = C64::new(
-                source.samples[a * g + k].widen() * source.samples[b * g + k].widen(),
-                0.,
-            );
+        match self.transform.solver() {
+            GridPoisson::Float64(solver) => {
+                if self.density.is_none() {
+                    self.density = Some(source.ctx.allocate::<C64>(g)?);
+                }
+                let density = self.density.as_mut().expect("allocated").as_mut_slice();
+                for k in 0..g {
+                    density[k] = C64::new(
+                        source.samples[a * g + k].widen() * source.samples[b * g + k].widen(),
+                        0.,
+                    );
+                }
+                solver.quadratic_form(density)
+            }
+            GridPoisson::Float32(solver) => {
+                let density = match self.density_f32.as_mut() {
+                    Some(d) => d,
+                    None => self.density_f32.insert(source.ctx.allocate::<f32>(g)?),
+                }
+                .as_mut_slice();
+                for k in 0..g {
+                    density[k] = (source.samples[a * g + k].widen()
+                        * source.samples[b * g + k].widen())
+                        as f32;
+                }
+                solver.quadratic_form_real(density)
+            }
         }
-        self.transform.solver().quadratic_form(density)
     }
 
     /// The column of the pivot `self.job`.
@@ -154,7 +203,10 @@ impl<'a, T: Sample> Lane<'a, T> {
         for (k, value) in field.iter_mut().enumerate() {
             *value = density(k);
         }
-        transform.solver().solve_real_in_place(field)?;
+        match transform.solver() {
+            GridPoisson::Float64(solver) => solver.solve_real_in_place(field)?,
+            GridPoisson::Float32(solver) => solver.solve_real_in_place_f64(field)?,
+        }
         let exchange = if source.exchange {
             (0..g).map(|k| density(k) * field[k]).sum::<f64>() * source.dv
         } else {
@@ -220,11 +272,15 @@ fn compute_columns<'a, T: Sample>(
 /// What one lane of [`cholesky_from_grid`] holds: a solver fork and the density buffer of the
 /// diagonal, and for fixed pivots (`replay`), which every lane computes columns of, a field, a
 /// projector and the columns it computes ahead.
-fn lane_bytes(solver: &Poisson, m: usize, points: usize, replay: bool) -> usize {
+fn lane_bytes(solver: &GridPoisson, m: usize, points: usize, replay: bool) -> usize {
     let n = m * (m + 1) / 2;
+    let density_bytes = match solver {
+        GridPoisson::Float64(_) => 16,
+        GridPoisson::Float32(_) => 4,
+    };
     solver
         .fork_bytes()
-        .saturating_add(points.saturating_mul(16))
+        .saturating_add(points.saturating_mul(density_bytes))
         .saturating_add(if replay {
             points
                 .saturating_mul(8)
@@ -264,6 +320,7 @@ fn release<T: Sample>(
 /// lane each. A free pivot is chosen from the diagonal that the columns taken so far leave, so
 /// those columns follow one another, each solve and projection on every worker. The
 /// factorization is the same for any number of lanes.
+#[allow(dead_code)]
 pub(crate) fn cholesky_from_grid<T: Sample>(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -271,6 +328,19 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     m: usize,
     tolerance: f64,
     solver: &mut Poisson,
+    fixed_pivots: Option<&[usize]>,
+) -> Result<Eri> {
+    let mut wrapped = GridPoisson::Float64(solver.fork(ctx)?);
+    cholesky_from_grid_with_solver(ctx, grid, samples, m, tolerance, &mut wrapped, fixed_pivots)
+}
+
+pub(super) fn cholesky_from_grid_with_solver<T: Sample>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    samples: &[T],
+    m: usize,
+    tolerance: f64,
+    solver: &mut GridPoisson,
     fixed_pivots: Option<&[usize]>,
 ) -> Result<Eri> {
     if m == 0
@@ -314,7 +384,7 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     // `per_lane`: a solver fork and the density buffer of the diagonal, and for fixed pivots,
     // which every lane computes columns of, a field, a projector and the columns it computes
     // ahead.
-    let lane_count = if product(&solver.padded)? < LANE_POINTS {
+    let lane_count = if product(&solver.padded())? < LANE_POINTS {
         1
     } else {
         ctx.lanes(Level::Threads, total.max(1))
@@ -326,7 +396,7 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     // The factors' rows grow in one allocation whose room is read from the free budget now,
     // before the lanes take theirs: the lanes are given back when the factors need the memory,
     // and the room they held must not have been cut from the factors.
-    let mut factors = GrowingRows::new(ctx, n)?;
+    let mut factors = GrowingRows::<'_, T>::new(ctx, n)?;
     let forks = (1..lane_count)
         .map(|_| solver.fork(ctx))
         .collect::<Result<Vec<_>>>()?;
@@ -336,17 +406,24 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             .into_iter()
             .map(|fork| Lane::new(Transform::Own(Box::new(fork)))),
     );
+    let mut max_initial_diag = 0f64;
     if fixed_pivots.is_none() {
         let values = ctx.map_tasks(Level::Threads, &mut lanes, n, |lane, i| {
             lane.diagonal_entry(&source, i)
         })?;
         diagonal.as_mut_slice().copy_from_slice(&values);
+        max_initial_diag = diagonal.as_slice().iter().copied().fold(0f64, f64::max);
         // The pivot of a free factorization follows from the column before it: one pivot at a
         // time, on the driving thread with every worker in each solve and projection, and the
         // memory of the other lanes goes back.
         lanes.truncate(1);
         lanes[0].density = None;
+        lanes[0].density_f32 = None;
     }
+    let (effective_tol, psd_slack) = match T::PRECISION {
+        Precision::Float64 => (tolerance, -1e-9),
+        Precision::Float32 => (tolerance.max(1e-7), -(1e-5 * max_initial_diag.max(1.0))),
+    };
     // The columns grow as the rows of one allocation (`GrowingRows`), so the pair-major factors
     // are made in place at the end and never exist beside a second copy of themselves.
     let mut pivots = ctx.allocate::<usize>(total)?;
@@ -367,7 +444,7 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             }
         };
         let mut maximum = diagonal.as_slice()[pivot];
-        if fixed_pivots.is_none() && maximum <= tolerance {
+        if fixed_pivots.is_none() && maximum <= effective_tol {
             break;
         }
         pivots.as_mut_slice()[factors.count()] = pivot;
@@ -384,16 +461,21 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
             }
         };
         if fixed_pivots.is_some() {
-            maximum = raw.exchange - factors.row(pivot).iter().map(|c| c.powi(2)).sum::<f64>();
+            maximum = raw.exchange
+                - factors
+                    .row(pivot)
+                    .iter()
+                    .map(|c| c.widen().powi(2))
+                    .sum::<f64>();
         }
         if !maximum.is_finite() || maximum <= 0. {
             return Err(invalid(
                 "a retained Coulomb pivot lost positive rank at the displaced geometry",
             ));
         }
-        let mut column = match ctx.allocate::<f64>(n) {
+        let mut column = match ctx.allocate::<T>(n) {
             Err(mandacaru_math::Error::Budget { .. }) if release(&mut lanes, &mut cache) => {
-                ctx.allocate::<f64>(n)?
+                ctx.allocate::<T>(n)?
             }
             allocation => allocation?,
         };
@@ -402,11 +484,12 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
                 .row(i)
                 .iter()
                 .zip(factors.row(pivot))
-                .map(|(a, b)| a * b)
+                .map(|(a, b)| a.widen() * b.widen())
                 .sum::<f64>();
-            let value = (raw.integral.as_slice()[i] - previous) / maximum.sqrt();
-            column.as_mut_slice()[i] = value;
+            let rounded = T::narrow((raw.integral.as_slice()[i] - previous) / maximum.sqrt());
+            column.as_mut_slice()[i] = rounded;
             if fixed_pivots.is_none() {
+                let value = rounded.widen();
                 diagonal.as_mut_slice()[i] -= value * value;
             }
         }
@@ -421,7 +504,7 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     if diagonal
         .as_slice()
         .iter()
-        .any(|v| !v.is_finite() || *v < -1e-9)
+        .any(|v| !v.is_finite() || *v < psd_slack)
     {
         return Err(invalid(
             "Coulomb operator is not positive semidefinite at this grid accuracy",
@@ -435,9 +518,9 @@ pub(crate) fn cholesky_from_grid<T: Sample>(
     drop(lanes);
     drop(cache);
     let factors = if rank == 0 {
-        ctx.allocate::<f64>(0)?
+        T::into_samples(ctx.allocate::<T>(0)?)
     } else {
-        factors.into_row_major()?
+        T::into_samples(factors.into_row_major()?)
     };
     Ok(Eri::Cholesky {
         m,
@@ -676,8 +759,8 @@ mod tests {
     ) -> (Vec<f64>, Vec<usize>, usize, usize) {
         let ctx = Context::new(Some(threads), limit).unwrap();
         let (grid, samples) = (grid(), noise());
-        let mut solver = Poisson::isolated(&ctx, &grid).unwrap();
-        assert!(product(&solver.padded).unwrap() >= LANE_POINTS);
+        let mut solver = GridPoisson::Float64(Poisson::isolated(&ctx, &grid).unwrap());
+        assert!(product(&solver.padded()).unwrap() >= LANE_POINTS);
         let before = ctx.free_budget_bytes();
         let lane = lane_bytes(&solver, M, POINTS.pow(3), fixed.is_some());
         let Eri::Cholesky {
@@ -685,12 +768,13 @@ mod tests {
             factors,
             pivots,
             ..
-        } = cholesky_from_grid(&ctx, &grid, &samples, M, 1e-8, &mut solver, fixed).unwrap()
+        } = cholesky_from_grid_with_solver(&ctx, &grid, &samples, M, 1e-8, &mut solver, fixed)
+            .unwrap()
         else {
             panic!("a Cholesky factorization");
         };
         let rank_pivots = pivots.as_slice()[..rank].to_vec();
-        let values = factors.as_slice().to_vec();
+        let values = factors.rows().float64().unwrap().to_vec();
         // The lanes the free memory held when the factorization chose them.
         let lanes = (before.saturating_sub(40 * packed_len(M).unwrap()) / 2 / lane).max(1);
         (values, rank_pivots, ctx.memory_peak(), lanes)

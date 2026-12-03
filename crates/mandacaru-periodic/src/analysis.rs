@@ -237,18 +237,12 @@ pub fn bands_of_points(
     })
 }
 
-/// Partition periodic crystal smooth electron density plus PAW on-site augmentation charges into
-/// atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`).
-pub fn partial_charges(
+fn resolve_centers_and_valences(
     c: &Crystal,
-    result: &PeriodicResult,
-    method: &str,
     numbers: &[u8],
     positions: Option<&[[f64; 3]]>,
     valence_charges: Option<&[f64]>,
-    interpolate: bool,
-) -> Result<mandacaru_math::partial_charges::PartialCharges> {
-    use std::f64::consts::PI;
+) -> Result<(Vec<[f64; 3]>, Vec<f64>)> {
     let centers: Vec<[f64; 3]> = match (positions, &c.description) {
         (Some(pos), _) => pos.to_vec(),
         (None, Some(desc)) => desc.centers.clone(),
@@ -271,6 +265,46 @@ pub fn partial_charges(
         }
         None => numbers.iter().map(|&z| f64::from(z)).collect(),
     };
+    Ok((centers, valences))
+}
+
+fn hirshfeld_proatomic(
+    c: &Crystal,
+    numbers: &[u8],
+    valences: &[f64],
+) -> Vec<mandacaru_math::partial_charges::ProatomicRadial> {
+    let mut radials = Vec::with_capacity(numbers.len());
+    for (atom, (&z, &qv)) in numbers.iter().zip(valences).enumerate() {
+        let mut shells = Vec::new();
+        if let Some(desc) = &c.description {
+            let mut seen_tables = Vec::new();
+            for (&fa, &ft) in desc.function_atom.iter().zip(&desc.function_table) {
+                if fa == atom && !seen_tables.contains(&ft) {
+                    seen_tables.push(ft);
+                    let t = &desc.tables[ft];
+                    shells.push((t.l, t.r.as_slice(), t.values.as_slice()));
+                }
+            }
+        }
+        radials.push(mandacaru_models::configuration::proatomic_radial_from_shells(z, qv, &shells));
+    }
+    radials
+}
+
+/// Partition periodic crystal smooth electron density plus PAW on-site augmentation charges into
+/// atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`).
+pub fn partial_charges(
+    c: &Crystal,
+    result: &PeriodicResult,
+    method: &str,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+    interpolate: bool,
+) -> Result<mandacaru_math::partial_charges::PartialCharges> {
+    use std::f64::consts::PI;
+    let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
+    let n_atoms = centers.len();
     let n = c.grid.index.points();
     let rho_slice = result.density.as_slice();
     let total_rho: Vec<f64> = if c.spinor || c.spins == 1 {
@@ -288,24 +322,7 @@ pub fn partial_charges(
         }
     }
     let proatomic = if method.eq_ignore_ascii_case("hirshfeld") {
-        let mut radials = Vec::with_capacity(n_atoms);
-        for (atom, (&z, &qv)) in numbers.iter().zip(&valences).enumerate() {
-            let mut shells = Vec::new();
-            if let Some(desc) = &c.description {
-                let mut seen_tables = Vec::new();
-                for (&fa, &ft) in desc.function_atom.iter().zip(&desc.function_table) {
-                    if fa == atom && !seen_tables.contains(&ft) {
-                        seen_tables.push(ft);
-                        let t = &desc.tables[ft];
-                        shells.push((t.l, t.r.as_slice(), t.values.as_slice()));
-                    }
-                }
-            }
-            radials.push(
-                mandacaru_models::configuration::proatomic_radial_from_shells(z, qv, &shells),
-            );
-        }
-        Some(radials)
+        Some(hirshfeld_proatomic(c, numbers, &valences))
     } else {
         None
     };
@@ -321,5 +338,139 @@ pub fn partial_charges(
             proatomic: proatomic.as_deref(),
         },
         interpolate,
+    )
+}
+
+/// Compute Hirshfeld effective-to-free atomic volume ratios $V_i^{\text{AIM}} / V_i^{\text{free}}$
+/// from the converged periodic crystal smooth electron density.
+pub fn hirshfeld_volume_ratios(
+    c: &Crystal,
+    result: &PeriodicResult,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+) -> Result<Vec<f64>> {
+    let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
+    let n = c.grid.index.points();
+    let rho_slice = result.density.as_slice();
+    let total_rho: Vec<f64> = if c.spinor || c.spins == 1 {
+        rho_slice[..n].to_vec()
+    } else {
+        (0..n).map(|k| rho_slice[k] + rho_slice[n + k]).collect()
+    };
+    let proatomic = hirshfeld_proatomic(c, numbers, &valences);
+    mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
+        &c.grid, &total_rho, &centers, &proatomic,
+    )
+}
+
+fn periodic_spin_augmentation(
+    c: &Crystal,
+    matrices: &[nalgebra::DMatrix<mandacaru_math::C64>],
+    n_atoms: usize,
+) -> Vec<f64> {
+    use mandacaru_math::C64;
+    use std::f64::consts::PI;
+    let mut aug = vec![0.0; n_atoms];
+    let Some(desc) = &c.description else {
+        return aug;
+    };
+    let p = c.p;
+    if p == 0 || c.channels == 0 {
+        return aug;
+    }
+    let mut projected = nalgebra::DMatrix::<C64>::zeros(p, p);
+    for (point, d) in c.points.iter().zip(matrices) {
+        let pd = &point.projections * d * point.projections.adjoint();
+        projected += pd * C64::new(point.weight, 0.0);
+    }
+    let mut raw = vec![C64::new(0.0, 0.0); c.channels];
+    for (a, slot) in raw.iter_mut().enumerate() {
+        *slot = (0..p)
+            .flat_map(|i| (0..p).map(move |j| (i, j)))
+            .map(|(i, j)| projected[(i, j)] * c.blocks.as_slice()[(a * p + j) * p + i])
+            .sum();
+    }
+    let sqrt_4pi = (4. * PI).sqrt();
+    for (idx, &(atom, l, m)) in desc.channels.iter().enumerate() {
+        if l == 0 && m == 0 && atom < n_atoms && idx < c.channels {
+            let val: C64 = if c.qsym.as_slice().len() == c.channels * c.channels {
+                (0..c.channels)
+                    .map(|b| c.qsym.as_slice()[idx * c.channels + b] * raw[b])
+                    .sum()
+            } else {
+                raw[idx]
+            };
+            aug[atom] += sqrt_4pi * val.re;
+        }
+    }
+    aug
+}
+
+/// Per-atom magnetic moments (in Bohr magnetons) of a periodic crystal from Hirshfeld partitioning
+/// of the spin density plus PAW on-site spin augmentation.
+pub fn magnetic_moments(
+    c: &Crystal,
+    result: &PeriodicResult,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+) -> Result<Vec<f64>> {
+    use mandacaru_math::storage::MatrixSource;
+    let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
+    let n_atoms = centers.len();
+    if (!c.spinor && c.spins == 1) || c.time_reversal {
+        return Ok(vec![0.0; n_atoms]);
+    }
+    let n = c.grid.index.points();
+    let nk = c.points.len();
+    let rho_slice = result.density.as_slice();
+    let proatomic = hirshfeld_proatomic(c, numbers, &valences);
+    if !c.spinor {
+        if rho_slice.len() < 2 * n || result.matrices.len() < 2 * nk {
+            return Ok(vec![0.0; n_atoms]);
+        }
+        let spin_rho: Vec<f64> = (0..n).map(|k| rho_slice[k] - rho_slice[n + k]).collect();
+        let mut diff_mats = Vec::with_capacity(nk);
+        for k in 0..nk {
+            let up = result.matrices[k].matrix(&c.context)?;
+            let dn = result.matrices[nk + k].matrix(&c.context)?;
+            diff_mats.push(&*up - &*dn);
+        }
+        let aug = periodic_spin_augmentation(c, &diff_mats, n_atoms);
+        return mandacaru_math::partial_charges::compute_magnetic_moments(
+            &c.grid,
+            &[&spin_rho],
+            &centers,
+            &[aug],
+            &proatomic,
+        );
+    }
+    if rho_slice.len() < 4 * n || result.matrices.len() < nk {
+        return Ok(vec![0.0; n_atoms]);
+    }
+    let mut full_mats = Vec::with_capacity(nk);
+    for k in 0..nk {
+        full_mats.push(result.matrices[k].matrix(&c.context)?);
+    }
+    let mut augs = Vec::with_capacity(3);
+    for comp in 1..=3 {
+        let comp_mats: Vec<_> = full_mats
+            .iter()
+            .map(|d| mandacaru_models::noncollinear::component(d, c.m, comp))
+            .collect();
+        augs.push(periodic_spin_augmentation(c, &comp_mats, n_atoms));
+    }
+    let spin_slices = [
+        &rho_slice[n..2 * n],
+        &rho_slice[2 * n..3 * n],
+        &rho_slice[3 * n..4 * n],
+    ];
+    mandacaru_math::partial_charges::compute_magnetic_moments(
+        &c.grid,
+        &spin_slices,
+        &centers,
+        &augs,
+        &proatomic,
     )
 }

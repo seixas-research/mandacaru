@@ -39,6 +39,7 @@ use super::{
     double_factorized::{straddling_gap, Crossing, DoubleFactorized, LeafSplit},
     integrals::{Eri, PivotPlan},
     invalid,
+    spinor_factorized::{SpinorFactorized, SpinorLeafSplit},
     variational_gradient::Form,
     MolecularIntegrals,
 };
@@ -212,6 +213,317 @@ pub fn pivot_adjoint(
     Ok((z, c))
 }
 
+fn frechet_inv_sqrt(
+    values: &[f64],
+    vectors: &DMatrix<f64>,
+    count: usize,
+    m_bar: &DMatrix<f64>,
+    orbit: usize,
+) -> Result<DMatrix<f64>> {
+    let s = values.len();
+    if count > 0 && count < s {
+        let lk = values[s - count];
+        let ld = values[s - count - 1];
+        let scale = lk.abs().max(f64::MIN_POSITIVE);
+        let relative = (lk - ld).abs() / scale;
+        if relative < MIN_TRUNCATION_GAP {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "the analytic force of a truncated double-factorized supercell model is refused: \
+                 the kept ({lk:.6e}) and dropped ({ld:.6e}) eigenvalues of translation orbit \
+                 {orbit} coincide to {relative:.2e}, below {MIN_TRUNCATION_GAP:.0e}: the kept \
+                 eigenprojector of the orbit block is not a smooth function of the geometry"
+            )));
+        }
+    }
+    let sym = (m_bar + m_bar.transpose()) * 0.5;
+    let in_basis = vectors.transpose() * sym * vectors;
+    let mut scaled = DMatrix::<f64>::zeros(s, s);
+    let cut = s - count;
+    for i in 0..s {
+        for j in 0..s {
+            let ki = i >= cut;
+            let kj = j >= cut;
+            let factor = match (ki, kj) {
+                (false, false) => 0.,
+                (true, true) => {
+                    let (si, sj) = (values[i].sqrt(), values[j].sqrt());
+                    -1. / (si * sj * (si + sj))
+                }
+                (true, false) | (false, true) => {
+                    let (lk, ld) = if ki {
+                        (values[i], values[j])
+                    } else {
+                        (values[j], values[i])
+                    };
+                    lk.powf(-0.5) / (lk - ld)
+                }
+            };
+            scaled[(i, j)] = in_basis[(i, j)] * factor;
+        }
+    }
+    Ok(vectors * scaled * vectors.transpose())
+}
+
+/// Reverse-mode adjoint of a translation-orbit Cholesky factorization (`Eri::Translated`): given
+/// `y` (`q^2 x r_col`) over the `q`-dimensional basis (`basis_to_lowdin` `m x q`, or `None` when
+/// `y` is already in the `m`-dimensional Lowdin frame), returns `(Z, C)` such that
+/// `sum_c <Y_c, dL_c> = <Z, dW[:, S]> - <C, dW[S, S]>`.
+pub fn translated_pivot_adjoint(
+    eri: &Eri,
+    columns_source: &dyn mandacaru_paw::pair_leaves::PairColumns,
+    basis_to_lowdin: Option<&DMatrix<f64>>,
+    y: &DMatrix<f64>,
+) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
+    use super::integrals::{packed_len, pair, unpack_pair};
+    let Eri::Translated {
+        m,
+        stored,
+        factors,
+        translations,
+        columns,
+        pivots,
+        kept,
+        ..
+    } = base_of(eri)
+    else {
+        return Err(invalid("expected a translation-orbit Cholesky factorization"));
+    };
+    let m_basis = *m;
+    let k_orbits = *stored;
+    let r_col = columns.len();
+    let q = basis_to_lowdin.map_or(m_basis, DMatrix::ncols);
+    let q2 = q * q;
+    if y.shape() != (q2, r_col) {
+        return Err(invalid(
+            "the leaf densities must have q^2 rows and one column per Cholesky factor",
+        ));
+    }
+    let n_pairs = packed_len(m_basis)?;
+    let cells = translations.orbital.len();
+    let stored_pivots = &pivots.as_slice()[..k_orbits];
+    let mut orbit_cols = Vec::with_capacity(k_orbits);
+    let mut all_pivots = Vec::with_capacity(r_col);
+    let mut cursor = 0;
+    for o in 0..k_orbits {
+        let start = cursor;
+        while cursor < r_col && columns[cursor].0 == o {
+            let t = columns[cursor].1;
+            let (pa, pb) = unpack_pair(stored_pivots[o]);
+            let map = &translations.orbital[t];
+            all_pivots.push(pair(map[pa], map[pb]));
+            cursor += 1;
+        }
+        orbit_cols.push(start..cursor);
+    }
+    if cursor != r_col {
+        return Err(invalid("translation-orbit columns are not grouped by orbit"));
+    }
+    let unpacked_all: Vec<(usize, usize)> = (0..n_pairs).map(unpack_pair).collect();
+    let back_pairs: Vec<Vec<usize>> = translations
+        .inverse
+        .iter()
+        .map(|inv| {
+            unpacked_all
+                .iter()
+                .map(|&(pa, pb)| pair(inv[pa], inv[pb]))
+                .collect()
+        })
+        .collect();
+    let f_slice = factors.as_slice();
+    let mut l_s = DMatrix::<f64>::zeros(r_col, r_col);
+    for col_c in 0..r_col {
+        let (o_c, t_c) = columns[col_c];
+        let back = &back_pairs[t_c];
+        for row_c in 0..r_col {
+            l_s[(row_c, col_c)] = f_slice[back[all_pivots[row_c]] * k_orbits + o_c];
+        }
+    }
+    let pack_col = |col: nalgebra::DVectorView<'_, f64>| -> Vec<f64> {
+        let mat_q = DMatrix::from_fn(q, q, |i, j| 0.5 * (col[i * q + j] + col[j * q + i]));
+        let mat_m = match basis_to_lowdin {
+            Some(c) => c * mat_q * c.transpose(),
+            None => mat_q,
+        };
+        let mut packed = vec![0.; n_pairs];
+        for p in 0..m_basis {
+            packed[pair(p, p)] = mat_m[(p, p)];
+            for r in 0..p {
+                packed[pair(p, r)] = 2. * mat_m[(p, r)];
+            }
+        }
+        packed
+    };
+    let shares: Vec<f64> = orbit_cols
+        .iter()
+        .map(|r| r.len() as f64 / cells as f64)
+        .collect();
+    let mut l_gen = y.clone();
+    let mut l_piv = DMatrix::<f64>::zeros(r_col, r_col);
+    let mut w_gen = DMatrix::<f64>::zeros(q2, r_col);
+    let mut w_piv = DMatrix::<f64>::zeros(r_col, r_col);
+    let mut work = vec![0.; n_pairs];
+    for o in (0..k_orbits).rev() {
+        let range = orbit_cols[o].clone();
+        let s_o = range.len();
+        let pivot_0 = stored_pivots[o];
+        let mut r_col_0 = columns_source.column(pivot_0)?;
+        if r_col_0.len() != n_pairs {
+            return Err(invalid("a pair column does not match the orbitals"));
+        }
+        if o > 0 {
+            if cells == 1 {
+                for a in 0..n_pairs {
+                    let mut sum = 0.;
+                    for op in 0..o {
+                        sum += f_slice[a * k_orbits + op] * f_slice[pivot_0 * k_orbits + op];
+                    }
+                    r_col_0[a] -= sum;
+                }
+            } else {
+                for back in &back_pairs {
+                    let row_p = back[pivot_0];
+                    let weighted: Vec<f64> = (0..o)
+                        .map(|op| f_slice[row_p * k_orbits + op] * shares[op])
+                        .collect();
+                    for a in 0..n_pairs {
+                        let mut sum = 0.;
+                        for op in 0..o {
+                            sum += f_slice[a * k_orbits + op] * weighted[op];
+                        }
+                        work[a] = sum;
+                    }
+                    for (slot, &a) in r_col_0.iter_mut().zip(back) {
+                        *slot -= work[a];
+                    }
+                }
+            }
+        }
+        let mut m_o = DMatrix::<f64>::identity(s_o, s_o);
+        let (values, vectors) = if s_o == 1 {
+            let top = r_col_0[pivot_0];
+            if top <= 0. {
+                return Err(invalid("a Coulomb pivot has no positive residual diagonal"));
+            }
+            m_o[(0, 0)] = 1. / top.sqrt();
+            (vec![top], DMatrix::<f64>::identity(1, 1))
+        } else {
+            let block = DMatrix::from_fn(s_o, s_o, |i, j| {
+                let ti = columns[range.start + i].1;
+                let tj = columns[range.start + j].1;
+                let pi = all_pivots[range.start + i];
+                let pj = all_pivots[range.start + j];
+                0.5 * (r_col_0[back_pairs[tj][pi]] + r_col_0[back_pairs[ti][pj]])
+            });
+            let (vals, vecs) = real_eigen(block)?;
+            let count = kept[o];
+            let cut = s_o - count;
+            for i in 0..s_o {
+                for j in 0..s_o {
+                    m_o[(i, j)] = (cut..s_o)
+                        .map(|l| vecs[(i, l)] * vecs[(j, l)] / vals[l].sqrt())
+                        .sum();
+                }
+            }
+            (vals, vecs)
+        };
+        let r_gen_o = l_gen.columns(range.start, s_o) * &m_o;
+        let mut r_piv_o = l_piv.columns(range.start, s_o) * &m_o;
+        let mut m_bar = DMatrix::<f64>::zeros(s_o, s_o);
+        for j in 0..s_o {
+            let packed_y = pack_col(l_gen.column(range.start + j));
+            for i in 0..s_o {
+                let back = &back_pairs[columns[range.start + i].1];
+                let dot: f64 = packed_y
+                    .iter()
+                    .enumerate()
+                    .map(|(a, &yv)| yv * r_col_0[back[a]])
+                    .sum();
+                m_bar[(i, j)] = dot;
+            }
+        }
+        let r_s = DMatrix::from_fn(r_col, s_o, |row, i| {
+            let back = &back_pairs[columns[range.start + i].1];
+            r_col_0[back[all_pivots[row]]]
+        });
+        m_bar += r_s.transpose() * l_piv.columns(range.start, s_o);
+        let a_bar = frechet_inv_sqrt(&values, &vectors, kept[o], &m_bar, o)?;
+        for i in 0..s_o {
+            for j in 0..s_o {
+                r_piv_o[(range.start + i, j)] += a_bar[(i, j)];
+            }
+        }
+        w_gen.columns_mut(range.start, s_o).copy_from(&r_gen_o);
+        let mut w_slice = w_piv.columns_mut(range.start, s_o);
+        w_slice += &r_piv_o;
+        if o > 0 {
+            let packed_r_gen: Vec<Vec<f64>> = (0..s_o).map(|i| pack_col(r_gen_o.column(i))).collect();
+            for op in 0..o {
+                let range_op = orbit_cols[op].clone();
+                let s_op = range_op.len();
+                let l_so_op = l_s.view((range.start, range_op.start), (s_o, s_op));
+                let mut gen_op = l_gen.columns_mut(range_op.start, s_op);
+                gen_op -= &r_gen_o * l_so_op;
+                let mut piv_op = l_piv.columns_mut(range_op.start, s_op);
+                piv_op -= &r_piv_o * l_so_op;
+                let cross = r_piv_o.transpose() * l_s.columns(range_op.start, s_op);
+                for i in 0..s_o {
+                    for j in 0..s_op {
+                        let back = &back_pairs[columns[range_op.start + j].1];
+                        let dot: f64 = packed_r_gen[i]
+                            .iter()
+                            .enumerate()
+                            .map(|(a, &rv)| rv * f_slice[back[a] * k_orbits + op])
+                            .sum();
+                        l_piv[(range.start + i, range_op.start + j)] -= dot + cross[(i, j)];
+                    }
+                }
+            }
+        }
+    }
+    Ok((w_gen, -(&w_piv + w_piv.transpose()) * 0.5))
+}
+
+fn pivot_adjoint_for_eri(
+    eri: &Eri,
+    plan: &PivotPlan,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
+    basis_to_lowdin: Option<&DMatrix<f64>>,
+    y: &DMatrix<f64>,
+    a: &DMatrix<f64>,
+) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
+    match base_of(eri) {
+        Eri::Translated { .. } => {
+            let cols = columns.ok_or_else(|| {
+                invalid("a translation-orbit Cholesky derivative needs the PAW supercell column source")
+            })?;
+            translated_pivot_adjoint(eri, cols, basis_to_lowdin, y)
+        }
+        _ => pivot_adjoint(&plan.triangle, y, a),
+    }
+}
+
+fn frechet_factor(values: &[f64], kept: &[bool], t: usize, s: usize) -> Result<f64> {
+    match (kept[t], kept[s]) {
+        (true, true) => Ok(1.),
+        (false, false) => Ok(0.),
+        (kept_t, _) => {
+            let (kept_idx, dropped_idx) = if kept_t { (t, s) } else { (s, t) };
+            let (lk, ld) = (values[kept_idx], values[dropped_idx]);
+            let scale = lk.abs().max(f64::MIN_POSITIVE);
+            let relative = (lk - ld).abs() / scale;
+            if relative < SINGULAR_GAP {
+                return Err(mandacaru_math::Error::Unsupported(format!(
+                    "the analytic force of a truncated double-factorized model is singular \
+                     here: a kept eigenvalue ({lk:.6e}) and a dropped one ({ld:.6e}) of one \
+                     Cholesky leaf coincide to {relative:.1e}, so the kept set is not a smooth \
+                     function of the geometry"
+                )));
+            }
+            Ok(lk / (lk - ld))
+        }
+    }
+}
+
 /// The Frechet derivative of the truncation `A -> A~ = sum_{t kept} lambda_t u_t u_t^T` of a leaf,
 /// applied (it is self-adjoint) to a symmetric `g`: `g_ts` in the eigenbasis is kept as it is
 /// between two kept eigenpairs, multiplied by `lambda_t / (lambda_t - lambda_s)` between a kept
@@ -230,29 +542,31 @@ pub fn frechet(split: &LeafSplit, g: &DMatrix<f64>, gap: &mut f64) -> Result<DMa
     let mut out = DMatrix::<f64>::zeros(n, n);
     for t in 0..n {
         for s in 0..n {
-            let factor = match (split.kept[t], split.kept[s]) {
-                (true, true) => 1.,
-                (false, false) => 0.,
-                (kept_t, _) => {
-                    let (kept, dropped) = if kept_t { (t, s) } else { (s, t) };
-                    let (lk, ld) = (values[kept], values[dropped]);
-                    let scale = lk.abs().max(f64::MIN_POSITIVE);
-                    let relative = (lk - ld).abs() / scale;
-                    if relative < SINGULAR_GAP {
-                        return Err(mandacaru_math::Error::Unsupported(format!(
-                            "the analytic force of a truncated double-factorized model is singular \
-                             here: a kept eigenvalue ({lk:.6e}) and a dropped one ({ld:.6e}) of one \
-                             Cholesky leaf coincide to {relative:.1e}, so the kept set is not a smooth \
-                             function of the geometry"
-                        )));
-                    }
-                    lk / (lk - ld)
-                }
-            };
-            out[(t, s)] = in_basis[(t, s)] * factor;
+            out[(t, s)] = in_basis[(t, s)] * frechet_factor(values, &split.kept, t, s)?;
         }
     }
     Ok(vectors * out * vectors.transpose())
+}
+
+/// Complex Hermitian counterpart of [`frechet`] for a spinor leaf `A = U diag(values) U^+`.
+pub fn spinor_frechet(
+    split: &SpinorLeafSplit,
+    g: &DMatrix<C64>,
+    gap: &mut f64,
+) -> Result<DMatrix<C64>> {
+    let n = g.nrows();
+    let (values, vectors) = (&split.values, &split.vectors);
+    if let Some((_, _, nearest)) = straddling_gap(values, &split.kept) {
+        *gap = gap.min(nearest);
+    }
+    let in_basis = vectors.adjoint() * g * vectors;
+    let mut out = DMatrix::<C64>::zeros(n, n);
+    for t in 0..n {
+        for s in 0..n {
+            out[(t, s)] = in_basis[(t, s)] * frechet_factor(values, &split.kept, t, s)?;
+        }
+    }
+    Ok(vectors * out * vectors.adjoint())
 }
 
 /// What a truncated double-factorized model adds to the variational force at fixed RDMs, relative
@@ -328,6 +642,19 @@ impl Truncation {
 pub fn truncation_response(
     ctx: &Context,
     eri: &Eri,
+    factorized: &DoubleFactorized,
+    orbitals: &DMatrix<f64>,
+    active_two: &[f64],
+) -> Result<Truncation> {
+    truncation_response_with(ctx, eri, None, factorized, orbitals, active_two)
+}
+
+/// [`truncation_response`] with an optional PAW-supercell `PairColumns` source for
+/// `Eri::Translated`.
+pub fn truncation_response_with(
+    ctx: &Context,
+    eri: &Eri,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
     factorized: &DoubleFactorized,
     orbitals: &DMatrix<f64>,
     active_two: &[f64],
@@ -438,7 +765,7 @@ pub fn truncation_response(
         let d = DMatrix::from_fn(n, n, |i, j| difference[(i * n + j, l)]);
         fock += base.factor(l) * orbitals * d;
     }
-    let (z, c) = pivot_adjoint(&plan.triangle, &difference, &full)?;
+    let (z, c) = pivot_adjoint_for_eri(eri, &plan, columns, Some(orbitals), &difference, &full)?;
     let probes = CrossingProbes {
         cuts,
         leaves: full,
@@ -446,6 +773,233 @@ pub fn truncation_response(
     };
     Ok(Truncation {
         orbitals: orbitals.clone(),
+        fock,
+        energy,
+        z,
+        c,
+        plan,
+        gap,
+        probes,
+    })
+}
+
+/// What a truncated double-factorized spinor model adds to the variational force at fixed RDMs,
+/// relative to the untruncated spinor model whose derivative `variational_gradient::spinor` takes.
+pub struct SpinorTruncation {
+    /// Change of the generalized Fock columns of the active spinors (`2m x n_act`), to add to
+    /// `general` at `model.orbital_indices`.
+    pub fock: DMatrix<C64>,
+    /// `E_df - E_dense` of the two-body energy at the active two-body density (Hartree).
+    pub energy: f64,
+    /// Pivot-side pieces over the Lowdin orthonormal frame (`m^2 x r` and `r x r`).
+    pub z: DMatrix<f64>,
+    pub c: DMatrix<f64>,
+    pub plan: Arc<PivotPlan>,
+    pub gap: f64,
+    pub probes: CrossingProbes,
+}
+
+impl SpinorTruncation {
+    /// The pivot-side pieces as a [`PairAction`] over the Lowdin frame `lowdin` (`m x m`, raw AO
+    /// coefficients).
+    pub fn into_action(self, lowdin: DMatrix<f64>) -> PairAction<'static> {
+        PairAction {
+            plan: self.plan,
+            frame: lowdin,
+            z: self.z,
+            c: self.c,
+            exact: &[],
+            crossing: Some(self.probes),
+        }
+    }
+}
+
+/// The response of the truncated double-factorized spinor model `factorized` to a change of the
+/// geometry, as a correction to the dense spinor one, at the active two-body density `active_two`
+/// (`n_act^4`, row-major `Gamma_{pqrs}`) over `active_indices` of `full_spinors` (`2m x 2m` in
+/// the Lowdin frame).
+pub fn spinor_truncation_response(
+    ctx: &Context,
+    eri: &Eri,
+    factorized: &SpinorFactorized,
+    full_spinors: &DMatrix<C64>,
+    active_indices: &[usize],
+    active_two: &[C64],
+) -> Result<SpinorTruncation> {
+    spinor_truncation_response_with(
+        ctx,
+        eri,
+        None,
+        factorized,
+        full_spinors,
+        active_indices,
+        active_two,
+    )
+}
+
+/// [`spinor_truncation_response`] with an optional PAW-supercell `PairColumns` source for
+/// `Eri::Translated`.
+pub fn spinor_truncation_response_with(
+    ctx: &Context,
+    eri: &Eri,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
+    factorized: &SpinorFactorized,
+    full_spinors: &DMatrix<C64>,
+    active_indices: &[usize],
+    active_two: &[C64],
+) -> Result<SpinorTruncation> {
+    let m = eri.m();
+    let n_full = 2 * m;
+    let n_act = active_indices.len();
+    if full_spinors.shape() != (n_full, n_full) || active_two.len() != n_act.pow(4) {
+        return Err(invalid(
+            "the spinor orbitals or active two-body density have the wrong shape",
+        ));
+    }
+    let v_act = DMatrix::from_fn(n_full, n_act, |i, a| full_spinors[(i, active_indices[a])]);
+    let plan = Arc::new(eri.fixed_pivot_plan()?);
+    let r = plan.rank();
+    let splits = factorized.split_leaves(eri, &v_act)?;
+    if splits.iter().filter(|s| !s.augmentation).count() != r
+        || splits.iter().take(r).any(|s| s.augmentation)
+    {
+        return Err(invalid(
+            "the Cholesky leaves of the spinor double-factorized model are not the pivots of the integrals",
+        ));
+    }
+    let n2 = n_act * n_act;
+    let m2 = m * m;
+    let _memory = ctx.reserve(product(&[n2.max(m2), r.max(1), 6 * 16])?)?;
+    let _triangles = ctx.reserve(product(&[r.max(1), r.max(1), 2 * 8])?)?;
+
+    // P[(p, r), (q, s)] = 1/2 (Gamma_{pqrs} + Gamma_{qpsr}).
+    let mut pair = DMatrix::<C64>::zeros(n2, n2);
+    for p in 0..n_act {
+        for q in 0..n_act {
+            for r_idx in 0..n_act {
+                for s in 0..n_act {
+                    let g1 = active_two[((p * n_act + q) * n_act + r_idx) * n_act + s];
+                    let g2 = active_two[((q * n_act + p) * n_act + s) * n_act + r_idx];
+                    pair[(p * n_act + r_idx, q * n_act + s)] = (g1 + g2) * 0.5;
+                }
+            }
+        }
+    }
+
+    let flat_c = |x: &DMatrix<C64>| -> Vec<C64> {
+        let mut v = Vec::with_capacity(n2);
+        for i in 0..n_act {
+            for j in 0..n_act {
+                v.push(x[(i, j)]);
+            }
+        }
+        v
+    };
+    let mut full = DMatrix::<C64>::zeros(n2, r);
+    let mut cut = DMatrix::<C64>::zeros(n2, r);
+    for (l, split) in splits.iter().take(r).enumerate() {
+        full.set_column(l, &nalgebra::DVector::from_vec(flat_c(&split.full())));
+        cut.set_column(l, &nalgebra::DVector::from_vec(flat_c(&split.truncated())));
+    }
+    let m_dense = &pair * &full;
+    let m_cut = &pair * &cut;
+    let e_dense: f64 = full
+        .iter()
+        .zip(m_dense.iter())
+        .map(|(a, m)| (*a * *m).re)
+        .sum();
+    let e_cut: f64 = cut
+        .iter()
+        .zip(m_cut.iter())
+        .map(|(a, m)| (*a * *m).re)
+        .sum();
+    let energy = 0.5 * (e_cut - e_dense);
+
+    // G_pr = 1/2 (conj(M_pr) + M_rp) so Re(tr(G^+ dA)) = Re(sum M_pr dA_pr) for Hermitian dA.
+    let hermitian_from_flat = |mat: &DMatrix<C64>, l: usize| -> DMatrix<C64> {
+        DMatrix::from_fn(n_act, n_act, |p, r_idx| {
+            let m_pr = mat[(p * n_act + r_idx, l)];
+            let m_rp = mat[(r_idx * n_act + p, l)];
+            (m_pr.conj() + m_rp) * 0.5
+        })
+    };
+
+    let v_up = v_act.rows(0, m).into_owned();
+    let v_dn = v_act.rows(m, m).into_owned();
+    let full_up = full_spinors.rows(0, m).into_owned();
+    let full_dn = full_spinors.rows(m, m).into_owned();
+
+    let to_lowdin_real = |d: &DMatrix<C64>| -> Vec<f64> {
+        let low = &v_up * d * v_up.adjoint() + &v_dn * d * v_dn.adjoint();
+        let mut out = Vec::with_capacity(m2);
+        for i in 0..m {
+            for j in 0..m {
+                out.push(0.5 * (low[(i, j)].re + low[(j, i)].re));
+            }
+        }
+        out
+    };
+
+    let base = base_of(eri);
+    let mut gap = f64::INFINITY;
+    let mut cuts = Vec::new();
+    let mut fock = DMatrix::<C64>::zeros(n_full, n_act);
+    let mut y_lowdin = DMatrix::<f64>::zeros(m2, r);
+    let mut a_lowdin = DMatrix::<f64>::zeros(m2, r);
+
+    for (l, split) in splits.iter().take(r).enumerate() {
+        if let Some((t, s, relative)) = straddling_gap(&split.values, &split.kept) {
+            if relative < MIN_TRUNCATION_GAP {
+                return Err(mandacaru_math::Error::Unsupported(format!(
+                    "the analytic force of a truncated double-factorized spinor model is refused: \
+                     the kept and the dropped eigenvalue of Cholesky leaf {l} differ in magnitude \
+                     by a fraction {relative:.2e} of the kept one, below {MIN_TRUNCATION_GAP:.0e}: \
+                     the two are at a crossing, which of them the model keeps is not defined and \
+                     the truncated energy can jump within a displacement as small as the gap's; \
+                     change the truncation"
+                )));
+            }
+            let (kept, dropped) = (split.values[t], split.values[s]);
+            let (a_abs, b_abs) = (kept.abs(), dropped.abs());
+            let ut = split.vectors.column(t);
+            let us = split.vectors.column(s);
+            let dir_act = (ut * ut.adjoint())
+                * C64::new((b_abs / (a_abs * a_abs)) * kept.signum(), 0.)
+                - (us * us.adjoint())
+                    * C64::new(dropped.signum() / a_abs.max(f64::MIN_POSITIVE), 0.);
+            cuts.push(CutLeaf {
+                leaf: l,
+                gap: relative,
+                direction: to_lowdin_real(&dir_act),
+            });
+        }
+        let g_cut_l = hermitian_from_flat(&m_cut, l);
+        let g_dense_l = hermitian_from_flat(&m_dense, l);
+        let image = spinor_frechet(split, &g_cut_l, &mut gap)?;
+        let d_l = image - g_dense_l;
+
+        let l_mat = base.factor(l);
+        let l_c = l_mat.map(|x| C64::new(x, 0.));
+        let a_full_act = full_up.adjoint() * &l_c * &v_up + full_dn.adjoint() * &l_c * &v_dn;
+        fock += a_full_act * &d_l;
+
+        y_lowdin.set_column(l, &DVector::from_vec(to_lowdin_real(&d_l)));
+        let mut l_flat = Vec::with_capacity(m2);
+        for i in 0..m {
+            for j in 0..m {
+                l_flat.push(l_mat[(i, j)]);
+            }
+        }
+        a_lowdin.set_column(l, &DVector::from_vec(l_flat));
+    }
+    cuts.sort_by(|a, b| a.gap.total_cmp(&b.gap));
+    let (z, c) = pivot_adjoint_for_eri(eri, &plan, columns, None, &y_lowdin, &a_lowdin)?;
+    let probes = CrossingProbes {
+        cuts,
+        leaves: a_lowdin,
+        slot: factorized.crossing_slot(),
+    };
+    Ok(SpinorTruncation {
         fock,
         energy,
         z,
@@ -609,7 +1163,18 @@ impl MolecularIntegrals {
         let (n2, r) = probes.leaves.shape();
         let mut y = DMatrix::<f64>::zeros(n2, r);
         y.set_column(cut.leaf, &DVector::from_column_slice(&cut.direction));
-        let (z, c) = pivot_adjoint(&plan.triangle, &y, &probes.leaves)?;
+        let eri = self.eri()?;
+        let overlap = DMatrix::from_row_slice(self.m(), self.m(), self.overlap.as_slice());
+        let basis_to_lowdin = &overlap * &self.lowdin * frame;
+        let columns = self.paw_supercell.as_ref().map(|s| s.columns.as_ref());
+        let (z, c) = pivot_adjoint_for_eri(
+            &eri,
+            plan,
+            columns,
+            Some(&basis_to_lowdin),
+            &y,
+            &probes.leaves,
+        )?;
         let action = PairAction {
             plan: Arc::clone(plan),
             frame: frame.clone(),
@@ -737,6 +1302,9 @@ impl MolecularIntegrals {
         prepared.require_matches(action)?;
         if let (Some(probes), Some(crossing)) = (&action.crossing, prepared.crossing) {
             *probes.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(crossing);
+        }
+        if let Some(source) = &self.paw_supercell {
+            return self.paw_supercell_pair_action_gradient(source, action);
         }
         self.context.run(|| {
             let ctx = &self.context;
@@ -888,6 +1456,85 @@ impl MolecularIntegrals {
         })
     }
 
+    fn paw_supercell_pair_action_gradient(
+        &self,
+        source: &super::integrals::PawSupercellSource,
+        action: &PairAction<'_>,
+    ) -> Result<(Vec<f64>, DMatrix<f64>)> {
+        let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
+        let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
+        let s_half = &overlap * &self.lowdin;
+        let c = &s_half * &action.frame;
+        let mut pivots = Vec::with_capacity(r);
+        let mut unit_pairs = Vec::with_capacity(r);
+        let mut z_tilde = Vec::with_capacity(r);
+        let mut forms: Vec<(f64, DMatrix<f64>)> = Vec::with_capacity(2 * r + r + action.exact.len());
+        for s in 0..r {
+            let (a, b) = action.plan.orbitals(s);
+            pivots.push((a, b));
+            let mut e_s = DMatrix::<f64>::zeros(m, m);
+            e_s[(a, b)] += 0.5;
+            e_s[(b, a)] += 0.5;
+            let z_s = DMatrix::from_fn(q, q, |i, j| {
+                0.5 * (action.z[(i * q + j, s)] + action.z[(j * q + i, s)])
+            });
+            let z_low = &c * z_s * c.transpose();
+            forms.push((0.5, &z_low + &e_s));
+            forms.push((-0.5, &z_low - &e_s));
+            z_tilde.push(z_low);
+            unit_pairs.push(e_s);
+        }
+        if r > 0 {
+            let (mu, v) = real_eigen(-(&action.c + action.c.transpose()) * 0.5)?;
+            for k in 0..r {
+                if mu[k].abs() <= 1e-16 {
+                    continue;
+                }
+                let mut rho_k = DMatrix::<f64>::zeros(m, m);
+                for s in 0..r {
+                    rho_k += &unit_pairs[s] * v[(s, k)];
+                }
+                forms.push((2. * mu[k], rho_k));
+            }
+        }
+        for form in action.exact {
+            forms.push((-form.lambda, &c * form.dense() * c.transpose()));
+        }
+        let two = crate::periodic::paw::two_body_gradient_without_onsite_on(
+            &self.context,
+            &source.setup,
+            source.mesh,
+            &self.lowdin,
+            &forms,
+            &source.engine,
+        )?;
+        let cells = product(&source.mesh)?;
+        let atoms = source.setup.centers.len();
+        let per_atom = two.total();
+        let mut total = vec![0.; product(&[cells, atoms, 3])?];
+        for cell in 0..cells {
+            for (atom, g) in per_atom.iter().enumerate() {
+                for axis in 0..3 {
+                    total[(cell * atoms + atom) * 3 + axis] = g[axis] / cells as f64;
+                }
+            }
+        }
+        let mut kappas = Vec::with_capacity(r);
+        for s in 0..r {
+            let mut kappa = z_tilde[s].clone();
+            for sp in 0..r {
+                let w = -2. * action.c[(s, sp)];
+                if w != 0. {
+                    kappa += &unit_pairs[sp] * w;
+                }
+            }
+            kappas.push(kappa);
+        }
+        let m_low = source.coulomb.pair_frame_gradient(&kappas, &pivots)?;
+        let frame_gradient = &s_half * m_low;
+        Ok((total, inverse_root_adjoint(&overlap, &frame_gradient)?))
+    }
+
     /// The pivot-side differential of the Nystrom-consistent derivative of the Coulomb forms of
     /// `densities` ([`forms_pair_action`]): the correction to add to
     /// [`MolecularIntegrals::fixed_density_gradient`] (with the returned frame matrix subtracted
@@ -904,5 +1551,116 @@ impl MolecularIntegrals {
             .solve(&densities.frame)
             .ok_or_else(|| invalid("the Lowdin matrix is singular"))?;
         forms_pair_action(&eri, &canonical, densities.frame.clone(), &densities.two)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrals::{cholesky_by_translation_orbits, packed_len, pair, Translations};
+    use mandacaru_paw::pair_leaves::PairColumns;
+
+    struct MatrixCols {
+        m: usize,
+        w: DMatrix<f64>,
+    }
+
+    impl PairColumns for MatrixCols {
+        fn m(&self) -> usize {
+            self.m
+        }
+        fn departures(&self) -> (f64, f64) {
+            (0., 0.)
+        }
+        fn diagonal(&self) -> Result<Vec<f64>> {
+            Ok((0..self.w.nrows()).map(|i| self.w[(i, i)]).collect())
+        }
+        fn column(&self, pivot: usize) -> Result<Vec<f64>> {
+            Ok((0..self.w.nrows()).map(|i| self.w[(i, pivot)]).collect())
+        }
+    }
+
+    #[test]
+    fn translated_pivot_adjoint_matches_finite_differences() {
+        let ctx = Context::new(Some(1), 1 << 24).unwrap();
+        let m = 4usize;
+        let n = packed_len(m).unwrap();
+        // 2-cell translation swapping (0, 1) <-> (2, 3).
+        let translations = Arc::new(Translations::new(vec![vec![0, 1, 2, 3], vec![2, 3, 0, 1]]).unwrap());
+        let build_w = |eps: f64| -> DMatrix<f64> {
+            let mut v = DMatrix::<f64>::zeros(n, 4);
+            for a in 0..n {
+                v[(a, 0)] = ((a + 1) as f64).sin() + 0.1 * eps * ((a + 2) as f64).cos();
+                v[(a, 1)] = ((a + 3) as f64).cos() - 0.05 * eps * ((a + 1) as f64).sin();
+            }
+            // Symmetrize under translation.
+            let mut w = DMatrix::<f64>::zeros(n, n);
+            for a in 0..n {
+                let (pa, pb) = crate::integrals::unpack_pair(a);
+                let ta = pair(translations.orbital[1][pa], translations.orbital[1][pb]);
+                for b in 0..n {
+                    let (qa, qb) = crate::integrals::unpack_pair(b);
+                    let tb = pair(translations.orbital[1][qa], translations.orbital[1][qb]);
+                    let val = (0..2).map(|k| v[(a, k)] * v[(b, k)] + v[(ta, k)] * v[(tb, k)]).sum::<f64>();
+                    w[(a, b)] = val;
+                }
+            }
+            for i in 0..n {
+                let (pa, pb) = crate::integrals::unpack_pair(i);
+                let ti = pair(translations.orbital[1][pa], translations.orbital[1][pb]);
+                w[(i, i)] += 0.5 + 0.03 * eps * ((i.min(ti)) as f64 + 1.).sin();
+            }
+            w
+        };
+        let w0 = build_w(0.);
+        let cols0 = MatrixCols { m, w: w0.clone() };
+        let eri0 = cholesky_by_translation_orbits(&ctx, &cols0, &translations, 0.2, None).unwrap();
+        let plan = eri0.fixed_pivot_plan().unwrap();
+        let r_col = plan.rank();
+        let y = DMatrix::from_fn(m * m, r_col, |i, c| {
+            let (p, q) = (i / m, i % m);
+            ((p + q + 1) as f64 * (c + 1) as f64).sin() * 0.1
+        });
+        let (z, c_mat) = translated_pivot_adjoint(&eri0, &cols0, None, &y).unwrap();
+
+        let eval = |eps: f64| -> f64 {
+            let w = build_w(eps);
+            let cols = MatrixCols { m, w };
+            let eri = cholesky_by_translation_orbits(
+                &ctx,
+                &cols,
+                &translations,
+                0.2,
+                Some((eri0.pivots().unwrap(), eri0.kept().unwrap())),
+            )
+            .unwrap();
+            let mut sum = 0.;
+            for col in 0..r_col {
+                let l_mat = eri.factor(col);
+                for p in 0..m {
+                    for q in 0..m {
+                        sum += y[(p * m + q, col)] * l_mat[(p, q)];
+                    }
+                }
+            }
+            sum
+        };
+        let h = 1e-6;
+        let fd = (eval(h) - eval(-h)) / (2. * h);
+        let dw = (build_w(h) - build_w(-h)) / (2. * h);
+        let mut analytic = 0.;
+        for s in 0..r_col {
+            let ps = plan.pivots[s];
+            for p in 0..m {
+                for q in 0..m {
+                    analytic += z[(p * m + q, s)] * dw[(pair(p, q), ps)];
+                }
+            }
+            for sp in 0..r_col {
+                analytic -= c_mat[(s, sp)] * dw[(ps, plan.pivots[sp])];
+            }
+        }
+        let miss = (analytic - fd).abs();
+        assert!(miss < 1e-9, "analytic={analytic:.12} fd={fd:.12} miss={miss:.3e}");
     }
 }

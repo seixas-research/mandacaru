@@ -199,13 +199,13 @@ class TestTheOptionChecks:
         with pytest.raises(ValueError, match="not periodic"):
             atoms.get_potential_energy()
 
-    def test_a_charged_cell_is_refused(self):
+    def test_a_charged_cell_runs_cleanly(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),
                       pbc=[True, False, False])
         atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, charge=1,
                                trace=False, **REAL)
-        with pytest.raises(ValueError, match="neutral"):
-            atoms.get_potential_energy()
+        energy = atoms.get_potential_energy()
+        assert np.isfinite(energy)
 
     @pytest.mark.parametrize("method", ["subspace-vqe", "subspace-adapt-vqe"])
     def test_a_method_without_a_periodic_form_is_refused_on_a_crystal(self, method):
@@ -323,6 +323,42 @@ class TestTheArchitectureSearches:
             assert len(bloch_prob.pool_labels) < len(real_prob.pool_labels)
             res_bloch = bloch_prob.search(max_steps=16, max_length=4, seed=3)
             assert res_bloch["energy_ha"] == pytest.approx(calc.result.energy_hartree, abs=5e-3)
+
+    def test_native_bloch_model_k_space_mp2_preserves_momentum(self):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                      cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
+        with Mandacaru(
+            method="vqe",
+            atoms=atoms,
+            basis="HAO",
+            grid_spacing=0.45,
+            kpts=GAMMA2,
+            active_space={"method": "mp2", "orbitals": 3},
+            trace=False,
+        ) as calc:
+            atoms.calc = calc
+            atoms.get_potential_energy()
+            bloch_model = calc.result.hamiltonian
+            _, mesh, orbital_k = calc.native_reference.bloch_model(
+                json.dumps({"method": "mp2", "orbitals": 3})
+            )
+            assert tuple(mesh) == (2, 1, 1)
+            assert len(orbital_k) == 3
+            occs = bloch_model.selection_occupations
+            assert occs is not None
+            assert np.all((occs >= -1e-12) & (occs <= 2.0 + 1e-12))
+            # Check momentum conservation on the two-body tensor (< 1e-12 leak).
+            g = bloch_model.two_body
+            for p in range(3):
+                for q in range(3):
+                    for r in range(3):
+                        for s in range(3):
+                            conserves = all(
+                                (orbital_k[p][a] + orbital_k[q][a] - orbital_k[r][a] - orbital_k[s][a]) % mesh[a] == 0
+                                for a in range(3)
+                            )
+                            if not conserves:
+                                assert abs(g[p, q, r, s]) < 1e-12
 
 
 class TestTheUnfoldedMeanField:
@@ -772,11 +808,13 @@ class TestTheSpinOrbitPawSupercell:
         spectral = atoms.calc.get_spectral_function(eta=0.1)
         assert np.allclose(spectral.sum_rule, 1.0, atol=1e-10)
 
-    def test_the_finite_size_corrections_are_refused_by_name(self):
+    def test_the_finite_size_corrections_run_on_spin_orbit_crystal(self):
         atoms = spin_orbit_chain()
         atoms.get_potential_energy()
-        with pytest.raises(NotImplementedError, match="spin-free density matrices"):
-            atoms.calc.finite_size_correction("mpc")
+        mpc = atoms.calc.finite_size_correction("mpc")
+        kzk = atoms.calc.finite_size_correction("kzk")
+        assert np.isfinite(mpc.correction_per_cell)
+        assert np.isfinite(kzk.correction_per_cell)
 
     def test_k_space_spinor_active_space_and_double_factorized_run(self):
         """Spinor ``crystal_orbitals='k-space'`` supports energy-ordered Kramers-pair active
@@ -928,3 +966,166 @@ class TestTheBasisBlockOfAPawSupercell:
         atoms.get_potential_energy()
         self.check(parse_output(str(tmp_path / "so.log"))["basis"], atoms, "1 x 1 x 1",
                    [("Cl", 1, 4), ("H", 1, 1)])
+
+
+class TestCorrelatedBandStructure:
+    """Decision 2: correlated quasiparticle bands between mesh points via Wigner-Seitz
+    Fourier interpolation of ``E^QP(k_mesh) - eps^MF(k_mesh)`` added onto unfolded ``eps^MF(k)``."""
+
+    def test_correlated_bands_match_spectral_on_mesh_and_interpolate_periodically(self):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
+                      cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
+        atoms.calc = Mandacaru(
+            method="adapt-vqe",
+            basis={"name": "HAO", "virtual_orbitals": 0},
+            grid_spacing=0.45,
+            kpts=GAMMA2,
+            crystal_orbitals="k-space",
+            max_iterations=8,
+            trace=False,
+        )
+        atoms.get_potential_energy()
+        calc = atoms.calc
+        spec = calc.get_spectral_function(eta=0.1)
+        mf_band = calc.band_structure(path="GX", npoints=5)
+        qp_band = calc.band_structure(path="GX", npoints=5, correlated=True)
+        assert qp_band.energies.shape == mf_band.energies.shape
+        assert qp_band.reference == pytest.approx(spec.chemical_potential, abs=1e-12)
+
+        # At the commensurate mesh points (Gamma and X), interpolated bands match SpectralFunction.bands().
+        qp_mesh = np.sort(spec.bands(spin=0), axis=-1)
+        assert np.allclose(qp_band.energies[0, 0, :], qp_mesh[0, :], atol=1e-10)
+        assert np.allclose(qp_band.energies[0, -1, :], qp_mesh[1, :], atol=1e-10)
+
+        # Correlated shift is non-zero (not clipped or equal to mean-field).
+        assert np.max(np.abs(qp_band.energies - mf_band.energies)) > 1e-3
+
+        # Periodicity: eps(k + G) == eps(k) to < 1e-12 eV.
+        k_base = [("K0", [0.125, 0.0, 0.0]), ("K1", [0.375, 0.0, 0.0])]
+        k_shift = [("S0", [1.125, 0.0, 0.0]), ("S1", [1.375, -1.0, 2.0])]
+        e_base = calc.band_structure(path=k_base, npoints=2, correlated=True).energies
+        e_shift = calc.band_structure(path=k_shift, npoints=2, correlated=True).energies
+        assert np.allclose(e_base, e_shift, atol=1e-12)
+
+
+class TestKSpaceTapering:
+    """K3: Z2 momentum-parity tapering on ``crystal_orbitals='k-space'``."""
+
+    def test_k_space_tapering_recovers_z2_parity_and_preserves_energy(self):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.75, 0, 0]],
+                      cell=np.diag([2.4, 5.0, 5.0]), pbc=True)
+        for mesh, active in [((2, 1, 1), None), ((4, 1, 1), {"orbitals": 4, "method": "energy"})]:
+            c_plain = Mandacaru(
+                method="vqe",
+                basis={"name": "HAO", "virtual_orbitals": 0},
+                grid_spacing=0.35,
+                kpts={"size": mesh, "gamma": True},
+                crystal_orbitals="k-space",
+                active_space=active,
+                taper=False,
+                trace=False,
+            )
+            atoms.calc = c_plain
+            e_plain = atoms.get_potential_energy()
+
+            c_taper = Mandacaru(
+                method="vqe",
+                basis={"name": "HAO", "virtual_orbitals": 0},
+                grid_spacing=0.35,
+                kpts={"size": mesh, "gamma": True},
+                crystal_orbitals="k-space",
+                active_space=active,
+                taper=True,
+                trace=False,
+            )
+            atoms.calc = c_taper
+            e_taper = atoms.get_potential_energy()
+
+            assert c_taper.problem.taper is not None
+            assert c_taper.problem.num_qubits < c_plain.problem.num_qubits
+            assert c_taper.problem.taper["spatial"] >= 1
+            assert abs(e_taper - e_plain) < 1e-10 * HARTREE_TO_EV
+
+
+class TestPawSupercellStress:
+    """Stage 6d: analytic crystal stress on PAW-LCAO supercells."""
+
+    @staticmethod
+    def _h2_chain(method="adapt-vqe", **extra):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
+                      cell=[[3.0, 0.15, 0.0], [0.0, 4.0, 0.1], [0.0, 0.0, 4.0]], pbc=True)
+        atoms.calc = Mandacaru(
+            method=method,
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+            grid_spacing=0.25,
+            kpts={"size": (2, 1, 1), "gamma": True},
+            trace=False,
+            **extra,
+        )
+        return atoms
+
+    def test_paw_supercell_variational_stress_matches_central_fd(self):
+        atoms = self._h2_chain(method="adapt-vqe")
+        stress_voigt = atoms.get_stress()
+        stress_mat = atoms.get_stress(voigt=False)
+        assert stress_voigt.shape == (6,)
+        assert stress_mat.shape == (3, 3)
+        assert atoms.calc.result.stress_details["scheme"] == "analytic"
+
+        # Central FD of energy per primitive cell against Voigt components 0 (xx) and 5 (xy).
+        h = 1e-4
+        base_cell = atoms.cell.array.copy()
+        vol = abs(np.linalg.det(base_cell))
+        for (a, b), voigt_idx in [((0, 0), 0), ((0, 1), 5)]:
+            energies = []
+            for sign in (1.0, -1.0):
+                strain = np.eye(3)
+                strain[a, b] += sign * h
+                if a != b:
+                    strain[b, a] += sign * h
+                strained = atoms.copy()
+                strained.set_cell(base_cell @ strain.T, scale_atoms=True)
+                strained.calc = Mandacaru(
+                    method="adapt-vqe",
+                    basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+                    grid_spacing=0.25,
+                    kpts={"size": (2, 1, 1), "gamma": True},
+                    trace=False,
+                )
+                energies.append(strained.get_potential_energy())
+            factor = 1.0 if a == b else 2.0
+            fd_stress = (energies[0] - energies[1]) / (2.0 * h * factor * vol)
+            assert abs(stress_voigt[voigt_idx] - fd_stress) < 1e-5
+
+    def test_paw_supercell_device_stress_matches_statevector(self):
+        common = dict(
+            method="vqe",
+            mapping="jordan_wigner",
+            active_space={"orbitals": 2, "frozen": [0]},
+            optimizer=SLSQP,
+            crystal_orbitals="real-space",
+        )
+        sv_atoms = self._h2_chain(**common)
+        sv_stress = sv_atoms.get_stress()
+
+        dev_atoms = self._h2_chain(
+            **common,
+            execute_circuits=True,
+            measurement_budget={"circuit_instances": 10000},
+        )
+        dev_stress = dev_atoms.get_stress()
+        assert dev_atoms.calc.result.stress_details["density_matrices"] == "measured on the device"
+        assert np.allclose(dev_stress, sv_stress, atol=1e-6)
+
+    def test_hao_crystal_still_refuses_stress_before_work(self):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
+                      cell=np.diag([3.0, 4.0, 4.0]), pbc=True)
+        atoms.calc = Mandacaru(
+            method="vqe",
+            basis={"name": "HAO", "virtual_orbitals": 0},
+            grid_spacing=0.35,
+            kpts={"size": (2, 1, 1), "gamma": True},
+            trace=False,
+        )
+        with pytest.raises(NotImplementedError, match="band limit"):
+            atoms.get_stress()

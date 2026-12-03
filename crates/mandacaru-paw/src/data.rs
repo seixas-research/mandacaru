@@ -68,14 +68,13 @@ pub struct Species {
     pub frozen_core: Option<FrozenCore>,
     pub dft_constant: f64,
     pub relativistic_exchange: bool,
-    /// Why this species' frozen core has no Hartree-Fock / screened-hybrid exchange operator (its
-    /// record carries no core states, or a subshell is partially filled, or the states do not
-    /// reproduce the stored core density), naming the element; `None` for an empty core and for a
-    /// core whose core-valence exchange is in `Channel::core_exchange` and `ScreenedAtom::core_exchange`.
-    /// Semilocal Kohn-Sham never reads it.
+    /// Why this species' frozen core has no Hartree-Fock exchange operator (its record carries no
+    /// core states for a nonzero core, or the states do not reproduce the stored core density),
+    /// naming the element; `None` for an empty core and for a core whose core-valence exchange is
+    /// in `Channel::core_exchange`. Semilocal Kohn-Sham never reads it.
     pub core_refusal: Option<String>,
     /// Whether a screened hybrid is available: empty core or a valid closed `FrozenCore`
-    /// (`core_refusal.is_none()`).
+    /// (`core_refusal.is_none()` and all core subshells closed).
     pub hybrid_core_supported: bool,
     /// The spin-orbit channels of a fully relativistic dataset (empty unless the molecule was
     /// built with spin-orbit allowed): read as the crystal reads them
@@ -131,11 +130,14 @@ fn core_support(
     }
     let electrons = atomic_number as f64 - charge;
     match states.map(|s| FrozenCore::from_states(symbol, r, density, electrons, s)) {
-        Some(Ok(core)) => CoreSupport {
-            frozen: Some(core),
-            refusal: None,
-            hybrid: true,
-        },
+        Some(Ok(core)) => {
+            let hybrid = core.is_closed();
+            CoreSupport {
+                frozen: Some(core),
+                refusal: None,
+                hybrid,
+            }
+        }
         Some(Err(reason)) => CoreSupport {
             frozen: None,
             refusal: Some(reason),

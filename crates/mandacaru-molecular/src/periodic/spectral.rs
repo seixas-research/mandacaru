@@ -458,9 +458,7 @@ impl crate::MeanField {
         }
         let unsupported = |what: &str| {
             mandacaru_math::Error::Unsupported(format!(
-                "{what} is not available for an active space of a spinor (generalized \
-                 Hartree-Fock) reference: its pairs are selected by orbital energy, with 'frozen' \
-                 and 'orbitals' only"
+                "{what} is not available for an active space of a k-space spinor reference"
             ))
         };
         let method_name = if spec["method"].is_null() {
@@ -470,13 +468,37 @@ impl crate::MeanField {
                 .as_str()
                 .ok_or_else(|| invalid("active-space method must be a string"))?
         };
-        if ActiveSpaceMethod::parse(method_name) != Some(ActiveSpaceMethod::Energy) {
-            return Err(unsupported(&format!(
-                "the selection method {method_name:?}"
+        let Some(method) = ActiveSpaceMethod::parse(method_name) else {
+            return Err(invalid(format!(
+                "unknown active-space method {method_name:?}; expected 'energy' or 'mp2'"
             )));
+        };
+        if method == ActiveSpaceMethod::DlpnoMp2 {
+            return Err(unsupported("the selection method \"dlpno-mp2\""));
+        }
+        let threshold = match &spec["threshold"] {
+            Value::Null | Value::Bool(false) => None,
+            Value::Bool(true) => Some(1e-3),
+            v => Some(
+                v.as_f64()
+                    .filter(|v| v.is_finite() && *v > 0. && *v < 2.)
+                    .ok_or_else(|| {
+                        invalid("occupation threshold must be positive and below two")
+                    })?,
+            ),
+        };
+        if threshold.is_some() && method == ActiveSpaceMethod::Energy {
+            return Err(invalid("an occupation threshold requires MP2 ranking"));
+        }
+        if method != ActiveSpaceMethod::Energy && spec["orbitals"].is_array() {
+            return Err(invalid("explicit orbital indices require energy ordering"));
+        }
+        if method != ActiveSpaceMethod::Energy && wants_symmetry {
+            return Err(unsupported(
+                "point-group symmetry labeling with MP2 natural-orbital selection",
+            ));
         }
         for key in [
-            "threshold",
             "correlating_pairs",
             "pno_cutoff",
             "full_domains",
@@ -502,8 +524,40 @@ impl crate::MeanField {
         if frozen.iter().any(|&k| k >= full) {
             return Err(invalid("frozen Kramers pairs must be fully occupied"));
         }
+        let mut mp2_rotation = DMatrix::<C64>::identity(n, n);
+        let mut mp2_occupations = Vec::new();
+        let mut mp2_energy = None;
+        let mut mp2_occ_density = None;
+        if method == ActiveSpaceMethod::Mp2 {
+            let eri = integrals.eri()?;
+            let mp2 = crate::correlation::spinor_natural_orbitals(
+                &integrals.context,
+                &eri,
+                &bloch,
+                &sorted_energies,
+                electrons,
+                integrals.exchange_madelung()?,
+                Some((mesh, &labels)),
+            )?;
+            bloch = &bloch * &mp2.rotation;
+            if let Some(rm) = mp2.rotated_momenta {
+                labels = rm;
+            }
+            mp2_rotation = mp2.rotation;
+            mp2_occupations = mp2.pair_occupations;
+            mp2_energy = Some(mp2.correlation_energy);
+            mp2_occ_density = Some(mp2.occupied_density);
+            if let Some(t) = threshold {
+                for (k, &occ) in mp2_occupations[..full].iter().enumerate() {
+                    if 2. - occ < t && !frozen.contains(&k) {
+                        frozen.push(k);
+                    }
+                }
+                frozen.sort_unstable();
+            }
+        }
         let candidates: Vec<usize> = (0..m).filter(|k| !frozen.contains(k)).collect();
-        let active: Vec<usize> = match &spec["orbitals"] {
+        let mut active: Vec<usize> = match &spec["orbitals"] {
             Value::Null => candidates,
             Value::Array(_) => indices(&spec["orbitals"], m)?,
             Value::Number(num) => {
@@ -551,6 +605,9 @@ impl crate::MeanField {
             }
             _ => return Err(invalid("invalid active orbital selection")),
         };
+        if let Some(t) = threshold {
+            active.retain(|&k| k < occupied_pairs || mp2_occupations[k] >= t);
+        }
         if active.is_empty()
             || active.iter().any(|k| frozen.contains(k))
             || (0..occupied_pairs).any(|k| !frozen.contains(&k) && !active.contains(&k))
@@ -559,29 +616,52 @@ impl crate::MeanField {
                 "occupied Kramers pairs must be frozen or active, and the active space must be nonempty",
             ));
         }
-        // No exactly degenerate group of Bloch spinors may be cut.
-        let role = |spinor: usize| {
-            let k = spinor / 2;
-            if frozen.contains(&k) {
-                0
-            } else if active.contains(&k) {
-                1
-            } else {
-                2
+        let _ = mp2_occ_density;
+        // No exactly degenerate group of Bloch spinors / natural pairs may be cut.
+        if method == ActiveSpaceMethod::Mp2 {
+            let role_pair = |k: usize| {
+                if frozen.contains(&k) {
+                    0
+                } else if active.contains(&k) {
+                    1
+                } else {
+                    2
+                }
+            };
+            for group in clusters(&mp2_occupations, &[(0..m).collect()])? {
+                if group.iter().any(|&k| role_pair(k) != role_pair(group[0])) {
+                    return Err(mandacaru_math::Error::Unsupported(format!(
+                        "the active space splits an exactly degenerate group of Bloch natural \
+                         spinor pairs (Kramers pairs {group:?}, occupation {:.9}): choose an \
+                         active space that keeps the group whole",
+                        mp2_occupations[group[0]],
+                    )));
+                }
             }
-        };
-        for group in clusters(&sorted_energies, &[(0..n).collect()])? {
-            if group.iter().any(|&s| role(s) != role(group[0])) {
-                return Err(mandacaru_math::Error::Unsupported(format!(
-                    "the active space splits an exactly degenerate group of Bloch spinors \
-                     (spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): choose an active \
-                     space that keeps the group whole",
-                    sorted_energies[group[0]],
-                    group
-                        .iter()
-                        .map(|s| s / 2)
-                        .collect::<std::collections::BTreeSet<_>>()
-                )));
+        } else {
+            let role = |spinor: usize| {
+                let k = spinor / 2;
+                if frozen.contains(&k) {
+                    0
+                } else if active.contains(&k) {
+                    1
+                } else {
+                    2
+                }
+            };
+            for group in clusters(&sorted_energies, &[(0..n).collect()])? {
+                if group.iter().any(|&s| role(s) != role(group[0])) {
+                    return Err(mandacaru_math::Error::Unsupported(format!(
+                        "the active space splits an exactly degenerate group of Bloch spinors \
+                         (spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): choose an active \
+                         space that keeps the group whole",
+                        sorted_energies[group[0]],
+                        group
+                            .iter()
+                            .map(|s| s / 2)
+                            .collect::<std::collections::BTreeSet<_>>()
+                    )));
+                }
             }
         }
         let ctx = &integrals.context;
@@ -672,6 +752,19 @@ impl crate::MeanField {
         model.orbital_indices = kept;
         model.frozen_indices = core;
         model.bloch_orbitals = Some(bloch);
+        if let Some(energy) = mp2_energy {
+            model.orbital_rotation = Some(Arc::new(crate::transform::OrbitalRotation {
+                matrix: mp2_rotation,
+                occupations: mp2_occupations,
+                correlation_energy: energy,
+                local: None,
+                _memory: ctx.reserve(
+                    product(&[n, n, 16])?
+                        .checked_add(product(&[m, 8])?)
+                        .ok_or(mandacaru_math::Error::Overflow)?,
+                )?,
+            }));
+        }
         let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, active_k)?;
         Ok((Arc::new(model), momentum))
     }
@@ -848,17 +941,54 @@ impl crate::MeanField {
         let object = spec
             .as_object()
             .ok_or_else(|| invalid("active_space must be an object"))?;
-        if object
-            .keys()
-            .any(|k| !["method", "orbitals", "frozen", "symmetry"].contains(&k.as_str()))
-        {
+        if object.keys().any(|k| {
+            !["method", "orbitals", "threshold", "frozen", "symmetry"].contains(&k.as_str())
+        }) {
             return Err(invalid(
-                "crystal_orbitals='k-space' active_space accepts method, orbitals, frozen, and symmetry",
+                "crystal_orbitals='k-space' active_space accepts method, orbitals, threshold, frozen, and symmetry",
             ));
         }
-        if !spec["method"].is_null() && spec["method"].as_str() != Some("energy") {
+        let method_name = if spec["method"].is_null() {
+            "energy"
+        } else {
+            spec["method"]
+                .as_str()
+                .ok_or_else(|| invalid("active-space method must be a string"))?
+        };
+        let Some(method) = crate::active::ActiveSpaceMethod::parse(method_name) else {
+            return Err(invalid(format!(
+                "unknown active-space method {method_name:?}; expected 'energy' or 'mp2'"
+            )));
+        };
+        if method == crate::active::ActiveSpaceMethod::DlpnoMp2 {
             return Err(mandacaru_math::Error::Unsupported(
-                "crystal_orbitals='k-space' active spaces support method='energy'".into(),
+                "crystal_orbitals='k-space' active spaces support method='energy' and method='mp2'"
+                    .into(),
+            ));
+        }
+        let threshold = match &spec["threshold"] {
+            Value::Null | Value::Bool(false) => None,
+            Value::Bool(true) => Some(1e-3),
+            v => Some(
+                v.as_f64()
+                    .filter(|v| v.is_finite() && *v > 0. && *v < 2.)
+                    .ok_or_else(|| {
+                        invalid("occupation threshold must be positive and below two")
+                    })?,
+            ),
+        };
+        if threshold.is_some() && method == crate::active::ActiveSpaceMethod::Energy {
+            return Err(invalid("an occupation threshold requires MP2 ranking"));
+        }
+        if method != crate::active::ActiveSpaceMethod::Energy && spec["orbitals"].is_array() {
+            return Err(invalid("explicit orbital indices require energy ordering"));
+        }
+        if method != crate::active::ActiveSpaceMethod::Energy
+            && self.method == SpinRep::Unrestricted
+        {
+            return Err(mandacaru_math::Error::Unsupported(
+                "crystal_orbitals='k-space' MP2 active spaces require a restricted or spinor reference"
+                    .into(),
             ));
         }
         let symmetry = spec["symmetry"].as_bool().unwrap_or(false);
@@ -867,7 +997,7 @@ impl crate::MeanField {
         }
         let occupied = self.particles[0].max(self.particles[1]);
         let doubly = self.particles[0].min(self.particles[1]);
-        let frozen: Vec<usize> = match &spec["frozen"] {
+        let mut frozen: Vec<usize> = match &spec["frozen"] {
             Value::Null => vec![],
             Value::String(s) if s == "auto" => vec![],
             Value::Array(items) => {
@@ -895,6 +1025,41 @@ impl crate::MeanField {
         };
         if frozen.iter().any(|&i| i >= doubly) {
             return Err(invalid("frozen orbitals must be doubly occupied"));
+        }
+        let mut mp2_rotation = DMatrix::<C64>::identity(m, m);
+        let mut mp2_occupations = Vec::new();
+        let mut mp2_energy = None;
+        let mut mp2_occ_density = None;
+        if method == crate::active::ActiveSpaceMethod::Mp2 {
+            let eri = integrals.eri()?;
+            let mp2 = crate::correlation::complex_natural_orbitals(
+                &integrals.context,
+                &eri,
+                &c_bloch,
+                &sorted_vals,
+                occupied,
+                integrals.exchange_madelung()?,
+                Some((mesh, &orbital_k)),
+            )?;
+            c_bloch = &c_bloch * &mp2.rotation;
+            if let Some(vm) = mp2.virtual_momenta {
+                for (a, k) in vm.into_iter().enumerate() {
+                    orbital_k[occupied + a] = k;
+                }
+            }
+            mp2_rotation = mp2.rotation;
+            mp2_occupations.extend_from_slice(&mp2.occupied_occupations);
+            mp2_occupations.extend_from_slice(&mp2.virtual_occupations);
+            mp2_energy = Some(mp2.correlation_energy);
+            mp2_occ_density = Some(mp2.occupied_density);
+            if let Some(t) = threshold {
+                for (i, &occ) in mp2_occupations[..doubly].iter().enumerate() {
+                    if 2. - occ < t && !frozen.contains(&i) {
+                        frozen.push(i);
+                    }
+                }
+                frozen.sort_unstable();
+            }
         }
         let mut active: Vec<usize> = match &spec["orbitals"] {
             Value::Null => (0..m).filter(|i| !frozen.contains(i)).collect(),
@@ -945,23 +1110,41 @@ impl crate::MeanField {
                 ))
             }
         };
+        if let Some(t) = threshold.filter(|_| !symmetry) {
+            active.retain(|&i| i < occupied || mp2_occupations[i] >= t);
+        }
         if symmetry && !active.is_empty() {
             let mut expanded = active.clone();
-            for &idx in &active {
-                let e = sorted_vals[idx];
-                if let Some(set) = reps.orbital_symmetry.sets.iter().find(|s| s.contains(&idx)) {
-                    for &j in set {
-                        if !frozen.contains(&j) && !expanded.contains(&j) {
+            if method == crate::active::ActiveSpaceMethod::Mp2 {
+                for &idx in &active {
+                    let occ = mp2_occupations[idx];
+                    for j in 0..m {
+                        if !frozen.contains(&j)
+                            && (mp2_occupations[j] - occ).abs() <= 1e-7
+                            && !expanded.contains(&j)
+                        {
                             expanded.push(j);
                         }
                     }
                 }
-                for j in 0..m {
-                    if !frozen.contains(&j)
-                        && (sorted_vals[j] - e).abs() <= 1e-7
-                        && !expanded.contains(&j)
+            } else {
+                for &idx in &active {
+                    let e = sorted_vals[idx];
+                    if let Some(set) = reps.orbital_symmetry.sets.iter().find(|s| s.contains(&idx))
                     {
-                        expanded.push(j);
+                        for &j in set {
+                            if !frozen.contains(&j) && !expanded.contains(&j) {
+                                expanded.push(j);
+                            }
+                        }
+                    }
+                    for j in 0..m {
+                        if !frozen.contains(&j)
+                            && (sorted_vals[j] - e).abs() <= 1e-7
+                            && !expanded.contains(&j)
+                        {
+                            expanded.push(j);
+                        }
                     }
                 }
             }
@@ -975,6 +1158,38 @@ impl crate::MeanField {
             return Err(invalid(
                 "occupied orbitals must be frozen or active, and the Bloch active space must be nonempty",
             ));
+        }
+        if let Some(density) = mp2_occ_density {
+            let keep: Vec<usize> = (0..doubly).filter(|i| !frozen.contains(i)).collect();
+            if !keep.is_empty() {
+                let mut by_k: std::collections::BTreeMap<[i64; 3], Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for &i in &keep {
+                    by_k.entry(orbital_k[i]).or_default().push(i);
+                }
+                let orig_bloch = c_bloch.clone();
+                let orig_rot = mp2_rotation.clone();
+                for (_, indices) in by_k {
+                    let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
+                        density[(indices[r], indices[c])]
+                    });
+                    let herm = (&sub + sub.adjoint()) * C64::new(0.5, 0.);
+                    let (vals, vecs) = eigen(herm)?;
+                    let len = indices.len();
+                    for (j, &target) in indices.iter().enumerate() {
+                        let src_col = len - 1 - j;
+                        mp2_occupations[target] = vals[src_col];
+                        let mut new_col = DMatrix::<C64>::zeros(m, 1);
+                        let mut new_rot = DMatrix::<C64>::zeros(m, 1);
+                        for (r, &source) in indices.iter().enumerate() {
+                            new_col += orig_bloch.column(source) * vecs[(r, src_col)];
+                            new_rot += orig_rot.column(source) * vecs[(r, src_col)];
+                        }
+                        c_bloch.set_column(target, &new_col.column(0));
+                        mp2_rotation.set_column(target, &new_rot.column(0));
+                    }
+                }
+            }
         }
 
         let ctx = &integrals.context;
@@ -1024,9 +1239,130 @@ impl crate::MeanField {
         model.frozen_indices = frozen;
         model.bloch_orbitals = Some(c_bloch);
         model.exchange_madelung = integrals.exchange_madelung()?;
-        attach_crystal_symmetry(&mut model, &active)?;
+        if method == crate::active::ActiveSpaceMethod::Energy {
+            attach_crystal_symmetry(&mut model, &active)?;
+        }
+        if let Some(energy) = mp2_energy {
+            model.orbital_rotation = Some(Arc::new(transform::OrbitalRotation {
+                matrix: mp2_rotation,
+                occupations: mp2_occupations,
+                correlation_energy: energy,
+                local: None,
+                _memory: ctx.reserve(
+                    product(&[m, m, 16])?
+                        .checked_add(product(&[m, 8])?)
+                        .ok_or(mandacaru_math::Error::Overflow)?,
+                )?,
+            }));
+        }
         let active_k: Vec<[i64; 3]> = active.iter().map(|&i| orbital_k[i]).collect();
         let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, active_k)?;
         Ok((Arc::new(model), momentum))
     }
+}
+
+/// Correlated quasiparticle bands interpolated from the commensurate mesh onto arbitrary
+/// `kpoints` by Fourier-interpolating the quasiparticle shift
+/// `Delta_eps(k_mesh) = E^QP(k_mesh) - eps^MF(k_mesh)` over the minimum-image Wigner-Seitz
+/// supercell vectors `R` and adding it onto the unfolded mean-field bands `eps^MF(k)`
+/// (Decision 2: no clipping, no gap floor).
+pub struct CorrelatedBands {
+    pub eigenvalues: Vec<f64>,
+    pub spins: usize,
+    pub bands: usize,
+    pub chemical_potential: f64,
+    pub removal_edge: f64,
+    pub addition_edge: f64,
+}
+
+/// Interpolate the correlated quasiparticle bands onto `kpoints` (fractional, primitive
+/// reciprocal lattice) from the Lehmann spectral function on the commensurate mesh.
+pub fn correlated_bands(
+    ctx: &Context,
+    integrals: &MolecularIntegrals,
+    mean_field: &crate::MeanField,
+    model: &crate::transform::Model,
+    state: &crate::spectral::OccupationState,
+    kpoints: &[[f64; 3]],
+    krylov: usize,
+) -> Result<CorrelatedBands> {
+    if kpoints.is_empty() {
+        return Err(invalid("kpoints cannot be empty"));
+    }
+    let supercell = integrals.supercell.as_ref().ok_or_else(|| {
+        invalid("correlated bands on the primitive cell need a periodic supercell calculation")
+    })?;
+    let mesh_kpoints = supercell.kpoints();
+    let nk_mesh = mesh_kpoints.len();
+    let nk_target = kpoints.len();
+    let spectral = bloch_spectral(
+        ctx,
+        integrals,
+        mean_field,
+        model,
+        state,
+        &mesh_kpoints,
+        krylov,
+    )?;
+    let mf_mesh = crate::periodic::mean_field_bands(integrals, mean_field, &mesh_kpoints)?;
+    let mf_target = crate::periodic::mean_field_bands(integrals, mean_field, kpoints)?;
+    let (qp_energy, _, _) = spectral.summary();
+    let (spins, bands, n_prim) = (mf_target.spins, mf_target.bands, spectral.n_primitive);
+    let mut delta_mesh = vec![0.0; spins * nk_mesh * bands];
+    for s in 0..spins {
+        for k_idx in 0..nk_mesh {
+            let mut qp_at_k = Vec::with_capacity(bands);
+            if model.spinor {
+                for nu in 0..n_prim {
+                    for spin in 0..2 {
+                        qp_at_k.push(qp_energy[(k_idx * n_prim + nu) * 2 + spin]);
+                    }
+                }
+            } else {
+                for nu in 0..n_prim {
+                    qp_at_k.push(qp_energy[(k_idx * n_prim + nu) * 2 + s]);
+                }
+            }
+            qp_at_k.sort_by(f64::total_cmp);
+            for b in 0..bands {
+                let idx = (s * nk_mesh + k_idx) * bands + b;
+                delta_mesh[idx] = qp_at_k[b] - mf_mesh.eigenvalues[idx];
+            }
+        }
+    }
+    let ws = supercell.wigner_seitz_vectors();
+    let inv_nk = 1.0 / (nk_mesh as f64);
+    let mut eigenvalues = mf_target.eigenvalues;
+    for s in 0..spins {
+        for b in 0..bands {
+            let mut delta_r = Vec::with_capacity(ws.len());
+            for &(r, weight) in &ws {
+                let mut sum = C64::new(0., 0.);
+                for (k_idx, km) in mesh_kpoints.iter().enumerate() {
+                    let phase = -2.0 * PI * (km[0] * r[0] + km[1] * r[1] + km[2] * r[2]);
+                    let d = delta_mesh[(s * nk_mesh + k_idx) * bands + b];
+                    sum += C64::from_polar(d, phase);
+                }
+                delta_r.push((r, weight, sum * inv_nk));
+            }
+            for (k_idx, kt) in kpoints.iter().enumerate() {
+                let mut shift = 0.0;
+                for &(r, weight, dr) in &delta_r {
+                    let phase = 2.0 * PI * (kt[0] * r[0] + kt[1] * r[1] + kt[2] * r[2]);
+                    shift += weight * (dr * C64::from_polar(1., phase)).re;
+                }
+                eigenvalues[(s * nk_target + k_idx) * bands + b] += shift;
+            }
+        }
+    }
+    let (removal_edge, addition_edge) = spectral.edges(1e-8);
+    let chemical_potential = spectral.chemical_potential(1e-8);
+    Ok(CorrelatedBands {
+        eigenvalues,
+        spins,
+        bands,
+        chemical_potential,
+        removal_edge,
+        addition_edge,
+    })
 }

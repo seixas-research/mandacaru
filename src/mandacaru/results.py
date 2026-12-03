@@ -516,6 +516,12 @@ class CalculationResult:
         return self._reference.partial_charges(
             method, grid=self._native_grid(grid), interpolate=interpolate, **self._molecular_gamma(state=state))
 
+    def magnetic_moments(self, *, grid=None):
+        """Per-atom magnetic moments (in Bohr magnetons) from Hirshfeld spin-density partitioning and PAW spheres."""
+        if self.periodic is not None:
+            return np.asarray(self.periodic.magnetic_moments(), dtype=float)
+        return np.asarray(self._reference.magnetic_moments(grid=self._native_grid(grid)), dtype=float) if self._reference is not None else np.zeros(len(self._geometry.numbers) if self._geometry is not None else 0, dtype=float)
+
     def natural_orbitals(self, *, state=0):
         """Spin-summed natural orbitals diagonalized in Rust, in occupation order."""
         from .analysis.fields import NaturalOrbitals
@@ -527,12 +533,8 @@ class CalculationResult:
         from .analysis.fields import SamplingGrid, VolumetricField
 
         values = self._molecular_observables(
-            state=state,
-            grid=self._native_grid(grid),
-            quantity=quantity,
-            index=index,
-            component=component,
-        )
+            state=state, grid=self._native_grid(grid), quantity=quantity,
+            index=index, component=component)
         orbital = quantity == "natural_orbital"
         return VolumetricField(
             quantity=quantity,
@@ -652,8 +654,8 @@ class CalculationResult:
         A crystal result whose dispersion record has no stress (saved before the TS strain
         derivative existed) raises rather than report the stress without it."""
         record = self._dispersion or {}
-        if "stress_ha_bohr3" not in record:
-            if self._dispersion is not None and self.periodic is not None:
+        if "stress_ha_bohr3" not in record or record["stress_ha_bohr3"] is None:
+            if self._dispersion is not None and self.periodic is not None and record.get("method", "ts") == "ts":
                 raise NotImplementedError(
                     "this result's Tkatchenko-Scheffler dispersion record carries no stress (it was "
                     "saved before the dispersion stress existed): recompute the crystal for its stress")
@@ -670,9 +672,8 @@ class CalculationResult:
         free-atom ones, so it is the derivative of that energy).
         """
         if not hasattr(self, "_crystal_stress"):
-            if self.periodic is None:
-                raise ValueError("stress tensor requires a periodic crystal calculation")
-            self._crystal_stress = self.periodic.stress()["sigma"]
+            from .integrations.bloch import supercell_stress
+            self._crystal_stress = self.periodic.stress()["sigma"] if self.periodic is not None else supercell_stress(self)
         s = self._crystal_stress
         if s.shape == (6,):
             from ase.stress import voigt_6_to_full_3x3_stress

@@ -48,7 +48,18 @@ fn a_time_reversal_plane_off_the_invariant_lines_has_a_whole_period_flow_and_a_z
 }
 
 #[test]
-fn a_spin_polarized_crystal_has_no_z2_index() {
+fn a_spin_polarized_crystal_has_no_z2_index_but_computes_per_channel_flow() {
+    let unpolarized = solve(&h2_chain("lda-sr", "lda"));
+    let ref_flow = flow::plane_flow(
+        &unpolarized.sampler(),
+        2,
+        0,
+        [3, 3, 3],
+        0.25,
+        Bands::Occupied,
+    )
+    .unwrap();
+
     let mut cell = h2_chain("lda-sr", "lda");
     cell.spin = true;
     cell.moments = vec![0., 0.];
@@ -59,6 +70,33 @@ fn a_spin_polarized_crystal_has_no_z2_index() {
         parity::parity(&sampler).unwrap_err().to_string(),
     ] {
         assert!(message.contains("spin-polarized"), "{message}");
+    }
+
+    let plane = flow::plane_flow(&sampler, 2, 0, [3, 3, 3], 0.25, Bands::Occupied).unwrap();
+    assert!(!plane.half && !plane.spin_degenerate && plane.z2.is_none());
+    assert_eq!(plane.channels.len(), 2);
+    assert_eq!(plane.winding, Some(0));
+    for ch in &plane.channels {
+        assert_eq!(ch.winding, Some(0));
+        assert_eq!(ch.flow.k.len(), ref_flow.flow.k.len());
+        for (a, b) in ch.flow.centers.iter().zip(&ref_flow.flow.centers) {
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-12, "mismatch {x} vs {y}");
+            }
+        }
+    }
+
+    // Magnetized spin-polarized flow returns finite per-channel centers cleanly.
+    let mut mag_cell = h2_chain("lda-sr", "lda");
+    mag_cell.spin = true;
+    mag_cell.moments = vec![0.5, 0.5];
+    let mag_solved = solve(&mag_cell);
+    let mag_plane =
+        flow::plane_flow(&mag_solved.sampler(), 2, 0, [3, 3, 3], 0.0, Bands::Occupied).unwrap();
+    assert!(!mag_plane.half && mag_plane.z2.is_none());
+    assert_eq!(mag_plane.channels.len(), 2);
+    for ch in &mag_plane.channels {
+        assert!(ch.flow.centers.iter().flatten().all(|v| v.is_finite()));
     }
 }
 

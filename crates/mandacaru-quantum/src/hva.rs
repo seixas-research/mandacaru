@@ -111,6 +111,9 @@ impl QuantumProblem {
         if let Some(point_symmetry) = &self.point_symmetry {
             problem.restrict_point_symmetry(point_symmetry)?;
         }
+        if let Some(plan) = &self.factorized {
+            problem.factorized = Some(plan.copy_into(&self.context)?);
+        }
         if self.sparse.is_some() {
             problem.attach_sparse()?;
         }

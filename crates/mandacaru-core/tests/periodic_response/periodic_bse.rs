@@ -969,3 +969,47 @@ fn meta_gga_crystal_bse_is_hermitian_and_reduces_to_independent_limit() {
         assert!(spec[0][0].re.is_finite() && spec[0][0].im.is_finite());
     }
 }
+
+#[test]
+fn coupled_davidson_matches_dense_and_runs_above_coupling_limit() {
+    // Part 1: iterative coupling BSE matches dense coupling BSE to < 1e-8 Ha.
+    let solved = solve_sized(&h2_chain("lda-sr", "lda"), "raw", "DZP");
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+    let mut req = Request::new(Kernel::Bse, Spin::Singlet);
+    req.cutoff = 2.;
+    req.coupling = true;
+    let op = operator(&sampler, &mesh, &req).unwrap();
+    let dense = op.coupled().unwrap();
+    let roots = 4;
+    let iter = op.coupled_davidson(roots, 1e-10, 200).unwrap();
+    assert!(iter.converged, "residuals: {:?}", iter.residuals);
+    assert_eq!(iter.solver, "coupling-davidson");
+    assert!(iter.antiresonant.is_some());
+    let mut worst_e = 0f64;
+    for l in 0..roots {
+        worst_e = worst_e.max((iter.energies[l] - dense.energies[l]).abs());
+    }
+    eprintln!(
+        "H2 chain coupling Davidson vs dense ({} transitions): worst eigenvalue diff {worst_e:.2e}",
+        op.energies.len()
+    );
+    assert!(worst_e < 1e-8, "eigenvalue diff {worst_e:e}");
+
+    // Part 2: runs cleanly above COUPLING_LIMIT (1500 transitions) without refusal.
+    let big_mesh = MeshIndex::new([168, 1, 1], [0.; 3]).unwrap();
+    let mut big_req = Request::new(Kernel::Hartree, Spin::Singlet);
+    big_req.cutoff = 1.5;
+    big_req.coupling = true;
+    let big_op = operator(&sampler, &big_mesh, &big_req).unwrap();
+    assert!(
+        big_op.energies.len() > bse::COUPLING_LIMIT,
+        "expected > {}, got {}",
+        bse::COUPLING_LIMIT,
+        big_op.energies.len()
+    );
+    let big_roots = big_op.lowest(3, 1e-8, 200).unwrap();
+    assert!(big_roots.converged, "residuals: {:?}", big_roots.residuals);
+    assert_eq!(big_roots.solver, "coupling-davidson");
+    assert!(big_roots.energies.iter().all(|&e| e > 0. && e.is_finite()));
+}

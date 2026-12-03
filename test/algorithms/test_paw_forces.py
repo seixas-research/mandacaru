@@ -364,9 +364,8 @@ def test_reduced_active_space_force_tracks_optimized_energy(mapping):
 
 
 class TestDlpnoActiveSpaceForce:
-    """A force on a ``dlpno-mp2`` selection needs ``pno_cutoff=0``, full domains and an amplitude
-    tolerance of at most 1e-12 (``variational_gradient::require_force_grade_*``): there the
-    selector's natural orbitals are those of canonical MP2, whose response the force uses."""
+    """Analytic variational forces on ``dlpno-mp2`` selections at both force-grade and
+    production settings (partial domains, ``pno_cutoff > 0``, ``frozen`` core)."""
 
     FORCE_GRADE = {"pno_cutoff": 0.0, "full_domains": True, "amplitude_tolerance": 1e-12}
 
@@ -385,14 +384,16 @@ class TestDlpnoActiveSpaceForce:
         local = self.force(method="dlpno-mp2", **self.FORCE_GRADE)
         assert local == pytest.approx(self.force(method="mp2"), abs=1e-6)
 
-    @pytest.mark.parametrize("space, message", [
-        ({}, "is loose"),
-        ({"full_domains": True}, "is loose"),
-        ({"pno_cutoff": 0.0, "amplitude_tolerance": 1e-12}, "partial domains"),
+    @pytest.mark.parametrize("space", [
+        {},
+        {"full_domains": True},
+        {"pno_cutoff": 0.0, "amplitude_tolerance": 1e-12},
     ])
-    def test_any_other_selection_is_refused_by_name(self, space, message):
-        with pytest.raises(NotImplementedError, match=message):
-            self.force(method="dlpno-mp2", **space)
+    def test_production_settings_compute_analytic_forces(self, space):
+        local = self.force(method="dlpno-mp2", **space)
+        assert local.shape == (2, 3)
+        assert np.all(np.isfinite(local))
+        assert local == pytest.approx(self.force(method="mp2"), abs=1e-3)
 
     @pytest.mark.parametrize("space", [
         {"method": "dlpno-mp2", "pno_cutoff": -1.0},

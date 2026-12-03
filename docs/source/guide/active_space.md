@@ -168,9 +168,9 @@ The ranking methods differ in what they cost and what they ask:
 `"dlpno-mp2"`
 : The same natural orbitals from local MP2 (Boys localization, projected
   atomic orbital domains, pair natural orbitals), without forming the full
-  four-index tensor. Closed shell only. Its three keys above set how closely
-  its natural orbitals follow canonical MP2, and with it whether the active space
-  has a force ([below](#active-space-dlpno-force)).
+  four-index tensor. Supports both closed-shell (`rhf`, `dft`) and open-shell
+  (`uhf`) references. Its three keys above set how closely its natural orbitals
+  follow canonical MP2 ([below](#active-space-dlpno-force)).
 
 The frozen orbitals are always the lowest-energy occupied ones; the ranking
 method only decides the virtual space (and rotates the active doubly occupied
@@ -179,14 +179,13 @@ energy unchanged).
 
 (active-space-dlpno-force)=
 **The force of a `dlpno-mp2` space.** The analytic force of a `dlpno-mp2` active
-space exists at force-grade settings only: `"pno_cutoff": 0`,
-`"full_domains": True` and `"amplitude_tolerance"` of at most `1e-12`, and no
-`"frozen"` orbitals. There the force equals the force of the canonical-MP2
-selection to $2\times10^{-12}$ eV/Å at most (water, H₄ and H₂). At any other
-setting the force raises `NotImplementedError`: a loose selection (the message
-gives its correlation-energy difference from canonical MP2), partial domains, or
-`"frozen"`. The energy of the same selection runs at the settings you gave
-([the force guide](#forces-dlpno)).
+space works on both closed-shell and unrestricted Hartree-Fock references at
+force-grade settings (`"pno_cutoff": 0`, `"full_domains": True`,
+`"amplitude_tolerance"` at most `1e-12`) as well as production settings
+(`"frozen"` core, partial domains, `"pno_cutoff" > 0`), refusing only when a
+PNO truncation cuts inside a nearly degenerate PNO block (relative gap below
+`1e-8`) or when an active-space cut falls inside a nearly degenerate
+natural-orbital block ([the force guide](#forces-dlpno)).
 
 (correlating-pairs)=
 ## Correlating pairs
@@ -364,9 +363,11 @@ Mandacaru(method="adapt-vqe",
           active_space={"frozen": 1, "orbitals": 4})
 ```
 
-Only `method="energy"` selection exists for a spinor reference. The `mp2` and
-`dlpno-mp2` ranking, `threshold` and `correlating_pairs` raise
-`NotImplementedError` naming the option; `symmetry` is accepted and selects nothing
+Kramers-paired `method="mp2"` natural-orbital selection (with `threshold=`, `orbitals=`,
+and `frozen=`) and double-factorized kept-set replay (`SpinorFactorized`) are supported
+alongside `method="energy"`. `dlpno-mp2` and `correlating_pairs` raise
+`NotImplementedError`. `method="mp2"` and `method="dlpno-mp2"` also support closed-shell
+Kohn-Sham (`dft`) references. `symmetry` is accepted with `method="energy"` and selects nothing
 ([below](#spinor-active-space-symmetry)). The double-factorized two-body
 representation (`two_body`) is available: the leaves of the Cholesky factors are
 projected on the complex spinors (each a complex Hermitian matrix), diagonalized,

@@ -166,10 +166,14 @@ def test_the_force_of_a_truncated_double_factorized_spinor_model_is_refused_by_n
 
 
 def test_a_spinor_active_space_refuses_what_a_spatial_one_ranks_by():
-    # ``symmetry`` is accepted: it labels the chosen spinors by the double group and selects nothing.
-    for space in ({"method": "mp2"}, {"threshold": 1e-3}, {"correlating_pairs": True}):
+    # ``symmetry`` is accepted with method="energy"; mp2 and threshold are supported.
+    for space in ({"method": "dlpno-mp2"}, {"correlating_pairs": True}):
         with pytest.raises(NotImplementedError, match="spinor"):
             solve("adapt-vqe", active_space=space)
+    with pytest.raises(ValueError, match="MP2 ranking"):
+        solve("adapt-vqe", active_space={"threshold": 1e-3})
+    calc = solve("adapt-vqe", active_space={"method": "mp2", "frozen": 2, "orbitals": 3})
+    assert calc.result.hamiltonian.n_spatial_orbitals == 3
 
 
 # --------------------------------------------------------------------------- #

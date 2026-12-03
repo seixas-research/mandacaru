@@ -82,6 +82,15 @@ polynomial shape $g_L(r) \propto r^L (1 - r^2 / r_g^2)^3$. On molecules:
 - **`UPAW-LCAO` (`norm_deficit = 0`):** The unitary variant fixes $q = 0$,
   yielding unitary augmentation ($T^\dagger T = I$) with exact norm
   conservation (`norm_deficit = 0 (unitary)`).
+- **Nodal vs. nodeless `s`/`p` partial-wave root diagnostic (`paw/diagnose/sp_roots.rs`):**
+  `Diagnosis::sp_roots` classifies each scalar `s` (`l = 0`) and `p` (`l = 1`)
+  primary partial wave inside `r_cut` (`nodeless`, `nodal`, or `spurious_node`)
+  and checks tail-slope matching at `r_cut`, inner-lobe-to-peak amplitude ratio,
+  and inner-sphere $H^1$ smoothness (`stable`).
+- **Optional reference-atom disk cache (`paw/generate/reference.rs`):**
+  `solve_reference_cached` (opt-in via `MANDACARU_ATOM_CACHE_DIR` or explicit
+  `cache_dir`) caches solved all-electron reference atoms (`Atom::to_cache_bytes`)
+  keyed by SHA-256 of the recipe parameters for bit-for-bit reuse.
 
 ## Molecular core and spin-orbit limits
 

@@ -919,3 +919,130 @@ fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
         assert!(plain_miss < 1e-12 * scale && flow_miss < 1e-12 * flow);
     }
 }
+
+#[test]
+fn float32_molecular_realtime_matches_float64() {
+    use mandacaru_math::storage::Precision;
+    use mandacaru_math::{Geometry, LengthUnit, SpatialGrid};
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+
+    let run = |prec: Precision| {
+        let integrals = MolecularIntegrals::new(
+            &ctx,
+            geometry.clone(),
+            grid.clone(),
+            r#"{"name":"HAO"}"#,
+            "spectral",
+            None,
+            prec,
+        )
+        .unwrap();
+        let state = integrals
+            .kohn_sham("pbe", [1, 1], false, &options())
+            .unwrap();
+        assert!(state.converged);
+        let req = Request {
+            kick: Kick::Density,
+            gauge: Gauge::Length,
+            direction: [0., 0., 1.],
+            strength: 0.01,
+            time_step: 0.2,
+            steps: 5,
+            kernel: Kernel::Adiabatic,
+            scheme: Scheme::Etrs,
+            corrector_tolerance: 1e-8,
+            max_corrector_iterations: 8,
+            max_energy_drift: None,
+        };
+        propagate(&integrals, &state, &req).unwrap()
+    };
+
+    let r64 = run(Precision::Float64);
+    let r32 = run(Precision::Float32);
+    for (a, b) in r64.dipole.iter().zip(&r32.dipole) {
+        for i in 0..3 {
+            assert!(
+                (a[i] - b[i]).abs() < 1e-4,
+                "float32 molecular RT dipole {} vs float64 {}",
+                b[i],
+                a[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn non_aufbau_stationary_reference_propagates_cleanly() {
+    use mandacaru_math::C64;
+    use mandacaru_molecular::excitations::reference_fock;
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
+    let sp = species(&ctx, &mut arrays);
+    let integrals = molecule(
+        &ctx,
+        &[1, 1],
+        &H2,
+        paw_molecular_support::CELL,
+        0.5,
+        (vec![sp], vec![0, 0], arrays),
+        "raw",
+        &analytic_shells(&[0]),
+    );
+    let mut non_aufbau = reference(&integrals, "lda");
+    let c0 = non_aufbau.coefficients[0].clone();
+    let m = c0.nrows();
+    let mut swapped = DMatrix::<C64>::zeros(m, m);
+    swapped.column_mut(0).copy_from(&c0.column(1));
+    swapped.column_mut(1).copy_from(&c0.column(0));
+    let occ = swapped.column(0);
+    let d_non_aufbau = occ * occ.adjoint() * C64::new(2., 0.);
+    non_aufbau.coefficients = vec![swapped.clone()];
+    non_aufbau.densities = vec![d_non_aufbau.clone()];
+    let f = reference_fock(&integrals, &non_aufbau, &[d_non_aufbau])
+        .unwrap()
+        .remove(0);
+    let f_mo = swapped.adjoint() * &f * &swapped;
+    assert!(
+        f_mo[(0, 1)].norm() < 1e-12,
+        "non-aufbau determinant must be stationary"
+    );
+    let e0 = f_mo[(0, 0)].re;
+    let e1 = f_mo[(1, 1)].re;
+    assert!(e0 > e1, "expected aufbau inversion, got e0={e0}, e1={e1}");
+    non_aufbau.energies = vec![vec![e0, e1]];
+    non_aufbau.aufbau_inversion = Some(e0 - e1);
+
+    let req = Request {
+        kick: Kick::Density,
+        gauge: Gauge::Length,
+        direction: [0., 0., 1.],
+        strength: 1e-3,
+        time_step: 0.05,
+        steps: 20,
+        kernel: Kernel::Adiabatic,
+        scheme: Scheme::Etrs,
+        corrector_tolerance: 1e-10,
+        max_corrector_iterations: 12,
+        max_energy_drift: None,
+    };
+    let res = propagate(&integrals, &non_aufbau, &req).unwrap();
+    let max_norm = res.norm_error.iter().copied().fold(0.0f64, f64::max);
+    assert!(max_norm < 1e-12, "norm error {max_norm}");
+    let e0 = res.energy[0];
+    let max_drift = res
+        .energy
+        .iter()
+        .map(|e| (e - e0).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_drift < 1e-4, "energy drift {max_drift}");
+}

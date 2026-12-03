@@ -133,13 +133,14 @@ class TestRefusals:
         with pytest.raises(ValueError, match="newer than this build"):
             _native.paw_record_write(context(), str(tmp_path / "x.parquet"), json.dumps(meta), tables)
 
-    def test_free_waves_cannot_be_stored(self, hydrogen, tmp_path):
+    def test_free_waves_round_trip(self, hydrogen, tmp_path):
         import dataclasses
 
         free = dataclasses.replace(hydrogen, norm_deficit=None)
-        with pytest.raises(ValueError, match="norm_deficit"):
-            record.write_dataset(free, tmp_path / "H.parquet")
-        assert list(tmp_path.iterdir()) == []
+        path = tmp_path / "H.parquet"
+        record.write_dataset(free, path)
+        back = record.read_dataset(path, warn=False)
+        assert back.norm_deficit is None
 
 
 class TestLocalPotential:

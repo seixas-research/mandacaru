@@ -47,7 +47,7 @@ fn the_packed_active_tensor_allocates_inside_its_reservation() {
     let eri = Eri::Cholesky {
         m,
         rank,
-        factors,
+        factors: mandacaru_math::storage::RealSamples::Float64(factors),
         residual: None,
         pivots: source.allocate::<usize>(rank).unwrap(),
     };
@@ -105,7 +105,7 @@ fn the_blocked_active_tensor_allocates_inside_its_reservation() {
     let eri = Eri::Cholesky {
         m,
         rank,
-        factors,
+        factors: mandacaru_math::storage::RealSamples::Float64(factors),
         residual: None,
         pivots: source.allocate::<usize>(rank).unwrap(),
     };

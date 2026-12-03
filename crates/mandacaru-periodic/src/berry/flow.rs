@@ -10,7 +10,8 @@
 //! A spin-degenerate crystal (scalar-relativistic, one unpolarized channel) holds every Wannier
 //! center twice, once per spin, so every crossing is counted twice and its Z2 is zero: the index is
 //! reported as the zero of that doubled manifold. A collinear spin-polarized crystal has two
-//! channels and no time reversal in either, and raises.
+//! channels and no time reversal in either: its Wannier-center flow is computed per channel over
+//! the full period, while its Z2 index stays undefined and raises.
 use super::{
     invalid, plane_axes, strings,
     topology::{self, Adaptive, Flow, Z2},
@@ -20,6 +21,22 @@ use mandacaru_math::{Error, Result};
 
 /// Halvings of a transverse interval before a flow gives up.
 pub const DEPTH: u32 = 6;
+
+/// The flow of one spin channel of a plane.
+#[derive(Clone, Debug)]
+pub struct ChannelFlow {
+    /// The transverse samples (ascending) and the sorted centers of each: `centers[sample][n]`.
+    pub flow: Flow,
+    /// The Chern number of a whole-period flow, oriented along `G_a x G_b` of the cyclic in-plane
+    /// axes (`plane_axes`), whichever way the strings run.
+    pub winding: Option<i64>,
+    /// The half-open band range of the channel.
+    pub bands: (usize, usize),
+    /// The smallest singular value of every link used in this channel.
+    pub minimum: f64,
+    /// Strings computed for this channel.
+    pub strings: usize,
+}
 
 /// The flow of one plane.
 #[derive(Clone, Debug)]
@@ -32,18 +49,22 @@ pub struct PlaneFlow {
     pub transverse: usize,
     /// Points of each string.
     pub length: usize,
-    /// The transverse samples (ascending) and the sorted centers of each: `centers[sample][n]`.
+    /// The transverse samples (ascending) and the sorted centers of each: `centers[sample][n]`
+    /// (channel 0 when spin-polarized).
     pub flow: Flow,
+    /// Per-channel flows (`len() == 1` for unpolarized or spinor; `len() == 2` for collinear
+    /// spin-polarized).
+    pub channels: Vec<ChannelFlow>,
     /// The flow stops at `k_b = 1/2` (a time-reversal-invariant plane); else it is a whole period.
     pub half: bool,
-    /// The Chern number of a whole-period flow, oriented along `G_a x G_b` of the cyclic in-plane
-    /// axes (`plane_axes`), whichever way the strings run.
+    /// The Chern number of a whole-period flow (summed over spin channels), oriented along
+    /// `G_a x G_b` of the cyclic in-plane axes (`plane_axes`), whichever way the strings run.
     pub winding: Option<i64>,
     /// The Z2 index of a half flow.
     pub z2: Option<Z2>,
     /// The centers are the spin-doubled set (every center appears twice).
     pub spin_degenerate: bool,
-    /// The half-open band range of the manifold.
+    /// The half-open band range of the manifold (channel 0).
     pub bands: (usize, usize),
     /// The smallest singular value of every link used.
     pub minimum: f64,
@@ -72,12 +93,13 @@ fn string(
     direction: usize,
     length: usize,
     origin: [f64; 3],
+    channel: usize,
 ) -> Result<(Vec<f64>, f64)> {
     let mut size = [1; 3];
     size[direction] = length;
     let lattice = sampler.lattice(size, origin, manifold)?;
     let set = strings::strings(sampler, &lattice, direction)?;
-    Ok((set.centers[0][0].clone(), set.minimum))
+    Ok((set.centers[channel][0].clone(), set.minimum))
 }
 
 /// The flow of the plane normal to `G_normal` at `k_normal = offset`: strings of `size[direction]`
@@ -122,43 +144,75 @@ pub fn plane_flow(
         ));
     }
     let c = sampler.crystal;
-    if c.spins != 1 {
-        return Err(Error::Unsupported(
-            "the Wannier-center flow of a collinear spin-polarized crystal (two channels) is not \
-             implemented: run the spin-degenerate or the spinor calculation"
-                .into(),
-        ));
-    }
     let manifold = sampler.manifold(bands, Metal::Undefined)?;
     let half = time_reversal_invariant(c) && trim(offset) && matches!(bands, Bands::Occupied);
     let end = if half { 0.5 } else { 1. };
     let intervals = if half { period.div_ceil(2) } else { period };
-    let label = format!(
-        "the plane k_{normal} = {offset} (strings along G_{direction}, k_{transverse} from 0 to {end})"
-    );
-    let mut origin = [0.; 3];
-    origin[normal] = offset;
-    let mut minimum = f64::INFINITY;
-    let mut count = 0;
-    let flow = topology::adaptive(
-        &label,
-        end,
-        Adaptive {
-            intervals,
-            depth: DEPTH,
-        },
-        |t| {
-            origin[transverse] = t;
-            let (centers, smallest) = string(sampler, &manifold, direction, length, origin)?;
-            minimum = minimum.min(smallest);
-            count += 1;
-            Ok(centers)
-        },
-    )?;
-    let spin_degenerate = !c.spinor;
+    let sign = if direction == axes[0] { 1 } else { -1 };
+    let mut channels = Vec::with_capacity(c.spins);
+    for spin in 0..c.spins {
+        let range = manifold.ranges[spin];
+        if range.0 == range.1 {
+            channels.push(ChannelFlow {
+                flow: Flow {
+                    k: vec![0., end],
+                    centers: vec![vec![], vec![]],
+                },
+                winding: if half { None } else { Some(0) },
+                bands: range,
+                minimum: f64::INFINITY,
+                strings: 0,
+            });
+            continue;
+        }
+        let label = format!(
+            "the plane k_{normal} = {offset} (spin {spin}, strings along G_{direction}, k_{transverse} from 0 to {end})"
+        );
+        let mut origin = [0.; 3];
+        origin[normal] = offset;
+        let mut ch_minimum = f64::INFINITY;
+        let mut ch_count = 0;
+        let ch_flow = topology::adaptive(
+            &label,
+            end,
+            Adaptive {
+                intervals,
+                depth: DEPTH,
+            },
+            |t| {
+                origin[transverse] = t;
+                let (centers, smallest) =
+                    string(sampler, &manifold, direction, length, origin, spin)?;
+                ch_minimum = ch_minimum.min(smallest);
+                ch_count += 1;
+                Ok(centers)
+            },
+        )?;
+        let ch_winding = if half {
+            None
+        } else {
+            // `winding` is the Chern number of the plane oriented (string, transverse); the plane
+            // is oriented along `G_a x G_b` of the cyclic axes, as `get_chern_number`.
+            Some(sign * topology::winding(&ch_flow)?)
+        };
+        channels.push(ChannelFlow {
+            flow: ch_flow,
+            winding: ch_winding,
+            bands: range,
+            minimum: ch_minimum,
+            strings: ch_count,
+        });
+    }
+    let flow = channels[0].flow.clone();
+    let minimum = channels
+        .iter()
+        .map(|ch| ch.minimum)
+        .fold(f64::INFINITY, f64::min);
+    let count: usize = channels.iter().map(|ch| ch.strings).sum();
+    let spin_degenerate = !c.spinor && c.spins == 1;
     let (winding, z2) = if half {
         // A spin-degenerate set is its own Kramers doubling: duplicate it.
-        let flow = if spin_degenerate {
+        let doubled = if spin_degenerate {
             Flow {
                 k: flow.k.clone(),
                 centers: flow
@@ -174,12 +228,12 @@ pub fn plane_flow(
         } else {
             flow.clone()
         };
-        (None, Some(topology::z2(&flow)?))
+        (None, Some(topology::z2(&doubled)?))
     } else {
-        // `winding` is the Chern number of the plane oriented (string, transverse); the plane is
-        // oriented along `G_a x G_b` of the cyclic axes, as `get_chern_number`.
-        let sign = if direction == axes[0] { 1 } else { -1 };
-        (Some(sign * topology::winding(&flow)?), None)
+        (
+            Some(channels.iter().filter_map(|ch| ch.winding).sum()),
+            None,
+        )
     };
     Ok(PlaneFlow {
         normal,
@@ -188,6 +242,7 @@ pub fn plane_flow(
         transverse,
         length,
         flow,
+        channels,
         half,
         winding,
         z2,

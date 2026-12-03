@@ -59,7 +59,7 @@ fn synthetic(
     let eri = Eri::Cholesky {
         m,
         rank,
-        factors: ctx.copy_slice(&factors).unwrap(),
+        factors: mandacaru_math::storage::RealSamples::Float64(ctx.copy_slice(&factors).unwrap()),
         residual: Some(0.),
         pivots: ctx.copy_slice(&(0..rank).collect::<Vec<_>>()).unwrap(),
     };
@@ -260,6 +260,131 @@ fn a_truncated_spinor_double_factorization_stays_inside_its_error_bound() {
             );
             assert!(df.kept <= last_kept);
             last_kept = df.kept;
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn spinor_double_factorized_consumers_avoid_dense_expansion() {
+    use mandacaru_algebra::{Basis, Operator};
+    use mandacaru_molecular::{spinor_factorized::SpinorFactorized, transform::Model};
+    let ctx = Context::new(Some(2), 256 << 20).unwrap();
+    {
+        let (m, eri, spinors, one_vec, two_dense) = synthetic(&ctx);
+        let dense = Model::new(
+            &ctx,
+            m,
+            [2, 2],
+            ctx.copy_slice(&one_vec).unwrap(),
+            ctx.copy_slice(&two_dense).unwrap(),
+            0.15,
+            true,
+        )
+        .unwrap();
+        let dense_reduced = dense.reduce(&ctx, &[0], &[1, 2, 3]).unwrap();
+        let e_dense_reduced = energy(&ctx, &dense_reduced);
+
+        for truncation in [0., 1e-3] {
+            let (df, core) =
+                SpinorFactorized::from_eri(&ctx, &eri, &spinors, 0, truncation).unwrap();
+            assert_eq!(core.constant, 0.);
+            let factorized = Model::spinor_double_factorized(
+                &ctx,
+                [2, 2],
+                ctx.copy_slice(&one_vec).unwrap(),
+                df,
+                0.15,
+            )
+            .unwrap();
+
+            // 1. Frozen-core reduction without dense expansion.
+            let df_reduced = factorized.reduce(&ctx, &[0], &[1, 2, 3]).unwrap();
+            assert!(df_reduced.spinor_factorized.is_some());
+            assert_eq!(df_reduced.orbital_indices, dense_reduced.orbital_indices);
+            assert_eq!(df_reduced.frozen_indices, dense_reduced.frozen_indices);
+            let e_df_reduced = energy(&ctx, &df_reduced);
+            if truncation == 0. {
+                assert!((df_reduced.constant - dense_reduced.constant).abs() < 1e-12);
+                for (a, b) in df_reduced
+                    .one
+                    .as_slice()
+                    .iter()
+                    .zip(dense_reduced.one.as_slice())
+                {
+                    assert!((*a - *b).norm() < 1e-12);
+                }
+                assert!(
+                    (e_df_reduced - e_dense_reduced).abs() < 1e-12,
+                    "reduced energy miss: {:e}",
+                    (e_df_reduced - e_dense_reduced).abs()
+                );
+            } else {
+                let bound = factorized.spinor_factorized.as_ref().unwrap().error_bound;
+                assert!(
+                    (e_df_reduced - e_dense_reduced).abs() <= bound + 1e-10,
+                    "reduced truncated miss {:e} > bound {:e}",
+                    (e_df_reduced - e_dense_reduced).abs(),
+                    bound
+                );
+            }
+
+            // 2. Fermion term list directly from SpinorFactorized.
+            let terms_df = df_reduced.fermion_terms().unwrap();
+            assert!(!terms_df.is_empty());
+            if truncation == 0. {
+                let terms_dense = dense_reduced.fermion_terms().unwrap();
+                assert_eq!(terms_df.len(), terms_dense.len());
+                for ((l_df, c_df), (l_dn, c_dn)) in terms_df.iter().zip(&terms_dense) {
+                    assert_eq!(l_df, l_dn);
+                    assert!((*c_df - *c_dn).norm() < 1e-12);
+                }
+            }
+
+            // 3. Double-factorized measurement plan (complex Givens networks) matches operator.
+            let plan = df_reduced.factorized_measurement(&ctx).unwrap();
+            let hamiltonian = df_reduced.operator(&ctx, "jordan_wigner").unwrap();
+            let n_qubits = 2 * df_reduced.m;
+            let register = Basis::register(&ctx, n_qubits).unwrap();
+            let size = register.len();
+            let raw: Vec<C64> = (0..size)
+                .map(|k| {
+                    C64::new(
+                        ((k * 11 + 3) as f64 * 0.27).sin(),
+                        ((k * 5 + 7) as f64 * 0.19).cos(),
+                    )
+                })
+                .collect();
+            let norm = raw.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
+            let psi: Vec<C64> = raw.iter().map(|v| v / norm).collect();
+            let expectation = |operator: &Operator, state: &[C64]| -> f64 {
+                let acted = operator.apply(&ctx, &register, state).unwrap();
+                state
+                    .iter()
+                    .zip(acted.as_slice())
+                    .map(|(s, a)| (s.conj() * a).re)
+                    .sum()
+            };
+            let exact = expectation(&hamiltonian, &psi);
+            let mut measured = plan.constant;
+            for basis in &plan.bases {
+                let mut state = psi.clone();
+                for (label, angle) in &basis.rotation {
+                    let pauli = Operator::new(&ctx, n_qubits, &[(label.clone(), C64::new(1., 0.))])
+                        .unwrap();
+                    let acted = pauli.apply(&ctx, &register, &state).unwrap();
+                    let (cos, sin) = (angle.cos(), angle.sin());
+                    for (s, a) in state.iter_mut().zip(acted.as_slice()) {
+                        *s = *s * cos + C64::new(0., sin) * a;
+                    }
+                }
+                measured += expectation(&basis.observable, &state);
+            }
+            assert!(
+                (measured - exact).abs() < 1e-12,
+                "measurement miss {:e} at truncation {truncation}",
+                (measured - exact).abs()
+            );
         }
     }
     assert_eq!(ctx.memory_used(), 0);

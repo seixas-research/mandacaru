@@ -103,28 +103,15 @@ pub(super) fn initial_kinetic_density(
             weights.push(point.weight);
         }
     }
-    let degeneracy = if c.spins == 1 { 2. } else { 1. };
-    let mu = super::spectrum::fermi(
-        &energies,
-        &weights,
-        c.electrons,
-        options.smearing,
-        options.width,
-        degeneracy,
-    )?;
+    let (_, occupations, _) = super::solver::compute_occupations(c, &energies, options)?;
     let matrices: Vec<_> = coefficients
         .iter()
-        .zip(&energies)
-        .map(|(vectors, eps)| {
+        .zip(&occupations)
+        .map(|(vectors, occs)| {
             vectors
                 * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                     m,
-                    eps.iter().map(|e| {
-                        C64::new(
-                            degeneracy * options.smearing.occupation((e - mu) / options.width),
-                            0.,
-                        )
-                    }),
+                    occs.iter().map(|f| C64::new(*f, 0.)),
                 ))
                 * vectors.adjoint()
         })
@@ -185,6 +172,16 @@ pub fn evaluate(
     tau: Option<&[f64]>,
     spins: usize,
 ) -> Result<Terms> {
+    evaluate_with(c, super::solver::GridFftRef::Float64(fft), rho, tau, spins)
+}
+
+pub(crate) fn evaluate_with(
+    c: &Crystal,
+    mut fft: super::solver::GridFftRef<'_>,
+    rho: &[f64],
+    tau: Option<&[f64]>,
+    spins: usize,
+) -> Result<Terms> {
     let _stage = c.context.stage("exchange-correlation");
     let gradient = models::functional(&c.functional)?.semilocal.gradient();
     let Partials {
@@ -194,12 +191,12 @@ pub fn evaluate(
         gradients,
         flux,
         nonlocal_source,
-    } = partials(c, fft, rho, tau, spins)?;
+    } = partials(c, &mut fft, rho, tau, spins)?;
     if gradient {
         let n = c.grid.index.points();
         let mut work = c.context.allocate::<f64>(n)?;
         grid_xc::subtract_divergence(
-            &mut Spectral::new(c, fft)?,
+            &mut Spectral::new(c, fft.reborrow())?,
             flux.as_slice(),
             2,
             n,
@@ -218,8 +215,13 @@ pub fn evaluate(
 }
 
 /// The exchange-correlation energy of [`evaluate`], without its potentials.
-pub(super) fn energy(c: &Crystal, fft: &mut Fft3, rho: &[f64], spins: usize) -> Result<f64> {
-    Ok(partials(c, fft, rho, None, spins)?.energy)
+pub(super) fn energy(
+    c: &Crystal,
+    mut fft: super::solver::GridFftRef<'_>,
+    rho: &[f64],
+    spins: usize,
+) -> Result<f64> {
+    Ok(partials(c, &mut fft, rho, None, spins)?.energy)
 }
 
 /// `local` of the spin layout `spins` of `rho` where the density the functional saw is positive,
@@ -253,7 +255,7 @@ pub(super) fn vanish_below_zero(
 /// (`models::noncollinear::rotate_gradients`), and takes the divergence on the Pauli channels.
 pub(super) fn partials(
     c: &Crystal,
-    fft: &mut Fft3,
+    fft: &mut super::solver::GridFftRef<'_>,
     rho: &[f64],
     tau: Option<&[f64]>,
     spins: usize,
@@ -292,7 +294,7 @@ pub(super) fn partials(
     // LDA reads no gradient: its contractions stay zero.
     if gradient {
         grid_xc::field_gradients(
-            &mut Spectral::new(c, fft)?,
+            &mut Spectral::new(c, fft.reborrow())?,
             densities.as_slice(),
             2,
             n,

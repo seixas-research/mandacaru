@@ -534,31 +534,23 @@ impl QuantumProblem {
         Ok(())
     }
     /// Measure the energy of circuit executions in the `L + 1` bases of `plan`, the double
-    /// factorization of the molecular model this problem was built from. Refuses what it cannot
-    /// express, naming it: a tapered register, a Hamiltonian-variational ansatz, an encoding that
-    /// is not Jordan-Wigner, a plan of another register width.
+    /// factorization of the molecular model this problem was built from. Maps the plan onto this
+    /// problem's encoding (`jordan_wigner`, `parity`, `parity_reduced`, or `bravyi_kitaev`) and
+    /// Z2 taper when present, and works with HVA as well as excitation/Pauli pools. Refuses a plan
+    /// of another register width.
     pub fn factorize(&mut self, plan: FactorizedMeasurement) -> Result<()> {
-        if self.encoding.mapping != "jordan_wigner" {
-            return Err(invalid(
-                "the factorized measurement reads occupations off the computational basis, \
-                 which is the Jordan-Wigner picture; measure other mappings on the commuting \
-                 groups",
-            ));
-        }
-        if self.taper.is_some() || self.hva.is_some() {
-            return Err(invalid(
-                "the factorized measurement does not apply to a tapered register or a \
-                 Hamiltonian-variational ansatz",
-            ));
-        }
         if plan
             .bases
             .iter()
-            .any(|b| b.observable.n != self.hamiltonian.n)
+            .any(|b| b.observable.n != self.encoding.modes)
         {
             return Err(invalid("the measurement plan is not for this register"));
         }
-        self.factorized = Some(plan);
+        let mut mapped = plan.map_encoding(&self.context, &self.encoding)?;
+        if let Some(taper) = &self.taper {
+            mapped = mapped.map_taper(&self.context, taper)?;
+        }
+        self.factorized = Some(mapped);
         Ok(())
     }
     pub fn use_pool(&mut self, name: &str, singles: bool) -> Result<()> {

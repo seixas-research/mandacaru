@@ -156,6 +156,88 @@ pub struct Table {
     pub confinement: Option<f64>,
 }
 
+/// Minimal setup recipe metadata preserved in crystal snapshots so `PeriodicSetup::from_crystal`
+/// can reconstruct the SCF mesh and run real-time propagation.
+#[derive(Clone, Debug)]
+pub struct Recipe {
+    pub mesh: Option<([usize; 3], bool)>,
+    pub basis_size: String,
+    pub symmetry: bool,
+    pub time_reversal: bool,
+    pub filter_cutoff: Option<f64>,
+    pub moments: Vec<f64>,
+    pub recipes: Option<std::collections::BTreeMap<String, Value>>,
+}
+
+impl Recipe {
+    fn to_json(&self) -> Value {
+        serde_json::json!({
+            "mesh": self.mesh.map(|(size, gamma)| serde_json::json!({"size": size, "gamma": gamma})),
+            "basis_size": self.basis_size,
+            "symmetry": self.symmetry,
+            "time_reversal": self.time_reversal,
+            "filter_cutoff": self.filter_cutoff,
+            "moments": self.moments,
+            "recipes": self.recipes,
+        })
+    }
+
+    fn parse(value: &Value) -> Result<Self> {
+        let mesh = match &value["mesh"] {
+            Value::Null => None,
+            m => {
+                let s = list(&m["size"], "recipe.mesh.size")?;
+                if s.len() != 3 {
+                    return Err(invalid("the setup block: recipe.mesh.size needs 3 entries"));
+                }
+                let size = [
+                    index(&s[0], "recipe.mesh.size")?,
+                    index(&s[1], "recipe.mesh.size")?,
+                    index(&s[2], "recipe.mesh.size")?,
+                ];
+                let gamma = m["gamma"]
+                    .as_bool()
+                    .ok_or_else(|| invalid("the setup block: recipe.mesh.gamma must be bool"))?;
+                Some((size, gamma))
+            }
+        };
+        let basis_size = value["basis_size"]
+            .as_str()
+            .ok_or_else(|| invalid("the setup block: recipe.basis_size must be a string"))?
+            .to_string();
+        let symmetry = value["symmetry"]
+            .as_bool()
+            .ok_or_else(|| invalid("the setup block: recipe.symmetry must be bool"))?;
+        let time_reversal = value["time_reversal"].as_bool().unwrap_or(false);
+        let filter_cutoff = match &value["filter_cutoff"] {
+            Value::Null => None,
+            v => Some(real(v, "recipe.filter_cutoff")?),
+        };
+        let moments = match &value["moments"] {
+            Value::Null => Vec::new(),
+            v => reals(v, "recipe.moments")?,
+        };
+        let recipes = match &value["recipes"] {
+            Value::Null => None,
+            Value::Object(map) => Some(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            _ => {
+                return Err(invalid(
+                    "the setup block: recipe.recipes must be an object or null",
+                ))
+            }
+        };
+        Ok(Self {
+            mesh,
+            basis_size,
+            symmetry,
+            time_reversal,
+            filter_cutoff,
+            moments,
+            recipes,
+        })
+    }
+}
+
 /// A checked `setup` block.
 #[derive(Debug)]
 pub struct Description {
@@ -181,6 +263,8 @@ pub struct Description {
     /// The operations as written, kept so a snapshot can write the block it was read from;
     /// `None` on a full mesh.
     pub operations: Option<Operations>,
+    /// Setup recipe metadata (mesh, basis size, symmetry flags), `None` on legacy snapshots.
+    pub recipe: Option<Recipe>,
     _memory: Reservation,
 }
 
@@ -508,6 +592,10 @@ impl Description {
             Value::Null => None,
             value => Some(Operations::parse(value)?),
         };
+        let recipe = match &block["recipe"] {
+            Value::Null => None,
+            value => Some(Recipe::parse(value)?),
+        };
         Ok(Self {
             sigma,
             tables,
@@ -521,6 +609,7 @@ impl Description {
             projector_basis,
             channels,
             operations,
+            recipe,
             _memory: memory,
         })
     }
@@ -562,6 +651,7 @@ impl Description {
                 .map(|&(atom, l, m, index)| serde_json::json!([atom, l, m, index]))
                 .collect::<Vec<_>>(),
             "operations": self.operations.as_ref().map_or(Value::Null, Operations::to_json),
+            "recipe": self.recipe.as_ref().map_or(Value::Null, Recipe::to_json),
         });
         let sites = serde_json::json!({
             "centers": self.centers,
@@ -588,6 +678,7 @@ impl Description {
         projector_basis: String,
         channels: Vec<(usize, usize, i32)>,
         operations: Option<Operations>,
+        recipe: Option<Recipe>,
     ) -> Result<Self> {
         let mut bytes = 0;
         for t in &tables {
@@ -613,6 +704,7 @@ impl Description {
             projector_basis,
             channels,
             operations,
+            recipe,
             _memory: memory,
         })
     }
@@ -633,6 +725,7 @@ impl Description {
             projector_basis: self.projector_basis.clone(),
             channels: self.channels.clone(),
             operations: self.operations.clone(),
+            recipe: self.recipe.clone(),
             _memory: memory,
         })
     }

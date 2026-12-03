@@ -84,8 +84,8 @@ _XC_KEYS = {
 #: ``vdw=`` correction that is not a functional of its own (``"rvv10"`` is the
 #: ``+rvv10`` of ``xc``).
 _VDW_KEYS = {
-    "ts": ("Tkatchenko2009", "ChuDalgarno2004", "Ruiz2012", "Grimme2006",
-           "Hirshfeld1977"),
+    "ts": ("Tkatchenko2009", "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006", "Hirshfeld1977"),
+    "mbd": ("Tkatchenko2012", "Ambrosetti2014", "Bucko2016", "Gould2016", "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006", "Hirshfeld1977"),
 }
 
 #: Occupation smearing of a crystal (``smearing=``).  Every method is a free

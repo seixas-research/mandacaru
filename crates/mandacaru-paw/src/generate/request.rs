@@ -38,7 +38,7 @@ pub struct Overrides {
     pub energy_offset: Option<f64>,
     pub second_reference: Option<BTreeMap<usize, f64>>,
     pub n_bessel: Option<usize>,
-    pub norm_deficit: Option<f64>,
+    pub norm_deficit: Option<Option<f64>>,
     pub points: Option<usize>,
     pub r_max: Option<f64>,
     pub nlcc: Option<Nlcc>,

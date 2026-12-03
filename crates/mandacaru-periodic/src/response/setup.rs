@@ -54,13 +54,21 @@ impl Setup {
         }
         // One record per distinct dataset file; each atom names its file and the digest it was read with.
         let (records, kind) = super::super::setup::snapshot::load_snapshot_datasets(c, d)?;
+        let is_ghost: Vec<bool> = (0..d.centers.len())
+            .map(|atom| !d.channels.iter().any(|&(a, _, _)| a == atom))
+            .collect();
         let atoms: Vec<Atom> = d
             .centers
             .iter()
             .zip(&kind)
-            .map(|(center, &k)| Atom {
+            .enumerate()
+            .map(|(atom, (center, &k))| Atom {
                 center: *center,
-                charge: records[k].valence_charge,
+                charge: if is_ghost[atom] {
+                    0.0
+                } else {
+                    records[k].valence_charge
+                },
                 compensation_radius: records[k].compensation_radius,
             })
             .collect();
@@ -74,10 +82,12 @@ impl Setup {
         let lattice = Matrix3::from_fn(|i, j| shape[j] as f64 * c.grid.step[(i, j)]);
         let shells = super::super::setup::snapshot::shells_from_description(c, d)?;
         let owner = d.function_atom.clone();
-        // The projectors of every atom in the order of the Python crystal; the block must say the same.
+        // The projectors of every non-ghost atom in the order of the Python crystal; the block must say the same.
         let mut projectors = Vec::new();
         for (atom, &k) in kind.iter().enumerate() {
-            projectors.extend(projector_list(c, &records[k], atom, d.centers[atom])?);
+            if !is_ghost[atom] {
+                projectors.extend(projector_list(c, &records[k], atom, d.centers[atom])?);
+            }
         }
         let listed: Vec<(usize, usize, i32, usize)> = projectors
             .iter()
@@ -97,7 +107,14 @@ impl Setup {
         }
         let potentials = kind
             .iter()
-            .map(|&k| LocalPotential::from_dataset(ctx, &records[k]))
+            .enumerate()
+            .map(|(atom, &k)| {
+                if is_ghost[atom] {
+                    LocalPotential::zero(ctx)
+                } else {
+                    LocalPotential::from_dataset(ctx, &records[k])
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let q_max = electrostatics::max_wavenumber(ctx, &c.grid)?;
         let shapes = {
@@ -207,7 +224,11 @@ impl Setup {
     pub(super) fn cores(&self) -> Result<Vec<Option<Core<'_>>>> {
         self.kind
             .iter()
-            .map(|&k| {
+            .enumerate()
+            .map(|(atom, &k)| {
+                if self.atoms[atom].charge == 0.0 {
+                    return Ok(None);
+                }
                 let ds = &self.records[k];
                 Ok(core_table(
                     ds.nlcc.applied,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -67,18 +68,14 @@ class BerryPhase:
     @classmethod
     def from_native(cls, raw, atomic=False):
         return cls(
-            direction=int(raw["direction"]),
-            strings=tuple(raw["size"]),
-            transverse_axes=tuple(raw["transverse_axes"]),
-            starts=np.asarray(raw["starts"]),
-            phases=np.asarray(raw["phases"]),
-            phase=tuple(raw["mean"]),
+            direction=int(raw["direction"]), strings=tuple(raw["size"]),
+            transverse_axes=tuple(raw["transverse_axes"]), starts=np.asarray(raw["starts"]),
+            phases=np.asarray(raw["phases"]), phase=tuple(raw["mean"]),
             phase_spread=tuple(raw["spread"]),
             wannier_charge_centers=[np.asarray(c) for c in raw["centers"]],
             connection=[_user(c, "length", atomic) for c in raw["connection"]],
             bands=tuple(tuple(b) for b in raw["bands"]),
-            minimum_singular_value=float(raw["minimum_singular_value"]),
-        )
+            minimum_singular_value=float(raw["minimum_singular_value"]))
 
 
 @dataclass(frozen=True)
@@ -294,29 +291,31 @@ class WannierChargeCenterFlow:
     bands: tuple = ()
     strings: int = 0
     minimum_singular_value: float = 1.0
+    channels: tuple = ()
 
     @classmethod
     def from_native(cls, raw):
         lines, gaps = raw["lines"], raw["gaps"]
+        channels = tuple(
+            SimpleNamespace(
+                k_perp=np.asarray(ch["k_perp"]), wannier_charge_centers=np.asarray(ch["centers"]),
+                winding=None if ch["winding"] is None else int(ch["winding"]),
+                bands=tuple(ch["bands"]), strings=int(ch["strings"]),
+                minimum_singular_value=float(ch["minimum_singular_value"]),
+            ) for ch in raw.get("channels", ()))
         return cls(
-            normal=int(raw["normal"]),
-            direction=int(raw["direction"]),
-            transverse=int(raw["transverse"]),
-            offset=float(raw["offset"]),
-            length=int(raw["length"]),
-            k_perp=np.asarray(raw["k_perp"]),
-            wannier_charge_centers=np.asarray(raw["centers"]),
-            half=bool(raw["half"]),
+            normal=int(raw["normal"]), direction=int(raw["direction"]),
+            transverse=int(raw["transverse"]), offset=float(raw["offset"]),
+            length=int(raw["length"]), k_perp=np.asarray(raw["k_perp"]),
+            wannier_charge_centers=np.asarray(raw["centers"]), half=bool(raw["half"]),
             winding=None if raw["winding"] is None else int(raw["winding"]),
             z2=None if raw["z2"] is None else int(raw["z2"]),
             crossings=None if raw["crossings"] is None else int(raw["crossings"]),
             gap_midpoints=None if lines is None else np.asarray(lines),
             gaps=None if gaps is None else np.asarray(gaps),
-            spin_degenerate=bool(raw["spin_degenerate"]),
-            bands=tuple(raw["bands"]),
-            strings=int(raw["strings"]),
-            minimum_singular_value=float(raw["minimum_singular_value"]),
-        )
+            spin_degenerate=bool(raw["spin_degenerate"]), bands=tuple(raw["bands"]),
+            strings=int(raw["strings"]), channels=channels,
+            minimum_singular_value=float(raw["minimum_singular_value"]))
 
 
 @dataclass(frozen=True)

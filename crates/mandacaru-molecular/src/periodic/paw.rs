@@ -57,14 +57,16 @@
 //! `K(k)^{st}` in the real rows); the Hamiltonian is then a spinor one: the core operator of
 //! `ghf` adds it ([`crate::spinor_dft::spin_orbit_term`]), the Coulomb factors stay
 //! the spin-traced real ones, and collinear Hartree-Fock refuses it by name. Its analytic force
-//! is not built and is refused by name.
+//! ([`spinor_mean_field_gradient`]) and crystal stress ([`mean_field_stress`]) differentiate the
+//! folded spin-orbit term as well.
 //!
-//! Not in the first version, refused by name: DFT+U, `precision="float32"`.
+//! Not in the first version, refused by name: `precision="float32"`.
 use super::super::{integrals::Translations, invalid, MolecularIntegrals, SpatialGrid};
 use super::{madelung_constant, Supercell};
 use mandacaru_basis::{Basis, Orbital, Radial};
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::spline::Cubic;
+use mandacaru_math::storage::MatrixSource;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Geometry, LengthUnit, Result};
 use mandacaru_math::{storage::Precision, storage::RealSamples};
@@ -193,11 +195,6 @@ impl PawSupercell {
         let pairing = mesh_pairing(ctx, setup, mesh)?;
         let (cells, kpoints) = mesh_points(&mesh)?;
         let count = cells.len();
-        if setup.hubbard.is_some() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "the PAW-LCAO supercell does not take DFT+U".into(),
-            ));
-        }
         if setup.precision != Precision::Float64 {
             return Err(invalid(
                 "the PAW-LCAO supercell is built in float64 only: use precision='float64'",
@@ -559,6 +556,31 @@ pub fn spinor_one_body_gradient(
     )
 }
 
+/// [`spinor_one_body_gradient`] for crystal strain (`dE / d eps_ab`, Hartree, all 9 entries).
+pub fn spinor_one_body_stress(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: [usize; 3],
+    density: &DMatrix<C64>,
+    weighted: &DMatrix<C64>,
+) -> Result<mandacaru_periodic::stress_terms::Breakdown> {
+    if !setup.spinor {
+        return Err(invalid(
+            "the spinor one-body stress needs a spin-orbit supercell",
+        ));
+    }
+    let mesh = mesh_crystal(ctx, setup, mesh)?;
+    let onsite = hartree_fock_onsite(&mesh.crystal)?;
+    let visited = mesh.visited();
+    mandacaru_periodic::response::supercell::one_body_stress(
+        &mesh.crystal,
+        &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, density)?,
+        &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, weighted)?,
+        &onsite,
+        &mesh.pairing,
+    )
+}
+
 /// The forms of a relaxed density in factored form (`x_k = sym(U_k V_k^T)`): the pair engine
 /// densifies a block of them at a time, so no `r x r` matrix of the others is held. A local
 /// wrapper because `CoulombForms` (`mandacaru-periodic`) cannot be implemented for `Vec`.
@@ -631,6 +653,34 @@ pub fn two_body_gradient_on(
     } = mesh_crystal(ctx, setup, mesh)?;
     check_frame(&crystal, cells.len(), frame)?;
     mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
+        &crystal,
+        mesh,
+        &crystal.points,
+        &harmonics,
+        frame,
+        forms,
+        engine,
+    )
+}
+
+/// [`two_body_gradient_on`] without the one-center remainder (`onsite_contracted`), for
+/// `PairAction` derivatives of `Eri::Translated`.
+pub(crate) fn two_body_gradient_without_onsite_on(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: [usize; 3],
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<mandacaru_periodic::wannier::downfold::basis::TwoBodyGradient> {
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
+    check_frame(&crystal, cells.len(), frame)?;
+    mandacaru_periodic::wannier::downfold::basis::two_body_gradient_without_onsite(
         &crystal,
         mesh,
         &crystal.points,
@@ -738,6 +788,31 @@ impl PreparedSupercell {
 /// cell is the image's value). Hartree per Bohr, the supercell's atoms (cell-major) in rows of
 /// three. A model's cluster-frame response (`cluster_frame`) is refused by name: the supercell's
 /// exactly degenerate clusters are refused before (`require_unsplit`).
+/// The explicit stress of a PAW-LCAO supercell per primitive cell (`dE_cell / d eps_ab` in
+/// Hartree and symmetric `sigma_ab = (g_ab + g_ba) / (2 Omega_cell)` in Hartree / Bohr^3).
+#[derive(Clone, Debug)]
+pub struct SupercellStress {
+    pub sigma: [[f64; 3]; 3],
+    pub gradient: [[f64; 3]; 3],
+    pub volume: f64,
+    pub scheme: &'static str,
+    pub terms: Vec<(&'static str, [[f64; 3]; 3])>,
+}
+
+impl SupercellStress {
+    /// ASE Voigt order `[xx, yy, zz, yz, xz, xy]` (Hartree / Bohr^3).
+    pub fn voigt(&self) -> [f64; 6] {
+        [
+            self.sigma[0][0],
+            self.sigma[1][1],
+            self.sigma[2][2],
+            self.sigma[1][2],
+            self.sigma[0][2],
+            self.sigma[0][1],
+        ]
+    }
+}
+
 pub(crate) fn fixed_density_gradient(
     integrals: &MolecularIntegrals,
     densities: &crate::variational_gradient::FixedDensities,
@@ -769,23 +844,52 @@ pub fn spinor_fixed_density_gradient(
     fixed_with(integrals, &prepared, densities, Some(spin_orbit))
 }
 
-fn fixed_with(
+pub(crate) fn fixed_density_stress(
+    integrals: &MolecularIntegrals,
+    densities: &crate::variational_gradient::FixedDensities,
+) -> Result<SupercellStress> {
+    let prepared = PreparedSupercell::new(integrals)?;
+    fixed_stress_with(integrals, &prepared, densities, None)
+}
+
+pub(crate) fn fixed_density_stress_prepared(
     integrals: &MolecularIntegrals,
     prepared: &PreparedSupercell,
     densities: &crate::variational_gradient::FixedDensities,
+) -> Result<SupercellStress> {
+    fixed_stress_with(integrals, prepared, densities, None)
+}
+
+/// [`fixed_density_stress`] of a spin-orbit supercell's relaxed densities.
+pub fn spinor_fixed_density_stress(
+    integrals: &MolecularIntegrals,
+    densities: &crate::variational_gradient::FixedDensities,
+    spin_orbit: &DMatrix<C64>,
+) -> Result<SupercellStress> {
+    let prepared = PreparedSupercell::new(integrals)?;
+    fixed_stress_with(integrals, &prepared, densities, Some(spin_orbit))
+}
+
+fn validate_fixed<'a>(
+    integrals: &'a MolecularIntegrals,
+    prepared: &PreparedSupercell,
+    densities: &crate::variational_gradient::FixedDensities,
     spin_orbit: Option<&DMatrix<C64>>,
-) -> Result<crate::forces::Gradient> {
+) -> Result<(
+    &'a super::super::integrals::PawSupercellSource,
+    Option<DMatrix<C64>>,
+)> {
     let source = integrals.paw_supercell.as_ref().ok_or_else(|| {
-        invalid("the supercell's fixed-density gradient needs the PAW-LCAO supercell source")
+        invalid("the supercell's fixed-density derivative needs the PAW-LCAO supercell source")
     })?;
     if prepared.mesh != source.mesh || prepared.spinor != source.setup.spinor {
         return Err(invalid(
-            "a prepared fixed-density gradient belongs to another supercell: prepare it again for this one",
+            "a prepared fixed-density derivative belongs to another supercell: prepare it again for this one",
         ));
     }
     if densities.cluster_frame.is_some() {
         return Err(mandacaru_math::Error::Unsupported(
-            "the analytic force of a PAW-LCAO supercell has no frame response of a cut              degenerate cluster: choose an active space that closes the cluster"
+            "the analytic derivative of a PAW-LCAO supercell has no frame response of a cut degenerate cluster: choose an active space that closes the cluster"
                 .into(),
         ));
     }
@@ -798,29 +902,20 @@ fn fixed_with(
     {
         return Err(invalid("fixed densities must match the basis"));
     }
-    let mesh = &prepared.mesh_crystal;
-    let visited = mesh.visited();
-    let one = match spin_orbit {
+    let spinor_weighted = match spin_orbit {
         None => {
             require_collinear_force(source.setup.as_ref())?;
-            mandacaru_periodic::response::supercell::one_body_gradient(
-                &mesh.crystal,
-                &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.one)?,
-                &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.weighted)?,
-                &prepared.onsite,
-                &mesh.pairing,
-            )?
+            None
         }
         Some(p) => {
             if !prepared.spinor {
                 return Err(invalid(
-                    "the spinor one-body gradient needs a spin-orbit supercell",
+                    "the spinor one-body derivative needs a spin-orbit supercell",
                 ));
             }
             if p.shape() != (2 * m, 2 * m) {
                 return Err(invalid("a spinor density has 2m rows and columns"));
             }
-            // The charge channel the two-body forms were built from is this operator's.
             let charge = (p.view((0, 0), (m, m)) + p.view((m, m), (m, m))).map(|z| z.re);
             let scale = densities.one.iter().fold(1f64, |a, v| a.max(v.abs()));
             let gap = (&charge + charge.transpose()) * 0.5 - &densities.one;
@@ -833,21 +928,41 @@ fn fixed_with(
             let mut weighted = DMatrix::<C64>::zeros(2 * m, 2 * m);
             weighted.view_mut((0, 0), (m, m)).copy_from(&half);
             weighted.view_mut((m, m), (m, m)).copy_from(&half);
-            mandacaru_periodic::response::supercell::one_body_gradient(
-                &mesh.crystal,
-                &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, p)?,
-                &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &weighted)?,
-                &prepared.onsite,
-                &mesh.pairing,
-            )?
+            Some(weighted)
         }
+    };
+    Ok((source, spinor_weighted))
+}
+
+fn fixed_with(
+    integrals: &MolecularIntegrals,
+    prepared: &PreparedSupercell,
+    densities: &crate::variational_gradient::FixedDensities,
+    spin_orbit: Option<&DMatrix<C64>>,
+) -> Result<crate::forces::Gradient> {
+    let (source, spinor_weighted) = validate_fixed(integrals, prepared, densities, spin_orbit)?;
+    let mesh = &prepared.mesh_crystal;
+    let visited = mesh.visited();
+    let one = match (spin_orbit, &spinor_weighted) {
+        (Some(p), Some(weighted)) => mandacaru_periodic::response::supercell::one_body_gradient(
+            &mesh.crystal,
+            &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, p)?,
+            &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, weighted)?,
+            &prepared.onsite,
+            &mesh.pairing,
+        )?,
+        _ => mandacaru_periodic::response::supercell::one_body_gradient(
+            &mesh.crystal,
+            &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.one)?,
+            &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.weighted)?,
+            &prepared.onsite,
+            &mesh.pairing,
+        )?,
     };
     let two = if densities.two.is_empty() {
         None
     } else {
         check_frame(&mesh.crystal, mesh.cells.len(), &densities.frame)?;
-        // The streamed pair engine densifies the forms a block at a time, on the grid tables and
-        // the setup of the energy engine this source keeps. It reads every point of the mesh.
         Some(
             mandacaru_periodic::wannier::downfold::basis::two_body_gradient(
                 &mesh.crystal,
@@ -861,6 +976,120 @@ fn fixed_with(
         )
     };
     images_of(integrals, &one, two.as_ref())
+}
+
+fn fixed_stress_with(
+    integrals: &MolecularIntegrals,
+    prepared: &PreparedSupercell,
+    densities: &crate::variational_gradient::FixedDensities,
+    spin_orbit: Option<&DMatrix<C64>>,
+) -> Result<SupercellStress> {
+    let (source, spinor_weighted) = validate_fixed(integrals, prepared, densities, spin_orbit)?;
+    let mesh = &prepared.mesh_crystal;
+    let visited = mesh.visited();
+    let one = match (spin_orbit, &spinor_weighted) {
+        (Some(p), Some(weighted)) => mandacaru_periodic::response::supercell::one_body_stress(
+            &mesh.crystal,
+            &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, p)?,
+            &fold_spinor_to_mesh(&mesh.cells, &visited, &mesh.harmonics, weighted)?,
+            &prepared.onsite,
+            &mesh.pairing,
+        )?,
+        _ => mandacaru_periodic::response::supercell::one_body_stress(
+            &mesh.crystal,
+            &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.one)?,
+            &fold_to_mesh(&mesh.cells, &visited, &mesh.harmonics, &densities.weighted)?,
+            &prepared.onsite,
+            &mesh.pairing,
+        )?,
+    };
+    let two = if densities.two.is_empty() {
+        None
+    } else {
+        check_frame(&mesh.crystal, mesh.cells.len(), &densities.frame)?;
+        Some(
+            mandacaru_periodic::wannier::downfold::basis::two_body_stress(
+                &mesh.crystal,
+                prepared.mesh,
+                &mesh.crystal.points,
+                &mesh.harmonics,
+                &densities.frame,
+                &FactoredForms(&densities.two),
+                &source.engine,
+            )?,
+        )
+    };
+    finish_supercell_stress(integrals, prepared.mesh, source, &one, two.as_ref())
+}
+
+fn finish_supercell_stress(
+    integrals: &MolecularIntegrals,
+    mesh: [usize; 3],
+    source: &super::super::integrals::PawSupercellSource,
+    one: &mandacaru_periodic::stress_terms::Breakdown,
+    two: Option<&mandacaru_periodic::wannier::downfold::basis::TwoBodyStress>,
+) -> Result<SupercellStress> {
+    let cells = product(&mesh)? as f64;
+    let cell = integrals.geometry.cell();
+    let flat: [f64; 9] = std::array::from_fn(|i| cell[i / 3][i % 3]);
+    let supercell_volume = nalgebra::Matrix3::from_row_slice(&flat).determinant().abs();
+    let cell_volume = supercell_volume / cells;
+    let ewald = mandacaru_periodic::ewald::Ewald::new(
+        &integrals.context,
+        &[[0.; 3]],
+        &[1.],
+        flat,
+        super::EWALD_ACCURACY,
+        None,
+    )?
+    .evaluate(&integrals.context)?;
+    let ne_cell = source.electrons as f64 / cells;
+    let madelung: [[f64; 3]; 3] = std::array::from_fn(|a| {
+        std::array::from_fn(|b| ne_cell * supercell_volume * ewald.stress[a * 3 + b])
+    });
+    let scale = |t: &[[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        std::array::from_fn(|a| std::array::from_fn(|b| t[a][b] / cells))
+    };
+    let mut terms = Vec::new();
+    let mut gradient = madelung;
+    for (name, values) in one.terms() {
+        if values.iter().flatten().any(|v| *v != 0.) {
+            let scaled = scale(values);
+            for a in 0..3 {
+                for b in 0..3 {
+                    gradient[a][b] += scaled[a][b];
+                }
+            }
+            terms.push((name, scaled));
+        }
+    }
+    if let Some(two) = two {
+        for (name, values) in [
+            ("two_body/functions", &two.functions),
+            ("two_body/jacobian", &two.jacobian),
+            ("two_body/kernel", &two.kernel),
+            ("two_body/shapes", &two.shapes),
+        ] {
+            let scaled = scale(values);
+            for a in 0..3 {
+                for b in 0..3 {
+                    gradient[a][b] += scaled[a][b];
+                }
+            }
+            terms.push((name, scaled));
+        }
+    }
+    terms.push(("madelung", madelung));
+    let sigma = std::array::from_fn(|a| {
+        std::array::from_fn(|b| 0.5 * (gradient[a][b] + gradient[b][a]) / cell_volume)
+    });
+    Ok(SupercellStress {
+        sigma,
+        gradient,
+        volume: cell_volume,
+        scheme: "analytic",
+        terms,
+    })
 }
 
 /// The supercell gradient (one row of three per supercell atom, cell-major, each image carrying
@@ -986,27 +1215,23 @@ pub fn require_gap(state: &crate::MeanField) -> Result<()> {
 /// [`fixed_density_gradient`], folded to the derivative of the energy per cell per primitive
 /// atom ([`per_cell`]). A determinant converged on its own surface is stationary, so the overlap
 /// term is its whole orbital response.
-pub(crate) fn mean_field_gradient(
+fn collinear_mean_field_densities(
     integrals: &MolecularIntegrals,
     state: &crate::MeanField,
-) -> Result<crate::forces::Gradient> {
-    state.require_determinant("the analytic force of a PAW-LCAO supercell")?;
-    require_gap(state)?;
-    if integrals.has_spin_orbit() {
-        return spinor_mean_field_gradient(integrals, state);
-    }
+    what: &str,
+) -> Result<crate::variational_gradient::FixedDensities> {
     let doubly = match state.method {
         SpinRep::Restricted if state.functional.is_none() => true,
         SpinRep::Unrestricted if state.functional.is_none() => false,
         _ => {
             return Err(mandacaru_math::Error::Unsupported(format!(
-            "the analytic force of a PAW-LCAO supercell takes an RHF or UHF determinant, not {}{}",
-            state.method.name(),
-            state
-                .functional
-                .as_ref()
-                .map_or(String::new(), |f| format!(" ({f})"))
-        )))
+                "{what} takes an RHF or UHF determinant, not {}{}",
+                state.method.name(),
+                state
+                    .functional
+                    .as_ref()
+                    .map_or(String::new(), |f| format!(" ({f})"))
+            )))
         }
     };
     let m = integrals.m();
@@ -1022,7 +1247,7 @@ pub(crate) fn mean_field_gradient(
         let c = &state.coefficients[s];
         if c.iter().any(|v| v.im.abs() > 1e-12) || c.shape() != (m, m) {
             return Err(invalid(
-                "the supercell's analytic force takes real orbitals of the supercell's basis",
+                "the supercell's analytic derivative takes real orbitals of the supercell's basis",
             ));
         }
         let raw = &integrals.lowdin * c.map(|v| v.re);
@@ -1048,7 +1273,6 @@ pub(crate) fn mean_field_gradient(
             if spins[i] != spins[j] {
                 continue;
             }
-            // x = e_i e_i^T, or (e_i e_j^T + e_j e_i^T) / sqrt 2 = sqrt 2 sym(e_i e_j^T).
             let unit = |k: usize, scale: f64| {
                 DMatrix::from_fn(r, 1, |p, _| if p == k { scale } else { 0. })
             };
@@ -1064,14 +1288,171 @@ pub(crate) fn mean_field_gradient(
             });
         }
     }
-    let densities = crate::variational_gradient::FixedDensities {
+    Ok(crate::variational_gradient::FixedDensities {
         one,
         weighted,
         frame,
         two,
         cluster_frame: None,
-    };
+    })
+}
+
+pub(crate) struct PeriodicReference {
+    pub(crate) crystal: Arc<Crystal>,
+    pub(crate) result: Arc<mandacaru_periodic::PeriodicResult>,
+    pub(crate) mesh: [usize; 3],
+    pub(crate) functional: String,
+    pub(crate) lattice: nalgebra::Matrix3<f64>,
+    pub(crate) centers: Vec<[f64; 3]>,
+}
+
+fn require_periodic_reference<'a>(
+    integrals: &MolecularIntegrals,
+    state: &'a crate::MeanField,
+    functional: &str,
+    what: &str,
+) -> Result<&'a PeriodicReference> {
+    let source = integrals
+        .paw_supercell
+        .as_ref()
+        .ok_or_else(|| invalid("the PAW-LCAO supercell force needs a PAW-LCAO supercell"))?;
+    if mandacaru_models::functional(functional)?
+        .screened_exchange
+        .is_some()
+    {
+        return Err(mandacaru_math::Error::Unsupported(format!(
+            "the hybrid part of the PAW-LCAO supercell force is not implemented ({functional})"
+        )));
+    }
+    if source.setup.hubbard.is_some() {
+        mandacaru_models::hubbard_request::check_crystal_case(
+            functional,
+            integrals.has_spin_orbit(),
+        )?;
+    }
+    let pref = state.periodic_reference.as_deref().ok_or_else(|| {
+        invalid(format!(
+            "{what} for a Kohn-Sham or DFT+U reference needs a state solved on this PAW-LCAO supercell"
+        ))
+    })?;
+    let same_lattice = pref
+        .lattice
+        .iter()
+        .zip(source.setup.lattice.iter())
+        .all(|(a, b)| (a - b).abs() <= 1e-12);
+    let same_centers = pref.centers.len() == source.setup.centers.len()
+        && pref
+            .centers
+            .iter()
+            .zip(&source.setup.centers)
+            .all(|(a, b)| (0..3).all(|x| (a[x] - b[x]).abs() <= 1e-12));
+    if pref.mesh != source.mesh || pref.functional != functional || !same_lattice || !same_centers {
+        return Err(invalid(
+            "the SCF state does not match this PAW-LCAO supercell; it was not computed with it",
+        ));
+    }
+    Ok(pref)
+}
+
+pub(crate) fn mean_field_gradient(
+    integrals: &MolecularIntegrals,
+    state: &crate::MeanField,
+) -> Result<crate::forces::Gradient> {
+    state.require_determinant("the analytic force of a PAW-LCAO supercell")?;
+    require_gap(state)?;
+    if let Some(functional) = state.functional.as_deref() {
+        let pref = require_periodic_reference(
+            integrals,
+            state,
+            functional,
+            "the analytic force of a PAW-LCAO supercell",
+        )?;
+        let breakdown = mandacaru_periodic::response::Response::new(&pref.crystal)?
+            .breakdown(&pref.crystal, &pref.result)?;
+        let ctx = &integrals.context;
+        let gradient = breakdown.gradient();
+        let atoms = gradient.len();
+        let mut total = ctx.allocate::<f64>(product(&[atoms, 3])?)?;
+        for (a, g) in gradient.iter().enumerate() {
+            for x in 0..3 {
+                total.as_mut_slice()[a * 3 + x] = g[x];
+            }
+        }
+        let mut terms = Vec::new();
+        for (name, values) in breakdown.terms() {
+            if values.iter().flatten().any(|v| *v != 0.) {
+                let mut buf = ctx.allocate::<f64>(product(&[atoms, 3])?)?;
+                for (a, g) in values.iter().enumerate() {
+                    for x in 0..3 {
+                        buf.as_mut_slice()[a * 3 + x] = g[x];
+                    }
+                }
+                terms.push((name, buf));
+            }
+        }
+        return Ok(crate::forces::Gradient {
+            hellmann_feynman: None,
+            pulay: None,
+            total,
+            scheme: "analytic",
+            stationarity: None,
+            terms,
+        });
+    }
+    integrals.require_no_supercell_hubbard()?;
+    if integrals.has_spin_orbit() {
+        return spinor_mean_field_gradient(integrals, state);
+    }
+    let densities = collinear_mean_field_densities(
+        integrals,
+        state,
+        "the analytic force of a PAW-LCAO supercell",
+    )?;
     per_cell_gradient(integrals, &fixed_density_gradient(integrals, &densities)?)
+}
+
+/// The analytic crystal stress of a Hartree-Fock, Kohn-Sham, or DFT+U determinant of the
+/// PAW-LCAO supercell, per primitive cell.
+pub fn mean_field_stress(
+    integrals: &MolecularIntegrals,
+    state: &crate::MeanField,
+) -> Result<SupercellStress> {
+    state.require_determinant("the analytic stress of a PAW-LCAO supercell")?;
+    require_gap(state)?;
+    if let Some(functional) = state.functional.as_deref() {
+        let pref = require_periodic_reference(
+            integrals,
+            state,
+            functional,
+            "the analytic stress of a PAW-LCAO supercell",
+        )?;
+        let stress = mandacaru_periodic::response::Response::new(&pref.crystal)?
+            .stress(&pref.crystal, &pref.result)?;
+        let terms = stress
+            .breakdown
+            .terms()
+            .into_iter()
+            .filter(|(_, values)| values.iter().flatten().any(|v| *v != 0.))
+            .map(|(name, values)| (name, *values))
+            .collect();
+        return Ok(SupercellStress {
+            sigma: stress.sigma,
+            gradient: stress.gradient,
+            volume: stress.volume,
+            scheme: "analytic",
+            terms,
+        });
+    }
+    integrals.require_no_supercell_hubbard()?;
+    if integrals.has_spin_orbit() {
+        return spinor_mean_field_stress(integrals, state);
+    }
+    let densities = collinear_mean_field_densities(
+        integrals,
+        state,
+        "the analytic stress of a PAW-LCAO supercell",
+    )?;
+    fixed_density_stress(integrals, &densities)
 }
 
 /// A supercell gradient of images ([`images_of`]) as the derivative of the energy per cell per
@@ -1104,22 +1485,29 @@ fn per_cell_gradient(
 /// exchange `-1/2 sum_ij (rho_ij|rho_ji)`, `rho_ij = sum_s phi_is^* phi_js = R_ij + i I_ij`, as one
 /// form per `i` and two per `i < j` (`(R|R) + (I|I)`). The determinant is stationary, so the
 /// overlap term is its whole orbital response.
-fn spinor_mean_field_gradient(
-    integrals: &MolecularIntegrals,
+struct SpinorMeanFieldParts<'a> {
+    source: &'a super::super::integrals::PawSupercellSource,
+    density: DMatrix<C64>,
+    weighted: DMatrix<C64>,
+    frame: DMatrix<f64>,
+    two: Vec<crate::variational_gradient::Form>,
+}
+
+fn spinor_mean_field_parts<'a>(
+    integrals: &'a MolecularIntegrals,
     state: &crate::MeanField,
-) -> Result<crate::forces::Gradient> {
+    what: &str,
+) -> Result<SpinorMeanFieldParts<'a>> {
     use crate::variational_gradient::Form;
     if state.method != SpinRep::Spinor || state.functional.is_some() {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the analytic force of a spin-orbit PAW-LCAO supercell takes a generalized \
-             Hartree-Fock determinant ('ghf')"
-                .into(),
-        ));
+        return Err(mandacaru_math::Error::Unsupported(format!(
+            "{what} takes a generalized Hartree-Fock determinant ('ghf')"
+        )));
     }
     let source = integrals
         .paw_supercell
         .as_ref()
-        .ok_or_else(|| invalid("the supercell's force needs the PAW-LCAO supercell source"))?;
+        .ok_or_else(|| invalid("the supercell's derivative needs the PAW-LCAO supercell source"))?;
     let m = integrals.m();
     // A spinor state may keep its electron count per spin of the request; the spinors hold all.
     let o: usize = state.particles.iter().sum();
@@ -1208,18 +1596,61 @@ fn spinor_mean_field_gradient(
             });
         }
     }
+    Ok(SpinorMeanFieldParts {
+        source,
+        density,
+        weighted,
+        frame,
+        two,
+    })
+}
+
+fn spinor_mean_field_gradient(
+    integrals: &MolecularIntegrals,
+    state: &crate::MeanField,
+) -> Result<crate::forces::Gradient> {
+    let parts = spinor_mean_field_parts(
+        integrals,
+        state,
+        "the analytic force of a spin-orbit PAW-LCAO supercell",
+    )?;
     let ctx = &integrals.context;
-    let (setup, mesh) = (source.setup.as_ref(), source.mesh);
-    let one = spinor_one_body_gradient(ctx, setup, mesh, &density, &weighted)?;
+    let (setup, mesh) = (parts.source.setup.as_ref(), parts.source.mesh);
+    let one = spinor_one_body_gradient(ctx, setup, mesh, &parts.density, &parts.weighted)?;
     let pairs = two_body_gradient_on(
         ctx,
         setup,
         mesh,
-        &frame,
-        &FactoredForms(&two),
-        &source.engine,
+        &parts.frame,
+        &FactoredForms(&parts.two),
+        &parts.source.engine,
     )?;
     per_cell_gradient(integrals, &images_of(integrals, &one, Some(&pairs))?)
+}
+
+fn spinor_mean_field_stress(
+    integrals: &MolecularIntegrals,
+    state: &crate::MeanField,
+) -> Result<SupercellStress> {
+    let parts = spinor_mean_field_parts(
+        integrals,
+        state,
+        "the analytic stress of a spin-orbit PAW-LCAO supercell",
+    )?;
+    let ctx = &integrals.context;
+    let (setup, mesh) = (parts.source.setup.as_ref(), parts.source.mesh);
+    let one = spinor_one_body_stress(ctx, setup, mesh, &parts.density, &parts.weighted)?;
+    let mc = mesh_crystal(ctx, setup, mesh)?;
+    let pairs = mandacaru_periodic::wannier::downfold::basis::two_body_stress(
+        &mc.crystal,
+        mesh,
+        &mc.crystal.points,
+        &mc.harmonics,
+        &parts.frame,
+        &FactoredForms(&parts.two),
+        &parts.source.engine,
+    )?;
+    finish_supercell_stress(integrals, mesh, parts.source, &one, Some(&pairs))
 }
 
 /// Refuses the scalar one-body derivative of a spin-orbit supercell by name: it contracts the
@@ -1365,7 +1796,7 @@ impl MolecularIntegrals {
     /// ion-ion and Madelung constants. The supercell's atoms are cell-major, the first mesh axis
     /// slowest ([`Supercell`]); its functions are the crystal's filtered shells summed over the
     /// supercell's images. A spin-orbit dataset also keeps its folded spin-orbit term (see the
-    /// module). Refused by name: DFT+U, float32.
+    /// module). Refused by name: float32.
     pub fn paw_supercell(
         ctx: &Context,
         setup: Arc<PeriodicSetup>,
@@ -1496,14 +1927,31 @@ fn build(
         }
         Arc::new(out)
     });
+    struct SharedColumns(Arc<mandacaru_periodic::wannier::downfold::basis::BasisCoulomb>);
+    impl mandacaru_paw::pair_leaves::PairColumns for SharedColumns {
+        fn m(&self) -> usize {
+            self.0.m()
+        }
+        fn departures(&self) -> (f64, f64) {
+            self.0.departures()
+        }
+        fn diagonal(&self) -> Result<Vec<f64>> {
+            self.0.diagonal()
+        }
+        fn column(&self, pivot: usize) -> Result<Vec<f64>> {
+            self.0.column(pivot)
+        }
+    }
+    let coulomb = Arc::new(columns);
     let source = super::super::integrals::PawSupercellSource {
         spin_orbit,
         setup: setup.clone(),
         mesh,
         electrons: cells.electrons,
-        correction: Arc::new(columns.onsite()?),
-        engine: columns.engine(),
-        columns: Box::new(columns),
+        correction: Arc::new(coulomb.onsite()?),
+        engine: coulomb.engine(),
+        columns: Box::new(SharedColumns(Arc::clone(&coulomb))),
+        coulomb,
         metric_error,
         translations,
     };
@@ -1611,4 +2059,307 @@ pub(crate) fn continued(
         source.mesh,
         Some(integrals.cholesky_tolerance()),
     )
+}
+
+pub(crate) fn kohn_sham_supercell(
+    integrals: &MolecularIntegrals,
+    functional: &str,
+    particles: [usize; 2],
+    unrestricted: bool,
+    options: &crate::ScfOptions,
+    smearing: &str,
+    width: f64,
+) -> Result<crate::MeanField> {
+    solve_supercell_ks(
+        integrals,
+        functional,
+        particles,
+        if unrestricted {
+            SpinRep::Unrestricted
+        } else {
+            SpinRep::Restricted
+        },
+        options,
+        smearing,
+        width,
+    )
+}
+
+pub(crate) fn spinor_kohn_sham_supercell(
+    integrals: &MolecularIntegrals,
+    functional: &str,
+    electrons: usize,
+    options: &crate::ScfOptions,
+    smearing: &str,
+    width: f64,
+) -> Result<crate::MeanField> {
+    solve_supercell_ks(
+        integrals,
+        functional,
+        [electrons, 0],
+        SpinRep::Spinor,
+        options,
+        smearing,
+        width,
+    )
+}
+
+fn solve_supercell_ks(
+    integrals: &MolecularIntegrals,
+    functional: &str,
+    particles: [usize; 2],
+    method: SpinRep,
+    options: &crate::ScfOptions,
+    smearing: &str,
+    width: f64,
+) -> Result<crate::MeanField> {
+    options.refuse_symmetrize("a PAW-LCAO supercell")?;
+    mandacaru_models::functional(functional)?;
+    let scheme = mandacaru_math::smearing::Smearing::parse(smearing)?;
+    if !width.is_finite() || width <= 0. {
+        return Err(invalid("the smearing width must be positive and finite"));
+    }
+    if options.max_iterations == 0 || !options.tolerance.is_finite() || options.tolerance <= 0. {
+        return Err(invalid(
+            "invalid Kohn-Sham occupation, iteration budget or tolerance",
+        ));
+    }
+    let source = integrals
+        .paw_supercell
+        .as_ref()
+        .ok_or_else(|| invalid("supercell Kohn-Sham needs a PAW-LCAO supercell"))?;
+    let spinor = method == SpinRep::Spinor;
+    if spinor && !integrals.has_spin_orbit() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "spinor Kohn-Sham on a PAW-LCAO supercell requires a spin-orbit dataset".into(),
+        ));
+    }
+    if !spinor && integrals.has_spin_orbit() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "a PAW-LCAO supercell with spin-orbit datasets needs spinor Kohn-Sham (spinor_kohn_sham)"
+                .into(),
+        ));
+    }
+    if source.setup.hubbard.is_some() {
+        mandacaru_models::hubbard_request::check_crystal_case(functional, spinor)?;
+    }
+    let total_electrons: usize = particles.iter().sum();
+    if total_electrons != source.electrons {
+        return Err(invalid(format!(
+            "PAW-LCAO supercell Kohn-Sham requires {} valence electrons, got {total_electrons}",
+            source.electrons
+        )));
+    }
+    if method == SpinRep::Restricted && particles[0] != particles[1] {
+        return Err(invalid("restricted Kohn-Sham requires equal spin counts"));
+    }
+    let size = integrals.m();
+    let (cells, kpoints) = mesh_points(&source.mesh)?;
+    let nk = cells.len();
+    let weights = vec![1. / nk as f64; nk];
+    let ctx = &integrals.context;
+    let mut setup = source.setup.with_kpoints(ctx, &kpoints, &weights)?;
+    setup.functional = functional.to_string();
+    setup.spinor = spinor;
+    setup.spins = if method == SpinRep::Unrestricted {
+        2
+    } else {
+        1
+    };
+    let crystal = Arc::new(setup.build(ctx)?);
+    let periodic_options = mandacaru_periodic::solver::Options {
+        max_iterations: options.max_iterations,
+        tolerance: options.tolerance,
+        density_tolerance: (options.tolerance * 100.).clamp(1e-12, 1e-5),
+        smearing: scheme,
+        width,
+        algorithm: if options.diis {
+            mandacaru_periodic::solver::ScfAlgorithm::Diis
+        } else {
+            mandacaru_periodic::solver::ScfAlgorithm::Linear
+        },
+        ..Default::default()
+    };
+    let result = Arc::new(crystal.solve(&periodic_options)?);
+    if method == SpinRep::Unrestricted {
+        let [up, down] = result.electron_counts(&crystal)?;
+        let expected = [
+            particles[0] as f64 / nk as f64,
+            particles[1] as f64 / nk as f64,
+        ];
+        if (up - expected[0]).abs() > 1e-4 || (down - expected[1]).abs() > 1e-4 {
+            return Err(invalid(format!(
+                "PAW-LCAO supercell unrestricted Kohn-Sham converged to ({up:.4}, {down:.4}) \
+                 electrons per cell, not the requested ({:.4}, {:.4}); set initial magnetic \
+                 moments on the setup or match the spin counts",
+                expected[0], expected[1]
+            )));
+        }
+    }
+    let description = crystal.description.as_ref().ok_or_else(|| {
+        invalid("the PAW-LCAO supercell needs the description of the crystal's basis")
+    })?;
+    let harmonics = real_harmonics(description, crystal.m)?;
+    let m_prim = crystal.m;
+    let block_side = if spinor { 2 * m_prim } else { m_prim };
+    let full_side = if spinor { 2 * size } else { size };
+    let u_full = if spinor {
+        let mut u = DMatrix::<C64>::zeros(2 * m_prim, 2 * m_prim);
+        u.view_mut((0, 0), (m_prim, m_prim)).copy_from(&harmonics);
+        u.view_mut((m_prim, m_prim), (m_prim, m_prim))
+            .copy_from(&harmonics);
+        u
+    } else {
+        harmonics
+    };
+    let lowdin_full = if spinor {
+        let l = integrals.lowdin.map(|v| C64::new(v, 0.));
+        let mut out = DMatrix::<C64>::zeros(2 * size, 2 * size);
+        out.view_mut((0, 0), (size, size)).copy_from(&l);
+        out.view_mut((size, size), (size, size)).copy_from(&l);
+        out
+    } else {
+        integrals.lowdin.map(|v| C64::new(v, 0.))
+    };
+    let occ_counts: Vec<usize> = match method {
+        SpinRep::Restricted => vec![particles[0]],
+        SpinRep::Unrestricted => particles.to_vec(),
+        SpinRep::Spinor => vec![total_electrons],
+    };
+    let channels = occ_counts.len();
+    let mut coefficients = Vec::with_capacity(channels);
+    let mut energies = Vec::with_capacity(channels);
+    let mut densities = Vec::with_capacity(channels);
+    let mut occupations = Vec::with_capacity(channels);
+    let mut entropy = 0.;
+    for s in 0..channels {
+        let mut fock_raw = DMatrix::<C64>::zeros(full_side, full_side);
+        for k_idx in 0..nk {
+            let c_k = result.coefficients[s * nk + k_idx].matrix(ctx)?;
+            let e_k = &result.eigenvalues[s * nk + k_idx];
+            let s_prim = &crystal.points[k_idx].overlap;
+            let s_k = if spinor {
+                let mut sk = DMatrix::<C64>::zeros(2 * m_prim, 2 * m_prim);
+                sk.view_mut((0, 0), (m_prim, m_prim)).copy_from(s_prim);
+                sk.view_mut((m_prim, m_prim), (m_prim, m_prim))
+                    .copy_from(s_prim);
+                sk
+            } else {
+                s_prim.clone()
+            };
+            let diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+                block_side,
+                e_k.iter().map(|&e| C64::new(e, 0.)),
+            ));
+            let f_k = &u_full.adjoint() * (&s_k * &*c_k * diag * c_k.adjoint() * &s_k) * &u_full;
+            for (r, cell_r) in cells.iter().enumerate() {
+                for (r_prime, cell_rp) in cells.iter().enumerate() {
+                    let shift: f64 = (0..3)
+                        .map(|a| kpoints[k_idx][a] * (cell_r[a] as f64 - cell_rp[a] as f64))
+                        .sum();
+                    let phase = C64::from_polar(1., 2. * PI * shift) / nk as f64;
+                    if spinor {
+                        for a in 0..2 {
+                            for b in 0..2 {
+                                let src = f_k.view((a * m_prim, b * m_prim), (m_prim, m_prim));
+                                let mut dst = fock_raw.view_mut(
+                                    (a * size + r * m_prim, b * size + r_prime * m_prim),
+                                    (m_prim, m_prim),
+                                );
+                                dst += src * phase;
+                            }
+                        }
+                    } else {
+                        let mut dst =
+                            fock_raw.view_mut((r * m_prim, r_prime * m_prim), (m_prim, m_prim));
+                        dst += &f_k * phase;
+                    }
+                }
+            }
+        }
+        let f_lowdin = lowdin_full.transpose() * fock_raw * &lowdin_full;
+        let (e_vec, c_mat) = if spinor {
+            let herm = (&f_lowdin + f_lowdin.adjoint()) * C64::new(0.5, 0.);
+            mandacaru_math::linalg::eigen(herm)?
+        } else {
+            let max_abs = f_lowdin.iter().fold(0f64, |a, z| a.max(z.norm())).max(1.);
+            let max_im = f_lowdin.iter().fold(0f64, |a, z| a.max(z.im.abs()));
+            if max_im > REAL_TOLERANCE * max_abs {
+                return Err(invalid(format!(
+                    "the folded Kohn-Sham Fock matrix keeps an imaginary part of {max_im:e}"
+                )));
+            }
+            let real = DMatrix::from_fn(size, size, |i, j| {
+                0.5 * (f_lowdin[(i, j)].re + f_lowdin[(j, i)].re)
+            });
+            let (e, v) = real_eigen(real)?;
+            (e, v.map(|x| C64::new(x, 0.)))
+        };
+        let (occ, ent) = super::super::occupation::occupations_and_entropy(
+            &e_vec,
+            occ_counts[s],
+            scheme,
+            width,
+        )?;
+        let deg = if method == SpinRep::Restricted {
+            2.
+        } else {
+            1.
+        };
+        entropy += deg * ent;
+        let d_mat = super::super::occupation::density(&c_mat, &occ);
+        coefficients.push(c_mat);
+        energies.push(e_vec);
+        densities.push(d_mat);
+        occupations.push(occ);
+    }
+    let scale = nk as f64;
+    let history: Vec<crate::scf::Iteration> = result
+        .history
+        .iter()
+        .map(|it| crate::scf::Iteration {
+            iteration: it.iteration,
+            energy: scale * it.free_energy - integrals.nuclear,
+            delta: it.delta.map(|d| scale * d),
+            residual: it.residual,
+        })
+        .collect();
+    let workspace = ctx.reserve(
+        product(&[2 * size, 2 * size, 16, 160])?
+            .checked_add(product(&[options.max_iterations, 128, 4])?)
+            .ok_or(mandacaru_math::Error::Overflow)?,
+    )?;
+    let candidate = crate::scf::Candidate {
+        energy: scale * result.energy - integrals.nuclear,
+        converged: result.converged,
+        history,
+        coefficients,
+        densities,
+        energies,
+        unstable_pair: None,
+        occupations: Some(occupations),
+        aufbau_inversion: None,
+        entropy,
+    };
+    let mut state = integrals.finish(
+        method,
+        particles,
+        options,
+        candidate,
+        workspace,
+        Some((functional, scale * result.terms[1], scale * result.terms[2])),
+        None,
+        None,
+    )?;
+    state.hubbard_energy = result.hubbard_energy.map(|e| scale * e);
+    state.smearing_width = Some(width);
+    state.periodic_reference = Some(Arc::new(PeriodicReference {
+        crystal,
+        result,
+        mesh: source.mesh,
+        functional: functional.to_string(),
+        lattice: source.setup.lattice,
+        centers: source.setup.centers.clone(),
+    }));
+    Ok(state)
 }

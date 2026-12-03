@@ -12,7 +12,7 @@
 //! [`Stress`] (`sigma = (g + g^T) / (2 Omega)` in Hartree/Bohr^3, `g_ab = dF/d eps_ab`). A
 //! state that is not converged is refused: the force is first order in the SCF residual.
 //!
-//! What is refused, with its cause (the engines' own words): float32 data, a DFT+U hybrid that is
+//! What is refused, with its cause (the engines' own words): a DFT+U hybrid that is
 //! a spinor, more than two spin channels, a mesh reduced by symmetry in a snapshot without its
 //! operations, a magnetic spin-orbit crystal on a reduced mesh whose snapshot carries no magnetic
 //! group, a hybrid without its PAW spheres and projectors in the dual basis. A DFT+U crystal is

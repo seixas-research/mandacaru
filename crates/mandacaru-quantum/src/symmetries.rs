@@ -160,13 +160,12 @@ impl QuantumProblem {
     /// symmetry restriction, or the number sector, each on the tapered register when tapered)
     /// and the dense and sparse matrices are rebuilt when this problem holds them.
     ///
-    /// A problem with a Hamiltonian-variational ansatz or a factorized measurement is refused:
-    /// the copy exists to give the ansatz a problem of its own.
+    /// A problem with a Hamiltonian-variational ansatz is refused: the copy exists to give the
+    /// ansatz a problem of its own.
     pub fn copy(&self) -> Result<Self> {
-        if self.hva.is_some() || self.factorized.is_some() {
+        if self.hva.is_some() {
             return Err(invalid(
-                "a problem with a Hamiltonian-variational ansatz or a factorized measurement \
-                 cannot be copied",
+                "a problem with a Hamiltonian-variational ansatz cannot be copied",
             ));
         }
         let ctx = &self.context;
@@ -204,7 +203,10 @@ impl QuantumProblem {
             total_number: self.total_number,
             taper: self.taper.clone(),
             dropped: self.dropped.clone(),
-            factorized: None,
+            factorized: match &self.factorized {
+                Some(plan) => Some(plan.copy_into(ctx)?),
+                None => None,
+            },
             momentum: self.momentum.clone(),
             point_symmetry: self.point_symmetry.clone(),
             pool_pruning: self.pool_pruning.clone(),
@@ -787,11 +789,6 @@ impl QuantumProblem {
         if pools::needs_untapered_register(&self.pool_name) {
             return Err(pools::untapered_register(&self.pool_name));
         }
-        if self.factorized.is_some() {
-            return Err(invalid(
-                "the factorized measurement reads the untapered Jordan-Wigner register and cannot be tapered",
-            ));
-        }
         if self.hva.is_some() {
             return Err(invalid(
                 "the Hamiltonian-variational ansatz was built from the untapered groups: taper \
@@ -839,6 +836,10 @@ impl QuantumProblem {
             (Some(basis), true) => Some(hamiltonian.dense(&ctx, basis)?),
             _ => None,
         };
+        let factorized = match &self.factorized {
+            Some(plan) => Some(plan.map_taper(&ctx, &taper)?),
+            None => None,
+        };
         let taper_ref = &taper;
         let ctx_ref = &ctx;
         let dropped = self.retain_and_map_pool(|generator| {
@@ -858,6 +859,7 @@ impl QuantumProblem {
         self.conserved = Vec::new();
         self.dense = dense;
         self.dropped = dropped;
+        self.factorized = factorized;
         self.taper = Some(taper);
         Ok(())
     }

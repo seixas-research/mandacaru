@@ -59,6 +59,8 @@ class Session:
     @staticmethod
     def parse_method(xc: object = None, vdw: object = None) -> tuple[str | None, str | None]: ...
     @staticmethod
+    def mbd_options(*, xc: str | None = None, vdw: str | None = None, mbd_beta: object = None, mbd_gradients: object = None, mbd_expansion: object = None, mbd_eigenvalue_remapping: object = None, mbd_kpts: object = None, mbd_r_sr_cut: object = None, mbd_n_freq: object = None, mbd_volume_ratios: object = None, mbd_params: object = None) -> dict[str, Any]: ...
+    @staticmethod
     def excited_state_options(value: dict[str, Any] | None) -> dict[str, ExcitedStateTarget]: ...
     @staticmethod
     def rotated_density(context: Context, psi: NDArray[np.float64], x: NDArray[np.float64] | None, v: NDArray[np.complex128] | None, d: NDArray[np.float64]) -> NDArray[np.float64]: ...
@@ -93,6 +95,7 @@ class Session:
 
 def capability_table() -> list[tuple[str, str, str, str, str]]: ...
 def functional_table() -> list[dict[str, Any]]: ...
+def mbd_rsscs(numbers: Sequence[int], positions_bohr: NDArray[np.float64], *, functional: str = "pbe", volume_ratios: NDArray[np.float64] | None = None, beta: float | None = None, lattice_bohr: NDArray[np.float64] | None = None, kpoints: NDArray[np.float64] | None = None, weights: NDArray[np.float64] | None = None, kpts: tuple[int, int, int] | None = None, gradients: bool = True, expansion: int | None = None, eigenvalue_remapping: bool = True, r_sr_cut_angstrom: float | None = None, n_freq: int = 15, params: dict[str, Any] | None = None) -> dict[str, Any]: ...
 def dispersion_total(parts: Sequence[float], total: str, ts_energy_ha: float | None = None, system: str = "molecule") -> float: ...
 def grid_blas_threads() -> int: ...
 def worker_threads(workers: int) -> int: ...
@@ -168,6 +171,7 @@ class Context:
     def hybrid_points(self, variables: NDArray[np.float64], *, omega: float = 0.11, exact_fraction: float = 0.25) -> NDArray[np.float64]: ...
     def nonlocal_correlation(self, grid: SpatialGrid, density: NDArray[np.float64], sigma: NDArray[np.float64], *, b: float = 11.95, c: float = 0.0093, q_min: float = 1e-4, q_cut: float = 0.5, nodes: int = 16, padding: int = 2) -> dict: ...
     def tkatchenko_scheffler(self, geometry: Geometry, functional: str, volume_ratios: NDArray[np.float64] | None = None, s_r: float | None = None, r_max_angstrom: float | None = None, l_decay_angstrom: float | None = None) -> dict[str, Any]: ...
+    def mbd(self, geometry: Geometry, functional: str, options: dict[str, Any], *, periodic: PeriodicResult | None = None, reference: MeanField | None = None, crystal: Crystal | None = None) -> dict[str, Any]: ...
     def read_snapshot(self, path: str, kind: str) -> Snapshot: ...
     def read_snapshot_header(self, path: str, kind: str) -> Snapshot: ...
     def parse_snapshot(self, text: str, kind: str) -> Snapshot: ...
@@ -341,6 +345,8 @@ class MolecularExcitations:
         """The symmetrized transition density matrix of ``root`` in spin channel ``channel`` in the nonorthogonal atomic basis. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives the complex ``2m x 2m`` matrix ``<0| psi+_s' psi_s |n>``, spin-up block first."""
     def transition_field(self, root: int, channel: int | None = None, grid: SpatialGrid | None = None, component: str = "real") -> dict[str, Any]:
         """The transition density of ``root`` sampled on ``grid`` (default the integration grid; ``Excitations::transition_field``): ``channel=None`` the charge transition density, whose dipole with the PAW one-center part is the root's transition dipole (a closed-shell triplet raises ``ValueError``), a channel index its spatial factor. ``data`` (the grid's shape, e/Bohr^3), ``integral``, ``norm``, ``moment_bohr``, ``augmentation_charge``, ``augmentation_dipole_bohr``, ``grid``, ``numbers``, ``positions``, ``charges``. On a spinor reference (``Excitations::spinor_transition_field``) ``channel`` is the Pauli component (``None`` or 0 the charge, 1 to 3 the magnetization along x, y, z) and ``component`` the ``"real"`` or ``"imag"`` part; a real reference takes ``"real"`` only (``"imag"`` raises ``ValueError``)."""
+    def natural_transition_orbital_field(self, root: int, index: int = 0, kind: str = "occupied", channel: int = 0, grid: SpatialGrid | None = None, component: str = "auto", spin_component: int | None = None) -> dict[str, Any]:
+        """Sample an occupied or empty natural transition orbital of `root` on `grid`."""
 class ExcitedStateTarget:
     """A parsed ``excited_state=`` request and the state it followed at the previous geometry of a scan (``track="overlap"``)."""
 def line_spectrum(context: Context, positions: NDArray[np.float64], strengths: NDArray[np.float64], axis: NDArray[np.float64], *, width: float, shape: str = "gaussian") -> NDArray[np.float64]:
@@ -372,6 +378,8 @@ def bloch_supercell(integrals: MolecularIntegrals) -> dict[str, Any]:
     """``{"mesh", "n_cells", "kpoints", "madelung_ha", "n_primitive", "orbital_cell", "primitive_orbital", "primitive_atom", "primitive_l"}``; ``ValueError`` for integrals that are not a supercell."""
 def bloch_bands(mean_field: MeanField, kpoints: Sequence[Sequence[float]]) -> dict[str, NDArray[np.float64]]:
     """Unfolded mean-field bands: ``{"eigenvalues": (spins, nk, bands), "weights": (spins, nk, bands, n)}`` (Hartree; weights band-major); ``bands`` is ``n``, or ``2n`` in the one channel of a spinor (spin-orbit) reference, each band's weight summed over its two spin components."""
+def bloch_correlated_bands(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, krylov: int = 200) -> dict[str, Any]:
+    """Correlated quasiparticle bands interpolated from the commensurate mesh onto ``kpoints`` via Wigner-Seitz Fourier interpolation of ``E^QP(k_mesh) - eps^MF(k_mesh)`` added to unfolded ``eps^MF(k)`` (Hartree): ``{"eigenvalues": (spins, nk, bands), "chemical_potential_ha", "removal_edge_ha", "addition_edge_ha"}``."""
 def bloch_spectral_function(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, eta_ha: float, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
     """Lehmann poles of ``A(k, omega)`` at mesh points: flat ``energies``/``weights``/``k``/``orbital``/``spin``/``addition``; ``dominant_energy``, ``dominant_weight``, ``sum_rule`` ``(nk, n, 2)``; ``axis_ha`` (the given one, or ``points`` spanning the poles) and ``values`` ``(nk, axis)``, the Lorentzian trace in 1/Ha; ``ground_energy_ha``, ``removal_edge_ha``, ``addition_edge_ha``, ``chemical_potential_ha`` (their midpoint), ``gap_ha`` (their difference), ``kpoints``, ``n_primitive``."""
 def bloch_path_spectral_function(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex128], cell: NDArray[np.float64], pbc: Sequence[bool], *, eta_ha: float, path: str | None = None, path_points: Sequence[tuple[str, Sequence[float]]] | None = None, irreducible: bool = False, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
@@ -577,6 +585,8 @@ def run_log_crystal_scf_rows(periodic: PeriodicResult, unit: str) -> list[ScfRow
 def run_log_hubbard(raw: dict[str, Any], unit: str) -> dict[str, str]:
     """The DFT+U lines of ``[SCF SUMMARY]`` (energy, and ``U``/``J``/``U_eff`` per element and
     shell) from a result's record; empty without the correction."""
+def run_log_dispersion(dispersion: dict[str, Any] | None, unit: str) -> dict[str, str]:
+    """The dispersion correction lines of ``[SCF SUMMARY]`` (``vdw``, ``mbd_beta``, energy, and body expansion) in ``unit``."""
 def run_log_hubbard_response(resp: HubbardResponse) -> dict[str, str]:
     """The ``[HUBBARD RESPONSE]`` block's keyed lines from a native ``HubbardResponse``."""
 def run_log_parse(path: str) -> dict[str, Any]:
@@ -1162,15 +1172,15 @@ class MolecularIntegrals:
     def snapshot(self, *, include_samples: bool = False, include_hamiltonian: bool = False) -> dict: ...
     def particles(self, *, charge: int = 0, magnetic_moments: Sequence[float] = (), n_electrons: int | None = None) -> list[int]:
         """``[alpha, beta]`` electrons from the charge (or an explicit count) and the initial magnetic moment of each atom, summed in Rust (``MolecularIntegrals::particles_from_moments``)."""
-    def mean_field(self, method: str, num_particles: Sequence[int], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, excited_state: ExcitedStateTarget | None = None) -> MeanField:
-        """Hartree-Fock; ``symmetrize`` projects the density onto the molecule's point group at every iteration (``rhf`` and ``uhf``, each spin density by the same operations; ``ghf``, a supercell, a PAW molecule, or a grid that does not keep the group raises by name); ``excited_state`` makes ``snapshot()`` and ``gradient()`` one CIS or TDHF excited state's (``"ghf"`` raises ``NotImplementedError``)."""
+    def mean_field(self, method: str, num_particles: Sequence[int], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, charge: int = 0, n_electrons: int | None = None, excited_state: ExcitedStateTarget | None = None) -> MeanField:
+        """Hartree-Fock; ``symmetrize`` projects the density onto the molecule's point group at every iteration (``rhf`` and ``uhf``, each spin density by the same operations; ``ghf``, a supercell, a PAW molecule, or a grid that does not keep the group raises by name); ``moment_vectors`` seeds a ``"ghf"`` noncollinear spinor start; ``excited_state`` makes ``snapshot()`` and ``gradient()`` one CIS or TDHF excited state's."""
 
     def kohn_sham(self, functional: str, num_particles: Sequence[int], *, unrestricted: bool = False, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str = "fermi-dirac", width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
         """Kohn-Sham DFT (``symmetrize=True`` projects the density onto the molecule's point group at every iteration; a hybrid functional, a PAW molecule or a grid that does not keep the group raises by name); ``excited_state`` (``excited_state_options``) makes ``snapshot()`` (``excitation``, ``free_energy``, the ``excited_state`` facts) and ``gradient()`` the excited state's."""
     def spinor_kohn_sham(self, functional: str, electrons: int, *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
         """Spinor Kohn-Sham, a spin-orbit dataset's term included; ``smearing="fermi-dirac"`` fills the spinors with Fermi-Dirac occupations of ``width`` Hartree (the reference of ``hubbard_response``), another smearing raises ``NotImplementedError``; with ``excited_state`` the state solves that excited state of the reference (its energy, and its gradient when asked: a closed shell, or a magnetized reference with ``"lda"`` or ``"pbe"`` and no spin-orbit term; a magnetized reference with a spin-orbit term, or a fully polarized one (no minority spin) with ``"pbe"``, raises ``NotImplementedError`` by name)."""
-    def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, excited_state: ExcitedStateTarget | None = None) -> MeanField:
-        """Spinor Kohn-Sham from one initial moment vector per atom (Bohr magneton); ``excited_state`` as for ``spinor_kohn_sham``."""
+    def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
+        """Spinor Kohn-Sham from one initial moment vector per atom (Bohr magneton); ``smearing`` and ``excited_state`` as for ``spinor_kohn_sham``."""
 
 class MolecularHandover:
     """Owned orbital frame and ansatz without a previous calculation workspace."""
@@ -1181,11 +1191,18 @@ class MeanField:
         """``{"indices", "parameters", "hessian" (the captured Hessian under the operator renaming, or ``None``), "accepted", "confidence", "reason", "incompatible"}``. ``"incompatible"`` is true only when the two systems cannot exchange an ansatz at all (another atomic composition, active register, occupations or mapping); a refusal of the overlaps, the orbital phases or an operator is ``accepted`` false with ``incompatible`` false."""
     def quantum_gradient(self, problem: QuantumProblem, model: MolecularModel, state: NDArray[np.complex128], *, internal: bool = False, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict:
         """The analytic gradient (Ha/Bohr) of a variational state with its details (``"gradient"``, ``"energy_ha"``, ``"stationarity"``, the Z-vector solve, ...). A state a solver stopped loosely at (``|g|`` of 1e-10 to 1e-6 Ha/rad) is first continued to a force-grade gradient at its operator sequence: ``"polish"`` is ``None`` without an ansatz, else ``{"status": ...}`` (``"polished"``, ``"continued, not improved: ..."``, ``"off"``, ``"not needed: ..."`` or ``"displaced, not polished"``) and, when the polish ran, ``"gradient_before"``, ``"gradient_after"``, ``"max_gradient_after"`` (Ha/rad), ``"energy_change"`` (Ha), ``"ensemble_change"`` (``None``), ``"distance"`` (rad), ``"steps"``, ``"evaluations"``, ``"converged"`` and ``"message"``. The force, ``"energy_ha"`` and the stationarity block belong to the polished state; ``"energy_change"`` is its energy less the given state's; ``"polish_clause"`` (present only when the polish ran) is the one run-log clause saying so. The solver's own energy stays the reported one."""
+    def quantum_stress(self, problem: QuantumProblem, model: MolecularModel, state: NDArray[np.complex128], *, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict:
+        """The analytic crystal stress (Voigt 6-vector ``"sigma"`` in Ha/Bohr^3, ``"gradient"`` in Ha, ``"volume_bohr3"``) of a variational state on a PAW-LCAO supercell."""
     def quantum_subspace_gradient(self, problem: QuantumProblem, model: MolecularModel, weights: Sequence[float], eigenstate: NDArray[np.complex128], *, internal: bool = False, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict:
         """As ``quantum_gradient`` for a Rayleigh-Ritz root of a weighted subspace ensemble. The polish continues the ensemble (``"gradient_*"`` are those of ``sum_j w_j g_j``, ``"ensemble_change"`` is its energy change) and the force is that of the polished root: the eigenstate of the polished span with the largest overlap with ``eigenstate`` (``"energy_change"`` is that root's change, first order in the move and of either sign)."""
+    def quantum_subspace_stress(self, problem: QuantumProblem, model: MolecularModel, weights: Sequence[float], eigenstate: NDArray[np.complex128], *, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict:
+        """As ``quantum_stress`` for a Rayleigh-Ritz root of a weighted subspace ensemble on a PAW-LCAO supercell."""
     def device_gradient(self, model: MolecularModel, one: NDArray[np.float64], two: NDArray[np.float64], one_error: NDArray[np.float64] | None = None, two_error: NDArray[np.float64] | None = None, *, z: NDArray[np.float64] | None = None, z_covariance: NDArray[np.float64] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]] = (), internal: bool = False) -> dict: ...
+    def device_stress(self, model: MolecularModel, one: NDArray[np.float64], two: NDArray[np.float64], one_error: NDArray[np.float64] | None = None, two_error: NDArray[np.float64] | None = None, *, z: NDArray[np.float64] | None = None, z_covariance: NDArray[np.float64] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]] = ()) -> dict: ...
     def observables(self, *, gamma: NDArray[np.complex128] | None = None, active: Sequence[int] | None = None, frozen: Sequence[int] = (), model: MolecularModel | None = None, grid: SpatialGrid | None = None, quantity: str | None = None, index: int = 0, component: str = "auto") -> dict: ...
     def partial_charges(self, method: str = "bader", *, gamma: NDArray[np.complex128] | None = None, active: Sequence[int] | None = None, frozen: Sequence[int] = (), model: MolecularModel | None = None, grid: SpatialGrid | None = None, interpolate: bool = True) -> dict[str, Any]: ...
+    def hirshfeld_volume_ratios(self, *, gamma: NDArray[np.complex128] | None = None, active: Sequence[int] | None = None, frozen: Sequence[int] = (), model: MolecularModel | None = None, grid: SpatialGrid | None = None) -> NDArray[np.float64]: ...
+    def magnetic_moments(self, *, grid: SpatialGrid | None = None) -> NDArray[np.float64]: ...
     def dipole_moment(self, *, atomic_units: bool = False) -> NDArray[np.float64]:
         """The reference's electric dipole moment ``(3,)`` about the origin of the coordinates, e Angstrom (e Bohr with ``atomic_units``): the ions' valence charges at their positions less the electrons through the position integrals with the PAW one-center dipole (``molecular::multipoles::dipole_moment``)."""
     @property
@@ -1199,6 +1216,7 @@ class MeanField:
     @property
     def has_model(self) -> bool: ...
     def gradient(self) -> dict[str, NDArray[np.float64] | str | float]: ...
+    def stress(self) -> dict[str, NDArray[np.float64] | str | float]: ...
     @property
     def converged(self) -> bool: ...
     @property
@@ -1407,6 +1425,8 @@ class PeriodicResult:
     def dos(self, energies_ha: NDArray[np.float64], *, width_ha: float, projected: bool = False) -> NDArray[np.float64]: ...
     def projectability(self, trials: NDArray[np.complex128]) -> dict: ...
     def partial_charges(self, method: str = "bader", *, numbers: Sequence[int] | None = None, positions: Sequence[Sequence[float]] | None = None, valence_charges: Sequence[float] | None = None, interpolate: bool = True) -> dict[str, Any]: ...
+    def hirshfeld_volume_ratios(self, *, numbers: Sequence[int] | None = None, positions: Sequence[Sequence[float]] | None = None, valence_charges: Sequence[float] | None = None) -> NDArray[np.float64]: ...
+    def magnetic_moments(self, *, numbers: Sequence[int] | None = None, positions: Sequence[Sequence[float]] | None = None, valence_charges: Sequence[float] | None = None) -> NDArray[np.float64]: ...
 
 class WannierResult:
     @property
@@ -1662,6 +1682,12 @@ def mpc_correction(
 def spatial_rdms(
     gamma: NDArray[np.float64],
     gamma2: NDArray[np.float64] | None,
+    n_orbitals: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]: ...
+def spinor_spatial_rdms(
+    gamma: NDArray[np.complex128],
+    gamma2: NDArray[np.complex128] | None,
+    mo_coefficients: NDArray[np.complex128],
     n_orbitals: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]: ...
 

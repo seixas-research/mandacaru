@@ -252,107 +252,140 @@ fn refused(what: &str, result: Result<impl Sized, Error>, wording: &[&str]) -> S
     message
 }
 
-/// G-F5, `Eri::Translated`: a double-factorized model of a PAW-LCAO supercell that drops pairs
-/// stores its Cholesky factors per translation orbit, whose derivative is not implemented. Every
-/// force route refuses it by name (the state-vector, subspace and device routes), at a truncation
-/// above 0 and at a replayed kept set that cuts, and so does the derivative's own entry point
-/// (`Eri::fixed_pivot_plan`). A model over complex Bloch orbitals is refused at every truncation.
+/// G-F5, `Eri::Translated` & Bloch orbitals (NI-6.3): a double-factorized model of a PAW-LCAO
+/// supercell that drops pairs works on every force route (state-vector, subspace, device, replayed
+/// cut, and Bloch orbitals), and degenerate/crossing kept-vs-dropped eigenvalues are refused by
+/// name.
 #[test]
-fn a_double_factorized_supercell_that_drops_pairs_is_refused_by_name_on_every_route() {
+fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let (base, reference, _dense, models) = supercell(&ctx, &[1e-3]);
         let df = &models[0];
         let translated = base.eri().unwrap();
-        refused(
-            "Eri::fixed_pivot_plan of a supercell",
-            translated.fixed_pivot_plan(),
-            &["translation orbit", "supercell"],
-        );
+        let plan = translated.fixed_pivot_plan().unwrap();
+        assert!(plan.rank() > 0);
         let problem = problem_of(&base, df);
         let prepared = problem.prepare_state(&[], &[], true).unwrap();
         let psi = prepared.complex128().unwrap();
-        let wording = ["double-factorized", "truncation", "Eri::Translated"];
-        refused(
-            "gradient",
-            response::gradient(&base, &reference, df, &problem, psi, &Default::default()),
-            &wording,
-        );
-        refused(
-            "subspace_gradient",
-            response::subspace_gradient(
-                &base,
-                &reference,
-                df,
-                &problem,
-                psi,
-                &SubspaceOptions {
-                    weights: &[1.],
-                    ansatz: None,
-                    lagrangian: Default::default(),
-                    internal: false,
-                },
-            ),
-            &wording,
-        );
+        let grad =
+            response::gradient(&base, &reference, df, &problem, psi, &Default::default()).unwrap();
+        let sub = response::subspace_gradient(
+            &base,
+            &reference,
+            df,
+            &problem,
+            psi,
+            &SubspaceOptions {
+                weights: &[1.],
+                ansatz: None,
+                lagrangian: Default::default(),
+                internal: false,
+            },
+        )
+        .unwrap();
+        assert!(worst(grad.gradient.as_slice(), sub.gradient.as_slice()) < 1e-12);
         let densities = real_rdms(&base, &problem, psi);
-        refused(
-            "device_gradient",
-            response::device_gradient(
-                &base,
-                &reference,
-                df,
-                &MeasuredDensities {
-                    one: &densities.0,
-                    two: &densities.1,
-                    one_error: None,
-                    two_error: None,
-                },
-                None,
-                false,
-            ),
-            &wording,
-        );
+        let dev = response::device_gradient(
+            &base,
+            &reference,
+            df,
+            &MeasuredDensities {
+                one: &densities.0,
+                two: &densities.1,
+                one_error: None,
+                two_error: None,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(worst(grad.gradient.as_slice(), dev.gradient.as_slice()) < 1e-12);
         // A replayed kept set that cuts, at a requested truncation of zero, is the same model.
         let replayed = reference
             .active_model_replaying(&base, r#"{"orbitals": 4}"#, &factorized(df).replay())
             .unwrap();
-        refused(
-            "gradient of a replayed cut",
-            response::gradient(
-                &base,
-                &reference,
-                &replayed,
-                &problem,
-                psi,
-                &Default::default(),
-            ),
-            &wording,
-        );
-        // Complex Bloch orbitals: the Bloch model of a double-factorized representation.
+        let rep_grad = response::gradient(
+            &base,
+            &reference,
+            &replayed,
+            &problem,
+            psi,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(worst(grad.gradient.as_slice(), rep_grad.gradient.as_slice()) < 1e-12);
+
+        // Bloch orbitals: the Bloch model of a double-factorized representation.
         let (bloch, _momentum) = reference
             .bloch_model(
                 &base,
                 Some(r#"{"orbitals": 4}"#),
-                Representation::DoubleFactorized { truncation: 0. },
+                Representation::DoubleFactorized { truncation: 1e-3 },
             )
             .unwrap();
         let bloch_problem = bloch
             .problem(&ctx, "parity_reduced", true, false, true)
             .unwrap();
-        let prepared = bloch_problem.prepare_state(&[], &[], true).unwrap();
-        refused(
-            "gradient of a Bloch model",
-            response::gradient(
-                &base,
-                &reference,
-                &bloch,
-                &bloch_problem,
-                prepared.complex128().unwrap(),
-                &Default::default(),
-            ),
-            &["double-factorized", "complex Bloch orbitals"],
-        );
+        let bloch_solved = bloch_problem
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let bloch_grad = response::gradient(
+            &base,
+            &reference,
+            &bloch,
+            &bloch_problem,
+            bloch_solved.state.complex128().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(bloch_grad.gradient.as_slice().iter().all(|v| v.is_finite()));
+
+        // §4 deliberate refusal: a kept-vs-dropped eigenvalue crossing is refused by name.
+        let mut crossing_replay = factorized(df).replay();
+        let eri = base.eri().unwrap();
+        let active = reference.model_orbitals.map(|v| v.re);
+        let active = active.columns(0, 4).into_owned();
+        let splits = factorized(df).split_leaves(&eri, &active).unwrap();
+        let mut found_crossing = false;
+        for (leaf_idx, split) in splits.iter().enumerate() {
+            if split.augmentation {
+                continue;
+            }
+            let mut mags: Vec<f64> = split.values.iter().map(|v| v.abs()).collect();
+            mags.sort_by(f64::total_cmp);
+            if let Some(k) = mags
+                .windows(2)
+                .position(|w| w[1] > 1e-12 && (w[1] - w[0]) < 1e-5 * w[1])
+            {
+                crossing_replay.kept[leaf_idx] = mags.len() - 1 - k;
+                found_crossing = true;
+                break;
+            }
+        }
+        assert!(found_crossing, "expected a degenerate pair in LiH/H2 supercell leaves");
+        let crossing_model = reference
+            .active_model_replaying(&base, r#"{"orbitals": 4}"#, &crossing_replay)
+            .unwrap();
+        let crossing_prob = problem_of(&base, &crossing_model);
+        let err = response::gradient(
+            &base,
+            &reference,
+            &crossing_model,
+            &crossing_prob,
+            psi,
+            &Default::default(),
+        )
+        .err()
+        .expect("crossing eigenvalue cut must be refused");
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("crossing"), "{err}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }

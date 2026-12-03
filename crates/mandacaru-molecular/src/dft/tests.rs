@@ -275,3 +275,64 @@ fn a_one_orbital_density_is_iso_orbital_with_the_orbital_product_rule_gradient()
     // where the density is not resolved: the indicator would be negative.
     assert!(violated > 0, "the stencil should violate tau_W <= tau");
 }
+
+#[test]
+fn gaussian_and_methfessel_paxton_smearing_converge_to_zero_width_energy() {
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.4; 3], false, false).unwrap();
+    let integrals = MolecularIntegrals::new(
+        &ctx,
+        geometry,
+        grid,
+        r#"{"name":"HAO"}"#,
+        "spectral",
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let particles = integrals.particles(0, 0., None).unwrap();
+    let options = ScfOptions::default();
+    let fd = integrals
+        .kohn_sham_smeared("lda", particles, false, &options, "fermi-dirac", 1e-4)
+        .unwrap();
+    for scheme in ["gaussian", "methfessel-paxton"] {
+        let mf = integrals
+            .kohn_sham_smeared("lda", particles, false, &options, scheme, 1e-4)
+            .unwrap();
+        assert!(mf.converged, "{scheme} failed to converge");
+        assert!(
+            (mf.electronic_energy - fd.electronic_energy).abs() < 1e-10,
+            "{scheme} energy mismatch: {} vs {}",
+            mf.electronic_energy,
+            fd.electronic_energy
+        );
+        assert!(
+            (mf.free_energy() - (mf.electronic_energy + mf.entropy_energy)).abs() < 1e-14,
+            "{scheme} free energy mismatch"
+        );
+    }
+    // At a wide smearing width (0.2 Ha), Gaussian and MP1 produce nonzero entropy and distinct
+    // free energies, with F = E + (-T S) exact.
+    let wide_g = integrals
+        .kohn_sham_smeared("lda", particles, false, &options, "gaussian", 0.2)
+        .unwrap();
+    let wide_mp = integrals
+        .kohn_sham_smeared("lda", particles, false, &options, "methfessel-paxton", 0.2)
+        .unwrap();
+    assert!(wide_g.entropy_energy.abs() > 1e-4);
+    assert!(
+        (wide_g.free_energy() - (wide_g.electronic_energy + wide_g.entropy_energy)).abs() < 1e-14
+    );
+    assert!(
+        (wide_mp.free_energy() - (wide_mp.electronic_energy + wide_mp.entropy_energy)).abs()
+            < 1e-14
+    );
+}

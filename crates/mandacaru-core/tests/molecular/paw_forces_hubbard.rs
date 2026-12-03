@@ -170,7 +170,7 @@ fn real_time_propagation_refuses_an_unconverged_spinor_reference_by_name() {
 }
 
 #[test]
-fn real_time_propagation_refuses_a_float32_spinor_reference_by_name() {
+fn real_time_propagation_accepts_a_float32_spinor_reference() {
     use mandacaru_models::realtime::Request;
     use mandacaru_molecular::realtime::propagate;
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
@@ -179,9 +179,6 @@ fn real_time_propagation_refuses_a_float32_spinor_reference_by_name() {
         .spinor_kohn_sham("lda", 2, &Default::default())
         .unwrap();
     let request = Request::new([0.0, 0.0, 1.0], 1e-4, 0.02, 2);
-    let message = propagate(&base, &spinor, &request).unwrap_err().to_string();
-    assert!(
-        message.contains("precision='float32' is not supported"),
-        "{message}"
-    );
+    let rt = propagate(&base, &spinor, &request).unwrap();
+    assert!(rt.worst_norm_error < 1e-8);
 }

@@ -402,6 +402,43 @@ fn run_log_hubbard<'py>(
     lines(py, block)
 }
 
+/// The dispersion correction lines of `[SCF SUMMARY]` from `result.dispersion` in `unit`;
+/// empty when no dispersion correction was applied.
+#[pyfunction]
+#[pyo3(signature = (dispersion, unit))]
+fn run_log_dispersion<'py>(
+    py: Python<'py>,
+    dispersion: Option<&Bound<'py, PyDict>>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let Some(disp) = dispersion else {
+        return lines(py, run_log::dispersion(None, unit).map_err(error)?);
+    };
+    let method: String = get(disp, "method")?.unwrap_or_else(|| "ts".to_string());
+    let energy_ha: f64 = require(disp, "energy_ha")?;
+    let beta: Option<f64> = get(disp, "beta")?;
+    let remapped_modes: Option<usize> = get(disp, "remapped_modes")?;
+    let body_energies: Vec<f64> = match disp.get_item("body_energies")? {
+        Some(item) if !item.is_none() => {
+            if let Ok(arr) = item.extract::<numpy::PyReadonlyArray1<'_, f64>>() {
+                arr.as_slice()?.to_vec()
+            } else {
+                item.extract::<Vec<f64>>()?
+            }
+        }
+        _ => Vec::new(),
+    };
+    let log = run_log::DispersionLog {
+        method: &method,
+        energy_ha,
+        beta,
+        remapped_modes,
+        body_energies_ha: &body_energies,
+    };
+    let block = run_log::dispersion(Some(&log), unit).map_err(error)?;
+    lines(py, block)
+}
+
 /// `([ACTIVE SPACE] lines, {"orbitals": rows})` of the active-space `model`: the selector
 /// `method`, the role of each of the `orbitals` source orbitals, and the warning of the exactly
 /// degenerate groups the selection splits (`split`, from `MeanField.split_groups`).
@@ -878,6 +915,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_rows, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_hubbard, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_dispersion, m)?)?;
     m.add_function(wrap_pyfunction!(
         crate::run_log_render::run_log_hubbard_response,
         m

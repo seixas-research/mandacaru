@@ -18,10 +18,9 @@
 //! (`0..=1`); the solver's own occupations carry the degeneracy.
 use super::{Bands, Matrix, Request};
 use crate::{
-    invalid, ranks::Ranks, screened_exchange::ExxDivTreatment, solver, solver::Options, spectrum,
-    Crystal,
+    invalid, ranks::Ranks, screened_exchange::ExxDivTreatment, solver, solver::Options, Crystal,
 };
-use mandacaru_math::{fft::Fft3, storage::StoredMatrix, Buffer, Error, Result, C64};
+use mandacaru_math::{storage::StoredMatrix, Buffer, Error, Result, C64};
 use mandacaru_models::term::EnergySlot;
 use mandacaru_models::{
     self as models, hubbard_request::check_crystal_case, hubbard_request::check_scope,
@@ -122,7 +121,7 @@ pub fn state_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
         return Err(invalid("one density matrix per spin and k-point"));
     }
     let (rho, q) = solver::density(c, densities)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = solver::GridFft::for_crystal(c)?;
     let mut terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
     terms.add(EnergySlot::Hubbard, hubbard_energy(c, densities)?);
     Ok(terms.total())
@@ -159,7 +158,7 @@ pub fn hybrid_state_energy(
         return Err(invalid("one density matrix per spin and k-point"));
     }
     let (rho, q) = solver::density(c, densities)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = solver::GridFft::for_crystal(c)?;
     let mut terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
     // The SCF's own sum: the exact exchange in the exchange-correlation slot.
     terms.add(EnergySlot::Xc, c.hybrid_exchange(densities, exxdiv)?.energy);
@@ -247,7 +246,7 @@ pub(crate) fn output_fields_on(
 ) -> Result<OutputFields> {
     let n = c.grid.index.points();
     let (rho, _) = solver::density_on(c, ranks, densities)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = solver::GridFft::for_crystal(c)?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the SCF does,
     // in the local potential and in the xc terms alike.
     let tau = if mandacaru_models::functional(&c.functional)?.requires_tau {
@@ -449,20 +448,11 @@ pub(crate) fn rediagonalize_per_k_on(
             }
         }
     }
-    let weights: Vec<f64> = (0..c.spins)
-        .flat_map(|_| c.points.iter().map(|p| p.weight))
-        .collect();
-    let mu = spectrum::fermi(
-        &eigenvalues,
-        &weights,
-        c.electrons,
-        options.smearing,
-        options.width,
-        c.degeneracy(),
-    )?;
+    let (_, occupations, _) = crate::solver::compute_occupations(c, &eigenvalues, options)?;
+    let deg = c.degeneracy();
     let mut flat = solved.into_iter();
     (0..c.spins)
-        .map(|_| {
+        .map(|s| {
             (0..c.points.len())
                 .map(|k| {
                     if !c.share.owns(k) {
@@ -472,9 +462,9 @@ pub(crate) fn rediagonalize_per_k_on(
                         .next()
                         .ok_or_else(|| invalid("missing eigensystem entry for (s, k)"))?;
                     Ok(Bands {
-                        occupations: eps
+                        occupations: occupations[s * c.points.len() + k]
                             .iter()
-                            .map(|e| options.smearing.occupation((e - mu) / options.width))
+                            .map(|&f| f / deg)
                             .collect(),
                         eigenvalues: eps.iter().map(|e| e + c.reference).collect(),
                         coefficients,

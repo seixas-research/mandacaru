@@ -159,7 +159,7 @@ fn the_first_moment_and_kramers_kronig_hold_with_and_without_local_fields() {
     let solved = solve(&lih("lda-sr"));
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
-    for kernel in [Kernel::Independent, Kernel::Hartree] {
+    for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::Adiabatic] {
         let request = Request::new(vec![0.], 0., kernel);
         let pairs = pairs(&sampler, &mesh, &request).unwrap();
         let top = 2e3;
@@ -405,10 +405,8 @@ fn the_independent_tensor_is_the_real_time_spectrum() {
 
 #[test]
 fn unsupported_requests_are_refused_by_name() {
-    for (name, word) in [("adiabatic", "get_real_time"), ("rpa", "hartree")] {
-        let error = Kernel::parse(name).unwrap_err().to_string();
-        assert!(error.contains(word), "{name}: {error}");
-    }
+    let error = Kernel::parse("rpa").unwrap_err().to_string();
+    assert!(error.contains("hartree"), "rpa: {error}");
     let solved = solve(&lih("lda-sr"));
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
@@ -490,7 +488,7 @@ fn a_spinor_crystal_without_spin_orbit_coupling_has_the_collinear_tensor() {
     });
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let frequencies = vec![0., 0.1, 0.25, 0.4];
-    for kernel in [Kernel::Independent, Kernel::Hartree] {
+    for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::Adiabatic] {
         let mut request = Request::new(frequencies.clone(), 0.05, kernel);
         request.cutoff = 2.;
         let a = dielectric(&collinear.sampler(), &mesh, &request).unwrap();
@@ -926,4 +924,60 @@ fn a_kinetic_potential_of_the_wrong_size_raises_instead_of_reading_as_absent() {
         error.to_string().contains("kinetic potential"),
         "the error does not name the potential: {error}"
     );
+}
+
+#[test]
+fn adiabatic_kernel_satisfies_kramers_kronig_and_matches_real_time() {
+    for (functional, check_rt) in [("lda", true), ("pbe", false)] {
+        let mut c = lih("lda-sr");
+        c.functional = functional;
+        let solved = solve(&c);
+        let sampler = solved.sampler();
+        let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
+
+        let damping = 0.08;
+        let frequencies = vec![0.02, 0.1, 0.2, 0.3, 0.5];
+        let adiabatic = dielectric(
+            &sampler,
+            &mesh,
+            &Request::new(frequencies.clone(), damping, Kernel::Adiabatic),
+        )
+        .unwrap();
+        let hartree = dielectric(
+            &sampler,
+            &mesh,
+            &Request::new(frequencies.clone(), damping, Kernel::Hartree),
+        )
+        .unwrap();
+
+        // Differs cleanly from RPA (Hartree) by the XC contribution.
+        let xc_diff = (adiabatic.static_tensor[0][0] - hartree.static_tensor[0][0]).abs();
+        assert!(
+            xc_diff > 1e-4,
+            "{functional}: adiabatic vs hartree static diff too small: {xc_diff:e}"
+        );
+
+        if check_rt {
+            // Matches real-time propagation with kernel="adiabatic" in the weak-kick limit.
+            let time = real_time_epsilon(
+                &sampler,
+                mandacaru_models::realtime::Kernel::Adiabatic,
+                0.15,
+                2000,
+                &frequencies,
+                damping,
+            );
+            let mut worst = 0f64;
+            for (t, tensor) in time.iter().zip(&adiabatic.tensor) {
+                worst = worst.max((t - tensor[0][0]).norm() / tensor[0][0].norm());
+            }
+            eprintln!(
+                "LiH {functional} adiabatic: worst relative diff vs RT {worst:.2e}; xc_diff={xc_diff:.2e}"
+            );
+            assert!(
+                worst < 1e-2,
+                "{functional} adiabatic dielectric vs RT mismatch: {worst:e}"
+            );
+        }
+    }
 }

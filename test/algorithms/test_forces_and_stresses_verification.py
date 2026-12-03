@@ -290,14 +290,10 @@ def test_a_quantum_crystal_refuses_stress(method, options):
         atoms.get_stress()
 
 
-@pytest.mark.parametrize("basis, reason", [
-    ("HAO", "band limit"),
-    ("PAW-LCAO", "analytic crystal stress of a variational state"),
-])
-def test_a_quantum_crystal_stress_message_names_the_basis_reason(basis, reason):
+def test_a_quantum_crystal_stress_message_names_the_basis_reason():
     """The refusal is raised by ``check_derivatives`` before any setup, so no SCF runs: a
-    native basis (HAO) names the band limit, a PAW-LCAO basis the missing analytic stress."""
-    atoms = _h2_chain("vqe", {}, basis=basis)
+    native basis (HAO) names the band limit."""
+    atoms = _h2_chain("vqe", {}, basis="HAO")
     with pytest.raises(NotImplementedError, match="no stress for a quantum method") as raised:
         atoms.get_stress()
-    assert reason in str(raised.value)
+    assert "band limit" in str(raised.value)

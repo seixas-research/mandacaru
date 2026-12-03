@@ -924,3 +924,217 @@ fn double_factorized_spinor_k_space_matches_dense_within_truncation() {
         sf_cut.error_bound
     );
 }
+
+#[test]
+fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_and_zero_soc_parity() {
+    use mandacaru_quantum::response;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let base = hydrogen_chloride_cell();
+    let mesh = [1, 1, 1];
+
+    // 1. Live SOC: GHF and exact FCI stress match central finite difference (< 1e-6 Ha).
+    let s_live = setup(&ctx, 1);
+    let (_, ints_live, ghf_live) = ghf_per_cell(&ctx, s_live, mesh);
+    let ghf_stress = ints_live.stress(&ghf_live).unwrap();
+    let model_live = ghf_live.model(&ints_live).unwrap();
+    let prob_live = model_live
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (e_exact_live, state_live) = exact_ground(&prob_live);
+    let exact_stress = response::stress(
+        &ints_live,
+        &ghf_live,
+        &model_live,
+        &prob_live,
+        &state_live,
+        &response::Options::default(),
+    )
+    .unwrap();
+    assert!((exact_stress.energy - e_exact_live).abs() < 1e-10);
+
+    let base_spacing = (0..3)
+        .map(|a| base.lattice.column(a).norm() / base.shape[a] as f64)
+        .fold(0f64, f64::max);
+    let h = 1e-4;
+    let eval_strained = |a: usize, b: usize, delta: f64| -> (f64, f64) {
+        let mut strain = nalgebra::Matrix3::<f64>::identity();
+        strain[(a, b)] += delta;
+        let strained = paw_supercell_support::Primitive {
+            lattice: strain * base.lattice,
+            shape: base.shape,
+            atoms: base.atoms.clone(),
+        };
+        let s = paw_supercell_support::cells_with_pins(
+            &ctx,
+            "lda-fr",
+            true,
+            &strained,
+            1,
+            [0.; 3],
+            "SZ",
+            base_spacing,
+        );
+        let (e_ghf, ints, ghf) = ghf_per_cell(&ctx, s, mesh);
+        let m = ghf.model(&ints).unwrap();
+        let p = m.problem(&ctx, "jordan_wigner", true, true, true).unwrap();
+        let (e_ex, _) = exact_ground(&p);
+        (e_ghf, e_ex)
+    };
+    for (a, b) in [(0, 0), (0, 1)] {
+        let (gp, ep) = eval_strained(a, b, h);
+        let (gm, em) = eval_strained(a, b, -h);
+        let fd_ghf = (gp - gm) / (2. * h);
+        let fd_ex = (ep - em) / (2. * h);
+        assert!(
+            (ghf_stress.gradient[a][b] - fd_ghf).abs() < 1e-6,
+            "spinor GHF ({a},{b}) analytic {:.9} vs FD {:.9}",
+            ghf_stress.gradient[a][b],
+            fd_ghf
+        );
+        assert!(
+            (exact_stress.gradient[a][b] - fd_ex).abs() < 1e-6,
+            "spinor exact ({a},{b}) analytic {:.9} vs FD {:.9}",
+            exact_stress.gradient[a][b],
+            fd_ex
+        );
+    }
+
+    // 2. Zero-SOC parity: spinor GHF and exact stress with coupling=0 match scalar RHF/exact (< 1e-10).
+    let mut s_zero = paw_supercell_support::cells_of(&ctx, "lda-fr", true, &base, 1, [0.; 3]);
+    for coupling in s_zero.spin_orbit_couplings.values_mut() {
+        coupling.values.iter_mut().for_each(|v| *v = 0.);
+    }
+    let s_scalar = paw_supercell_support::cells_of(&ctx, "lda-fr", false, &base, 1, [0.; 3]);
+    let (_, ints_z, ghf_z) = ghf_per_cell(&ctx, s_zero, mesh);
+    let ints_s = MolecularIntegrals::paw_supercell(&ctx, Arc::new(s_scalar), mesh, None).unwrap();
+    let n = ints_s.neutral_electrons();
+    let rhf_s = ints_s
+        .mean_field("rhf", [n / 2, n / 2], &options())
+        .unwrap();
+    let st_z = ints_z.stress(&ghf_z).unwrap();
+    let st_s = ints_s.stress(&rhf_s).unwrap();
+    for a in 0..3 {
+        for b in 0..3 {
+            let diff = (st_z.gradient[a][b] - st_s.gradient[a][b]).abs();
+            assert!(
+                diff < 1e-10,
+                "zero-SOC GHF vs RHF stress ({a},{b}) diff {diff:e}"
+            );
+        }
+    }
+    let m_z = ghf_z.model(&ints_z).unwrap();
+    let m_s = rhf_s.model(&ints_s).unwrap();
+    let p_z = m_z
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let p_s = m_s
+        .problem(&ctx, "jordan_wigner", true, true, true)
+        .unwrap();
+    let (_, state_z) = exact_ground(&p_z);
+    let (_, state_s) = exact_ground(&p_s);
+    let ex_z =
+        response::stress(&ints_z, &ghf_z, &m_z, &p_z, &state_z, &Default::default()).unwrap();
+    let ex_s =
+        response::stress(&ints_s, &rhf_s, &m_s, &p_s, &state_s, &Default::default()).unwrap();
+    for i in 0..6 {
+        let diff = (ex_z.sigma[i] - ex_s.sigma[i]).abs();
+        assert!(
+            diff < 1e-10,
+            "zero-SOC exact stress Voigt[{i}] diff {diff:e}"
+        );
+    }
+}
+
+#[test]
+fn live_soc_spinor_k_space_mp2_conserves_momentum_and_kramers() {
+    use mandacaru_molecular::double_factorized::Representation;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (_, integrals, state) = ghf_per_cell(&ctx, setup(&ctx, 1), [2, 1, 1]);
+    let spec = r#"{"method":"mp2","frozen":[0,1,2,3,4,5],"orbitals":4}"#;
+    let (model, momentum) = state
+        .bloch_model(&integrals, Some(spec), Representation::Dense)
+        .unwrap();
+    let na = model.m;
+    let n = 2 * na;
+    assert!(model.spinor && na == 4 && momentum.orbital_k.len() == n);
+    let rot = model.orbital_rotation.as_ref().unwrap();
+    assert!(rot.correlation_energy < 0.);
+    assert!(rot
+        .occupations
+        .iter()
+        .all(|&occ| (-1e-12..=2. + 1e-12).contains(&occ)));
+    let one = model.one.as_slice();
+    let one_leak = (0..n)
+        .flat_map(|p| (0..n).map(move |q| (p, q)))
+        .filter(|&(p, q)| momentum.orbital_k[p] != momentum.orbital_k[q])
+        .map(|(p, q)| one[p * n + q].norm())
+        .fold(0f64, f64::max);
+    assert!(one_leak < 1e-12, "one-body momentum leak: {one_leak:e}");
+    let two_leak = (0..n)
+        .flat_map(|p| {
+            (0..n).flat_map(move |q| (0..n).flat_map(move |r| (0..n).map(move |s| (p, q, r, s))))
+        })
+        .filter(|&(p, q, r, s)| {
+            !(0..3).all(|a| {
+                let m = momentum.mesh[a] as i64;
+                (momentum.orbital_k[p][a] + momentum.orbital_k[q][a]
+                    - momentum.orbital_k[r][a]
+                    - momentum.orbital_k[s][a])
+                    .rem_euclid(m)
+                    == 0
+            })
+        })
+        .map(|(p, q, r, s)| model.two.get(p, q, r, s).norm())
+        .fold(0f64, f64::max);
+    assert!(two_leak < 1e-12, "two-body momentum leak: {two_leak:e}");
+}
+
+#[test]
+fn spinor_kohn_sham_supercell_reference_force_and_model() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let setup = Arc::new(setup(&ctx, 1));
+    let mesh = [1, 1, 1];
+    let integrals = MolecularIntegrals::paw_supercell(&ctx, setup.clone(), mesh, None).unwrap();
+    let n = integrals.neutral_electrons();
+    let opts = ScfOptions {
+        tolerance: 1e-11,
+        ..options()
+    };
+    let ks = integrals.spinor_kohn_sham("lda", n, &opts).unwrap();
+    assert!(ks.converged);
+    assert_eq!(ks.functional.as_deref(), Some("lda"));
+
+    let analytic = integrals.gradient(&ks).unwrap();
+    let h = 2e-3;
+    let inverse = setup.lattice.try_inverse().unwrap();
+    let base_frac = setup.fractional().unwrap();
+    let energy_at = |axis: usize, delta: f64| -> f64 {
+        let mut shift = [0.; 3];
+        shift[axis] = delta;
+        let dfrac = inverse * nalgebra::Vector3::from(shift);
+        let mut moved_frac = base_frac.clone();
+        for a in 0..3 {
+            moved_frac[0][a] += dfrac[a];
+        }
+        let moved_setup = setup.with_positions(&ctx, &moved_frac).unwrap();
+        let moved_ints =
+            MolecularIntegrals::paw_supercell(&ctx, Arc::new(moved_setup), mesh, None).unwrap();
+        let moved_ks = moved_ints.spinor_kohn_sham("lda", n, &opts).unwrap();
+        moved_ks.electronic_energy + moved_ints.nuclear
+    };
+    for axis in 0..3 {
+        let fd = (energy_at(axis, h) - energy_at(axis, -h)) / (2. * h);
+        let diff = (analytic.total.as_slice()[axis] - fd).abs();
+        assert!(
+            diff < 1e-6,
+            "spinor KS supercell force axis {axis}: analytic {:.9} vs FD {:.9} (diff {diff:e})",
+            analytic.total.as_slice()[axis],
+            fd
+        );
+    }
+
+    let model = ks.model(&integrals).unwrap();
+    assert!(model.spinor);
+    assert_eq!(model.m, integrals.m());
+    assert!(model.constant.is_finite());
+}

@@ -52,6 +52,19 @@ def test_vdw_transforms_functional():
     assert ts_upper.vdw == "ts"
     with pytest.raises(ValueError, match="cannot combine vdw='ts' with an rvv10 functional"):
         Mandacaru(method="dft", xc="pbe+rvv10", vdw="ts")
+    mbd_calc = Mandacaru(method="dft", xc="pbe", vdw="mbd")
+    assert mbd_calc.xc == "pbe"
+    assert mbd_calc.vdw == "mbd"
+    assert Mandacaru(method="dft", xc="pbe", vdw="MBD").vdw == "mbd"
+    with pytest.raises(ValueError, match="cannot combine vdw='mbd' with an rvv10 functional"):
+        Mandacaru(method="dft", xc="pbe+rvv10", vdw="mbd")
+    with pytest.raises(NotImplementedError, match="not parametrized"):
+        Mandacaru(method="dft", xc="r2scan", vdw="mbd")
+    assert Mandacaru(method="dft", xc="r2scan", vdw="mbd", mbd_beta=0.85).vdw == "mbd"
+    with pytest.raises(ValueError, match="mbd_expansion must be an integer between 2 and 6"):
+        Mandacaru(method="dft", xc="pbe", vdw="mbd", mbd_expansion=7)
+    with pytest.raises(ValueError, match="does not use: mbd_beta"):
+        Mandacaru(method="rhf", mbd_beta=0.83)
 
 
 @pytest.mark.parametrize("functional", _native.FUNCTIONALS)

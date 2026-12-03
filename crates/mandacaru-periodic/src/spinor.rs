@@ -2,8 +2,7 @@
 //! Spin-major ordering: alpha orbitals followed by beta orbitals.
 use super::{invalid, solver, Crystal, KPoint};
 use mandacaru_math::{
-    fft::Fft3, linalg::davidson, linalg::eigen, linalg::rmm_diis, storage::MatrixSource, Buffer,
-    Result, C64,
+    linalg::davidson, linalg::eigen, linalg::rmm_diis, storage::MatrixSource, Buffer, Result, C64,
 };
 use mandacaru_models::noncollinear::component;
 use nalgebra::{DMatrix, Matrix3, Rotation3, UnitQuaternion, SVD};
@@ -21,12 +20,21 @@ type Matrix = DMatrix<C64>;
 /// ([`meta_exchange_correlation`]).
 pub fn exchange_correlation(
     c: &Crystal,
-    fft: &mut Fft3,
+    fft: &mut mandacaru_math::fft::Fft3,
+    fields: &[f64],
+    tau: Option<&[f64]>,
+) -> Result<super::fields::Terms> {
+    exchange_correlation_with(c, solver::GridFftRef::Float64(fft), fields, tau)
+}
+
+pub(crate) fn exchange_correlation_with(
+    c: &Crystal,
+    fft: solver::GridFftRef<'_>,
     fields: &[f64],
     tau: Option<&[f64]>,
 ) -> Result<super::fields::Terms> {
     if c.time_reversal {
-        return super::fields::evaluate(c, fft, fields, tau, 1);
+        return super::fields::evaluate_with(c, fft, fields, tau, 1);
     }
     if let Some(tau) = tau {
         return meta_exchange_correlation(c, fft, fields, tau);
@@ -62,7 +70,7 @@ pub fn exchange_correlation(
 /// `tau_0`: so the charge and `tau_0` potentials are `dE / d core` and `dE / d core_tau` themselves.
 fn meta_exchange_correlation(
     c: &Crystal,
-    fft: &mut Fft3,
+    fft: solver::GridFftRef<'_>,
     fields: &[f64],
     tau: &[f64],
 ) -> Result<super::fields::Terms> {
@@ -79,7 +87,7 @@ fn meta_exchange_correlation(
         &mut solver::Spectral::new(c, fft)?,
         (pauli.as_slice(), kinetic.as_slice(), None),
         &c.functional,
-        (false, true),
+        (c.relativistic, true),
     )?;
     Ok(super::fields::Terms {
         energy: lifted.energy,

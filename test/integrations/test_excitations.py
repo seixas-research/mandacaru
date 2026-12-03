@@ -505,3 +505,32 @@ def test_the_transition_density_is_a_volumetric_field_with_the_one_center_parts(
     with pytest.raises(ValueError, match="triplet"):
         triplets.transition_density(0)
     assert triplets.transition_density(0, channel=0).data.shape == field.data.shape
+
+
+def test_nto_volumetric_fields_and_r2scan_one_center_xc():
+    from mandacaru.pseudopotentials import get_paw
+
+    try:
+        get_paw("H")
+    except (FileNotFoundError, ValueError):
+        pytest.skip("MANDACARU_PAW_PATH is not configured")
+
+    h2 = Atoms("H2", positions=[[0, 0, -0.37], [0, 0, 0.37]], cell=[6.0, 6.0, 6.0])
+    h2.center()
+    h2.calc = Mandacaru(
+        method="dft",
+        xc="r2scan",
+        basis={"name": "PAW-LCAO", "size": "DZP"},
+        grid_spacing=0.35,
+        trace=False,
+    )
+    h2.get_potential_energy()
+    exc = h2.calc.get_excitations(num_states=2)
+    assert exc.one_center_xc is not None
+    assert len(exc.one_center_xc) == 2
+    assert np.all(np.isfinite(exc.one_center_xc))
+    occ_field = exc.natural_transition_orbital(0, index=0, kind="occupied")
+    virt_field = exc.natural_transition_orbital(0, index=0, kind="empty")
+    assert occ_field.data.shape == virt_field.data.shape
+    assert np.isclose(occ_field.norm, 1.0, atol=0.15)
+    assert np.isclose(virt_field.norm, 1.0, atol=0.15)

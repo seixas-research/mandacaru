@@ -233,11 +233,11 @@ def exchange_correlation_hole_energy(eri_periodic, eri_truncated, D, Gamma,
         _per_electron=float(res["per_electron"]))
 
 
-def spatial_rdms(gamma, gamma2, n_orbitals: int):
-    r"""Spin-summed spatial RDMs from spin-blocked spin-orbital ones."""
-    g1 = np.ascontiguousarray(gamma.real, dtype=float)
-    g2 = np.ascontiguousarray(gamma2.real, dtype=float) if gamma2 is not None else None
-    return _native.spatial_rdms(g1, g2, int(n_orbitals))
+def spatial_rdms(gamma, gamma2, n_orbitals: int, mo_coefficients=None, spinor: bool = False):
+    r"""Spin-summed spatial RDMs from spin-blocked or spinor RDMs."""
+    if spinor:
+        return _native.spinor_spatial_rdms(np.ascontiguousarray(gamma, dtype=complex), None if gamma2 is None else np.ascontiguousarray(gamma2, dtype=complex), np.ascontiguousarray(mo_coefficients, dtype=complex), int(n_orbitals))
+    return _native.spatial_rdms(np.ascontiguousarray(gamma.real, dtype=float), None if gamma2 is None else np.ascontiguousarray(gamma2.real, dtype=float), int(n_orbitals))
 
 
 class PeriodicIntegralsAdapter:

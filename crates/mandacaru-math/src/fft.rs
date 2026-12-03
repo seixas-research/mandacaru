@@ -2,37 +2,65 @@
 use super::{invalid, SpatialGrid};
 use crate::{product, Buffer, Context, Reservation, Result};
 use nalgebra::{Matrix3, Vector3};
-use num_complex::Complex64 as C64;
-use rustfft::{Fft, FftPlanner};
+use num_complex::{Complex, Complex32 as C32, Complex64 as C64};
+use rustfft::{Fft, FftNum, FftPlanner};
 use std::{f64::consts::PI, sync::Arc};
 
 /// The number of points of a transform from which its lines are split over the workers; a
 /// smaller one runs on one worker, where the split costs more than it saves.
 pub const PARALLEL_POINTS: usize = 32768;
 
-pub struct Fft3 {
+/// Scalar precision supported by [`Fft3Gen`].
+pub trait FftFloat: FftNum + Copy + Default + Send + Sync + 'static {
+    fn from_f64(value: f64) -> Self;
+    fn scale_complex(value: Complex<Self>, scale: Self) -> Complex<Self>;
+}
+
+impl FftFloat for f64 {
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+    fn scale_complex(value: Complex<Self>, scale: Self) -> Complex<Self> {
+        value * scale
+    }
+}
+
+impl FftFloat for f32 {
+    fn from_f64(value: f64) -> Self {
+        value as f32
+    }
+    fn scale_complex(value: Complex<Self>, scale: Self) -> Complex<Self> {
+        value * scale
+    }
+}
+
+pub type Fft3 = Fft3Gen<f64>;
+pub type Fft3f32 = Fft3Gen<f32>;
+
+pub struct Fft3Gen<F: FftFloat> {
     context: Context,
     shape: [usize; 3],
-    forward: Vec<Arc<dyn Fft<f64>>>,
-    backward: Vec<Arc<dyn Fft<f64>>>,
-    workers: Vec<FftWorker>,
+    forward: Vec<Arc<dyn Fft<F>>>,
+    backward: Vec<Arc<dyn Fft<F>>>,
+    workers: Vec<FftWorker<F>>,
     _plans: Reservation,
     _metadata: Reservation,
 }
-struct FftWorker {
-    line: Buffer<C64>,
-    scratch: Buffer<C64>,
+struct FftWorker<F: FftFloat> {
+    line: Buffer<Complex<F>>,
+    scratch: Buffer<Complex<F>>,
 }
-impl Fft3 {
+impl<F: FftFloat> Fft3Gen<F> {
     pub fn new(ctx: &Context, shape: [usize; 3]) -> Result<Self> {
         if shape.contains(&0) {
             return Err(invalid("FFT dimensions must be positive"));
         }
         let n = shape[0].max(shape[1]).max(shape[2]);
         product(&shape)?;
+        let elem = std::mem::size_of::<Complex<F>>();
         // Covers rustfft's factorization, twiddle arrays and planner metadata.
-        let plans = ctx.reserve(product(&[n, 4096])?)?;
-        let mut planner = FftPlanner::new();
+        let plans = ctx.reserve(product(&[n, elem * 256])?)?;
+        let mut planner = FftPlanner::<F>::new();
         let forward: Vec<_> = shape.iter().map(|&n| planner.plan_fft_forward(n)).collect();
         let backward: Vec<_> = shape.iter().map(|&n| planner.plan_fft_inverse(n)).collect();
         let work = forward
@@ -56,15 +84,16 @@ impl Fft3 {
                 })
                 .collect::<Result<_>>()?,
             _plans: plans,
-            _metadata: ctx.reserve(product(&[workers, n, 64])?)?,
+            _metadata: ctx.reserve(product(&[workers, n, elem * 4])?)?,
         })
     }
     /// A transform of the same shape that shares this one's plans and owns one worker: the
     /// transform of one lane of a parallel region, which runs on the lane's own thread.
     fn fork(&self, ctx: &Context) -> Result<Self> {
         let n = self.shape[0].max(self.shape[1]).max(self.shape[2]);
-        let plans = ctx.reserve(product(&[n, 4096])?)?;
-        let metadata = ctx.reserve(product(&[n, 64])?)?;
+        let elem = std::mem::size_of::<Complex<F>>();
+        let plans = ctx.reserve(product(&[n, elem * 256])?)?;
+        let metadata = ctx.reserve(product(&[n, elem * 4])?)?;
         Ok(Self {
             context: ctx.clone(),
             shape: self.shape,
@@ -78,18 +107,19 @@ impl Fft3 {
             _metadata: metadata,
         })
     }
-    /// The bytes [`Fft3::fork`] reserves.
+    /// The bytes [`Fft3Gen::fork`] reserves.
     fn fork_bytes(&self) -> usize {
         let n = self.shape[0].max(self.shape[1]).max(self.shape[2]);
-        n.saturating_mul(4096 + 64 + 16)
-            .saturating_add(self.scratch_len().saturating_mul(16))
+        let elem = std::mem::size_of::<Complex<F>>();
+        n.saturating_mul(elem * 256 + elem * 4 + elem)
+            .saturating_add(self.scratch_len().saturating_mul(elem))
     }
     fn scratch_len(&self) -> usize {
         self.workers
             .first()
             .map_or(0, |worker| worker.scratch.as_slice().len())
     }
-    pub fn transform(&mut self, values: &mut [C64], inverse: bool) -> Result<()> {
+    pub fn transform(&mut self, values: &mut [Complex<F>], inverse: bool) -> Result<()> {
         self.transform_filled(values, inverse, self.shape)
     }
     /// The transform of data that is zero outside the corner `filled` of the box (a density on a
@@ -97,12 +127,12 @@ impl Fft3 {
     /// forward, the lines of the planes and rows outside the corner are all zero, and are left
     /// zero; inverse, only the corner of the result is wanted, so only the lines it needs are
     /// transformed, and the rest of `values` holds partial results that mean nothing. Every
-    /// number the call defines is the one [`Fft3::transform`] gives (the lines it skips are
+    /// number the call defines is the one [`Fft3Gen::transform`] gives (the lines it skips are
     /// zeros that stay zeros, and no wanted number reads them). With `filled` the whole box it
     /// is that transform.
     fn transform_filled(
         &mut self,
-        values: &mut [C64],
+        values: &mut [Complex<F>],
         inverse: bool,
         filled: [usize; 3],
     ) -> Result<()> {
@@ -118,7 +148,7 @@ impl Fft3 {
     }
     fn transform_inner(
         &mut self,
-        values: &mut [C64],
+        values: &mut [Complex<F>],
         inverse: bool,
         filled: [usize; 3],
     ) -> Result<()> {
@@ -133,7 +163,7 @@ impl Fft3 {
             1
         };
         // The scale of an inverse transform is applied where its last axis writes back.
-        let scale = inverse.then(|| 1. / values.len() as f64);
+        let scale = inverse.then(|| <F as FftFloat>::from_f64(1. / values.len() as f64));
         for axis in (0..3).rev() {
             let plan = if inverse {
                 &self.backward[axis]
@@ -145,7 +175,7 @@ impl Fft3 {
                 // The lines along z of the first `rows` rows of the first `planes` planes.
                 let (planes, rows) = if inverse { (nx, ny) } else { (fx, fy) };
                 let per = planes.div_ceil(worker_count);
-                let mut planes: Vec<&mut [C64]> =
+                let mut planes: Vec<&mut [Complex<F>]> =
                     values.chunks_mut(plane_len).take(planes).collect();
                 mandacaru_kernels::runtime::region(|scope| {
                     for (group, worker) in planes.chunks_mut(per).zip(&mut self.workers) {
@@ -166,7 +196,7 @@ impl Fft3 {
                 // planes.
                 let (planes, depth) = if inverse { (nx, fz) } else { (fx, nz) };
                 let per = planes.div_ceil(worker_count);
-                let mut planes: Vec<&mut [C64]> =
+                let mut planes: Vec<&mut [Complex<F>]> =
                     values.chunks_mut(plane_len).take(planes).collect();
                 mandacaru_kernels::runtime::region(|scope| {
                     for (group, worker) in planes.chunks_mut(per).zip(&mut self.workers) {
@@ -190,7 +220,7 @@ impl Fft3 {
             } else {
                 let chunk = plane_len.div_ceil(worker_count);
                 let actual = plane_len.div_ceil(chunk);
-                let mut stripes: Vec<Vec<&mut [C64]>> =
+                let mut stripes: Vec<Vec<&mut [Complex<F>]>> =
                     (0..actual).map(|_| Vec::with_capacity(nx)).collect();
                 for plane in values.chunks_mut(plane_len) {
                     for (stripe, slice) in stripes.iter_mut().zip(plane.chunks_mut(chunk)) {
@@ -217,7 +247,7 @@ impl Fft3 {
                                 match scale {
                                     Some(scale) => {
                                         for x in 0..nx {
-                                            stripe[x][column] = line[x] * scale;
+                                            stripe[x][column] = F::scale_complex(line[x], scale);
                                         }
                                     }
                                     None => {
@@ -641,6 +671,400 @@ impl Poisson {
         }
     }
 }
+
+fn isolated_params(grid: &SpatialGrid) -> Result<([usize; 3], [usize; 3], f64, f64)> {
+    let shape = grid.index.shape();
+    let dv = grid.index.dv();
+    let heights: Vec<_> = (0..3)
+        .map(|i| {
+            dv / grid
+                .step
+                .column((i + 1) % 3)
+                .cross(&grid.step.column((i + 2) % 3))
+                .norm()
+        })
+        .collect();
+    let split = PI / heights.iter().copied().fold(0f64, f64::max) / (4. * 1e10f64.ln()).sqrt();
+    let mut padded = [0; 3];
+    for i in 0..3 {
+        let reach = (4.572 / (split * heights[i])).ceil() as usize;
+        padded[i] = fast_len(
+            (2 * shape[i] - 1).max(shape[i].checked_add(reach).ok_or(crate::Error::Overflow)?),
+        )?;
+    }
+    Ok((shape, padded, dv, split))
+}
+
+fn erf_over_r_point(
+    step: &Matrix3<f64>,
+    shape: [usize; 3],
+    padded: [usize; 3],
+    index: [usize; 3],
+    scale: f64,
+) -> f64 {
+    let delta = Vector3::from_fn(|a, _| {
+        if index[a] < shape[a] {
+            index[a] as f64
+        } else {
+            index[a] as f64 - padded[a] as f64
+        }
+    });
+    let r = (step * delta).norm();
+    if r > 0. {
+        libm::erf(scale * r) / r
+    } else {
+        2. * scale / PI.sqrt()
+    }
+}
+
+fn slab_kernel_value(
+    q: &Matrix3<f64>,
+    shape: [usize; 3],
+    axis: usize,
+    length: f64,
+    index: [usize; 3],
+) -> f64 {
+    let modes: Vec<_> = (0..3).map(|a| frequency(index[a], shape[a])).collect();
+    let gz2 = q[(axis, axis)] * modes[axis] * modes[axis];
+    let mut gp2 = 0.;
+    for a in 0..3 {
+        for b in 0..3 {
+            if a == axis || b == axis {
+                continue;
+            }
+            if a != b
+                && ((shape[a] % 2 == 0 && index[a] == shape[a] / 2)
+                    || (shape[b] % 2 == 0 && index[b] == shape[b] / 2))
+            {
+                continue;
+            }
+            gp2 += q[(a, b)] * modes[a] * modes[b];
+        }
+    }
+    let gp = gp2.max(0.).sqrt();
+    let gz = gz2.max(0.).sqrt();
+    let phase = gz * length * 0.5;
+    if gp > 0. {
+        4. * PI * (1. + (-gp * length * 0.5).exp() * (gz / gp * phase.sin() - phase.cos()))
+            / (gp2 + gz2)
+    } else if gz2 > 0. {
+        2. * PI * (2. - 2. * phase.cos() - gz * length * phase.sin()) / gz2
+    } else {
+        0.
+    }
+}
+
+/// Single-precision (`Complex<f32>`) Poisson solver with real `f32` kernel and `f64` energy
+/// accumulation. Uses half the FFT/workspace buffer memory of [`Poisson`].
+pub struct PoissonF32 {
+    pub shape: [usize; 3],
+    pub padded: [usize; 3],
+    /// Real Coulomb kernel in reciprocal space, shared with forks.
+    kernel: Arc<Buffer<f32>>,
+    fft: Fft3f32,
+    workspace: Buffer<C32>,
+    dv: f64,
+}
+
+impl PoissonF32 {
+    /// Isolated `erfc(omega R)/R` in single precision.
+    pub fn screened(ctx: &Context, grid: &SpatialGrid, omega: f64) -> Result<Self> {
+        if !omega.is_finite() || omega < 0. || grid.periodic {
+            return Err(invalid(
+                "screened molecular Coulomb requires an isolated grid and nonnegative screening",
+            ));
+        }
+        let mut solver = Self::isolated(ctx, grid)?;
+        if omega == 0. {
+            return Ok(solver);
+        }
+        let shape = solver.shape;
+        let padded = solver.padded;
+        let mut long = ctx.allocate::<C32>(product(&padded)?)?;
+        for i in 0..padded[0] {
+            for j in 0..padded[1] {
+                for k in 0..padded[2] {
+                    let v = erf_over_r_point(&grid.step, shape, padded, [i, j, k], omega);
+                    long.as_mut_slice()[(i * padded[1] + j) * padded[2] + k] =
+                        C32::new(v as f32, 0.);
+                }
+            }
+        }
+        solver.fft.transform(long.as_mut_slice(), false)?;
+        for (kernel, long) in solver.kernel_mut()?.iter_mut().zip(long.as_slice()) {
+            *kernel -= long.re;
+        }
+        Ok(solver)
+    }
+
+    pub fn slab(ctx: &Context, grid: &SpatialGrid, axis: usize) -> Result<Self> {
+        if axis > 2 {
+            return Err(invalid("slab axis must be 0, 1 or 2"));
+        }
+        let shape = grid.index.shape();
+        let cell = grid.step * Matrix3::from_diagonal(&Vector3::from_fn(|i, _| shape[i] as f64));
+        let axial = cell.column(axis);
+        let length = axial.norm();
+        for j in 0..3 {
+            if j != axis
+                && axial.dot(&cell.column(j)).abs() > 1e-10 * length * cell.column(j).norm()
+            {
+                return Err(invalid(
+                    "slab vacuum axis must be perpendicular to the periodic plane",
+                ));
+            }
+        }
+        let reciprocal = cell
+            .try_inverse()
+            .ok_or_else(|| invalid("singular slab cell"))?
+            .transpose()
+            * (2. * PI);
+        let q = reciprocal.transpose() * reciprocal;
+        let mut solver = Self::periodic(ctx, grid)?;
+        let dv = grid.index.dv();
+        let kernel = solver.kernel_mut()?;
+        for i in 0..shape[0] {
+            for j in 0..shape[1] {
+                for k in 0..shape[2] {
+                    let value = slab_kernel_value(&q, shape, axis, length, [i, j, k]);
+                    kernel[(i * shape[1] + j) * shape[2] + k] = (value / dv) as f32;
+                }
+            }
+        }
+        Ok(solver)
+    }
+
+    pub fn isolated(ctx: &Context, grid: &SpatialGrid) -> Result<Self> {
+        let (shape, padded, dv, split) = isolated_params(grid)?;
+        let size = product(&padded)?;
+        let mut workspace = ctx.allocate::<C32>(size)?;
+        for i in 0..padded[0] {
+            for j in 0..padded[1] {
+                for k in 0..padded[2] {
+                    let v = erf_over_r_point(&grid.step, shape, padded, [i, j, k], split);
+                    workspace.as_mut_slice()[(i * padded[1] + j) * padded[2] + k] =
+                        C32::new(v as f32, 0.);
+                }
+            }
+        }
+        let mut fft = Fft3f32::new(ctx, padded)?;
+        fft.transform(workspace.as_mut_slice(), false)?;
+        let mut kernel = ctx.allocate::<f32>(size)?;
+        for i in 0..padded[0] {
+            for j in 0..padded[1] {
+                for k in 0..padded[2] {
+                    let idx = (i * padded[1] + j) * padded[2] + k;
+                    let g = wave_squared(padded, &grid.step, [i, j, k], false);
+                    let short = if g > 0. {
+                        -4. * PI * (-g / (4. * split * split)).exp_m1() / g
+                    } else {
+                        PI / (split * split)
+                    };
+                    kernel.as_mut_slice()[idx] =
+                        (workspace.as_slice()[idx].re as f64 + short / dv) as f32;
+                }
+            }
+        }
+        workspace.as_mut_slice().fill(C32::default());
+        Ok(Self {
+            shape,
+            padded,
+            kernel: Arc::new(kernel),
+            fft,
+            workspace,
+            dv,
+        })
+    }
+
+    pub fn periodic(ctx: &Context, grid: &SpatialGrid) -> Result<Self> {
+        let shape = grid.index.shape();
+        let size = grid.index.points();
+        let dv = grid.index.dv();
+        let mut kernel = ctx.allocate::<f32>(size)?;
+        for i in 0..shape[0] {
+            for j in 0..shape[1] {
+                for k in 0..shape[2] {
+                    let g = wave_squared(shape, &grid.step, [i, j, k], true);
+                    kernel.as_mut_slice()[(i * shape[1] + j) * shape[2] + k] = if g > 0. {
+                        (4. * PI / g / dv) as f32
+                    } else {
+                        0.
+                    };
+                }
+            }
+        }
+        Ok(Self {
+            shape,
+            padded: shape,
+            kernel: Arc::new(kernel),
+            fft: Fft3f32::new(ctx, shape)?,
+            workspace: ctx.allocate(size)?,
+            dv,
+        })
+    }
+
+    fn kernel_mut(&mut self) -> Result<&mut [f32]> {
+        Arc::get_mut(&mut self.kernel)
+            .map(|kernel| kernel.as_mut_slice())
+            .ok_or_else(|| invalid("the kernel of a solver that has forks cannot change"))
+    }
+
+    pub fn fork(&self, ctx: &Context) -> Result<Self> {
+        Ok(Self {
+            shape: self.shape,
+            padded: self.padded,
+            kernel: self.kernel.clone(),
+            fft: self.fft.fork(ctx)?,
+            workspace: ctx.allocate(product(&self.padded)?)?,
+            dv: self.dv,
+        })
+    }
+
+    pub fn fork_bytes(&self) -> usize {
+        product(&self.padded)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(std::mem::size_of::<C32>())
+            .saturating_add(self.fft.fork_bytes())
+    }
+
+    fn load_density(&mut self, rho: impl Fn(usize) -> C32) -> Result<()> {
+        let [nx, ny, nz] = self.shape;
+        let [_, ly, lz] = self.padded;
+        self.workspace.as_mut_slice().fill(C32::default());
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    self.workspace.as_mut_slice()[(i * ly + j) * lz + k] =
+                        rho((i * ny + j) * nz + k);
+                }
+            }
+        }
+        self.fft
+            .transform_filled(self.workspace.as_mut_slice(), false, self.shape)?;
+        Ok(())
+    }
+
+    fn parseval_quadratic_form(&self) -> Result<f64> {
+        let value = self
+            .workspace
+            .as_slice()
+            .iter()
+            .zip(self.kernel.as_slice())
+            .map(|(rho, &kernel)| {
+                let re = rho.re as f64;
+                let im = rho.im as f64;
+                (re * re + im * im) * (kernel as f64)
+            })
+            .sum::<f64>()
+            * self.dv
+            * self.dv
+            / self.workspace.as_slice().len() as f64;
+        if !value.is_finite() {
+            return Err(crate::Error::Kernel(
+                "Poisson quadratic form overflowed".into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    pub fn quadratic_form(&mut self, rho: &[C32]) -> Result<f64> {
+        if rho.len() != product(&self.shape)?
+            || rho.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+        {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| rho[at])?;
+        self.parseval_quadratic_form()
+    }
+
+    pub fn quadratic_form_real(&mut self, rho: &[f32]) -> Result<f64> {
+        if rho.len() != product(&self.shape)? || rho.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| C32::new(rho[at], 0.))?;
+        self.parseval_quadratic_form()
+    }
+
+    pub fn solve_into(&mut self, rho: &[C32], out: &mut [C32]) -> Result<()> {
+        if out.len() != rho.len() {
+            return Err(invalid("Poisson output must match its density"));
+        }
+        if rho.len() != product(&self.shape)?
+            || rho.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+        {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| rho[at])?;
+        self.convolve()?;
+        self.store(|at, value| out[at] = value);
+        Ok(())
+    }
+
+    pub fn solve_real_in_place(&mut self, field: &mut [f32]) -> Result<()> {
+        if field.len() != product(&self.shape)? || field.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| C32::new(field[at], 0.))?;
+        self.convolve()?;
+        self.store(|at, value| field[at] = value.re);
+        Ok(())
+    }
+
+    pub fn solve_real_in_place_f64(&mut self, field: &mut [f64]) -> Result<()> {
+        if field.len() != product(&self.shape)? || field.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("Poisson density must be finite and match the grid"));
+        }
+        self.load_density(|at| C32::new(field[at] as f32, 0.))?;
+        self.convolve()?;
+        self.store(|at, value| field[at] = value.re as f64);
+        Ok(())
+    }
+
+    fn convolve(&mut self) -> Result<()> {
+        let dv = self.dv as f32;
+        for (value, &kernel) in self
+            .workspace
+            .as_mut_slice()
+            .iter_mut()
+            .zip(self.kernel.as_slice())
+        {
+            *value *= kernel * dv;
+        }
+        self.fft
+            .transform_filled(self.workspace.as_mut_slice(), true, self.shape)?;
+        let [nx, ny, nz] = self.shape;
+        let [_, ly, lz] = self.padded;
+        let finite = (0..nx).all(|i| {
+            (0..ny).all(|j| {
+                let start = (i * ly + j) * lz;
+                self.workspace.as_slice()[start..start + nz]
+                    .iter()
+                    .all(|v| v.re.is_finite() && v.im.is_finite())
+            })
+        });
+        if !finite {
+            return Err(crate::Error::Kernel(
+                "Poisson convolution overflowed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn store(&self, mut out: impl FnMut(usize, C32)) {
+        let [nx, ny, nz] = self.shape;
+        let [_, ly, lz] = self.padded;
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    out(
+                        (i * ny + j) * nz + k,
+                        self.workspace.as_slice()[(i * ly + j) * lz + k],
+                    );
+                }
+            }
+        }
+    }
+}
 pub fn spectral_laplacian(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -736,5 +1160,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn poisson_f32_matches_f64_and_uses_half_buffer_memory() {
+        let shape = [24, 24, 24];
+        let h = 0.25;
+        let center = Vector3::new(3.0, 3.0, 3.0);
+        let alpha = 0.8;
+        let norm = (alpha / PI).powf(1.5);
+        for periodic in [false, true] {
+            let grid =
+                SpatialGrid::new(shape, [0.; 3], [h, 0., 0., 0., h, 0., 0., 0., h], periodic)
+                    .unwrap();
+            let points = grid.index.points();
+            let rho64: Vec<C64> = (0..points)
+                .map(|idx| {
+                    let r2 = (Vector3::from(grid.point(idx)) - center).norm_squared();
+                    C64::new(norm * (-alpha * r2).exp(), 0.)
+                })
+                .collect();
+            let rho32_real: Vec<f32> = rho64.iter().map(|v| v.re as f32).collect();
+            let rho32_c: Vec<C32> = rho64.iter().map(|v| C32::new(v.re as f32, 0.)).collect();
+
+            let ctx64 = Context::new(Some(1), 512 << 20).unwrap();
+            let mut p64 = if periodic {
+                Poisson::periodic(&ctx64, &grid).unwrap()
+            } else {
+                Poisson::isolated(&ctx64, &grid).unwrap()
+            };
+            let eh64 = 0.5 * p64.quadratic_form(&rho64).unwrap();
+            let mut pot64 = vec![C64::default(); points];
+            p64.solve_into(&rho64, &mut pot64).unwrap();
+            let peak64 = ctx64.memory_peak();
+            let fork64 = p64.fork_bytes();
+
+            let ctx32 = Context::new(Some(1), 512 << 20).unwrap();
+            let mut p32 = if periodic {
+                PoissonF32::periodic(&ctx32, &grid).unwrap()
+            } else {
+                PoissonF32::isolated(&ctx32, &grid).unwrap()
+            };
+            let eh32_real = 0.5 * p32.quadratic_form_real(&rho32_real).unwrap();
+            let eh32_c = 0.5 * p32.quadratic_form(&rho32_c).unwrap();
+            let mut pot32 = vec![C32::default(); points];
+            p32.solve_into(&rho32_c, &mut pot32).unwrap();
+            let mut field32 = rho32_real.clone();
+            p32.solve_real_in_place(&mut field32).unwrap();
+            let peak32 = ctx32.memory_peak();
+            let fork32 = p32.fork_bytes();
+
+            assert!(
+                (eh32_real - eh64).abs() < 1e-5,
+                "periodic={periodic}: |dE_H| = {:e}",
+                (eh32_real - eh64).abs()
+            );
+            assert!((eh32_c - eh32_real).abs() < 1e-12);
+            let max_pot_diff = pot64
+                .iter()
+                .zip(&pot32)
+                .map(|(a, b)| (a.re - b.re as f64).abs())
+                .fold(0f64, f64::max);
+            assert!(max_pot_diff < 1e-5, "max_pot_diff = {max_pot_diff:e}");
+            assert!(
+                (peak32 as f64) <= 0.55 * (peak64 as f64),
+                "periodic={periodic}: peak32={peak32}, peak64={peak64}, ratio={:.3}",
+                peak32 as f64 / peak64 as f64
+            );
+            assert!(
+                (fork32 as f64) <= 0.55 * (fork64 as f64),
+                "fork32={fork32}, fork64={fork64}"
+            );
+        }
+
+        // Also check screened and slab modes.
+        let grid_iso =
+            SpatialGrid::new(shape, [0.; 3], [h, 0., 0., 0., h, 0., 0., 0., h], false).unwrap();
+        let grid_per =
+            SpatialGrid::new(shape, [0.; 3], [h, 0., 0., 0., h, 0., 0., 0., h], true).unwrap();
+        let points = grid_iso.index.points();
+        let rho64: Vec<C64> = (0..points)
+            .map(|idx| {
+                let r2 = (Vector3::from(grid_iso.point(idx)) - center).norm_squared();
+                C64::new(norm * (-alpha * r2).exp(), 0.)
+            })
+            .collect();
+        let rho32: Vec<f32> = rho64.iter().map(|v| v.re as f32).collect();
+
+        let ctx64 = Context::new(Some(1), 512 << 20).unwrap();
+        let ctx32 = Context::new(Some(1), 512 << 20).unwrap();
+        let mut s64 = Poisson::screened(&ctx64, &grid_iso, 0.3).unwrap();
+        let mut s32 = PoissonF32::screened(&ctx32, &grid_iso, 0.3).unwrap();
+        let diff_scr = 0.5
+            * (s64.quadratic_form(&rho64).unwrap() - s32.quadratic_form_real(&rho32).unwrap())
+                .abs();
+        assert!(diff_scr < 1e-5, "screened |dE_H| = {diff_scr:e}");
+
+        let mut b64 = Poisson::slab(&ctx64, &grid_per, 2).unwrap();
+        let mut b32 = PoissonF32::slab(&ctx32, &grid_per, 2).unwrap();
+        let diff_slab = 0.5
+            * (b64.quadratic_form(&rho64).unwrap() - b32.quadratic_form_real(&rho32).unwrap())
+                .abs();
+        assert!(diff_slab < 1e-5, "slab |dE_H| = {diff_slab:e}");
     }
 }

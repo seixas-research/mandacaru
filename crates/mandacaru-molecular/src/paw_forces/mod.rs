@@ -511,6 +511,38 @@ impl MolecularIntegrals {
         omega: f64,
         fraction: f64,
     ) -> Result<Vec<(&'static str, Vec<f64>)>> {
+        self.spinor_exchange_terms_coupled(setup, spinors, omega, fraction, None)
+    }
+
+    /// [`Self::spinor_exchange_terms`] with real symmetric pair couplings `couplings`
+    /// (`count x count`), summed into one total gradient vector.
+    pub(crate) fn spinor_coupled_exchange_gradient(
+        &self,
+        setup: &crate::paw::Setup,
+        spinors: &[[Vec<C64>; 2]],
+        couplings: &DMatrix<f64>,
+        omega: f64,
+        fraction: f64,
+    ) -> Result<Vec<f64>> {
+        let terms =
+            self.spinor_exchange_terms_coupled(setup, spinors, omega, fraction, Some(couplings))?;
+        let mut total = vec![0.; 3 * self.geometry.numbers().len()];
+        for (_, part) in terms {
+            for (t, v) in total.iter_mut().zip(part) {
+                *t += v;
+            }
+        }
+        Ok(total)
+    }
+
+    fn spinor_exchange_terms_coupled(
+        &self,
+        setup: &crate::paw::Setup,
+        spinors: &[[Vec<C64>; 2]],
+        omega: f64,
+        fraction: f64,
+        couplings: Option<&DMatrix<f64>>,
+    ) -> Result<Vec<(&'static str, Vec<f64>)>> {
         use crate::paw::gradient::pseudo_index;
         let m = self.m();
         if spinors.iter().any(|c| c[0].len() != m || c[1].len() != m) {
@@ -536,7 +568,12 @@ impl MolecularIntegrals {
             }
         }
         let psi = self.on_grid(&pseudo)?;
-        let exchange = setup.spinor_hybrid(self, omega, fraction, &pseudo, psi.as_slice())?;
+        let exchange = match couplings {
+            Some(c) => {
+                setup.spinor_coupled_exchange(self, omega, fraction, &pseudo, psi.as_slice(), c)?
+            }
+            None => setup.spinor_hybrid(self, omega, fraction, &pseudo, psi.as_slice())?,
+        };
         drop(psi);
         let points = grid::points(self)?;
         let full_range = omega == 0.;

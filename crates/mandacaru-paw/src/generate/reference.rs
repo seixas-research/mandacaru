@@ -20,12 +20,12 @@ use crate::{
     checks::peak_radius, invalid, pseudize::bound_reference, pseudize::scattering_reference,
     pseudize::snap, pseudize::Equation,
 };
-use mandacaru_math::{Context, Result};
+use mandacaru_math::{sha256::Hasher, Context, Result};
 use mandacaru_models::{
     atom, atom::Atom, atom::AtomModel, atom::AtomOptions, relativity::solve_radial,
     relativity::Treatment, selection::relaxed_configuration,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// Half-width (Hartree) of the window the Numerov shoot searches for a bound state in.
 pub const BOUND_WINDOW: f64 = 5e-3;
@@ -59,10 +59,32 @@ pub fn branch_equation(recipe: &Recipe, kappa: i32) -> Equation {
     }
 }
 
-/// Solve the reference atom of `recipe`: the relaxed configuration with the recipe's occupancy
-/// overrides laid over it, at the generator's tolerance and mixing, with the variational radial
-/// exchange-correlation scheme (the scheme the dataset is unscreened with, D-2b).
-pub fn solve_reference(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
+/// Deterministic content-addressed SHA-256 key for caching a [`Recipe`]'s reference atom solve.
+pub fn reference_atom_cache_key(recipe: &Recipe) -> String {
+    let mut hasher = Hasher::new();
+    hasher.update(b"mandacaru-atom-cache-v1\0");
+    hasher.update(&u64::from(recipe.atomic_number).to_le_bytes());
+    hasher.update(&(recipe.functional.len() as u64).to_le_bytes());
+    hasher.update(recipe.functional.as_bytes());
+    let rel = recipe.relativity.name();
+    hasher.update(&(rel.len() as u64).to_le_bytes());
+    hasher.update(rel.as_bytes());
+    hasher.update(&(recipe.points as u64).to_le_bytes());
+    hasher.update(&recipe.r_max.to_bits().to_le_bytes());
+    hasher.update(&(REFERENCE_MAX_ITERATIONS as u64).to_le_bytes());
+    hasher.update(&REFERENCE_TOLERANCE.to_bits().to_le_bytes());
+    hasher.update(&REFERENCE_MIXING.to_bits().to_le_bytes());
+    hasher.update(&(atom::POLISH_ROUNDS as u64).to_le_bytes());
+    hasher.update(&(recipe.reference_configuration.len() as u64).to_le_bytes());
+    for &((n, l), q) in &recipe.reference_configuration {
+        hasher.update(&(n as u64).to_le_bytes());
+        hasher.update(&(l as u64).to_le_bytes());
+        hasher.update(&q.to_bits().to_le_bytes());
+    }
+    hasher.finish()
+}
+
+fn solve_reference_uncached(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
     recipe.validate()?;
     let z = recipe.atomic_number;
     let configuration = if recipe.reference_configuration.is_empty() {
@@ -110,6 +132,49 @@ pub fn solve_reference(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
         configuration.as_deref(),
         None,
     )
+}
+
+/// Solve the reference atom of `recipe`, optionally reading/writing a content-keyed binary cache
+/// under `cache_dir` (`None` performs no disk I/O).
+pub fn solve_reference_cached(
+    ctx: &Context,
+    recipe: &Recipe,
+    cache_dir: Option<&Path>,
+) -> Result<Atom> {
+    recipe.validate()?;
+    let Some(dir) = cache_dir else {
+        return solve_reference_uncached(ctx, recipe);
+    };
+    let key = reference_atom_cache_key(recipe);
+    let path = dir.join(format!("{key}.atom"));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(atom) = Atom::from_cache_bytes(ctx, &bytes) {
+            return Ok(atom);
+        }
+    }
+    let atom = solve_reference_uncached(ctx, recipe)?;
+    if std::fs::create_dir_all(dir).is_ok() {
+        let tmp = dir.join(format!("{key}.atom.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, atom.to_cache_bytes()).is_ok()
+            && std::fs::rename(&tmp, &path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(atom)
+}
+
+/// Solve the reference atom of `recipe`: the relaxed configuration with the recipe's occupancy
+/// overrides laid over it, at the generator's tolerance and mixing, with the variational radial
+/// exchange-correlation scheme (the scheme the dataset is unscreened with, D-2b).
+///
+/// When `MANDACARU_ATOM_CACHE_DIR` is set to a non-empty directory path, uses it as an optional
+/// content-keyed disk cache; otherwise performs no disk I/O.
+pub fn solve_reference(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
+    let env_dir = std::env::var_os("MANDACARU_ATOM_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    solve_reference_cached(ctx, recipe, env_dir.as_deref())
 }
 
 /// Refuse an atom that did not converge, or that was solved differently from the dataset being

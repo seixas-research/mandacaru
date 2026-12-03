@@ -374,3 +374,108 @@ fn a_group_the_grid_does_not_carry_leaves_a_symmetry_breaking_force_the_projecti
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn the_analytic_paw_gradient_supports_fd_kinetic_operator_against_central_fd() {
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let base = integrals(&ctx, &H2, "pbe");
+        let fd_base = base
+            .paw_setup
+            .as_ref()
+            .unwrap()
+            .at_geometry(
+                &ctx,
+                base.geometry.clone(),
+                base.grid.clone(),
+                "fd",
+                base.cholesky_tolerance(),
+                Precision::Float64,
+            )
+            .unwrap();
+        let state = solve(&fd_base, Method::Ks("pbe"), [1, 1]);
+        let g = fd_base.gradient(&state).unwrap();
+        let total = g.total.as_slice();
+
+        let h = 1e-3;
+        let energy_at = |dx: f64| {
+            let moved = [
+                [H2[0][0], H2[0][1], H2[0][2]],
+                [H2[1][0] + dx, H2[1][1], H2[1][2]],
+            ];
+            let geom = Geometry::new(
+                fd_base.geometry.numbers().to_vec(),
+                moved.to_vec(),
+                *fd_base.geometry.cell(),
+                fd_base.geometry.pbc(),
+                LengthUnit::Bohr,
+            )
+            .unwrap();
+            let shifted = fd_base.at_geometry(geom).unwrap();
+            let st = solve(&shifted, Method::Ks("pbe"), [1, 1]);
+            st.free_energy() + shifted.nuclear
+        };
+        let fd_gx = (energy_at(h) - energy_at(-h)) / (2. * h);
+        assert!(
+            (total[3] - fd_gx).abs() < 1e-6,
+            "FD kinetic gradient mismatch: analytic={} vs fd={}",
+            total[3],
+            fd_gx
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn the_analytic_gradient_supports_complex_orbitals() {
+    use mandacaru_basis::Basis;
+    use mandacaru_math::C64;
+
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        // 1. PAW-LCAO with complex orbital coefficients (phase-rotated).
+        let base = integrals(&ctx, &H2, "pbe");
+        let mut state = solve(&base, Method::Ks("pbe"), [1, 1]);
+        let real_g = base.gradient(&state).unwrap().total.as_slice().to_vec();
+        let phase = C64::new(0.6, 0.8);
+        for c in &mut state.coefficients {
+            c.apply(|v| *v *= phase);
+        }
+        let complex_g = base.gradient(&state).unwrap().total.as_slice().to_vec();
+        for (a, b) in real_g.iter().zip(&complex_g) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "PAW complex orbital mismatch: {a} vs {b}"
+            );
+        }
+
+        // 2. All-electron with FD kinetic and complex orbitals.
+        let geom = Geometry::new(
+            vec![1, 1],
+            H2.to_vec(),
+            [[0.; 3]; 3],
+            [false; 3],
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        let grid = base.grid.clone();
+        let basis = Basis::from_orbitals(&ctx, base.basis.orbitals.clone()).unwrap();
+        let samples = basis.sample(&ctx, &grid, Precision::Float64).unwrap();
+        let ae_fd =
+            MolecularIntegrals::from_basis(&ctx, geom, grid, basis, samples, "fd", None, None)
+                .unwrap();
+        let mut ae_state = solve(&ae_fd, Method::Ks("pbe"), [1, 1]);
+        let ae_real_g = ae_fd.gradient(&ae_state).unwrap().total.as_slice().to_vec();
+        for c in &mut ae_state.coefficients {
+            c.apply(|v| *v *= phase);
+        }
+        let ae_complex_g = ae_fd.gradient(&ae_state).unwrap().total.as_slice().to_vec();
+        for (a, b) in ae_real_g.iter().zip(&ae_complex_g) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "AE complex orbital mismatch: {a} vs {b}"
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

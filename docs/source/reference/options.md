@@ -320,11 +320,79 @@ unpolarized, spin-polarized and with spin-orbit coupling. With
 
 *str or bool, optional*
 
-Van der Waals dispersion correction, `"rvv10"` or `"ts"`
-(Tkatchenko-Scheffler method). For `"rvv10"`, it is
-appended to the exchange-correlation functional for supported
-functionals (e.g. `xc="r2scan", vdw="rvv10"` becomes
-`"r2scan+rvv10"`). Used by `method="dft"` only.
+Van der Waals dispersion correction, `"rvv10"`, `"ts"`
+(Tkatchenko-Scheffler method), or `"mbd"` (Many-Body Dispersion,
+`MBD@rsSCS`). For `"rvv10"`, it is appended to the exchange-correlation
+functional for supported functionals (e.g. `xc="r2scan", vdw="rvv10"`
+becomes `"r2scan+rvv10"`). Used by `method="dft"` only.
+
+### `mbd_beta`
+
+*float, optional*
+
+Range-separation damping parameter $\beta$ for `vdw="mbd"`. Uses the
+functional's default when parametrized (`"pbe"`: `0.83`) and is
+required when `xc` has no default `mbd_beta`. Used by `method="dft"`
+only.
+
+### `mbd_gradients`
+
+*bool, default True*
+
+Compute analytical nuclear forces (and crystal stress when periodic)
+for `vdw="mbd"`. Used by `method="dft"` only.
+
+### `mbd_expansion`
+
+*int, optional*
+
+Optional finite-order many-body perturbation truncation order in
+`2..=6` for `vdw="mbd"`. `None` (default) uses full coupled-QHO
+diagonalization. Used by `method="dft"` only.
+
+### `mbd_eigenvalue_remapping`
+
+*bool, default True*
+
+Apply smooth eigenvalue remapping for negative QHO modes in `vdw="mbd"`.
+Used by `method="dft"` only.
+
+### `mbd_kpts`
+
+*tuple[int, int, int], optional*
+
+Optional Brillouin-zone $\mathbf{k}$-mesh `(kx, ky, kz)` for periodic
+`vdw="mbd"` calculations; defaults to the crystal's SCF `kpts` mesh.
+Used by `method="dft"` only.
+
+### `mbd_r_sr_cut`
+
+*float, optional*
+
+Short-range dipole screening cutoff radius $R_{\text{SR,cut}}$ in
+Angstrom for periodic `vdw="mbd"` (defaults to `120.0` Å). Used by
+`method="dft"` only.
+
+### `mbd_n_freq`
+
+*int, default 15*
+
+Number of Gauss-Legendre imaginary-frequency quadrature points for
+`vdw="mbd"`. Used by `method="dft"` only.
+
+### `mbd_volume_ratios`
+
+*sequence of float, optional*
+
+Optional explicit Hirshfeld volume ratios $V_i^{\text{AIM}} / V_i^{\text{free}}$
+override for `vdw="mbd"`. Used by `method="dft"` only.
+
+### `mbd_params`
+
+*dict, optional*
+
+Optional per-atom or custom polarizability parameter overrides for
+`vdw="mbd"`. Used by `method="dft"` only.
 
 ### `spin`
 

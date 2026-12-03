@@ -518,3 +518,444 @@ fn gap(value: f64) -> f64 {
         value
     }
 }
+
+fn conserves_momentum(
+    mesh: [usize; 3],
+    ki: [i64; 3],
+    kj: [i64; 3],
+    ka: [i64; 3],
+    kb: [i64; 3],
+) -> bool {
+    (0..3).all(|axis| {
+        let m = mesh[axis] as i64;
+        (ki[axis] + kj[axis] - ka[axis] - kb[axis]).rem_euclid(m) == 0
+    })
+}
+
+fn canonical_k(mesh: [usize; 3], k: [i64; 3]) -> [i64; 3] {
+    let neg = [
+        (-k[0]).rem_euclid(mesh[0] as i64),
+        (-k[1]).rem_euclid(mesh[1] as i64),
+        (-k[2]).rem_euclid(mesh[2] as i64),
+    ];
+    if k <= neg {
+        k
+    } else {
+        neg
+    }
+}
+
+/// Complex (or Bloch k-blocked) closed-shell MP2 natural orbitals.
+pub struct ComplexMp2Result {
+    pub correlation_energy: f64,
+    pub occupied_occupations: Vec<f64>,
+    pub virtual_occupations: Vec<f64>,
+    pub rotation: DMatrix<C64>,
+    pub occupied_density: DMatrix<C64>,
+    pub virtual_momenta: Option<Vec<[i64; 3]>>,
+}
+
+/// Closed-shell MP2 natural orbitals for complex (e.g. k-space Bloch) orbitals.
+/// When `momenta` is `Some((mesh, orbital_k))`, momentum conservation is enforced on `(ij|ab)` and
+/// the virtual 1-RDM is diagonalized per crystal momentum `k` so every natural orbital retains
+/// a pure crystal momentum.
+pub fn complex_natural_orbitals(
+    ctx: &Context,
+    eri: &super::integrals::Eri,
+    orbitals: &DMatrix<C64>,
+    energies: &[f64],
+    occupied: usize,
+    occupied_shift: f64,
+    momenta: Option<([usize; 3], &[[i64; 3]])>,
+) -> Result<ComplexMp2Result> {
+    let m = orbitals.ncols();
+    if occupied == 0 || occupied >= m || orbitals.nrows() != m || energies.len() != m {
+        return Err(invalid(
+            "complex MP2 needs matching orbitals, energies, and occupied/virtual orbitals",
+        ));
+    }
+    ctx.run(|| {
+        let v = m - occupied;
+        let _workspace = ctx.reserve(product(&[m, m, 8, 16])?)?;
+        let co = orbitals.columns(0, occupied).into_owned();
+        let cv = orbitals.columns(occupied, v).into_owned();
+        let g = super::transform::four(ctx, eri, [&co, &co, &cv, &cv])?;
+        let levels = denominator_levels(energies, occupied, occupied_shift);
+        let at = |i: usize, j: usize, a: usize, b: usize| ((i * occupied + j) * v + a) * v + b;
+        let mut t = vec![C64::default(); g.as_slice().len()];
+        let mut energy = 0f64;
+        for i in 0..occupied {
+            for j in 0..occupied {
+                for a in 0..v {
+                    for b in 0..v {
+                        if let Some((mesh, ks)) = momenta {
+                            if !conserves_momentum(
+                                mesh,
+                                ks[i],
+                                ks[j],
+                                ks[occupied + a],
+                                ks[occupied + b],
+                            ) {
+                                continue;
+                            }
+                        }
+                        let denom = levels[i] + levels[j] - levels[occupied + a] - levels[occupied + b];
+                        if !denom.is_finite() || denom.abs() < 1e-6 {
+                            return Err(invalid(
+                                "MP2 denominator is below 1e-6 Ha or overflows; choose a multireference active space",
+                            ));
+                        }
+                        let val = g.as_slice()[at(i, j, a, b)];
+                        t[at(i, j, a, b)] = val / denom;
+                    }
+                }
+            }
+        }
+        let tilde = |i, j, a, b| t[at(i, j, a, b)] * 2. - t[at(i, j, b, a)];
+        for i in 0..occupied {
+            for j in 0..occupied {
+                for a in 0..v {
+                    for b in 0..v {
+                        energy += (tilde(i, j, a, b) * g.as_slice()[at(i, j, a, b)].conj()).re;
+                    }
+                }
+            }
+        }
+        let mut occupied_density = DMatrix::<C64>::zeros(occupied, occupied);
+        for i in 0..occupied {
+            for j in 0..occupied {
+                let mut val = C64::default();
+                for k in 0..occupied {
+                    for a in 0..v {
+                        for b in 0..v {
+                            val -= tilde(i, k, a, b) * t[at(j, k, a, b)].conj()
+                                + tilde(j, k, a, b).conj() * t[at(i, k, a, b)];
+                        }
+                    }
+                }
+                occupied_density[(i, j)] = val + if i == j { C64::new(2., 0.) } else { C64::default() };
+            }
+        }
+        let mut dvv = DMatrix::<C64>::zeros(v, v);
+        for a in 0..v {
+            for b in 0..v {
+                let mut val = C64::default();
+                for i in 0..occupied {
+                    for j in 0..occupied {
+                        for c in 0..v {
+                            val += tilde(i, j, a, c).conj() * t[at(i, j, b, c)]
+                                + t[at(i, j, a, c)].conj() * tilde(i, j, b, c);
+                        }
+                    }
+                }
+                dvv[(a, b)] = val;
+            }
+        }
+        if !energy.is_finite()
+            || occupied_density
+                .iter()
+                .chain(dvv.iter())
+                .any(|x| !x.re.is_finite() || !x.im.is_finite())
+        {
+            return Err(invalid("MP2 density or correlation energy overflows"));
+        }
+        let occupied_occupations: Vec<f64> = (0..occupied).map(|i| occupied_density[(i, i)].re).collect();
+        let mut rotation = DMatrix::<C64>::identity(m, m);
+        let mut virtual_occupations = Vec::with_capacity(v);
+        let mut virtual_momenta = momenta.map(|_| Vec::with_capacity(v));
+        if let Some((_, ks)) = momenta {
+            let mut by_k: std::collections::BTreeMap<[i64; 3], Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for a in 0..v {
+                by_k.entry(ks[occupied + a]).or_default().push(a);
+            }
+            let mut entries: Vec<(f64, [i64; 3], usize, Vec<C64>)> = Vec::with_capacity(v);
+            for (k, indices) in by_k {
+                let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
+                    dvv[(indices[r], indices[c])]
+                });
+                let herm = (&sub + sub.adjoint()) * C64::new(0.5, 0.);
+                let (vals, vecs) = mandacaru_math::linalg::eigen(herm)?;
+                for col in 0..indices.len() {
+                    let mut full_vec = vec![C64::default(); v];
+                    for (r, &orig) in indices.iter().enumerate() {
+                        full_vec[orig] = vecs[(r, col)];
+                    }
+                    entries.push((vals[col], k, col, full_vec));
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (col, (occ, k, _, vec)) in entries.into_iter().enumerate() {
+                virtual_occupations.push(occ);
+                if let Some(ref mut vm) = virtual_momenta {
+                    vm.push(k);
+                }
+                for r in 0..v {
+                    rotation[(occupied + r, occupied + col)] = vec[r];
+                }
+            }
+        } else {
+            let herm = (&dvv + dvv.adjoint()) * C64::new(0.5, 0.);
+            let (vals, vecs) = mandacaru_math::linalg::eigen(herm)?;
+            for col in 0..v {
+                let src = v - 1 - col;
+                virtual_occupations.push(vals[src]);
+                for r in 0..v {
+                    rotation[(occupied + r, occupied + col)] = vecs[(r, src)];
+                }
+            }
+        }
+        Ok(ComplexMp2Result {
+            correlation_energy: energy,
+            occupied_occupations,
+            virtual_occupations,
+            rotation,
+            occupied_density,
+            virtual_momenta,
+        })
+    })
+}
+
+/// Kramers-paired spinor MP2 natural orbitals.
+pub struct SpinorMp2Result {
+    pub correlation_energy: f64,
+    /// Pair natural occupations (length `m`, each in `[0, 2]`).
+    pub pair_occupations: Vec<f64>,
+    /// Unitary `2m x 2m` rotation matrix from `orbitals` to the natural spinor orbitals.
+    pub rotation: DMatrix<C64>,
+    /// Occupied spinor 1-RDM in the canonical occupied slots `occ_slots` (`no x no`).
+    pub occupied_density: DMatrix<C64>,
+    /// Occupied slot indices in `0..2m` corresponding to `occupied_density`.
+    pub occ_slots: Vec<usize>,
+    /// Momentum label of each slot `0..2m` after rotation, when `momenta` is provided.
+    pub rotated_momenta: Option<Vec<[i64; 3]>>,
+}
+
+/// Computes Kramers-paired spinor MP2 natural orbitals from `orbitals` (`2m x 2m`, canonical
+/// spinor slot layout `k` and `m + k`) and `energies` (`2m`, ordered `2k, 2k + 1` per pair `k`).
+pub fn spinor_natural_orbitals(
+    ctx: &Context,
+    eri: &super::integrals::Eri,
+    orbitals: &DMatrix<C64>,
+    energies: &[f64],
+    electrons: usize,
+    occupied_shift: f64,
+    momenta: Option<([usize; 3], &[[i64; 3]])>,
+) -> Result<SpinorMp2Result> {
+    let n = orbitals.ncols();
+    if n % 2 != 0 || orbitals.nrows() != n || energies.len() != n {
+        return Err(invalid(
+            "spinor MP2 needs a (2m, 2m) spinor basis and 2m energies",
+        ));
+    }
+    let m = n / 2;
+    if electrons == 0 || electrons >= n {
+        return Err(invalid("spinor MP2 needs occupied and virtual spinors"));
+    }
+    let full = electrons / 2;
+    let occupied_pairs = electrons.div_ceil(2);
+    ctx.run(|| {
+        let _workspace = ctx.reserve(product(&[n, n, 8, 16])?)?;
+        let mut occ_slots = Vec::with_capacity(electrons);
+        let mut eps_occ = Vec::with_capacity(electrons);
+        for k in 0..occupied_pairs {
+            occ_slots.push(k);
+            eps_occ.push(energies[2 * k] + occupied_shift);
+        }
+        for k in 0..full {
+            occ_slots.push(m + k);
+            eps_occ.push(energies[2 * k + 1] + occupied_shift);
+        }
+        let mut vir_slots = Vec::with_capacity(n - electrons);
+        let mut eps_vir = Vec::with_capacity(n - electrons);
+        for k in occupied_pairs..m {
+            vir_slots.push(k);
+            eps_vir.push(energies[2 * k]);
+        }
+        for k in full..m {
+            vir_slots.push(m + k);
+            eps_vir.push(energies[2 * k + 1]);
+        }
+        let (no, nv) = (occ_slots.len(), vir_slots.len());
+        let v_occ = DMatrix::from_fn(n, no, |r, c| orbitals[(r, occ_slots[c])]);
+        let v_vir = DMatrix::from_fn(n, nv, |r, c| orbitals[(r, vir_slots[c])]);
+        let mut g = vec![C64::default(); product(&[no, no, nv, nv])?];
+        for alpha in 0..2 {
+            for beta in 0..2 {
+                let ci = v_occ.rows(alpha * m, m).into_owned();
+                let cj = v_occ.rows(beta * m, m).into_owned();
+                let ca = v_vir.rows(alpha * m, m).into_owned();
+                let cb = v_vir.rows(beta * m, m).into_owned();
+                let block = super::transform::four(ctx, eri, [&ci, &cj, &ca, &cb])?;
+                for (out, val) in g.iter_mut().zip(block.as_slice()) {
+                    *out += *val;
+                }
+            }
+        }
+        let at = |i: usize, j: usize, a: usize, b: usize| ((i * no + j) * nv + a) * nv + b;
+        let mut t = vec![C64::default(); g.len()];
+        let mut correlation = 0f64;
+        for i in 0..no {
+            for j in 0..no {
+                for a in 0..nv {
+                    for b in 0..nv {
+                        if let Some((mesh, ks)) = momenta {
+                            if !conserves_momentum(
+                                mesh,
+                                ks[occ_slots[i]],
+                                ks[occ_slots[j]],
+                                ks[vir_slots[a]],
+                                ks[vir_slots[b]],
+                            ) {
+                                continue;
+                            }
+                        }
+                        let denom = eps_occ[i] + eps_occ[j] - eps_vir[a] - eps_vir[b];
+                        if !denom.is_finite() || denom.abs() < 1e-6 {
+                            return Err(invalid(
+                                "MP2 denominator is below 1e-6 Ha or overflows; choose a multireference active space",
+                            ));
+                        }
+                        let anti = g[at(i, j, a, b)] - g[at(i, j, b, a)];
+                        let amp = anti / denom;
+                        t[at(i, j, a, b)] = amp;
+                        correlation += 0.25 * (anti.conj() * amp).re;
+                    }
+                }
+            }
+        }
+        let mut occupied_density = DMatrix::<C64>::zeros(no, no);
+        for i in 0..no {
+            for j in 0..no {
+                let mut val = C64::default();
+                for k in 0..no {
+                    for a in 0..nv {
+                        for b in 0..nv {
+                            val -= t[at(i, k, a, b)] * t[at(j, k, a, b)].conj();
+                        }
+                    }
+                }
+                occupied_density[(i, j)] =
+                    val * 0.5 + if i == j { C64::new(1., 0.) } else { C64::default() };
+            }
+        }
+        occupied_density = (&occupied_density + occupied_density.adjoint()) * C64::new(0.5, 0.);
+        let mut dvv = DMatrix::<C64>::zeros(nv, nv);
+        for a in 0..nv {
+            for b in 0..nv {
+                let mut val = C64::default();
+                for i in 0..no {
+                    for j in 0..no {
+                        for c in 0..nv {
+                            val += t[at(i, j, a, c)].conj() * t[at(i, j, b, c)];
+                        }
+                    }
+                }
+                dvv[(a, b)] = val * 0.5;
+            }
+        }
+        dvv = (&dvv + dvv.adjoint()) * C64::new(0.5, 0.);
+        if !correlation.is_finite()
+            || occupied_density
+                .iter()
+                .chain(dvv.iter())
+                .any(|x| !x.re.is_finite() || !x.im.is_finite())
+        {
+            return Err(invalid("spinor MP2 density or correlation energy overflows"));
+        }
+        let mut pair_occupations = vec![0f64; m];
+        for k in 0..full {
+            pair_occupations[k] =
+                occupied_density[(k, k)].re + occupied_density[(occupied_pairs + k, occupied_pairs + k)].re;
+        }
+        if full < occupied_pairs {
+            let half_vir = m - occupied_pairs;
+            pair_occupations[full] =
+                occupied_density[(full, full)].re + dvv[(half_vir, half_vir)].re;
+        }
+        let mut rotation = DMatrix::<C64>::identity(n, n);
+        let mut rotated_momenta = momenta.map(|(_, ks)| ks.to_vec());
+        // True virtual spinors (excluding the half-filled pair's virtual partner if odd electrons).
+        let nv_pairs = m - occupied_pairs;
+        if nv_pairs > 0 {
+            let true_vir: Vec<usize> = (0..nv_pairs)
+                .chain((nv - nv_pairs)..nv)
+                .collect();
+            let nv_true = true_vir.len();
+            if let Some((mesh, ks)) = momenta {
+                let mut by_k: std::collections::BTreeMap<[i64; 3], Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for &idx in &true_vir {
+                    by_k.entry(ks[vir_slots[idx]]).or_default().push(idx);
+                }
+                let mut entries: Vec<(f64, [i64; 3], [i64; 3], usize, Vec<C64>)> =
+                    Vec::with_capacity(nv_true);
+                for (k, indices) in by_k {
+                    let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
+                        dvv[(indices[r], indices[c])]
+                    });
+                    let (vals, vecs) = mandacaru_math::linalg::eigen(sub)?;
+                    let ck = canonical_k(mesh, k);
+                    for col in 0..indices.len() {
+                        let mut full_vec = vec![C64::default(); nv];
+                        for (r, &orig) in indices.iter().enumerate() {
+                            full_vec[orig] = vecs[(r, col)];
+                        }
+                        entries.push((vals[col], ck, k, col, full_vec));
+                    }
+                }
+                entries.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                for p in 0..nv_pairs {
+                    let (occ1, _, k1, _, ref vec1) = entries[2 * p];
+                    let (occ2, _, k2, _, ref vec2) = entries[2 * p + 1];
+                    pair_occupations[occupied_pairs + p] = occ1 + occ2;
+                    let slot1 = occupied_pairs + p;
+                    let slot2 = m + occupied_pairs + p;
+                    for (r, &v) in vec1.iter().enumerate() {
+                        rotation[(vir_slots[r], slot1)] = v;
+                    }
+                    for (r, &v) in vec2.iter().enumerate() {
+                        rotation[(vir_slots[r], slot2)] = v;
+                    }
+                    if let Some(ref mut rm) = rotated_momenta {
+                        rm[slot1] = k1;
+                        rm[slot2] = k2;
+                    }
+                }
+            } else {
+                let sub = DMatrix::from_fn(nv_true, nv_true, |r, c| {
+                    dvv[(true_vir[r], true_vir[c])]
+                });
+                let (vals, vecs) = mandacaru_math::linalg::eigen(sub)?;
+                for p in 0..nv_pairs {
+                    let idx1 = nv_true - 1 - 2 * p;
+                    let idx2 = nv_true - 2 - 2 * p;
+                    pair_occupations[occupied_pairs + p] = vals[idx1] + vals[idx2];
+                    let slot1 = occupied_pairs + p;
+                    let slot2 = m + occupied_pairs + p;
+                    for (r, &orig) in true_vir.iter().enumerate() {
+                        rotation[(vir_slots[orig], slot1)] = vecs[(r, idx1)];
+                        rotation[(vir_slots[orig], slot2)] = vecs[(r, idx2)];
+                    }
+                }
+            }
+        }
+        Ok(SpinorMp2Result {
+            correlation_energy: correlation,
+            pair_occupations,
+            rotation,
+            occupied_density,
+            occ_slots,
+            rotated_momenta,
+        })
+    })
+}

@@ -236,6 +236,62 @@ impl PeriodicSetup {
         let charge = (diff.abs() > 1e-12).then_some(diff);
         let relativistic = crystal.relativistic;
         let alias_operations = mandacaru_math::reciprocal::operation_count(ctx, &crystal.grid)?;
+        let inv_lattice = lattice
+            .try_inverse()
+            .ok_or_else(|| invalid("singular lattice in crystal snapshot"))?;
+        let moments = d
+            .recipe
+            .as_ref()
+            .filter(|r| r.moments.len() == d.centers.len())
+            .map_or_else(|| vec![0.; d.centers.len()], |r| r.moments.clone());
+        let recipe = d.recipe.as_ref().map(|r| {
+            let atoms = d
+                .atoms()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (symbol, center))| {
+                    let frac = inv_lattice * nalgebra::Vector3::from(center);
+                    super::parse::AtomSpec {
+                        species: atoms_species[i],
+                        symbol,
+                        fractional: [frac[0], frac[1], frac[2]],
+                        moment: moments[i],
+                    }
+                })
+                .collect();
+            let (kpoints_frac, weights) = if r.mesh.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    crystal.points.iter().map(|p| p.fractional).collect(),
+                    crystal.points.iter().map(|p| p.weight).collect(),
+                )
+            };
+            super::parse::SetupInput {
+                lattice,
+                grid_shape: shape,
+                atoms,
+                kpoints_frac,
+                weights,
+                mesh: r.mesh,
+                functional: crystal.functional.clone(),
+                precision: crystal.precision.name().to_string(),
+                basis_size: r.basis_size.clone(),
+                spinor: crystal.spinor,
+                spin: crystal.spins == 2 && !crystal.spinor,
+                symmetry: r.symmetry,
+                collinear: super::parse::CollinearReduction {
+                    time_reversal: r.time_reversal,
+                },
+                filter_cutoff: r.filter_cutoff,
+                sigma: Some(d.sigma),
+                dataset_files: Some(d.datasets.clone()),
+                hubbard_u: None,
+                charge,
+                recipes: r.recipes.clone(),
+                projector_basis: d.projector_basis.clone(),
+            }
+        });
         Ok(Self {
             dual,
             grid: crystal.grid.clone(),
@@ -257,7 +313,7 @@ impl PeriodicSetup {
             precision: crystal.precision,
             relativistic,
             spins: crystal.spins,
-            moments: vec![0.; d.centers.len()],
+            moments,
             directions: vec![[0., 0., 1.]; d.centers.len()],
             spinor: crystal.spinor,
             time_reversal: crystal.time_reversal,
@@ -275,7 +331,8 @@ impl PeriodicSetup {
             hubbard: crystal.hubbard.clone(),
             datasets,
             charge,
-            recipe: None,
+            ghosts: vec![false; d.centers.len()],
+            recipe,
         })
     }
 }

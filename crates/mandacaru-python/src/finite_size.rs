@@ -651,6 +651,46 @@ pub fn spatial_rdms<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature=(gamma, gamma2, mo_coefficients, n_orbitals))]
+pub fn spinor_spatial_rdms<'py>(
+    py: Python<'py>,
+    gamma: PyReadonlyArray2<'py, num_complex::Complex64>,
+    gamma2: Option<PyReadonlyArrayDyn<'py, num_complex::Complex64>>,
+    mo_coefficients: PyReadonlyArray2<'py, num_complex::Complex64>,
+    n_orbitals: usize,
+) -> PyResult<(Array<'py, f64>, Option<Array<'py, f64>>)> {
+    layout(&gamma)?;
+    layout(&mo_coefficients)?;
+    let m = n_orbitals;
+    if gamma.shape() != [2 * m, 2 * m] || mo_coefficients.shape() != [2 * m, 2 * m] {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "expected ({}x{}) spinor RDM and MO coefficients",
+            2 * m,
+            2 * m
+        )));
+    }
+    if let Some(g2) = &gamma2 {
+        layout(g2)?;
+        if g2.shape() != [2 * m, 2 * m, 2 * m, 2 * m] {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "expected a (2M, 2M, 2M, 2M) two-body RDM, got {:?}",
+                g2.shape()
+            )));
+        }
+    }
+    let g2 = gamma2.as_ref().map(|g| g.as_slice()).transpose()?;
+    let (d, g) = mandacaru_periodic::finite_size::two_body::spinor_spatial_rdms(
+        gamma.as_slice()?,
+        g2,
+        mo_coefficients.as_slice()?,
+        m,
+    )
+    .map_err(error)?;
+    let g = g.map(|g| array(py, &[m, m, m, m], g)).transpose()?;
+    Ok((array(py, &[m, m], d)?, g))
+}
+
+#[pyfunction]
 pub fn compute_pair_densities<'py>(
     py: Python<'py>,
     psi: PyReadonlyArray2<'py, f64>,
@@ -799,6 +839,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poisson_solve_stack, m)?)?;
     m.add_function(wrap_pyfunction!(mpc_correction, m)?)?;
     m.add_function(wrap_pyfunction!(spatial_rdms, m)?)?;
+    m.add_function(wrap_pyfunction!(spinor_spatial_rdms, m)?)?;
     m.add_function(wrap_pyfunction!(compute_pair_densities, m)?)?;
     m.add_function(wrap_pyfunction!(pair_two_body, m)?)?;
     m.add_function(wrap_pyfunction!(orbital_rotation, m)?)?;

@@ -172,10 +172,37 @@ pub fn molecule_with(
     positions: &[[f64; 3]],
     cell: f64,
     spacing: f64,
+    (species, atoms, arrays): (Vec<Value>, Vec<usize>, Arrays),
+    basis_kind: &str,
+    shells: &[Shell],
+    extra: &[(&str, Value)],
+) -> MolecularIntegrals {
+    molecule_with_precision(
+        ctx,
+        numbers,
+        positions,
+        cell,
+        spacing,
+        (species, atoms, arrays),
+        basis_kind,
+        shells,
+        extra,
+        Precision::Float64,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn molecule_with_precision(
+    ctx: &Context,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    cell: f64,
+    spacing: f64,
     (species, atoms, mut arrays): (Vec<Value>, Vec<usize>, Arrays),
     basis_kind: &str,
     shells: &[Shell],
     extra: &[(&str, Value)],
+    precision: Precision,
 ) -> MolecularIntegrals {
     let geometry = Geometry::new(
         numbers.to_vec(),
@@ -226,7 +253,7 @@ pub fn molecule_with(
         arrays,
         "spectral",
         1e-12,
-        Precision::Float64,
+        precision,
     )
     .unwrap()
 }

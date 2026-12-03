@@ -14,8 +14,8 @@ use super::{
     basis_gradient::{short_range_cross_among, ShortRange},
     ions::LocalPotential,
     provider::Operators,
-    pulay::{kinetic_self, Mesh},
-    shells::{DenseRows, Sampling, Shells},
+    pulay::{kinetic_grid_samples, kinetic_self, Mesh},
+    shells::{ArchiveRows, ComplexSamplesRows, DenseRows, Sampling, Shells},
     spheres::{self, Projector},
     spin_orbit,
 };
@@ -24,11 +24,13 @@ use crate::{
     ranks::{refuse_on_group, Features, Share},
 };
 use mandacaru_math::{
-    linalg::eigen, product, storage::ComplexSamples, storage::Precision, Context, Result,
-    SpatialGrid,
+    linalg::eigen,
+    product,
+    storage::{ComplexSamples, ComplexTiles, Precision, TILE},
+    Context, Result, SpatialGrid,
 };
 use nalgebra::{DMatrix, DVector, Matrix3};
-use num_complex::{Complex32, Complex64};
+use num_complex::Complex64;
 use std::collections::BTreeMap;
 
 /// Parameters for assembling the k-point matrices.
@@ -69,6 +71,61 @@ pub fn grid_overlap(
         ));
     }
     mandacaru_math::gemm::complex_gram(samples, points, functions, dv)
+}
+
+/// Grid overlap over [`ComplexSamples`], avoiding a full `Complex64` copy for `Float32` or
+/// archived orbital stacks.
+fn grid_overlap_samples(
+    ctx: &Context,
+    samples: &ComplexSamples,
+    functions: usize,
+    points: usize,
+    dv: f64,
+) -> Result<DMatrix<Complex64>> {
+    if functions == 0
+        || points == 0
+        || samples.len() != product(&[functions, points])?
+        || !dv.is_finite()
+        || dv <= 0.
+    {
+        return Err(mandacaru_math::Error::Invalid(
+            "invalid orbital grid or volume element".into(),
+        ));
+    }
+    match samples {
+        ComplexSamples::Float64(buf) => {
+            mandacaru_math::gemm::complex_gram(buf.as_slice(), points, functions, dv)
+        }
+        ComplexSamples::Float32(buf) => {
+            mandacaru_math::gemm::complex_gram_f32(buf.as_slice(), points, functions, dv)
+        }
+        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
+            let block = points.min(TILE);
+            let mut scratch = ctx.allocate::<Complex64>(samples.scratch_len(functions, block))?;
+            let mut out = DMatrix::<Complex64>::zeros(functions, functions);
+            for start in (0..points).step_by(block) {
+                let count = block.min(points - start);
+                let tile = samples.tile(functions, points, start, count, scratch.as_mut_slice())?;
+                for i in 0..functions {
+                    let row_i = tile.row(i);
+                    for j in i..functions {
+                        let row_j = tile.row(j);
+                        let mut sum = Complex64::new(0., 0.);
+                        for (&a, &b) in row_i.iter().zip(row_j) {
+                            sum += a.conj() * b;
+                        }
+                        out[(i, j)] += sum * dv;
+                    }
+                }
+            }
+            for i in 0..functions {
+                for j in (i + 1)..functions {
+                    out[(j, i)] = out[(i, j)].conj();
+                }
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Compute `C Q C^H` and `C D C^H`. The accessors permit both real and
@@ -454,29 +511,64 @@ pub(crate) fn kpoint_matrices_for(
         let frac = assembly.kpoints_frac[k_idx];
         let weight = assembly.weights[k_idx];
 
-        // 1. Evaluate Bloch sums psi on the grid
+        // 1. Evaluate Bloch sums psi on the grid, streaming directly into the target precision
+        // (or archive) so `Float32` never materializes a full `(m, n_points)` `Complex64` buffer.
         let sampling = Sampling {
             lattice: assembly.lattice,
             region: mesh.region(),
             kpoints: &[k],
         };
-        let mut psi_buf = ctx.allocate::<Complex64>(product(&[m, n_points])?)?;
-        assembly.shells.values(
-            ctx,
-            &sampling,
-            points_slice,
-            &mut DenseRows::new(psi_buf.as_mut_slice(), m, n_points),
-        )?;
-
-        // 2. Projections C of basis onto augmentation projectors: (m, p)
+        let elem_bytes = if assembly.precision == Precision::Float32 {
+            8
+        } else {
+            16
+        };
+        let sample_bytes = product(&[m, n_points, elem_bytes])?;
+        let offload = ctx.offloads(sample_bytes);
         let c_stride = m * p;
         let held_idx = k_idx - owned.start;
         let c_slice = &all_c[held_idx * c_stride..(held_idx + 1) * c_stride];
         let c_mat = DMatrix::from_row_slice(m, p, c_slice);
 
-        // 3. Grid overlap S_grid = dV * sum_x conj(psi_mu(x)) psi_nu(x)
-        let psi_slice = psi_buf.as_slice();
-        let mut s_mat = grid_overlap(psi_slice, m, n_points, d_v)?;
+        let (mut s_mat, mut t_mat, psi_samples) = if assembly.precision == Precision::Float64
+            && !offload
+        {
+            let mut psi_buf = ctx.allocate::<Complex64>(product(&[m, n_points])?)?;
+            assembly.shells.values(
+                ctx,
+                &sampling,
+                points_slice,
+                &mut DenseRows::new(psi_buf.as_mut_slice(), m, n_points),
+            )?;
+            let psi_slice = psi_buf.as_slice();
+            let s_mat = grid_overlap(psi_slice, m, n_points, d_v)?;
+            let t_mat = kinetic_self(ctx, assembly.grid, &mesh, k, psi_slice, m)?;
+            (s_mat, t_mat, ComplexSamples::Float64(psi_buf))
+        } else {
+            let psi_samples = if offload {
+                let writer = ComplexSamples::archive_writer(ctx, assembly.precision, m, n_points)?;
+                assembly.shells.values(
+                    ctx,
+                    &sampling,
+                    points_slice,
+                    &mut ArchiveRows::new(&writer, m, n_points),
+                )?;
+                writer.finish()?
+            } else {
+                let mut buf =
+                    ComplexSamples::zeros(ctx, assembly.precision, product(&[m, n_points])?)?;
+                assembly.shells.values(
+                    ctx,
+                    &sampling,
+                    points_slice,
+                    &mut ComplexSamplesRows::new(&mut buf, m, n_points),
+                )?;
+                buf
+            };
+            let s_mat = grid_overlap_samples(ctx, &psi_samples, m, n_points, d_v)?;
+            let t_mat = kinetic_grid_samples(ctx, assembly.grid, k, &psi_samples, m)?;
+            (s_mat, t_mat, psi_samples)
+        };
 
         // Add PAW augmentation overlap correction: C @ q_overlap @ C^H
         let (augmentation, h_ion) = projector_products(
@@ -508,38 +600,7 @@ pub(crate) fn kpoint_matrices_for(
         let lowdin = &eigenvectors * inv_sqrt_diag * eigenvectors.adjoint();
 
         // 4. Kinetic matrix T
-        let mut t_mat = kinetic_self(ctx, assembly.grid, &mesh, k, psi_slice, m)?;
         t_mat = (&t_mat + t_mat.adjoint()) * Complex64::new(0.5, 0.);
-
-        // The full-precision samples are no longer needed for assembly. Archive
-        // or convert them now, before the short-range quadrature allocates its
-        // own work buffers, so those peaks do not overlap.
-        let sample_bytes = product(&[
-            m,
-            n_points,
-            if assembly.precision == Precision::Float32 {
-                8
-            } else {
-                16
-            },
-        ])?;
-        let psi_samples = if ctx.offloads(sample_bytes) {
-            let archived = ComplexSamples::archived_copy(ctx, psi_slice, assembly.precision)?;
-            drop(psi_buf);
-            archived
-        } else {
-            match assembly.precision {
-                Precision::Float64 => ComplexSamples::Float64(psi_buf),
-                Precision::Float32 => {
-                    let mut f32_buf = ctx.allocate::<Complex32>(psi_slice.len())?;
-                    for (dst, src) in f32_buf.as_mut_slice().iter_mut().zip(psi_slice) {
-                        *dst = Complex32::new(src.re as f32, src.im as f32);
-                    }
-                    drop(psi_buf);
-                    ComplexSamples::Float32(f32_buf)
-                }
-            }
-        };
 
         // 5. Short-range local potential matrix V_sr summed over atoms
         let v_stride = m * m;
@@ -586,7 +647,12 @@ pub(crate) fn kpoint_matrices_for(
             mandacaru_math::Level::Threads
         };
         let lane_count = if level == mandacaru_math::Level::Kpts {
-            let per_lane = product(&[m.saturating_mul(2).max(1), n_points, 16])?;
+            let elem_bytes = if assembly.precision == Precision::Float32 {
+                8
+            } else {
+                16
+            };
+            let per_lane = product(&[m.saturating_mul(2).max(1), n_points, elem_bytes])?;
             ctx.fit_lanes(level, ctx.lanes(level, held_count), per_lane)?
         } else {
             ctx.lanes(level, held_count)

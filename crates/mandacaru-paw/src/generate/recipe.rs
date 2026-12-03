@@ -67,10 +67,9 @@ pub struct Recipe {
     /// Absolute second reference energies of single channels (Hartree).
     pub second_reference: BTreeMap<usize, f64>,
     pub n_bessel: usize,
-    /// Fraction of the all-electron inner norm the smooth waves give up. Free waves (no norm
-    /// condition at all) have no place in the dataset record, which stores the deficit, so there
-    /// is no such option here.
-    pub norm_deficit: f64,
+    /// Fraction of the all-electron inner norm the smooth waves give up; `None` builds free
+    /// smooth waves without a norm constraint.
+    pub norm_deficit: Option<f64>,
     /// Radial points of the reference atom.
     pub points: usize,
     pub r_max: f64,
@@ -129,9 +128,11 @@ impl Recipe {
             n_bessel: elements::n_bessel(symbol, functional)
                 .or_else(|| repairs::s_channel(symbol, functional).map(|e| e.0))
                 .unwrap_or(elements::N_BESSEL),
-            norm_deficit: repairs::norm_deficit(symbol, functional)
-                .or_else(|| elements::norm_deficit(symbol))
-                .unwrap_or(elements::NORM_DEFICIT),
+            norm_deficit: Some(
+                repairs::norm_deficit(symbol, functional)
+                    .or_else(|| elements::norm_deficit(symbol))
+                    .unwrap_or(elements::NORM_DEFICIT),
+            ),
             points: elements::generation_points(z),
             r_max: elements::R_MAX,
             nlcc: Nlcc::SmoothCore,
@@ -151,7 +152,7 @@ impl Recipe {
         let mut recipe = Self::for_dataset(symbol, functional, relativity)?;
         let own = tables_upaw::recipe(symbol, functional);
         recipe.family = Family::UpawLcao;
-        recipe.norm_deficit = 0.;
+        recipe.norm_deficit = Some(0.);
         if let Some(extra_l) = own.extra_l {
             recipe.extra_l = extra_l;
         }
@@ -202,12 +203,18 @@ impl Recipe {
                 "a PAW reference needs a radial grid and Bessel functions",
             ));
         }
-        if !(0. ..1.).contains(&self.norm_deficit) {
-            return Err(invalid("norm_deficit must lie in [0, 1)"));
-        }
-        if self.family == Family::UpawLcao && self.norm_deficit != 0. {
+        if let Some(deficit) = self.norm_deficit {
+            if !(0. ..1.).contains(&deficit) {
+                return Err(invalid("norm_deficit must lie in [0, 1)"));
+            }
+            if self.family == Family::UpawLcao && deficit != 0. {
+                return Err(invalid(
+                    "a UPAW-LCAO dataset is defined by norm_deficit = 0; a nonzero value is a PAW-LCAO dataset",
+                ));
+            }
+        } else if self.family == Family::UpawLcao {
             return Err(invalid(
-                "a UPAW-LCAO dataset is defined by norm_deficit = 0; a nonzero value is a PAW-LCAO dataset",
+                "a UPAW-LCAO dataset is defined by norm_deficit = 0; free waves (norm_deficit = None) are not UPAW-LCAO",
             ));
         }
         match &self.cutoffs {

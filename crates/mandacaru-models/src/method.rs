@@ -12,6 +12,8 @@ pub enum Dispersion {
     Rvv10,
     /// The Tkatchenko-Scheffler pairwise correction, added to the energy and forces.
     Ts,
+    /// Many-Body Dispersion (`MBD@rsSCS`), added to the energy, free energy, forces, and stress.
+    Mbd,
 }
 
 impl Dispersion {
@@ -19,6 +21,7 @@ impl Dispersion {
         match self {
             Self::Rvv10 => "rvv10",
             Self::Ts => "ts",
+            Self::Mbd => "mbd",
         }
     }
 }
@@ -78,9 +81,20 @@ impl Method {
                     }
                     Some(Dispersion::Ts)
                 }
+                "mbd" => {
+                    if lowered("lda").ends_with("+rvv10") {
+                        check(
+                            Feature::MbdWithRvv10,
+                            System::Any,
+                            Property::Options,
+                            &lowered("lda"),
+                        )?;
+                    }
+                    Some(Dispersion::Mbd)
+                }
                 _ => {
                     return Err(Error::Invalid(format!(
-                        "unknown vdw choice {}; supported vdw options are 'rvv10' and 'ts'",
+                        "unknown vdw choice {}; supported vdw options are 'rvv10', 'ts' and 'mbd'",
                         repr(Some(raw))
                     )))
                 }
@@ -138,18 +152,12 @@ impl Total {
 
 impl Dispersion {
     /// Whether this dispersion adds its own term to `total` of a `system`: rVV10 is inside the
-    /// functional (never a separate term), the pairwise TS term adds to the energy, the free
-    /// energy, the forces and a crystal's stress, and a total it has no derivative for raises its
-    /// census refusal.
-    pub fn adds_to(self, total: Total, system: System) -> Result<bool> {
+    /// functional (never a separate term), and the pairwise TS term adds to the energy, the free
+    /// energy, the forces, and a crystal's stress.
+    pub fn adds_to(self, _total: Total, _system: System) -> Result<bool> {
         match self {
             Self::Rvv10 => Ok(false),
-            Self::Ts => {
-                if total == Total::Stress {
-                    check(Feature::Ts, system, Property::Stress, "")?;
-                }
-                Ok(true)
-            }
+            Self::Ts | Self::Mbd => Ok(true),
         }
     }
 }
@@ -206,7 +214,16 @@ mod tests {
         );
         assert_eq!(
             message(named(None, "d4")),
-            "unknown vdw choice 'd4'; supported vdw options are 'rvv10' and 'ts'"
+            "unknown vdw choice 'd4'; supported vdw options are 'rvv10', 'ts' and 'mbd'"
+        );
+        let mbd = named(Some("pbe"), " MBD ").unwrap();
+        assert_eq!(
+            (mbd.xc(), mbd.dispersion),
+            (Some("pbe"), Some(Dispersion::Mbd))
+        );
+        assert_eq!(
+            message(named(Some("r2scan+rvv10"), "mbd")),
+            "cannot combine vdw='mbd' with an rvv10 functional"
         );
         assert_eq!(
             message(Method::parse(Some("PBE"), VdwRequest::Unset)),
@@ -235,6 +252,21 @@ mod tests {
         );
         assert!(matches!(
             ts.adds_to(Total::Stress, System::Crystal),
+            Ok(true)
+        ));
+        let mbd_disp = Dispersion::Mbd;
+        assert_eq!(
+            addends(
+                &[1.0, 2.0],
+                Some((mbd_disp, -0.25)),
+                Total::Energy,
+                System::Molecule
+            )
+            .unwrap(),
+            [1.0, 2.0, -0.25]
+        );
+        assert!(matches!(
+            mbd_disp.adds_to(Total::Stress, System::Crystal),
             Ok(true)
         ));
     }

@@ -47,17 +47,18 @@ def functional_section() -> str:
     lines = [
         "The functionals `xc=` accepts, read from the engine's registry. \"Noncollinear\" is the",
         "spinor point function, \"relativistic exchange\" the correction of a spin-orbit dataset,",
-        "\"TS s_R\" the Tkatchenko-Scheffler damping range of `vdw=\"ts\"` (\"no\": refused).",
+        "\"TS s_R\" the Tkatchenko-Scheffler damping range of `vdw=\"ts\"` (\"no\": refused), "
+        "and \"MBD beta\" the range-separation parameter of `vdw=\"mbd\"` (\"no\": requires `mbd_beta`).",
         "",
         "| `xc` | Point function | Gradient | Meta-GGA | Noncollinear | Relativistic exchange "
-        "| Screened exchange | rVV10 b | TS s_R |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Screened exchange | rVV10 b | TS s_R | MBD beta |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for f in _native.functional_table():
         cells = [f"`{f['name']}`", f["semilocal"]] + [
             _cell(f[key]) for key in (
                 "gradient", "meta", "noncollinear", "relativistic_exchange",
-                "screened_exchange", "nonlocal_b", "ts_range")
+                "screened_exchange", "nonlocal_b", "ts_range", "mbd_beta")
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

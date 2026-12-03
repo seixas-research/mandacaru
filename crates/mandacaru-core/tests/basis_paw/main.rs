@@ -49,6 +49,7 @@ mod paw_search_modes;
 mod paw_search_ranking;
 mod paw_search_table;
 mod paw_shell;
+mod paw_sp_roots_and_cache;
 mod paw_species_tables;
 mod paw_spin_orbit_controls;
 mod paw_spin_orbit_identities;

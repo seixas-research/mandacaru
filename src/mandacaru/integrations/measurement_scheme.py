@@ -17,9 +17,10 @@ def validate(scheme, *, execute_circuits, hamiltonian, load_hamiltonian, mapping
     """Check ``measurement_scheme=`` against the options it cannot be combined with.
 
     An unknown name is a ``ValueError`` naming the choices. ``"qwc"`` needs nothing. The scheme
-    applies to ``vqe`` and ``adapt-vqe`` (the constructor's per-method option check refuses any
-    other); ``adapt-vqe`` factorizes its energies, and its pool gradients stay on the commuting
-    groups, which is where they are measured.
+    applies to ``vqe``, ``adapt-vqe``, and ``ansatz="hva"`` (with ``evolution="trotter"``),
+    across ``jordan_wigner``, ``parity``, ``parity_reduced``, ``bravyi_kitaev``, and
+    ``taper=True``; ``adapt-vqe`` factorizes its energies, and its pool gradients stay on the
+    commuting groups, which is where they are measured.
     ``"double-factorized"`` refuses, with a ``ValueError`` that names the cause, whatever it
     cannot measure instead of selecting another calculation:
 
@@ -27,15 +28,12 @@ def validate(scheme, *, execute_circuits, hamiltonian, load_hamiltonian, mapping
       energy off the state);
     * a Hamiltonian that does not come from molecular integrals (``hamiltonian=`` or
       ``load_hamiltonian=``): there is no two-body tensor to factorize;
-    * a mapping other than Jordan-Wigner: the scheme reads occupations off the computational
-      basis, and only Jordan-Wigner has that picture;
-    * ``taper=True`` and ``ansatz="hva"``: their registers and generators are not the untapered
-      Jordan-Wigner ones the Givens networks act on.
 
     A spinor model is measured by complex Givens networks, and a crystal's model (its Bloch or
     supercell Hamiltonian) like a molecule's; the one refusal that depends on the model, a
     spin-free model with complex integrals, is raised where the model is known (Rust).
     """
+    del mapping, taper, hva
     if scheme not in SCHEMES:
         raise ValueError(f"unknown measurement_scheme {scheme!r}; choose one of {SCHEMES}")
     if scheme == "qwc":
@@ -50,21 +48,6 @@ def validate(scheme, *, execute_circuits, hamiltonian, load_hamiltonian, mapping
         raise ValueError(
             "measurement_scheme='double-factorized' factorizes the molecular integrals; a "
             "supplied or loaded qubit Hamiltonian carries none (use the qwc scheme)"
-        )
-    if mapping not in (None, "jordan_wigner"):
-        raise ValueError(
-            f"measurement_scheme='double-factorized' reads occupations off the computational "
-            f"basis, the Jordan-Wigner picture; mapping={mapping!r} has none (use the qwc scheme)"
-        )
-    if taper:
-        raise ValueError(
-            "measurement_scheme='double-factorized' does not combine with taper=True: the "
-            "Givens networks act on the untapered register"
-        )
-    if hva:
-        raise ValueError(
-            "measurement_scheme='double-factorized' does not combine with ansatz='hva': its "
-            "groups are the qubit Hamiltonian's, not the factorization's"
         )
     return scheme
 

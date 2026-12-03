@@ -20,10 +20,6 @@ record in the :class:`~.paw.PAWDataset` view.
 ``"repair"`` (the default) rebuilds it, ``"refuse"`` raises, ``"keep"`` returns the first
 construction unexamined, ``"flag"`` returns the least defective one with its defects
 recorded (loading it warns).
-
-An option the engine cannot express raises: free waves (``norm_deficit=None``) have no place
-in the dataset record, which stores the deficit, and a reference atom solved elsewhere
-(``atom=``) cannot cross the boundary because the search shares one atom across its attempts.
 """
 
 from __future__ import annotations
@@ -84,18 +80,12 @@ def _options(family: str, xc, relativity, ghosts, atom, r_cut, rc_factor, r_cut_
              n_bessel, norm_deficit, points, r_max, nlcc, extra_l, frozen_subshells,
              semicore_subshells, reference_configuration) -> dict:
     """The options the caller named, validated, for ``_native.paw_generate``."""
-    if atom is not None:
-        raise NotImplementedError(
-            "a reference atom solved elsewhere cannot be handed to the generator: the "
-            "ghost search shares one atom across its attempts and solves it itself")
-    if norm_deficit is None:
-        raise NotImplementedError(
-            "norm_deficit=None (free smooth waves) is no longer available: the dataset "
-            "record stores the norm deficit, so a free construction has no place in it")
     if xc not in ("lda", "pbe"): raise ValueError(f"expected canonical XC name in ('lda', 'pbe'), got {xc!r}")  # noqa: E701
     options = {"family": family, "xc": xc,
                "relativity": _resolve_relativity(relativity),
                "ghosts": check_mode(ghosts)}
+    if atom is not None:
+        options["atom"] = atom
     named = {"rc_factor": rc_factor, "r_cut_local": r_cut_local,
              "local_factor": local_factor, "local_shift": local_shift,
              "q_cut": q_cut, "energy_offset": energy_offset, "n_bessel": n_bessel,
@@ -106,7 +96,9 @@ def _options(family: str, xc, relativity, ghosts, atom, r_cut, rc_factor, r_cut_
     if r_cut is not None:
         options["r_cut"] = ({int(l): float(r) for l, r in r_cut.items()}
                             if isinstance(r_cut, dict) else float(r_cut))
-    if norm_deficit != "default":
+    if norm_deficit is None:
+        options["norm_deficit"] = None
+    elif norm_deficit != "default":
         options["norm_deficit"] = float(norm_deficit)
     if second_reference is not None:
         options["second_reference"] = {int(l): float(e)
@@ -176,9 +168,9 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
         ``{l: energy}``: absolute second reference energies of single channels.
     n_bessel : int, optional
         Spherical Bessel functions per smooth partial wave.
-    norm_deficit : float, optional
+    norm_deficit : float or None, optional
         Fraction of the all-electron inner norm the smooth waves give up; ``"default"``
-        takes the table.  ``None`` (free waves) raises ``NotImplementedError``.
+        takes the table, and ``None`` builds free smooth waves without a norm constraint.
     points, r_max : optional
         Radial grid points of the all-electron atom and its extent (Bohr; default 30).
     xc : {"lda", "pbe"}
@@ -195,8 +187,8 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
         filled core subshells generated into the valence.
     reference_configuration : dict, optional
         ``{(n, l): occupancy}`` laid over the relaxed ground-state configuration.
-    atom : None
-        A pre-solved atom cannot cross the boundary; anything else raises.
+    atom : AtomicResult or dict, optional
+        Pre-solved all-electron reference atom to reuse instead of solving it again.
     ghosts : {"repair", "refuse", "keep", "flag"}
         See the module docstring.
 

@@ -52,7 +52,8 @@ impl MolecularIntegrals {
         }
         self.context.run(|| {
             let ctx = &self.context;
-            let (core, fock) = self.hartree_fock_operators(SpinRep::Spinor, std::slice::from_ref(d))?;
+            let (core, fock) =
+                self.hartree_fock_operators(SpinRep::Spinor, std::slice::from_ref(d))?;
             let f = &fock[0];
             let reproduced = scf::energy(std::slice::from_ref(d), &fock, &core, SpinRep::Spinor);
             if (reproduced - energy).abs() > 1e-7 {
@@ -60,12 +61,10 @@ impl MolecularIntegrals {
                     "the spinor state does not reproduce its energy on these integrals",
                 ));
             }
-            let stationarity = ((Matrix::identity(2 * m, 2 * m) - d) * f * d)
-                .iter()
-                .fold(0f64, |a, v| a.max(v.norm()));
+            let stationarity = (f * d - d * f).iter().fold(0f64, |a, v| a.max(v.norm()));
             if stationarity > 1e-6 {
                 return Err(invalid(format!(
-                    "the spinor state is not stationary: (1 - D) F D reaches {stationarity:.2e}"
+                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}"
                 )));
             }
             // The charge on the grid (the two diagonal spin blocks sum to it) and its Hartree
@@ -92,20 +91,33 @@ impl MolecularIntegrals {
             let l = &self.lowdin;
             let mut orbitals = Vec::new();
             let charge = noncollinear::component(d, m, 0).map(|v| v.re);
-            let (values, vectors) = mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
+            let (values, vectors) =
+                mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
             for (i, &weight) in values.iter().enumerate() {
                 if weight.abs() > 1e-13 {
                     let ao = l * vectors.column(i);
-                    orbitals.push(Occupied { spin: 0, weight, energy: 0., w_weight: 0., ao: ao.iter().copied().collect() });
+                    orbitals.push(Occupied {
+                        spin: 0,
+                        weight,
+                        energy: 0.,
+                        w_weight: 0.,
+                        ao: ao.iter().copied().collect(),
+                    });
                 }
             }
-            let dfd = d * f * d;
-            let w = noncollinear::component(&dfd, m, 0).map(|v| v.re);
+            let df = (d * f + f * d) * C64::new(0.5, 0.);
+            let w = noncollinear::component(&df, m, 0).map(|v| v.re);
             let (values, vectors) = mandacaru_math::linalg::real_eigen((&w + w.transpose()) * 0.5)?;
             for (i, &w_weight) in values.iter().enumerate() {
                 if w_weight.abs() > 1e-15 {
                     let ao = l * vectors.column(i);
-                    orbitals.push(Occupied { spin: 0, weight: 0., energy: 0., w_weight, ao: ao.iter().copied().collect() });
+                    orbitals.push(Occupied {
+                        spin: 0,
+                        weight: 0.,
+                        energy: 0.,
+                        w_weight,
+                        ao: ao.iter().copied().collect(),
+                    });
                 }
             }
             // The Hartree-Fock model (frozen-core exchange, one-center tensor) of the charge
@@ -124,20 +136,16 @@ impl MolecularIntegrals {
             };
             // The spinor's own pieces join the term loop of the force (`paw_forces::terms`).
             let mut extra = Vec::new();
-            // The exchange pairs need the occupied spinors themselves: D must be a projector.
+            // Each natural spinor enters scaled by sqrt(f_k) so pair exchange carries f_i f_j.
             let (occupations, vectors) = mandacaru_math::linalg::eigen(d.clone())?;
             let li = l.map(|v| C64::new(v, 0.));
             let mut spinors = Vec::new();
             for (k, &occupation) in occupations.iter().enumerate() {
-                if (occupation * (1. - occupation)).abs() > 1e-8 {
-                    return Err(invalid(format!(
-                        "a spinor Hartree-Fock force needs unit occupations; the density has one of {occupation:.3e}"
-                    )));
-                }
-                if occupation > 0.5 {
+                if occupation > 1e-12 {
+                    let scale = C64::new(occupation.sqrt(), 0.);
                     let column = vectors.column(k);
-                    let up = &li * column.rows(0, m);
-                    let down = &li * column.rows(m, m);
+                    let up = (&li * column.rows(0, m)) * scale;
+                    let down = (&li * column.rows(m, m)) * scale;
                     spinors.push([up.iter().copied().collect(), down.iter().copied().collect()]);
                 }
             }

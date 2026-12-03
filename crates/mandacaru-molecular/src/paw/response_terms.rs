@@ -106,10 +106,11 @@ pub struct XcSphere {
     pub linearized: DMatrix<f64>,
     /// Whether the species' exchange takes the relativistic factor.
     pub relativistic: bool,
+    is_meta: bool,
     /// The point kernel at the unpolarized reference, per knot: first and second partials in
-    /// `(up, down, uu, ud, dd)`, all-electron and smooth.
-    first: [Vec<[f64; 5]>; 2],
-    second: [Vec<[[f64; 5]; 5]>; 2],
+    /// `(up, down, uu, ud, dd, tau_up, tau_down)`, all-electron and smooth.
+    first: [Vec<[f64; 7]>; 2],
+    second: [Vec<[[f64; 7]; 7]>; 2],
     /// `(L, M, G)`, `G_ab = int Y_a Y_b Y_LM dOmega` over the layout.
     gaunts: Vec<(usize, i32, DMatrix<f64>)>,
 }
@@ -132,12 +133,14 @@ impl Setup {
     /// inside its sphere, the partial waves and the real Gaunt blocks of their products.
     pub fn xc_spheres(&self, functional: &str) -> Result<XcSpheres> {
         use mandacaru_math::radial::gradient;
-        if !["lda", "pbe"].contains(&functional) {
+        use mandacaru_models::Semilocal;
+        let kind = mandacaru_models::functional(functional)?.semilocal;
+        if kind == Semilocal::Hse06 {
             return Err(mandacaru_math::Error::Unsupported(format!(
-                "the one-center exchange-correlation kernel is built for lda and pbe, not {functional}"
+                "the one-center exchange-correlation kernel is built for lda, pbe, and r2scan, not {functional}"
             )));
         }
-        let kind = mandacaru_models::xc::lda_or_pbe(functional)?;
+        let is_meta = kind == Semilocal::R2scan;
         let rule = super::angular_rule(24, 48)?;
         let mut spheres = Vec::with_capacity(self.species.len());
         for (species, terms) in self.species.iter().zip(&self.species_terms) {
@@ -183,8 +186,8 @@ impl Setup {
                     0.
                 }
             });
-            let mut first = [vec![[0.; 5]; n], vec![[0.; 5]; n]];
-            let mut second = [vec![[[0.; 5]; 5]; n], vec![[[0.; 5]; 5]; n]];
+            let mut first = [vec![[0.; 7]; n], vec![[0.; 7]; n]];
+            let mut second = [vec![[[0.; 7]; 7]; n], vec![[[0.; 7]; 7]; n]];
             for side in 0..2 {
                 for k in 0..n {
                     let rho = density[side][k];
@@ -192,13 +195,33 @@ impl Setup {
                         continue;
                     }
                     let contraction = 0.25 * slope[side][k] * slope[side][k];
-                    let (_, g, h) = mandacaru_models::xc::point_hessian(
-                        kind,
-                        [0.5 * rho, 0.5 * rho, contraction, contraction, contraction],
-                        species.relativistic_exchange,
-                    )?;
-                    first[side][k] = g;
-                    second[side][k] = h;
+                    if is_meta {
+                        let tau_s = 0.5 * slope[side][k] * slope[side][k] / (8. * rho);
+                        let (_, g, h) = mandacaru_models::xc::point_hessian_meta_relativistic(
+                            [
+                                0.5 * rho,
+                                0.5 * rho,
+                                contraction,
+                                contraction,
+                                contraction,
+                                tau_s,
+                                tau_s,
+                            ],
+                            species.relativistic_exchange,
+                        )?;
+                        first[side][k] = g;
+                        second[side][k] = h;
+                    } else {
+                        let (_, g, h) = mandacaru_models::xc::point_hessian(
+                            kind,
+                            [0.5 * rho, 0.5 * rho, contraction, contraction, contraction],
+                            species.relativistic_exchange,
+                        )?;
+                        first[side][k][..5].copy_from_slice(&g);
+                        for i in 0..5 {
+                            second[side][k][i][..5].copy_from_slice(&h[i]);
+                        }
+                    }
                 }
             }
             let lmax = 2 * harmonics.iter().map(|h| h.0).max().unwrap_or(0);
@@ -229,6 +252,7 @@ impl Setup {
                 wave_slopes,
                 linearized,
                 relativistic: species.relativistic_exchange,
+                is_meta,
                 first,
                 second,
                 gaunts,
@@ -282,25 +306,44 @@ impl XcSpheres {
             let (waves, slopes) = (&sphere.waves[side], &sphere.wave_slopes[side]);
             for (big_l, _, g) in &sphere.gaunts {
                 let lambda = (big_l * (big_l + 1)) as f64;
-                let coefficient = |d: &DMatrix<f64>| -> (Vec<f64>, Vec<f64>) {
+                let coefficient = |d: &DMatrix<f64>| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
                     let mut value = vec![0.; n];
                     let mut slope = vec![0.; n];
+                    let mut tau = if sphere.is_meta {
+                        vec![0.; n]
+                    } else {
+                        Vec::new()
+                    };
                     for a in 0..p {
+                        let la = sphere.harmonics[a].0;
+                        let la_ang = (la * (la + 1)) as f64;
                         for b in 0..p {
                             let c = d[(a, b)] * g[(a, b)];
                             if c == 0. {
                                 continue;
                             }
+                            let lb = sphere.harmonics[b].0;
+                            let ang_half = 0.5 * (la_ang + (lb * (lb + 1)) as f64 - lambda);
                             for k in 0..n {
                                 value[k] += c * waves[a][k] * waves[b][k];
                                 slope[k] +=
                                     c * (slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k]);
+                                if sphere.is_meta {
+                                    let r_k = sphere.r[k];
+                                    let angular = if r_k > 0. {
+                                        ang_half * waves[a][k] * waves[b][k] / (r_k * r_k)
+                                    } else {
+                                        0.
+                                    };
+                                    tau[k] += 0.5 * c * (slopes[a][k] * slopes[b][k] + angular);
+                                }
                             }
                         }
                     }
-                    (value, slope)
+                    (value, slope, tau)
                 };
-                let ((a, da), (b, db)) = (coefficient(up), coefficient(down));
+                let ((a, da, ta), (b, db, tb)) = (coefficient(up), coefficient(down));
+                let n_vars = if sphere.is_meta { 7 } else { 5 };
                 for k in 0..n {
                     let (f, h) = (&sphere.first[side][k], &sphere.second[side][k]);
                     let half = 0.5 * sphere.slope[side][k];
@@ -310,9 +353,11 @@ impl XcSpheres {
                         2. * half * da[k],
                         half * (da[k] + db[k]),
                         2. * half * db[k],
+                        if sphere.is_meta { ta[k] } else { 0. },
+                        if sphere.is_meta { tb[k] } else { 0. },
                     ];
-                    let quadratic: f64 = (0..5)
-                        .map(|i| (0..5).map(|j| q[i] * h[i][j] * q[j]).sum::<f64>())
+                    let quadratic: f64 = (0..n_vars)
+                        .map(|i| (0..n_vars).map(|j| q[i] * h[i][j] * q[j]).sum::<f64>())
                         .sum();
                     let angular = lambda / (sphere.r[k] * sphere.r[k]).max(f64::MIN_POSITIVE);
                     let gradient = 2.

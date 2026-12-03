@@ -51,6 +51,24 @@ pub struct Gradient {
     /// Why the polish left the state as it was (`None`: it ran, or no ansatz was given).
     pub polish_skipped: Option<lagrangian::Skip>,
 }
+
+/// Analytic crystal stress of a variational state on a PAW-LCAO supercell.
+pub struct Stress {
+    /// Voigt 6-vector `[xx, yy, zz, yz, xz, xy]` in Hartree / Bohr^3.
+    pub sigma: [f64; 6],
+    /// Unsymmetrized `dE_cell / d eps_ab` in Hartree.
+    pub gradient: [[f64; 3]; 3],
+    /// Primitive cell volume in Bohr^3.
+    pub volume: f64,
+    pub stationarity: Stationarity,
+    pub energy: f64,
+    pub scheme: &'static str,
+    pub reference_stationarity: f64,
+    pub cphf_residual: f64,
+    pub forms: usize,
+    pub polish: Option<lagrangian::Polish>,
+    pub polish_skipped: Option<lagrangian::Skip>,
+}
 #[derive(Default)]
 pub struct Options<'a> {
     /// The optimized ansatz of the state; `None` takes the state as exactly stationary.
@@ -66,23 +84,16 @@ pub fn orbitals(reference: &MeanField, model: &Model) -> Result<Matrix> {
     } else {
         source.clone()
     };
-    if model.spinor {
-        return Err(mandacaru_math::Error::Unsupported(
-            "an ansatz handover to another geometry (transfer=True) is not available on a spinor \
-             model: the handover follows the signs of real orbitals, and a complex spinor changes \
-             by a phase that the operator renaming does not carry (the spinor force itself has no \
-             such need)"
-                .into(),
-        ));
-    }
     if model.orbital_indices.iter().any(|i| *i >= rotated.ncols()) {
         return Err(invalid(
-            "spatial geometry response requires collinear molecular orbitals",
+            "geometry response orbital indices exceed the reference orbitals",
         ));
     }
-    Ok(Matrix::from_fn(rotated.nrows(), model.m, |r, c| {
-        rotated[(r, model.orbital_indices[c])]
-    }))
+    Ok(Matrix::from_fn(
+        rotated.nrows(),
+        model.orbital_indices.len(),
+        |r, c| rotated[(r, model.orbital_indices[c])],
+    ))
 }
 /// Match the same occupied/singly-occupied/virtual orbital domains and phases.
 /// This removes eigenvector gauge changes, while retaining continuous SCF and
@@ -127,6 +138,49 @@ pub fn match_orbitals(
         let value = overlap[(i, j)];
         if domain(i) != domain(j) || value.norm() < threshold || value.norm() == 0. {
             return Err(invalid("a geometry displacement cannot follow an orbital through its occupation domain; reduce the step or resolve the crossing"));
+        }
+        phases.push(value.conj() / value.norm());
+    }
+    Ok((assignment, phases))
+}
+
+/// Match occupied and virtual spinor orbitals (`0..particles[0]` and `m..m+particles[1]` occupied,
+/// `m = n / 2`) between two spinor frames, returning the permutation and unit complex phases.
+pub fn match_spinor_orbitals(
+    context: &mandacaru_math::Context,
+    old: &Matrix,
+    new: &Matrix,
+    particles: [usize; 2],
+    threshold: f64,
+) -> Result<(Vec<usize>, Vec<C64>)> {
+    if old.shape() != new.shape() || !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
+        return Err(invalid(
+            "spinor orbital matching needs equally sized orbital frames and an overlap threshold in [0,1]",
+        ));
+    }
+    let n = old.ncols();
+    let m = n / 2;
+    if n % 2 != 0 || particles[0] > m || particles[1] > m {
+        return Err(invalid("spinor orbital occupations exceed their frame"));
+    }
+    let _memory = context.reserve(product(&[n, n, 32])?)?;
+    let overlap = old.adjoint() * new;
+    let is_occupied = |i: usize| i < particles[0] || (i >= m && i < m + particles[1]);
+    let cost = DMatrix::from_fn(n, n, |i, j| {
+        if is_occupied(i) == is_occupied(j) {
+            -overlap[(i, j)].norm_sqr()
+        } else {
+            1e6
+        }
+    });
+    let assignment = assignment::minimum(context, &cost)?;
+    let mut phases = Vec::with_capacity(n);
+    for (i, &j) in assignment.iter().enumerate() {
+        let value = overlap[(i, j)];
+        if is_occupied(i) != is_occupied(j) || value.norm() < threshold || value.norm() == 0. {
+            return Err(invalid(
+                "a geometry displacement cannot follow a spinor orbital through its occupation domain; reduce the step or resolve the crossing",
+            ));
         }
         phases.push(value.conj() / value.norm());
     }
@@ -209,7 +263,11 @@ fn validate_response_setup(
     }
     let basis = problem.register("variational geometry response")?;
     let norm = state.iter().map(|v| v.norm_sqr()).sum::<f64>();
-    if (norm - 1.).abs() > 1e-9 {
+    let norm_tol = match problem.precision {
+        mandacaru_math::storage::Precision::Float64 => 1e-9,
+        mandacaru_math::storage::Precision::Float32 => 1e-5,
+    };
+    if (norm - 1.).abs() > norm_tol {
         return Err(invalid("variational forces require a normalized state"));
     }
     let action = problem
@@ -431,6 +489,16 @@ fn explicit_gradient(
         _ => integrals.fixed_density_gradient_prepared(&grid, &relaxed.densities)?,
     };
     prepared.grid = Some(grid);
+    if let Some(boys) = &relaxed.boys_gradient {
+        for (total, value) in analytic.total.as_mut_slice().iter_mut().zip(boys) {
+            *total += value;
+        }
+    }
+    if let Some(ks) = &relaxed.kohn_sham_gradient {
+        for (total, value) in analytic.total.as_mut_slice().iter_mut().zip(ks) {
+            *total += value;
+        }
+    }
     if let Some(density) = relaxed.spin_orbit.as_ref().filter(|_| !supercell) {
         let setup = integrals
             .paw_setup
@@ -460,6 +528,44 @@ fn explicit_gradient(
         }
     }
     Ok(analytic)
+}
+
+fn explicit_stress(
+    integrals: &MolecularIntegrals,
+    relaxed: &mut variational_gradient::VariationalDensities,
+    prepared: &mut PreparedForce,
+) -> Result<mandacaru_molecular::periodic::paw::SupercellStress> {
+    if integrals.kind() != mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+        ));
+    }
+    if relaxed.factorized.take().is_some() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic crystal stress of a truncated double-factorized model is not implemented"
+                .into(),
+        ));
+    }
+    if relaxed.kohn_sham_gradient.is_some() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic crystal stress of a variational state on a Kohn-Sham reference is not implemented"
+                .into(),
+        ));
+    }
+    let grid = match prepared.grid.take() {
+        Some(held) => held,
+        None => integrals.prepare_fixed_density()?,
+    };
+    let stress = match &relaxed.spin_orbit {
+        Some(density) => mandacaru_molecular::periodic::paw::spinor_fixed_density_stress(
+            integrals,
+            &relaxed.densities,
+            density,
+        )?,
+        None => integrals.fixed_density_stress_prepared(&grid, &relaxed.densities)?,
+    };
+    prepared.grid = Some(grid);
+    Ok(stress)
 }
 
 /// The explicit derivative (three per atom, Hartree per Bohr) of relaxed densities of one density
@@ -539,23 +645,19 @@ struct AnalyticDensity<'a> {
     stationarity: Stationarity,
 }
 
-fn finish_analytic_gradient(
+fn relax_analytic_densities(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    density: AnalyticDensity<'_>,
-) -> Result<Gradient> {
+    density: &AnalyticDensity<'_>,
+) -> Result<variational_gradient::VariationalDensities> {
     let AnalyticDensity {
-        supercell,
-        internal,
-        energy,
         expected,
         m,
         t1,
         t2,
-        stationarity,
-    } = density;
-    let ctx = &integrals.context;
+        ..
+    } = *density;
     let h1: Vec<C64> = (0..m * m)
         .map(|k| 0.5 * (t1[k] + t1[(k % m) * m + k / m].conj()))
         .collect();
@@ -568,7 +670,7 @@ fn finish_analytic_gradient(
             })
             .collect()
     };
-    let mut relaxed = if model.spinor {
+    let relaxed = if model.spinor {
         match &model.bloch_orbitals {
             // A k-space spinor model: its densities over the Bloch spinors, rotated back to the
             // reference's spinors (the full space, a unitary turn), on the reference's own model.
@@ -578,10 +680,56 @@ fn finish_analytic_gradient(
                 model.require_reference_spinors(
                     "the analytic variational force of a spinor crystal",
                 )?;
-                let (one, two) = spinor_rdms_in_reference(reference, bloch, &h1, &hermitian_two())?;
+                let h2 = hermitian_two();
+                let (one, two) = spinor_rdms_in_reference(reference, bloch, &h1, &h2)?;
+                let bloch_truncation = match model
+                    .spinor_factorized
+                    .as_deref()
+                    .filter(|f| f.truncation > 0.)
+                {
+                    Some(df) if h2.iter().any(|v| *v != C64::default()) => {
+                        let masked_h2: Vec<C64> = match df.blocks() {
+                            Some(blocks) => (0..m.pow(4))
+                                .map(|k| {
+                                    let (p, q, r, s) =
+                                        (k / (m * m * m), (k / (m * m)) % m, (k / m) % m, k % m);
+                                    if blocks.allows(p, q, r, s) {
+                                        h2[k]
+                                    } else {
+                                        C64::default()
+                                    }
+                                })
+                                .collect(),
+                            None => h2,
+                        };
+                        let eri = integrals.eri()?;
+                        let columns = integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref());
+                        let resp =
+                            mandacaru_molecular::cholesky_force::spinor_truncation_response_with(
+                                &integrals.context,
+                                &eri,
+                                columns,
+                                df,
+                                bloch,
+                                &model.orbital_indices,
+                                &masked_h2,
+                            )?;
+                        let u_full = reference.model_orbitals.adjoint() * bloch;
+                        let u_act = Matrix::from_fn(u_full.nrows(), m, |r, c| {
+                            u_full[(r, model.orbital_indices[c])]
+                        });
+                        Some((resp, u_full, u_act))
+                    }
+                    _ => None,
+                };
                 let canonical = reference.model(integrals)?;
-                variational_gradient::relaxed_spinor_densities(
-                    integrals, reference, &canonical, &one, &two,
+                variational_gradient::relaxed_spinor_densities_with_bloch_truncation(
+                    integrals,
+                    reference,
+                    &canonical,
+                    &one,
+                    &two,
+                    bloch_truncation,
                 )?
             }
             None => variational_gradient::relaxed_spinor_densities(
@@ -595,12 +743,52 @@ fn finish_analytic_gradient(
     } else if let Some(c_bloch) = &model.bloch_orbitals {
         let (one, two, canonical) =
             lift_bloch_rdms(integrals, reference, model, c_bloch, m, &h1, t2)?;
-        variational_gradient::relaxed_densities(
+        let bloch_truncation = match model
+            .factorized
+            .as_deref()
+            .filter(|f| f.truncation != 0. || f.cut)
+        {
+            Some(df) if t2.iter().any(|v| *v != C64::default()) => {
+                let m_full = integrals.m();
+                let c_act = nalgebra::DMatrix::from_fn(m_full, m, |r, c| {
+                    c_bloch[(r, model.orbital_indices[c])].re
+                });
+                let mut active_two = real(&hermitian_two(), "two-body Bloch densities")?;
+                if let Some(blocks) = df.blocks() {
+                    for p in 0..m {
+                        for q in 0..m {
+                            for r in 0..m {
+                                for s in 0..m {
+                                    if !blocks.allows(p, q, r, s) {
+                                        active_two[((p * m + q) * m + r) * m + s] = 0.;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let eri = integrals.eri()?;
+                let columns = integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref());
+                let resp = mandacaru_molecular::cholesky_force::truncation_response_with(
+                    &integrals.context,
+                    &eri,
+                    columns,
+                    df,
+                    &c_act,
+                    &active_two,
+                )?;
+                let u_act = reference.model_orbitals.map(|v| v.re).tr_mul(&c_act);
+                Some((resp, u_act))
+            }
+            _ => None,
+        };
+        variational_gradient::relaxed_densities_with_bloch_truncation(
             integrals,
             reference,
             &canonical,
             &one,
             two.as_slice(),
+            bloch_truncation,
         )?
     } else {
         let one = real(&h1, "one-body density matrices")?;
@@ -608,10 +796,30 @@ fn finish_analytic_gradient(
         variational_gradient::relaxed_densities(integrals, reference, model, &one, &two)?
     };
     if (relaxed.energy - expected).abs() > 1e-7 {
-        return Err(invalid(
-            "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian energy",
-        ));
+        return Err(invalid(format!(
+            "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian \
+             energy (relaxed {:.10e} vs expected {:.10e})",
+            relaxed.energy, expected
+        )));
     }
+    Ok(relaxed)
+}
+
+fn finish_analytic_gradient(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    density: AnalyticDensity<'_>,
+) -> Result<Gradient> {
+    let ctx = &integrals.context;
+    let mut relaxed = relax_analytic_densities(integrals, reference, model, &density)?;
+    let AnalyticDensity {
+        supercell,
+        internal,
+        energy,
+        stationarity,
+        ..
+    } = density;
     let analytic = explicit_gradient(integrals, &mut relaxed, &mut PreparedForce::default())?;
     let size = 3 * integrals.geometry.numbers().len();
     let _workspace = ctx.reserve(product(&[size, size + 8, 16])?)?;
@@ -651,6 +859,139 @@ fn finish_analytic_gradient(
     })
 }
 
+fn finish_analytic_stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    density: AnalyticDensity<'_>,
+) -> Result<Stress> {
+    let mut relaxed = relax_analytic_densities(integrals, reference, model, &density)?;
+    let stress = explicit_stress(integrals, &mut relaxed, &mut PreparedForce::default())?;
+    Ok(Stress {
+        sigma: stress.voigt(),
+        gradient: stress.gradient,
+        volume: stress.volume,
+        stationarity: density.stationarity,
+        energy: density.energy,
+        scheme: "analytic",
+        reference_stationarity: relaxed.stationarity,
+        cphf_residual: relaxed.cphf_residual,
+        forms: relaxed.densities.two.len(),
+        polish: None,
+        polish_skipped: None,
+    })
+}
+
+struct PreparedVariational {
+    supercell: bool,
+    energy: f64,
+    expected: f64,
+    m: usize,
+    t1: Vec<C64>,
+    t2: Vec<C64>,
+    stationarity: Stationarity,
+    polish: Option<lagrangian::Polish>,
+    polish_skipped: Option<lagrangian::Skip>,
+}
+
+fn prepare_variational(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    problem: &QuantumProblem,
+    state: &[C64],
+    options: &Options<'_>,
+) -> Result<PreparedVariational> {
+    let ctx = &integrals.context;
+    let (supercell, energy) = validate_response_setup(
+        integrals,
+        reference,
+        model,
+        problem,
+        state,
+        options.internal,
+    )?;
+    let polished = match options.ansatz {
+        Some(ansatz) => Some(problem.polish_verdict(&ansatz, state, &options.lagrangian)?),
+        None => None,
+    };
+    let (polished, skipped) = match polished {
+        Some(Verdict::Polished(polished)) => (Some(polished), None),
+        Some(Verdict::Skipped(skip)) => (None, Some(skip)),
+        None => (None, None),
+    };
+    let (state, energy, ansatz) = match (&polished, options.ansatz) {
+        (Some(p), Some(ansatz)) => (
+            p.state.widen(ctx)?,
+            p.energy,
+            Some(Ansatz {
+                parameters: &p.parameters,
+                ..ansatz
+            }),
+        ),
+        (_, ansatz) => {
+            let mut buf = ctx.allocate::<C64>(state.len())?;
+            buf.as_mut_slice().copy_from_slice(state);
+            (buf, energy, ansatz)
+        }
+    };
+    let state = state.as_slice();
+    let residual = ansatz
+        .map(|ansatz| problem.lagrangian(&ansatz, state, &options.lagrangian))
+        .transpose()?;
+    let (chi, expected) = match &residual {
+        Some(Residual::Corrected { z, .. }) => {
+            let (plus, minus) = (z.plus.widen(ctx)?, z.minus.widen(ctx)?);
+            let mut chi = ctx.allocate::<C64>(state.len())?;
+            for (((c, s), p), m) in chi
+                .as_mut_slice()
+                .iter_mut()
+                .zip(state)
+                .zip(plus.as_slice())
+                .zip(minus.as_slice())
+            {
+                *c = s - (p - m) / z.scale;
+            }
+            (Some(chi), energy - z.z_dot_g)
+        }
+        _ => (None, energy),
+    };
+    let ket = chi.as_ref().map_or(state, |c| c.as_slice());
+    let (rdm_modes, rdm_one, rdm_two) = transition_rdms(
+        ctx,
+        problem,
+        model,
+        state,
+        ket,
+        "variational geometry response",
+    )?;
+    let t1 = rdm_one.as_slice().to_vec();
+    let t2 = rdm_two.as_slice().to_vec();
+    drop(chi);
+    let stationarity = match &residual {
+        None => Stationarity::Assumed,
+        Some(Residual::Stationary { gradient_norm }) => Stationarity::Stationary {
+            gradient_norm: *gradient_norm,
+        },
+        Some(Residual::Corrected { gradient_norm, z }) => Stationarity::Lagrangian {
+            gradient_norm: *gradient_norm,
+            z_norm: z.z_norm,
+            solve: z.solve.clone(),
+        },
+    };
+    Ok(PreparedVariational {
+        supercell,
+        energy,
+        expected,
+        m: rdm_modes,
+        t1,
+        t2,
+        stationarity,
+        polish: polished.map(|p| p.report),
+        polish_skipped: skipped,
+    })
+}
+
 /// The analytic gradient (Hartree per Bohr) of the state `state` of `problem`, built on
 /// `model` of `reference`. PAW-LCAO only: the all-electron basis raises by name.
 pub fn gradient(
@@ -662,122 +1003,223 @@ pub fn gradient(
     options: &Options<'_>,
 ) -> Result<Gradient> {
     integrals.context.run(|| {
-        let ctx = &integrals.context;
-        let (supercell, energy) = validate_response_setup(
-            integrals,
-            reference,
-            model,
-            problem,
-            state,
-            options.internal,
-        )?;
-        // A loose stop is continued to a force-grade gradient first, and the force belongs to the
-        // polished state and its energy (`lagrangian::Polishing`).
-        let polished = match options.ansatz {
-            Some(ansatz) => Some(problem.polish_verdict(&ansatz, state, &options.lagrangian)?),
-            None => None,
-        };
-        let (polished, skipped) = match polished {
-            Some(Verdict::Polished(polished)) => (Some(polished), None),
-            Some(Verdict::Skipped(skip)) => (None, Some(skip)),
-            None => (None, None),
-        };
-        let (state, energy, ansatz) = match (&polished, options.ansatz) {
-            (Some(p), Some(ansatz)) => (
-                p.state.complex128()?,
-                p.energy,
-                Some(Ansatz {
-                    parameters: &p.parameters,
-                    ..ansatz
-                }),
-            ),
-            (_, ansatz) => (state, energy, ansatz),
-        };
-        let residual = ansatz
-            .map(|ansatz| problem.lagrangian(&ansatz, state, &options.lagrangian))
-            .transpose()?;
-        // E - z . g in one pass: with psi' the exact tangent along z (psi± = psi ± s psi'), the
-        // densities of E - z . g are the symmetrized transition densities <psi| . |psi - 2 psi'>.
-        let (chi, expected) = match &residual {
-            Some(Residual::Corrected { z, .. }) => {
-                let (plus, minus) = (z.plus.complex128()?, z.minus.complex128()?);
-                let mut chi = ctx.allocate::<C64>(state.len())?;
-                for (((c, s), p), m) in chi
-                    .as_mut_slice()
-                    .iter_mut()
-                    .zip(state)
-                    .zip(plus)
-                    .zip(minus)
-                {
-                    *c = s - (p - m) / z.scale;
-                }
-                (Some(chi), energy - z.z_dot_g)
-            }
-            _ => (None, energy),
-        };
-        let ket = chi.as_ref().map_or(state, |c| c.as_slice());
-        // A spinor model's modes are not spin-blocked: the densities are over its `2m` spinors.
-        // A tapered problem is collinear (a spinor model's pool refuses the taper), so only the
-        // spin-summed densities lift a tapered state.
-        let (rdm_modes, rdm_one, rdm_two) = if model.spinor {
-            let rdm = properties::spin_orbital_transition_rdms(
-                ctx,
-                &problem.encoding,
-                problem.register("variational geometry response")?,
-                state,
-                ket,
-            )?;
-            let two = rdm
-                .two
-                .ok_or_else(|| invalid("the spinor transition densities have no two-body part"))?;
-            (problem.encoding.modes, rdm.one, two)
-        } else {
-            let rdm = problem.transition_rdms(state, ket)?;
-            (rdm.m, rdm.one, rdm.two)
-        };
-        drop(chi);
-        let stationarity = match &residual {
-            None => Stationarity::Assumed,
-            Some(Residual::Stationary { gradient_norm }) => Stationarity::Stationary {
-                gradient_norm: *gradient_norm,
-            },
-            Some(Residual::Corrected { gradient_norm, z }) => Stationarity::Lagrangian {
-                gradient_norm: *gradient_norm,
-                z_norm: z.z_norm,
-                solve: z.solve.clone(),
-            },
-        };
+        let prep = prepare_variational(integrals, reference, model, problem, state, options)?;
         let mut out = finish_analytic_gradient(
             integrals,
             reference,
             model,
             AnalyticDensity {
-                supercell,
+                supercell: prep.supercell,
                 internal: options.internal,
-                energy,
-                expected,
-                m: rdm_modes,
-                t1: rdm_one.as_slice(),
-                t2: rdm_two.as_slice(),
-                stationarity,
+                energy: prep.energy,
+                expected: prep.expected,
+                m: prep.m,
+                t1: &prep.t1,
+                t2: &prep.t2,
+                stationarity: prep.stationarity,
             },
         )?;
-        out.polish = polished.map(|p| p.report);
-        out.polish_skipped = skipped;
+        out.polish = prep.polish;
+        out.polish_skipped = prep.polish_skipped;
         Ok(out)
     })
 }
 
-/// The refusal of the routes that read spin-summed spatial densities, for a spinor model.
-fn require_collinear_model(model: &Model, route: &str) -> Result<()> {
-    if model.spinor {
-        return Err(mandacaru_math::Error::Unsupported(format!(
-            "{route} is not available on a spinor model: its densities are over spinors, not \
-             spin-summed spatial orbitals (only the single-state variational force runs on a \
-             spinor reference)"
-        )));
+/// The analytic crystal stress of the state `state` of `problem` on a PAW-LCAO supercell.
+pub fn stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    problem: &QuantumProblem,
+    state: &[C64],
+    options: &Options<'_>,
+) -> Result<Stress> {
+    if options.internal {
+        return Err(mandacaru_math::Error::Unsupported(
+            "crystal stress has no internal-coordinate projection (internal=False)".into(),
+        ));
     }
-    Ok(())
+    integrals.context.run(|| {
+        let prep = prepare_variational(integrals, reference, model, problem, state, options)?;
+        let mut out = finish_analytic_stress(
+            integrals,
+            reference,
+            model,
+            AnalyticDensity {
+                supercell: prep.supercell,
+                internal: false,
+                energy: prep.energy,
+                expected: prep.expected,
+                m: prep.m,
+                t1: &prep.t1,
+                t2: &prep.t2,
+                stationarity: prep.stationarity,
+            },
+        )?;
+        out.polish = prep.polish;
+        out.polish_skipped = prep.polish_skipped;
+        Ok(out)
+    })
+}
+
+fn transition_rdms(
+    ctx: &mandacaru_math::Context,
+    problem: &QuantumProblem,
+    model: &Model,
+    bra: &[C64],
+    ket: &[C64],
+    what: &str,
+) -> Result<(usize, Buffer<C64>, Buffer<C64>)> {
+    if model.spinor {
+        let rdm = properties::spin_orbital_transition_rdms(
+            ctx,
+            &problem.encoding,
+            problem.register(what)?,
+            bra,
+            ket,
+        )?;
+        let two = rdm
+            .two
+            .ok_or_else(|| invalid("the spinor transition densities have no two-body part"))?;
+        Ok((problem.encoding.modes, rdm.one, two))
+    } else {
+        let rdm = problem.transition_rdms(bra, ket)?;
+        Ok((rdm.m, rdm.one, rdm.two))
+    }
+}
+
+fn prepare_subspace(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    problem: &QuantumProblem,
+    eigenstate: &[C64],
+    options: &SubspaceOptions<'_>,
+) -> Result<PreparedVariational> {
+    let ctx = &integrals.context;
+    let (supercell, energy) = validate_response_setup(
+        integrals,
+        reference,
+        model,
+        problem,
+        eigenstate,
+        options.internal,
+    )?;
+    let polished = match options.ansatz {
+        Some(ansatz) => Some(problem.subspace_polish_verdict(
+            &ansatz,
+            options.weights,
+            eigenstate,
+            &options.lagrangian,
+        )?),
+        None => None,
+    };
+    let (polished, skipped) = match polished {
+        Some(Verdict::Polished(polished)) => (Some(polished), None),
+        Some(Verdict::Skipped(skip)) => (None, Some(skip)),
+        None => (None, None),
+    };
+    let (eigenstate, energy, ansatz) = match (&polished, options.ansatz) {
+        (Some(p), Some(ansatz)) => (
+            p.state.widen(ctx)?,
+            p.energy,
+            Some(Ansatz {
+                parameters: &p.parameters,
+                ..ansatz
+            }),
+        ),
+        (_, ansatz) => {
+            let mut buf = ctx.allocate::<C64>(eigenstate.len())?;
+            buf.as_mut_slice().copy_from_slice(eigenstate);
+            (buf, energy, ansatz)
+        }
+    };
+    let eigenstate = eigenstate.as_slice();
+    let (m, rdm_one, rdm_two) = transition_rdms(
+        ctx,
+        problem,
+        model,
+        eigenstate,
+        eigenstate,
+        "subspace variational geometry response",
+    )?;
+    let mut t1 = rdm_one.as_slice().to_vec();
+    let mut t2 = rdm_two.as_slice().to_vec();
+    drop(rdm_one);
+    drop(rdm_two);
+    let residual = ansatz
+        .map(|ansatz| {
+            problem.subspace_lagrangian(&ansatz, options.weights, eigenstate, &options.lagrangian)
+        })
+        .transpose()?;
+    let (expected, stationarity) = match &residual {
+        None => (energy, Stationarity::Assumed),
+        Some(SubspaceResidual::Stationary { gradient_norm }) => (
+            energy,
+            Stationarity::Stationary {
+                gradient_norm: *gradient_norm,
+            },
+        ),
+        Some(SubspaceResidual::Corrected {
+            gradient_norm,
+            z_norm,
+            z_dot_g_ens,
+            solve,
+            terms,
+            ..
+        }) => {
+            let mut ket = ctx.allocate::<C64>(eigenstate.len())?;
+            for term in terms {
+                if term.scale == 0. {
+                    continue;
+                }
+                let (plus, minus) = (term.plus.widen(ctx)?, term.minus.widen(ctx)?);
+                let factor = -term.weight / term.scale;
+                for ((o, &p), &m_val) in ket
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(plus.as_slice())
+                    .zip(minus.as_slice())
+                {
+                    *o = (p - m_val) * factor;
+                }
+                let bra = term.state.widen(ctx)?;
+                let (_, corr_one, corr_two) = transition_rdms(
+                    ctx,
+                    problem,
+                    model,
+                    bra.as_slice(),
+                    ket.as_slice(),
+                    "subspace variational geometry response",
+                )?;
+                for (acc, &val) in t1.iter_mut().zip(corr_one.as_slice()) {
+                    *acc += val;
+                }
+                for (acc, &val) in t2.iter_mut().zip(corr_two.as_slice()) {
+                    *acc += val;
+                }
+            }
+            (
+                energy - z_dot_g_ens,
+                Stationarity::Lagrangian {
+                    gradient_norm: *gradient_norm,
+                    z_norm: *z_norm,
+                    solve: solve.clone(),
+                },
+            )
+        }
+    };
+    Ok(PreparedVariational {
+        supercell,
+        energy,
+        expected,
+        m,
+        t1,
+        t2,
+        stationarity,
+        polish: polished.map(|p| p.report),
+        polish_skipped: skipped,
+    })
 }
 
 /// The analytic nuclear gradient (Hartree per Bohr) of any Rayleigh–Ritz eigenstate
@@ -791,120 +1233,62 @@ pub fn subspace_gradient(
     eigenstate: &[C64],
     options: &SubspaceOptions<'_>,
 ) -> Result<Gradient> {
-    require_collinear_model(model, "the subspace variational force")?;
     integrals.context.run(|| {
-        let ctx = &integrals.context;
-        let (supercell, energy) = validate_response_setup(
-            integrals,
-            reference,
-            model,
-            problem,
-            eigenstate,
-            options.internal,
-        )?;
-        // A loose stop of the ensemble is continued to a force-grade ensemble gradient first, and
-        // the force belongs to the polished root and its energy (`lagrangian::Polishing`).
-        let polished = match options.ansatz {
-            Some(ansatz) => Some(problem.subspace_polish_verdict(
-                &ansatz,
-                options.weights,
-                eigenstate,
-                &options.lagrangian,
-            )?),
-            None => None,
-        };
-        let (polished, skipped) = match polished {
-            Some(Verdict::Polished(polished)) => (Some(polished), None),
-            Some(Verdict::Skipped(skip)) => (None, Some(skip)),
-            None => (None, None),
-        };
-        let (eigenstate, energy, ansatz) = match (&polished, options.ansatz) {
-            (Some(p), Some(ansatz)) => (
-                p.state.complex128()?,
-                p.energy,
-                Some(Ansatz {
-                    parameters: &p.parameters,
-                    ..ansatz
-                }),
-            ),
-            (_, ansatz) => (eigenstate, energy, ansatz),
-        };
-        let rdm = problem.transition_rdms(eigenstate, eigenstate)?;
-        let m = rdm.m;
-        let mut t1 = rdm.one.as_slice().to_vec();
-        let mut t2 = rdm.two.as_slice().to_vec();
-        drop(rdm);
-        let residual = ansatz
-            .map(|ansatz| {
-                problem.subspace_lagrangian(
-                    &ansatz,
-                    options.weights,
-                    eigenstate,
-                    &options.lagrangian,
-                )
-            })
-            .transpose()?;
-        let (expected, stationarity) = match &residual {
-            None => (energy, Stationarity::Assumed),
-            Some(SubspaceResidual::Stationary { gradient_norm }) => (
-                energy,
-                Stationarity::Stationary {
-                    gradient_norm: *gradient_norm,
-                },
-            ),
-            Some(SubspaceResidual::Corrected {
-                gradient_norm,
-                z_norm,
-                z_dot_g_ens,
-                solve,
-                terms,
-                ..
-            }) => {
-                let mut ket = ctx.allocate::<C64>(eigenstate.len())?;
-                for term in terms {
-                    if term.scale == 0. {
-                        continue;
-                    }
-                    let (plus, minus) = (term.plus.complex128()?, term.minus.complex128()?);
-                    let factor = -term.weight / term.scale;
-                    for ((o, &p), &m_val) in ket.as_mut_slice().iter_mut().zip(plus).zip(minus) {
-                        *o = (p - m_val) * factor;
-                    }
-                    let corr = problem.transition_rdms(term.state.complex128()?, ket.as_slice())?;
-                    for (acc, &val) in t1.iter_mut().zip(corr.one.as_slice()) {
-                        *acc += val;
-                    }
-                    for (acc, &val) in t2.iter_mut().zip(corr.two.as_slice()) {
-                        *acc += val;
-                    }
-                }
-                (
-                    energy - z_dot_g_ens,
-                    Stationarity::Lagrangian {
-                        gradient_norm: *gradient_norm,
-                        z_norm: *z_norm,
-                        solve: solve.clone(),
-                    },
-                )
-            }
-        };
+        let prep = prepare_subspace(integrals, reference, model, problem, eigenstate, options)?;
         let mut out = finish_analytic_gradient(
             integrals,
             reference,
             model,
             AnalyticDensity {
-                supercell,
+                supercell: prep.supercell,
                 internal: options.internal,
-                energy,
-                expected,
-                m,
-                t1: &t1,
-                t2: &t2,
-                stationarity,
+                energy: prep.energy,
+                expected: prep.expected,
+                m: prep.m,
+                t1: &prep.t1,
+                t2: &prep.t2,
+                stationarity: prep.stationarity,
             },
         )?;
-        out.polish = polished.map(|p| p.report);
-        out.polish_skipped = skipped;
+        out.polish = prep.polish;
+        out.polish_skipped = prep.polish_skipped;
+        Ok(out)
+    })
+}
+
+/// The analytic crystal stress of a subspace variational eigenstate on a PAW-LCAO supercell.
+pub fn subspace_stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    problem: &QuantumProblem,
+    eigenstate: &[C64],
+    options: &SubspaceOptions<'_>,
+) -> Result<Stress> {
+    if options.internal {
+        return Err(mandacaru_math::Error::Unsupported(
+            "crystal stress has no internal-coordinate projection (internal=False)".into(),
+        ));
+    }
+    integrals.context.run(|| {
+        let prep = prepare_subspace(integrals, reference, model, problem, eigenstate, options)?;
+        let mut out = finish_analytic_stress(
+            integrals,
+            reference,
+            model,
+            AnalyticDensity {
+                supercell: prep.supercell,
+                internal: false,
+                energy: prep.energy,
+                expected: prep.expected,
+                m: prep.m,
+                t1: &prep.t1,
+                t2: &prep.t2,
+                stationarity: prep.stationarity,
+            },
+        )?;
+        out.polish = prep.polish;
+        out.polish_skipped = prep.polish_skipped;
         Ok(out)
     })
 }
@@ -943,30 +1327,70 @@ pub struct DeviceGradient {
     pub cphf_residual: f64,
 }
 
-/// The largest number of unique measured elements whose errors [`device_gradient`] propagates.
+/// The analytic crystal stress of measured density matrices and its statistical error.
+pub struct DeviceStress {
+    pub sigma: [f64; 6],
+    pub error: [f64; 6],
+    pub z_vector_error: [f64; 6],
+    pub gradient: [[f64; 3]; 3],
+    pub volume: f64,
+    pub elements: usize,
+    pub reference_stationarity: f64,
+    pub cphf_residual: f64,
+}
+
+/// The largest number of unique measured elements whose errors [`device_gradient`] propagates
+/// exactly; above this threshold, deterministic seeded Rademacher Monte Carlo error propagation
+/// is used with [`DEVICE_ERROR_SAMPLES`] probes in `O(m^4)` memory.
 pub const DEVICE_ERROR_ELEMENTS: usize = 256;
 
-/// The force of a device state from its measured density matrices: `base` the state's and the
-/// `correction`'s shifted circuits, whose energies give `z . g` (`None` when no correction is
-/// applied), so that the densities of `E - z . g` are `base - sum_a z_k c_a shifted_a`.
-/// The force is affine in the densities, so its error is exact: one force per unique element
-/// (an orbit of the real-RDM symmetries) gives the Jacobian `J`, and
-/// `Var F = J Sigma J^T` with `Sigma` the elements' variances (`base` plus `weight^2` times each
-/// shifted circuit's, the circuits being independent jobs of independent shots). Elements of one
-/// circuit are taken as uncorrelated with each other; each element's own error carries the
-/// in-basis covariances of its strings. More than [`DEVICE_ERROR_ELEMENTS`] elements with an
-/// error raise by name. The error of `z` (from the Hessian job, independent of the RDM job) adds
-/// `G Cov(z) G^T`, with `G_k = dF/dz_k = -J sum_{a in k} c_a shifted_a`, one force per parameter.
-/// Both parts are first order: the product of the two noises is left out.
-pub fn device_gradient(
+/// Number of deterministic Rademacher probes used when `orbits.len() > DEVICE_ERROR_ELEMENTS`.
+pub const DEVICE_ERROR_SAMPLES: usize = 32;
+
+/// Spinor density matrices measured on a device, with the standard error of every element (`None`
+/// when the device reports none: an exact circuit device).
+pub struct MeasuredSpinorDensities<'a> {
+    pub one: &'a [C64],
+    pub two: &'a [C64],
+    pub one_error: Option<&'a [f64]>,
+    pub two_error: Option<&'a [f64]>,
+}
+
+/// The Z-vector correction of a spinor device force.
+pub struct SpinorDeviceCorrection<'a> {
+    pub z: &'a [f64],
+    pub z_covariance: Option<&'a [f64]>,
+    pub shifted: Vec<(usize, f64, MeasuredSpinorDensities<'a>)>,
+}
+
+struct PreparedDevice<'a> {
+    supercell: bool,
+    m: usize,
+    one: Vec<C64>,
+    two: Vec<C64>,
+    orbits: Vec<(bool, Vec<(usize, C64)>, f64)>,
+    z_covariance: Option<&'a [f64]>,
+    parameters: usize,
+    shifted_by_param: Vec<(usize, Vec<C64>, Vec<C64>)>,
+}
+
+struct DeviceInputs<'a> {
+    one_len: usize,
+    two_len: usize,
+    one_re_im: Box<dyn Fn(usize) -> C64 + 'a>,
+    two_re_im: Box<dyn Fn(usize) -> C64 + 'a>,
+    one_error: Option<&'a [f64]>,
+    two_error: Option<&'a [f64]>,
+    is_finite: bool,
+}
+
+fn check_device_setup(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    base: &MeasuredDensities<'_>,
-    correction: Option<&DeviceCorrection<'_>>,
     internal: bool,
-) -> Result<DeviceGradient> {
-    require_collinear_model(model, "the device force")?;
+    what: &str,
+) -> Result<(bool, usize)> {
     require_analytic_forces(integrals)?;
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
@@ -975,33 +1399,43 @@ pub fn device_gradient(
         mandacaru_molecular::periodic::paw::require_gap(reference)?;
         if internal {
             return Err(mandacaru_math::Error::Unsupported(
-                "rigid rotations are not a symmetry of a crystal: the force of a PAW-LCAO \
+                "rigid rotations are not a symmetry of a crystal: the derivative of a PAW-LCAO \
                  supercell is Cartesian (internal=False)"
                     .into(),
             ));
         }
-        if model.bloch_orbitals.is_some() {
+        if !model.spinor && model.bloch_orbitals.is_some() {
             return Err(mandacaru_math::Error::Unsupported(
-                "measured device forces use real supercell orbitals rather than complex Bloch orbitals"
+                "measured device derivatives use real supercell orbitals rather than complex Bloch orbitals"
                     .into(),
             ));
         }
     }
-    reference.require_unsplit(integrals, model, "an analytic variational force")?;
-    reference.require_lab_frame(model, "an analytic variational force")?;
-    let m = model.m;
+    reference.require_unsplit(integrals, model, what)?;
+    reference.require_lab_frame(model, what)?;
+    let m = if model.spinor {
+        model.orbital_indices.len()
+    } else {
+        model.m
+    };
+    Ok((supercell, m))
+}
+
+fn prepare_device_common<'a>(
+    supercell: bool,
+    m: usize,
+    base: &DeviceInputs<'a>,
+    z: &'a [f64],
+    z_covariance: Option<&'a [f64]>,
+    shifted_circuits: &[(usize, f64, DeviceInputs<'a>)],
+) -> Result<PreparedDevice<'a>> {
     let (m2, m4) = (m * m, m.pow(4));
-    let sized = |d: &MeasuredDensities<'_>| {
-        d.one.len() == m2
-            && d.two.len() == m4
+    let sized = |d: &DeviceInputs<'_>| {
+        d.one_len == m2
+            && d.two_len == m4
             && d.one_error.is_none_or(|e| e.len() == m2)
             && d.two_error.is_none_or(|e| e.len() == m4)
-            && d.one.iter().chain(d.two).all(|v| v.is_finite())
-    };
-    let no_shift = Vec::new();
-    let (z, shifted_circuits) = match correction {
-        Some(c) => (c.z, &c.shifted),
-        None => (&[][..], &no_shift),
+            && d.is_finite
     };
     let parameters = z.len();
     if !sized(base)
@@ -1009,11 +1443,13 @@ pub fn device_gradient(
             .iter()
             .any(|(_, c, d)| !c.is_finite() || !sized(d))
     {
-        return Err(invalid("measured density matrices must be finite, m^2 and m^4, over the model's active orbitals"));
+        return Err(invalid(
+            "measured density matrices must be finite, m^2 and m^4, over the model's active orbitals",
+        ));
     }
     if z.iter().any(|v| !v.is_finite())
         || shifted_circuits.iter().any(|(k, _, _)| *k >= parameters)
-        || correction.and_then(|c| c.z_covariance).is_some_and(|cov| {
+        || z_covariance.is_some_and(|cov| {
             cov.len() != parameters * parameters || cov.iter().any(|v| !v.is_finite())
         })
     {
@@ -1021,27 +1457,295 @@ pub fn device_gradient(
             "the Z vector, its covariance (n x n) and the shifted circuits' parameters must be finite and agree",
         ));
     }
-    let shifted: Vec<(f64, &MeasuredDensities<'_>)> = shifted_circuits
-        .iter()
-        .map(|(k, c, d)| (z[*k] * c, d))
-        .collect();
-    integrals.context.run(|| {
-        let ctx = &integrals.context;
-        let mut one = base.one.to_vec();
-        let mut two = base.two.to_vec();
-        let square = |e: Option<&[f64]>, k: usize| e.map_or(0., |e| e[k] * e[k]);
-        let mut var_one: Vec<f64> = (0..m2).map(|k| square(base.one_error, k)).collect();
-        let mut var_two: Vec<f64> = (0..m4).map(|k| square(base.two_error, k)).collect();
-        for &(weight, d) in &shifted {
-            for k in 0..m2 {
-                one[k] -= weight * d.one[k];
-                var_one[k] += weight * weight * square(d.one_error, k);
-            }
-            for k in 0..m4 {
-                two[k] -= weight * d.two[k];
-                var_two[k] += weight * weight * square(d.two_error, k);
+    let mut one: Vec<C64> = (0..m2).map(|k| (base.one_re_im)(k)).collect();
+    let mut two: Vec<C64> = (0..m4).map(|k| (base.two_re_im)(k)).collect();
+    let square = |e: Option<&[f64]>, k: usize| e.map_or(0., |e| e[k] * e[k]);
+    let mut var_one: Vec<f64> = (0..m2).map(|k| square(base.one_error, k)).collect();
+    let mut var_two: Vec<f64> = (0..m4).map(|k| square(base.two_error, k)).collect();
+    for (k_param, c, d) in shifted_circuits {
+        let weight = z[*k_param] * c;
+        for k in 0..m2 {
+            one[k] -= (d.one_re_im)(k) * weight;
+            var_one[k] += weight * weight * square(d.one_error, k);
+        }
+        for k in 0..m4 {
+            two[k] -= (d.two_re_im)(k) * weight;
+            var_two[k] += weight * weight * square(d.two_error, k);
+        }
+    }
+    let mut orbits: Vec<(bool, Vec<(usize, C64)>, f64)> = Vec::new();
+    for p in 0..m {
+        for q in p..m {
+            let variance = var_one[p * m + q];
+            if variance > 0. {
+                let mut members = vec![p * m + q, q * m + p];
+                members.dedup();
+                let weights = members.into_iter().map(|i| (i, C64::new(1., 0.))).collect();
+                orbits.push((false, weights, variance));
             }
         }
+    }
+    let at = |p: usize, q: usize, r: usize, s: usize| ((p * m + q) * m + r) * m + s;
+    let mut seen = vec![false; m4];
+    for p in 0..m {
+        for q in 0..m {
+            for r in 0..m {
+                for s in 0..m {
+                    let k = at(p, q, r, s);
+                    if seen[k] {
+                        continue;
+                    }
+                    let mut members = vec![k, at(q, p, s, r), at(r, s, p, q), at(s, r, q, p)];
+                    members.sort_unstable();
+                    members.dedup();
+                    for &member in &members {
+                        seen[member] = true;
+                    }
+                    let variance = members.iter().map(|&i| var_two[i]).fold(0f64, f64::max);
+                    if variance > 0. {
+                        let weights = members.into_iter().map(|i| (i, C64::new(1., 0.))).collect();
+                        orbits.push((true, weights, variance));
+                    }
+                }
+            }
+        }
+    }
+    let z_covariance = z_covariance.filter(|cov| cov.iter().any(|v| *v != 0.));
+    let mut shifted_by_param = Vec::new();
+    if let Some(cov) = z_covariance {
+        for k in 0..parameters {
+            if (0..parameters).all(|l| cov[k * parameters + l] == 0.) {
+                continue;
+            }
+            let mut d_one = vec![C64::default(); m2];
+            let mut d_two = vec![C64::default(); m4];
+            for (_, c, d) in shifted_circuits.iter().filter(|(j, _, _)| *j == k) {
+                for idx in 0..m2 {
+                    d_one[idx] += (d.one_re_im)(idx) * *c;
+                }
+                for idx in 0..m4 {
+                    d_two[idx] += (d.two_re_im)(idx) * *c;
+                }
+            }
+            shifted_by_param.push((k, d_one, d_two));
+        }
+    }
+    Ok(PreparedDevice {
+        supercell,
+        m,
+        one,
+        two,
+        orbits,
+        z_covariance,
+        parameters,
+        shifted_by_param,
+    })
+}
+
+fn prepare_device<'a>(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &'a MeasuredDensities<'a>,
+    correction: Option<&'a DeviceCorrection<'a>>,
+    internal: bool,
+    what: &str,
+) -> Result<PreparedDevice<'a>> {
+    let (supercell, m) = check_device_setup(integrals, reference, model, internal, what)?;
+    let to_inputs = |d: &'a MeasuredDensities<'a>| DeviceInputs {
+        one_len: d.one.len(),
+        two_len: d.two.len(),
+        one_re_im: Box::new(move |k| C64::new(d.one[k], 0.)),
+        two_re_im: Box::new(move |k| C64::new(d.two[k], 0.)),
+        one_error: d.one_error,
+        two_error: d.two_error,
+        is_finite: d.one.iter().chain(d.two).all(|v| v.is_finite()),
+    };
+    let no_shift: &[(usize, f64, MeasuredDensities<'_>)] = &[];
+    let (z, z_cov, shifted_slice) = match correction {
+        Some(c) => (c.z, c.z_covariance, c.shifted.as_slice()),
+        None => (&[][..], None, no_shift),
+    };
+    let shifted_inputs: Vec<_> = shifted_slice
+        .iter()
+        .map(|(k, c, d)| (*k, *c, to_inputs(d)))
+        .collect();
+    prepare_device_common(supercell, m, &to_inputs(base), z, z_cov, &shifted_inputs)
+}
+
+fn prepare_spinor_device<'a>(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &'a MeasuredSpinorDensities<'a>,
+    correction: Option<&'a SpinorDeviceCorrection<'a>>,
+    internal: bool,
+    what: &str,
+) -> Result<PreparedDevice<'a>> {
+    if !model.spinor {
+        return Err(invalid(format!("{what} requires a spinor model")));
+    }
+    let (supercell, m) = check_device_setup(integrals, reference, model, internal, what)?;
+    let to_inputs = |d: &'a MeasuredSpinorDensities<'a>| DeviceInputs {
+        one_len: d.one.len(),
+        two_len: d.two.len(),
+        one_re_im: Box::new(move |k| d.one[k]),
+        two_re_im: Box::new(move |k| d.two[k]),
+        one_error: d.one_error,
+        two_error: d.two_error,
+        is_finite: d
+            .one
+            .iter()
+            .chain(d.two)
+            .all(|v| v.re.is_finite() && v.im.is_finite()),
+    };
+    let no_shift: &[(usize, f64, MeasuredSpinorDensities<'_>)] = &[];
+    let (z, z_cov, shifted_slice) = match correction {
+        Some(c) => (c.z, c.z_covariance, c.shifted.as_slice()),
+        None => (&[][..], None, no_shift),
+    };
+    let shifted_inputs: Vec<_> = shifted_slice
+        .iter()
+        .map(|(k, c, d)| (*k, *c, to_inputs(d)))
+        .collect();
+    prepare_device_common(supercell, m, &to_inputs(base), z, z_cov, &shifted_inputs)
+}
+
+fn next_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn propagate_device_error(
+    m: usize,
+    prep: &PreparedDevice<'_>,
+    rows: usize,
+    eval: &mut dyn FnMut(&[C64], &[C64]) -> Result<Vec<f64>>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (m2, m4) = (m * m, m.pow(4));
+    let mut variance = vec![0.; rows];
+    let mut z_variance = vec![0.; rows];
+    let zero = if !prep.orbits.is_empty() || prep.z_covariance.is_some() {
+        Some(eval(&vec![C64::default(); m2], &vec![C64::default(); m4])?)
+    } else {
+        None
+    };
+    if let Some(zero) = &zero {
+        if prep.orbits.len() <= DEVICE_ERROR_ELEMENTS {
+            for (is_two, members, orbit_variance) in &prep.orbits {
+                let (mut unit_one, mut unit_two) =
+                    (vec![C64::default(); m2], vec![C64::default(); m4]);
+                for &(k, w) in members {
+                    if *is_two {
+                        unit_two[k] = w;
+                    } else {
+                        unit_one[k] = w;
+                    }
+                }
+                let column = eval(&unit_one, &unit_two)?;
+                for c in 0..rows {
+                    let j = column[c] - zero[c];
+                    variance[c] += j * j * orbit_variance;
+                }
+            }
+        } else if !prep.orbits.is_empty() {
+            let mut rng = 0x517C_C1B7_2722_0A95u64;
+            let (mut delta_one, mut delta_two) =
+                (vec![C64::default(); m2], vec![C64::default(); m4]);
+            for _ in 0..DEVICE_ERROR_SAMPLES {
+                delta_one.fill(C64::default());
+                delta_two.fill(C64::default());
+                for (is_two, members, orbit_variance) in &prep.orbits {
+                    let sign = if next_splitmix64(&mut rng) & 1 == 0 {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    let scale = sign * orbit_variance.sqrt();
+                    for &(k, w) in members {
+                        if *is_two {
+                            delta_two[k] += w * scale;
+                        } else {
+                            delta_one[k] += w * scale;
+                        }
+                    }
+                }
+                let sample = eval(&delta_one, &delta_two)?;
+                for c in 0..rows {
+                    let d = sample[c] - zero[c];
+                    variance[c] += d * d;
+                }
+            }
+            let inv = 1. / (DEVICE_ERROR_SAMPLES as f64);
+            for v in &mut variance {
+                *v *= inv;
+            }
+        }
+    }
+    if let (Some(cov), Some(zero)) = (prep.z_covariance, &zero) {
+        let mut sensitivity = vec![vec![0.; rows]; prep.parameters];
+        for (k, d_one, d_two) in &prep.shifted_by_param {
+            let column = eval(d_one, d_two)?;
+            for (g, (f, f0)) in sensitivity[*k].iter_mut().zip(column.iter().zip(zero)) {
+                *g = -(f - f0);
+            }
+        }
+        for (c, v) in z_variance.iter_mut().enumerate() {
+            let mut sum = 0.;
+            for k in 0..prep.parameters {
+                for l in 0..prep.parameters {
+                    sum += sensitivity[k][c] * cov[k * prep.parameters + l] * sensitivity[l][c];
+                }
+            }
+            *v = sum.max(0.);
+        }
+    }
+    Ok((variance, z_variance))
+}
+
+fn relax_device_densities(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    one: &[C64],
+    two: &[C64],
+) -> Result<variational_gradient::VariationalDensities> {
+    if model.spinor {
+        match &model.bloch_orbitals {
+            Some(bloch) => {
+                model.require_reference_spinors(
+                    "the analytic variational force of a spinor crystal",
+                )?;
+                let (one, two) = spinor_rdms_in_reference(reference, bloch, one, two)?;
+                let canonical = reference.model(integrals)?;
+                variational_gradient::relaxed_spinor_densities(
+                    integrals, reference, &canonical, &one, &two,
+                )
+            }
+            None => variational_gradient::relaxed_spinor_densities(
+                integrals, reference, model, one, two,
+            ),
+        }
+    } else {
+        let one_re: Vec<f64> = one.iter().map(|v| v.re).collect();
+        let two_re: Vec<f64> = two.iter().map(|v| v.re).collect();
+        variational_gradient::relaxed_densities(integrals, reference, model, &one_re, &two_re)
+    }
+}
+
+fn finish_device_gradient(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    prep: PreparedDevice<'_>,
+    internal: bool,
+) -> Result<DeviceGradient> {
+    let m = prep.m;
+    integrals.context.run(|| {
+        let ctx = &integrals.context;
         let projector = if internal {
             let q = rigid::internal(ctx, integrals.geometry.positions())?.matrix;
             Some((&q * q.transpose(), q.ncols()))
@@ -1050,16 +1754,20 @@ pub fn device_gradient(
         };
         let project = |values: &[f64]| -> Vec<f64> {
             match &projector {
-                Some((p, _)) => (p * nalgebra::DVector::from_column_slice(values)).iter().copied().collect(),
+                Some((p, _)) => (p * nalgebra::DVector::from_column_slice(values))
+                    .iter()
+                    .copied()
+                    .collect(),
                 None => values.to_vec(),
             }
         };
-        // One model, one geometry, dozens of densities: the pair-side contraction is prepared once.
         let mut prepared = PreparedForce::default();
-        let mut force = |one: &[f64], two: &[f64]| -> Result<(Vec<f64>, variational_gradient::VariationalDensities)> {
-            let mut relaxed = variational_gradient::relaxed_densities(integrals, reference, model, one, two)?;
+        let mut force = |one: &[C64],
+                         two: &[C64]|
+         -> Result<(Vec<f64>, variational_gradient::VariationalDensities)> {
+            let mut relaxed = relax_device_densities(integrals, reference, model, one, two)?;
             let g = explicit_gradient(integrals, &mut relaxed, &mut prepared)?;
-            let projected = if supercell {
+            let projected = if prep.supercell {
                 mandacaru_molecular::periodic::paw::per_cell(integrals, g.total.as_slice())?
                     .as_slice()
                     .to_vec()
@@ -1068,103 +1776,18 @@ pub fn device_gradient(
             };
             Ok((projected, relaxed))
         };
-        let (total, relaxed) = force(&one, &two)?;
+        let (total, relaxed) = force(&prep.one, &prep.two)?;
         let rows = total.len();
-        // The orbits of the real-RDM symmetries with a nonzero variance.
-        let mut orbits: Vec<(bool, Vec<usize>, f64)> = Vec::new();
-        for p in 0..m {
-            for q in p..m {
-                let variance = var_one[p * m + q];
-                if variance > 0. {
-                    let mut members = vec![p * m + q, q * m + p];
-                    members.dedup();
-                    orbits.push((false, members, variance));
-                }
-            }
-        }
-        let at = |p: usize, q: usize, r: usize, s: usize| ((p * m + q) * m + r) * m + s;
-        let mut seen = vec![false; m4];
-        for p in 0..m {
-            for q in 0..m {
-                for r in 0..m {
-                    for s in 0..m {
-                        let k = at(p, q, r, s);
-                        if seen[k] {
-                            continue;
-                        }
-                        let mut members = vec![k, at(q, p, s, r), at(r, s, p, q), at(s, r, q, p)];
-                        members.sort_unstable();
-                        members.dedup();
-                        for &member in &members {
-                            seen[member] = true;
-                        }
-                        let variance = members.iter().map(|&i| var_two[i]).fold(0f64, f64::max);
-                        if variance > 0. {
-                            orbits.push((true, members, variance));
-                        }
-                    }
-                }
-            }
-        }
-        let z_covariance = correction.and_then(|c| c.z_covariance).filter(|cov| cov.iter().any(|v| *v != 0.));
-        if orbits.len() > DEVICE_ERROR_ELEMENTS {
-            return Err(mandacaru_math::Error::Unsupported(format!(
-                "the statistical error of a device force is propagated exactly up to {DEVICE_ERROR_ELEMENTS} unique \
-                 measured RDM elements; this state has {} with an error",
-                orbits.len()
-            )));
-        }
-        let mut variance = vec![0.; total.len()];
-        let zero = if !orbits.is_empty() || z_covariance.is_some() {
-            Some(force(&vec![0.; m2], &vec![0.; m4])?.0)
-        } else {
-            None
-        };
-        if let Some(zero) = &zero {
-            for (is_two, members, orbit_variance) in &orbits {
-                let (mut unit_one, mut unit_two) = (vec![0.; m2], vec![0.; m4]);
-                for &k in members {
-                    if *is_two { unit_two[k] = 1. } else { unit_one[k] = 1. }
-                }
-                let (column, _) = force(&unit_one, &unit_two)?;
-                for c in 0..total.len() {
-                    let j = column[c] - zero[c];
-                    variance[c] += j * j * orbit_variance;
-                }
-            }
-        }
-        let mut z_variance = vec![0.; total.len()];
-        if let (Some(cov), Some(zero)) = (z_covariance, &zero) {
-            // G_k = dF/dz_k = -(F(sum_{a in k} c_a D_a) - F(0)).
-            let mut sensitivity = vec![vec![0.; total.len()]; parameters];
-            for (k, row) in sensitivity.iter_mut().enumerate() {
-                if (0..parameters).all(|l| cov[k * parameters + l] == 0.) {
-                    continue;
-                }
-                let (mut d_one, mut d_two) = (vec![0.; m2], vec![0.; m4]);
-                for (_, c, d) in shifted_circuits.iter().filter(|(j, _, _)| *j == k) {
-                    d_one.iter_mut().zip(d.one).for_each(|(x, v)| *x += c * v);
-                    d_two.iter_mut().zip(d.two).for_each(|(x, v)| *x += c * v);
-                }
-                let (column, _) = force(&d_one, &d_two)?;
-                for (g, (f, f0)) in row.iter_mut().zip(column.iter().zip(zero)) {
-                    *g = -(f - f0);
-                }
-            }
-            for (c, v) in z_variance.iter_mut().enumerate() {
-                let mut sum = 0.;
-                for k in 0..parameters {
-                    for l in 0..parameters {
-                        sum += sensitivity[k][c] * cov[k * parameters + l] * sensitivity[l][c];
-                    }
-                }
-                *v = sum.max(0.);
-            }
-        }
+        let (variance, z_variance) =
+            propagate_device_error(m, &prep, rows, &mut |one, two| Ok(force(one, two)?.0))?;
         let mut gradient = ctx.allocate::<f64>(rows)?;
         gradient.as_mut_slice().copy_from_slice(&total);
         let mut error = ctx.allocate::<f64>(rows)?;
-        for (e, (v, vz)) in error.as_mut_slice().iter_mut().zip(variance.iter().zip(&z_variance)) {
+        for (e, (v, vz)) in error
+            .as_mut_slice()
+            .iter_mut()
+            .zip(variance.iter().zip(&z_variance))
+        {
             *e = (v + vz).sqrt();
         }
         let mut z_vector_error = ctx.allocate::<f64>(rows)?;
@@ -1175,10 +1798,136 @@ pub fn device_gradient(
             gradient,
             error,
             z_vector_error,
-            elements: orbits.len(),
+            elements: prep.orbits.len(),
             directions: projector.as_ref().map_or(rows, |(_, k)| *k),
             reference_stationarity: relaxed.stationarity,
             cphf_residual: relaxed.cphf_residual,
         })
     })
+}
+
+fn finish_device_stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    prep: PreparedDevice<'_>,
+) -> Result<DeviceStress> {
+    if !prep.supercell {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+        ));
+    }
+    let m = prep.m;
+    integrals.context.run(|| {
+        let mut prepared = PreparedForce::default();
+        let mut eval_stress = |one: &[C64],
+                               two: &[C64]|
+         -> Result<(
+            mandacaru_molecular::periodic::paw::SupercellStress,
+            variational_gradient::VariationalDensities,
+        )> {
+            let mut relaxed = relax_device_densities(integrals, reference, model, one, two)?;
+            let s = explicit_stress(integrals, &mut relaxed, &mut prepared)?;
+            Ok((s, relaxed))
+        };
+        let (stress, relaxed) = eval_stress(&prep.one, &prep.two)?;
+        let (variance, z_variance) = propagate_device_error(m, &prep, 6, &mut |one, two| {
+            Ok(eval_stress(one, two)?.0.voigt().to_vec())
+        })?;
+        let error: [f64; 6] = std::array::from_fn(|i| (variance[i] + z_variance[i]).sqrt());
+        let z_vector_error: [f64; 6] = std::array::from_fn(|i| z_variance[i].sqrt());
+        Ok(DeviceStress {
+            sigma: stress.voigt(),
+            error,
+            z_vector_error,
+            gradient: stress.gradient,
+            volume: stress.volume,
+            elements: prep.orbits.len(),
+            reference_stationarity: relaxed.stationarity,
+            cphf_residual: relaxed.cphf_residual,
+        })
+    })
+}
+
+pub fn device_gradient(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &MeasuredDensities<'_>,
+    correction: Option<&DeviceCorrection<'_>>,
+    internal: bool,
+) -> Result<DeviceGradient> {
+    let prep = prepare_device(
+        integrals,
+        reference,
+        model,
+        base,
+        correction,
+        internal,
+        "the device force",
+    )?;
+    finish_device_gradient(integrals, reference, model, prep, internal)
+}
+
+/// The analytic force of measured complex spinor density matrices and its statistical error.
+pub fn spinor_device_gradient(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &MeasuredSpinorDensities<'_>,
+    correction: Option<&SpinorDeviceCorrection<'_>>,
+    internal: bool,
+) -> Result<DeviceGradient> {
+    let prep = prepare_spinor_device(
+        integrals,
+        reference,
+        model,
+        base,
+        correction,
+        internal,
+        "the spinor device force",
+    )?;
+    finish_device_gradient(integrals, reference, model, prep, internal)
+}
+
+/// The analytic crystal stress of measured density matrices on a PAW-LCAO supercell and its
+/// statistical error.
+pub fn device_stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &MeasuredDensities<'_>,
+    correction: Option<&DeviceCorrection<'_>>,
+) -> Result<DeviceStress> {
+    let prep = prepare_device(
+        integrals,
+        reference,
+        model,
+        base,
+        correction,
+        false,
+        "the device stress",
+    )?;
+    finish_device_stress(integrals, reference, model, prep)
+}
+
+/// The analytic crystal stress of measured complex spinor density matrices on a PAW-LCAO
+/// supercell and its statistical error.
+pub fn spinor_device_stress(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    base: &MeasuredSpinorDensities<'_>,
+    correction: Option<&SpinorDeviceCorrection<'_>>,
+) -> Result<DeviceStress> {
+    let prep = prepare_spinor_device(
+        integrals,
+        reference,
+        model,
+        base,
+        correction,
+        false,
+        "the spinor device stress",
+    )?;
+    finish_device_stress(integrals, reference, model, prep)
 }

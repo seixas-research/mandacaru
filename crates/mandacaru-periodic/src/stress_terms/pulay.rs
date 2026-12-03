@@ -102,6 +102,17 @@ pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
     contract_on(s, Ranks::whole(), frozen)
 }
 
+/// [`contract`] on caller-supplied `D(k)` and `W(k)` matrices (e.g. a supercell's densities
+/// folded to the mesh) with an optional extra `p x p` projector operator per spin channel.
+pub fn contract_matrices<S: Strain>(
+    s: &S,
+    fields: &S::Fields,
+    extra: Option<&[Matrix]>,
+    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
+) -> Result<Terms> {
+    contract_with(s, Ranks::whole(), fields, extra, None, matrices)
+}
+
 /// [`contract`] with the k-points split across `ranks`: every rank forms the terms of the points
 /// it owns, the ranks gather them in the order of the points, and each adds them as one process
 /// does.
@@ -111,7 +122,33 @@ pub(crate) fn contract_on<S: Strain>(
     frozen: &Frozen<S::Fields>,
 ) -> Result<Terms> {
     let l = s.layout();
-    if !ranks.is_whole() && (l.request.spinor || frozen.hubbard_orthonormal.is_some()) {
+    contract_with(
+        s,
+        ranks,
+        &frozen.fields,
+        frozen.hubbard.as_deref(),
+        frozen.hubbard_orthonormal.as_ref(),
+        |spin, k| {
+            let bands = &frozen.state.bands[spin][k];
+            let mut weighted = bands.weighted(l.reference);
+            if let Some(ortho) = &frozen.hubbard_orthonormal {
+                weighted -= &ortho.dw_metric[spin][k];
+            }
+            (bands.density(), weighted)
+        },
+    )
+}
+
+fn contract_with<S: Strain>(
+    s: &S,
+    ranks: Ranks<'_>,
+    fields: &S::Fields,
+    extra: Option<&[Matrix]>,
+    ortho: Option<&crate::gradient::OrthonormalHubbard>,
+    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
+) -> Result<Terms> {
+    let l = s.layout();
+    if !ranks.is_whole() && (l.request.spinor || ortho.is_some()) {
         return Err(mandacaru_math::Error::Unsupported(
             "the stress of a spin-orbit or DFT+U crystal does not split its k-points across ranks"
                 .into(),
@@ -129,21 +166,13 @@ pub(crate) fn contract_on<S: Strain>(
         let w = l.degeneracy * l.weights[k];
         let c = s.projection(k)?;
         let dc = s.projection_strain(k, directions.as_slice())?;
-        let matrices: Vec<SpinMatrices> = (0..l.spins)
+        let spin_matrices: Vec<SpinMatrices> = (0..l.spins)
             .map(|spin| {
-                let bands = &frozen.state.bands[spin][k];
-                let mut weighted = bands.weighted(l.reference);
-                if let Some(ortho) = &frozen.hubbard_orthonormal {
-                    weighted -= &ortho.dw_metric[spin][k];
-                }
-                SpinMatrices {
-                    density: bands.density(),
-                    weighted,
-                }
+                let (density, weighted) = matrices(spin, k);
+                SpinMatrices { density, weighted }
             })
             .collect();
-        let values =
-            s.matrix_strain(k, &frozen.fields, &matrices, &terms, directions.as_slice())?;
+        let values = s.matrix_strain(k, fields, &spin_matrices, &terms, directions.as_slice())?;
         let mut weighted = Vec::with_capacity(l.spins);
         let mut projection = Vec::with_capacity(l.spins);
         for (spin, per_term) in values.into_iter().enumerate() {
@@ -158,14 +187,15 @@ pub(crate) fn contract_on<S: Strain>(
                     })
                     .collect(),
             );
-            let hubbard = match &frozen.hubbard_orthonormal {
+            let hubbard = match ortho {
                 Some(ortho) => Some(&ortho.operators[spin][k]),
-                None => frozen.hubbard.as_ref().map(|o| &o[spin]),
+                None => extra.and_then(|o| o.get(spin)),
             };
-            let operator = projector_operator(s, &frozen.fields, hubbard);
-            let cd = c.adjoint() * &matrices[spin].density;
-            let mut z = &operator * &cd - s.augmentation() * c.adjoint() * &matrices[spin].weighted;
-            if let Some(ortho) = &frozen.hubbard_orthonormal {
+            let operator = projector_operator(s, fields, hubbard);
+            let cd = c.adjoint() * &spin_matrices[spin].density;
+            let mut z =
+                &operator * &cd - s.augmentation() * c.adjoint() * &spin_matrices[spin].weighted;
+            if let Some(ortho) = ortho {
                 z += &ortho.z_metric[spin][k];
             }
             // `Re tr[dC Z]` with `dC` (m x p) and `Z` (p x m).
@@ -174,7 +204,7 @@ pub(crate) fn contract_on<S: Strain>(
         // The spin-orbit matrix moves with the strain only through its own projections: no
         // `dS`, no hat, no `W`. `D` is the spinor density in the doubled frame.
         let spin_orbit = if l.request.spinor {
-            matrices
+            spin_matrices
                 .iter()
                 .map(|m| spin_orbit::share_k(s, w, k, &m.density))
                 .collect::<Result<Vec<_>>>()?

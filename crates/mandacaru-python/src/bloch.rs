@@ -13,7 +13,9 @@ use mandacaru_math::units::HARTREE_TO_EV;
 use mandacaru_molecular::bloch_path::bloch_path_spectral;
 use mandacaru_molecular::spectral::Poles;
 use mandacaru_molecular::MolecularIntegrals;
-use mandacaru_molecular::{periodic::bloch_spectral, periodic::mean_field_bands};
+use mandacaru_molecular::{
+    periodic::bloch_spectral, periodic::correlated_bands, periodic::mean_field_bands,
+};
 use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::tetrahedron::TetrahedronMesh;
 use numpy::{
@@ -243,6 +245,53 @@ pub fn bloch_bands<'py>(
             mandacaru_math::derived::uniform_weights(nk).map_err(error)?,
         )?,
     )?;
+    Ok(out)
+}
+
+/// Correlated quasiparticle bands interpolated from the commensurate mesh onto `kpoints`
+/// (fractional, primitive reciprocal lattice) by Fourier-interpolating the quasiparticle shift
+/// over the minimum-image Wigner-Seitz supercell vectors and adding it to the unfolded mean-field
+/// bands (Decision 2: no clipping, no gap floor): `{"eigenvalues": (spins, nk, bands),
+/// "chemical_potential_ha", "removal_edge_ha", "addition_edge_ha"}`, Hartree.
+#[pyfunction]
+#[pyo3(signature=(mean_field, model, problem, state, kpoints, *, krylov=200))]
+pub fn bloch_correlated_bands<'py>(
+    py: Python<'py>,
+    mean_field: &PyMeanField,
+    model: &PyModel,
+    problem: &PyQuantumProblem,
+    state: PyReadonlyArray1<'py, Complex64>,
+    kpoints: Vec<[f64; 3]>,
+    krylov: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    if kpoints.is_empty() {
+        return Err(PyValueError::new_err("kpoints cannot be empty"));
+    }
+    let ctx = &mean_field.integrals.context;
+    let occupations = occupation_state(ctx, problem, &state)?;
+    let integrals = &mean_field.integrals;
+    let nk = kpoints.len();
+    let bands = py
+        .detach(|| {
+            correlated_bands(
+                ctx,
+                integrals,
+                &mean_field.inner,
+                &model.source,
+                &occupations,
+                &kpoints,
+                krylov,
+            )
+        })
+        .map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item(
+        "eigenvalues",
+        array(py, &[bands.spins, nk, bands.bands], bands.eigenvalues)?,
+    )?;
+    out.set_item("chemical_potential_ha", bands.chemical_potential)?;
+    out.set_item("removal_edge_ha", bands.removal_edge)?;
+    out.set_item("addition_edge_ha", bands.addition_edge)?;
     Ok(out)
 }
 

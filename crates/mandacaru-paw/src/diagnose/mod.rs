@@ -32,6 +32,7 @@ pub mod quality;
 pub mod reconstruct;
 pub mod reference;
 pub mod scattering;
+pub mod sp_roots;
 pub mod spectrum;
 pub mod view;
 
@@ -110,6 +111,9 @@ pub struct Diagnosis {
     /// hold a ghost ([`ghosts::branch_ghost_errors`]); empty for a dataset without spin-orbit
     /// entries and for a diagnosis that did not look ([`Diagnosis::with_branches`]).
     pub branch_ghosts: BTreeMap<Key, f64>,
+    /// Nodal vs. nodeless partial-wave root stability diagnostics for scalar `s` (`l = 0`) and
+    /// `p` (`l = 1`) channels ([`sp_roots::diagnose_sp_roots`]).
+    pub sp_roots: BTreeMap<usize, sp_roots::SpRootDiagnostic>,
 }
 
 impl Diagnosis {
@@ -137,6 +141,7 @@ impl Diagnosis {
             s_miss,
             missing: missing_states(ctx, smooth)?,
             branch_ghosts: BTreeMap::new(),
+            sp_roots: sp_roots::diagnose_sp_roots(smooth)?,
         })
     }
 

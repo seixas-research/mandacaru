@@ -20,15 +20,15 @@
 version = 2
 
 [tier_total]
-zero_sloc = 3103
+zero_sloc = 3098
 
 [module]
 "__init__.py" = { sloc = 21 }
 "__main__.py" = { sloc = 4 }
-"analysis/berry.py" = { addsub = 2, nloops = 2, sloc = 288 }
+"analysis/berry.py" = { addsub = 2, nloops = 2, sloc = 287 }
 "analysis/bloch.py" = { sloc = 25 }
 "analysis/correlation.py" = { sloc = 25 }
-"analysis/excitations.py" = { cmp = 2, sloc = 114 }
+"analysis/excitations.py" = { cmp = 2, sloc = 113 }
 "analysis/expressibility.py" = { sloc = 15 }
 "analysis/fields.py" = { sloc = 88 }
 "analysis/kspace.py" = { cmp = 1, tern = 1, sloc = 67 }
@@ -47,7 +47,7 @@ zero_sloc = 3103
 "basis/filtering.py" = { cmp = 4, nloops = 1, sloc = 116, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 108, category = "hand-off" }
-"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 2, sloc = 864 }
+"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 2, sloc = 862 }
 "circuits/profiling.py" = { imp = 5, sloc = 87 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 123 }
 "core/__init__.py" = { bi = 1, sloc = 41 }
@@ -68,19 +68,19 @@ zero_sloc = 3103
 "integrations/basis_recipe.py" = { cmp = 1, sloc = 73 }
 "integrations/basis_report.py" = { bi = 7, sloc = 152 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 194 }
-"integrations/bloch.py" = { cmp = 4, sloc = 199 }
+"integrations/bloch.py" = { cmp = 4, sloc = 183 }
 "integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 252 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/excitations.py" = { sloc = 41 }
 "integrations/history.py" = { addsub = 4, cmp = 8, nloops = 1, sloc = 92 }
 "integrations/kspace.py" = { cmp = 2, nloops = 1, sloc = 79 }
-"integrations/measurement_scheme.py" = { sloc = 50 }
+"integrations/measurement_scheme.py" = { sloc = 36 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 78, category = "hand-off" }
 "integrations/real_time.py" = { addsub = 1, sloc = 47 }
 "integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 221 }
 "integrations/search.py" = { bi = 1, arith = 2, arithmax = 2, cmp = 6, nloops = 1, sloc = 124 }
-"integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 96 }
+"integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 94 }
 "integrations/tapering.py" = { sloc = 13 }
 "integrations/transfer.py" = { cmp = 2, sloc = 86 }
 "integrations/wannier.py" = { cmp = 6, tern = 1, nloops = 1, sloc = 270 }
@@ -99,8 +99,8 @@ zero_sloc = 3103
 "pseudopotentials/diagnostics.py" = { cmp = 1, sloc = 75, category = "hand-off" }
 "pseudopotentials/diffuse.py" = { cmp = 7, tern = 1, nloops = 1, sloc = 207, category = "validation" }
 "pseudopotentials/environment.py" = { sloc = 196, category = "hand-off" }
-"pseudopotentials/families.py" = { sloc = 152, category = "validation" }
-"pseudopotentials/generation.py" = { cmp = 1, nloops = 1, sloc = 125, category = "validation" }
+"pseudopotentials/families.py" = { sloc = 151, category = "validation" }
+"pseudopotentials/generation.py" = { cmp = 1, nloops = 1, sloc = 121, category = "validation" }
 "pseudopotentials/io.py" = { addsub = 1, nloops = 1, sloc = 136, category = "hand-off" }
 "pseudopotentials/library_cli.py" = { acomp = 1, arith = 1, arithmax = 1, addsub = 2, cmp = 2, tern = 1, nloops = 1, sloc = 180, category = "hand-off" }
 "pseudopotentials/multipoles.py" = { sloc = 26, category = "hand-off" }
@@ -109,7 +109,7 @@ zero_sloc = 3103
 "pseudopotentials/paw.py" = { addsub = 2, cmp = 1, tern = 1, sloc = 213, category = "hand-off" }
 "pseudopotentials/record.py" = { addsub = 1, nloops = 1, sloc = 193, category = "hand-off" }
 "resources.py" = { bi = 2, cmp = 3, nloops = 1, sloc = 116 }
-"results.py" = { imp = 1, cmp = 6, tern = 1, nloops = 1, sloc = 547 }
+"results.py" = { imp = 1, cmp = 6, tern = 1, nloops = 1, sloc = 546 }
 "specifications.py" = { cmp = 1, sloc = 90 }
 "spinor_pool.py" = { sloc = 6 }
 "structure.py" = { cmp = 2, sloc = 92 }

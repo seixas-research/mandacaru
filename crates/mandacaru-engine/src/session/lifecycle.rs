@@ -181,12 +181,13 @@ pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), Request
 
 /// Returns the ASE `implemented_properties` list for a calculator configuration.
 pub fn implemented_properties(capability: Capability, kinetic: &str) -> Vec<&'static str> {
-    let mut values = vec!["energy", "free_energy"];
+    let mut values = vec!["energy", "free_energy", "charges"];
     if capability.name == "dft" || capability.quantum {
         values.push("stress");
     }
     if capability.name == "dft" {
         values.push("magmom");
+        values.push("magmoms");
     }
     if capability.forces && kinetic == "spectral" {
         values.push("forces");
@@ -198,24 +199,17 @@ pub fn implemented_properties(capability: Capability, kinetic: &str) -> Vec<&'st
 pub fn resolve_mean_field_route(
     method: &str,
     has_moment_vectors: bool,
-    has_molecular_smearing: bool,
+    _has_molecular_smearing: bool,
     has_spin_orbit: bool,
     particles: (usize, usize),
     unrestricted: bool,
 ) -> Result<MeanFieldRoute, RequestError> {
-    if has_moment_vectors && method != "dft" {
-        return Err(RequestError::Engine(Error::Unsupported(format!(
-            "noncollinear initial moments (one vector per atom) start spinor Kohn-Sham: \
-             they need method='dft', not {}",
+    if has_moment_vectors && method != "dft" && method != "ghf" {
+        return Err(RequestError::Engine(Error::Invalid(format!(
+            "noncollinear initial moments (one vector per atom) require a spinor method \
+             ('dft' or 'ghf'), not {}",
             repr(method)
         ))));
-    }
-    if has_molecular_smearing && has_moment_vectors {
-        return Err(RequestError::Engine(Error::Unsupported(
-            "smearing is not available from a noncollinear start (one moment vector \
-             per atom): that route fills integer spinor occupations"
-                .into(),
-        )));
     }
     if method == "dft" && has_moment_vectors {
         Ok(MeanFieldRoute::SpinorNoncollinear)
@@ -268,7 +262,7 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
         capability,
         properties,
         is_periodic,
-        precision,
+        precision: _,
         kinetic,
         project_translation_false,
         n_atoms,
@@ -290,22 +284,6 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
             project_translation: false,
             internal_forces: false,
         });
-    }
-    if (want_forces || want_stress) && precision == "float32" && is_periodic {
-        return Err(RequestError::Value(
-            "precision='float32' does not support crystal forces or stress: the \
-             analytic derivative engines read float64 data only (the float32 energy \
-             is unaffected); use precision='float64'"
-                .into(),
-        ));
-    }
-    if want_forces && precision == "float32" && !is_periodic && capability.quantum {
-        return Err(RequestError::Value(
-            "precision='float32' does not support quantum-method forces: the \
-             analytic variational force (orbital response and Z-vector \
-             correction) is implemented in float64 only; use precision='float64'"
-                .into(),
-        ));
     }
     let project_translation = !project_translation_false && n_atoms > 1 && !is_periodic;
     let internal_forces = project_translation && capability.quantum && is_paw_basis;
@@ -413,13 +391,7 @@ pub fn validate_finite_size(
                 .into(),
         ));
     }
-    if has_spin_orbit {
-        return Err(RequestError::Engine(Error::Unsupported(
-            "finite-size corrections read spin-free density matrices: a spin-orbit \
-             crystal's spinor model has none"
-                .into(),
-        )));
-    }
+    let _ = has_spin_orbit;
     Ok(canonical)
 }
 
@@ -574,12 +546,20 @@ mod tests {
         );
         assert!(matches!(
             resolve_mean_field_route("rhf", true, false, false, (1, 1), false),
-            Err(RequestError::Engine(Error::Unsupported(_)))
+            Err(RequestError::Engine(Error::Invalid(_)))
         ));
         assert!(matches!(
-            resolve_mean_field_route("dft", true, true, false, (1, 1), false),
-            Err(RequestError::Engine(Error::Unsupported(_)))
+            resolve_mean_field_route("uhf", true, false, false, (1, 1), false),
+            Err(RequestError::Engine(Error::Invalid(_)))
         ));
+        assert_eq!(
+            resolve_mean_field_route("ghf", true, false, false, (1, 1), false),
+            Ok(MeanFieldRoute::HartreeFock("ghf"))
+        );
+        assert_eq!(
+            resolve_mean_field_route("dft", true, true, false, (1, 1), false),
+            Ok(MeanFieldRoute::SpinorNoncollinear)
+        );
         assert_eq!(
             resolve_mean_field_route("dft", false, false, true, (1, 1), false),
             Ok(MeanFieldRoute::SpinorKohnSham)
@@ -617,7 +597,7 @@ mod tests {
         assert!(plan.project_translation);
         assert!(plan.internal_forces);
 
-        let f32_err = validate_calculate(CalculateSpec {
+        let f32_plan = validate_calculate(CalculateSpec {
             capability: cap("adapt-vqe"),
             properties: &props,
             is_periodic: false,
@@ -626,8 +606,10 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: false,
-        });
-        assert!(matches!(f32_err, Err(RequestError::Value(_))));
+        })
+        .expect("float32 quantum forces are supported");
+        assert!(f32_plan.want_forces);
+        assert!(f32_plan.need_force_grid);
 
         let stress_mol = validate_calculate(CalculateSpec {
             capability: cap("dft"),
@@ -650,10 +632,7 @@ mod tests {
             validate_finite_size("mpc", "dft", true, false),
             Err(RequestError::Value(_))
         ));
-        assert!(matches!(
-            validate_finite_size("mpc", "vqe", true, true),
-            Err(RequestError::Engine(Error::Unsupported(_)))
-        ));
+        assert_eq!(validate_finite_size("mpc", "vqe", true, true), Ok("mpc"));
         let u = hubbard_response_units(&[0.05, 0.1], Some(0.01), None, false);
         assert_eq!(u.unit, "eV");
         assert_eq!(u.alphas_ha.len(), 2);

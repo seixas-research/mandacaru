@@ -195,6 +195,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bloch::paw_supercell_integrals, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_supercell, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_bands, m)?)?;
+    m.add_function(wrap_pyfunction!(bloch::bloch_correlated_bands, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_spectral_function, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::bloch_path_spectral_function, m)?)?;
     m.add_function(wrap_pyfunction!(bloch::tetrahedron_dos, m)?)?;

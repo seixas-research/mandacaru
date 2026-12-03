@@ -488,3 +488,82 @@ fn the_factorization_report_describes_the_cholesky_pivots_it_holds() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
+    use mandacaru_math::storage::{Precision, RealSamples};
+    use mandacaru_molecular::integrals::Eri;
+    let lih = Geometry::new(
+        vec![3, 1],
+        vec![[3.0, 3.0, 2.2], [3.0, 3.0, 3.8]],
+        [[6.0, 0., 0.], [0., 6.0, 0.], [0., 0., 6.0]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&lih, [0.35 / 0.529177210903; 3], false, false).unwrap();
+
+    let run = |precision: Precision| {
+        let ctx = Context::new(Some(1), 512 << 20).unwrap();
+        let integrals = MolecularIntegrals::new(
+            &ctx,
+            lih.clone(),
+            grid.clone(),
+            r#"{"name":"HAO"}"#,
+            "spectral",
+            None,
+            precision,
+        )
+        .unwrap();
+        let eri = integrals.eri().unwrap();
+        let is_f32 = matches!(
+            eri.as_ref(),
+            Eri::Cholesky {
+                factors: RealSamples::Float32(_),
+                ..
+            }
+        );
+        let rhf_res = integrals
+            .mean_field("rhf", [2, 2], &ScfOptions::default())
+            .unwrap();
+        let rhf = rhf_res.electronic_energy + integrals.nuclear;
+        let uhf = integrals
+            .mean_field("uhf", [2, 1], &ScfOptions::default())
+            .unwrap()
+            .electronic_energy
+            + integrals.nuclear;
+        let vqe = rhf_res
+            .model(&integrals)
+            .unwrap()
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap()
+            .solve(&SolveOptions::default(), None)
+            .unwrap()
+            .energy;
+        (is_f32, rhf, uhf, vqe, ctx.memory_peak())
+    };
+
+    let (is_f32_64, rhf64, uhf64, vqe64, peak64) = run(Precision::Float64);
+    let (is_f32_32, rhf32, uhf32, vqe32, peak32) = run(Precision::Float32);
+    assert!(!is_f32_64);
+    assert!(is_f32_32);
+    assert!(
+        (rhf32 - rhf64).abs() < 1e-5,
+        "RHF dE = {:e}",
+        (rhf32 - rhf64).abs()
+    );
+    assert!(
+        (uhf32 - uhf64).abs() < 1e-5,
+        "UHF dE = {:e}",
+        (uhf32 - uhf64).abs()
+    );
+    assert!(
+        (vqe32 - vqe64).abs() < 1e-4,
+        "VQE dE = {:e}",
+        (vqe32 - vqe64).abs()
+    );
+    assert!(
+        peak32 < peak64,
+        "peak32={peak32} should be < peak64={peak64}"
+    );
+}

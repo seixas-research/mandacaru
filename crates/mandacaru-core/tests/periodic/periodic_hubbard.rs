@@ -830,3 +830,83 @@ fn orthonormal_projector_filled_shell_snapshot_and_spinor_parity() {
         "crystal collinear vs spinor orthonormal occupation parity: {occ_diff:.3e}"
     );
 }
+
+#[test]
+fn float32_crystal_dft_plus_u_matches_float64() {
+    let ctx = context();
+    let datasets: Vec<_> = ["Cu", "H"]
+        .iter()
+        .map(|s| std::sync::Arc::new(crate::setup_shells_support::dataset(&ctx, "lda-sr", s)))
+        .collect();
+    let opts = Options {
+        width: 0.05 / HARTREE_EV,
+        ..Default::default()
+    };
+    for (label, spec) in [
+        (
+            "dudarev",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "dudarev"}}"#,
+        ),
+        (
+            "liechtenstein",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "liechtenstein"}}"#,
+        ),
+        (
+            "amf",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "amf"}}"#,
+        ),
+        (
+            "orthonormal",
+            r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.0, "projector": "orthonormal"}}"#,
+        ),
+    ] {
+        let build = |precision: &str| {
+            let input = mandacaru_periodic::setup::SetupInput {
+                mesh: None,
+                recipes: None,
+                projector_basis: "raw".into(),
+                lattice: nalgebra::Matrix3::from_diagonal(&nalgebra::Vector3::new(7.5, 7.5, 7.5)),
+                grid_shape: [16, 16, 16],
+                atoms: vec![
+                    mandacaru_periodic::setup::AtomSpec {
+                        species: 0,
+                        symbol: "Cu".into(),
+                        fractional: [0.15, 0.2, 0.2],
+                        moment: 0.0,
+                    },
+                    mandacaru_periodic::setup::AtomSpec {
+                        species: 1,
+                        symbol: "H".into(),
+                        fractional: [0.50, 0.2, 0.2],
+                        moment: 0.0,
+                    },
+                ],
+                kpoints_frac: vec![[0.0, 0.0, 0.0]],
+                weights: vec![1.0],
+                functional: "lda".into(),
+                precision: precision.into(),
+                basis_size: "SZ".into(),
+                spinor: false,
+                spin: false,
+                symmetry: false,
+                collinear: Default::default(),
+                filter_cutoff: None,
+                sigma: None,
+                dataset_files: None,
+                hubbard_u: Some(mandacaru_models::hubbard_request::Request::parse(spec).unwrap()),
+                charge: None,
+            };
+            let c = mandacaru_periodic::setup::create_setup(&ctx, input, datasets.clone())
+                .unwrap()
+                .build(&ctx)
+                .unwrap();
+            let res = c.solve(&opts).unwrap();
+            assert!(res.converged, "{label} {precision} did not converge");
+            res.free_energy
+        };
+        let e64 = build("float64");
+        let e32 = build("float32");
+        let de = (e32 - e64).abs();
+        assert!(de < 1e-5, "{label} crystal |dE| = {de:.3e} Ha");
+    }
+}

@@ -1223,6 +1223,16 @@
   },
   {
     "category": "algorithms",
+    "key": "GouldBucko2016",
+    "entry": "@article{GouldBucko2016,\n  author  = {Gould, Tim and Bu{\\v{c}}ko, Tom{\\'a}{\\v{s}}},\n  title   = {{$C_6$} Coefficients and Dipole Polarizabilities for All Atoms and Many Ions in Rows 1--6 of the Periodic Table},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {12},\n  pages   = {3603--3613},\n  year    = {2016},\n  doi     = {10.1021/acs.jctc.6b00361}\n}",
+    "note": "the free-atom polarizabilities and C6 coefficients across rows 1--6 of the periodic table (vdw='ts')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
     "key": "Cordero2008",
     "entry": "@article{Cordero2008,\n  author  = {Cordero, Beatriz and G{\\'o}mez, Ver{\\'o}nica and\n             Platero-Prats, Ana E. and Rev{\\'e}s, Marc and\n             Echeverr{\\'i}a, Jorge and Cremades, Eduard and\n             Barrag{\\'a}n, Flavia and Alvarez, Santiago},\n  title   = {Covalent radii revisited},\n  journal = {Dalton Trans.},\n  pages   = {2832--2838},\n  year    = {2008},\n  doi     = {10.1039/b801115j}\n}",
     "note": "the covalent radii of the PAW dataset quality diagnostics (paw::diagnose::quality)",
@@ -2076,6 +2086,47 @@
     "topics": [
       "code",
       "mps"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Tkatchenko2012",
+    "entry": "@article{Tkatchenko2012,\n  author  = {Tkatchenko, Alexandre and DiStasio, Jr., Robert A. and Car, Roberto and Scheffler, Matthias},\n  title   = {Accurate and Efficient Method for Many-Body van der {Waals} Interactions},\n  journal = {Phys. Rev. Lett.},\n  volume  = {108},\n  pages   = {236402},\n  year    = {2012},\n  doi     = {10.1103/PhysRevLett.108.236402}\n}",
+    "note": "the Many-Body Dispersion (MBD) method using coupled quantum harmonic oscillators and self-consistent screening",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Ambrosetti2014",
+    "entry": "@article{Ambrosetti2014,\n  author  = {Ambrosetti, Alberto and Reilly, Anthony M. and DiStasio, Jr., Robert A. and Tkatchenko, Alexandre},\n  title   = {Long-range correlation energy calculated from coupled atomic response functions},\n  journal = {J. Chem. Phys.},\n  volume  = {140},\n  pages   = {18A508},\n  year    = {2014},\n  doi     = {10.1063/1.4865104}\n}",
+    "note": "range-separated self-consistent screening Many-Body Dispersion (MBD@rsSCS, vdw='mbd')",
+    "verified": true,
+    "topics": [
+      "dispersion"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Bucko2016",
+    "entry": "@article{Bucko2016,\n  author  = {Bu{\\v{c}}ko, Tom{\\'a}{\\v{s}} and Leb{\\`e}gue, S{\\'e}bastien and Gould, Tim and {\\'A}ngy{\\'a}n, J{\\'a}nos G.},\n  title   = {Many-body dispersion corrections for periodic systems: an efficient reciprocal space implementation},\n  journal = {J. Phys.: Condens. Matter},\n  volume  = {28},\n  pages   = {045201},\n  year    = {2016},\n  doi     = {10.1088/0953-8984/28/4/045201}\n}",
+    "note": "periodic reciprocal-space MBD@rsSCS implementation, analytical nuclear forces and stress tensor (vdw='mbd')",
+    "verified": true,
+    "topics": [
+      "dispersion",
+      "periodic"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Gould2016",
+    "entry": "@article{Gould2016,\n  author  = {Gould, Tim and Leb{\\`e}gue, S{\\'e}bastien and {\\'A}ngy{\\'a}n, J{\\'a}nos G. and Bu{\\v{c}}ko, Tom{\\'a}{\\v{s}}},\n  title   = {A Fractionally Ionic Approach to Polarizability and van der {Waals} Many-Body Dispersion Calculations},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {12},\n  pages   = {5920--5930},\n  year    = {2016},\n  doi     = {10.1021/acs.jctc.6b00925}\n}",
+    "note": "smooth eigenvalue remapping for negative QHO modes and fractional-ionic polarizability model (vdw='mbd')",
+    "verified": true,
+    "topics": [
+      "dispersion"
     ]
   }
 ]

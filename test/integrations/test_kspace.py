@@ -83,7 +83,7 @@ class TestTheStructureBeforeAnyRun:
         assert not path.complete and path.missing == ("X", "M") and len(path.kpoints) == 4
 
     def test_explicit_points_make_a_path_on_any_lattice(self):
-        atoms = Atoms("H", positions=[[0, 0, 0]], cell=[[2.0, 0, 0], [0.7, 2.9, 0], [0, 0, 9.0]],
+        atoms = Atoms("H", positions=[[0, 0, 0]], cell=[[2.0, 0, 0], [-0.7, 2.9, 0], [0, 0, 9.0]],
                       pbc=[True, True, False])
         atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
                                grid_spacing=0.35, kpts={"size": (4, 4, 1), "gamma": True},
@@ -93,6 +93,37 @@ class TestTheStructureBeforeAnyRun:
         path = atoms.calc.band_path([("A", (0, 0, 0)), ("B", (0.5, 0, 0))])
         assert path.convention == "explicit" and path.labels == ("A", "B")
         assert len(path.kpoints) == 3
+
+    def test_oblique_centered_rectangular_monoclinic_base_centered_and_triclinic_match_ase(self):
+        from ase.lattice import CRECT, MCL, MCLC, OBL, ORCC, TRI
+        from mandacaru import _native
+
+        cases = [
+            (OBL(3.0, 4.0, 70.0), [True, True, False], "oblique"),
+            (CRECT(3.0, 70.0), [True, True, False], "centered-rectangular"),
+            (ORCC(3.0, 4.0, 5.0), [True, True, True], "base-centered-orthorhombic"),
+            (MCL(3.0, 4.0, 5.0, 75.0), [True, True, True], "monoclinic"),
+            (MCLC(3.0, 4.0, 5.0, 75.0), [True, True, True], "base-centered-monoclinic"),
+            (TRI(3.0, 4.0, 5.0, 75.0, 80.0, 82.0), [True, True, True], "triclinic"),
+        ]
+        for lat, pbc, expected_prefix in cases:
+            cell = lat.tocell()
+            if not pbc[2]:
+                cell_arr = cell.array.copy()
+                cell_arr[2, 2] = 15.0
+            else:
+                cell_arr = cell.array
+            ase_bp = lat.bandpath(npoints=20)
+            atoms = Atoms("H", positions=[[0, 0, 0]], cell=cell_arr, pbc=pbc)
+            atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+                                   grid_spacing=0.35, kpts={"size": (2, 2, 1 if not pbc[2] else 2), "gamma": True},
+                                   trace=False)
+            bp = atoms.calc.band_path()
+            assert bp.convention.startswith(expected_prefix), (bp.convention, expected_prefix)
+            assert "".join(bp.labels).replace("|", "") == ase_bp.path.replace(",", "")
+            native_bp = _native.ase_band_path(np.ascontiguousarray(cell_arr, dtype=float), pbc, 20)
+            for label, pt in lat.get_special_points().items():
+                np.testing.assert_allclose(native_bp["special_points"][label], pt, atol=1e-12)
 
     @pytest.mark.parametrize("bad, message", [
         ("GXQ", "no high-symmetry point"), ("G", "at least two"), ("GX,", "empty run"),

@@ -507,3 +507,157 @@ fn the_box_scatter_of_the_hao_supercell_is_measured_against_its_band_limit() {
         }
     }
 }
+
+#[test]
+fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
+    use mandacaru_molecular::double_factorized::Representation;
+    use mandacaru_molecular::periodic::{bloch_spectral, correlated_bands};
+    use mandacaru_quantum::{model::ProblemOptions, ModelProblem, SolveOptions};
+
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    let primitive = Geometry::new(
+        vec![1, 1],
+        vec![[0., 0., 0.], [0.74, 0., 0.]],
+        [[2.4, 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [true, false, false],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let integrals = MolecularIntegrals::supercell(
+        &ctx,
+        &primitive,
+        [2, 1, 1],
+        r#"{"name":"HAO"}"#,
+        0.45 / BOHR,
+        None,
+        Precision::Float64,
+    )
+    .unwrap();
+    let rhf = integrals
+        .mean_field(
+            "rhf",
+            [2, 2],
+            &ScfOptions {
+                tolerance: 1e-12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (model, momentum) = rhf
+        .bloch_model(&integrals, None, Representation::Dense)
+        .unwrap();
+    let problem = model
+        .problem_with(
+            &ctx,
+            &ProblemOptions {
+                bloch_momentum: Some(momentum),
+                ..crate::point_group_support::adapt_options()
+            },
+        )
+        .unwrap();
+    let solved = problem
+        .solve(
+            &SolveOptions {
+                adapt: true,
+                max_growth: 8,
+                gradient_tolerance: Some(1e-6),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let basis = problem.register("correlated bands").unwrap();
+    let mandacaru_algebra::State::Float64(state_buf) = &solved.state else {
+        panic!("expected float64 state");
+    };
+    let occ_state: Vec<(u64, C64)> = basis
+        .indices
+        .as_slice()
+        .iter()
+        .zip(state_buf.as_slice().iter())
+        .filter(|(_, c)| c.norm_sqr() > 0.)
+        .map(|(&ket, &c)| (problem.encoding.decode(ket), c))
+        .collect();
+    let supercell = integrals.supercell.as_ref().unwrap();
+    let mesh_k = supercell.kpoints();
+    let spec = bloch_spectral(&ctx, &integrals, &rhf, &model, &occ_state, &mesh_k, 64).unwrap();
+    let (qp_energy, _, _) = spec.summary();
+    let on_mesh =
+        correlated_bands(&ctx, &integrals, &rhf, &model, &occ_state, &mesh_k, 64).unwrap();
+    let n = spec.n_primitive;
+    for k_idx in 0..mesh_k.len() {
+        let mut expected: Vec<f64> = (0..n).map(|nu| qp_energy[(k_idx * n + nu) * 2]).collect();
+        expected.sort_by(f64::total_cmp);
+        for b in 0..n {
+            let got = on_mesh.eigenvalues[k_idx * n + b];
+            assert!(
+                (got - expected[b]).abs() < 1e-10,
+                "mesh k={k_idx} band={b}: {got} vs {}",
+                expected[b]
+            );
+        }
+    }
+    let path_k = [
+        [0.0, 0.0, 0.0],
+        [0.125, 0.0, 0.0],
+        [0.25, 0.0, 0.0],
+        [0.375, 0.0, 0.0],
+        [0.5, 0.0, 0.0],
+    ];
+    let shifted_k: Vec<[f64; 3]> = path_k.iter().map(|k| [k[0] + 1.0, k[1], k[2]]).collect();
+    let bands_path =
+        correlated_bands(&ctx, &integrals, &rhf, &model, &occ_state, &path_k, 64).unwrap();
+    let bands_shifted =
+        correlated_bands(&ctx, &integrals, &rhf, &model, &occ_state, &shifted_k, 64).unwrap();
+    for (a, b) in bands_path
+        .eigenvalues
+        .iter()
+        .zip(&bands_shifted.eigenvalues)
+    {
+        assert!((a - b).abs() < 1e-12, "periodicity miss: {a} vs {b}");
+    }
+    let mf_path = mean_field_bands(&integrals, &rhf, &path_k).unwrap();
+    let max_shift = bands_path
+        .eigenvalues
+        .iter()
+        .zip(&mf_path.eigenvalues)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_shift > 1e-4,
+        "expected non-zero correlation shift, got {max_shift}"
+    );
+}
+
+#[test]
+fn charged_bvk_supercell_uses_neutralizing_background_and_converges_with_cell_size() {
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let mut energies = Vec::new();
+    for length in [3.5, 5.0] {
+        let primitive = Geometry::new(
+            vec![2],
+            vec![[0.; 3]],
+            [[length, 0., 0.], [0., length, 0.], [0., 0., length]],
+            [true, true, true],
+            LengthUnit::Angstrom,
+        )
+        .unwrap();
+        let integrals = supercell(&ctx, &primitive, [1, 1, 1], 0.35);
+        let particles = integrals.particles(1, 1.0, None).unwrap();
+        assert_eq!(particles, [1, 0]);
+        let uhf = integrals
+            .mean_field("uhf", particles, &ScfOptions::default())
+            .unwrap();
+        assert!(
+            uhf.converged,
+            "charged BvK supercell L={length} did not converge"
+        );
+        let e = uhf.total_free_energy(&integrals);
+        assert!(e.is_finite());
+        energies.push((length, e));
+    }
+    assert!(
+        (energies[1].1 - energies[0].1).abs() < 0.2,
+        "charged supercell energies diverged: {energies:?}"
+    );
+}

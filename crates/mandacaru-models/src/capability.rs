@@ -21,6 +21,12 @@ pub enum Feature {
     TsWithRvv10,
     /// `vdw="ts"` on a functional without a damping range `s_R`.
     TsUnparametrized,
+    /// Many-Body Dispersion (`vdw="mbd"`).
+    Mbd,
+    /// `vdw="mbd"` on a functional that already carries nonlocal correlation.
+    MbdWithRvv10,
+    /// `vdw="mbd"` on a functional without a default `\beta` and no explicit `mbd_beta`.
+    MbdUnparametrized,
     /// The relativistic exchange correction on a functional other than LDA or PBE.
     RelativisticExchange,
 }
@@ -132,11 +138,25 @@ pub const REFUSALS: &[Refusal] = &[
         "Tkatchenko-Scheffler dispersion correction is not parametrized for XC functional {xc:?}",
     ),
     row(
+        MbdWithRvv10,
+        System::Any,
+        Options,
+        Invalid,
+        "cannot combine vdw='mbd' with an rvv10 functional",
+    ),
+    row(
+        MbdUnparametrized,
+        System::Any,
+        Energy,
+        Unsupported,
+        "Many-Body Dispersion (MBD@rsSCS) is not parametrized for XC functional {xc:?}; pass mbd_beta explicitly",
+    ),
+    row(
         RelativisticExchange,
         System::Any,
         Options,
         Invalid,
-        "relativistic exchange is defined for lda and pbe",
+        "relativistic exchange is defined for lda, pbe, and r2scan",
     ),
 ];
 
@@ -169,7 +189,10 @@ impl Feature {
             Ts => "Tkatchenko-Scheffler dispersion (vdw='ts')",
             TsWithRvv10 => "vdw='ts' with an rvv10 functional",
             TsUnparametrized => "vdw='ts' with a functional without s_R",
-            RelativisticExchange => "relativistic exchange beyond lda and pbe",
+            Mbd => "Many-Body Dispersion (vdw='mbd')",
+            MbdWithRvv10 => "vdw='mbd' with an rvv10 functional",
+            MbdUnparametrized => "vdw='mbd' with a functional without beta",
+            RelativisticExchange => "relativistic exchange beyond lda, pbe, and r2scan",
         }
     }
 }
@@ -223,6 +246,9 @@ keyed!(Feature {
     Ts => "ts",
     TsWithRvv10 => "ts_with_rvv10",
     TsUnparametrized => "ts_unparametrized",
+    Mbd => "mbd",
+    MbdWithRvv10 => "mbd_with_rvv10",
+    MbdUnparametrized => "mbd_unparametrized",
     RelativisticExchange => "relativistic_exchange",
 });
 keyed!(System {
@@ -267,6 +293,10 @@ mod tests {
         assert!(!refused(Ts, System::Molecule, Energy));
         assert!(!refused(Ts, System::Crystal, Stress));
         assert!(refused(TsWithRvv10, System::Crystal, Options));
+        assert!(!refused(Mbd, System::Molecule, Energy));
+        assert!(!refused(Mbd, System::Crystal, Stress));
+        assert!(refused(MbdWithRvv10, System::Crystal, Options));
+        assert!(refused(MbdUnparametrized, System::Any, Energy));
         assert!(!refused(Rvv10, System::Molecule, RealTime));
         assert!(!refused(Rvv10, System::Crystal, RealTime));
         let error = check(Hybrid, System::Crystal, RealTime, "hse06").unwrap_err();
@@ -281,5 +311,10 @@ mod tests {
         assert!(quoted.to_string().ends_with("XC functional \"hse06\""));
         let invalid = check(TsWithRvv10, System::Any, Options, "pbe+rvv10").unwrap_err();
         assert!(matches!(invalid, Error::Invalid(_)));
+        let mbd_quoted = check(MbdUnparametrized, System::Any, Energy, "r2scan").unwrap_err();
+        assert!(matches!(mbd_quoted, Error::Unsupported(_)));
+        assert!(mbd_quoted.to_string().contains("\"r2scan\""));
+        let mbd_invalid = check(MbdWithRvv10, System::Any, Options, "pbe+rvv10").unwrap_err();
+        assert!(matches!(mbd_invalid, Error::Invalid(_)));
     }
 }

@@ -112,3 +112,118 @@ fn hse06_spin_polarized() {
 fn hse06_spin_orbit() {
     assert_restoring("HSE06 SOC", &silicon_forces("pbe-fr", "hse06", false, true));
 }
+
+#[test]
+fn crystal_ghost_atom_lowers_energy_and_matches_central_fd() {
+    use mandacaru_periodic::setup::parse::{
+        create_setup_with_ghosts, parse_ghosts_json, parse_input_json,
+    };
+
+    let ctx = context();
+    let path = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
+        .join("lda-sr")
+        .join("H.parquet");
+    let digest = mandacaru_paw::digest::dataset_content_sha256(&ctx, &path).unwrap();
+    let ds = Arc::new(dataset(&ctx, "lda-sr", "H"));
+    let base_json = |with_ghost: bool, ghost_x: f64| {
+        let mut atoms = vec![serde_json::json!({
+            "species": 0,
+            "symbol": "H",
+            "fractional": [0.0, 0.0, 0.0],
+        })];
+        let mut files = vec![serde_json::json!([path.to_string_lossy(), digest])];
+        let mut obj = serde_json::json!({
+            "lattice": [6.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 6.0],
+            "grid_shape": [10, 10, 10],
+            "atoms": atoms,
+            "kpoints": [{"fractional": [0.0, 0.0, 0.0], "weight": 1.0}],
+            "functional": "lda",
+            "precision": "float64",
+            "basis_size": "SZ",
+            "spin": false,
+            "symmetry": false,
+            "dataset_files": files,
+        });
+        if with_ghost {
+            atoms.push(serde_json::json!({
+                "species": 0,
+                "symbol": "H",
+                "fractional": [ghost_x, 0.0, 0.0],
+            }));
+            files.push(serde_json::json!([path.to_string_lossy(), digest]));
+            obj["atoms"] = serde_json::Value::Array(atoms);
+            obj["dataset_files"] = serde_json::Value::Array(files);
+            obj["ghosts"] = serde_json::json!([1]);
+        }
+        obj
+    };
+
+    let setup_no_ghost = create_setup_with_ghosts(
+        &ctx,
+        parse_input_json(&base_json(false, 0.0)).unwrap(),
+        vec![[0., 0., 1.]],
+        vec![false],
+        vec![ds.clone()],
+    )
+    .unwrap();
+    let crystal_no_ghost = setup_no_ghost.build(&ctx).unwrap();
+    let state_no_ghost = crystal_no_ghost.solve(&Options::default()).unwrap();
+    assert!(state_no_ghost.converged);
+
+    let ghost_json = base_json(true, 0.25);
+    let mut ghost_input = parse_input_json(&ghost_json).unwrap();
+    ghost_input.dataset_files = Some(vec![(path.to_string_lossy().into_owned(), digest.clone())]);
+    let setup_ghost = create_setup_with_ghosts(
+        &ctx,
+        ghost_input,
+        vec![[0., 0., 1.], [0., 0., 1.]],
+        parse_ghosts_json(&ghost_json).unwrap(),
+        vec![ds.clone()],
+    )
+    .unwrap();
+    assert_eq!(setup_ghost.potentials[1].charge, 0.0);
+    let crystal_ghost = setup_ghost.build(&ctx).unwrap();
+    let state_ghost = crystal_ghost.solve(&Options::default()).unwrap();
+    assert!(state_ghost.converged);
+
+    // Variational basis enrichment lowers the total energy.
+    assert!(
+        state_ghost.energy < state_no_ghost.energy,
+        "ghost atom did not lower energy: {} vs {}",
+        state_ghost.energy,
+        state_no_ghost.energy
+    );
+
+    // Analytic forces match central finite differences (< 1e-5 Ha/Bohr).
+    let forces = response::forces(&crystal_ghost, &state_ghost).unwrap();
+    assert_eq!(forces.len(), 2);
+    assert!(
+        forces[1][0].abs() > 1e-6,
+        "ghost Pulay force should be nonzero"
+    );
+
+    let h_bohr = 1e-3;
+    let h_frac = h_bohr / 6.0;
+    let energy_at = |x_frac: f64| -> f64 {
+        let j = base_json(true, x_frac);
+        let s = create_setup_with_ghosts(
+            &ctx,
+            parse_input_json(&j).unwrap(),
+            vec![[0., 0., 1.], [0., 0., 1.]],
+            parse_ghosts_json(&j).unwrap(),
+            vec![ds.clone()],
+        )
+        .unwrap();
+        let c = s.build(&ctx).unwrap();
+        let st = c.solve(&Options::default()).unwrap();
+        assert!(st.converged);
+        st.energy
+    };
+    let fd_fx = -(energy_at(0.25 + h_frac) - energy_at(0.25 - h_frac)) / (2.0 * h_bohr);
+    assert!(
+        (forces[1][0] - fd_fx).abs() < 1e-5,
+        "ghost force mismatch: analytic={} vs fd={}",
+        forces[1][0],
+        fd_fx
+    );
+}

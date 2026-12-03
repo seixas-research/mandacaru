@@ -246,7 +246,7 @@ pub struct PawDataset {
     pub energies: BTreeMap<String, f64>,
     pub q_cut: f64,
     pub energy_offset: f64,
-    pub norm_deficit: f64,
+    pub norm_deficit: Option<f64>,
     pub xc: String,
     pub relativity: String,
     pub relativistic_exchange: bool,

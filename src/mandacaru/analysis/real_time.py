@@ -143,7 +143,7 @@ class RealTime:
         return _native.to_user_units(values, quantity, atomic_units=self._atomic_units)
 
     def _spectrum(self, energies, damping, window, kind):
-        signal = self._data["corrected_au" if self.periodic else "along_au"]
+        signal = self._data.get("spectrum_au", self._data["corrected_au" if self.periodic else "along_au"])
         values, _ = _native.time_spectrum(
             self._context, np.ascontiguousarray(signal, dtype=float),
             np.ascontiguousarray(energies, dtype=float),
@@ -209,9 +209,10 @@ class DielectricFunction:
         Every kernel but ``"independent"``: the largest ``|G|`` of the local fields, 1/Angstrom
         (1/Bohr); ``None`` for ``"independent"``.
     kernel : str
-        ``"hartree"`` (RPA with local fields), ``"bse"`` (the Bethe-Salpeter equation:
-        exchange and the statically screened direct term), ``"long-range"`` (the model kernel
-        ``-alpha / q^2``) or ``"independent"``.
+        ``"hartree"`` (RPA with local fields), ``"adiabatic"`` (local fields and the ALDA/PBE
+        exchange-correlation kernel for closed-shell LDA/GGA crystals), ``"bse"`` (the
+        Bethe-Salpeter equation: exchange and the statically screened direct term),
+        ``"long-range"`` (the model kernel ``-alpha / q^2``) or ``"independent"``.
     direction : list of float or None
         The direction of ``epsilon``; ``None`` the isotropic average.
     mesh, kpoints : tuple of int, int

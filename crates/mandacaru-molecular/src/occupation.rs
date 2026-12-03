@@ -32,23 +32,25 @@ pub const DEGENERACY_WINDOW: f64 = super::scf::AUFBAU_TOLERANCE;
 /// DIIS converges a degenerate frontier shell from the core guess (restricted O2, OH).
 pub const ANNEALING_START: f64 = 3e-3;
 
-/// Fermi-Dirac occupations (0 to 1) of `levels` (any order) holding `n` electrons of one spin,
-/// at `width` Hartree, with the electron count exact: the bisection's last 1e-13 Ha of the
-/// Fermi level is distributed over the fractional levels in proportion to `f (1 - f)`.
-pub fn fermi_dirac(levels: &[f64], n: usize, width: f64) -> Result<Vec<f64>> {
+/// Orbital occupations and generalized entropy `sum_i S((e_i - mu) / width)` of `levels`
+/// (any order) holding `n` electrons of one spin under `method` at `width` Hartree.
+pub fn occupations_and_entropy(
+    levels: &[f64],
+    n: usize,
+    method: Smearing,
+    width: f64,
+) -> Result<(Vec<f64>, f64)> {
     let size = levels.len();
     if n > size || !width.is_finite() || width <= 0. {
-        return Err(super::invalid(
-            "invalid occupation count or Fermi-Dirac width",
-        ));
+        return Err(super::invalid("invalid occupation count or smearing width"));
     }
     if n == 0 || n == size {
-        return Ok(vec![if n == 0 { 0. } else { 1. }; size]);
+        return Ok((vec![if n == 0 { 0. } else { 1. }; size], 0.));
     }
     let fill = |mu: f64| -> Vec<f64> {
         levels
             .iter()
-            .map(|e| Smearing::FermiDirac.occupation((e - mu) / width))
+            .map(|e| method.occupation((e - mu) / width))
             .collect()
     };
     // A gapped spectrum: the Fermi level of the exact solution is the middle of the gap (equal
@@ -57,28 +59,28 @@ pub fn fermi_dirac(levels: &[f64], n: usize, width: f64) -> Result<Vec<f64>> {
     // from the highest occupied level.
     let mut sorted = levels.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let mut f = fill(0.5 * (sorted[n - 1] + sorted[n]));
+    let mut mu = 0.5 * (sorted[n - 1] + sorted[n]);
+    let mut f = fill(mu);
     if (f.iter().sum::<f64>() - n as f64).abs() > 1e-12 {
-        let mu = fermi(
-            &[levels.to_vec()],
-            &[1.],
-            n as f64,
-            Smearing::FermiDirac,
-            width,
-            1.,
-        )?;
+        mu = fermi(&[levels.to_vec()], &[1.], n as f64, method, width, 1.)?;
         f = fill(mu);
     }
     let deficit = n as f64 - f.iter().sum::<f64>();
-    let softness: Vec<f64> = f.iter().map(|f| f * (1. - f)).collect();
+    let softness: Vec<f64> = levels
+        .iter()
+        .map(|e| (-method.slope((e - mu) / width)).max(0.))
+        .collect();
     let total: f64 = softness.iter().sum();
     if deficit != 0. && total > 0. {
         for (f, s) in f.iter_mut().zip(&softness) {
-            *f = (*f + deficit * s / total).clamp(0., 1.);
+            *f += deficit * s / total;
+            if method != Smearing::MethfesselPaxton {
+                *f = f.clamp(0., 1.);
+            }
         }
     }
     // Levels within DEGENERACY_WINDOW of their neighbor are one degenerate shell, to which
-    // Fermi-Dirac gives one occupation; averaging it removes the rounding-level splitting that
+    // smearing gives one occupation; averaging it removes the rounding-level splitting that
     // the SCF would otherwise amplify by about U / (4 width) per iteration and that breaks the
     // symmetry of the shell (restricted O2's pi*, OH's beta pi on the axis).
     let mut order: Vec<usize> = (0..size).collect();
@@ -98,7 +100,18 @@ pub fn fermi_dirac(levels: &[f64], n: usize, width: f64) -> Result<Vec<f64>> {
         }
         first = last + 1;
     }
-    Ok(f)
+    let entropy_sum: f64 = levels
+        .iter()
+        .map(|e| method.entropy((e - mu) / width))
+        .sum();
+    Ok((f, entropy_sum))
+}
+
+/// Fermi-Dirac occupations (0 to 1) of `levels` (any order) holding `n` electrons of one spin,
+/// at `width` Hartree, with the electron count exact: the bisection's last 1e-13 Ha of the
+/// Fermi level is distributed over the fractional levels in proportion to `f (1 - f)`.
+pub fn fermi_dirac(levels: &[f64], n: usize, width: f64) -> Result<Vec<f64>> {
+    Ok(occupations_and_entropy(levels, n, Smearing::FermiDirac, width)?.0)
 }
 
 /// The Fermi-Dirac entropy `sum_i -f_i ln f_i - (1 - f_i) ln(1 - f_i)` of one spin channel.

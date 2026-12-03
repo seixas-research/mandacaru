@@ -2003,3 +2003,118 @@ fn irrep_blocked_unrestricted_roots_equal_the_unblocked_roots() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn float32_linear_response_matches_float64() {
+    use mandacaru_math::storage::Precision;
+    let ctx = Context::new(Some(1), 1 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+
+    let run = |prec: Precision| {
+        let integrals = MolecularIntegrals::new(
+            &ctx,
+            geometry.clone(),
+            grid.clone(),
+            r#"{"name":"HAO"}"#,
+            "spectral",
+            None,
+            prec,
+        )
+        .unwrap();
+        let state = integrals
+            .kohn_sham("pbe", [1, 1], false, &options())
+            .unwrap();
+        assert!(state.converged);
+        excitations(
+            &integrals,
+            &state,
+            &Request {
+                num_states: 1,
+                approximation: Approximation::Casida,
+                spin: Some(Spin::Singlet),
+                coupling: Kernel::Adiabatic,
+                tolerance: 1e-8,
+                max_iterations: 100,
+                irrep_blocks: Blocking::Auto,
+            },
+        )
+        .unwrap()
+    };
+
+    let e64 = run(Precision::Float64);
+    let e32 = run(Precision::Float32);
+    assert_eq!(e64.energies.len(), e32.energies.len());
+    for (a, b) in e64.energies.iter().zip(&e32.energies) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "float32 excitation {b} vs float64 {a}"
+        );
+    }
+}
+
+#[test]
+fn non_aufbau_stationary_reference_tda_matches_dense_hessian() {
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    let integrals = paw_hydrogen(&ctx, &[0]);
+    let mut non_aufbau = reference(&integrals, "lda");
+    // Minimal two-orbital H2 (sigma_g, sigma_u*): swapping HOMO and LUMO gives a stationary
+    // non-aufbau determinant because inversion symmetry keeps F(D) diagonal in {sigma_g, sigma_u*}.
+    let c0 = non_aufbau.coefficients[0].clone();
+    let mut swapped = DMatrix::<C64>::zeros(2, 2);
+    swapped.column_mut(0).copy_from(&c0.column(1));
+    swapped.column_mut(1).copy_from(&c0.column(0));
+    let occ = swapped.column(0);
+    let d_non_aufbau = occ * occ.adjoint() * C64::new(2., 0.);
+    non_aufbau.coefficients = vec![swapped.clone()];
+    non_aufbau.densities = vec![d_non_aufbau.clone()];
+    let f = reference_fock(&integrals, &non_aufbau, &[d_non_aufbau])
+        .unwrap()
+        .remove(0);
+    let f_mo = swapped.adjoint() * &f * &swapped;
+    assert!(
+        f_mo[(0, 1)].norm() < 1e-12,
+        "non-aufbau determinant must be stationary"
+    );
+    let e0 = f_mo[(0, 0)].re;
+    let e1 = f_mo[(1, 1)].re;
+    assert!(e0 > e1, "expected aufbau inversion, got e0={e0}, e1={e1}");
+    non_aufbau.energies = vec![vec![e0, e1]];
+    non_aufbau.aufbau_inversion = Some(e0 - e1);
+
+    let op = Response::new(&integrals, &non_aufbau, Spin::Singlet, Kernel::Adiabatic).unwrap();
+    let mut x = DMatrix::<f64>::zeros(1, 1);
+    x[(0, 0)] = 1.0;
+    let ax = op.resonant(&x).unwrap();
+    let dense_eig = ax[(0, 0)];
+
+    let Err(err) = excitations(
+        &integrals,
+        &non_aufbau,
+        &Request {
+            num_states: 1,
+            approximation: Approximation::TammDancoff,
+            spin: Some(Spin::Singlet),
+            coupling: Kernel::Adiabatic,
+            tolerance: 1e-12,
+            max_iterations: 50,
+            irrep_blocks: Blocking::Off,
+        },
+    ) else {
+        panic!("expected non-positive root error on non-aufbau reference");
+    };
+    let msg = err.to_string();
+    let expected = format!("{dense_eig:.6e}");
+    assert!(
+        msg.contains("non-positive root") && msg.contains(&expected),
+        "expected instability guard with dense root {expected}, got: {msg}"
+    );
+}

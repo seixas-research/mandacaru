@@ -124,9 +124,13 @@ def test_spinor_r2scan_propagates_with_norm_and_energy():
     assert np.all(np.isfinite(rt.dipole))
 
 
-def test_the_hartree_kernel_refuses_what_it_cannot_freeze():
-    with pytest.raises(NotImplementedError, match="meta-GGA"):
-        hydrogen(xc="r2scan").calc.get_real_time(duration=0.1, kernel="hartree")
+def test_the_hartree_kernel_runs_meta_gga_and_refuses_what_it_cannot_freeze():
+    rt = hydrogen(xc="r2scan").calc.get_real_time(duration=0.1, kernel="hartree")
+    assert rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
+    with pytest.raises(NotImplementedError, match="Hartree-Fock"):
+        hydrogen(method="rhf", xc=None).calc.get_real_time(duration=0.1, kernel="hartree")
+    with pytest.raises(NotImplementedError, match="hybrid"):
+        hydrogen(xc="hse06").calc.get_real_time(duration=0.1, kernel="hartree")
 
 
 BOHR = 0.529177210903
@@ -183,8 +187,6 @@ def test_direction_all_gives_the_tensor_of_three_runs(tmp_path):
     assert epsilon.shape == (8, 3, 3) and np.all(np.isfinite(epsilon))
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["real_time"]
     assert len(str(block["diamagnetic_sum"]).split()) == 3
-    with pytest.raises(NotImplementedError, match="all"):
-        hydrogen().calc.get_real_time(duration=0.1, time_step=0.01, direction="all")
 
 
 def test_a_crystal_refuses_the_length_gauge_and_the_spin_kick():
@@ -240,6 +242,9 @@ def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):
     ].startswith("whole mesh (the Bethe-Salpeter")
     model = atoms.calc.get_dielectric_function([5.0], kernel="long-range", damping=1.0)
     assert model.kernel == "long-range" and model.alpha > 0 and view.alpha is None
+    adiabatic = atoms.calc.get_dielectric_function([5.0], kernel="adiabatic", damping=1.0)
+    assert adiabatic.kernel == "adiabatic" and adiabatic.static_tensor[0, 0] > 1.0
+    assert not np.isclose(adiabatic.static_tensor[0, 0], view.static_tensor[0, 0])
     with pytest.raises(ValueError, match="long-range"):
         atoms.calc.get_dielectric_function([5.0], alpha=0.2)
     with pytest.raises(ValueError, match="hartree"):
@@ -266,3 +271,34 @@ def test_a_crystal_rvv10_propagates_and_r2scan_has_dielectric_and_bse():
         assert np.all(np.isfinite(view.tensor)) and view.static_tensor[0, 0] > 1.0
     excitons = meta.calc.get_excitations(1)
     assert len(excitons.energies) == 1 and np.all(np.isfinite(excitons.energies))
+
+
+def test_molecular_real_time_direction_all_matches_single_axis_runs():
+    mol = hydrogen()
+    rt_all = mol.calc.get_real_time(duration=0.3, time_step=0.01, direction="all")
+    assert not rt_all.periodic
+    assert rt_all.dipole.ndim == 3 and rt_all.dipole.shape[1:] == (3, 3)
+    assert rt_all.momentum.shape == rt_all.dipole.shape
+    assert rt_all.along.shape == (len(rt_all.times), 3)
+    assert rt_all.energy.shape == (len(rt_all.times), 3)
+    assert rt_all.norm_error.shape == (len(rt_all.times), 3)
+    energies = np.array([5.0, 10.0])
+    alpha_all = rt_all.polarizability(energies, damping=0.5)
+    assert alpha_all.shape == (2, 3, 3)
+    for col, axis in enumerate(("x", "y", "z")):
+        single = mol.calc.get_real_time(duration=0.3, time_step=0.01, direction=axis)
+        assert np.allclose(rt_all.dipole[:, :, col], single.dipole, atol=1e-12, rtol=0)
+        assert np.allclose(rt_all.along[:, col], single.along, atol=1e-12, rtol=0)
+        assert np.allclose(rt_all.energy[:, col], single.energy, atol=1e-12, rtol=0)
+        assert np.allclose(alpha_all[:, col, col], single.polarizability(energies, damping=0.5), atol=1e-12, rtol=0)
+
+
+def test_save_crystal_load_crystal_runs_real_time(tmp_path):
+    snap = tmp_path / "chain.json"
+    atoms = chain(tmp_path, save_crystal=str(snap))
+    in_mem = atoms.calc.get_real_time(duration=0.3, time_step=0.01, direction="x")
+
+    reloaded = chain(tmp_path / "reload", load_crystal=str(snap))
+    from_snap = reloaded.calc.get_real_time(duration=0.3, time_step=0.01, direction="x")
+    assert np.allclose(in_mem.current, from_snap.current, atol=1e-10, rtol=1e-10)
+    assert np.allclose(in_mem.along, from_snap.along, atol=1e-10, rtol=1e-10)

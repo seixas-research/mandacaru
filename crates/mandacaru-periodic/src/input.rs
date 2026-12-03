@@ -947,13 +947,13 @@ impl Crystal {
             kerker: arrays.real(ctx, &v["kerker"], n, "Kerker factors")?,
             ion: arrays.complex(ctx, &v["ion"], n, "ionic reciprocal density")?,
             hats: {
-                let hats = arrays.samples(
-                    ctx,
-                    &v["hats"],
-                    product(&[channels, n])?,
-                    Precision::Float64,
-                )?;
-                if ctx.offloads(product(&[channels, n, 16])?) {
+                let hats = arrays.samples(ctx, &v["hats"], product(&[channels, n])?, precision)?;
+                let elem_bytes = if precision == Precision::Float32 {
+                    8
+                } else {
+                    16
+                };
+                if ctx.offloads(product(&[channels, n, elem_bytes])?) {
                     hats.into_archived(ctx)?
                 } else {
                     hats

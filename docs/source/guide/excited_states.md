@@ -399,7 +399,7 @@ exchange-type, not a function of the density of each transition: between the tra
 occupied pair `(i, j)` and of the empty pair `(a, b)`, and its `B` element one of `(i, b)`
 and `(a, j)` (Dudarev form, up to the factor `U_eff`). So it enters `A - B` as well as
 `A + B`, and a state with `hubbard_u` has no density-only kernel. The request follows the limits of the ground state's `hubbard_u`: `method="dft"` on a
-PAW-LCAO basis, no screened hybrid, no `float32`
+PAW-LCAO basis, no screened hybrid
 ([DFT+U on molecules](#dft-u-molecules)). The test suite exercises the response with
 `xc="lda"` on copper hydride and its cation. A spinor +U reference (`lda` or `pbe`) responds
 too, and its excited-state force is analytic under the spinor rules
@@ -766,12 +766,10 @@ subshell is refused by name ([not yet available](#not-yet-available)).
   and what it refuses.
   `approximation="tda"` (the default) is the Tamm-Dancoff form.
   `approximation="casida"` is the coupling form: the resonant transitions couple to the
-  antiresonant ones, and the dense operator of both is solved. It takes at most 1500
-  transitions (valence bands times conduction bands of each spin channel, times the
-  k-points of the mesh); above
-  that it raises `NotImplementedError`, asking for a smaller `bands=(valence, conduction)`
-  or `approximation="tda"`. A reference that is unstable against the coupling raises
-  `NotImplementedError` too, and the call never falls back to Tamm-Dancoff.
+  antiresonant ones. It solves the dense operator up to 1500 transitions and uses a
+  structure-preserving pseudo-Hermitian Davidson solver above 1500 transitions. A reference
+  that is unstable against the coupling raises `NotImplementedError`, and the call never falls
+  back to Tamm-Dancoff.
   `bands=` left out keeps every band, and the explicit operator of that window can exceed
   the memory budget: the request then raises `NotImplementedError` and the message names the
   largest `bands=(valence, conduction)` that fits (or says that not even `bands=(1, 1)`
@@ -788,7 +786,7 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | Request | What happens |
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the response needs a mean-field state |
-| `excited_state=` on `method="ghf"` | `ValueError` at construction, as for any method other than `dft`, `rhf` and `uhf`: two-component Hartree-Fock has roots (`get_excitations`) but no excited-state force |
+| `excited_state=` on `method="ghf"` | Runs on PAW-LCAO molecules (TDHF/CIS); `hubbard_u=` with Hartree-Fock raises `NotImplementedError` |
 | A spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) with `xc="hse06"` at a magnetized reference | `NotImplementedError` naming what the spinor response lacks (the second variation of the spheres' vector polarization). `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, and `hse06` at a Kramers-unpolarized reference run ([spinor references](#excited-states-spinor)) |
 | A spinor reference with `spin="singlet"` or `"triplet"`, or with `kernel="hartree"` or `"independent"` | `ValueError`: a spinor reference mixes the spins (leave `spin` unset); the response follows the adiabatic kernel |
 | A spinor reference's `transition_density_matrix` or `natural_transition_orbitals` with `channel` other than 0 | `ValueError`: a spinor reference has one channel of spinors |
@@ -799,10 +797,9 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | `hubbard_u=` with `xc="hse06"` (`get_excitations` and `excited_state=`; [DFT+U on a hybrid](#dft-u-hybrid)) | `NotImplementedError` naming the excited states: the hybrid's SCF and forces run, its response does not |
 | `hubbard_u=` where the ground state refuses it (`precision="float32"`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error, raised when the calculation starts: no response is attempted |
 | A fractional-occupation state (a degenerate or nearly degenerate frontier shell, [Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError` naming the fractional occupations; give the spin state explicitly instead |
-| `precision="float32"` | `ValueError`: the response runs in `float64` only |
 | A crystal beyond an insulating semilocal, rVV10 or meta-GGA one (closed shell, spin-polarized, or spinor with or without spin-orbit coupling) solved in the Bethe-Salpeter form (`pbc`, or `load_crystal=`; [Limits](#excited-states-limits)), or `kernel="adiabatic"` on a crystal; a metal or fractional occupations are the next row | `NotImplementedError` |
 | A metallic crystal, or a crystal with fractional occupations (a smearing wider than the gap), solved in the Bethe-Salpeter form | `ValueError`: the occupied manifold is defined for an insulator only |
-| `approximation="casida"` on a crystal with more than 1500 transitions, or on a reference that is unstable against the coupling | `NotImplementedError`: the first asks for a smaller `bands=` or `approximation="tda"`; the second never falls back to Tamm-Dancoff |
+| `approximation="casida"` on a crystal reference that is unstable against the coupling | `NotImplementedError`: the call never falls back to Tamm-Dancoff |
 | A crystal's band window (every band when `bands=` is left out) whose operator does not fit the memory budget | `NotImplementedError` naming the largest `bands=(valence, conduction)` that fits, or that not even `bands=(1, 1)` does |
 | `spin="triplet"` on a spin-polarized or a spinor crystal | `ValueError`: its excitons have no triplet apart; its operator is `spin="singlet"` |
 | An unconverged SCF, or no gap between the highest occupied and lowest empty orbital | `ValueError` |

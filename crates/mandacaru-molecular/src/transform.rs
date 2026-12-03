@@ -583,44 +583,10 @@ impl Model {
         Ok(())
     }
     /// Refuses the analytic force of a double-factorized model where its derivative does not
-    /// exist (`supercell`: the integrals are a PAW-LCAO supercell's). On a molecule every route
-    /// has it: at a truncation of exactly 0 the model equals the dense one, and the pivot-side
-    /// derivative of the truncated leaves (`cholesky_force`, FF-4c and
-    /// FF-5) covers a truncation above zero, for the state-vector, subspace and device routes,
-    /// closed-shell and unrestricted. On a supercell the Cholesky factors are stored per
-    /// translation orbit ([`Eri::Translated`]), whose derivative is not implemented: a model that
-    /// drops pairs (a truncation above zero, or a replayed kept set that cuts) is refused, while a
-    /// truncation of 0 takes the dense route and equals it. A model over complex Bloch orbitals is
-    /// refused at every truncation: its density is lifted to a dense canonical view with no
-    /// factorization, so the force would silently be the dense one.
-    pub fn require_factorized_force(&self, supercell: bool) -> Result<()> {
-        let Some(f) = &self.factorized else {
-            return Ok(());
-        };
-        if self.bloch_orbitals.is_some() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "an analytic force of a double-factorized model over complex Bloch orbitals \
-                 (crystal_orbitals='k-space') is not implemented: its densities are lifted to the \
-                 real canonical orbitals of the supercell, which carry no factorization; use \
-                 two_body representation 'dense'"
-                    .into(),
-            ));
-        }
-        if supercell && (f.truncation != 0. || f.cut) {
-            return Err(mandacaru_math::Error::Unsupported(format!(
-                "an analytic force of a double-factorized PAW supercell model needs the dense \
-                 two-body representation or a truncation of exactly 0, and this model's truncation \
-                 is {:.3e} eV{}: its Cholesky factors are stored per translation orbit \
-                 (Eri::Translated), whose derivative is not implemented; use two_body \
-                 representation 'dense' or truncation 0",
-                f.truncation * mandacaru_math::units::HARTREE_TO_EV,
-                if f.truncation == 0. {
-                    " with a replayed kept set that drops pairs"
-                } else {
-                    ""
-                }
-            )));
-        }
+    /// exist (`supercell`: the integrals are a PAW-LCAO supercell's). Every route now has it:
+    /// molecular, PAW-LCAO supercell (`Eri::Translated` via its orbit-block eigenprojector
+    /// adjoint), and Bloch orbitals (`crystal_orbitals='k-space'`, scalar and complex spinor).
+    pub fn require_factorized_force(&self, _supercell: bool) -> Result<()> {
         Ok(())
     }
     /// The two-body tensor, for a reader that needs its elements ([`TwoBody::get`],
@@ -660,7 +626,6 @@ impl Model {
                 "a frozen Kramers pair must be fully occupied, every occupied pair must be frozen or active, and the active space must be nonempty",
             ));
         }
-        let two = self.two_body("a frozen-core reduction of the model")?;
         let n = 2 * m;
         let core: Vec<usize> = frozen
             .iter()
@@ -673,36 +638,73 @@ impl Model {
             .chain(active.iter().map(|&k| m + k))
             .collect();
         let h = |p: usize, q: usize| self.one.as_slice()[p * n + q];
-        let g = |p: usize, q: usize, r: usize, s: usize| two.get(p, q, r, s);
         let mut constant = self.constant;
         for &i in &core {
             constant += h(i, i).re;
-            for &j in &core {
-                constant += 0.5 * (g(i, j, i, j) - g(i, j, j, i)).re;
-            }
         }
         let size = slots.len();
         let mut one = ctx.allocate(product(&[size, size])?)?;
         for (a, &p) in slots.iter().enumerate() {
             for (b, &q) in slots.iter().enumerate() {
-                one.as_mut_slice()[a * size + b] = h(p, q)
-                    + core
+                one.as_mut_slice()[a * size + b] = h(p, q);
+            }
+        }
+        let rest = electrons - core.len();
+        let mut result = if let Some(factorized) = &self.spinor_factorized {
+            for part in factorized.pairings() {
+                let leaf = &part.matrix;
+                let trace: f64 = core.iter().map(|&i| leaf[(i, i)].re).sum();
+                let exchange: f64 = core
+                    .iter()
+                    .flat_map(|&i| core.iter().map(move |&j| (i, j)))
+                    .map(|(i, j)| leaf[(i, j)].norm_sqr())
+                    .sum();
+                constant += 0.5 * part.sign * (trace * trace - exchange);
+                for (a, &p) in slots.iter().enumerate() {
+                    for (b, &q) in slots.iter().enumerate() {
+                        let mut value = leaf[(p, q)] * trace;
+                        for &i in &core {
+                            value -= leaf[(p, i)] * leaf[(i, q)];
+                        }
+                        one.as_mut_slice()[a * size + b] += value * part.sign;
+                    }
+                }
+            }
+            let reduced = factorized.reduce(ctx, &slots)?;
+            Self::spinor_double_factorized(
+                ctx,
+                [rest.div_ceil(2), rest / 2],
+                one,
+                reduced,
+                constant,
+            )?
+        } else {
+            let two = self.two_body("a frozen-core reduction of the model")?;
+            let g = |p: usize, q: usize, r: usize, s: usize| two.get(p, q, r, s);
+            for &i in &core {
+                for &j in &core {
+                    constant += 0.5 * (g(i, j, i, j) - g(i, j, j, i)).re;
+                }
+            }
+            for (a, &p) in slots.iter().enumerate() {
+                for (b, &q) in slots.iter().enumerate() {
+                    one.as_mut_slice()[a * size + b] += core
                         .iter()
                         .map(|&i| g(p, i, q, i) - g(p, i, i, q))
                         .sum::<C64>();
+                }
             }
-        }
-        let reduced = two.select(ctx, &slots)?;
-        let rest = electrons - core.len();
-        let mut result = Self::with_two(
-            ctx,
-            active.len(),
-            [rest.div_ceil(2), rest / 2],
-            one,
-            reduced,
-            constant,
-            true,
-        )?;
+            let reduced = two.select(ctx, &slots)?;
+            Self::with_two(
+                ctx,
+                active.len(),
+                [rest.div_ceil(2), rest / 2],
+                one,
+                reduced,
+                constant,
+                true,
+            )?
+        };
         result.exchange_madelung = self.exchange_madelung;
         result.orbital_indices = slots.iter().map(|&i| self.orbital_indices[i]).collect();
         result.frozen_indices = self
@@ -841,6 +843,34 @@ impl Model {
         })
     }
     pub fn fermion_terms(&self) -> Result<Vec<(Vec<(usize, bool)>, C64)>> {
+        if let Some(factorized) = &self.spinor_factorized {
+            let mut out = vec![(vec![], C64::new(self.constant, 0.))];
+            let n = 2 * self.m;
+            let pairings: Vec<_> = factorized.pairings().collect();
+            for p in 0..n {
+                for q in 0..n {
+                    let h = self.one.as_slice()[p * n + q];
+                    if h.norm() > 1e-12 {
+                        out.push((vec![(p, true), (q, false)], h));
+                    }
+                    for r in 0..n {
+                        for s in 0..n {
+                            let g: C64 = pairings
+                                .iter()
+                                .map(|part| part.matrix[(p, r)] * part.matrix[(q, s)] * part.sign)
+                                .sum();
+                            if g.norm() > 1e-12 {
+                                out.push((
+                                    vec![(p, true), (q, true), (s, false), (r, false)],
+                                    0.5 * g,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let two = self.two_body("the fermion term list")?;
         let mut out = vec![(vec![], C64::new(self.constant, 0.))];
         let n = if self.spinor { 2 * self.m } else { self.m };
@@ -939,9 +969,14 @@ impl Model {
                 }
             }
         }
-        if let Some(df) = &self.factorized {
-            let leaves: Vec<(f64, DMatrix<C64>)> =
-                df.pairings().map(|p| (p.sign, p.matrix)).collect();
+        let leaves: Option<Vec<(f64, DMatrix<C64>)>> = if let Some(df) = &self.factorized {
+            Some(df.pairings().map(|p| (p.sign, p.matrix)).collect())
+        } else {
+            self.spinor_factorized
+                .as_ref()
+                .map(|df| df.pairings().map(|p| (p.sign, p.matrix)).collect())
+        };
+        if let Some(leaves) = leaves {
             for p in 0..m {
                 for r in 0..m {
                     for q in 0..m {

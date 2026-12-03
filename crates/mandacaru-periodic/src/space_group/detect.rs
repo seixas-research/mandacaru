@@ -196,7 +196,7 @@ impl Magnetism {
             return Ok(Self::Axial(vectors.to_vec()));
         }
         if vectors.iter().any(|m| m[0].abs() > tol || m[1].abs() > tol) {
-            return Err(Error::Unsupported(
+            return Err(Error::Invalid(
                 "an initial moment off the z axis needs a spinor crystal (a spin-orbit dataset)"
                     .into(),
             ));

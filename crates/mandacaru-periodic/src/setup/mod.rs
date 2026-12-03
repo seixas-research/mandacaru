@@ -36,8 +36,8 @@ pub mod symmetry;
 pub use blocks::{ion_operator, multipole_blocks, overlap_operator};
 pub use matrices::{kpoint_matrices, MatrixAssembly};
 pub use parse::{
-    create_setup, create_setup_directed, parse_directions_json, parse_input_json, AtomSpec,
-    SetupInput,
+    create_setup, create_setup_directed, create_setup_with_ghosts, parse_directions_json,
+    parse_ghosts_json, parse_input_json, AtomSpec, SetupInput,
 };
 pub use provider::{Core, Inputs, Operators, SetupDerivatives};
 pub use symmetry::Symmetry;
@@ -49,9 +49,7 @@ use crate::{
     invalid,
     ranks::{refuse_on_group, Distributed, Features, Ranks, Share},
 };
-use mandacaru_math::{
-    product, storage::ComplexSamples, storage::Precision, Context, Result, SpatialGrid,
-};
+use mandacaru_math::{product, storage::Precision, Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
@@ -107,12 +105,19 @@ pub struct PeriodicSetup {
     pub description: Option<crate::description::Description>,
     pub hubbard: Option<crate::hubbard::Spec>,
     pub charge: Option<f64>,
+    /// Per-atom ghost flag (`true` = basis functions only, `Z = 0`, no PAW projectors or local
+    /// potential).
+    pub ghosts: Vec<bool>,
     /// The request this setup was created from (before its k mesh was reduced), for
     /// [`PeriodicSetup::with_geometry`]; `None` when there is none to rebuild from.
     pub recipe: Option<SetupInput>,
 }
 
 impl PeriodicSetup {
+    /// Whether atom `atom` is a ghost atom (`Z = 0`, basis functions only).
+    pub fn is_ghost(&self, atom: usize) -> bool {
+        self.ghosts.get(atom).copied().unwrap_or(false)
+    }
     /// Dataset for each atom, in atom order. Setup stores datasets by species,
     /// whereas the projector and multipole assemblers index them by atom.
     fn atom_datasets(&self) -> Result<Vec<Arc<PawDataset>>> {
@@ -233,11 +238,16 @@ impl PeriodicSetup {
             .centers
             .iter()
             .zip(&self.atoms_species)
-            .map(|(&center, &sp)| {
+            .enumerate()
+            .map(|(i, (&center, &sp))| {
                 let ds = &self.datasets[sp];
                 shapes::Atom {
                     center,
-                    charge: ds.valence_charge,
+                    charge: if self.is_ghost(i) {
+                        0.0
+                    } else {
+                        ds.valence_charge
+                    },
                     compensation_radius: ds.compensation_radius,
                 }
             })
@@ -256,8 +266,19 @@ impl PeriodicSetup {
         // 5. Electrostatic fields
         let kernel = electrostatics::kernel(ctx, &self.grid)?;
         let ion = electrostatics::ion_charge(ctx, &self.grid, &sites)?;
-        let raw_hats = electrostatics::hats(ctx, &self.grid, &shapes, &sites)?;
-        let hats = ComplexSamples::Float64(raw_hats);
+        let hats = electrostatics::hats_samples(ctx, &self.grid, &shapes, &sites, self.precision)?;
+        let hats = {
+            let elem_bytes = if self.precision == Precision::Float32 {
+                8
+            } else {
+                16
+            };
+            if ctx.offloads(product(&[n_ch, self.grid.index.points(), elem_bytes])?) {
+                hats.into_archived(ctx)?
+            } else {
+                hats
+            }
+        };
         let couplings_stage = ctx.stage("setup couplings");
         let couplings = electrostatics::couplings(ctx, &shapes, &sites, self.pins.dense_cutoff)?;
         drop(couplings_stage);
@@ -270,7 +291,9 @@ impl PeriodicSetup {
         let valence_sum: f64 = self
             .atoms_species
             .iter()
-            .map(|&s| self.datasets[s].valence_charge)
+            .enumerate()
+            .filter(|&(i, _)| !self.is_ghost(i))
+            .map(|(_, &s)| self.datasets[s].valence_charge)
             .sum();
         let charge = self.charge.unwrap_or(0.0);
         if !charge.is_finite() {
@@ -311,7 +334,9 @@ impl PeriodicSetup {
             .centers
             .iter()
             .zip(&self.atoms_species)
-            .map(|(&center, &species)| fields::Placed { species, center })
+            .enumerate()
+            .filter(|&(i, _)| !self.is_ghost(i))
+            .map(|(_, (&center, &species))| fields::Placed { species, center })
             .collect();
 
         let core = fields::core(ctx, &self.grid, &species_tables, &placed_atoms, false)?;
@@ -332,7 +357,16 @@ impl PeriodicSetup {
         let charges: Vec<f64> = self
             .atoms_species
             .iter()
-            .map(|&s| self.datasets[s].valence_charge)
+            .enumerate()
+            .filter(|&(i, _)| !self.is_ghost(i))
+            .map(|(_, &s)| self.datasets[s].valence_charge)
+            .collect();
+        let real_moments: Vec<f64> = self
+            .moments
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !self.is_ghost(i))
+            .map(|(_, &m)| m)
             .collect();
         let magnetization = |moments: &[f64]| {
             fields::initial_magnetization(
@@ -353,20 +387,29 @@ impl PeriodicSetup {
                     .moments
                     .iter()
                     .zip(&self.directions)
-                    .map(|(&m, d)| m * d[axis])
+                    .enumerate()
+                    .filter(|&(i, _)| !self.is_ghost(i))
+                    .map(|(_, (&m, d))| m * d[axis])
                     .collect();
                 let field = magnetization(&along)?;
                 vector.as_mut_slice()[axis * n..(axis + 1) * n].copy_from_slice(field.as_slice());
             }
             vector
         } else {
-            magnetization(&self.moments)?
+            magnetization(&real_moments)?
         };
 
         let comp_charges: Vec<f64> = self
             .atoms_species
             .iter()
-            .map(|&s| self.datasets[s].compensation_charge)
+            .enumerate()
+            .map(|(i, &s)| {
+                if self.is_ghost(i) {
+                    0.0
+                } else {
+                    self.datasets[s].compensation_charge
+                }
+            })
             .collect();
         let init_q_vec = fields::initial_charges(&sites, &comp_charges)?;
         let mut initial_q = ctx.allocate::<Complex64>(init_q_vec.len())?;
@@ -380,7 +423,10 @@ impl PeriodicSetup {
         // exchange convention, which may differ from the requested functional.
         let mut constants = vec![None; self.datasets.len()];
         let mut total_constant = 0.;
-        for &species in &self.atoms_species {
+        for (i, &species) in self.atoms_species.iter().enumerate() {
+            if self.is_ghost(i) {
+                continue;
+            }
             let value = match constants[species] {
                 Some(c) => c,
                 None => {
@@ -681,6 +727,7 @@ impl PeriodicSetup {
             description,
             hubbard: self.hubbard.clone(),
             charge: self.charge,
+            ghosts: self.ghosts.clone(),
             recipe: self.recipe.clone().map(|mut recipe| {
                 recipe.lattice = *new_lattice;
                 recipe
@@ -713,7 +760,13 @@ impl PeriodicSetup {
         input.grid_shape = self.pins.grid_shape;
         input.filter_cutoff = Some(self.pins.filter_cutoff);
         input.sigma = Some(self.pins.sigma);
-        create_setup_directed(ctx, input, self.directions.clone(), self.datasets.clone())
+        create_setup_with_ghosts(
+            ctx,
+            input,
+            self.directions.clone(),
+            self.ghosts.clone(),
+            self.datasets.clone(),
+        )
     }
 
     /// [`PeriodicSetup::with_geometry`] on this cell: the atoms moved to `fractional`.
@@ -745,7 +798,13 @@ impl PeriodicSetup {
         input.grid_shape = self.pins.grid_shape;
         input.filter_cutoff = Some(self.pins.filter_cutoff);
         input.sigma = Some(self.pins.sigma);
-        create_setup_directed(ctx, input, self.directions.clone(), self.datasets.clone())
+        create_setup_with_ghosts(
+            ctx,
+            input,
+            self.directions.clone(),
+            self.ghosts.clone(),
+            self.datasets.clone(),
+        )
     }
 
     /// The fractional coordinates of the atoms in this cell.

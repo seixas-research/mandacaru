@@ -464,28 +464,130 @@ fn a_register_free_problem_gets_expectations_per_basis_and_no_state() {
 }
 
 #[test]
-fn factorizing_a_tapered_or_non_jordan_wigner_problem_is_refused() {
+fn factorizing_maps_across_encodings_taper_and_hva_and_refuses_wrong_width() {
     let ctx = context();
     let model = model(&ctx, "H2");
     let plan = || model.factorized_measurement(&ctx).unwrap();
-    let mut parity = model.problem(&ctx, "parity", false, false, true).unwrap();
-    assert!(parity.factorize(plan()).is_err());
+    for mapping in ["jordan_wigner", "parity", "parity_reduced", "bravyi_kitaev"] {
+        let mut prob = model.problem(&ctx, mapping, false, false, true).unwrap();
+        prob.factorize(plan()).unwrap();
+    }
     let mut tapered = model
         .problem(&ctx, "jordan_wigner", false, false, true)
         .unwrap();
     tapered.taper().unwrap();
-    assert!(tapered.factorize(plan()).is_err());
+    tapered.factorize(plan()).unwrap();
     let mut factorized = model
         .problem(&ctx, "jordan_wigner", false, false, true)
         .unwrap();
     factorized.factorize(plan()).unwrap();
-    assert!(factorized.taper().is_err());
-    // A plan of another register width.
+    factorized.taper().unwrap();
+    // A plan of another register width is still refused.
     let two_orbitals = FactorizedMeasurement::from_integrals(&ctx, 1, &[0.3], &[0.1], 0.).unwrap();
     let mut wide = model
         .problem(&ctx, "jordan_wigner", false, false, true)
         .unwrap();
     assert!(wide.factorize(two_orbitals).is_err());
+}
+
+#[test]
+fn factorized_energy_matches_exact_across_encodings_taper_and_hva() {
+    for (name, truncation) in [("H2", 1e-12), ("LiH", 1e-10)] {
+        let ctx = context();
+        let model = model(&ctx, name);
+        let thetas = THETAS.to_vec();
+        let indices = [0usize, 1, 2];
+
+        for mapping in ["jordan_wigner", "parity", "parity_reduced", "bravyi_kitaev"] {
+            let mut prob = model.problem(&ctx, mapping, false, false, true).unwrap();
+            prob.factorize(model.factorized_measurement(&ctx).unwrap())
+                .unwrap();
+            let exact = prob.evaluate(&indices, &thetas, true).unwrap().energy;
+            let asked = Asked::default();
+            let mut call = device(&ctx, &prob, &asked);
+            let mut execution = CircuitExecution::new(&mut call);
+            let measured = execution.evaluate(&prob, &indices, &thetas, false).unwrap();
+            assert!(
+                (measured.energy - exact).abs() < truncation,
+                "{name} {mapping}: measured {} vs exact {}",
+                measured.energy,
+                exact
+            );
+        }
+
+        // Tapered (factorize before taper, and factorize after taper).
+        for factorize_first in [true, false] {
+            let mut prob = model
+                .problem(&ctx, "jordan_wigner", false, false, true)
+                .unwrap();
+            if factorize_first {
+                prob.factorize(model.factorized_measurement(&ctx).unwrap())
+                    .unwrap();
+                prob.taper().unwrap();
+            } else {
+                prob.taper().unwrap();
+                prob.factorize(model.factorized_measurement(&ctx).unwrap())
+                    .unwrap();
+            }
+            let tap_indices: Vec<usize> = (0..prob.pool.len().min(3)).collect();
+            let tap_thetas: Vec<f64> = THETAS.iter().copied().take(tap_indices.len()).collect();
+            let exact = prob
+                .evaluate(&tap_indices, &tap_thetas, true)
+                .unwrap()
+                .energy;
+            let asked = Asked::default();
+            let mut call = device(&ctx, &prob, &asked);
+            let mut execution = CircuitExecution::new(&mut call);
+            let measured = execution
+                .evaluate(&prob, &tap_indices, &tap_thetas, false)
+                .unwrap();
+            assert!(
+                (measured.energy - exact).abs() < truncation,
+                "{name} taper (factorize_first={factorize_first}): measured {} vs exact {}",
+                measured.energy,
+                exact
+            );
+        }
+
+        // HVA (trotter), both untapered and tapered.
+        let hva_opts = mandacaru_quantum::hva::HvaOptions {
+            layers: 1,
+            evolution: "trotter".into(),
+            order: 1,
+            steps: 1,
+            seed_angle: 0.1,
+        };
+        for taper in [false, true] {
+            let mut base = model
+                .problem(&ctx, "jordan_wigner", false, false, true)
+                .unwrap();
+            base.factorize(model.factorized_measurement(&ctx).unwrap())
+                .unwrap();
+            if taper {
+                base.taper().unwrap();
+            }
+            let prob = base.with_hva(&hva_opts).unwrap();
+            let n_params = prob.pool.len();
+            let hva_indices: Vec<usize> = (0..n_params).collect();
+            let hva_thetas: Vec<f64> = (0..n_params).map(|k| 0.07 * (k as f64 + 1.0)).collect();
+            let exact = prob
+                .evaluate(&hva_indices, &hva_thetas, true)
+                .unwrap()
+                .energy;
+            let asked = Asked::default();
+            let mut call = device(&ctx, &prob, &asked);
+            let mut execution = CircuitExecution::new(&mut call);
+            let measured = execution
+                .evaluate(&prob, &hva_indices, &hva_thetas, false)
+                .unwrap();
+            assert!(
+                (measured.energy - exact).abs() < truncation,
+                "{name} hva (taper={taper}): measured {} vs exact {}",
+                measured.energy,
+                exact
+            );
+        }
+    }
 }
 
 /// A symmetric matrix of widely spread entries (a Cholesky vector of a model): the

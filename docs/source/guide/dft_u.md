@@ -126,8 +126,6 @@ What still raises `NotImplementedError` for a screened hybrid with `hubbard_u`, 
 * the crystal cases listed in the [refusal matrix](#dft-u-refusals) (for a hybrid crystal, a spinor
   crystal, [below](#dft-u-hybrid-crystals)).
 
-`precision="float32"` raises `ValueError` for every functional.
-
 (dft-u-hybrid-crystals)=
 ### Crystals on the screened hybrid
 
@@ -165,7 +163,7 @@ plain hybrid force at a +U density).
 
 What raises `NotImplementedError` for a hybrid crystal with `hubbard_u`: a spinor crystal (a spin-orbit
 dataset), `calc.hubbard_response(...)`, excited states and real time (the same refusals as a molecule's)
-and Wannier or cRPA downfolding. `precision="float32"` raises `ValueError`.
+and Wannier or cRPA downfolding.
 
 ## Subspace projection: what `n` is
 
@@ -596,7 +594,7 @@ Every unsupported combination raises an explicit error; none silently runs a dif
 | Periodic crystal with `xc="hse06"` (screened hybrid) | **Supported** for a collinear scalar crystal (unpolarized, spin-polarized or antiferromagnetic) on the whole $k$-mesh, its time-reversal half or a mesh the space group reduces: SCF, analytic forces and stress, also from a saved crystal ([Crystals on the screened hybrid](#dft-u-hybrid-crystals)). The energy is the hybrid's plus the +U energy of the hybrid's own density matrices. These raise `NotImplementedError`, naming the case: a spinor crystal (a spin-orbit dataset; open), `hubbard_response`, excited states, real time and Wannier or cRPA downfolding. |
 | Molecule with `xc="hse06"` (screened hybrid) | **Supported** for collinear restricted and unrestricted states, both forms: SCF and analytic forces ([Molecules on the screened hybrid](#dft-u-hybrid)). |
 | Molecule with `xc="hse06"`: a spinor state, `hubbard_response`, `get_excitations`, `excited_state=`, `get_real_time` | Raises `NotImplementedError` ("hubbard_u with the hybrid functional 'hse06' is not implemented for ..."), naming the request. |
-| Single precision (`precision="float32"`) | Raises `ValueError` ("precision='float64'"). |
+| Single precision (`precision="float32"`) | **Supported** (orbital samples in `float32`; Hubbard shell matrices stay in `float64` internally). |
 | Periodic crystal on a fully relativistic / spin-orbit dataset (`lda-fr`, `pbe-fr`) | **Supported** for `dudarev`, `liechtenstein`, and `amf` forms (SCF, analytic forces, and stress across `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`). Collinear moments start its noncollinear magnetization, and so does one moment vector per atom ([noncollinear moments](#noncollinear-moments)); no test combines `hubbard_u` with moment vectors, so that start is not gated. |
 | Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor (a spin-orbit dataset or noncollinear moments, both forms); its analytic forces include the +U term. |
 | Molecule stress with `hubbard_u` | `get_stress()` raises `PropertyNotImplementedError`: stress is only available for periodic structures. |

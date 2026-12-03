@@ -107,7 +107,7 @@ point-group characters that prune the pools are those of the little group of eac
 Hamiltonian build skips the two-body elements that crystal momentum forbids (`k1 + k2` different
 from `k3 + k4`) instead of computing them, and every allowed element is the full transform's; on
 the H2 chain the elements computed are `1 / N_k` of the total at 2, 3 and 4 mesh points. The saving
-is a count of elements; no wall time was measured. Under `"k-space"` an `active_space` takes only `method="energy"`
+is a count of elements; no wall time was measured. Under `"k-space"` an `active_space` takes `method="energy"` or `method="mp2"` (with optional `threshold=`, preserving crystal momentum per k-block)
 (with `orbitals`, `frozen` and `symmetry` for collinear references, or `orbitals` and `frozen`
 over Kramers pairs on a spin-orbit crystal), and the `transfer` hand-over is refused where the
 orbital phases are complex (the seed is not accepted). Both dense and double-factorized
@@ -133,7 +133,8 @@ On a molecule the option is refused.
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
-| `charge` | `0` only: a charged cell would need a background correction. |
+| `charge` | Integer cell charge; uses a uniform neutralizing background (`G = 0` omitted) and `0.5 * N_e * v_M` Madelung correction. |
+| `taper` | `True` or `False`: Z2 tapering (`taper=True`) works with both `crystal_orbitals="real-space"` and `crystal_orbitals="k-space"`, recovering the Z2 momentum-parity symmetries on even mesh axes alongside spin and point-group parities while preserving the FCI/VQE energy. |
 | `transfer` | `adapt-vqe`, `vasqa` and `valsqa` accept it, `vqe` refuses it. It is verified on molecules only: it is declined (`accepted` is `False` in `result.transfer`, and the chain starts empty) where the matched orbital phases are complex, which covers `crystal_orbitals="k-space"`. |
 
 `bloch-vqe` and `bloch-adapt-vqe` are not method names: passing one raises `ValueError` naming the
@@ -185,11 +186,12 @@ warned for energies; an MP2 selection resolves the virtual orbitals by their MP2
 instead. The tolerance is the absolute 1e-8, so a tail of near-zero MP2 occupations can be flagged
 as a group when the selection cuts among them.
 
-**Stress** raises `NotImplementedError` for every basis. On the HAO or Gaussian basis the reason
-is that a strain moves the grid's wavevectors against the band limit, so the set of plane waves
-kept changes and the energy jumps (6 to 30 meV per cell in the second difference under a 1
-percent uniaxial strain of the H2 chain). Crystal stress comes from `method="dft"` with a
-PAW-LCAO basis.
+**Stress** is analytic on a PAW-LCAO supercell (Stage 6d, differentiating the supercell energy per
+primitive cell at the crystal's pins for collinear RHF/UHF, spinor GHF, and variational/device
+states, matching `get_stress()` in eV/Å³). On the HAO or Gaussian basis, stress raises
+`NotImplementedError`: a strain moves the grid's wavevectors against the band limit, so the set of
+plane waves kept changes and the energy jumps (6 to 30 meV per cell in the second difference under
+a 1 percent uniaxial strain of the H2 chain).
 
 (bloch-spin-orbit)=
 **A spin-orbit crystal.** A PAW-LCAO dataset with a spin-orbit term (`paw_dataset="lda-fr"` or
@@ -206,7 +208,8 @@ spinor force engine at the mesh points, the derivative of the folded spin-orbit 
 Both values of `crystal_orbitals` run. Under `"k-space"` (the default) the supercell spinors are
 transformed into Bloch spinors with one crystal momentum each: spin-orbit coupling conserves the
 crystal momentum, not the spin, so the generalized Fock matrix is block-diagonal by momentum and
-each block gives `2n` Bloch spinors (`n` primitive orbitals). Both energy-ordered Kramers-pair
+each block gives `2n` Bloch spinors (`n` primitive orbitals). Both energy-ordered and
+k-blocked MP2 (`method="mp2"`, `threshold=`) Kramers-pair
 `active_space` selections (`frozen`, `orbitals`) and `two_body` double-factorized
 (`SpinorFactorized`) representations run under `"k-space"` as well as `"real-space"`; the
 double-factorized spinor model conserves crystal momentum too (each kept leaf is split by momentum
@@ -260,16 +263,20 @@ After a run, the calculator resolves the mesh points the supercell realizes:
 chain.calc.kpoints                       # (nk, 3) fractional coordinates
 ```
 
-**Mean-field band structure.** `band_structure(path, npoints)` returns an ASE `BandStructure` of
-the supercell's Hartree-Fock reference unfolded onto the primitive cell. The Fock matrix of the
-supercell orbitals is Fourier-interpolated (each matrix element assigned to the nearest supercell
-image of its pair): at the mesh points this is the supercell spectrum exactly, between them an
-interpolation whose error falls as the supercell grows. It is a mean-field band; the correlated
-energies are in the spectral function, at the mesh points only. The exactness at the mesh points holds
-for a reference that keeps the primitive translation (an insulator, or a metal whose degenerate
-Fermi-level shell is fully occupied or empty). A restricted reference of a metal can mix a
-degenerate pair of k-points to lower its energy, which breaks the translation: the band at
-those k-points is then the average of the split pair.
+**Mean-field and correlated band structures.** `band_structure(path, npoints, correlated=False)`
+returns an ASE `BandStructure`. With `correlated=False` (the default), it unfolds the
+supercell's Hartree-Fock reference onto the primitive cell (each Fock matrix element assigned to
+the nearest supercell image of its pair): at the mesh points this is the supercell spectrum
+exactly, between them an interpolation whose error falls as the supercell grows. With
+`correlated=True`, the quasiparticle shift $\Delta\varepsilon_{n\sigma}(\mathbf{k}_{\text{mesh}}) =
+E^{\text{QP}}_{n\sigma}(\mathbf{k}_{\text{mesh}}) - \varepsilon^{\text{MF}}_{n\sigma}(\mathbf{k}_{\text{mesh}})$
+from `get_spectral_function()` is Fourier-interpolated over the minimum-image Wigner-Seitz
+supercell vectors $\mathbf{R}$ and added onto the unfolded mean-field bands $\varepsilon^{\text{MF}}_{n\sigma}(\mathbf{k})$
+with no clipping or gap floor (`reference` is set to the correlated chemical potential). The
+exactness at the mesh points holds for a reference that keeps the primitive translation (an
+insulator, or a metal whose degenerate Fermi-level shell is fully occupied or empty). A restricted
+reference of a metal can mix a degenerate pair of k-points to lower its energy, which breaks the
+translation: the band at those k-points is then the average of the split pair.
 
 **Density of states.** `dos()` and `pdos()` take `integration="gaussian"` (the default, a Gaussian
 of standard deviation `width`) or `integration="tetrahedron"`: the linear tetrahedron method on
@@ -488,9 +495,11 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
   the unfolded bands and DOS and the spectral function at the mesh points run, see
   [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a
   spinor model with their default pool and need `pool="spin-orbit-generalized"`);
-- stress (`NotImplementedError` for every basis) and analytic forces on HAO/Gaussian (their forces
-  are finite differences; PAW-LCAO supercell forces are analytic, but not with a
-  double-factorized `two_body` that drops pairs);
+- stress on HAO/Gaussian (`NotImplementedError` due to the band-limit cutoff; PAW-LCAO supercell
+  stress is analytic, including circuit/shot-based device stress under
+  `crystal_orbitals="real-space"`, but not with a truncated double-factorized `two_body`) and
+  analytic forces on HAO/Gaussian (their forces are finite differences; PAW-LCAO supercell forces
+  are analytic, but not with a double-factorized `two_body` that drops pairs);
 - a correlated band between mesh points.
 
 Notice that the default `crystal_orbitals="k-space"` transforms the supercell orbitals into crystal-momentum Bloch orbitals (`MeanField.bloch_model`) and prunes momentum-violating excitations via `QuantumProblem.with_momentum`, while `crystal_orbitals="real-space"` solves the full Born-von Karman supercell directly in real orbitals.

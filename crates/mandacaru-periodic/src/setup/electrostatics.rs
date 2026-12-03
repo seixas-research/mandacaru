@@ -6,8 +6,12 @@
 //! Every dense sum runs in column blocks whose bytes are reserved from the
 //! context; the block size follows `Transient::dense_bytes`, never the grid.
 use super::shapes::{visit_lattice, Shapes, Sites, Transient, Units};
-use mandacaru_math::{reciprocal, Buffer, Context, Result, SpatialGrid};
-use num_complex::Complex64;
+use mandacaru_math::{
+    reciprocal,
+    storage::{ComplexSamples, Precision},
+    Buffer, Context, Result, SpatialGrid,
+};
+use num_complex::{Complex32, Complex64};
 use std::f64::consts::PI;
 
 /// `4 pi / G^2`, with `G = 0` dropped.
@@ -103,6 +107,63 @@ pub fn hats(
         }
     }
     Ok(out)
+}
+
+/// [`hats`] stored in the requested [`Precision`]. For `Precision::Float32`, writes directly into a
+/// `Complex32` buffer without materializing a full `(channels, n)` `Complex64` allocation.
+pub fn hats_samples(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    shapes: &Shapes,
+    sites: &Sites,
+    precision: Precision,
+) -> Result<ComplexSamples> {
+    if precision == Precision::Float64 {
+        return hats(ctx, grid, shapes, sites).map(ComplexSamples::Float64);
+    }
+    sites.check()?;
+    let rows = sites.channels.len();
+    let shape = grid.index.shape();
+    let n = grid.index.points();
+    let mut out = ctx.allocate::<Complex32>(mandacaru_math::product(&[rows, n])?)?;
+    if rows == 0 {
+        return Ok(ComplexSamples::Float32(out));
+    }
+    let block = columns(ctx, rows);
+    let _scratch = ctx.reserve(mandacaru_math::product(&[block, rows * 16 + 64])?)?;
+    let b = reciprocal::reciprocal_cell(grid)?;
+    let mut block_buf = vec![Complex64::default(); block.min(n).max(1) * rows];
+    for start in (0..n).step_by(block) {
+        let count = (start + block).min(n) - start;
+        let vectors: Vec<[f64; 3]> = (start..start + count)
+            .map(|at| reciprocal::box_vector(&b, shape, at))
+            .collect();
+        shapes.transforms(sites, &vectors, &mut block_buf[..rows * count], count)?;
+        for row in 0..rows {
+            let dst = &mut out.as_mut_slice()[row * n + start..row * n + start + count];
+            let src = &block_buf[row * count..(row + 1) * count];
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = Complex32::new(s.re as f32, s.im as f32);
+            }
+        }
+    }
+    let table = reciprocal::alias_table(ctx, grid)?;
+    let mut alias = vec![Complex64::default(); block.min(table.len()).max(1) * rows];
+    for range in table.blocks(block) {
+        let count = range.len();
+        if alias.len() < count * rows {
+            alias.resize(count * rows, Complex64::default());
+        }
+        shapes.transforms(sites, &table.vectors[range.clone()], &mut alias, count)?;
+        for row in 0..rows {
+            table.combine_f32(
+                &mut out.as_mut_slice()[row * n..(row + 1) * n],
+                range.clone(),
+                &alias[row * count..(row + 1) * count],
+            );
+        }
+    }
+    Ok(ComplexSamples::Float32(out))
 }
 
 /// `U[a, b]` (row-major, `channels x channels`), `U_ion[a]` and `E_ion`.

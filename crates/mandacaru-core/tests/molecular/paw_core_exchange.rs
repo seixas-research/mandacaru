@@ -260,16 +260,34 @@ fn a_core_the_states_cannot_describe_is_refused_by_name() {
             .err()
             .unwrap()
     };
-    // No states, an open subshell, a different charge, a different density: each names the element
-    // and what is wrong.
+    // No states for nonzero core, an overfull subshell, a different charge, a different density:
+    // each names the element and what is wrong.
     assert!(reason(&[], electrons, &density).contains("Xx: the dataset lists no core states"));
-    let mut open = states.clone();
-    open[2].2 = 4.;
-    let text = reason(&open, electrons, &density);
+    let mut overfull = states.clone();
+    overfull[2].2 = 7.;
+    let text = reason(&overfull, 11., &density);
     assert!(
-        text.contains("Xx") && text.contains("partially filled"),
+        text.contains("Xx") && text.contains("holds 7 of 6"),
         "{text}"
     );
+    // An open subshell with matching electrons and density succeeds with spin-averaged fractional
+    // occupancy, and is marked non-closed.
+    let mut open = states.clone();
+    open[2].2 = 4.;
+    let open_density: Vec<f64> = (0..r.len())
+        .map(|k| {
+            open.iter()
+                .map(|s| s.2 * s.3[k].powi(2) / (4. * PI * r[k].powi(2)))
+                .sum()
+        })
+        .collect();
+    let open_core =
+        FrozenCore::from_states("Xx", &r, &open_density, 8., &shells_of(&open)).unwrap();
+    assert!(!open_core.is_closed());
+    // An absent core (0 electrons, empty density, no states) succeeds with zero exchange.
+    let empty_density = vec![0.; r.len()];
+    let empty_core = FrozenCore::from_states("Hh", &r, &empty_density, 0., &[]).unwrap();
+    assert!(empty_core.is_closed());
     let text = reason(&states, 9., &density);
     assert!(text.contains("Xx") && text.contains("hold"), "{text}");
     let mut bent = density.clone();
@@ -462,19 +480,49 @@ fn silicon_and_copper_carry_their_multi_shell_core_exchange() {
 }
 
 #[test]
-fn a_record_without_core_states_or_with_an_open_subshell_is_refused_by_name() {
+fn open_core_succeeds_for_hf_while_missing_core_states_are_refused_and_hse06_stays_frozen() {
     let ctx = Context::new(Some(1), 2 << 30).unwrap();
     let mut data = dataset::read(&ctx, "lda-sr", "Si");
-    assert!(hartree_fock_onsite_channels(&ctx, &data).is_ok());
-    data.core_states.as_mut().unwrap()[2].occupation = 5.;
-    let text = hartree_fock_onsite_channels(&ctx, &data)
-        .err()
-        .unwrap()
-        .to_string();
+    let closed_ops = hartree_fock_onsite_channels(&ctx, &data).unwrap();
+    // Open 2p core subshell (5 of 6 electrons) with matching core_density and valence_charge:
+    // HF core-valence exchange succeeds and scales linearly with fractional occupancy, while
+    // screened hybrid SpeciesTables (HSE06 freeze) still refuses open subshells.
+    let mut open_data = dataset::read(&ctx, "lda-sr", "Si");
+    open_data.core_states.as_mut().unwrap()[2].occupation = 5.;
+    open_data.valence_charge = 5.;
+    let r = open_data.r.as_slice().to_vec();
+    let open_density: Vec<f64> = (0..r.len())
+        .map(|k| {
+            open_data
+                .core_states
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|s| s.occupation * s.orbital.as_slice()[k].powi(2) / (4. * PI * r[k].powi(2)))
+                .sum()
+        })
+        .collect();
+    open_data.core_density = ctx.copy_slice(&open_density).unwrap();
+    let open_ops = hartree_fock_onsite_channels(&ctx, &open_data).unwrap();
+    assert_eq!(closed_ops.len(), open_ops.len());
+    // Species::from_dataset allows HF (core_refusal is None) while keeping hybrid_core_supported = false.
+    let open_species =
+        mandacaru_paw::data::Species::from_dataset(&ctx, &open_data, true, true).unwrap();
+    assert!(open_species.core_refusal.is_none());
+    assert!(!open_species.hybrid_core_supported);
+    let tables_err = mandacaru_paw::species_tables::SpeciesTables::from_record(
+        &ctx,
+        &open_data,
+        mandacaru_paw::onecenter::Basis::Raw,
+    )
+    .err()
+    .unwrap()
+    .to_string();
     assert!(
-        text.contains("Si") && text.contains("partially filled"),
-        "{text}"
+        tables_err.contains("Si") && tables_err.contains("closed"),
+        "{tables_err}"
     );
+    // Missing core_states for a nonzero core is still refused by name.
     data.core_states = None;
     let text = hartree_fock_onsite_channels(&ctx, &data)
         .err()
@@ -979,5 +1027,114 @@ fn multi_shell_molecule_hse06_force_matches_finite_difference() {
     assert!(
         (analytic - fd).abs() < 2e-5,
         "analytic {analytic} vs FD {fd}"
+    );
+}
+
+#[test]
+fn open_and_absent_core_run_rhf_uhf_mp2_active_space_and_analytic_forces() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let root = PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"));
+    let li_closed = PawDataset::read(&ctx, &root.join("pbe-sr/Li.parquet")).unwrap();
+    let h = PawDataset::read(&ctx, &root.join("pbe-sr/H.parquet")).unwrap();
+
+    // Open-core dataset (1s^1 instead of 1s^2, atomic_number = 2, valence_charge = 1.0) so
+    // valence_charge still matches v_local (-1/r) and compensation_charge.
+    let mut li_open = PawDataset::read(&ctx, &root.join("pbe-sr/Li.parquet")).unwrap();
+    li_open.atomic_number = 2;
+    li_open.core_states.as_mut().unwrap()[0].occupation = 1.0;
+    li_open.valence_charge = 1.0;
+    let r = li_open.r.as_slice().to_vec();
+    let open_density: Vec<f64> = (0..r.len())
+        .map(|k| {
+            let u = li_open.core_states.as_ref().unwrap()[0].orbital.as_slice()[k];
+            1.0 * u * u / (4. * PI * r[k] * r[k])
+        })
+        .collect();
+    li_open.core_density = ctx.copy_slice(&open_density).unwrap();
+
+    // 1. Fractional occupancy scaling: X_cv(f_c=1) == 0.5 * X_cv(f_c=2) to machine precision.
+    let closed_ch = hartree_fock_onsite_channels(&ctx, &li_closed).unwrap();
+    let open_ch = hartree_fock_onsite_channels(&ctx, &li_open).unwrap();
+    for (c, o) in closed_ch.iter().zip(&open_ch) {
+        let diff = (&o.core_exchange - &c.core_exchange * 0.5).abs().max();
+        assert!(diff < 1e-14, "open-core X_cv scaling diff: {diff:e}");
+    }
+
+    // 2. Build open-core + absent-core (H) molecule and verify RHF, UHF, MP2, active space,
+    //    analytic forces (< 1e-6 Ha/Bohr vs central FD), and HSE06 freeze.
+    let z0 = 2.5;
+    let mut arrays = mandacaru_molecular::paw::Arrays::new();
+    let species = vec![
+        paw_molecular_support::dataset::species(&ctx, &mut arrays, &li_open),
+        paw_molecular_support::dataset::species(&ctx, &mut arrays, &h),
+    ];
+    let base = paw_molecular_support::molecule(
+        &ctx,
+        &[2, 1],
+        &[[0.0, 0.0, 0.0], [0.0, 0.0, z0]],
+        10.0,
+        0.40,
+        (species, vec![0, 1], arrays),
+        "raw",
+        &paw_molecular_support::analytic_shells(&[0, 1]),
+    );
+    assert!(base.corrections.as_ref().unwrap().core_refusal.is_none());
+    assert!(!base.corrections.as_ref().unwrap().hybrid_core_supported);
+
+    let opts = ScfOptions {
+        tolerance: 1e-12,
+        max_iterations: 200,
+        ..Default::default()
+    };
+    // HSE06 must still refuse the open-core dataset.
+    let hse_err = base
+        .kohn_sham("hse06", [1, 1], false, &opts)
+        .err()
+        .expect("HSE06 must stay frozen for open cores")
+        .to_string();
+    assert!(hse_err.contains("closed frozen-core"), "{hse_err}");
+
+    // RHF (1 valence electron on open-core + 1 on H -> [1, 1] neutral closed shell)
+    let rhf = base.mean_field("rhf", [1, 1], &opts).unwrap();
+    assert!(rhf.converged, "open-core RHF did not converge");
+    // UHF
+    let uhf = base.mean_field("uhf", [1, 1], &opts).unwrap();
+    assert!(uhf.converged, "open-core UHF did not converge");
+    // Local MP2 on RHF
+    let mp2_opts = mandacaru_molecular::local_correlation::Options::default();
+    let mp2 =
+        mandacaru_molecular::local_correlation::calculate(&base, &rhf, &[], &mp2_opts).unwrap();
+    assert!(mp2.mp2.correlation_energy.is_finite());
+    // Active space (VQE/quantum Hamiltonian entry point)
+    let active = rhf.active_model(&base, r#"{"orbitals": 2}"#).unwrap();
+    assert_eq!(active.particles, [1, 1]);
+
+    // Analytic force vs central FD (< 1e-6 Ha/Bohr) using fixed pivots
+    let grad = base.gradient(&rhf).unwrap();
+    let analytic = grad.total.as_slice()[3 + 2];
+    let step = 5e-4;
+    let total_energy = |z: f64| {
+        let geom = mandacaru_math::Geometry::new(
+            vec![2, 1],
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, z]],
+            *base.geometry.cell(),
+            base.geometry.pbc(),
+            mandacaru_math::LengthUnit::Bohr,
+        )
+        .unwrap();
+        let m = base.at_geometry_with_fixed_pivots(geom).unwrap();
+        m.mean_field("rhf", [1, 1], &opts)
+            .unwrap()
+            .electronic_energy
+            + m.nuclear
+    };
+    let fd = (total_energy(z0 + step) - total_energy(z0 - step)) / (2. * step);
+    println!(
+        "Li(open)-H RHF z-force: analytic {analytic:+.8}, FD {fd:+.8}, diff {:.2e}",
+        (analytic - fd).abs()
+    );
+    assert!(
+        (analytic - fd).abs() < 1e-6,
+        "open-core RHF force mismatch: analytic {analytic}, fd {fd}"
     );
 }

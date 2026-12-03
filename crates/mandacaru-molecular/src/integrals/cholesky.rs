@@ -23,7 +23,7 @@ pub fn cholesky_from_columns(
     Ok(Eri::Cholesky {
         m: columns.m(),
         rank: orbits.stored,
-        factors: orbits.factors,
+        factors: RealSamples::Float64(orbits.factors),
         residual: orbits.residual,
         pivots,
     })

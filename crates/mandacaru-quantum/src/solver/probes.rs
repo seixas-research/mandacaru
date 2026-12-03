@@ -361,7 +361,7 @@ impl QuantumProblem {
         });
         self.pool_gradients_with_slice(basis, state, buf.as_slice())
     }
-    fn pool_gradients_with_slice<A: Amplitude, H: Amplitude>(
+    pub(crate) fn pool_gradients_with_slice<A: Amplitude, H: Amplitude>(
         &self,
         basis: &Basis,
         state: &[A],

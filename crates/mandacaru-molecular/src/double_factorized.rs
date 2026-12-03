@@ -551,14 +551,6 @@ impl DoubleFactorized {
     /// kept eigenpairs are checked against the model's stored leaves, so orbitals or integrals the
     /// model was not built on are refused rather than differentiated.
     pub fn split_leaves(&self, eri: &Eri, orbitals: &DMatrix<f64>) -> Result<Vec<LeafSplit>> {
-        if self.blocks.is_some() {
-            return Err(Error::Unsupported(
-                "the analytic derivative of a double-factorized model over Bloch orbitals is not \
-                 implemented: its operator pairs the leaves by momentum transfer, which the \
-                 derivative of the leaves does not follow; use two_body representation 'dense'"
-                    .into(),
-            ));
-        }
         let n = self.n;
         if orbitals.ncols() != n || orbitals.nrows() != eri.m() {
             return Err(invalid(
@@ -767,7 +759,7 @@ fn decompose(eri: &Eri, c: &DMatrix<f64>) -> Result<Vec<(f64, Vec<f64>, DMatrix<
 
 /// The eigenpairs of a leaf with eigenvalues `values` that a kept count `keep` drops: the
 /// `values.len() - keep` smallest in magnitude, ties by index (the order `from_eri` drops in).
-fn dropped_prefix(values: &[f64], keep: usize) -> Vec<bool> {
+pub(crate) fn dropped_prefix(values: &[f64], keep: usize) -> Vec<bool> {
     let n = values.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {

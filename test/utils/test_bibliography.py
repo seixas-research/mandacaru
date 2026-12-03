@@ -490,6 +490,10 @@ class TestWhatTheCodeImplementsIsCited:
               "Hirshfeld1977"}
         assert ts <= set(citation_keys(vdw="ts"))
         assert not ts & set(citation_keys())
+        mbd = {"Tkatchenko2012", "Ambrosetti2014", "Bucko2016", "Gould2016",
+               "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006",
+               "Hirshfeld1977"}
+        assert mbd <= set(citation_keys(vdw="mbd"))
 
     def test_smearing_cites_its_broadening(self):
         assert "MethfesselPaxton1989" in citation_keys(smearing="methfessel-paxton")

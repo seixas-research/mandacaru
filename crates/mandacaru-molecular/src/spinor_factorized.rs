@@ -31,7 +31,8 @@
 //! [`super::double_factorized`]), and so does the frozen core's mean field: the leaves stay the
 //! ones a model without the rule has, and the same truncation is applied to them.
 use super::double_factorized::{
-    accumulate_leaves, momentum_pairings, Pairing, ONE_BODY_FLOOR, PAULI_FLOOR, WEIGHT_FLOOR,
+    accumulate_leaves, dropped_prefix, momentum_pairings, Crossing, Pairing, ONE_BODY_FLOOR,
+    PAULI_FLOOR, WEIGHT_FLOOR,
 };
 use super::integrals::Eri;
 use super::invalid;
@@ -40,6 +41,7 @@ use mandacaru_math::linalg::eigen;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
 use nalgebra::DMatrix;
+use std::sync::{Arc, Mutex};
 
 /// Eigenvalues of a leaf whose magnitudes differ by less than this fraction of the leaf's largest
 /// belong to one degenerate group.
@@ -57,6 +59,36 @@ impl SpinorLeaf {
     pub fn matrix(&self) -> DMatrix<C64> {
         let scaled = DMatrix::from_fn(self.vectors.nrows(), self.vectors.ncols(), |i, t| {
             self.vectors[(i, t)] * self.values[t]
+        });
+        &scaled * self.vectors.adjoint()
+    }
+}
+
+/// One first-factorization leaf with every complex spinor eigenpair, kept or dropped.
+pub struct SpinorLeafSplit {
+    pub sign: f64,
+    pub augmentation: bool,
+    pub values: Vec<f64>,
+    pub vectors: DMatrix<C64>,
+    pub kept: Vec<bool>,
+}
+impl SpinorLeafSplit {
+    /// The rotated leaf `A = U diag(values) U^+`, every eigenpair.
+    pub fn full(&self) -> DMatrix<C64> {
+        self.rebuild(|_| true)
+    }
+    /// The truncated leaf: the kept eigenpairs only.
+    pub fn truncated(&self) -> DMatrix<C64> {
+        self.rebuild(|t| self.kept[t])
+    }
+    fn rebuild(&self, keep: impl Fn(usize) -> bool) -> DMatrix<C64> {
+        let n = self.values.len();
+        let scaled = DMatrix::from_fn(n, n, |i, t| {
+            if keep(t) {
+                self.vectors[(i, t)] * self.values[t]
+            } else {
+                C64::default()
+            }
         });
         &scaled * self.vectors.adjoint()
     }
@@ -80,8 +112,11 @@ pub struct SpinorFactorized {
     pub error_bound: f64,
     /// How many of the last leaves are augmentation factors (kept whole).
     pub augmentation: usize,
+    /// Eigenpairs kept per first-factorization leaf (zeros included).
+    pub kept_counts: Vec<usize>,
     /// The momentum rule of the active spinors when they are Bloch spinors ([`Self::pairings`]).
     blocks: Option<MomentumBlocks>,
+    crossing: Arc<Mutex<Option<Crossing>>>,
     _memory: Reservation,
 }
 
@@ -145,7 +180,19 @@ impl SpinorFactorized {
         core: usize,
         truncation: f64,
     ) -> Result<(Self, CoreTerms)> {
-        Self::build(ctx, eri, spinors, core, truncation, None)
+        Self::build(ctx, eri, spinors, core, truncation, None, None)
+    }
+
+    /// [`Self::from_eri`] replaying the kept eigenpair counts `replay` of another spinor model.
+    pub fn from_eri_replaying(
+        ctx: &Context,
+        eri: &Eri,
+        spinors: &DMatrix<C64>,
+        core: usize,
+        truncation: f64,
+        replay: &[usize],
+    ) -> Result<(Self, CoreTerms)> {
+        Self::build(ctx, eri, spinors, core, truncation, Some(replay), None)
     }
 
     /// [`Self::from_eri`] over Bloch spinors whose momenta `blocks` gives (one mesh point per
@@ -163,12 +210,75 @@ impl SpinorFactorized {
         if blocks.orbitals() != spinors.ncols() {
             return Err(invalid("the momentum rule does not describe the spinors"));
         }
-        Self::build(ctx, eri, spinors, core, truncation, Some(blocks))
+        Self::build(ctx, eri, spinors, core, truncation, None, Some(blocks))
     }
 
     /// The momentum rule of the active spinors, when they are Bloch spinors.
     pub fn blocks(&self) -> Option<&MomentumBlocks> {
         self.blocks.as_ref()
+    }
+
+    /// The kept set, to replay at another geometry.
+    pub fn replay(&self) -> super::double_factorized::Replay {
+        super::double_factorized::Replay {
+            truncation: self.truncation,
+            kept: self.kept_counts.clone(),
+        }
+    }
+
+    /// Restrict this double factorization to the spinor `slots` (`0..self.n`) without expanding a
+    /// dense `(2m)^4` tensor.
+    pub fn reduce(&self, ctx: &Context, slots: &[usize]) -> Result<Self> {
+        let size = slots.len();
+        if size == 0 || slots.iter().any(|&s| s >= self.n) {
+            return Err(invalid(
+                "invalid active spinor slots for double factorization",
+            ));
+        }
+        let _work = ctx.reserve(product(&[self.leaves.len().max(1), size, size + 1, 16])?)?;
+        let mut leaves = Vec::with_capacity(self.leaves.len());
+        let mut kept = 0usize;
+        let mut kept_counts = Vec::with_capacity(self.leaves.len());
+        for leaf in &self.leaves {
+            let cols = leaf.vectors.ncols();
+            let v_sub = DMatrix::from_fn(size, cols, |a, t| leaf.vectors[(slots[a], t)]);
+            let scaled = DMatrix::from_fn(size, cols, |a, t| v_sub[(a, t)] * leaf.values[t]);
+            let sub = &scaled * v_sub.adjoint();
+            let sub = (&sub + sub.adjoint()) * C64::new(0.5, 0.);
+            let (values, vectors) = eigen(sub)?;
+            let keep: Vec<usize> = (0..size)
+                .filter(|&t| values[t].powi(2) > WEIGHT_FLOOR)
+                .collect();
+            kept += keep.len();
+            kept_counts.push(keep.len());
+            if !keep.is_empty() {
+                leaves.push(SpinorLeaf {
+                    sign: leaf.sign,
+                    values: keep.iter().map(|&t| values[t]).collect(),
+                    vectors: DMatrix::from_fn(size, keep.len(), |i, j| vectors[(i, keep[j])]),
+                });
+            }
+        }
+        let blocks = self.blocks.as_ref().map(|b| b.select(slots)).transpose()?;
+        let stored = leaves
+            .iter()
+            .map(|l| l.values.len() * (size + 1))
+            .sum::<usize>();
+        let memory = ctx.reserve(product(&[stored.max(1), 16])?)?;
+        Ok(Self {
+            n: size,
+            truncation: self.truncation,
+            leaves,
+            candidates: self.candidates,
+            eigenpairs: self.candidates * size,
+            kept,
+            error_bound: self.error_bound,
+            augmentation: self.augmentation,
+            kept_counts,
+            blocks,
+            crossing: Arc::new(Mutex::new(None)),
+            _memory: memory,
+        })
     }
 
     /// The Hermitian parts the two-body operator pairs with themselves: each kept leaf, or, over
@@ -186,6 +296,7 @@ impl SpinorFactorized {
         spinors: &DMatrix<C64>,
         core: usize,
         truncation: f64,
+        replay: Option<&[usize]>,
         blocks: Option<&MomentumBlocks>,
     ) -> Result<(Self, CoreTerms)> {
         if !truncation.is_finite() || truncation < 0. {
@@ -236,6 +347,15 @@ impl SpinorFactorized {
             Ok(())
         })?;
         let candidates = decomposed.len();
+        if let Some(kept) = replay {
+            if kept.len() != candidates || kept.iter().any(|&k| k > n) {
+                return Err(invalid(format!(
+                    "the replayed kept counts do not match the leaves: {} counts for {candidates} \
+                     leaves of {n} eigenpairs",
+                    kept.len()
+                )));
+            }
+        }
         let _work = ctx.reserve(product(&[candidates.max(1), n, n + 1, 16])?)?;
         // Eigenvalues of one leaf that agree to the degeneracy tolerance (a Kramers doublet of a
         // time-reversal symmetric reference: the leaf is even under time reversal, so its
@@ -272,29 +392,45 @@ impl SpinorFactorized {
             .collect();
         let mut dropped = vec![vec![false; n]; candidates];
         let mut bound = 0f64;
-        for (w, l, members) in &groups {
-            // Dropping `t` from leaf `l` raises (1/2)(S^2 - R^2) by (1/2) |lambda| (2 R - |lambda|);
-            // a group drops its members one after the other.
-            let (mut cost, mut left) = (0f64, retained[*l]);
-            for &t in members {
-                let size = decomposed[*l].1[t].abs();
-                cost += 0.5 * size * (2. * left - size);
-                left -= size;
+        if let Some(kept) = replay {
+            for (l, &keep) in kept.iter().enumerate() {
+                let mask = dropped_prefix(&decomposed[l].1, keep);
+                for (t, &is_dropped) in mask.iter().enumerate() {
+                    if is_dropped {
+                        let size = decomposed[l].1[t].abs();
+                        bound += 0.5 * size * (2. * retained[l] - size);
+                        retained[l] -= size;
+                        dropped[l][t] = true;
+                    }
+                }
             }
-            if *w <= WEIGHT_FLOOR || (!decomposed[*l].3 && bound + cost <= truncation) {
-                bound += cost;
-                retained[*l] = left;
+        } else {
+            for (w, l, members) in &groups {
+                // Dropping `t` from leaf `l` raises (1/2)(S^2 - R^2) by (1/2) |lambda| (2 R - |lambda|);
+                // a group drops its members one after the other.
+                let (mut cost, mut left) = (0f64, retained[*l]);
                 for &t in members {
-                    dropped[*l][t] = true;
+                    let size = decomposed[*l].1[t].abs();
+                    cost += 0.5 * size * (2. * left - size);
+                    left -= size;
+                }
+                if *w <= WEIGHT_FLOOR || (!decomposed[*l].3 && bound + cost <= truncation) {
+                    bound += cost;
+                    retained[*l] = left;
+                    for &t in members {
+                        dropped[*l][t] = true;
+                    }
                 }
             }
         }
         let augmentation = decomposed.iter().filter(|d| d.3).count();
         let mut leaves = Vec::new();
         let mut kept = 0usize;
+        let mut kept_counts = Vec::with_capacity(candidates);
         for (l, (sign, values, vectors, _)) in decomposed.into_iter().enumerate() {
             let keep: Vec<usize> = (0..n).filter(|&t| !dropped[l][t]).collect();
             kept += keep.len();
+            kept_counts.push(keep.len());
             if !keep.is_empty() {
                 leaves.push(SpinorLeaf {
                     sign,
@@ -318,7 +454,9 @@ impl SpinorFactorized {
                 kept,
                 error_bound: bound,
                 augmentation,
+                kept_counts,
                 blocks: active_blocks,
+                crossing: Arc::new(Mutex::new(None)),
                 _memory: memory,
             },
             CoreTerms {
@@ -326,6 +464,64 @@ impl SpinorFactorized {
                 constant: core_constant,
             },
         ))
+    }
+
+    pub(crate) fn crossing_slot(&self) -> Arc<Mutex<Option<Crossing>>> {
+        Arc::clone(&self.crossing)
+    }
+
+    /// Reconstruct every first-factorization leaf's full and truncated complex eigenpairs over
+    /// the active `spinors` (`2m x n`, spin-blocked rows), checking against the stored leaves.
+    pub fn split_leaves(&self, eri: &Eri, spinors: &DMatrix<C64>) -> Result<Vec<SpinorLeafSplit>> {
+        let n = self.n;
+        if spinors.ncols() != n || spinors.nrows() != 2 * eri.m() {
+            return Err(invalid(
+                "the active spinors do not match the spinor double-factorized model",
+            ));
+        }
+        let mut decomposed = Vec::new();
+        visit(eri, spinors, &mut |leaf, sign, augmentation| {
+            let leaf = (&leaf + leaf.adjoint()) * C64::new(0.5, 0.);
+            let (values, vectors) = eigen(leaf)?;
+            decomposed.push((sign, values, vectors, augmentation));
+            Ok(())
+        })?;
+        if decomposed.len() != self.kept_counts.len() {
+            return Err(invalid(
+                "the integrals do not have the leaves of the spinor double-factorized model",
+            ));
+        }
+        let mut stored = self.leaves.iter();
+        let mut out = Vec::with_capacity(decomposed.len());
+        let mut worst = 0f64;
+        for ((sign, values, vectors, augmentation), &keep) in
+            decomposed.into_iter().zip(&self.kept_counts)
+        {
+            let dropped = dropped_prefix(&values, keep);
+            let split = SpinorLeafSplit {
+                sign,
+                augmentation,
+                values,
+                vectors,
+                kept: dropped.iter().map(|d| !d).collect(),
+            };
+            if keep > 0 {
+                let leaf = stored.next().ok_or_else(|| {
+                    invalid("the spinor double-factorized model has fewer leaves than its counts")
+                })?;
+                let diff = split.truncated() - leaf.matrix();
+                worst = worst.max(diff.iter().fold(0f64, |a, v| a.max(v.norm())));
+            }
+            out.push(split);
+        }
+        if worst > 1e-8 {
+            return Err(invalid(format!(
+                "the leaves of the active spinors differ from the spinor double-factorized \
+                 model's by {worst:.2e}: the force needs the spinors and integrals the model was \
+                 built on"
+            )));
+        }
+        Ok(out)
     }
 
     /// The numbers the representation stores: each kept eigenvalue and its eigenvector (the

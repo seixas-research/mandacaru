@@ -8,6 +8,7 @@ pub enum Smearing {
     FermiDirac,
     Gaussian,
     MethfesselPaxton,
+    Tetrahedron,
 }
 
 impl Smearing {
@@ -16,6 +17,7 @@ impl Smearing {
             "fermi-dirac" | "fd" | "fermi" => Ok(Self::FermiDirac),
             "gaussian" => Ok(Self::Gaussian),
             "methfessel-paxton" | "mp" => Ok(Self::MethfesselPaxton),
+            "tetrahedron" => Ok(Self::Tetrahedron),
             _ => Err(Error::Invalid("unknown smearing method".into())),
         }
     }
@@ -25,6 +27,7 @@ impl Smearing {
             Self::FermiDirac => "fermi-dirac",
             Self::Gaussian => "gaussian",
             Self::MethfesselPaxton => "methfessel-paxton",
+            Self::Tetrahedron => "tetrahedron",
         }
     }
 
@@ -33,6 +36,15 @@ impl Smearing {
             Self::FermiDirac => 0.5 * (1. - (0.5 * x).tanh()),
             Self::Gaussian => 0.5 * libm::erfc(x),
             Self::MethfesselPaxton => 0.5 * libm::erfc(x) - x * (-x * x).exp() / (2. * PI.sqrt()),
+            Self::Tetrahedron => {
+                if x < 0. {
+                    1.
+                } else if x > 0. {
+                    0.
+                } else {
+                    0.5
+                }
+            }
         }
     }
 
@@ -55,6 +67,7 @@ impl Smearing {
             }
             Self::Gaussian => (-x * x).exp() / (2. * PI.sqrt()),
             Self::MethfesselPaxton => -(2. * x * x - 1.) * (-x * x).exp() / (4. * PI.sqrt()),
+            Self::Tetrahedron => 0.,
         }
     }
 }

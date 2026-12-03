@@ -187,7 +187,6 @@ impl MeanField {
         replay: Option<&[usize]>,
     ) -> Result<transform::Model> {
         integrals.require_hartree_fock_core()?;
-        self.require_determinant("an active-space selection")?;
         self.require_frame()?;
         let spec: Value =
             serde_json::from_str(specification).map_err(|e| invalid(e.to_string()))?;
@@ -211,15 +210,7 @@ impl MeanField {
             return Err(invalid("unknown active_space option"));
         }
         if self.method == SpinRep::Spinor {
-            if replay.is_some() {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "replaying the kept set of a double-factorized model is not available for a \
-                     spinor reference: its truncation drops whole groups of degenerate eigenvalues \
-                     and has no replay"
-                        .into(),
-                ));
-            }
-            return self.active_spinor_model(integrals, &spec, representation);
+            return self.active_spinor_model(integrals, &spec, representation, replay);
         }
         let pairs = match &spec["correlating_pairs"] {
             Value::Null => false,
@@ -251,9 +242,15 @@ impl MeanField {
         };
         let Some(method) = ActiveSpaceMethod::parse(method_name) else {
             return Err(invalid(format!(
-                "native active-space method {method_name:?} is not yet implemented"
+                "unknown active-space method {method_name:?}; expected 'energy', 'mp2' or 'dlpno-mp2'"
             )));
         };
+        if method != ActiveSpaceMethod::Energy {
+            self.require_determinant("MP2 active-space selection")?;
+        }
+        if pairs {
+            self.require_determinant("correlating_pairs active-space selection")?;
+        }
         let local = local_options(&spec, method)?;
         if !self.converged {
             return Err(invalid(
@@ -261,22 +258,32 @@ impl MeanField {
             ));
         }
         let open_shell = self.method == SpinRep::Unrestricted;
-        if method != ActiveSpaceMethod::Energy
-            && (self.method == SpinRep::Spinor || self.functional.is_some())
-        {
-            return Err(invalid(
-                "native MP2 orbital selection requires a Hartree-Fock reference (rhf or uhf)",
-            ));
-        }
-        if open_shell && method == ActiveSpaceMethod::DlpnoMp2 {
-            return Err(invalid(
-                "the dlpno-mp2 active-space method is closed-shell only; an open-shell reference \
-                 takes method 'mp2'",
-            ));
-        }
         let m = integrals.m();
-        let occupied = self.particles[0].max(self.particles[1]);
-        let doubly = self.particles[0].min(self.particles[1]);
+        let (occupied, doubly) = if self.is_ensemble() && self.method != SpinRep::Spinor {
+            if open_shell {
+                (
+                    self.natural_occupations
+                        .iter()
+                        .filter(|&&n| n > 1e-10)
+                        .count(),
+                    self.natural_occupations
+                        .iter()
+                        .filter(|&&n| n >= 2. - 1e-10)
+                        .count(),
+                )
+            } else {
+                let occ = &self.occupations[0];
+                (
+                    occ.iter().filter(|&&f| f > 1e-10).count(),
+                    occ.iter().filter(|&&f| f >= 1. - 1e-10).count(),
+                )
+            }
+        } else {
+            (
+                self.particles[0].max(self.particles[1]),
+                self.particles[0].min(self.particles[1]),
+            )
+        };
         let mut frozen = match &spec["frozen"] {
             Value::Null => vec![],
             Value::String(s) if s == "auto" => (0..core_orbitals(integrals)).collect(),
@@ -321,20 +328,21 @@ impl MeanField {
             if c.iter().any(|v| v.im.abs() > 1e-10) {
                 return Err(invalid("MP2 selection requires real reference orbitals"));
             }
-            let mp2 = if open_shell {
+            let mp2 = if method == ActiveSpaceMethod::DlpnoMp2 {
+                let mp2 = local_correlation::calculate(integrals, self, &frozen, &local)?.mp2;
+                selection = Some(local_correlation::Selection {
+                    options: local,
+                    frozen_core: frozen.len(),
+                    frozen: frozen.clone(),
+                });
+                mp2
+            } else if open_shell {
                 correlation::open_shell_natural_orbitals(
                     integrals,
                     c,
                     self.particles[0],
                     self.particles[1],
                 )?
-            } else if method == ActiveSpaceMethod::DlpnoMp2 {
-                let mp2 = local_correlation::calculate(integrals, self, &frozen, &local)?.mp2;
-                selection = Some(local_correlation::Selection {
-                    options: local,
-                    frozen_core: frozen.len(),
-                });
-                mp2
             } else {
                 let co = c.columns(0, occupied).into_owned();
                 let cv = c.columns(occupied, m - occupied).into_owned();

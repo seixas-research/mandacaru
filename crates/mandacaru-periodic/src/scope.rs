@@ -4,7 +4,7 @@
 //! the request of any provider (the crystal's or a test's).
 //!
 //! What is refused, in this order (a crystal with two faults raises the first):
-//! - an unknown functional and float32 data ([`check_request`]);
+//! - an unknown functional ([`check_request`]);
 //! - a DFT+U hybrid that is a spinor ([`require_hubbard_hybrid_scope`]);
 //! - a hybrid without the PAW spheres of its sites block;
 //! - more than two spin channels;
@@ -64,7 +64,10 @@ fn require(c: &Crystal, derivative: Derivative) -> Result<()> {
         );
     }
     if c.spins != 1 && c.spins != 2 {
-        return Err(derivative.refusal("a crystal with more than two spin channels"));
+        return Err(Error::Invalid(format!(
+            "crystal spin channel count must be 1 or 2, got {}",
+            c.spins
+        )));
     }
     if is_reduced(c) {
         reduced_mesh(c).map_err(|cause| derivative.refusal(&cause))?;
@@ -72,14 +75,12 @@ fn require(c: &Crystal, derivative: Derivative) -> Result<()> {
     Ok(())
 }
 
-/// The provider-level guard of both engines: an unknown functional raises, and float32 data is
-/// refused. Every known functional is differentiated (a meta-GGA through P6/E6, spinor included;
-/// rVV10 needs no term of its own: its kernel depends on the positions only through the density,
-/// and its partials join the semilocal ones in `v_xc`, which the Local and core terms contract).
-pub fn check_request(request: &Request, derivative: Derivative) -> Result<()> {
+/// The provider-level guard of both engines: an unknown functional raises. Every known
+/// functional is differentiated (a meta-GGA through P6/E6, spinor included; rVV10 needs no term
+/// of its own: its kernel depends on the positions only through the density, and its partials join
+/// the semilocal ones in `v_xc`, which the Local and core terms contract). Single-precision
+/// crystals widen their per-k orbital samples to float64 on the fly during contraction.
+pub fn check_request(request: &Request, _derivative: Derivative) -> Result<()> {
     mandacaru_models::functional(&request.functional)?;
-    if request.single_precision {
-        return Err(derivative.refusal("float32 data"));
-    }
     Ok(())
 }

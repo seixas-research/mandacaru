@@ -1,12 +1,14 @@
 //! Typed boundaries for scientific models shared by multiple solver families.
 use super::{array, copy, error, layout, Array, PyContext};
+use mandacaru_math::{Geometry, LengthUnit};
+use mandacaru_models::mbd::{mbd_rsscs as run_mbd_rsscs, MbdKPoint, MbdOptions};
 use mandacaru_models::method::{Method, VdwRequest};
 use mandacaru_models::{
     relativity, relativity::PotentialTerms, relativity::Treatment, relativity::SPEED_OF_LIGHT,
     spherical,
 };
-use numpy::PyReadonlyArray1;
-use pyo3::exceptions::PyTypeError;
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyString};
 
@@ -58,6 +60,7 @@ pub fn functional_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
             row.set_item("screened_exchange", f.screened_exchange.is_some())?;
             row.set_item("nonlocal_b", f.nonlocal_b)?;
             row.set_item("ts_range", f.ts_range)?;
+            row.set_item("mbd_beta", f.mbd_beta)?;
             Ok(row)
         })
         .collect()
@@ -89,8 +92,8 @@ pub fn dispersion_total(
 }
 
 /// The `xc` and `vdw` options parsed into a method (`models::method::Method`): the canonical
-/// functional name (or `None`, the method's default) and the dispersion (`"rvv10"`, `"ts"` or
-/// `None`).
+/// functional name (or `None`, the method's default) and the dispersion (`"rvv10"`, `"ts"`,
+/// `"mbd"` or `None`).
 #[pyfunction]
 #[pyo3(signature = (xc=None, vdw=None))]
 pub fn parse_method(
@@ -391,6 +394,178 @@ pub fn relativity_small_component<'py>(
     array(py, &[out.len()], out)
 }
 
+#[pyfunction]
+#[pyo3(signature = (
+    numbers,
+    positions_bohr,
+    *,
+    functional = "pbe",
+    volume_ratios = None,
+    beta = None,
+    lattice_bohr = None,
+    kpoints = None,
+    weights = None,
+    kpts = None,
+    gradients = true,
+    expansion = None,
+    eigenvalue_remapping = true,
+    r_sr_cut_angstrom = None,
+    n_freq = 15,
+    params = None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn mbd_rsscs<'py>(
+    py: Python<'py>,
+    numbers: Vec<i64>,
+    positions_bohr: PyReadonlyArray2<'py, f64>,
+    functional: &str,
+    volume_ratios: Option<PyReadonlyArray1<'py, f64>>,
+    beta: Option<f64>,
+    lattice_bohr: Option<PyReadonlyArray2<'py, f64>>,
+    kpoints: Option<PyReadonlyArray2<'py, f64>>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    kpts: Option<[usize; 3]>,
+    gradients: bool,
+    expansion: Option<usize>,
+    eigenvalue_remapping: bool,
+    r_sr_cut_angstrom: Option<f64>,
+    n_freq: usize,
+    params: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let _ = params;
+    let n = numbers.len();
+    let numbers_u8: Vec<u8> = numbers
+        .into_iter()
+        .map(|z| u8::try_from(z).map_err(|_| PyValueError::new_err("atomic number out of range")))
+        .collect::<PyResult<_>>()?;
+    let pos_shape = positions_bohr.shape();
+    if pos_shape != [n, 3] {
+        return Err(PyValueError::new_err(format!(
+            "positions_bohr must have shape ({n}, 3), got {pos_shape:?}"
+        )));
+    }
+    let pos_slice = positions_bohr.as_slice()?;
+    let positions: Vec<[f64; 3]> = (0..n)
+        .map(|i| [pos_slice[3 * i], pos_slice[3 * i + 1], pos_slice[3 * i + 2]])
+        .collect();
+    let (cell, pbc) = match lattice_bohr {
+        Some(lat) => {
+            let shape = lat.shape();
+            if shape != [3, 3] {
+                return Err(PyValueError::new_err(format!(
+                    "lattice_bohr must have shape (3, 3), got {shape:?}"
+                )));
+            }
+            let s = lat.as_slice()?;
+            (
+                [[s[0], s[1], s[2]], [s[3], s[4], s[5]], [s[6], s[7], s[8]]],
+                [true, true, true],
+            )
+        }
+        None => ([[0.0; 3]; 3], [false, false, false]),
+    };
+    let geometry =
+        Geometry::new(numbers_u8, positions, cell, pbc, LengthUnit::Bohr).map_err(error)?;
+    let volume_ratios_vec = match volume_ratios {
+        Some(vr) => {
+            if vr.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "volume_ratios length {} does not match atom count {n}",
+                    vr.len()
+                )));
+            }
+            Some(vr.as_slice()?.to_vec())
+        }
+        None => None,
+    };
+    let k_points = match (kpoints, weights) {
+        (Some(kp), Some(wt)) => {
+            let kp_shape = kp.shape();
+            let nk = wt.len();
+            if kp_shape != [nk, 3] {
+                return Err(PyValueError::new_err(format!(
+                    "kpoints must have shape ({nk}, 3) matching weights, got {kp_shape:?}"
+                )));
+            }
+            let kp_s = kp.as_slice()?;
+            let wt_s = wt.as_slice()?;
+            Some(
+                (0..nk)
+                    .map(|i| MbdKPoint {
+                        k_cart: [kp_s[3 * i], kp_s[3 * i + 1], kp_s[3 * i + 2]],
+                        weight: wt_s[i],
+                    })
+                    .collect(),
+            )
+        }
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "kpoints and weights must either both be provided or both be None",
+            ))
+        }
+    };
+    let options = MbdOptions {
+        beta,
+        volume_ratios: volume_ratios_vec,
+        gradients,
+        expansion,
+        eigenvalue_remapping,
+        n_freq,
+        kpts,
+        k_points,
+        r_sr_cut_angstrom,
+    };
+    let out = py
+        .detach(|| run_mbd_rsscs(&geometry, functional, &options))
+        .map_err(error)?;
+    mbd_result_to_pydict(py, out, n, expansion, None)
+}
+
+pub(crate) fn mbd_result_to_pydict<'py>(
+    py: Python<'py>,
+    out: mandacaru_models::mbd::MbdResult,
+    n: usize,
+    expansion: Option<usize>,
+    volume_ratios: Option<&[f64]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("method", "mbd")?;
+    dict.set_item("beta", out.beta)?;
+    dict.set_item("energy_ha", out.energy_ha)?;
+    dict.set_item("energy_ev", out.energy_ev)?;
+    let mut forces_ha_flat = Vec::with_capacity(n * 3);
+    let mut forces_ev_flat = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        for a in 0..3 {
+            forces_ha_flat.push(out.forces_ha_bohr[i][a]);
+            forces_ev_flat.push(out.forces_ev_angstrom[i][a]);
+        }
+    }
+    dict.set_item("forces_ha_bohr", array(py, &[n, 3], forces_ha_flat)?)?;
+    dict.set_item("forces_ev_angstrom", array(py, &[n, 3], forces_ev_flat)?)?;
+    let strain_flat: Vec<f64> = out.strain_ha.iter().flatten().copied().collect();
+    dict.set_item("strain_ha", array(py, &[3, 3], strain_flat)?)?;
+    match out.stress_ha_bohr3 {
+        Some(stress) => {
+            let flat: Vec<f64> = stress.iter().flatten().copied().collect();
+            dict.set_item("stress_ha_bohr3", array(py, &[3, 3], flat)?)?;
+        }
+        None => dict.set_item("stress_ha_bohr3", py.None())?,
+    }
+    dict.set_item("screened_alpha_0", array(py, &[n], out.screened_alpha_0)?)?;
+    dict.set_item("screened_c6", array(py, &[n], out.screened_c6)?)?;
+    dict.set_item("min_eigenvalue", out.min_eigenvalue)?;
+    dict.set_item("remapped_modes", out.remapped_modes)?;
+    dict.set_item("expansion_order", expansion)?;
+    let n_body = out.body_energies.len();
+    dict.set_item("body_energies", array(py, &[n_body], out.body_energies)?)?;
+    if let Some(vr) = volume_ratios {
+        dict.set_item("volume_ratios", array(py, &[vr.len()], vr.to_vec())?)?;
+    }
+    Ok(dict)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(relativity_potential_derivatives, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_darwin_spin_orbit, m)?)?;
@@ -408,5 +583,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(relativity_spin_orbit_difference, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_large_component, m)?)?;
     m.add_function(wrap_pyfunction!(relativity_small_component, m)?)?;
+    m.add_function(wrap_pyfunction!(mbd_rsscs, m)?)?;
     Ok(())
 }

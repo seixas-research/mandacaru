@@ -42,7 +42,10 @@ pub fn smooth_waves(
     channel: &ChannelReference,
     bound: bool,
 ) -> Result<PseudoWaves> {
-    let norm = NormCondition::Factor(if bound { 1. - recipe.norm_deficit } else { 1. });
+    let norm = match recipe.norm_deficit {
+        Some(deficit) => NormCondition::Factor(if bound { 1. - deficit } else { 1. }),
+        None => NormCondition::Free,
+    };
     optimize(
         ctx,
         &PseudoInput {

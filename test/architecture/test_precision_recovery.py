@@ -85,27 +85,20 @@ class TestRouteRefusals:
         assert Mandacaru(method="rhf", precision="float32")._precision == "float32"
         assert Mandacaru(method="dft", precision="float32")._precision == "float32"
 
-    def test_forces_of_a_quantum_method_are_refused_before_anything_runs(self, monkeypatch):
+    def test_float32_forces_of_a_quantum_method_are_not_refused(self, monkeypatch):
         atoms = _h2()
-        calc = Mandacaru(method="vqe", precision="float32", shots=100,
-                         parallelization={"threads": 1})
-        ran = []
-        monkeypatch.setattr(calc, "run", lambda *a, **k: ran.append(a))
-        monkeypatch.setattr(calc, "_mean_field", lambda *a, **k: ran.append(a))
-        with pytest.raises(ValueError, match="quantum-method forces.*float64 only"):
-            calc.calculate(atoms, properties=("energy", "forces"))
-        assert not ran
-        assert calc.result is None and calc.integrals is None and calc.results == {}
+        calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO"}, precision="float32",
+                         grid_spacing=.5, parallelization={"threads": 1})
+        reached = []
 
-    def test_a_cached_energy_does_not_let_float32_quantum_forces_through(self):
-        """The refusal precedes the cached-result lookup."""
-        atoms = _h2()
-        atoms.calc = Mandacaru(method="vqe", precision="float32", shots=100,
-                               parallelization={"threads": 1})
-        atoms.calc.result = object()
-        atoms.calc.results = {"energy": 0.0}
-        with pytest.raises(ValueError, match="quantum-method forces"):
-            atoms.calc.calculate(atoms, properties=("energy", "forces"))
+        def stop(*args, **kwargs):
+            reached.append(1)
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(calc, "run", stop)
+        with pytest.raises(RuntimeError, match="stop"):
+            calc.calculate(atoms, properties=("energy", "forces"))
+        assert reached
 
     def test_float32_forces_of_a_mean_field_paw_molecule_are_not_refused(self, monkeypatch):
         calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO"}, precision="float32",
@@ -227,14 +220,35 @@ class TestQuantumStateVector:
         assert dtypes == {"float64": np.complex128, "float32": np.complex64}
         assert energies["float32"] == pytest.approx(energies["float64"], abs=5e-4)
 
-    def test_forces_of_a_state_vector_method_are_refused_before_the_scf(self, monkeypatch):
-        atoms = _h2()
-        calc = Mandacaru(method="vqe", precision="float32", parallelization={"threads": 1})
-        ran = []
-        monkeypatch.setattr(calc, "run", lambda *a, **k: ran.append(a))
-        with pytest.raises(ValueError, match="quantum-method forces"):
-            calc.calculate(atoms, properties=("energy", "forces"))
-        assert not ran and calc.result is None and calc.integrals is None
+    @pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])
+    def test_float32_quantum_forces_match_float64_and_finite_differences(self, method):
+        forces = {}
+        for precision in ("float64", "float32"):
+            atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
+            with Mandacaru(method=method, basis="PAW-LCAO", grid_spacing=.4,
+                           active_space={"orbitals": 2}, precision=precision,
+                           parallelization={"threads": 1}) as calc:
+                atoms.calc = calc
+                forces[precision] = atoms.get_forces()
+                assert calc.problem.precision == precision
+                assert calc.result.state().dtype == (
+                    np.complex128 if precision == "float64" else np.complex64
+                )
+        max_diff_ev_ang = np.max(np.abs(forces["float32"] - forces["float64"]))
+        assert max_diff_ev_ang < 1e-3, f"{method}: float32 vs float64 diff {max_diff_ev_ang:.3e} eV/A"
+
+        # Central finite-difference check on float32 along z of atom 1.
+        h = 1e-3
+        e_plus, e_minus = [], []
+        for sign, target in ((1.0, e_plus), (-1.0, e_minus)):
+            atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9 + sign * h]], cell=[5.] * 3)
+            with Mandacaru(method=method, basis="PAW-LCAO", grid_spacing=.4,
+                           active_space={"orbitals": 2}, precision="float32",
+                           parallelization={"threads": 1}) as calc:
+                atoms.calc = calc
+                target.append(atoms.get_potential_energy())
+        fd_fz = -(e_plus[0] - e_minus[0]) / (2.0 * h)
+        assert abs(forces["float32"][1, 2] - fd_fz) < 5e-3
 
 
 @pytest.fixture(scope="module")

@@ -1,7 +1,5 @@
 //! Python/ASE boundary for the Python-independent molecular engine.
-use super::excitations::{
-    excited_gradient, refuse_excited_state, snapshot_excited, Excited, PyExcitedStateTarget,
-};
+use super::excitations::{excited_gradient, snapshot_excited, Excited, PyExcitedStateTarget};
 use super::quantum::{PyOperator, PyQuantumProblem};
 use super::{array, copy, error, Array, PySpatialGrid};
 use mandacaru_algebra::{Basis, Encoding};
@@ -69,11 +67,12 @@ pub struct PyMeanField {
 /// polished state.
 fn polish_dict<'py>(
     py: Python<'py>,
-    response: &mandacaru_quantum::response::Gradient,
+    polish: &Option<mandacaru_quantum::lagrangian::Polish>,
+    polish_skipped: Option<mandacaru_quantum::lagrangian::Skip>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     use mandacaru_quantum::lagrangian::Skip;
     let out = PyDict::new(py);
-    match (&response.polish, response.polish_skipped) {
+    match (polish, polish_skipped) {
         (Some(polish), _) => {
             out.set_item(
                 "status",
@@ -108,30 +107,12 @@ fn polish_dict<'py>(
     Ok(Some(out))
 }
 
-fn quantum_gradient_dict<'py>(
-    py: Python<'py>,
-    response: mandacaru_quantum::response::Gradient,
-) -> PyResult<Bound<'py, PyDict>> {
+fn write_stationarity<'py>(
+    out: &Bound<'py, PyDict>,
+    stationarity: &mandacaru_quantum::response::Stationarity,
+) -> PyResult<()> {
     use mandacaru_quantum::response::Stationarity;
-    let out = PyDict::new(py);
-    // One row per atom of the result: a PAW-LCAO supercell's force is per primitive atom.
-    let shape = [response.gradient.as_slice().len() / 3, 3];
-    out.set_item(
-        "gradient",
-        array(py, &shape, response.gradient.as_slice().to_vec())?,
-    )?;
-    out.set_item("energy_ha", response.energy)?;
-    out.set_item("directions", response.directions)?;
-    out.set_item("scheme", response.scheme)?;
-    out.set_item("orbital_response", "CPHF-and-natural-orbital-Lagrangian")?;
-    out.set_item("reference_stationarity", response.reference_stationarity)?;
-    out.set_item("cphf_residual", response.cphf_residual)?;
-    out.set_item("coulomb_forms", response.forms)?;
-    out.set_item("polish", polish_dict(py, &response)?)?;
-    if let Some(polish) = &response.polish {
-        out.set_item("polish_clause", polish.clause())?;
-    }
-    match response.stationarity {
+    match stationarity {
         Stationarity::Assumed => {
             out.set_item("stationarity", "assumed")?;
         }
@@ -161,26 +142,103 @@ fn quantum_gradient_dict<'py>(
             out.set_item("z_vector_neglected_scale", solve.neglected_scale)?;
         }
     }
+    Ok(())
+}
+
+fn quantum_gradient_dict<'py>(
+    py: Python<'py>,
+    response: mandacaru_quantum::response::Gradient,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    // One row per atom of the result: a PAW-LCAO supercell's force is per primitive atom.
+    let shape = [response.gradient.as_slice().len() / 3, 3];
+    out.set_item(
+        "gradient",
+        array(py, &shape, response.gradient.as_slice().to_vec())?,
+    )?;
+    out.set_item("energy_ha", response.energy)?;
+    out.set_item("directions", response.directions)?;
+    out.set_item("scheme", response.scheme)?;
+    out.set_item("orbital_response", "CPHF-and-natural-orbital-Lagrangian")?;
+    out.set_item("reference_stationarity", response.reference_stationarity)?;
+    out.set_item("cphf_residual", response.cphf_residual)?;
+    out.set_item("coulomb_forms", response.forms)?;
+    out.set_item(
+        "polish",
+        polish_dict(py, &response.polish, response.polish_skipped)?,
+    )?;
+    if let Some(polish) = &response.polish {
+        out.set_item("polish_clause", polish.clause())?;
+    }
+    write_stationarity(&out, &response.stationarity)?;
     Ok(out)
+}
+
+fn quantum_stress_dict<'py>(
+    py: Python<'py>,
+    response: mandacaru_quantum::response::Stress,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("sigma", array(py, &[6], response.sigma.to_vec())?)?;
+    out.set_item(
+        "gradient",
+        array(
+            py,
+            &[3, 3],
+            response.gradient.into_iter().flatten().collect(),
+        )?,
+    )?;
+    out.set_item("volume_bohr3", response.volume)?;
+    out.set_item("energy_ha", response.energy)?;
+    out.set_item("scheme", response.scheme)?;
+    out.set_item("orbital_response", "CPHF-and-natural-orbital-Lagrangian")?;
+    out.set_item("reference_stationarity", response.reference_stationarity)?;
+    out.set_item("cphf_residual", response.cphf_residual)?;
+    out.set_item("coulomb_forms", response.forms)?;
+    out.set_item(
+        "polish",
+        polish_dict(py, &response.polish, response.polish_skipped)?,
+    )?;
+    if let Some(polish) = &response.polish {
+        out.set_item("polish_clause", polish.clause())?;
+    }
+    write_stationarity(&out, &response.stationarity)?;
+    Ok(out)
+}
+
+fn copy_complex_state<'py>(
+    ctx: &mandacaru_math::Context,
+    state: &Bound<'py, PyAny>,
+) -> PyResult<(Vec<C64>, mandacaru_math::Reservation)> {
+    if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, C64>>() {
+        copy(ctx, &arr)
+    } else if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, numpy::Complex32>>() {
+        let slice = arr
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bytes = slice.len() * std::mem::size_of::<C64>();
+        let reservation = ctx.reserve(bytes).map_err(error)?;
+        let values = slice
+            .iter()
+            .map(|v| C64::new(f64::from(v.re), f64::from(v.im)))
+            .collect();
+        Ok((values, reservation))
+    } else {
+        Err(PyValueError::new_err(
+            "state must be a one-dimensional complex64 or complex128 array",
+        ))
+    }
 }
 
 fn prepare_variational_inputs<'py>(
     integrals: &mandacaru_molecular::MolecularIntegrals,
-    problem: &PyQuantumProblem,
-    state: &PyReadonlyArray1<'py, C64>,
+    _problem: &PyQuantumProblem,
+    state: &Bound<'py, PyAny>,
     indices: &Option<Vec<usize>>,
     parameters: &Option<PyReadonlyArray1<'py, f64>>,
     gradient_floor: Option<f64>,
 ) -> PyResult<VariationalInputs> {
-    // The refusal of a truncated double-factorized model is the core's, per force route
-    // (`response::validate_response_setup`): the state-vector force has its derivative.
-    if problem.inner.precision != mandacaru_math::storage::Precision::Float64 {
-        return Err(PyValueError::new_err(
-            "quantum forces need a complex128 state: the parameter Hessian of the Lagrangian \
-             correction is solved in float64; use precision='float64'",
-        ));
-    }
-    let (values, mem) = copy(&integrals.context, state)?;
+    let (values, mem) = copy_complex_state(&integrals.context, state)?;
     let ansatz_inputs = match (indices, parameters) {
         (Some(indices), Some(parameters)) => {
             let (copied, memory) = copy(&integrals.context, parameters)?;
@@ -283,7 +341,7 @@ impl PyMeanField {
         py: Python<'py>,
         problem: &PyQuantumProblem,
         model: &PyModel,
-        state: PyReadonlyArray1<'py, C64>,
+        state: Bound<'py, PyAny>,
         internal: bool,
         indices: Option<Vec<usize>>,
         parameters: Option<PyReadonlyArray1<'py, f64>>,
@@ -325,6 +383,54 @@ impl PyMeanField {
         quantum_gradient_dict(py, response)
     }
 
+    #[pyo3(signature=(problem,model,state,*,indices=None,parameters=None,product_form=false,gradient_floor=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn quantum_stress<'py>(
+        &self,
+        py: Python<'py>,
+        problem: &PyQuantumProblem,
+        model: &PyModel,
+        state: Bound<'py, PyAny>,
+        indices: Option<Vec<usize>>,
+        parameters: Option<PyReadonlyArray1<'py, f64>>,
+        product_form: bool,
+        gradient_floor: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
+            &self.integrals,
+            problem,
+            &state,
+            &indices,
+            &parameters,
+            gradient_floor,
+        )?;
+        let ansatz =
+            ansatz_inputs
+                .as_ref()
+                .map(|(idx, theta, _)| mandacaru_quantum::lagrangian::Ansatz {
+                    indices: idx,
+                    parameters: theta.as_slice(),
+                    product_form,
+                });
+        let response = py
+            .detach(|| {
+                mandacaru_quantum::response::stress(
+                    &self.integrals,
+                    &self.inner,
+                    model.inner(),
+                    &problem.inner,
+                    values.as_slice(),
+                    &mandacaru_quantum::response::Options {
+                        ansatz,
+                        lagrangian,
+                        internal: false,
+                    },
+                )
+            })
+            .map_err(error)?;
+        quantum_stress_dict(py, response)
+    }
+
     #[pyo3(signature=(problem,model,weights,eigenstate,*,internal=false,indices=None,parameters=None,product_form=false,gradient_floor=None))]
     #[allow(clippy::too_many_arguments)]
     fn quantum_subspace_gradient<'py>(
@@ -333,7 +439,7 @@ impl PyMeanField {
         problem: &PyQuantumProblem,
         model: &PyModel,
         weights: Vec<f64>,
-        eigenstate: PyReadonlyArray1<'py, C64>,
+        eigenstate: Bound<'py, PyAny>,
         internal: bool,
         indices: Option<Vec<usize>>,
         parameters: Option<PyReadonlyArray1<'py, f64>>,
@@ -374,6 +480,56 @@ impl PyMeanField {
             })
             .map_err(error)?;
         quantum_gradient_dict(py, response)
+    }
+
+    #[pyo3(signature=(problem,model,weights,eigenstate,*,indices=None,parameters=None,product_form=false,gradient_floor=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn quantum_subspace_stress<'py>(
+        &self,
+        py: Python<'py>,
+        problem: &PyQuantumProblem,
+        model: &PyModel,
+        weights: Vec<f64>,
+        eigenstate: Bound<'py, PyAny>,
+        indices: Option<Vec<usize>>,
+        parameters: Option<PyReadonlyArray1<'py, f64>>,
+        product_form: bool,
+        gradient_floor: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
+            &self.integrals,
+            problem,
+            &eigenstate,
+            &indices,
+            &parameters,
+            gradient_floor,
+        )?;
+        let ansatz =
+            ansatz_inputs
+                .as_ref()
+                .map(|(idx, theta, _)| mandacaru_quantum::lagrangian::Ansatz {
+                    indices: idx,
+                    parameters: theta.as_slice(),
+                    product_form,
+                });
+        let response = py
+            .detach(|| {
+                mandacaru_quantum::response::subspace_stress(
+                    &self.integrals,
+                    &self.inner,
+                    model.inner(),
+                    &problem.inner,
+                    values.as_slice(),
+                    &mandacaru_quantum::response::SubspaceOptions {
+                        weights: &weights,
+                        ansatz,
+                        lagrangian,
+                        internal: false,
+                    },
+                )
+            })
+            .map_err(error)?;
+        quantum_stress_dict(py, response)
     }
     /// The analytic force of density matrices measured on a device (flattened `m^2` and `m^4`,
     /// with their standard errors) and of the shifted circuits `(parameter, coefficient, one,
@@ -489,6 +645,116 @@ impl PyMeanField {
         )?;
         out.set_item("error_elements", result.elements)?;
         out.set_item("directions", result.directions)?;
+        out.set_item("reference_stationarity", result.reference_stationarity)?;
+        out.set_item("cphf_residual", result.cphf_residual)?;
+        Ok(out)
+    }
+
+    /// The analytic crystal stress of density matrices measured on a device, with exact
+    /// statistical error propagation (`quantum::response::device_stress`).
+    #[pyo3(signature=(model,one,two,one_error=None,two_error=None,*,z=None,z_covariance=None,shifted=Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
+    fn device_stress<'py>(
+        &self,
+        py: Python<'py>,
+        model: &PyModel,
+        one: PyReadonlyArray1<'py, f64>,
+        two: PyReadonlyArray1<'py, f64>,
+        one_error: Option<PyReadonlyArray1<'py, f64>>,
+        two_error: Option<PyReadonlyArray1<'py, f64>>,
+        z: Option<PyReadonlyArray1<'py, f64>>,
+        z_covariance: Option<PyReadonlyArray2<'py, f64>>,
+        shifted: Vec<ShiftedDeviceDensity<'py>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_quantum::{
+            response::device_stress, response::DeviceCorrection, response::MeasuredDensities,
+        };
+        let ctx = &self.integrals.context;
+        let take = |a: &PyReadonlyArray1<'py, f64>| copy(ctx, a);
+        let take_optional =
+            |a: &Option<PyReadonlyArray1<'py, f64>>| a.as_ref().map(|a| copy(ctx, a)).transpose();
+        let base = (
+            take(&one)?,
+            take(&two)?,
+            take_optional(&one_error)?,
+            take_optional(&two_error)?,
+        );
+        let mut copies = Vec::with_capacity(shifted.len());
+        for (parameter, coefficient, one, two, one_error, two_error) in &shifted {
+            copies.push((
+                *parameter,
+                *coefficient,
+                take(one)?,
+                take(two)?,
+                take_optional(one_error)?,
+                take_optional(two_error)?,
+            ));
+        }
+        if z.is_none() && (!shifted.is_empty() || z_covariance.is_some()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "shifted circuits and a Z-vector covariance need the Z vector z",
+            ));
+        }
+        let z = z.as_ref().map(take).transpose()?;
+        let parameters = z.as_ref().map_or(0, |z| z.0.len());
+        let z_covariance = match &z_covariance {
+            None => None,
+            Some(cov) => {
+                if cov.shape() != [parameters, parameters] {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "z_covariance must be n x n, n the length of z",
+                    ));
+                }
+                Some(copy(ctx, cov)?)
+            }
+        };
+        type Owned = (Vec<f64>, mandacaru_math::Reservation);
+        fn view<'a>(
+            one: &'a Owned,
+            two: &'a Owned,
+            one_error: &'a Option<Owned>,
+            two_error: &'a Option<Owned>,
+        ) -> MeasuredDensities<'a> {
+            MeasuredDensities {
+                one: &one.0,
+                two: &two.0,
+                one_error: one_error.as_ref().map(|e| e.0.as_slice()),
+                two_error: two_error.as_ref().map(|e| e.0.as_slice()),
+            }
+        }
+        let base_view = view(&base.0, &base.1, &base.2, &base.3);
+        let correction = z.as_ref().map(|z| DeviceCorrection {
+            z: &z.0,
+            z_covariance: z_covariance.as_ref().map(|c| c.0.as_slice()),
+            shifted: copies
+                .iter()
+                .map(|(k, c, o, t, oe, te)| (*k, *c, view(o, t, oe, te)))
+                .collect(),
+        });
+        let result = py
+            .detach(|| {
+                device_stress(
+                    &self.integrals,
+                    &self.inner,
+                    model.inner(),
+                    &base_view,
+                    correction.as_ref(),
+                )
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        out.set_item("sigma", array(py, &[6], result.sigma.to_vec())?)?;
+        out.set_item("sigma_error", array(py, &[6], result.error.to_vec())?)?;
+        out.set_item(
+            "z_vector_error",
+            array(py, &[6], result.z_vector_error.to_vec())?,
+        )?;
+        out.set_item(
+            "gradient",
+            array(py, &[3, 3], result.gradient.into_iter().flatten().collect())?,
+        )?;
+        out.set_item("volume_bohr3", result.volume)?;
+        out.set_item("error_elements", result.elements)?;
         out.set_item("reference_stationarity", result.reference_stationarity)?;
         out.set_item("cphf_residual", result.cphf_residual)?;
         Ok(out)
@@ -627,6 +893,51 @@ impl PyMeanField {
             .map_err(error)?;
         crate::arrays::partial_charges_dict(py, out)
     }
+    #[pyo3(signature=(*, gamma=None, active=None, frozen=Vec::new(), model=None, grid=None))]
+    pub(crate) fn hirshfeld_volume_ratios<'py>(
+        &self,
+        py: Python<'py>,
+        gamma: Option<PyReadonlyArray2<'py, C64>>,
+        active: Option<Vec<usize>>,
+        frozen: Vec<usize>,
+        model: Option<&PyModel>,
+        grid: Option<&PySpatialGrid>,
+    ) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        let (active, frozen, rotation, gamma) =
+            self.prepare_active_density(gamma, active, frozen, model)?;
+        let grid_ref = grid.map(|g| &g.inner);
+        let out = py
+            .detach(|| {
+                use mandacaru_molecular::{observables, observables::ActiveDensity};
+                let input = gamma.as_ref().map(|(values, _)| ActiveDensity {
+                    gamma: values,
+                    active: &active,
+                    frozen: &frozen,
+                    rotation: rotation.as_ref().map(|r| &r.matrix),
+                });
+                observables::hirshfeld_volume_ratios(&self.integrals, &self.inner, input, grid_ref)
+            })
+            .map_err(error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+    #[pyo3(signature=(*,grid=None))]
+    fn magnetic_moments<'py>(
+        &self,
+        py: Python<'py>,
+        grid: Option<&PySpatialGrid>,
+    ) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        let grid_ref = grid.map(|g| &g.inner);
+        let out = py
+            .detach(|| {
+                mandacaru_molecular::observables::magnetic_moments(
+                    &self.integrals,
+                    &self.inner,
+                    grid_ref,
+                )
+            })
+            .map_err(error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
     #[getter]
     fn n_iterations(&self) -> usize {
         self.inner.iterations.len()
@@ -717,6 +1028,21 @@ impl PyMeanField {
         }
         Ok(out)
     }
+
+    fn stress<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stress = py
+            .detach(|| self.integrals.stress(&self.inner))
+            .map_err(error)?;
+        let out = PyDict::new(py);
+        out.set_item("sigma", array(py, &[6], stress.voigt().to_vec())?)?;
+        out.set_item(
+            "gradient",
+            array(py, &[3, 3], stress.gradient.into_iter().flatten().collect())?,
+        )?;
+        out.set_item("volume_bohr3", stress.volume)?;
+        out.set_item("scheme", stress.scheme)?;
+        Ok(out)
+    }
     /// The reference's electric dipole moment about the origin of the coordinates, e Angstrom
     /// (e Bohr with `atomic_units`): `molecular::multipoles::dipole_moment` of its densities.
     #[pyo3(signature=(*, atomic_units=false))]
@@ -778,11 +1104,6 @@ impl PyMeanField {
         array(py, &[out.as_slice().len()], out.as_slice().to_vec())
     }
     fn rdm<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, C64>> {
-        if self.inner.method == SpinRep::Spinor {
-            return Err(PyValueError::new_err(
-                "GHF spinor population densities are not yet wired",
-            ));
-        }
         let m = self.integrals.m();
         let out = py
             .detach(|| self.inner.model_rdm(&self.integrals))

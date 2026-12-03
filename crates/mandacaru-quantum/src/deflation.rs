@@ -47,9 +47,9 @@ impl QuantumProblem {
         seed: u64,
     ) -> Result<Levels> {
         options.validate(self.precision)?;
-        if options.adapt {
+        if options.adapt && self.hva.is_some() {
             return Err(Error::Invalid(
-                "sequential deflation currently uses a fixed ansatz".into(),
+                "ADAPT deflation cannot use an HVA ansatz".into(),
             ));
         }
         let basis = self.register("sequential deflation")?;
@@ -88,35 +88,21 @@ impl QuantumProblem {
             let mut random = seed;
             for level in 0..count {
                 let mut best: Option<(optimizer::Outcome, Buffer<A>)> = None;
-                for restart in 0..restarts {
-                    let initial: Vec<_> = (0..n)
-                        .map(|_| {
-                            if level == 0 && restart == 0 {
-                                0.
-                            } else {
-                                random = random.wrapping_add(0x9e3779b97f4a7c15);
-                                let mut z = random;
-                                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                                z ^= z >> 31;
-                                2. * std::f64::consts::PI
-                                    * ((z >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
-                            }
-                        })
-                        .collect();
-                    let out = optimizer::minimize_deferred_from(
+                let previous_states = &states.as_slice()[..level * d];
+                let optimize_ansatz = |indices: &[usize], initial: &[f64], trotter: bool| {
+                    optimizer::minimize_deferred_from(
                         ctx,
-                        &initial,
+                        initial,
                         &options.optimizer,
                         None,
                         |theta| {
-                            let sequence = self.sequence(&indices, theta)?;
+                            let sequence = self.sequence(indices, theta)?;
                             let data = evolution::state_from::<A>(
                                 ctx,
                                 basis,
                                 &sequence.operators,
                                 &sequence.parameters,
-                                options.trotter || self.hva.is_some(),
+                                trotter || self.hva.is_some(),
                                 true,
                                 None,
                             )?;
@@ -124,7 +110,7 @@ impl QuantumProblem {
                             let mut action = ctx.allocate::<C64>(d)?;
                             self.hamiltonian
                                 .apply_into(basis, psi, action.as_mut_slice());
-                            for previous in states.as_slice()[..level * d].chunks_exact(d) {
+                            for previous in previous_states.chunks_exact(d) {
                                 let overlap = evolution::inner(previous, psi);
                                 for (h, s) in action.as_mut_slice().iter_mut().zip(previous) {
                                     *h += beta * overlap * s.widen();
@@ -132,8 +118,9 @@ impl QuantumProblem {
                             }
                             let energy = inner_wide(psi, action.as_slice()).re;
                             let links: Vec<(usize, f64)> = sequence.links;
+                            let n_params = initial.len();
                             Ok(optimizer::Probe::deferred(energy, move || {
-                                let mut gradient = vec![0.; n];
+                                let mut gradient = vec![0.; n_params];
                                 for (i, (logical, weight)) in links.iter().enumerate() {
                                     gradient[*logical] += weight
                                         * 2.
@@ -146,11 +133,119 @@ impl QuantumProblem {
                                 Ok(gradient)
                             }))
                         },
-                    )?;
-                    evaluations += out.history.len();
-                    if best.as_ref().is_none_or(|(b, _)| out.energy < b.energy) {
+                    )
+                };
+                for restart in 0..restarts {
+                    let next_rand = |rng: &mut u64| -> f64 {
+                        *rng = rng.wrapping_add(0x9e3779b97f4a7c15);
+                        let mut z = *rng;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                        z ^= z >> 31;
+                        2. * std::f64::consts::PI * ((z >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
+                    };
+                    let (out, state) = if options.adapt {
+                        let mut adapt_indices = Vec::new();
+                        let mut adapt_params = Vec::new();
+                        let mut eval_history = Vec::new();
+                        let mut total_steps = 0usize;
+                        if restart > 0 && n > 0 {
+                            let pick = ((next_rand(&mut random).abs() / std::f64::consts::PI)
+                                * n as f64) as usize
+                                % n;
+                            adapt_indices.push(indices[pick]);
+                            adapt_params.push(0.1 * next_rand(&mut random));
+                        }
+                        let mut prev_energy: Option<f64> = None;
+                        let mut converged = false;
+                        let mut msg = "growth budget exhausted".to_owned();
+                        let mut final_energy;
+                        let mut final_state;
+                        loop {
+                            let psi =
+                                self.prepare_buffer::<A>(&adapt_indices, &adapt_params, true)?;
+                            let mut action = ctx.allocate::<C64>(d)?;
+                            self.hamiltonian.apply_into(
+                                basis,
+                                psi.as_slice(),
+                                action.as_mut_slice(),
+                            );
+                            for previous in previous_states.chunks_exact(d) {
+                                let overlap = evolution::inner(previous, psi.as_slice());
+                                for (h, s) in action.as_mut_slice().iter_mut().zip(previous) {
+                                    *h += beta * overlap * s.widen();
+                                }
+                            }
+                            final_energy = inner_wide(psi.as_slice(), action.as_slice()).re;
+                            final_state = psi;
+                            if let Some(pe) = prev_energy {
+                                if options
+                                    .energy_tolerance
+                                    .is_some_and(|tol| (pe - final_energy).abs() < tol)
+                                {
+                                    converged = true;
+                                    msg = "energy tolerance reached".to_owned();
+                                    break;
+                                }
+                            }
+                            let grads = self.pool_gradients_with_slice(
+                                basis,
+                                final_state.as_slice(),
+                                action.as_slice(),
+                            )?;
+                            let best_op = indices
+                                .iter()
+                                .copied()
+                                .max_by(|&a, &b| grads[a].abs().total_cmp(&grads[b].abs()));
+                            let max_grad = best_op.map_or(0., |op| grads[op].abs());
+                            if options.gradient_tolerance.is_some_and(|tol| max_grad < tol)
+                                || best_op.is_none()
+                            {
+                                converged = true;
+                                msg = "gradient tolerance reached".to_owned();
+                                break;
+                            }
+                            if adapt_indices.len() >= options.max_growth {
+                                break;
+                            }
+                            if let Some(op) = best_op {
+                                adapt_indices.push(op);
+                                adapt_params.push(0.);
+                            }
+                            prev_energy = Some(final_energy);
+                            let outcome = optimize_ansatz(&adapt_indices, &adapt_params, true)?;
+                            eval_history.extend(outcome.history);
+                            total_steps += outcome.steps;
+                            adapt_params = outcome.parameters;
+                        }
+                        let out = optimizer::Outcome {
+                            parameters: adapt_params,
+                            energy: final_energy,
+                            steps: total_steps,
+                            history: eval_history,
+                            hessian: None,
+                            success: converged,
+                            message: msg,
+                            interrupted: None,
+                        };
+                        (out, final_state)
+                    } else {
+                        let initial: Vec<_> = (0..n)
+                            .map(|_| {
+                                if level == 0 && restart == 0 {
+                                    0.
+                                } else {
+                                    next_rand(&mut random)
+                                }
+                            })
+                            .collect();
+                        let out = optimize_ansatz(&indices, &initial, options.trotter)?;
                         let state =
                             self.prepare_buffer::<A>(&indices, &out.parameters, options.trotter)?;
+                        (out, state)
+                    };
+                    evaluations += out.history.len();
+                    if best.as_ref().is_none_or(|(b, _)| out.energy < b.energy) {
                         best = Some((out, state));
                     }
                 }

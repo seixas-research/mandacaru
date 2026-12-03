@@ -292,7 +292,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
                     "occupation": getattr(driver.native_reference, "occupation", None),
                     f"energy_{result.energy_unit}": result.optimal_energy,
                     **result._raw.get("excited_state", {}),
-                    **_native.run_log_hubbard(result._raw, result.energy_unit),
+                    **_native.run_log_hubbard(result._raw, result.energy_unit), **_native.run_log_dispersion(result.dispersion, result.energy_unit),
                 },
                 framed=True,
             )

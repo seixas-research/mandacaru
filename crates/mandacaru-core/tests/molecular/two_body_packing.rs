@@ -72,7 +72,7 @@ fn cholesky(ctx: &Context, m: usize, rank: usize, rng: &mut Rng) -> Eri {
     Eri::Cholesky {
         m,
         rank,
-        factors,
+        factors: mandacaru_math::storage::RealSamples::Float64(factors),
         residual: None,
         pivots: ctx.allocate::<usize>(rank).unwrap(),
     }

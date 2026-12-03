@@ -155,6 +155,116 @@ pub fn exchange_divergence(
     Ok(wanted)
 }
 
+/// Inputs for validating MBD@rsSCS options (`vdw="mbd"`).
+#[derive(Clone, Debug)]
+pub struct MbdOptionsRequest<'a> {
+    pub xc: Option<&'a str>,
+    pub vdw: Option<&'a str>,
+    pub mbd_beta: Option<f64>,
+    pub mbd_gradients: bool,
+    pub mbd_expansion: Option<i64>,
+    pub mbd_eigenvalue_remapping: bool,
+    pub mbd_kpts: Option<[usize; 3]>,
+    pub mbd_r_sr_cut: Option<f64>,
+    pub mbd_n_freq: i64,
+    pub mbd_volume_ratios: Option<&'a [f64]>,
+}
+
+/// Validated MBD@rsSCS options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidatedMbdOptions {
+    pub beta: Option<f64>,
+    pub gradients: bool,
+    pub expansion: Option<usize>,
+    pub eigenvalue_remapping: bool,
+    pub kpts: Option<[usize; 3]>,
+    pub r_sr_cut: Option<f64>,
+    pub n_freq: usize,
+    pub volume_ratios: Option<Vec<f64>>,
+}
+
+/// Validates all MBD@rsSCS options and checks functional parametrization when `vdw == Some("mbd")`.
+pub fn validate_mbd_options(
+    req: MbdOptionsRequest<'_>,
+) -> Result<ValidatedMbdOptions, RequestError> {
+    if let Some(beta) = req.mbd_beta {
+        if !beta.is_finite() || beta <= 0.0 {
+            return Err(RequestError::Value(
+                "mbd_beta must be a finite positive number".into(),
+            ));
+        }
+    }
+    let expansion = match req.mbd_expansion {
+        None => None,
+        Some(k) if (2..=6).contains(&k) => Some(k as usize),
+        Some(_) => {
+            return Err(RequestError::Value(
+                "mbd_expansion must be an integer between 2 and 6, or None".into(),
+            ))
+        }
+    };
+    if let Some(kpts) = req.mbd_kpts {
+        if kpts.contains(&0) {
+            return Err(RequestError::Value(
+                "mbd_kpts entries must be positive integers".into(),
+            ));
+        }
+    }
+    if let Some(r_cut) = req.mbd_r_sr_cut {
+        if !r_cut.is_finite() || r_cut <= 0.0 {
+            return Err(RequestError::Value(
+                "mbd_r_sr_cut must be a finite positive distance in Angstrom".into(),
+            ));
+        }
+    }
+    if req.mbd_n_freq < 1 {
+        return Err(RequestError::Value(
+            "mbd_n_freq must be a positive integer".into(),
+        ));
+    }
+    let volume_ratios = match req.mbd_volume_ratios {
+        None => None,
+        Some(ratios) => {
+            if ratios.is_empty() || ratios.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(RequestError::Value(
+                    "mbd_volume_ratios must be a non-empty sequence of finite positive numbers"
+                        .into(),
+                ));
+            }
+            Some(ratios.to_vec())
+        }
+    };
+    let mut resolved_beta = req.mbd_beta;
+    if req.vdw == Some("mbd") {
+        let xc_eff = req.xc.unwrap_or("lda");
+        let func = mandacaru_models::functional(xc_eff).map_err(RequestError::Engine)?;
+        if resolved_beta.is_none() {
+            match func.mbd_beta {
+                Some(default_beta) => resolved_beta = Some(default_beta),
+                None => {
+                    mandacaru_models::capability::check(
+                        mandacaru_models::capability::Feature::MbdUnparametrized,
+                        mandacaru_models::capability::System::Any,
+                        mandacaru_models::capability::Property::Energy,
+                        xc_eff,
+                    )
+                    .map_err(RequestError::Engine)?;
+                }
+            }
+        }
+    }
+    Ok(ValidatedMbdOptions {
+        beta: resolved_beta,
+        gradients: req.mbd_gradients,
+        expansion,
+        eigenvalue_remapping: req.mbd_eigenvalue_remapping,
+        kpts: req.mbd_kpts,
+        r_sr_cut: req.mbd_r_sr_cut,
+        n_freq: req.mbd_n_freq as usize,
+        volume_ratios,
+    })
+}
+
 /// Raises for a divergence treatment no exact exchange would use.
 pub fn refuse_exchange_divergence_without_hybrid(
     treatment: &str,
@@ -497,6 +607,15 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
     for o in [
         "xc",
         "vdw",
+        "mbd_beta",
+        "mbd_gradients",
+        "mbd_expansion",
+        "mbd_eigenvalue_remapping",
+        "mbd_kpts",
+        "mbd_r_sr_cut",
+        "mbd_n_freq",
+        "mbd_volume_ratios",
+        "mbd_params",
         "smearing",
         "periodic_scf_options",
         "eigensolver",
@@ -1301,5 +1420,73 @@ mod tests {
             e,
             "two_body tolerance must be a finite positive energy in eV"
         );
+    }
+
+    #[test]
+    fn mbd_options_validate_and_require_beta_for_unparametrized_xc() {
+        let ok = validate_mbd_options(MbdOptionsRequest {
+            xc: Some("pbe"),
+            vdw: Some("mbd"),
+            mbd_beta: None,
+            mbd_gradients: true,
+            mbd_expansion: Some(3),
+            mbd_eigenvalue_remapping: true,
+            mbd_kpts: Some([2, 2, 2]),
+            mbd_r_sr_cut: Some(120.0),
+            mbd_n_freq: 15,
+            mbd_volume_ratios: Some(&[0.9, 1.1]),
+        })
+        .unwrap();
+        assert_eq!(ok.beta, Some(0.83));
+        assert_eq!(ok.expansion, Some(3));
+        assert_eq!(ok.n_freq, 15);
+
+        let unparam = validate_mbd_options(MbdOptionsRequest {
+            xc: Some("r2scan"),
+            vdw: Some("mbd"),
+            mbd_beta: None,
+            mbd_gradients: true,
+            mbd_expansion: None,
+            mbd_eigenvalue_remapping: true,
+            mbd_kpts: None,
+            mbd_r_sr_cut: None,
+            mbd_n_freq: 15,
+            mbd_volume_ratios: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            unparam,
+            RequestError::Engine(mandacaru_math::Error::Unsupported(_))
+        ));
+
+        let with_override = validate_mbd_options(MbdOptionsRequest {
+            xc: Some("r2scan"),
+            vdw: Some("mbd"),
+            mbd_beta: Some(0.85),
+            mbd_gradients: true,
+            mbd_expansion: None,
+            mbd_eigenvalue_remapping: true,
+            mbd_kpts: None,
+            mbd_r_sr_cut: None,
+            mbd_n_freq: 15,
+            mbd_volume_ratios: None,
+        })
+        .unwrap();
+        assert_eq!(with_override.beta, Some(0.85));
+
+        let bad_exp = validate_mbd_options(MbdOptionsRequest {
+            xc: Some("pbe"),
+            vdw: Some("mbd"),
+            mbd_beta: None,
+            mbd_gradients: true,
+            mbd_expansion: Some(7),
+            mbd_eigenvalue_remapping: true,
+            mbd_kpts: None,
+            mbd_r_sr_cut: None,
+            mbd_n_freq: 15,
+            mbd_volume_ratios: None,
+        })
+        .unwrap_err();
+        assert!(bad_exp.to_string().contains("between 2 and 6"));
     }
 }

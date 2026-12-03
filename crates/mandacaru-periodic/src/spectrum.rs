@@ -44,7 +44,7 @@ pub fn magnetic_mesh(
     mesh_signed(ctx, size, gamma, operations, false)
 }
 
-fn mesh_signed(
+pub(crate) fn mesh_signed(
     ctx: &Context,
     size: [usize; 3],
     gamma: bool,

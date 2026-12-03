@@ -699,3 +699,378 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
     }
     assert!(dev.error.as_slice().iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
+    use mandacaru_quantum::response;
+    use mandacaru_quantum::SolveOptions;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let base = hydrogen_chain_cell();
+    let mesh = [2, 1, 1];
+    let cells = 2.0f64;
+    let setup = cells_of(&ctx, "lda-sr", false, &base, 1, [0.; 3]);
+    let integrals = MolecularIntegrals::paw_supercell(&ctx, Arc::new(setup), mesh, None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-11,
+        ..ScfOptions::default()
+    };
+    let rhf = integrals.mean_field("rhf", [2, 2], &options).unwrap();
+    let uhf = integrals.mean_field("uhf", [2, 2], &options).unwrap();
+    let model = rhf.model(&integrals).unwrap();
+    let problem = model
+        .problem(&ctx, "parity_reduced", true, false, true)
+        .unwrap();
+    let solved = problem
+        .solve(
+            &SolveOptions {
+                adapt: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let state = solved.state.complex128().unwrap();
+
+    let rhf_stress = integrals.stress(&rhf).unwrap();
+    let uhf_stress = integrals.stress(&uhf).unwrap();
+    let vqe_stress = response::stress(
+        &integrals,
+        &rhf,
+        &model,
+        &problem,
+        state,
+        &response::Options::default(),
+    )
+    .unwrap();
+
+    // Device stress from exact spatial RDMs matches state-vector response::stress.
+    let basis = problem.register("supercell device stress test").unwrap();
+    let rdms =
+        mandacaru_quantum::properties::spatial_rdms(&ctx, &problem.encoding, basis, state).unwrap();
+    let one_real: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
+    let two_real: Vec<f64> = rdms.two.as_slice().iter().map(|v| v.re).collect();
+    let mut one_err = vec![0.; one_real.len()];
+    one_err[0] = 1e-4;
+    let measured = response::MeasuredDensities {
+        one: &one_real,
+        two: &two_real,
+        one_error: Some(&one_err),
+        two_error: None,
+    };
+    let dev_stress = response::device_stress(&integrals, &rhf, &model, &measured, None).unwrap();
+    for (a, b) in dev_stress.sigma.iter().zip(vqe_stress.sigma.iter()) {
+        assert!((a - b).abs() < 1e-11, "device stress mismatch: {a} vs {b}");
+    }
+    assert!(dev_stress.error.iter().all(|v| v.is_finite() && *v >= 0.));
+
+    // Central finite differences for axial (0, 0) and shear (0, 1) strain.
+    let base_spacing = (0..3)
+        .map(|a| base.lattice.column(a).norm() / base.shape[a] as f64)
+        .fold(0f64, f64::max);
+    let h = 1e-4;
+    let eval_at = |a: usize, b: usize, delta: f64| -> (f64, f64, f64) {
+        let mut strain = nalgebra::Matrix3::<f64>::identity();
+        strain[(a, b)] += delta;
+        let strained = paw_supercell_support::Primitive {
+            lattice: strain * base.lattice,
+            shape: base.shape,
+            atoms: base.atoms.clone(),
+        };
+        let s = paw_supercell_support::cells_with_pins(
+            &ctx,
+            "lda-sr",
+            false,
+            &strained,
+            1,
+            [0.; 3],
+            "SZ",
+            base_spacing,
+        );
+        let ints = MolecularIntegrals::paw_supercell(&ctx, Arc::new(s), mesh, None).unwrap();
+        let r = ints.mean_field("rhf", [2, 2], &options).unwrap();
+        let u = ints.mean_field("uhf", [2, 2], &options).unwrap();
+        let m = r.model(&ints).unwrap();
+        let p = m
+            .problem(&ctx, "parity_reduced", true, false, true)
+            .unwrap();
+        let sol = p
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        (
+            (r.electronic_energy + ints.nuclear) / cells,
+            (u.electronic_energy + ints.nuclear) / cells,
+            sol.energy / cells,
+        )
+    };
+    for (a, b, voigt_idx) in [(0, 0, 0), (0, 1, 5)] {
+        let (rp, up, vp) = eval_at(a, b, h);
+        let (rm, um, vm) = eval_at(a, b, -h);
+        let fd_rhf = (rp - rm) / (2. * h);
+        let fd_uhf = (up - um) / (2. * h);
+        let fd_vqe = (vp - vm) / (2. * h);
+        let sym_rhf = 0.5 * (rhf_stress.gradient[a][b] + rhf_stress.gradient[b][a]);
+        let sym_uhf = 0.5 * (uhf_stress.gradient[a][b] + uhf_stress.gradient[b][a]);
+        let sym_vqe = 0.5 * (vqe_stress.gradient[a][b] + vqe_stress.gradient[b][a]);
+        assert!(
+            (rhf_stress.gradient[a][b] - fd_rhf).abs() < 1e-6,
+            "RHF ({a},{b}) analytic {:.9} vs FD {:.9}",
+            rhf_stress.gradient[a][b],
+            fd_rhf
+        );
+        assert!(
+            (uhf_stress.gradient[a][b] - fd_uhf).abs() < 1e-6,
+            "UHF ({a},{b}) analytic {:.9} vs FD {:.9}",
+            uhf_stress.gradient[a][b],
+            fd_uhf
+        );
+        assert!(
+            (vqe_stress.gradient[a][b] - fd_vqe).abs() < 1e-6,
+            "VQE ({a},{b}) analytic {:.9} vs FD {:.9}",
+            vqe_stress.gradient[a][b],
+            fd_vqe
+        );
+        assert!(
+            (rhf_stress.voigt()[voigt_idx] * rhf_stress.volume - sym_rhf).abs() < 1e-12,
+            "Voigt/gradient consistency"
+        );
+        assert!(
+            (vqe_stress.sigma[voigt_idx] * vqe_stress.volume - sym_vqe).abs() < 1e-12,
+            "Voigt/gradient consistency"
+        );
+        let _ = sym_uhf;
+    }
+}
+
+#[test]
+fn kohn_sham_supercell_reference_force_and_model() {
+    use mandacaru_quantum::SolveOptions;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let setup = Arc::new(cells_of(
+        &ctx,
+        "lda-sr",
+        false,
+        &hydrogen_chain_cell(),
+        1,
+        [0.; 3],
+    ));
+    let mesh = [2, 1, 1];
+    let integrals = MolecularIntegrals::paw_supercell(&ctx, setup.clone(), mesh, None).unwrap();
+    let n = integrals.neutral_electrons();
+    let options = ScfOptions {
+        tolerance: 1e-11,
+        ..ScfOptions::default()
+    };
+    let ks = integrals
+        .kohn_sham("lda", [n / 2, n / 2], false, &options)
+        .unwrap();
+    assert!(ks.converged);
+    assert_eq!(ks.functional.as_deref(), Some("lda"));
+
+    let analytic = integrals.gradient(&ks).unwrap();
+    let atoms = setup.centers.len();
+    assert_eq!(analytic.total.as_slice().len(), 3 * atoms);
+
+    let cells = (mesh.iter().product::<usize>()) as f64;
+    let h = 2e-3;
+    let inverse = setup.lattice.try_inverse().unwrap();
+    let base_frac = setup.fractional().unwrap();
+    let energy_at = |axis: usize, delta: f64| -> f64 {
+        let mut shift = [0.; 3];
+        shift[axis] = delta;
+        let dfrac = inverse * nalgebra::Vector3::from(shift);
+        let mut moved_frac = base_frac.clone();
+        for a in 0..3 {
+            moved_frac[0][a] += dfrac[a];
+        }
+        let moved_setup = setup.with_positions(&ctx, &moved_frac).unwrap();
+        let moved_ints =
+            MolecularIntegrals::paw_supercell(&ctx, Arc::new(moved_setup), mesh, None).unwrap();
+        let moved_ks = moved_ints
+            .kohn_sham("lda", [n / 2, n / 2], false, &options)
+            .unwrap();
+        (moved_ks.electronic_energy + moved_ints.nuclear) / cells
+    };
+    for axis in 0..1 {
+        let fd = (energy_at(axis, h) - energy_at(axis, -h)) / (2. * h);
+        let diff = (analytic.total.as_slice()[axis] - fd).abs();
+        assert!(
+            diff < 1e-6,
+            "KS supercell force axis {axis}: analytic {:.9} vs FD {:.9} (diff {diff:e})",
+            analytic.total.as_slice()[axis],
+            fd
+        );
+    }
+
+    let stress = integrals.stress(&ks).unwrap();
+    assert!(stress.volume > 0.);
+    assert!(stress.voigt().iter().all(|v| v.is_finite()));
+
+    let model = ks.model(&integrals).unwrap();
+    let problem = model
+        .problem(&ctx, "parity_reduced", true, false, true)
+        .unwrap();
+    let solved = problem
+        .solve(
+            &SolveOptions {
+                adapt: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(model.m, integrals.m());
+    assert!(solved.energy <= ks.reference_energy + integrals.nuclear + 1e-10);
+
+    // Frozen HSE06 hybrid supercell force (§1).
+    let hse = integrals
+        .kohn_sham("hse06", [n / 2, n / 2], false, &options)
+        .unwrap();
+    let err = integrals
+        .gradient(&hse)
+        .err()
+        .expect("hse06 supercell force is frozen");
+    assert!(
+        matches!(err, mandacaru_math::Error::Unsupported(_)),
+        "{err}"
+    );
+
+    // Deliberate §4 refusal: a metal (degenerate Fermi level) on the PAW supercell.
+    let metal_cell = paw_supercell_support::Primitive {
+        lattice: nalgebra::Matrix3::from_diagonal(&nalgebra::Vector3::new(6.0, 6.0, 6.0)),
+        shape: [10, 10, 10],
+        atoms: vec![("H", [0.5, 0.5, 0.5])],
+    };
+    let metal_setup = cells_of(&ctx, "lda-sr", false, &metal_cell, 1, [0.; 3]);
+    let metal_ints =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(metal_setup), [2, 2, 1], None).unwrap();
+    let metal_ks = metal_ints
+        .kohn_sham("lda", [2, 2], false, &options)
+        .unwrap();
+    let metal_err = metal_ints
+        .gradient(&metal_ks)
+        .err()
+        .expect("metal on PAW supercell is refused");
+    assert!(
+        matches!(metal_err, mandacaru_math::Error::Unsupported(_)),
+        "{metal_err}"
+    );
+    assert!(metal_err.to_string().contains("degenerate"), "{metal_err}");
+}
+
+#[test]
+fn dft_plus_u_supercell_reference_force_and_model() {
+    use mandacaru_periodic::setup::parse::{create_setup, AtomSpec, SetupInput};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let cell = paw_supercell_support::nitrogen_chain_cell();
+    let spacing = (0..3)
+        .map(|a| cell.lattice.column(a).norm() / cell.shape[a] as f64)
+        .fold(0f64, f64::max);
+    let root =
+        std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-sr");
+    let path = root.join("N.parquet");
+    let digest = mandacaru_paw::digest::dataset_content_sha256(&ctx, &path).unwrap();
+    let dataset = Arc::new(crate::setup_shells_support::dataset(&ctx, "lda-sr", "N"));
+    let input = SetupInput {
+        mesh: None,
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: cell.lattice,
+        grid_shape: cell.shape,
+        atoms: cell
+            .atoms
+            .iter()
+            .map(|(sym, frac)| AtomSpec {
+                species: 0,
+                symbol: (*sym).into(),
+                fractional: *frac,
+                moment: 0.,
+            })
+            .collect(),
+        kpoints_frac: vec![[0.; 3]],
+        weights: vec![1.],
+        functional: "lda".into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: false,
+        spin: false,
+        symmetry: false,
+        collinear: Default::default(),
+        filter_cutoff: Some(std::f64::consts::PI / spacing),
+        sigma: Some(1.4 * spacing),
+        dataset_files: Some(vec![(path.to_string_lossy().into_owned(), digest)]),
+        hubbard_u: Some(
+            mandacaru_models::hubbard_request::Request::parse(r#"{"N": {"l": "p", "U": 3.0}}"#)
+                .unwrap(),
+        ),
+        charge: None,
+    };
+    let setup = Arc::new(create_setup(&ctx, input, vec![dataset]).unwrap());
+    let mesh = [1, 1, 1];
+    let integrals = MolecularIntegrals::paw_supercell(&ctx, setup.clone(), mesh, None).unwrap();
+    let n = integrals.neutral_electrons();
+    let options = ScfOptions {
+        tolerance: 1e-11,
+        ..ScfOptions::default()
+    };
+
+    // §4: Hartree-Fock + U is not defined.
+    let hf_err = integrals
+        .mean_field("rhf", [n / 2, n / 2], &options)
+        .err()
+        .expect("HF + U is not defined");
+    assert!(
+        matches!(hf_err, mandacaru_math::Error::Unsupported(_)),
+        "{hf_err}"
+    );
+
+    let ks_u = integrals
+        .kohn_sham("lda", [n / 2, n / 2], false, &options)
+        .unwrap();
+    assert!(ks_u.converged);
+    assert!(ks_u.hubbard_energy.is_some());
+
+    let analytic = integrals.gradient(&ks_u).unwrap();
+    let h = 5e-4;
+    let inverse = setup.lattice.try_inverse().unwrap();
+    let base_frac = setup.fractional().unwrap();
+    let energy_at = |axis: usize, delta: f64| -> f64 {
+        let mut shift = [0.; 3];
+        shift[axis] = delta;
+        let dfrac = inverse * nalgebra::Vector3::from(shift);
+        let mut moved_frac = base_frac.clone();
+        for a in 0..3 {
+            moved_frac[0][a] += dfrac[a];
+        }
+        let moved_setup = setup.with_positions(&ctx, &moved_frac).unwrap();
+        let moved_ints =
+            MolecularIntegrals::paw_supercell(&ctx, Arc::new(moved_setup), mesh, None).unwrap();
+        let moved_ks = moved_ints
+            .kohn_sham("lda", [n / 2, n / 2], false, &options)
+            .unwrap();
+        moved_ks.electronic_energy + moved_ints.nuclear
+    };
+    for axis in 0..1 {
+        let fd = (energy_at(axis, h) - energy_at(axis, -h)) / (2. * h);
+        let diff = (analytic.total.as_slice()[axis] - fd).abs();
+        assert!(
+            diff < 1e-6,
+            "DFT+U supercell force axis {axis}: analytic {:.9} vs FD {:.9} (diff {diff:e})",
+            analytic.total.as_slice()[axis],
+            fd
+        );
+    }
+
+    let stress = integrals.stress(&ks_u).unwrap();
+    assert!(stress.volume > 0.);
+    assert!(stress.voigt().iter().all(|v| v.is_finite()));
+
+    let model = ks_u.model(&integrals).unwrap();
+    assert_eq!(model.m, integrals.m());
+    assert!(model.constant.is_finite());
+}

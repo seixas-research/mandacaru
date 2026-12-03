@@ -237,25 +237,18 @@ def _check_polarization_method(value):
 
 def _check_diffuse(value):
     from .diffuse import validate_diffuse
-
     validate_diffuse(value)
 
+def _check_ghosts(value):
+    if value is not None and not isinstance(value, (list, tuple)):
+        raise ValueError(f"ghosts must be a sequence, got {value!r}")
 
-#: The validator each basis option owns, ``option -> callable(value)``; a
-#: family's :attr:`FamilySpec.options` selects which of them apply.  Each
-#: validates what the builder will later normalize and raises ``ValueError``,
-#: so a typo fails at construction instead of mid-run.  A new option is
-#: declared in a family's ``options`` and given its validator here.
 OPTION_VALIDATORS: dict[str, Callable] = {
-    "size": _check_size,
-    "zeta_split": _check_zeta_split,
-    "paw_dataset": _check_paw_dataset,
-    "filter_cutoff": _check_filter_cutoff,
-    "projector_basis": _check_projector_basis,
-    "energy_shift": _check_energy_shift,
-    "confinement_potential": _check_confinement_potential,
-    "polarization_method": _check_polarization_method,
-    "diffuse": _check_diffuse,
+    "size": _check_size, "zeta_split": _check_zeta_split, "paw_dataset": _check_paw_dataset,
+    "filter_cutoff": _check_filter_cutoff, "projector_basis": _check_projector_basis,
+    "energy_shift": _check_energy_shift, "confinement_potential": _check_confinement_potential,
+    "polarization_method": _check_polarization_method, "diffuse": _check_diffuse,
+    "ghosts": _check_ghosts,
 }
 
 #: Registry ``name -> FamilySpec`` (canonical names only; see :func:`resolve_family`).

@@ -13,7 +13,7 @@ use mandacaru_molecular::{
 use nalgebra::DMatrix;
 use numpy::PyReadonlyArray1;
 use pyo3::{
-    exceptions::{PyNotImplementedError, PyTypeError, PyValueError},
+    exceptions::{PyTypeError, PyValueError},
     prelude::*,
     types::PyDict,
 };
@@ -32,6 +32,36 @@ fn rows<'py, T: numpy::Element + nalgebra::Scalar>(
     )
 }
 /// A spinor reference has one channel (of spinors): `channel` must be 0.
+fn set_geometry_items(
+    out: &Bound<'_, PyDict>,
+    geometry: &mandacaru_math::Geometry,
+    charges: Option<&[f64]>,
+) -> PyResult<()> {
+    out.set_item(
+        "numbers",
+        geometry
+            .numbers()
+            .iter()
+            .map(|&z| usize::from(z))
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item("positions", geometry.positions().to_vec())?;
+    out.set_item(
+        "charges",
+        charges.map_or_else(
+            || {
+                geometry
+                    .numbers()
+                    .iter()
+                    .map(|&z| f64::from(z))
+                    .collect::<Vec<_>>()
+            },
+            |c| c.to_vec(),
+        ),
+    )?;
+    Ok(())
+}
+
 fn one_spinor_channel(channel: usize) -> PyResult<()> {
     if channel != 0 {
         return Err(PyValueError::new_err(
@@ -328,28 +358,61 @@ impl PyExcitations {
                 inner: grid.clone(),
             },
         )?;
-        let geometry = &integrals.geometry;
-        out.set_item(
-            "numbers",
-            geometry
-                .numbers()
-                .iter()
-                .map(|&z| usize::from(z))
-                .collect::<Vec<_>>(),
+        set_geometry_items(
+            &out,
+            &integrals.geometry,
+            integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
         )?;
-        out.set_item("positions", geometry.positions().to_vec())?;
+        Ok(out)
+    }
+    #[pyo3(signature=(root, index=0, kind="occupied", channel=0, grid=None, component="auto", spin_component=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn natural_transition_orbital_field<'py>(
+        &self,
+        py: Python<'py>,
+        root: usize,
+        index: usize,
+        kind: &str,
+        channel: usize,
+        grid: Option<&PySpatialGrid>,
+        component: &str,
+        spin_component: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let integrals = &self.integrals;
+        let grid = grid.map_or(&integrals.grid, |g| &g.inner);
+        let (weight, field) = py
+            .detach(|| {
+                self.inner.natural_transition_orbital_field(
+                    integrals,
+                    root,
+                    index,
+                    kind,
+                    channel,
+                    grid,
+                    component,
+                    spin_component,
+                )
+            })
+            .map_err(error)?;
+        let out = PyDict::new(py);
         out.set_item(
-            "charges",
-            integrals.corrections.as_ref().map_or_else(
-                || {
-                    geometry
-                        .numbers()
-                        .iter()
-                        .map(|&z| z as f64)
-                        .collect::<Vec<_>>()
-                },
-                |c| c.charges.clone(),
-            ),
+            "data",
+            array(py, &grid.index.shape(), field.values.as_slice().to_vec())?,
+        )?;
+        out.set_item("weight", weight)?;
+        out.set_item("integral", field.integral)?;
+        out.set_item("norm", field.norm)?;
+        out.set_item("component", field.component)?;
+        out.set_item(
+            "grid",
+            PySpatialGrid {
+                inner: grid.clone(),
+            },
+        )?;
+        set_geometry_items(
+            &out,
+            &integrals.geometry,
+            integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
         )?;
         Ok(out)
     }
@@ -497,20 +560,6 @@ pub fn excited_state_options<'py>(
     };
     out.set_item("excited_state", Bound::new(py, target)?)?;
     Ok(out)
-}
-
-/// `NotImplementedError` for an `excited_state=` request on a reference without one.
-pub(crate) fn refuse_excited_state(
-    target: &Option<Bound<'_, PyExcitedStateTarget>>,
-) -> PyResult<()> {
-    match target {
-        Some(_) => Err(PyNotImplementedError::new_err(
-            "excited_state follows one root of a Kohn-Sham or Hartree-Fock reference; \
-             two-component Hartree-Fock (method='ghf' without a functional) has excitation \
-             energies but no excited-state force yet",
-        )),
-        None => Ok(()),
-    }
 }
 
 fn energy_text(value: f64) -> String {

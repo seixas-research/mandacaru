@@ -99,6 +99,7 @@ pub struct MeanField {
     /// The point group the density was projected onto (`ScfOptions::symmetrize`); `None` when the
     /// SCF did not project. The one record of the group, which the run log reports.
     pub projection: Option<ProjectionGroup>,
+    pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference>>,
     _memory: Reservation,
 }
 pub(super) fn density(c: &Matrix, n: usize) -> Matrix {
@@ -219,7 +220,12 @@ pub(super) fn real_jk(
     }
     (j, k)
 }
-fn fock(eri: &super::integrals::Eri, h: &Matrix, d: &[Matrix], method: SpinRep) -> Vec<Matrix> {
+pub(super) fn fock(
+    eri: &super::integrals::Eri,
+    h: &Matrix,
+    d: &[Matrix],
+    method: SpinRep,
+) -> Vec<Matrix> {
     let m = eri.m();
     if method == SpinRep::Restricted {
         let (j, k) = jk(eri, m, &d[0]);
@@ -677,6 +683,7 @@ impl MolecularIntegrals {
             return Err(invalid("SCF continuation needs a converged collinear HF frame with matching orthonormal orbitals and valid controls"));
         }
         self.require_hartree_fock_core()?;
+        self.require_no_supercell_hubbard()?;
         self.context.run(|| {
             // Factorization and SCF mixing do not run simultaneously. Release
             // the factorization's FFT/column scratch before reserving DIIS
@@ -736,11 +743,68 @@ impl MolecularIntegrals {
             self.mean_field_inner(method, particles, options)
         })
     }
+    /// Generalized Hartree-Fock (`method="ghf"`) from a noncollinear start: one moment vector per
+    /// atom (Bohr magneton). Collinear UHF runs first with the moments' lengths (using the scalar
+    /// core operator), each Loewdin function's share of the spin density is rotated onto its atom's
+    /// direction to form a `2m x 2m` spinor density, and GHF starts from the orbitals of its Fock
+    /// matrix. Collinear methods (`rhf`, `uhf`) are rejected as invalid input.
+    pub fn mean_field_noncollinear(
+        &self,
+        method: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        options: &ScfOptions,
+    ) -> Result<MeanField> {
+        self.context.run(|| {
+            let rep = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
+            if rep != SpinRep::Spinor {
+                return Err(invalid(format!(
+                    "noncollinear initial moments (one vector per atom) require method='ghf', \
+                     not '{}'",
+                    method
+                )));
+            }
+            options.refuse_symmetrize("generalized Hartree-Fock")?;
+            self.require_hartree_fock_core()?;
+            self.require_no_supercell_hubbard()?;
+            let lengths = self.validate_moment_vectors(moments)?;
+            let particles = self.particles_from_moments(charge, &lengths, electrons)?;
+            let uhf =
+                self.mean_field_inner_with(SpinRep::Unrestricted, particles, options, true, None)?;
+            let start_density = self.rotate_collinear_density_to_spinor(
+                &uhf.densities[0],
+                &uhf.densities[1],
+                moments,
+                &lengths,
+            );
+            let h = self.core_operator(SpinRep::Spinor)?;
+            let f = fock(self.eri()?.as_ref(), &h, &[start_density], SpinRep::Spinor).remove(0);
+            let (_, c) = eigen(hermitian(f))?;
+            self.mean_field_inner_with(
+                SpinRep::Spinor,
+                particles,
+                options,
+                false,
+                Some(vec![vec![c]]),
+            )
+        })
+    }
     fn mean_field_inner(
         &self,
         method: SpinRep,
         particles: [usize; 2],
         options: &ScfOptions,
+    ) -> Result<MeanField> {
+        self.mean_field_inner_with(method, particles, options, false, None)
+    }
+    fn mean_field_inner_with(
+        &self,
+        method: SpinRep,
+        particles: [usize; 2],
+        options: &ScfOptions,
+        allow_scalar_so_guess: bool,
+        custom_starts: Option<Vec<Vec<Matrix>>>,
     ) -> Result<MeanField> {
         let m = self.m();
         let ctx = &self.context;
@@ -753,8 +817,9 @@ impl MolecularIntegrals {
             return Err(invalid(INVALID_SCF));
         }
         self.require_hartree_fock_core()?;
+        self.require_no_supercell_hubbard()?;
         let has_spin_orbit = self.has_spin_orbit();
-        if method != SpinRep::Spinor && has_spin_orbit {
+        if !allow_scalar_so_guess && method != SpinRep::Spinor && has_spin_orbit {
             return Err(mandacaru_math::Error::Unsupported(
                 "spin-collinear Hartree-Fock of a molecule with spin-orbit datasets is not \
                  available: use generalized Hartree-Fock (ghf), a variational solver, or \
@@ -773,63 +838,68 @@ impl MolecularIntegrals {
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let h = self.core_operator(method)?;
-        let (_, core) = eigen(h.clone())?;
-        let mut starts = vec![if method == SpinRep::Unrestricted {
-            vec![core.clone(), core.clone()]
+        let starts = if let Some(custom) = custom_starts {
+            custom
         } else {
-            vec![core.clone()]
-        }];
-        if options.guesses >= 2 {
-            if method == SpinRep::Unrestricted {
-                let da = density(&core, particles[0]);
-                let db = density(&core, particles[1]);
-                let f = fock(self.eri()?.as_ref(), &h, &[da, db], SpinRep::Unrestricted);
-                let mut spin_starts = Vec::with_capacity(2);
-                for f_s in f {
-                    let (_, c) = eigen(hermitian((&h + f_s) * C64::new(0.5, 0.)))?;
-                    spin_starts.push(c);
-                }
-                starts.push(spin_starts);
+            let (_, core) = eigen(h.clone())?;
+            let mut starts = vec![if method == SpinRep::Unrestricted {
+                vec![core.clone(), core.clone()]
             } else {
-                let d = density(
-                    &core,
-                    if method == SpinRep::Restricted {
-                        particles[0]
-                    } else {
-                        particles.iter().sum()
-                    },
-                );
-                let f = fock(self.eri()?.as_ref(), &h, &[d], method).remove(0);
-                let (_, c) = eigen(hermitian((&h + f) * C64::new(0.5, 0.)))?;
-                starts.push(vec![c]);
+                vec![core.clone()]
+            }];
+            if options.guesses >= 2 {
+                if method == SpinRep::Unrestricted {
+                    let da = density(&core, particles[0]);
+                    let db = density(&core, particles[1]);
+                    let f = fock(self.eri()?.as_ref(), &h, &[da, db], SpinRep::Unrestricted);
+                    let mut spin_starts = Vec::with_capacity(2);
+                    for f_s in f {
+                        let (_, c) = eigen(hermitian((&h + f_s) * C64::new(0.5, 0.)))?;
+                        spin_starts.push(c);
+                    }
+                    starts.push(spin_starts);
+                } else {
+                    let d = density(
+                        &core,
+                        if method == SpinRep::Restricted {
+                            particles[0]
+                        } else {
+                            particles.iter().sum()
+                        },
+                    );
+                    let f = fock(self.eri()?.as_ref(), &h, &[d], method).remove(0);
+                    let (_, c) = eigen(hermitian((&h + f) * C64::new(0.5, 0.)))?;
+                    starts.push(vec![c]);
+                }
             }
-        }
-        if method == SpinRep::Unrestricted
-            && options.guesses >= 3
-            && particles[0] == particles[1]
-            && particles[0] > 0
-            && particles[0] < m
-        {
-            let i = particles[0] - 1;
-            let a = particles[0];
-            let mut ca = core.clone();
-            let mut cb = core.clone();
-            for k in 0..m {
-                ca[(k, i)] = core[(k, i)] * 0.3f64.cos() + core[(k, a)] * 0.3f64.sin();
-                ca[(k, a)] = -core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
-                cb[(k, i)] = core[(k, i)] * 0.3f64.cos() - core[(k, a)] * 0.3f64.sin();
-                cb[(k, a)] = core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
+            if method == SpinRep::Unrestricted
+                && options.guesses >= 3
+                && particles[0] == particles[1]
+                && particles[0] > 0
+                && particles[0] < m
+            {
+                let i = particles[0] - 1;
+                let a = particles[0];
+                let mut ca = core.clone();
+                let mut cb = core.clone();
+                for k in 0..m {
+                    ca[(k, i)] = core[(k, i)] * 0.3f64.cos() + core[(k, a)] * 0.3f64.sin();
+                    ca[(k, a)] = -core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
+                    cb[(k, i)] = core[(k, i)] * 0.3f64.cos() - core[(k, a)] * 0.3f64.sin();
+                    cb[(k, a)] = core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
+                }
+                starts.push(vec![ca, cb]);
             }
-            starts.push(vec![ca, cb]);
-        }
-        if method == SpinRep::Spinor && options.guesses >= 3 && !has_spin_orbit {
-            let uhf = self.mean_field_inner(SpinRep::Unrestricted, particles, options)?;
-            starts.push(vec![collinear(
-                &uhf.coefficients[0],
-                &uhf.coefficients[1],
-                particles,
-            )]);
-        }
+            if method == SpinRep::Spinor && options.guesses >= 3 && !has_spin_orbit {
+                let uhf = self.mean_field_inner(SpinRep::Unrestricted, particles, options)?;
+                starts.push(vec![collinear(
+                    &uhf.coefficients[0],
+                    &uhf.coefficients[1],
+                    particles,
+                )]);
+            }
+            starts
+        };
         // A converged candidate beats an unconverged one; then the lower energy wins among the
         // converged and the smaller final residual among the unconverged (`Candidate::beats`).
         let better = |candidate: &Candidate, best: Option<&Candidate>| {
@@ -1005,6 +1075,7 @@ impl MolecularIntegrals {
             hubbard_energy: hubbard.as_ref().map(|v| v.0),
             hubbard: hubbard.map(|v| v.1),
             projection: projector.map(|projector| projector.record()),
+            periodic_reference: None,
             _memory: workspace,
         };
         state.fix_frame(self)?;
@@ -1013,6 +1084,20 @@ impl MolecularIntegrals {
 }
 
 impl MolecularIntegrals {
+    pub(crate) fn require_no_supercell_hubbard(&self) -> Result<()> {
+        if self
+            .paw_supercell
+            .as_ref()
+            .is_some_and(|s| s.setup.hubbard.is_some())
+        {
+            return Err(mandacaru_math::Error::Unsupported(
+                "DFT+U is a Kohn-Sham correction: Hartree-Fock on a PAW-LCAO supercell with \
+                 hubbard_u is not defined"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
     /// Electronic Hartree-Fock energy of orthonormal-frame spin densities,
     /// which need not be idempotent. Nuclear repulsion is not included.
     pub fn hartree_fock_energy(&self, method: SpinRep, d: &[Matrix]) -> Result<f64> {
@@ -1068,7 +1153,7 @@ impl MeanField {
     }
     /// The total Mermin free energy, nuclear repulsion included (Hartree).
     pub fn total_free_energy(&self, integrals: &MolecularIntegrals) -> f64 {
-        self.free_energy() + integrals.nuclear
+        self.free_energy() + integrals.nuclear_for(self.particles[0] + self.particles[1])
     }
     /// Whether some occupation is fractional (Fermi-Dirac occupations of a degenerate or nearly
     /// degenerate frontier) rather than a determinant's 0 or 1.
@@ -1177,7 +1262,7 @@ impl MeanField {
             self.particles,
             one,
             two,
-            integrals.nuclear,
+            integrals.nuclear_for(self.particles[0] + self.particles[1]),
             self.method == SpinRep::Spinor,
         )?;
         model.exchange_madelung = integrals.exchange_madelung()?;

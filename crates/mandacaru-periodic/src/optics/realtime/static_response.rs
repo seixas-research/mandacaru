@@ -188,14 +188,34 @@ impl Prepared {
     fn attach_hartree_frozen(&self, map: &mut CrystalMap<'_>) -> Result<()> {
         let c = &self.crystal;
         let densities: Vec<Matrix> = self.channels.iter().map(Channel::density).collect();
-        let (rho0, _) = density(c, &basis_densities(c, &densities)?)?;
-        let xc0 = exchange_correlation(c, &mut map.fft, rho0.as_slice(), None)?;
+        let matrices = basis_densities(c, &densities)?;
+        let (rho0, _) = density(c, &matrices)?;
+        let tau0 = if map.meta {
+            Some(
+                gauge_invariant_kinetic(c, &matrices, rho0.as_slice(), &map.gradients, [0.; 3])?
+                    .tau,
+            )
+        } else {
+            None
+        };
+        let xc0 = exchange_correlation(
+            c,
+            &mut map.fft,
+            rho0.as_slice(),
+            tau0.as_ref().map(|t| t.as_slice()),
+        )?;
         let e0 = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
             xc0.energy
         } else {
-            crate::fields::energy(c, &mut map.fft, rho0.as_slice(), c.spins)?
+            crate::fields::energy(c, map.fft.as_ref(), rho0.as_slice(), c.spins)?
         };
-        map.frozen_xc = Some((xc0.potential, e0, rho0));
+        map.frozen_xc = Some(FrozenXc {
+            local: xc0.potential,
+            kinetic: xc0.kinetic_potential,
+            energy: e0,
+            density: rho0,
+            tau: tau0,
+        });
         Ok(())
     }
 

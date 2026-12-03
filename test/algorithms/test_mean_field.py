@@ -441,3 +441,101 @@ class TestInitialMomentsOfACrystal:
         with pytest.raises(NotImplementedError, match="spin-orbit dataset"):
             initial_moments(atom, spinor=False, unrestricted=True)
         assert initial_moments(atom, spinor=True, unrestricted=False).tolist() == [[0.0, 0.0, 1.0]]
+
+
+def test_ghf_rdm_is_hermitian_idempotent_and_matches_collinear():
+    h2 = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2.calc = Mandacaru(
+        method="ghf",
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    h2.get_potential_energy()
+    rdm = np.asarray(h2.calc.native_reference.rdm())
+    n_so = rdm.shape[0]
+    assert rdm.shape == (n_so, n_so)
+    assert np.isclose(np.trace(rdm).real, 2.0, atol=1e-12)
+    assert np.allclose(rdm, rdm.conj().T, atol=1e-12)
+    assert np.allclose(rdm @ rdm, rdm, atol=1e-12)
+
+    h2_rhf = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2_rhf.calc = Mandacaru(
+        method="rhf",
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    h2_rhf.get_potential_energy()
+    rdm_rhf = np.asarray(h2_rhf.calc.native_reference.rdm())
+    assert np.allclose(np.sort(np.linalg.eigvalsh(rdm)), np.sort(np.linalg.eigvalsh(rdm_rhf)), atol=1e-12)
+
+
+def test_noncollinear_ghf_and_smeared_ks_starts_and_uhf_invalid():
+    v = [0.3, -0.2, 0.33]
+    h2_ghf = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2_ghf.set_initial_magnetic_moments([v, v])
+    h2_ghf.calc = Mandacaru(
+        method="ghf",
+        charge=1,
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    e_ghf = h2_ghf.get_potential_energy()
+
+    h2_uhf = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2_uhf.set_initial_magnetic_moments([float(np.linalg.norm(v)), float(np.linalg.norm(v))])
+    h2_uhf.calc = Mandacaru(
+        method="uhf",
+        charge=1,
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    e_uhf = h2_uhf.get_potential_energy()
+    assert e_ghf == pytest.approx(e_uhf, abs=1e-6)
+
+    h2_bad = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2_bad.set_initial_magnetic_moments([v, v])
+    h2_bad.calc = Mandacaru(
+        method="uhf",
+        charge=1,
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    with pytest.raises(ValueError, match="spinor method"):
+        h2_bad.get_potential_energy()
+
+    h2_smeared = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5.0, 5.0, 5.0])
+    h2_smeared.set_initial_magnetic_moments([v, v])
+    h2_smeared.calc = Mandacaru(
+        method="dft",
+        xc="lda",
+        charge=1,
+        smearing=("fermi-dirac", 0.01),
+        basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-sr"},
+        grid_spacing=0.4,
+        trace=False,
+    )
+    e_smeared = h2_smeared.get_potential_energy()
+    assert np.isfinite(e_smeared)
+
+
+def test_scalar_crystal_accepts_fr_dataset():
+    import json
+    from mandacaru._native import Context
+    from mandacaru.pseudopotentials.paw import get_paw
+
+    ctx = Context()
+    ds = get_paw("H", "lda-fr")
+    request = {
+        "lattice": [6.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 6.0],
+        "grid_shape": [8, 8, 8],
+        "atoms": [{"species": 0, "symbol": "H", "fractional": [0.0, 0.0, 0.0]}],
+        "kpoints": [{"fractional": [0.0, 0.0, 0.0], "weight": 1.0}],
+        "spinor": False,
+    }
+    problem = ctx.periodic_problem_from_request(json.dumps(request), [ds.source])
+    assert problem.spinor is False

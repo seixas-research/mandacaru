@@ -508,6 +508,33 @@ impl AliasTable {
             row[at] = row[at] + (alias_values[k] - current) * self.weights[entry];
         }
     }
+
+    /// Single-precision variant of [`Self::combine`], accumulating in `Complex64` and storing
+    /// `Complex32`.
+    pub fn combine_f32(
+        &self,
+        row: &mut [num_complex::Complex32],
+        range: Range<usize>,
+        alias_values: &[num_complex::Complex64],
+    ) {
+        let (mut last, mut base) = (usize::MAX, None);
+        for (k, entry) in range.enumerate() {
+            let at = self.index[entry];
+            let current = match base {
+                Some(b) if at == last => b,
+                _ => {
+                    last = at;
+                    let b =
+                        num_complex::Complex64::new(f64::from(row[at].re), f64::from(row[at].im));
+                    base = Some(b);
+                    b
+                }
+            };
+            let prev = num_complex::Complex64::new(f64::from(row[at].re), f64::from(row[at].im));
+            let updated = prev + (alias_values[k] - current) * self.weights[entry];
+            row[at] = num_complex::Complex32::new(updated.re as f32, updated.im as f32);
+        }
+    }
 }
 
 pub fn alias_table(ctx: &Context, grid: &SpatialGrid) -> Result<AliasTable> {

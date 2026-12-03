@@ -85,8 +85,8 @@ def test_numpy_scalars_are_numbers_and_numpy_booleans_are_not():
 
 
 def test_combinations_the_engine_does_not_implement_are_refused_at_construction():
-    with pytest.raises(ValueError, match="precision='float64'"):
-        Mandacaru(method="dft", precision="float32", hubbard_u=NI_D, basis=SZ, trace=False)
+    # float32 DFT+U is supported
+    Mandacaru(method="dft", precision="float32", hubbard_u=NI_D, basis=SZ, trace=False)
     # a geometry given with the calculator: a molecule with non-DFT method
     molecule = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[8.0] * 3)
     with pytest.raises(ValueError, match="does not use: hubbard_u"):
@@ -732,3 +732,20 @@ def test_orthonormal_projector_molecule_and_crystal_end_to_end(tmp_path):
             method="dft", trace=False, load_crystal=str(snap), hubbard_u=raw_spec,
             periodic_scf_options={"max_iterations": 1},
         ).run()
+
+
+def test_float32_dft_plus_u_matches_float64():
+    from mandacaru._native import BOHR_TO_ANGSTROM, HARTREE_TO_EV
+
+    energies, forces = {}, {}
+    for prec in ("float64", "float32"):
+        mol = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3)
+        mol.calc = Mandacaru(
+            method="dft", xc="lda", basis=SZ, grid_spacing=0.35, precision=prec,
+            hubbard_u={"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "dudarev"}},
+            trace=False, parallelization={"threads": 1},
+        )
+        energies[prec] = mol.get_potential_energy() / HARTREE_TO_EV
+        forces[prec] = mol.get_forces() * (BOHR_TO_ANGSTROM / HARTREE_TO_EV)
+    assert abs(energies["float32"] - energies["float64"]) < 1e-5
+    assert np.max(np.abs(forces["float32"] - forces["float64"])) < 1e-4

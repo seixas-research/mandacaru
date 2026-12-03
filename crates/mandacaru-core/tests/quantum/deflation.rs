@@ -52,3 +52,57 @@ fn sequential_deflation_finds_unbiased_orthogonal_levels_with_independent_restar
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn sequential_deflation_with_adapt_finds_exact_excited_states() {
+    let ctx = Context::new(Some(1), 16 << 20).unwrap();
+    {
+        let h = Operator::new(
+            &ctx,
+            4,
+            &[
+                ("ZIII".into(), C64::new(0.3, 0.)),
+                ("XXII".into(), C64::new(0.2, 0.)),
+                ("YYII".into(), C64::new(0.2, 0.)),
+            ],
+        )
+        .unwrap();
+        let p = QuantumProblem::new(
+            &ctx,
+            Encoding::new("jordan_wigner", 4, [1, 0]).unwrap(),
+            h,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        let options = SolveOptions {
+            adapt: true,
+            max_growth: 10,
+            gradient_tolerance: Some(1e-8),
+            optimizer: optimizer::Options {
+                method: optimizer::Method::Bfgs,
+                tolerance: Some(1e-12),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = p.energy_levels(&options, 2, 2, None, 11).unwrap();
+        assert!(
+            (result.energies[0] + 0.5).abs() < 1e-6,
+            "ground energy: {}",
+            result.energies[0]
+        );
+        assert!(
+            (result.energies[1] - 0.5).abs() < 1e-6,
+            "excited energy: {}",
+            result.energies[1]
+        );
+        let states = result.states.complex128().unwrap();
+        assert!(evolution::inner(&states[..2], &states[2..]).norm() < 1e-6);
+        for state in states.chunks_exact(2) {
+            assert!((evolution::inner(state, state).re - 1.).abs() < 1e-12);
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

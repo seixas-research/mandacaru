@@ -18,6 +18,25 @@ fn ts_parameters_and_damping() {
     // Unsupported element
     assert!(free_atom_params(119).is_err());
 
+    // Previously missing elements (Z = 1..86) are all present and finite/positive.
+    for z in [
+        19u8, 31, 32, 37, 39, 40, 41, 42, 43, 44, 45, 48, 49, 50, 51, 54, 55, 56, 72, 74, 80, 82,
+        83, 86,
+    ] {
+        let p = free_atom_params(z).unwrap();
+        assert!(p.alpha_0 > 0.0 && p.c6 > 0.0 && p.r0_bohr > 0.0, "Z={z}");
+        let geom = Geometry::new(
+            vec![z, z],
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 3.5]],
+            [[0.0; 3]; 3],
+            [false; 3],
+            LengthUnit::Angstrom,
+        )
+        .unwrap();
+        let res = tkatchenko_scheffler(&geom, "pbe", None, None, None, None).unwrap();
+        assert!(res.energy_ha < 0.0 && res.energy_ha.is_finite(), "Z={z}");
+    }
+
     // Functionals
     assert!((functional_s_r("PBE").unwrap() - 0.940).abs() < 1e-10);
     assert!((functional_s_r("pbe").unwrap() - 0.940).abs() < 1e-10);

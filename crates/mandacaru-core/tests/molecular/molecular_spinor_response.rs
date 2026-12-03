@@ -880,3 +880,265 @@ fn spinor_soc_excited_forces_for_r2scan_match_fd() {
 fn spinor_soc_excited_forces_for_r2scan_rvv10_match_fd() {
     check_hbr_soc_excited_force_fd("r2scan+rvv10");
 }
+
+/// NI-2.4: zero-SOC GHF excited-state forces (TDA & Casida) match collinear RHF/UHF (`< 1e-10`
+/// Ha/Bohr).
+#[test]
+fn ghf_zero_soc_excited_forces_match_collinear() {
+    use mandacaru_molecular::excitations::{excited_state, gradient::seams};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let (base, _, _) = compact_h2(&ctx, 1e-3);
+        let ghf = base.mean_field("ghf", [1, 1], &options()).unwrap();
+        let rhf = base.mean_field("rhf", [1, 1], &options()).unwrap();
+        let uhf = base.mean_field("uhf", [1, 1], &options()).unwrap();
+        assert!(ghf.converged && rhf.converged && uhf.converged);
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let ghf_ex = excitations(&base, &ghf, &request(None, approximation, 4)).unwrap();
+            let triplet_req = request(Some(Spin::Triplet), approximation, 2);
+            let rhf_t = excited_state(&base, &rhf, &triplet_req, 0).unwrap();
+            let uhf_req = request(None, approximation, 2);
+            let uhf_roots = excitations(&base, &uhf, &uhf_req).unwrap();
+            let uhf_idx = uhf_roots
+                .energies
+                .iter()
+                .position(|w| (*w - ghf_ex.energies[0]).abs() < 1e-7)
+                .expect("matching UHF root");
+            let uhf_s = excited_state(&base, &uhf, &uhf_req, uhf_idx).unwrap();
+            let (ghf_force, _, diag) = seams::spinor_state(&base, &ghf, &ghf_ex, 0).unwrap();
+            let miss_rhf = ghf_force
+                .iter()
+                .zip(rhf_t.gradient.total.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+            let miss_uhf = ghf_force
+                .iter()
+                .zip(uhf_s.gradient.total.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+            eprintln!(
+                "H2 GHF {} parity: |ghf - rhf|={miss_rhf:.2e}, |ghf - uhf|={miss_uhf:.2e}, seam={:.2e}",
+                approximation.name(),
+                diag.ground
+            );
+            assert!(diag.ground < 1e-10, "ground seam {:e}", diag.ground);
+            assert!(miss_rhf < 1e-10, "GHF vs RHF miss {miss_rhf:e}");
+            assert!(miss_uhf < 1e-10, "GHF vs UHF miss {miss_uhf:e}");
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// NI-2.4: live-SOC (`lda-fr`) GHF excited-state force (Tamm-Dancoff) matches central finite
+/// differences (`< 1e-6` Ha/Bohr).
+#[test]
+fn ghf_soc_excited_forces_match_fd() {
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::{
+        excitations::excited_state, excitations::gradient::pick, paw::Arrays,
+    };
+    use paw_molecular_support::{analytic_shells, molecule_with};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
+        );
+        let file = |e: &str| {
+            root.join("lda-fr")
+                .join(format!("{e}.parquet"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let base_pos = [[0., 0., -0.5], [0., 0., 2.25]];
+        let base = molecule_with(
+            &ctx,
+            &[35, 1],
+            &base_pos,
+            8.,
+            0.8,
+            (
+                vec![
+                    serde_json::json!({ "file": file("Br") }),
+                    serde_json::json!({ "file": file("H") }),
+                ],
+                vec![0, 1],
+                Arrays::new(),
+            ),
+            "raw",
+            &analytic_shells(&[0, 1]),
+            &[("spin_orbit", serde_json::json!(true))],
+        );
+        let at = |dz: f64| {
+            let mut pos = base_pos;
+            pos[1][2] += dz;
+            let g = Geometry::new(
+                base.geometry.numbers().to_vec(),
+                pos.to_vec(),
+                *base.geometry.cell(),
+                base.geometry.pbc(),
+                LengthUnit::Bohr,
+            )
+            .unwrap();
+            base.at_geometry(g).unwrap()
+        };
+        let h_fd = 2e-4;
+        let base_p = at(h_fd);
+        let base_m = at(-h_fd);
+        let req = request(None, Approximation::Casida, 3);
+        let state = base.mean_field("ghf", [4, 4], &options()).unwrap();
+        let state_p = base_p.mean_field("ghf", [4, 4], &options()).unwrap();
+        let state_m = base_m.mean_field("ghf", [4, 4], &options()).unwrap();
+        let ex = excited_state(&base, &state, &req, 0).unwrap();
+        let e_p = pick(&base_p, &state_p, &req, 0, None).unwrap().energy;
+        let e_m = pick(&base_m, &state_m, &req, 0, None).unwrap().energy;
+        let analytic = ex.gradient.total.as_slice()[5]; // H atom, z
+        let fd = (e_p - e_m) / (2. * h_fd);
+        let err = (analytic - fd).abs();
+        eprintln!(
+            "HBr lda-fr SOC GHF Casida: sep={:.2e} z_res={:.2e} analytic={analytic:+.10} fd={fd:+.10} err={err:.2e} Ha/Bohr",
+            ex.separation,
+            ex.z_residual,
+        );
+        assert!(
+            err < 1e-6,
+            "HBr SOC GHF: analytic {analytic:e} vs fd {fd:e} (err {err:e})"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// NI-3.1: collinear `pbe+rvv10` and `r2scan+rvv10` excited-state forces (restricted &
+/// unrestricted, TDA & Casida) match zero-SOC spinor (`< 1e-10` Ha/Bohr) and central FD
+/// (`< 1e-6` Ha/Bohr).
+fn check_collinear_rvv10_excited_forces(name: &str) {
+    use mandacaru_math::{Geometry, LengthUnit};
+    use mandacaru_molecular::excitations::{excited_state, gradient::pick, gradient::seams};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let (base, _, _) = compact_h2(&ctx, 1e-3);
+        let at = |dz: f64| {
+            let mut pos = base.geometry.positions().to_vec();
+            pos[1][2] += dz;
+            let g = Geometry::new(
+                base.geometry.numbers().to_vec(),
+                pos,
+                *base.geometry.cell(),
+                base.geometry.pbc(),
+                LengthUnit::Bohr,
+            )
+            .unwrap();
+            base.at_geometry(g).unwrap()
+        };
+        let h_fd = 2e-4;
+        let base_p = at(h_fd);
+        let base_m = at(-h_fd);
+
+        let rks = base.kohn_sham(name, [1, 1], false, &options()).unwrap();
+        let uks = base.kohn_sham(name, [1, 1], true, &options()).unwrap();
+        let spinor = spinor_state(&base, name, 2);
+        assert!(rks.converged && uks.converged && spinor.converged);
+
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let sp_ex = excitations(&base, &spinor, &request(None, approximation, 4)).unwrap();
+            let triplet_req = request(Some(Spin::Triplet), approximation, 2);
+            let col_t = excited_state(&base, &rks, &triplet_req, 0).unwrap();
+            let (sp_force, _, _) = seams::spinor_state(&base, &spinor, &sp_ex, 0).unwrap();
+            let miss_rks = sp_force
+                .iter()
+                .zip(col_t.gradient.total.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+
+            let uks_req = request(None, approximation, 4);
+            let uks_ex = excitations(&base, &uks, &uks_req).unwrap();
+            let uks_idx = uks_ex
+                .energies
+                .iter()
+                .position(|w| (*w - sp_ex.energies[0]).abs() < 1e-7)
+                .expect("matching UKS root");
+            let col_u = excited_state(&base, &uks, &uks_req, uks_idx).unwrap();
+            let miss_uks = sp_force
+                .iter()
+                .zip(col_u.gradient.total.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f64, f64::max);
+
+            eprintln!(
+                "{name} {}: |rks - spinor|={miss_rks:.2e}, |uks - spinor|={miss_uks:.2e}",
+                approximation.name()
+            );
+            assert!(miss_rks < 1e-10, "{name} rks miss {miss_rks:e}");
+            assert!(miss_uks < 1e-10, "{name} uks miss {miss_uks:e}");
+        }
+
+        // Central FD check (Casida, restricted singlet & unrestricted).
+        let rks_p = base_p.kohn_sham(name, [1, 1], false, &options()).unwrap();
+        let rks_m = base_m.kohn_sham(name, [1, 1], false, &options()).unwrap();
+        let singlet_req = request(Some(Spin::Singlet), Approximation::Casida, 2);
+        let ex_r = excited_state(&base, &rks, &singlet_req, 0).unwrap();
+        let ep_r = pick(&base_p, &rks_p, &singlet_req, 0, None).unwrap().energy;
+        let em_r = pick(&base_m, &rks_m, &singlet_req, 0, None).unwrap().energy;
+        let fd_r = (ep_r - em_r) / (2. * h_fd);
+        let err_r = (ex_r.gradient.total.as_slice()[5] - fd_r).abs();
+
+        let uks_p = base_p.kohn_sham(name, [1, 1], true, &options()).unwrap();
+        let uks_m = base_m.kohn_sham(name, [1, 1], true, &options()).unwrap();
+        let uks_req = request(None, Approximation::Casida, 2);
+        let ex_u = excited_state(&base, &uks, &uks_req, 0).unwrap();
+        let ep_u = pick(&base_p, &uks_p, &uks_req, 0, None).unwrap().energy;
+        let em_u = pick(&base_m, &uks_m, &uks_req, 0, None).unwrap().energy;
+        let fd_u = (ep_u - em_u) / (2. * h_fd);
+        let err_u = (ex_u.gradient.total.as_slice()[5] - fd_u).abs();
+
+        eprintln!("{name} Casida FD: RKS err={err_r:.2e}, UKS err={err_u:.2e} Ha/Bohr");
+        assert!(err_r < 1e-6, "{name} RKS FD err {err_r:e}");
+        assert!(err_u < 1e-6, "{name} UKS FD err {err_u:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn collinear_pbe_rvv10_excited_forces_match_spinor_and_fd() {
+    check_collinear_rvv10_excited_forces("pbe+rvv10");
+}
+
+#[test]
+fn collinear_r2scan_rvv10_excited_forces_match_spinor_and_fd() {
+    check_collinear_rvv10_excited_forces("r2scan+rvv10");
+}
+
+#[test]
+fn spinor_excited_forces_for_fully_polarized_reg_pbe_match_fd() {
+    use mandacaru_molecular::excitations::{excited_state, gradient::pick};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let h_fd = 1e-3;
+        let (base, base_p, base_m) = compact_h2(&ctx, h_fd);
+        let state = spinor_state(&base, "reg-pbe", 1);
+        let state_p = spinor_state(&base_p, "reg-pbe", 1);
+        let state_m = spinor_state(&base_m, "reg-pbe", 1);
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let req = request(None, approximation, 4);
+            let roots = excitations(&base, &state, &req).unwrap().energies;
+            let root = (0..roots.len())
+                .find(|&j| (0..roots.len()).all(|k| k == j || (roots[k] - roots[j]).abs() > 1e-6))
+                .expect("a non-degenerate H2+ spinor root");
+            let ex = excited_state(&base, &state, &req, root).unwrap();
+            let e_p = pick(&base_p, &state_p, &req, root, None).unwrap().energy;
+            let e_m = pick(&base_m, &state_m, &req, root, None).unwrap().energy;
+            let analytic = ex.gradient.total.as_slice()[5]; // atom 1, z
+            let fd = (e_p - e_m) / (2. * h_fd);
+            let err = (analytic - fd).abs();
+            eprintln!(
+                "H2+ reg-pbe {} (root {root}): analytic={analytic:+.10} fd={fd:+.10} err={err:.2e} Ha/Bohr",
+                approximation.name()
+            );
+            assert!(
+                err < 1e-5,
+                "H2+ reg-pbe {}: analytic {analytic:e} vs fd {fd:e} (err {err:e})",
+                approximation.name()
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

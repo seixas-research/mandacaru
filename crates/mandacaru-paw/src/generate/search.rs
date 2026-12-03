@@ -271,6 +271,7 @@ pub fn examine_through(
         unprojected: unprojected_errors(ctx, &smooth, &ae, cache)?,
         s_miss,
         missing: missing_states(ctx, &smooth)?,
+        sp_roots: diagnose::sp_roots::diagnose_sp_roots(&smooth)?,
         ..with_branches
     })
 }

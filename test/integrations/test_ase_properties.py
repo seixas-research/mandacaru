@@ -130,3 +130,68 @@ def test_a_polar_molecule_has_its_dipole_moment_and_a_crystal_raises(crystal):
     assert np.allclose(atomic * 0.529177210903, moment, rtol=1e-9, atol=1e-12)
     with pytest.raises(NotImplementedError, match="get_polarization"):
         crystal.calc.get_dipole_moment()
+
+
+def test_ase_get_charges_and_get_magnetic_moments(crystal):
+    # Spin-unpolarized crystal: zero magnetic moments, charges sum to 0.
+    assert np.allclose(crystal.get_magnetic_moments(), 0.0, atol=1e-12)
+    charges = crystal.get_charges()
+    assert charges.shape == (len(crystal),)
+    assert np.allclose(charges, crystal.calc.get_partial_charges("bader"))
+    assert np.isclose(charges.sum(), 0.0, atol=1e-5)
+
+    # Spin-unpolarized closed-shell molecule: zero magnetic moments.
+    h2 = Atoms("H2", positions=[[0, 0, -0.37], [0, 0, 0.37]], cell=[6.0, 6.0, 6.0])
+    h2.center()
+    h2.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.35, trace=False)
+    h2.get_potential_energy()
+    assert np.allclose(h2.get_magnetic_moments(), 0.0, atol=1e-12)
+    assert np.allclose(h2.get_charges(), h2.calc.get_partial_charges("bader"))
+
+    # Spin-polarized triplet O2 molecule: per-atom moments sum to total spin moment (2.0).
+    o2 = Atoms("O2", positions=[[0, 0, -0.6], [0, 0, 0.6]], cell=[6.0, 6.0, 7.0])
+    o2.center()
+    o2.set_initial_magnetic_moments([1.0, 1.0])
+    o2.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.35, spin=True, trace=False)
+    o2.get_potential_energy()
+    m_o2 = o2.get_magnetic_moments()
+    assert m_o2.shape == (2,)
+    assert np.isclose(m_o2.sum(), 2.0, atol=1e-2)
+    assert np.allclose(m_o2[0], m_o2[1], atol=1e-2)
+
+    # Spinor molecule: noncollinear moment vectors give per-atom moments (H2+ sums to 1.0).
+    h2_sp = Atoms("H2", positions=[[0, 0, -0.37], [0, 0, 0.37]], cell=[6.0, 6.0, 6.0])
+    h2_sp.center()
+    h2_sp.set_initial_magnetic_moments([[0.0, 0.0, 0.5], [0.0, 0.0, 0.5]])
+    h2_sp.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.35, charge=1, trace=False)
+    h2_sp.get_potential_energy()
+    m_sp = h2_sp.get_magnetic_moments()
+    assert m_sp.shape == (2,)
+    assert np.isclose(m_sp.sum(), 1.0, atol=1e-2)
+    assert np.allclose(m_sp[0], m_sp[1], atol=1e-2)
+
+
+def test_tetrahedron_scf_matches_low_temperature_fermi_dirac():
+    from ase.build import bulk
+    from mandacaru.pseudopotentials.paw import get_paw
+
+    try:
+        get_paw("Si", paw_dataset="lda-sr")
+    except FileNotFoundError:
+        pytest.skip("the lda-sr PAW-LCAO set is not installed")
+    si = bulk("Si", "diamond", a=5.43)
+    si_tet = si.copy()
+    si_tet.calc = Mandacaru(
+        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
+        grid_spacing=0.4, kpts={"size": (2, 2, 2), "gamma": True},
+        smearing={"method": "tetrahedron"}, trace=False,
+    )
+    e_tet = si_tet.get_potential_energy()
+    si_fd = si.copy()
+    si_fd.calc = Mandacaru(
+        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
+        grid_spacing=0.4, kpts={"size": (2, 2, 2), "gamma": True},
+        smearing={"method": "fermi-dirac", "width": 0.01}, trace=False,
+    )
+    e_fd = si_fd.get_potential_energy()
+    assert abs(e_tet - e_fd) < 1e-4

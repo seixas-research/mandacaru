@@ -573,6 +573,25 @@ pub fn kinetic_grid_f32(
     })
 }
 
+/// [`kinetic_grid`] dispatched over [`mandacaru_math::storage::ComplexSamples`].
+pub fn kinetic_grid_samples(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    k: [f64; 3],
+    samples: &mandacaru_math::storage::ComplexSamples,
+    functions: usize,
+) -> Result<Matrix> {
+    use mandacaru_math::storage::ComplexSamples;
+    match samples {
+        ComplexSamples::Float64(buf) => kinetic_grid(ctx, grid, k, buf.as_slice(), functions),
+        ComplexSamples::Float32(buf) => kinetic_grid_f32(ctx, grid, k, buf.as_slice(), functions),
+        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
+            let expanded = samples.read(ctx)?;
+            kinetic_grid(ctx, grid, k, &expanded, functions)
+        }
+    }
+}
+
 fn kinetic_grid_typed<T: Copy>(
     ctx: &Context,
     grid: &SpatialGrid,

@@ -521,6 +521,268 @@ pub fn solve_model(
     })
 }
 
+const ATOM_CACHE_MAGIC: &[u8; 8] = b"MCATOM1\0";
+
+impl Atom {
+    /// Construct an [`Atom`] from externally provided radial tables and orbital channels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        ctx: &Context,
+        r: &[f64],
+        density: &[f64],
+        hartree: &[f64],
+        xc: &[f64],
+        effective: &[f64],
+        orbitals: &[Vec<f64>],
+        eigenvalues: Vec<f64>,
+        occupations: Vec<(usize, usize, f64)>,
+        j_states_raw: Vec<(usize, usize, i32, f64, f64, Vec<f64>)>,
+        relativity: Treatment,
+        functional: String,
+        energy: f64,
+        converged: bool,
+        iterations: usize,
+    ) -> Result<Self> {
+        let n = r.len();
+        if n < 16 {
+            return Err(invalid("atom radial grid must have at least 16 points"));
+        }
+        if [density, hartree, xc, effective]
+            .iter()
+            .any(|s| s.len() != n)
+        {
+            return Err(invalid("atom radial potential/density length mismatch"));
+        }
+        if orbitals.len() != eigenvalues.len() || orbitals.len() != occupations.len() {
+            return Err(invalid(
+                "atom orbitals, eigenvalues and occupations length mismatch",
+            ));
+        }
+        if orbitals.iter().any(|u| u.len() != n)
+            || j_states_raw.iter().any(|(_, _, _, _, _, u)| u.len() != n)
+        {
+            return Err(invalid("atom orbital length does not match radial grid"));
+        }
+        let memory = ctx.reserve(product(&[n, orbitals.len() + j_states_raw.len() + 6, 8])?)?;
+        let orbital_bufs = orbitals
+            .iter()
+            .map(|u| ctx.copy_slice(u))
+            .collect::<Result<Vec<_>>>()?;
+        let mut j_states = Vec::with_capacity(j_states_raw.len());
+        for (nn, l, kappa, occupation, eigenvalue, u) in j_states_raw {
+            j_states.push(JState {
+                n: nn,
+                l,
+                kappa,
+                occupation,
+                eigenvalue,
+                orbital: ctx.copy_slice(&u)?,
+            });
+        }
+        Ok(Self {
+            r: ctx.copy_slice(r)?,
+            density: ctx.copy_slice(density)?,
+            hartree: ctx.copy_slice(hartree)?,
+            xc: ctx.copy_slice(xc)?,
+            effective: ctx.copy_slice(effective)?,
+            orbitals: orbital_bufs,
+            eigenvalues,
+            occupations,
+            j_states,
+            relativity,
+            functional,
+            energy,
+            converged,
+            iterations,
+            _memory: memory,
+        })
+    }
+
+    /// Encode this solved atom into a deterministic, bit-exact binary payload for optional disk
+    /// caching.
+    pub fn to_cache_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f64 =
+            |buf: &mut Vec<u8>, v: f64| buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        let push_slice = |buf: &mut Vec<u8>, s: &[f64]| {
+            for &v in s {
+                push_f64(buf, v);
+            }
+        };
+
+        out.extend_from_slice(ATOM_CACHE_MAGIC);
+        let n = self.r.as_slice().len();
+        push_u64(&mut out, n as u64);
+        out.push(match self.relativity {
+            Treatment::None => 0,
+            Treatment::Scalar => 1,
+            Treatment::Dirac => 2,
+        });
+        out.push(u8::from(self.converged));
+        push_u64(&mut out, self.iterations as u64);
+        push_f64(&mut out, self.energy);
+
+        let func_bytes = self.functional.as_bytes();
+        push_u64(&mut out, func_bytes.len() as u64);
+        out.extend_from_slice(func_bytes);
+
+        push_slice(&mut out, self.r.as_slice());
+        push_slice(&mut out, self.density.as_slice());
+        push_slice(&mut out, self.hartree.as_slice());
+        push_slice(&mut out, self.xc.as_slice());
+        push_slice(&mut out, self.effective.as_slice());
+
+        push_u64(&mut out, self.orbitals.len() as u64);
+        for orb in &self.orbitals {
+            push_slice(&mut out, orb.as_slice());
+        }
+        push_u64(&mut out, self.eigenvalues.len() as u64);
+        push_slice(&mut out, &self.eigenvalues);
+        push_u64(&mut out, self.occupations.len() as u64);
+        for &(nn, l, q) in &self.occupations {
+            push_u64(&mut out, nn as u64);
+            push_u64(&mut out, l as u64);
+            push_f64(&mut out, q);
+        }
+        push_u64(&mut out, self.j_states.len() as u64);
+        for js in &self.j_states {
+            push_u64(&mut out, js.n as u64);
+            push_u64(&mut out, js.l as u64);
+            out.extend_from_slice(&(js.kappa as i64).to_le_bytes());
+            push_f64(&mut out, js.occupation);
+            push_f64(&mut out, js.eigenvalue);
+            push_slice(&mut out, js.orbital.as_slice());
+        }
+        out
+    }
+
+    /// Decode an [`Atom`] from bytes produced by [`Self::to_cache_bytes`], preserving memory
+    /// accounting on `ctx` and exact IEEE-754 bit patterns.
+    pub fn from_cache_bytes(ctx: &Context, bytes: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, len: usize| -> Result<&[u8]> {
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| invalid("atom cache payload overflow"))?;
+            bytes
+                .get(*pos..end)
+                .ok_or_else(|| invalid("truncated atom cache payload"))
+                .inspect(|_| {
+                    *pos = end;
+                })
+        };
+        let take_u8 = |pos: &mut usize| -> Result<u8> { Ok(take(pos, 1)?[0]) };
+        let take_u64 = |pos: &mut usize| -> Result<u64> {
+            let s = take(pos, 8)?;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(s);
+            Ok(u64::from_le_bytes(arr))
+        };
+        let take_usize = |pos: &mut usize| -> Result<usize> {
+            usize::try_from(take_u64(pos)?).map_err(|_| invalid("atom cache size out of range"))
+        };
+        let take_f64 = |pos: &mut usize| -> Result<f64> { Ok(f64::from_bits(take_u64(pos)?)) };
+        let take_vec = |pos: &mut usize, count: usize| -> Result<Vec<f64>> {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                v.push(take_f64(pos)?);
+            }
+            Ok(v)
+        };
+
+        if take(&mut pos, 8)? != ATOM_CACHE_MAGIC {
+            return Err(invalid("invalid atom cache magic"));
+        }
+        let n = take_usize(&mut pos)?;
+        let relativity = match take_u8(&mut pos)? {
+            0 => Treatment::None,
+            1 => Treatment::Scalar,
+            2 => Treatment::Dirac,
+            _ => return Err(invalid("invalid relativity tag in atom cache")),
+        };
+        let converged = take_u8(&mut pos)? != 0;
+        let iterations = take_usize(&mut pos)?;
+        let energy = take_f64(&mut pos)?;
+        let func_len = take_usize(&mut pos)?;
+        let functional = std::str::from_utf8(take(&mut pos, func_len)?)
+            .map_err(|_| invalid("invalid functional utf8 in atom cache"))?
+            .to_string();
+
+        let r_vec = take_vec(&mut pos, n)?;
+        let density_vec = take_vec(&mut pos, n)?;
+        let hartree_vec = take_vec(&mut pos, n)?;
+        let xc_vec = take_vec(&mut pos, n)?;
+        let effective_vec = take_vec(&mut pos, n)?;
+
+        let n_orbitals = take_usize(&mut pos)?;
+        let mut orb_vecs = Vec::with_capacity(n_orbitals);
+        for _ in 0..n_orbitals {
+            orb_vecs.push(take_vec(&mut pos, n)?);
+        }
+        let n_eigs = take_usize(&mut pos)?;
+        let eigenvalues = take_vec(&mut pos, n_eigs)?;
+        let n_occ = take_usize(&mut pos)?;
+        let mut occupations = Vec::with_capacity(n_occ);
+        for _ in 0..n_occ {
+            let nn = take_usize(&mut pos)?;
+            let l = take_usize(&mut pos)?;
+            let q = take_f64(&mut pos)?;
+            occupations.push((nn, l, q));
+        }
+        let n_j = take_usize(&mut pos)?;
+        let mut j_vecs = Vec::with_capacity(n_j);
+        for _ in 0..n_j {
+            let nn = take_usize(&mut pos)?;
+            let l = take_usize(&mut pos)?;
+            let kappa_raw = take_u64(&mut pos)? as i64;
+            let kappa =
+                i32::try_from(kappa_raw).map_err(|_| invalid("invalid kappa in atom cache"))?;
+            let occupation = take_f64(&mut pos)?;
+            let eigenvalue = take_f64(&mut pos)?;
+            let orbital = take_vec(&mut pos, n)?;
+            j_vecs.push((nn, l, kappa, occupation, eigenvalue, orbital));
+        }
+        if pos != bytes.len() {
+            return Err(invalid("trailing bytes in atom cache payload"));
+        }
+
+        let memory = ctx.reserve(product(&[n, n_orbitals + n_j + 6, 8])?)?;
+        let orbitals = orb_vecs
+            .iter()
+            .map(|u| ctx.copy_slice(u))
+            .collect::<Result<Vec<_>>>()?;
+        let mut j_states = Vec::with_capacity(j_vecs.len());
+        for (nn, l, kappa, occupation, eigenvalue, orbital) in j_vecs {
+            j_states.push(JState {
+                n: nn,
+                l,
+                kappa,
+                occupation,
+                eigenvalue,
+                orbital: ctx.copy_slice(&orbital)?,
+            });
+        }
+        Ok(Self {
+            r: ctx.copy_slice(&r_vec)?,
+            density: ctx.copy_slice(&density_vec)?,
+            hartree: ctx.copy_slice(&hartree_vec)?,
+            xc: ctx.copy_slice(&xc_vec)?,
+            effective: ctx.copy_slice(&effective_vec)?,
+            orbitals,
+            eigenvalues,
+            occupations,
+            j_states,
+            relativity,
+            functional,
+            energy,
+            converged,
+            iterations,
+            _memory: memory,
+        })
+    }
+}
+
 /// The density of a Dirac atom's scalar reference: for each subshell `(n, l)` of occupation `q`,
 /// `q` times the square of the `(2j+1)`-weighted average of the amplitudes of its `j` states,
 /// normalized to one electron (`shell` is the radial volume element, `h` the grid step).

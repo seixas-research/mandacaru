@@ -322,15 +322,58 @@ pub fn relaxed_spinor_densities(
     one: &[C64],
     two: &[C64],
 ) -> Result<VariationalDensities> {
-    integrals.require_hartree_fock_core()?;
+    relaxed_spinor_densities_with_bloch_truncation(integrals, reference, model, one, two, None)
+}
+
+/// [`relaxed_spinor_densities`] with an optional precomputed double-factorized spinor truncation
+/// response over Bloch orbitals `(truncation, u_full, u_act)` where
+/// `u_full = C_ref^+ C_bloch` and `u_act = u_full[:, active]`.
+pub fn relaxed_spinor_densities_with_bloch_truncation(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    model: &Model,
+    one: &[C64],
+    two: &[C64],
+    bloch_truncation: Option<(
+        super::super::cholesky_force::SpinorTruncation,
+        Matrix,
+        Matrix,
+    )>,
+) -> Result<VariationalDensities> {
     reference.require_determinant("the analytic variational force")?;
-    if reference.method != mandacaru_models::spin::SpinRep::Spinor || reference.functional.is_some()
-    {
+    if reference.method != mandacaru_models::spin::SpinRep::Spinor {
         return Err(mandacaru_math::Error::Unsupported(
-            "the analytic variational force of a spinor model needs a spinor Hartree-Fock \
-             reference (a Kohn-Sham spinor reference has no analytic variational force yet)"
-                .into(),
+            "the analytic variational force of a spinor model needs a spinor reference".into(),
         ));
+    }
+    if let Some(name) = reference.functional.as_deref() {
+        if integrals.paw_setup.is_none()
+            || integrals.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell
+        {
+            return Err(mandacaru_math::Error::Unsupported(
+                "the analytic variational force of a spinor Kohn-Sham reference needs a molecular \
+                 PAW-LCAO basis"
+                    .into(),
+            ));
+        }
+        integrals
+            .require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
+        let definition = mandacaru_models::functional(name)?;
+        use mandacaru_models::Semilocal as Kind;
+        match definition.semilocal {
+            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan
+                if definition.screened_exchange.is_none() => {}
+            _ => {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "the analytic variational force of a spinor Kohn-Sham reference is \
+                     implemented for xc='lda', xc='pbe', xc='reg-pbe', xc='pbe+rvv10', \
+                     xc='r2scan', and xc='r2scan+rvv10'"
+                        .into(),
+                ));
+            }
+        }
+    } else {
+        integrals.require_hartree_fock_core()?;
     }
     let m = integrals.m();
     let n = 2 * m;
@@ -348,17 +391,9 @@ pub fn relaxed_spinor_densities(
     }
     model.require_reference_spinors("the analytic variational force of a spinor model")?;
     // An untruncated double factorization (only roundoff pairs dropped) is the dense Hamiltonian:
-    // its state takes the dense route on the reference's own model. A truncated one also needs the
-    // derivative of the dropped leaf pairs, which no spinor engine gives.
+    // its state takes the dense route on the reference's own model. A truncated one adds the
+    // Frechet derivative of its kept vs dropped leaf pairs (`spinor_truncation_response`).
     let factorized = model.spinor_factorized.as_deref();
-    if factorized.is_some_and(|f| f.truncation > 0.) {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the analytic variational force of a truncated double-factorized spinor model is not \
-             implemented (the derivative of its dropped leaf pairs); use two_body truncation 0 or \
-             representation 'dense'"
-                .into(),
-        ));
-    }
     let active = model.orbital_indices.len();
     if one.len() != active * active || two.len() != active.pow(4) {
         return Err(invalid(
@@ -366,6 +401,27 @@ pub fn relaxed_spinor_densities(
         ));
     }
     let ctx = &integrals.context;
+    let (truncation, bloch_maps) = match (bloch_truncation, factorized.filter(|f| f.truncation > 0.))
+    {
+        (Some((response, u_full, u_act)), _) => (Some(response), Some((u_full, u_act))),
+        (None, Some(df)) if two.iter().any(|v| *v != C64::default()) => {
+            let eri = integrals.eri()?;
+            (
+                Some(super::super::cholesky_force::spinor_truncation_response_with(
+                    ctx,
+                    &eri,
+                    integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
+                    df,
+                    &reference.model_orbitals,
+                    &model.orbital_indices,
+                    two,
+                )?),
+                None,
+            )
+        }
+        _ => (None, None),
+    };
+    let active_indices = model.orbital_indices.clone();
     // An active space with a frozen core: the state is the product of the frozen determinant and
     // the active state, embedded in the whole spinor space, whose tensors the response uses.
     // A factorized model holds no dense tensor, so its state is always embedded in the reference's
@@ -406,14 +462,58 @@ pub fn relaxed_spinor_densities(
         g: &g,
     };
     // The reference's Fock matrix in the model frame: stationary and canonical.
-    let mut fock = tensors.h.clone();
-    for &i in &occupied {
-        for p in 0..n {
-            for q in 0..n {
-                fock[(p, q)] += tensors.at(p, i, q, i) - tensors.at(p, i, i, q);
+    let v_ref = &reference.model_orbitals;
+    let ks_op = if let Some(name) = reference.functional.as_deref() {
+        let op = crate::excitations::spinor::Spinor::new(integrals, reference)?;
+        let definition = mandacaru_models::functional(name)?;
+        if definition.semilocal.gradient() && !definition.semilocal.smooth_polarization() {
+            let occ_cols = Matrix::from_columns(
+                &occupied
+                    .iter()
+                    .map(|&i| v_ref.column(i))
+                    .collect::<Vec<_>>(),
+            );
+            if crate::excitations::spinor::gradient::fully_polarized(&occ_cols, m) {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "the analytic variational force of a fully polarized spinor reference (no \
+                     minority spin) with a gradient functional is not implemented: PBE's \
+                     phi(zeta) is not differentiable at full polarization; use xc='lda'"
+                        .into(),
+                ));
             }
         }
-    }
+        let mut d0 = Matrix::zeros(n, n);
+        for &i in &occupied {
+            let col = v_ref.column(i);
+            d0 += col * col.adjoint();
+        }
+        let spin_orbit = super::super::spinor_dft::spin_orbit_term(integrals)?;
+        let shared = super::super::spinor_dft::Shared::new(integrals, name)?;
+        let (evaluation, _, _) = super::super::spinor_dft::spinor_parts(
+            integrals,
+            &d0,
+            name,
+            spin_orbit.as_ref(),
+            &shared,
+        )?;
+        Some((op, d0, evaluation.fock))
+    } else {
+        None
+    };
+    let fock = match &ks_op {
+        Some((_, _, fock_ortho)) => v_ref.adjoint() * fock_ortho * v_ref,
+        None => {
+            let mut fock = tensors.h.clone();
+            for &i in &occupied {
+                for p in 0..n {
+                    for q in 0..n {
+                        fock[(p, q)] += tensors.at(p, i, q, i) - tensors.at(p, i, i, q);
+                    }
+                }
+            }
+            fock
+        }
+    };
     let mut stationarity = 0f64;
     let mut canonical = 0f64;
     for p in 0..n {
@@ -466,6 +566,18 @@ pub fn relaxed_spinor_densities(
     for (g, d) in tensors.g.iter().zip(two) {
         energy += 0.5 * (g * d).re;
     }
+    if let Some(response) = &truncation {
+        if let Some((u_full, u_act)) = &bloch_maps {
+            general += (u_full * &response.fock) * u_act.adjoint();
+        } else {
+            for (a, &p) in active_indices.iter().enumerate() {
+                for r in 0..n {
+                    general[(r, p)] += response.fock[(r, a)];
+                }
+            }
+        }
+        energy += response.energy;
+    }
     let mut g_antisymmetric = &general - general.adjoint();
     pair_frame_source(
         &reference.model_orbitals,
@@ -486,7 +598,17 @@ pub fn relaxed_spinor_densities(
             }
         }
     }
-    let xi2 = tensors.response(&z2);
+    let response_op = |x: &Matrix| -> Result<Matrix> {
+        match &ks_op {
+            Some((op, _, _)) => {
+                let x_ortho = v_ref * x * v_ref.adjoint();
+                let (f1_ortho, _) = op.first_order_fock(&x_ortho)?;
+                Ok(v_ref.adjoint() * f1_ortho * v_ref)
+            }
+            None => Ok(tensors.response(x)),
+        }
+    };
+    let xi2 = response_op(&z2)?;
     let pairs: Vec<(usize, usize)> = virtuals
         .iter()
         .flat_map(|&a| occupied.iter().map(move |&i| (a, i)))
@@ -497,30 +619,67 @@ pub fn relaxed_spinor_densities(
             "an occupied spinor lies at or above a virtual one: the orbital response is singular",
         ));
     }
-    let rhs = DVector::from_fn(2 * d, |row, _| {
-        let (a, i) = pairs[row % d];
-        // g_ai - (Xi2)_ai, g_ai = conj(F_ia) - F_ai = -G_ai (plus the pair-frame source).
-        let value = -g_antisymmetric[(a, i)] - xi2[(a, i)];
-        if row < d {
-            value.re
-        } else {
-            value.im
-        }
-    });
-    let hessian = Spinor {
-        tensors: &tensors,
-        eps: &eps,
-        pairs: &pairs,
-    };
-    let (z, cphf_residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
     let mut relaxation = z2;
-    for (row, &(a, i)) in pairs.iter().enumerate() {
-        let value = C64::new(z[row], z[d + row]);
-        relaxation[(a, i)] = value;
-        relaxation[(i, a)] = value.conj();
-    }
+    let cphf_residual = if d == 0 {
+        0.
+    } else if let Some((op, _, _)) = &ks_op {
+        let o_len = occupied.len();
+        let v_len = virtuals.len();
+        let map = op.orbitals().adjoint() * v_ref;
+        let map_o = Matrix::from_fn(o_len, o_len, |k, idx| map[(k, occupied[idx])]);
+        let map_v = Matrix::from_fn(v_len, v_len, |b, idx| map[(o_len + b, virtuals[idx])]);
+        let rhs_c = Matrix::from_fn(v_len, o_len, |a_idx, i_idx| {
+            let (a, i) = (virtuals[a_idx], occupied[i_idx]);
+            -g_antisymmetric[(a, i)] - xi2[(a, i)]
+        });
+        let rhs_op = &map_v * rhs_c * map_o.adjoint();
+        let mut rhs_ia = DVector::zeros(2 * d);
+        for i in 0..o_len {
+            for a in 0..v_len {
+                let value = rhs_op[(a, i)];
+                rhs_ia[i * v_len + a] = value.re;
+                rhs_ia[d + i * v_len + a] = value.im;
+            }
+        }
+        let (z_ia, residual) = cphf::solve(op, &rhs_ia, cphf::MATRIX_FREE_ABOVE)?;
+        let z_op = Matrix::from_fn(v_len, o_len, |a, i| {
+            C64::new(z_ia[i * v_len + a], z_ia[d + i * v_len + a])
+        });
+        let z_c = map_v.adjoint() * z_op * map_o;
+        for (a_idx, &a) in virtuals.iter().enumerate() {
+            for (i_idx, &i) in occupied.iter().enumerate() {
+                let value = z_c[(a_idx, i_idx)];
+                relaxation[(a, i)] = value;
+                relaxation[(i, a)] = value.conj();
+            }
+        }
+        residual
+    } else {
+        let rhs = DVector::from_fn(2 * d, |row, _| {
+            let (a, i) = pairs[row % d];
+            // g_ai - (Xi2)_ai, g_ai = conj(F_ia) - F_ai = -G_ai (plus the pair-frame source).
+            let value = -g_antisymmetric[(a, i)] - xi2[(a, i)];
+            if row < d {
+                value.re
+            } else {
+                value.im
+            }
+        });
+        let hessian = Spinor {
+            tensors: &tensors,
+            eps: &eps,
+            pairs: &pairs,
+        };
+        let (z, residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
+        for (row, &(a, i)) in pairs.iter().enumerate() {
+            let value = C64::new(z[row], z[d + row]);
+            relaxation[(a, i)] = value;
+            relaxation[(i, a)] = value.conj();
+        }
+        residual
+    };
     let response_size = relaxation.iter().fold(0f64, |w, v| w.max(v.norm()));
-    let xi = tensors.response(&relaxation);
+    let xi = response_op(&relaxation)?;
     // The energy-weighted operator: (F + F^+)/2 + (eps_p + eps_q) Z_pq / 2 + (P_O Xi + Xi P_O)/2.
     let mut weighted = (&general + general.adjoint()) * C64::new(0.5, 0.);
     for p in 0..n {
@@ -536,25 +695,44 @@ pub fn relaxed_spinor_densities(
             weighted[(p, q)] += occupied_part * 0.5;
         }
     }
-    // The effective densities: gamma + Z^T, and Gamma plus the explicit Fock derivative of the
-    // relaxation, tr[F^x Z_all] = sum_pq Z_qp (h^x_pq + sum_i g^x_piqi - g^x_piiq).
-    let mut one_total = &gamma + relaxation.transpose();
+    // The effective densities: for HF, gamma + Z^T and Gamma plus tr[F^x Z_all]; for KS, gamma and
+    // Gamma alone, with `relaxation` contracted against `F_KS^(x)` in `kohn_sham_gradient`.
+    let mut one_total = gamma.clone();
     let mut two_total = two.to_vec();
     let at = |p: usize, q: usize, r: usize, s: usize| ((p * n + q) * n + r) * n + s;
-    for &i in &occupied {
-        for p in 0..n {
-            for q in 0..n {
-                let value = relaxation[(q, p)];
-                if value == C64::default() {
-                    continue;
-                }
-                two_total[at(p, i, q, i)] += value;
-                two_total[at(i, p, i, q)] += value;
-                two_total[at(p, i, i, q)] -= value;
-                two_total[at(i, p, q, i)] -= value;
-            }
+    let kohn_sham_gradient = match &ks_op {
+        Some((op, d0_ortho, _)) => {
+            let name = reference
+                .functional
+                .as_deref()
+                .ok_or_else(|| invalid("a spinor Kohn-Sham gradient needs a functional"))?;
+            let relaxation_ortho = v_ref * &relaxation * v_ref.adjoint();
+            Some(crate::excitations::spinor::gradient::ks_orbital_gradient(
+                op,
+                name,
+                d0_ortho,
+                &relaxation_ortho,
+            )?)
         }
-    }
+        None => {
+            one_total += relaxation.transpose();
+            for &i in &occupied {
+                for p in 0..n {
+                    for q in 0..n {
+                        let value = relaxation[(q, p)];
+                        if value == C64::default() {
+                            continue;
+                        }
+                        two_total[at(p, i, q, i)] += value;
+                        two_total[at(i, p, i, q)] += value;
+                        two_total[at(p, i, i, q)] -= value;
+                        two_total[at(i, p, q, i)] -= value;
+                    }
+                }
+            }
+            None
+        }
+    };
     one_total = (&one_total + one_total.adjoint()) * C64::new(0.5, 0.);
     // The raw-AO coefficients of the spinors (spin-blocked rows) and the matrices of the charge channel.
     let v = &reference.model_orbitals;
@@ -631,8 +809,10 @@ pub fn relaxed_spinor_densities(
         energy,
         stationarity,
         cphf_residual,
-        factorized: None,
+        factorized: truncation.map(|t| t.into_action(integrals.lowdin.clone())),
         spin_orbit,
         orbital_response: Some(response_size),
+        boys_gradient: None,
+        kohn_sham_gradient,
     })
 }

@@ -133,7 +133,7 @@ def _reciprocal_vectors(cell, limit: int = GVECTOR_RANGE):
     )
 
 
-def structure_factor(integrals, D, Gamma, *, limit: int = GVECTOR_RANGE):
+def structure_factor(integrals, D, Gamma, *, limit: int = GVECTOR_RANGE, mo: bool = True):
     r"""``S(k)`` of the state described by ``(D, Gamma)``."""
     D_arr = np.ascontiguousarray(D.real, dtype=float)
     Gamma_arr = np.ascontiguousarray(Gamma.real, dtype=float)
@@ -143,7 +143,7 @@ def structure_factor(integrals, D, Gamma, *, limit: int = GVECTOR_RANGE):
 
     X = (np.ascontiguousarray(integrals._lowdin_x().real, dtype=float)
          if integrals.orthogonalize else None)
-    V = (None if integrals.mo_coefficients is None
+    V = (None if (not mo or integrals.mo_coefficients is None)
          else np.ascontiguousarray(integrals.mo_coefficients, dtype=complex))
     A = _native.orbital_rotation(len(psi), X, V)
 

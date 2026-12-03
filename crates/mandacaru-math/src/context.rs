@@ -693,16 +693,17 @@ impl Context {
             _reservation: reservation,
         })
     }
-    /// `len` zero entries mapped but not charged ([`Lazy`]; `vec![0.; len]` is a zeroed allocation,
-    /// whose pages the operating system maps on first write); the owner charges what it writes.
-    pub fn allocate_lazily(&self, len: usize) -> Result<Lazy<f64>> {
-        let bytes = product(&[len, size_of::<f64>()])?;
+    /// `len` zero entries mapped but not charged ([`Lazy`]; `vec![T::default(); len]` is a zeroed
+    /// allocation, whose pages the operating system maps on first write); the owner charges what it
+    /// writes.
+    pub fn allocate_lazily<T: Default + Clone>(&self, len: usize) -> Result<Lazy<T>> {
+        let bytes = product(&[len, size_of::<T>()])?;
         if bytes > isize::MAX as usize {
             return Err(Error::Overflow);
         }
         Ok(Lazy {
             context: self.clone(),
-            data: vec![0f64; len],
+            data: vec![T::default(); len],
             reservation: self.reserve(0)?,
         })
     }

@@ -258,20 +258,27 @@ pub struct StoredShell<'a> {
     pub orbital: &'a [f64],
 }
 
-/// The frozen core of a species as the core-valence exchange needs it: its closed subshells as
+/// The frozen core of a species as the core-valence exchange needs it: its occupied subshells as
 /// `R = u / r` on the record's grid and the first `extent` points of the grid that hold them (the
 /// trapezoid charge of the stored core density reaches `1 - 1e-14` of its total, plus two).
 pub struct FrozenCore {
     shells: Vec<(usize, f64, Vec<f64>)>,
     extent: usize,
+    closed: bool,
 }
 
 impl FrozenCore {
+    /// Whether every core subshell is closed (`occupation == 2(2l + 1)`).
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// The core of `symbol` from its stored subshells, or the reason the Hartree-Fock exchange of
-    /// this core has no operator: a subshell that is not closed (a spherical average of an open
-    /// shell is not the exchange of any state), states that do not hold the `electrons` of the
-    /// core, or states that do not reproduce the stored core `density` to
-    /// [`DENSITY_TOLERANCE`] of its peak at every point (a corrupted or mismatched file).
+    /// this core has no operator: states missing for a nonzero core, an unphysical subshell
+    /// occupation, states that do not hold the `electrons` of the core, or states that do not
+    /// reproduce the stored core `density` to [`DENSITY_TOLERANCE`] of its peak at every point (a
+    /// corrupted or mismatched file). Open subshells (`0 < q_c < 2(2l_c + 1)`) use the
+    /// spin-averaged fractional occupancy `q_c / (2(2l_c + 1))`.
     pub fn from_states(
         symbol: &str,
         r: &[f64],
@@ -280,19 +287,29 @@ impl FrozenCore {
         states: &[StoredShell<'_>],
     ) -> std::result::Result<Self, String> {
         if states.is_empty() {
+            if electrons <= 1e-6 && density.iter().all(|v| v.abs() <= 1e-12) {
+                return Ok(Self {
+                    shells: Vec::new(),
+                    extent: r.len().min(4),
+                    closed: true,
+                });
+            }
             return Err(format!("{symbol}: the dataset lists no core states"));
         }
         let mut held = 0.;
+        let mut closed = true;
         let mut rebuilt = vec![0.; r.len()];
         let mut shells = Vec::with_capacity(states.len());
         for s in states {
             let capacity = (2 * (2 * s.l + 1)) as f64;
-            if (s.occupation - capacity).abs() > 1e-9 {
+            if s.occupation < 0. || s.occupation > capacity + 1e-9 {
                 return Err(format!(
-                    "{symbol}: the core subshell ({}, {}) holds {} of {capacity} electrons; the \
-                     core-valence exchange of a partially filled core has no operator",
+                    "{symbol}: the core subshell ({}, {}) holds {} of {capacity} electrons",
                     s.n, s.l, s.occupation
                 ));
+            }
+            if (s.occupation - capacity).abs() > 1e-9 {
+                closed = false;
             }
             if s.orbital.len() != r.len() {
                 return Err(format!(
@@ -308,7 +325,9 @@ impl FrozenCore {
             for (rho, f) in rebuilt.iter_mut().zip(&radial) {
                 *rho += s.occupation * f * f / (4. * PI);
             }
-            shells.push((s.l as usize, s.occupation, radial));
+            if s.occupation > 0. {
+                shells.push((s.l as usize, s.occupation, radial));
+            }
         }
         if (held - electrons).abs() > CHARGE_TOLERANCE {
             return Err(format!(
@@ -316,11 +335,19 @@ impl FrozenCore {
             ));
         }
         let peak = density.iter().fold(0f64, |m, v| m.max(v.abs()));
-        let deviation = rebuilt
-            .iter()
-            .zip(density)
-            .fold(0f64, |m, (a, b)| m.max((a - b).abs()))
-            / peak;
+        let deviation = if peak == 0. {
+            if rebuilt.iter().all(|v| v.abs() <= 1e-12) {
+                0.
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            rebuilt
+                .iter()
+                .zip(density)
+                .fold(0f64, |m, (a, b)| m.max((a - b).abs()))
+                / peak
+        };
         if !(deviation <= DENSITY_TOLERANCE) {
             return Err(format!(
                 "{symbol}: the core states differ from the stored core density by {deviation:.2e} of \
@@ -348,7 +375,12 @@ impl FrozenCore {
                 break;
             }
         }
-        Ok(Self { shells, extent })
+        extent = extent.max(4.min(r.len()));
+        Ok(Self {
+            shells,
+            extent,
+            closed,
+        })
     }
 
     fn core_shells(&self) -> Vec<CoreShell<'_>> {

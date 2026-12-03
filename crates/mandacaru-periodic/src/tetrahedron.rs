@@ -280,6 +280,172 @@ impl TetrahedronMesh {
         finite(eigenvalues, "eigenvalues")?;
         finite(axis, "energy axis")
     }
+
+    /// Integrated states per cell per spin channel at `energy` for `(points, bands)` in mesh order.
+    pub fn integrated_states(&self, eigenvalues: &[f64], bands: usize, energy: f64) -> Result<f64> {
+        self.check(eigenvalues, bands, &[energy])?;
+        let weight = 1. / self.tetrahedra.len() as f64;
+        let mut total = 0.;
+        for tetrahedron in &self.tetrahedra {
+            for band in 0..bands {
+                let mut e = tetrahedron.map(|i| eigenvalues[i * bands + band]);
+                e.sort_by(f64::total_cmp);
+                total += weight * corner_count(&e, energy);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Occupation weights on the full mesh (`(points, bands)`, each in `[0, 1]` before Bloechl
+    /// curvature correction, normalized so `sum_k,b w[k, b] = points * integrated_states(fermi)`).
+    /// Multiplying by `degeneracy` gives the per-state occupation at each full-mesh k-point.
+    pub fn occupation_weights(
+        &self,
+        eigenvalues: &[f64],
+        bands: usize,
+        fermi: f64,
+        blochl: bool,
+    ) -> Result<Vec<f64>> {
+        self.check(eigenvalues, bands, &[fermi])?;
+        let n_pts = self.points();
+        // Each point belongs to 24 tetrahedron corners (4 corners * 6 tetrahedra per cell).
+        // `corner_weights_*` sums to `corner_count` in [0, 1] per tetrahedron, so dividing by 6
+        // makes the sum over all `(point, band)` equal `n_pts * integrated_states(fermi)`.
+        let inv_six = 1.0 / 6.0;
+        let mut weights = vec![0.; n_pts * bands];
+        for tetrahedron in &self.tetrahedra {
+            for band in 0..bands {
+                let mut order = [0usize, 1, 2, 3];
+                let raw = tetrahedron.map(|i| eigenvalues[i * bands + band]);
+                order.sort_by(|&a, &b| raw[a].total_cmp(&raw[b]));
+                let e = order.map(|c| raw[c]);
+                let w = if blochl {
+                    corner_weights_blochl(&e, fermi)
+                } else {
+                    corner_weights_linear(&e, fermi)
+                };
+                for (slot, &corner) in order.iter().enumerate() {
+                    weights[tetrahedron[corner] * bands + band] += inv_six * w[slot];
+                }
+            }
+        }
+        Ok(weights)
+    }
+
+    /// Solve for the Fermi level `mu` where the tetrahedron-integrated electron count equals
+    /// `electrons` across `spins` channels (`eigenvalues` is `(spins, points, bands)` in mesh order).
+    pub fn fermi_level(
+        &self,
+        eigenvalues: &[f64],
+        spins: usize,
+        bands: usize,
+        electrons: f64,
+        degeneracy: f64,
+    ) -> Result<f64> {
+        let n_pts = self.points();
+        if spins == 0 || eigenvalues.len() != product(&[spins, n_pts, bands])? {
+            return Err(invalid("eigenvalues must be (spins, points, bands)"));
+        }
+        if !electrons.is_finite() || electrons < 0. || !degeneracy.is_finite() || degeneracy <= 0. {
+            return Err(invalid("invalid electron count or spin degeneracy"));
+        }
+        let capacity = (spins * bands) as f64 * degeneracy;
+        if electrons > capacity + 1e-10 {
+            return Err(invalid("electron count exceeds band capacity"));
+        }
+        let mut lo = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min) - 1.0;
+        let mut hi = eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            + 1.0;
+        let count_at = |e: f64| -> Result<f64> {
+            let mut sum = 0.0;
+            for s in 0..spins {
+                let slice = &eigenvalues[s * n_pts * bands..(s + 1) * n_pts * bands];
+                sum += degeneracy * self.integrated_states(slice, bands, e)?;
+            }
+            Ok(sum)
+        };
+        while count_at(lo)? > electrons {
+            lo -= 1.0;
+        }
+        while count_at(hi)? < electrons {
+            hi += 1.0;
+        }
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if count_at(mid)? < electrons {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(0.5 * (lo + hi))
+    }
+}
+
+/// Linear tetrahedron corner occupation weights for sorted corner energies `e1 <= e2 <= e3 <= e4`
+/// (Bloechl, Jepsen and Andersen 1994, Eq. A2). Sums to `corner_count(e, ef)`.
+pub fn corner_weights_linear(e: &[f64; 4], ef: f64) -> [f64; 4] {
+    let [e1, e2, e3, e4] = *e;
+    if ef <= e1 {
+        return [0.; 4];
+    }
+    if ef >= e4 {
+        return [0.25; 4];
+    }
+    if ef < e2 {
+        let c = (ef - e1).powi(3) / ((e2 - e1) * (e3 - e1) * (e4 - e1));
+        let d12 = (ef - e1) / (e2 - e1);
+        let d13 = (ef - e1) / (e3 - e1);
+        let d14 = (ef - e1) / (e4 - e1);
+        return [
+            0.25 * c * (4. - d12 - d13 - d14),
+            0.25 * c * d12,
+            0.25 * c * d13,
+            0.25 * c * d14,
+        ];
+    }
+    if ef < e3 {
+        let c1 = 0.25 * (ef - e1).powi(2) / ((e4 - e1) * (e3 - e1));
+        let c2 = 0.25 * (ef - e1) * (ef - e2) * (e3 - ef) / ((e4 - e1) * (e3 - e2) * (e3 - e1));
+        let c3 = 0.25 * (ef - e2).powi(2) * (e4 - ef) / ((e4 - e2) * (e3 - e2) * (e4 - e1));
+        let t31 = (e3 - ef) / (e3 - e1);
+        let t41 = (e4 - ef) / (e4 - e1);
+        let t32 = (e3 - ef) / (e3 - e2);
+        let t42 = (e4 - ef) / (e4 - e2);
+        let w1 = c1 + (c1 + c2) * t31 + (c1 + c2 + c3) * t41;
+        let w2 = c1 + c2 + c3 + (c2 + c3) * t32 + c3 * t42;
+        let w3 = (c1 + c2) * (1. - t31) + (c2 + c3) * (1. - t32);
+        let w4 = (c1 + c2 + c3) * (1. - t41) + c3 * (1. - t42);
+        return [w1, w2, w3, w4];
+    }
+    let c = (e4 - ef).powi(3) / ((e4 - e1) * (e4 - e2) * (e4 - e3));
+    let d14 = (e4 - ef) / (e4 - e1);
+    let d24 = (e4 - ef) / (e4 - e2);
+    let d34 = (e4 - ef) / (e4 - e3);
+    [
+        0.25 - 0.25 * c * d14,
+        0.25 - 0.25 * c * d24,
+        0.25 - 0.25 * c * d34,
+        0.25 - 0.25 * c * (4. - d14 - d24 - d34),
+    ]
+}
+
+/// Bloechl-corrected tetrahedron corner occupation weights (Bloechl, Jepsen and Andersen 1994,
+/// Eq. 12): adds `(1/40) D_tet(ef) sum_j (e_j - e_i)` to the linear corner weights, preserving
+/// `sum_i w_i = corner_count(e, ef)` while canceling the second-order band-energy error.
+pub fn corner_weights_blochl(e: &[f64; 4], ef: f64) -> [f64; 4] {
+    let mut w = corner_weights_linear(e, ef);
+    let d = corner_density(e, ef);
+    if d != 0. {
+        let sum_e: f64 = e.iter().sum();
+        for i in 0..4 {
+            w[i] += 0.025 * d * (sum_e - 4. * e[i]);
+        }
+    }
+    w
 }
 
 /// Density of one linear band in a tetrahedron of unit volume fraction, sorted corners `e`.
@@ -351,5 +517,91 @@ fn section_barycenter(e: &[f64; 4], x: f64) -> [f64; 4] {
         let c1 = centroid(&[p, q, r]);
         let c2 = centroid(&[p, r, s]);
         std::array::from_fn(|v| (first * c1[v] + second * c2[v]) / total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn corner_weights_reproduce_integrated_count_and_band_energy_across_all_intervals() {
+        let e = [-1.2, -0.3, 0.4, 1.5];
+        for ef in [-1.5, -0.8, 0.05, 0.9, 1.8] {
+            let w_lin = corner_weights_linear(&e, ef);
+            let w_bl = corner_weights_blochl(&e, ef);
+            let n_ex = corner_count(&e, ef);
+            assert!((w_lin.iter().sum::<f64>() - n_ex).abs() < 1e-14);
+            assert!((w_bl.iter().sum::<f64>() - n_ex).abs() < 1e-14);
+            // Numerical quadrature of int_{-inf}^{ef} x * corner_density(e, x) dx
+            let n_q = 4000;
+            let lo = e[0].min(ef);
+            let hi = ef.min(e[3]);
+            let integral = if hi > lo {
+                let dx = (hi - lo) / n_q as f64;
+                (0..=n_q)
+                    .map(|k| {
+                        let x = lo + k as f64 * dx;
+                        let wt = if k == 0 || k == n_q { 0.5 } else { 1.0 };
+                        wt * x * corner_density(&e, x)
+                    })
+                    .sum::<f64>()
+                    * dx
+            } else {
+                0.0
+            };
+            let band_e: f64 = w_lin.iter().zip(&e).map(|(w, v)| w * v).sum();
+            assert!(
+                (band_e - integral).abs() < 1e-8,
+                "ef={ef}: band_e={band_e}, integral={integral}"
+            );
+        }
+    }
+
+    #[test]
+    fn blochl_correction_improves_band_energy_over_linear_tetrahedra() {
+        let shape = [6, 6, 6];
+        let mesh = TetrahedronMesh::new(shape, &(Matrix3::identity() * (2. * PI))).unwrap();
+        let n = mesh.points();
+        let eps: Vec<f64> = (0..n)
+            .map(|idx| {
+                let i = idx / (shape[1] * shape[2]);
+                let j = (idx / shape[2]) % shape[1];
+                let k = idx % shape[2];
+                let kx = 2. * PI * i as f64 / shape[0] as f64;
+                let ky = 2. * PI * j as f64 / shape[1] as f64;
+                let kz = 2. * PI * k as f64 / shape[2] as f64;
+                -(kx.cos() + ky.cos() + kz.cos())
+            })
+            .collect();
+        let ef = -0.5;
+        let w_lin = mesh.occupation_weights(&eps, 1, ef, false).unwrap();
+        let w_bl = mesh.occupation_weights(&eps, 1, ef, true).unwrap();
+        let e_lin: f64 = w_lin.iter().zip(&eps).map(|(w, e)| w * e).sum::<f64>() / n as f64;
+        let e_bl: f64 = w_bl.iter().zip(&eps).map(|(w, e)| w * e).sum::<f64>() / n as f64;
+
+        // Reference on a dense 24^3 mesh
+        let fine = TetrahedronMesh::new([24, 24, 24], &(Matrix3::identity() * (2. * PI))).unwrap();
+        let nf = fine.points();
+        let eps_f: Vec<f64> = (0..nf)
+            .map(|idx| {
+                let i = idx / (24 * 24);
+                let j = (idx / 24) % 24;
+                let k = idx % 24;
+                let kx = 2. * PI * i as f64 / 24.0;
+                let ky = 2. * PI * j as f64 / 24.0;
+                let kz = 2. * PI * k as f64 / 24.0;
+                -(kx.cos() + ky.cos() + kz.cos())
+            })
+            .collect();
+        let w_f = fine.occupation_weights(&eps_f, 1, ef, true).unwrap();
+        let e_ref: f64 = w_f.iter().zip(&eps_f).map(|(w, e)| w * e).sum::<f64>() / nf as f64;
+        assert!(
+            (e_bl - e_ref).abs() < (e_lin - e_ref).abs(),
+            "Bloechl error {} should be smaller than linear error {}",
+            (e_bl - e_ref).abs(),
+            (e_lin - e_ref).abs()
+        );
     }
 }

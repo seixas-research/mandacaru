@@ -1123,7 +1123,7 @@ impl<'a> Streamed<'a> {
         rows: &[usize],
         weights: &[Vec<C64>],
     ) -> Result<Vec<C64>> {
-        self.contracted_by(setup, rows, weights, None)
+        self.contracted_by(Some(setup), rows, weights, None)
     }
 
     /// [`Streamed::contracted`] with the potentials of the densities already formed
@@ -1142,12 +1142,28 @@ impl<'a> Streamed<'a> {
                 "a contracted Coulomb row needs the potential of every weight set",
             ));
         }
-        self.contracted_by(setup, rows, weights, Some(potentials))
+        self.contracted_by(Some(setup), rows, weights, Some(potentials))
+    }
+
+    /// [`Self::contracted_with`] without the one-center remainder (`onsite_contracted`): the
+    /// smooth + compensation pair integral that [`Self::column`] computes.
+    pub(crate) fn contracted_without_onsite(
+        &self,
+        rows: &[usize],
+        weights: &[Vec<C64>],
+        potentials: &[Potential],
+    ) -> Result<Vec<C64>> {
+        if potentials.len() != weights.len() {
+            return Err(invalid(
+                "a contracted Coulomb row needs the potential of every weight set",
+            ));
+        }
+        self.contracted_by(None, rows, weights, Some(potentials))
     }
 
     fn contracted_by(
         &self,
-        setup: &Setup,
+        setup: Option<&Setup>,
         rows: &[usize],
         weights: &[Vec<C64>],
         given: Option<&[Potential]>,
@@ -1196,23 +1212,25 @@ impl<'a> Streamed<'a> {
                 }
             }
         }
-        let tables = match grid.onsite.get() {
-            Some(tables) => tables,
-            None => {
-                let built = onsite_tables(&grid.context, setup, &self.charges)?;
-                grid.onsite.get_or_init(|| built)
-            }
-        };
-        onsite_contracted(
-            &grid.context,
-            setup,
-            &grid.cell,
-            &self.charges,
-            tables,
-            rows,
-            weights,
-            &mut values,
-        )?;
+        if let Some(setup) = setup {
+            let tables = match grid.onsite.get() {
+                Some(tables) => tables,
+                None => {
+                    let built = onsite_tables(&grid.context, setup, &self.charges)?;
+                    grid.onsite.get_or_init(|| built)
+                }
+            };
+            onsite_contracted(
+                &grid.context,
+                setup,
+                &grid.cell,
+                &self.charges,
+                tables,
+                rows,
+                weights,
+                &mut values,
+            )?;
+        }
         Ok(values)
     }
 
@@ -1301,4 +1319,114 @@ impl<'a> Streamed<'a> {
         }
         Ok(out)
     }
+
+    /// Explicit strain derivatives of the grid energy of each contracted density `rho_f` (at fixed
+    /// node values and fixed charges), for `1/2 (rho_f|rho_f)`:
+    /// - `jacobian`: `delta_ab / (2 V) sum_G [K |rho_s|^2 - (K - outside) |c|^2]`;
+    /// - `kernel`: `1/(2 V) sum_{G>0} (2 G_a G_b / G^2) [K |rho_s + c|^2 - outside |c|^2]`;
+    /// - `shapes`: `1/V sum_G Re[(-G_a d_b c')^* (K (rho_s + c) - outside c)]`.
+    pub(crate) fn grid_strain(
+        &self,
+        setup: &Setup,
+        weights: &[Vec<C64>],
+    ) -> Result<Vec<GridStrain>> {
+        let (n, grid) = (self.n, &*self.grid);
+        let (n2, points, cells, channels) =
+            (n * n, grid.cell.points(), grid.cell.cells, grid.channels);
+        if weights.iter().any(|w| w.len() != n2) {
+            return Err(invalid("a contracted density needs one weight per pair"));
+        }
+        let sites = setup.sites();
+        let _work = grid.context.reserve(product(&[points, 16, 2])?)?;
+        let mut out = Vec::with_capacity(weights.len());
+        let mut work = vec![C64::default(); points];
+        let mut compact = vec![C64::default(); points];
+        let mut gradients = vec![C64::default(); channels * 3 * BLOCK.min(points)];
+        let scale = 1. / grid.cell.volume;
+        for w in weights {
+            let mut fft = grid.fft();
+            self.contracted_density(&mut fft, w, &mut work, &mut compact)?;
+            drop(fft);
+            let mut left_sums = vec![C64::default(); channels * cells];
+            for (cu, slot) in left_sums.iter_mut().enumerate() {
+                let row = &self.charges.sums[cu * n2..][..n2];
+                for p in 0..n {
+                    for q in 0..n {
+                        *slot += w[p * n + q] * row[q * n + p];
+                    }
+                }
+            }
+            let mut jac = 0f64;
+            let mut kernel = [[0f64; 3]; 3];
+            let mut shapes = [[C64::default(); 3]; 3];
+            for start in (0..points).step_by(BLOCK) {
+                let count = BLOCK.min(points - start);
+                let mut vectors = Vec::with_capacity(count);
+                for g in start..start + count {
+                    vectors.push(grid.cell.vector(grid.cell.frequencies(g)));
+                }
+                if channels > 0 {
+                    gradients.resize(channels * 3 * count, C64::default());
+                    setup
+                        .shapes()
+                        .transform_gradients(&sites, &vectors, &mut gradients, count)?;
+                }
+                for (local, g) in (start..start + count).enumerate() {
+                    if grid.silent(g) {
+                        continue;
+                    }
+                    let (k, outside) = (grid.kernel.as_slice()[g], grid.outside.as_slice()[g]);
+                    let (s, c) = (work[g], compact[g]);
+                    let total = s + c;
+                    jac += k * s.norm_sqr() - (k - outside) * c.norm_sqr();
+                    let bare_k = k * total.norm_sqr() - outside * c.norm_sqr();
+                    let v = vectors[local];
+                    let g2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    if g2 > 0. {
+                        let inv_g2 = 1. / g2;
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                kernel[a][b] += (v[a] * v[b] * inv_g2) * bare_k;
+                            }
+                        }
+                    }
+                    let u = grid.cell_of.as_slice()[g] as usize;
+                    let partner = total * k - c * outside;
+                    for b in 0..3 {
+                        let mut dc_b = C64::default();
+                        for ch in 0..channels {
+                            dc_b +=
+                                gradients[(ch * 3 + b) * count + local] * left_sums[ch * cells + u];
+                        }
+                        for a in 0..3 {
+                            shapes[a][b] += (dc_b * -v[a]).conj() * partner;
+                        }
+                    }
+                }
+            }
+            let mut jacobian = [[0f64; 3]; 3];
+            for (a, row) in jacobian.iter_mut().enumerate() {
+                row[a] = 0.5 * jac * scale;
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    kernel[a][b] *= scale;
+                    shapes[a][b] *= scale;
+                }
+            }
+            out.push(GridStrain {
+                jacobian,
+                kernel,
+                shapes,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Explicit grid strain terms of one contracted density `1/2 (rho_f|rho_f)`.
+pub(crate) struct GridStrain {
+    pub jacobian: [[f64; 3]; 3],
+    pub kernel: [[f64; 3]; 3],
+    pub shapes: [[C64; 3]; 3],
 }

@@ -208,7 +208,7 @@ fn relaxation(m: usize, ratio: f64, budget: Option<usize>) -> Result<Relaxation,
     let eri = Eri::Cholesky {
         m,
         rank,
-        factors,
+        factors: mandacaru_math::storage::RealSamples::Float64(factors),
         residual: None,
         pivots,
     };

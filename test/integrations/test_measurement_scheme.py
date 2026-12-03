@@ -87,16 +87,6 @@ class TestOption:
             Mandacaru(method="vqe", hamiltonian=hamiltonian, n_spatial_orbitals=1,
                       num_particles=(1, 1), execute_circuits=True, **FACTORIZED)
 
-    @pytest.mark.parametrize("extra, match", [
-        ({"mapping": "parity_reduced"}, "Jordan-Wigner picture"),
-        ({"taper": True}, "taper=True"),
-        ({"ansatz": "hva"}, "ansatz='hva'"),
-    ])
-    def test_what_it_cannot_measure_is_refused(self, models, extra, match):
-        with pytest.raises(ValueError, match=match):
-            Mandacaru(method="vqe", native_model=models["H2"], execute_circuits=True,
-                      **FACTORIZED, **extra)
-
     def test_a_non_molecular_model_is_refused(self):
         with pytest.raises(ValueError, match="not a molecular model"):
             measurement_scheme.check_model(object(), _native)
@@ -114,13 +104,13 @@ class TestOption:
         with pytest.raises(ValueError, match="needs real integrals"):
             atoms.get_potential_energy()
 
-    def test_the_native_problem_validates_the_scheme_and_refuses_a_tapered_register(self, models):
+    def test_the_native_problem_validates_the_scheme_and_maps_taper_and_encodings(self, models):
         with pytest.raises(ValueError, match="unknown measurement scheme"):
             models["H2"].problem(measurement="x")
-        with pytest.raises(ValueError, match="cannot be tapered"):
-            models["H2"].problem(measurement="double-factorized", sector=False, taper=True)
-        with pytest.raises(ValueError, match="Jordan-Wigner picture"):
-            models["H2"].problem(measurement="double-factorized", mapping="parity")
+        tapered = models["H2"].problem(measurement="double-factorized", sector=False, taper=True)
+        assert tapered.factorized_measurement is not None
+        parity = models["H2"].problem(measurement="double-factorized", mapping="parity")
+        assert parity.factorized_measurement is not None
 
 
 @pytest.mark.parametrize("name", ["H2", "LiH"])
@@ -134,6 +124,22 @@ def test_the_factorized_energy_is_the_commuting_group_and_the_exact_energy(model
     assert abs(result.energy_hartree - qwc_result.energy_hartree) < TRUNCATION[name]
     assert abs(result.energy_hartree - exact) < TRUNCATION[name]
     assert result._raw["execution"] == "qiskit"
+
+
+@pytest.mark.parametrize("extra", [
+    {"mapping": "parity"},
+    {"mapping": "bravyi_kitaev"},
+    {"mapping": "parity_reduced"},
+    {"taper": True},
+    {"ansatz": {"name": "hva", "evolution": "trotter", "layers": 1}},
+])
+def test_the_factorized_energy_matches_exact_across_encodings_taper_and_hva(models, extra):
+    model = models["H2"]
+    probe, _ = circuit_run(model, **extra)
+    parameters = 0.08 * np.sin(np.arange(1, pool_size(probe) + 1))
+    factorized, result = circuit_run(model, parameters=parameters, **FACTORIZED, **extra)
+    exact = factorized.problem.evaluate(parameters, trotter=True)["energy_ha"]
+    assert abs(result.energy_hartree - exact) < TRUNCATION["H2"]
 
 
 def native_groups(calc):

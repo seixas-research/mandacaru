@@ -381,6 +381,38 @@ fn a_noncollinear_start_turns_the_collinear_state_without_changing_its_energy() 
         assert!(base
             .spinor_kohn_sham_noncollinear("lda", 1, &[[0., 0., 1.]], None, &options)
             .is_err());
+
+        // NI-2.10: GHF noncollinear start rotates UHF spin density onto moment_vectors,
+        // UHF with moment_vectors is Invalid, and smeared noncollinear KS converges.
+        let uhf = base.mean_field("uhf", [1, 0], &options).unwrap();
+        let ghf = base
+            .mean_field_noncollinear("ghf", 1, &[[0.3, -0.2, 0.33]; 2], None, &options)
+            .unwrap();
+        assert!(ghf.converged);
+        assert_eq!(ghf.method, mandacaru_models::spin::SpinRep::Spinor);
+        assert!((ghf.electronic_energy - uhf.electronic_energy).abs() < 1e-8);
+        let [mx, my, mz] = spin_moment(&ghf.densities[0]);
+        let n = (0.3f64 * 0.3 + 0.2 * 0.2 + 0.33 * 0.33).sqrt();
+        for (got, want) in [mx, my, mz].iter().zip([0.3 / n, -0.2 / n, 0.33 / n]) {
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        }
+        assert!(matches!(
+            base.mean_field_noncollinear("uhf", 1, &[[0.3, -0.2, 0.33]; 2], None, &options),
+            Err(mandacaru_math::Error::Invalid(_))
+        ));
+        let smeared = base
+            .spinor_kohn_sham_noncollinear_with_smearing(
+                "lda",
+                1,
+                &[[0.3, -0.2, 0.33]; 2],
+                None,
+                mandacaru_math::smearing::Smearing::FermiDirac,
+                1e-2,
+                &options,
+            )
+            .unwrap();
+        assert!(smeared.converged);
+        assert_eq!(smeared.smearing_width, Some(1e-2));
     }
     assert_eq!(ctx.memory_used(), 0);
 }

@@ -18,13 +18,13 @@
 //! into eigenvectors of the point group's Abelian double subgroup and labels the spinors with its
 //! characters (`super::spinor_irreps`), so that the ADAPT pool is pruned; the analytic force of
 //! such a model is refused by name (its frame is no longer the reference's).
-use super::active::{core_orbitals, indices};
+use super::active::{core_orbitals, indices, ActiveSpaceMethod};
 use super::double_factorized::Representation;
 use super::frame::clusters;
 use super::spinor_factorized::SpinorFactorized;
-use super::transform::Model;
+use super::transform::{Model, OrbitalRotation};
 use super::{invalid, MeanField, MolecularIntegrals};
-use mandacaru_math::{product, Result, C64};
+use mandacaru_math::{linalg::eigen, product, Result, C64};
 use nalgebra::DMatrix;
 use serde_json::Value;
 use std::sync::Arc;
@@ -37,29 +37,57 @@ impl MeanField {
         integrals: &MolecularIntegrals,
         spec: &Value,
         representation: Representation,
+        replay: Option<&[usize]>,
     ) -> Result<Model> {
         let unsupported = |what: &str| {
             mandacaru_math::Error::Unsupported(format!(
                 "{what} is not available for an active space of a spinor (generalized \
-                 Hartree-Fock) reference: its pairs are selected by orbital energy, with 'frozen' \
-                 and 'orbitals' only ('symmetry' labels the chosen spinors, it never selects)"
+                 Hartree-Fock) reference"
             ))
         };
-        let method_name = spec["method"].as_str().unwrap_or("energy");
-        if super::active::ActiveSpaceMethod::parse(method_name)
-            != Some(super::active::ActiveSpaceMethod::Energy)
-        {
-            return Err(unsupported(&format!(
-                "the selection method {method_name:?}"
+        let method_name = if spec["method"].is_null() {
+            "energy"
+        } else {
+            spec["method"]
+                .as_str()
+                .ok_or_else(|| invalid("active-space method must be a string"))?
+        };
+        let Some(method) = ActiveSpaceMethod::parse(method_name) else {
+            return Err(invalid(format!(
+                "unknown active-space method {method_name:?}; expected 'energy' or 'mp2'"
             )));
+        };
+        if method == ActiveSpaceMethod::DlpnoMp2 {
+            return Err(unsupported("the selection method \"dlpno-mp2\""));
         }
         let symmetry = match &spec["symmetry"] {
             Value::Null => false,
             Value::Bool(flag) => *flag,
             _ => return Err(invalid("active-space symmetry must be a boolean")),
         };
+        let threshold = match &spec["threshold"] {
+            Value::Null | Value::Bool(false) => None,
+            Value::Bool(true) => Some(1e-3),
+            v => Some(
+                v.as_f64()
+                    .filter(|v| v.is_finite() && *v > 0. && *v < 2.)
+                    .ok_or_else(|| {
+                        invalid("occupation threshold must be positive and below two")
+                    })?,
+            ),
+        };
+        if threshold.is_some() && method == ActiveSpaceMethod::Energy {
+            return Err(invalid("an occupation threshold requires MP2 ranking"));
+        }
+        if method != ActiveSpaceMethod::Energy && spec["orbitals"].is_array() {
+            return Err(invalid("explicit orbital indices require energy ordering"));
+        }
+        if method != ActiveSpaceMethod::Energy && symmetry {
+            return Err(unsupported(
+                "point-group symmetry labeling with MP2 natural-orbital selection",
+            ));
+        }
         for key in [
-            "threshold",
             "correlating_pairs",
             "pno_cutoff",
             "full_domains",
@@ -68,6 +96,9 @@ impl MeanField {
             if !matches!(spec[key], Value::Null | Value::Bool(false)) {
                 return Err(unsupported(&format!("the option {key:?}")));
             }
+        }
+        if method == ActiveSpaceMethod::Mp2 {
+            self.require_determinant("MP2 active-space selection")?;
         }
         if !self.converged {
             return Err(invalid(
@@ -83,9 +114,20 @@ impl MeanField {
         {
             return Err(invalid("the spinor reference has no model frame"));
         }
-        // Pairs `0..full` are fully occupied, pair `full` holds the odd electron.
-        let full = electrons / 2;
-        let occupied_pairs = electrons.div_ceil(2);
+        // Pairs `0..full` are fully occupied, pair `full` holds the odd electron (or smeared pairs
+        // lie between `full` and `occupied_pairs`).
+        let (full, occupied_pairs) = if self.is_ensemble() {
+            let occ = &self.occupations[0];
+            let full = (0..m)
+                .filter(|&k| occ[2 * k] >= 1. - 1e-10 && occ[2 * k + 1] >= 1. - 1e-10)
+                .count();
+            let occ_pairs = (0..m)
+                .filter(|&k| occ[2 * k] > 1e-10 || occ[2 * k + 1] > 1e-10)
+                .count();
+            (full, occ_pairs)
+        } else {
+            (electrons / 2, electrons.div_ceil(2))
+        };
         let mut frozen = match &spec["frozen"] {
             Value::Null => vec![],
             Value::String(s) if s == "auto" => (0..core_orbitals(integrals)).collect(),
@@ -94,8 +136,36 @@ impl MeanField {
         if frozen.iter().any(|&k| k >= full) {
             return Err(invalid("frozen Kramers pairs must be fully occupied"));
         }
+        let mut rotation = DMatrix::<C64>::identity(n, n);
+        let mut occupations = Vec::new();
+        let mut correlation_energy = None;
+        let mut occupied_density = None;
+        if method == ActiveSpaceMethod::Mp2 {
+            let eri = integrals.eri()?;
+            let mp2 = super::correlation::spinor_natural_orbitals(
+                ctx,
+                &eri,
+                &self.model_orbitals,
+                &self.energies[0],
+                electrons,
+                integrals.exchange_madelung()?,
+                None,
+            )?;
+            rotation = mp2.rotation;
+            occupations = mp2.pair_occupations;
+            correlation_energy = Some(mp2.correlation_energy);
+            occupied_density = Some(mp2.occupied_density);
+            if let Some(t) = threshold {
+                for (k, &occ) in occupations[..full].iter().enumerate() {
+                    if 2. - occ < t && !frozen.contains(&k) {
+                        frozen.push(k);
+                    }
+                }
+                frozen.sort_unstable();
+            }
+        }
         let candidates: Vec<usize> = (0..m).filter(|k| !frozen.contains(k)).collect();
-        let active: Vec<usize> = match &spec["orbitals"] {
+        let mut active: Vec<usize> = match &spec["orbitals"] {
             Value::Null => candidates,
             Value::Array(_) => indices(&spec["orbitals"], m)?,
             Value::Number(_) => {
@@ -142,6 +212,9 @@ impl MeanField {
             }
             _ => return Err(invalid("invalid active orbital selection")),
         };
+        if let Some(t) = threshold {
+            active.retain(|&k| k < occupied_pairs || occupations[k] >= t);
+        }
         if active.is_empty()
             || active.iter().any(|k| frozen.contains(k))
             || (0..occupied_pairs).any(|k| !frozen.contains(&k) && !active.contains(&k))
@@ -150,54 +223,117 @@ impl MeanField {
                 "occupied Kramers pairs must be frozen or active, and the active space must be nonempty",
             ));
         }
-        // No exactly degenerate group of spinors may be cut.
-        let role = |spinor: usize| {
-            let k = spinor / 2;
-            if frozen.contains(&k) {
-                0
-            } else if active.contains(&k) {
-                1
-            } else {
-                2
+        if let Some(density) = occupied_density {
+            let keep: Vec<usize> = (0..full).filter(|k| !frozen.contains(k)).collect();
+            if !keep.is_empty() {
+                let mut occ_idx = Vec::with_capacity(2 * keep.len());
+                for &k in &keep {
+                    occ_idx.push(k);
+                }
+                for &k in &keep {
+                    occ_idx.push(occupied_pairs + k);
+                }
+                let sub = DMatrix::from_fn(occ_idx.len(), occ_idx.len(), |r, c| {
+                    density[(occ_idx[r], occ_idx[c])]
+                });
+                let (vals, vecs) = eigen(sub)?;
+                let len = occ_idx.len();
+                for (p, &k) in keep.iter().enumerate() {
+                    let i1 = len - 1 - 2 * p;
+                    let i2 = len - 2 - 2 * p;
+                    occupations[k] = vals[i1] + vals[i2];
+                    for (r, &orig_k) in keep.iter().enumerate() {
+                        rotation[(orig_k, k)] = vecs[(r, i1)];
+                        rotation[(m + orig_k, k)] = vecs[(keep.len() + r, i1)];
+                        rotation[(orig_k, m + k)] = vecs[(r, i2)];
+                        rotation[(m + orig_k, m + k)] = vecs[(keep.len() + r, i2)];
+                    }
+                }
             }
-        };
-        for group in clusters(&self.energies[0], &[(0..n).collect()])? {
-            if group.iter().any(|&s| role(s) != role(group[0])) {
-                return Err(mandacaru_math::Error::Unsupported(format!(
-                    "the active space splits an exactly degenerate group of spinors (reference \
-                     spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): no deterministic \
-                     frame fixes the spinors inside a group of more than one pair, so the model \
-                     would depend on the eigensolver's choice; choose an active space that keeps \
-                     the group whole",
-                    self.energies[0][group[0]],
-                    group
-                        .iter()
-                        .map(|s| s / 2)
-                        .collect::<std::collections::BTreeSet<_>>()
-                )));
+        }
+        // No exactly degenerate group of spinors / natural pairs may be cut.
+        if method == ActiveSpaceMethod::Mp2 {
+            let role_pair = |k: usize| {
+                if frozen.contains(&k) {
+                    0
+                } else if active.contains(&k) {
+                    1
+                } else {
+                    2
+                }
+            };
+            for group in clusters(&occupations, &[(0..m).collect()])? {
+                if group.iter().any(|&k| role_pair(k) != role_pair(group[0])) {
+                    return Err(mandacaru_math::Error::Unsupported(format!(
+                        "the active space splits an exactly degenerate group of natural spinor \
+                         pairs (Kramers pairs {group:?}, occupation {:.9}): choose an active space \
+                         that keeps the group whole",
+                        occupations[group[0]],
+                    )));
+                }
+            }
+        } else {
+            let role = |spinor: usize| {
+                let k = spinor / 2;
+                if frozen.contains(&k) {
+                    0
+                } else if active.contains(&k) {
+                    1
+                } else {
+                    2
+                }
+            };
+            for group in clusters(&self.energies[0], &[(0..n).collect()])? {
+                if group.iter().any(|&s| role(s) != role(group[0])) {
+                    return Err(mandacaru_math::Error::Unsupported(format!(
+                        "the active space splits an exactly degenerate group of spinors (reference \
+                         spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): no deterministic \
+                         frame fixes the spinors inside a group of more than one pair, so the model \
+                         would depend on the eigensolver's choice; choose an active space that keeps \
+                         the group whole",
+                        self.energies[0][group[0]],
+                        group
+                            .iter()
+                            .map(|s| s / 2)
+                            .collect::<std::collections::BTreeSet<_>>()
+                    )));
+                }
             }
         }
         // With `symmetry` the frame is the reference's turned into eigenvectors of the generators of
         // the Abelian double subgroup inside each degenerate cluster (`spinor_irreps`), and the
-        // spinors carry its labels; otherwise it is the reference's own, untouched.
+        // spinors carry its labels; otherwise it is the reference's own (rotated by MP2 if used).
         let irreps = symmetry
             .then(|| self.spinor_irreps(integrals).map(Arc::new))
             .transpose()?;
         let frame = irreps
             .as_ref()
             .and_then(|irreps| irreps.frame.clone())
-            .unwrap_or_else(|| self.model_orbitals.clone());
+            .unwrap_or_else(|| &self.model_orbitals * &rotation);
         let label = |mut model: Model| -> Result<Model> {
             if let Some(irreps) = &irreps {
                 model.crystal_point_symmetry =
                     irreps.point_symmetry(&model.orbital_indices, &model)?;
                 model.orbital_irreps = Some(irreps.clone());
             }
+            if let Some(energy) = correlation_energy {
+                model.orbital_rotation = Some(Arc::new(OrbitalRotation {
+                    matrix: rotation.clone(),
+                    occupations: occupations.clone(),
+                    correlation_energy: energy,
+                    local: None,
+                    _memory: ctx.reserve(
+                        product(&[n, n, 16])?
+                            .checked_add(product(&[m, 8])?)
+                            .ok_or(mandacaru_math::Error::Overflow)?,
+                    )?,
+                }));
+            }
             Ok(model)
         };
         if let Representation::DoubleFactorized { truncation } = representation {
-            let model =
-                self.factorized_spinor_model(integrals, &frame, &frozen, &active, truncation)?;
+            let model = self
+                .factorized_spinor_model(integrals, &frame, &frozen, &active, truncation, replay)?;
             return label(model);
         }
         // The selected pairs in ascending order (every occupied one comes first), as the model
@@ -253,6 +389,7 @@ impl MeanField {
         frozen: &[usize],
         active: &[usize],
         truncation: f64,
+        replay: Option<&[usize]>,
     ) -> Result<Model> {
         let ctx = &integrals.context;
         let m = integrals.m();
@@ -268,8 +405,17 @@ impl MeanField {
         let columns: Vec<usize> = core.iter().chain(&kept).copied().collect();
         let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| frame[(r, columns[c])]);
         let eri = integrals.eri()?;
-        let (factorized, terms) =
-            SpinorFactorized::from_eri(ctx, &eri, &orbitals, core.len(), truncation)?;
+        let (factorized, terms) = match replay {
+            Some(kept_counts) => SpinorFactorized::from_eri_replaying(
+                ctx,
+                &eri,
+                &orbitals,
+                core.len(),
+                truncation,
+                kept_counts,
+            )?,
+            None => SpinorFactorized::from_eri(ctx, &eri, &orbitals, core.len(), truncation)?,
+        };
         let size = kept.len();
         let h = orbitals.adjoint() * integrals.core_operator(self.method)? * &orbitals;
         let mut constant = integrals.nuclear + terms.constant;

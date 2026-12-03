@@ -175,88 +175,285 @@ fn water_at(ctx: &Context, positions: &[[f64; 3]; 3]) -> (MolecularIntegrals, Me
 
 const WATER_SPEC: &str = r#"{"orbitals": 6, "method": "mp2", "frozen": "auto"}"#;
 
-/// A PAW-LCAO supercell model that drops pairs stores its Cholesky factors per translation orbit
-/// (`Eri::Translated`), whose derivative is not implemented: both force routes refuse it by name.
-/// A truncation of exactly 0 equals the dense model and has the dense force (FF-5, G-F5:
-/// `a_supercell_force_at_truncation_zero_equals_the_dense_force` in `double_factorized_routes.rs`).
+/// A PAW-LCAO supercell double-factorized model (`Eri::Translated`):
+/// - at `truncation = 0.` its analytic force matches the dense force to `< 1e-12` Ha/Bohr;
+/// - at `truncation = 1e-3` (dropping pairs) its analytic force and device force agree to
+///   `< 1e-12` Ha/Bohr and match central finite differences (fixed pivots & replayed kept set) to
+///   `< 1e-6` Ha/Bohr;
+/// - on a `[3, 1, 1]` spinor supercell with complex Bloch orbitals (`crystal_orbitals="k-space"`),
+///   its double-factorized force matches central finite differences to `< 1e-6` Ha/Bohr.
 #[test]
-fn a_double_factorized_supercell_force_is_refused_by_name() {
-    use mandacaru_math::Error;
+fn a_double_factorized_supercell_force_matches_finite_differences() {
     use mandacaru_molecular::ScfOptions;
-    use paw_supercell_support::{cells_of, hydrogen_chain_cell};
+    use paw_supercell_support::{cells_of, displaced, lithium_hydride_cell};
     use std::sync::Arc;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+        let setup = Arc::new(cells_of(
+            &ctx,
+            "lda-sr",
+            false,
+            &lithium_hydride_cell(),
+            1,
+            [0.; 3],
+        ));
+        let mesh = [2, 1, 1];
         let base =
-            MolecularIntegrals::paw_supercell(&ctx, Arc::new(setup), [2, 1, 1], None).unwrap();
-        let reference = base
-            .mean_field(
-                "rhf",
-                [2, 2],
-                &ScfOptions {
-                    tolerance: 1e-11,
-                    ..ScfOptions::default()
-                },
+            MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
+        let scf = ScfOptions {
+            tolerance: 1e-12,
+            ..ScfOptions::default()
+        };
+        let n = base.neutral_electrons();
+        let reference = base.mean_field("rhf", [n / 2, n / 2], &scf).unwrap();
+
+        // 1. Truncation = 0 matches dense to < 1e-12 Ha/Bohr.
+        let dense = reference.active_model(&base, r#"{"orbitals": 4}"#).unwrap();
+        let df_zero = reference
+            .active_model_with(
+                &base,
+                r#"{"orbitals": 4}"#,
+                Representation::DoubleFactorized { truncation: 0. },
             )
             .unwrap();
-        {
-            let (truncation, wording) = (1e-3, "Eri::Translated");
-            let model = reference
-                .active_model_with(
-                    &base,
-                    r#"{"orbitals": 4}"#,
+        let problem_dense = dense
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let solved_dense = problem_dense
+            .solve(
+                &SolveOptions {
+                    adapt: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let psi_dense = solved_dense.state.complex128().unwrap();
+        let f_dense = response::gradient(
+            &base,
+            &reference,
+            &dense,
+            &problem_dense,
+            psi_dense,
+            &Default::default(),
+        )
+        .unwrap();
+        let f_zero = response::gradient(
+            &base,
+            &reference,
+            &df_zero,
+            &problem_dense,
+            psi_dense,
+            &Default::default(),
+        )
+        .unwrap();
+        let miss_zero = f_dense
+            .gradient
+            .as_slice()
+            .iter()
+            .zip(f_zero.gradient.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        println!("[supercell DF] truncation=0 vs dense worst miss: {miss_zero:.3e} Ha/Bohr");
+        assert!(miss_zero < 1e-12, "miss_zero = {miss_zero:e}");
+
+        // 2. Truncation = 5e-3 (dropped pairs) matches device force (< 1e-12) and central FD (< 1e-6).
+        let truncation = 5e-3;
+        let model = reference
+            .active_model_with(
+                &base,
+                r#"{"orbitals": 4}"#,
+                Representation::DoubleFactorized { truncation },
+            )
+            .unwrap();
+        let df = model.factorized.as_ref().unwrap();
+        assert!(
+            df.eigenpairs > df.kept,
+            "expected dropped eigenpairs at {truncation}"
+        );
+        let problem = model
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let (ops, params) = sequence(&base, &model);
+        let prepared = problem.prepare_state(&ops, &params, true).unwrap();
+        let psi = prepared.complex128().unwrap();
+        let grad = response::gradient(
+            &base,
+            &reference,
+            &model,
+            &problem,
+            psi,
+            &Default::default(),
+        )
+        .unwrap();
+        let basis = problem.register("supercell df").unwrap();
+        let rdms = properties::spatial_rdms(&ctx, &problem.encoding, basis, psi).unwrap();
+        let one: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
+        let two: Vec<f64> = rdms.two.as_slice().iter().map(|v| v.re).collect();
+        let measured = MeasuredDensities {
+            one: &one,
+            two: &two,
+            one_error: None,
+            two_error: None,
+        };
+        let dev =
+            response::device_gradient(&base, &reference, &model, &measured, None, false).unwrap();
+        let miss_dev = grad
+            .gradient
+            .as_slice()
+            .iter()
+            .zip(dev.gradient.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        assert!(miss_dev < 1e-12, "miss_dev = {miss_dev:e}");
+
+        let replay = df.replay();
+        let h = 1e-4;
+        let energy_at = |delta: f64| -> f64 {
+            let moved_base_raw = displaced(&ctx, &setup, mesh, 0, [delta, 0., 0.]);
+            let moved_base = base
+                .at_geometry_with_fixed_pivots(moved_base_raw.geometry.clone())
+                .unwrap();
+            let mut moved_ref = moved_base.mean_field("rhf", [n / 2, n / 2], &scf).unwrap();
+            for k in 0..moved_ref.model_orbitals.ncols() {
+                let dot: f64 = reference
+                    .model_orbitals
+                    .column(k)
+                    .dot(&moved_ref.model_orbitals.column(k))
+                    .re;
+                if dot < 0. {
+                    let mut col = moved_ref.model_orbitals.column_mut(k);
+                    col *= C64::new(-1., 0.);
+                }
+            }
+            let moved_model = moved_ref
+                .active_model_replaying(&moved_base, r#"{"orbitals": 4}"#, &replay)
+                .unwrap();
+            let moved_prob = moved_model
+                .problem(&ctx, "jordan_wigner", true, false, true)
+                .unwrap();
+            let moved_basis = moved_prob.register("fd").unwrap();
+            let state = moved_prob.prepare_state(&ops, &params, true).unwrap();
+            let psi_m = state.complex128().unwrap();
+            let act = moved_prob.hamiltonian.apply(&ctx, moved_basis, psi_m).unwrap();
+            psi_m
+                .iter()
+                .zip(act.as_slice())
+                .map(|(a, b)| (a.conj() * b).re)
+                .sum()
+        };
+        let fd = (energy_at(h) - energy_at(-h)) / (2. * h) / 2.;
+        // `response::gradient` on a PAW supercell returns the per-cell primitive gradient.
+        let analytic_prim = grad.gradient.as_slice()[0];
+        let miss_fd = (analytic_prim - fd).abs();
+        println!(
+            "[supercell DF] truncation={truncation} analytic={analytic_prim:+.10} fd={fd:+.10} miss={miss_fd:.3e}"
+        );
+        assert!(miss_fd < 1e-6, "miss_fd = {miss_fd:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// Complex Bloch orbitals (`[3, 1, 1]` spinor supercell, non-Gamma k-points) with truncated
+/// double-factorized two-body integrals (`SpinorFactorized`): analytic force matches central FD.
+#[test]
+fn a_complex_bloch_double_factorized_force_matches_finite_differences() {
+    use mandacaru_molecular::ScfOptions;
+    use paw_supercell_support::{cells_of, displaced, lithium_hydride_cell};
+    use std::sync::Arc;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let setup = Arc::new(cells_of(
+            &ctx,
+            "lda-fr",
+            true,
+            &lithium_hydride_cell(),
+            1,
+            [0.; 3],
+        ));
+        let mesh = [3, 1, 1];
+        let base =
+            MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
+        let n = base.neutral_electrons();
+        let scf = ScfOptions {
+            tolerance: 1e-12,
+            ..ScfOptions::default()
+        };
+        let reference = base.mean_field("ghf", [n, 0], &scf).unwrap();
+        let truncation = 1e-4;
+        let (model, _momentum) = reference
+            .bloch_model(
+                &base,
+                None,
+                Representation::DoubleFactorized { truncation },
+            )
+            .unwrap();
+        let c_bloch = model.bloch_orbitals.as_ref().unwrap();
+        assert!(
+            c_bloch.iter().any(|v| v.im.abs() > 1e-6),
+            "expected complex Bloch orbitals on [3, 1, 1] mesh"
+        );
+        let sf = model.spinor_factorized.as_ref().unwrap();
+        assert!(
+            sf.eigenpairs > sf.kept,
+            "expected dropped pairs in spinor Bloch DF"
+        );
+        let exact_ground = |prob: &mandacaru_quantum::QuantumProblem| -> (Vec<C64>, f64) {
+            let basis = prob.register("exact").unwrap();
+            let dense = prob.hamiltonian.dense(&ctx, basis).unwrap();
+            let d = basis.len();
+            let eig = nalgebra::DMatrix::from_fn(d, d, |r, c| dense.as_slice()[r * d + c])
+                .symmetric_eigen();
+            let (idx, &e0) = eig
+                .eigenvalues
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            let psi: Vec<C64> = (0..d).map(|r| eig.eigenvectors[(r, idx)]).collect();
+            (psi, e0)
+        };
+        let problem = model
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let (psi, _e0) = exact_ground(&problem);
+        let grad = response::gradient(
+            &base,
+            &reference,
+            &model,
+            &problem,
+            &psi,
+            &Default::default(),
+        )
+        .unwrap();
+
+        let h = 1e-4;
+        let energy_at = |delta: f64| -> f64 {
+            let moved_base_raw = displaced(&ctx, &setup, mesh, 0, [delta, 0., 0.]);
+            let moved_base = base
+                .at_geometry_with_fixed_pivots(moved_base_raw.geometry.clone())
+                .unwrap();
+            let moved_ref = moved_base.mean_field("ghf", [n, 0], &scf).unwrap();
+            let (moved_model, _) = moved_ref
+                .bloch_model(
+                    &moved_base,
+                    None,
                     Representation::DoubleFactorized { truncation },
                 )
                 .unwrap();
-            let problem = model
+            assert_eq!(moved_model.spinor_factorized.as_ref().unwrap().kept, sf.kept);
+            let moved_prob = moved_model
                 .problem(&ctx, "jordan_wigner", true, false, true)
                 .unwrap();
-            let prepared = problem.prepare_state(&[], &[], true).unwrap();
-            let psi = prepared.complex128().unwrap();
-            let refused = |error: Error| {
-                assert!(matches!(error, Error::Unsupported(_)), "{error}");
-                let message = error.to_string();
-                assert!(
-                    message.contains(wording),
-                    "truncation {truncation}: {message}"
-                );
-                assert!(
-                    message.contains("double-factorized"),
-                    "truncation {truncation}: {message}"
-                );
-                message
-            };
-            let message = refused(
-                response::gradient(
-                    &base,
-                    &reference,
-                    &model,
-                    &problem,
-                    psi,
-                    &Default::default(),
-                )
-                .err()
-                .expect("the state-vector force is refused"),
-            );
-            println!("[supercell refusal] gradient, truncation {truncation} Ha: {message}");
-            let basis = problem.register("supercell refusal").unwrap();
-            let rdms = properties::spatial_rdms(&ctx, &problem.encoding, basis, psi).unwrap();
-            let one: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
-            let two: Vec<f64> = rdms.two.as_slice().iter().map(|v| v.re).collect();
-            let measured = MeasuredDensities {
-                one: &one,
-                two: &two,
-                one_error: None,
-                two_error: None,
-            };
-            let message = refused(
-                response::device_gradient(&base, &reference, &model, &measured, None, false)
-                    .err()
-                    .expect("the device force is refused"),
-            );
-            println!("[supercell refusal] device, truncation {truncation} Ha: {message}");
-        }
+            exact_ground(&moved_prob).1
+        };
+        let fd = (energy_at(h) - energy_at(-h)) / (2. * h) / 3.;
+        let analytic_prim = grad.gradient.as_slice()[0];
+        let miss_fd = (analytic_prim - fd).abs();
+        println!(
+            "[complex Bloch DF] truncation={truncation} analytic={analytic_prim:+.10} fd={fd:+.10} miss={miss_fd:.3e}"
+        );
+        assert!(miss_fd < 1e-6, "miss_fd = {miss_fd:e}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }

@@ -27,12 +27,14 @@ the velocity gauge, and `get_dielectric_function` gives its frequency-domain res
 guide has no section on them beyond [how the two compare](#real-time-crystal-lr), and the docstrings of `Mandacaru.get_real_time` and
 `Mandacaru.get_dielectric_function` ([the API reference](#options-reference)) list the
 crystal keywords (`kpts=`, `kernel=`) and what a crystal refuses. Both collinear and spinor crystals propagate with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"` or `"r2scan+rvv10"` (xenon with `kernel="hartree"` is held against the dielectric function without the PAW on-site remainder to within 2.1e-4 at the converged cutoff (gate 1e-3)). `get_dielectric_function` takes a collinear or spinor crystal (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`), carrying the exact `v_tau` velocity commutator for meta-GGAs. `get_dielectric_function` takes `kernel="hartree"` (the
-default: the random-phase approximation with local fields), `"independent"` (independent
-particles), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets: local fields
-and the statically screened electron-hole attraction) or `"long-range"` (local fields and the
-model kernel `-alpha / |q + G|^2`, with `alpha` given or fitted as `4.615 / eps_inf - 0.213`
-to the computed local-field `eps_inf`); the view's `kernel` attribute holds the name that
-ran, and `kernel="adiabatic"` raises `NotImplementedError`. With `bands=None`, `get_dielectric_function` keeps the smallest window of
+default: the random-phase approximation with local fields), `"adiabatic"` (local fields and the
+adiabatic ALDA/PBE exchange-correlation kernel for closed-shell LDA/GGA crystals), `"independent"`
+(independent particles), `"bse"` (the Tamm-Dancoff Bethe-Salpeter equation of the singlets:
+local fields and the statically screened electron-hole attraction) or `"long-range"` (local
+fields and the model kernel `-alpha / |q + G|^2`, with `alpha` given or fitted as
+`4.615 / eps_inf - 0.213` to the computed local-field `eps_inf`); the view's `kernel` attribute
+holds the name that ran, and `kernel="adiabatic"` raises `NotImplementedError` on meta-GGAs or
+spin-polarized (`spins=2`) crystals. With `bands=None`, `get_dielectric_function` keeps the smallest window of
 bands that holds every transition up to the highest requested energy, `scissor` included,
 and whose omitted transitions carry at most 1e-5 of the independent-particle `eps(0) - 1`
 (its trace), so the view's `static_tensor` keeps its static limit. That usually comes to
@@ -154,18 +156,15 @@ rebuilds every term from the propagated density, `"hartree"` freezes the exchang
 term at the ground state (its potential, and its energy to first order about it: TD-Hartree,
 the random-phase approximation) and `"independent"` the whole Fock matrix (independent
 particles). Each spectrum's bright line sits at the root of `get_excitations` with the same
-`kernel`. On a molecule `"hartree"` takes a density-only functional without `hubbard_u`: a
-meta-GGA, a hybrid, `hubbard_u` (whose kernel the linear response drops and a crystal keeps), a
-spinor and Hartree-Fock raise `NotImplementedError`. `kpts` is a crystal's option and raises
-`ValueError` on a molecule.
+`kernel`. On a molecule `"hartree"` freezes the ground-state exchange-correlation, kinetic (`v_tau`), and `+U` terms at `t = 0` while updating only the Hartree potential `Delta J[rho(t) - rho(0)]` (supported for semilocal, rVV10, meta-GGA, `hubbard_u`, and spinor Kohn-Sham references); hybrids and Hartree-Fock raise `NotImplementedError`. `kpts` is a crystal's option and raises `ValueError` on a molecule.
 
 `duration` and `time_step` are in femtoseconds (atomic time units with
 `atomic_units=True`); the number of steps is their ratio, rounded, and a duration that rounds to
 zero steps raises `ValueError`. `direction` is `"x"`, `"y"`, `"z"` or a three-vector,
 which is normalized before use (the run log records it as given). `strength` is in
-1/Angstrom (1/Bohr with `atomic_units=True`). `gauge=None` is the length gauge. A tensor
-needs one call per axis: `direction="all"` is a crystal's option and raises
-`NotImplementedError` on a molecule.
+1/Angstrom (1/Bohr with `atomic_units=True`). `gauge=None` is the length gauge. `direction="all"`
+runs the three orthogonal kicks (`"x"`, `"y"`, `"z"`) and assembles the full `(nt, 3, 3)`
+dipole tensor and `(n_energies, 3, 3)` polarizability tensor in one call.
 
 ## The view
 
@@ -359,7 +358,7 @@ the current and 1e-14 in the energy. The engine's `moved` formulation (the bands
 mirror plane, to the same agreement; the spinor hydrogen crystal gives the same count in this
 formulation, and ferromagnetic hydrogen goes from 3 to 2 on the three points along its moment.
 `hubbard_u` and a meta-GGA are reduced too, for collinear and spinor crystals and in either
-formulation (a meta-GGA is not offered with `moved`): the shell occupations of DFT+U (complex
+formulation: the shell occupations of DFT+U (complex
 Hermitian, because the kick drives a current through the shell; in spin as well for a spinor
 crystal, through the SU(2) lift of each operation) are completed by the same operations, with no
 time reversal. The sense of that lift against the shell's orbital table only matters where the
@@ -432,12 +431,11 @@ raises `ValueError` and names the accepted ones.
 | Request | What happens |
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the propagation needs a mean-field state |
-| `method="ghf"` | `ValueError` |
-| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"` (with or without `hubbard_u`), or `xc="hse06"` without `hubbard_u` on a molecule; `kick="spin"`, which splits collinear channels, raises `ValueError` (a scalar-relativistic dataset runs with every functional above). The checks of the rows below apply to a spinor reference like any other: `precision="float32"`, an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
-| `kpts=` or `direction="all"` on a molecule | `ValueError` for `kpts=`, `NotImplementedError` for `direction="all"`: they are options of a crystal |
-| `kernel="hartree"` on a molecule with a meta-GGA, a hybrid, `hubbard_u`, a spinor or Hartree-Fock reference | `NotImplementedError`: only a density-only exchange-correlation potential is frozen |
+| `method="ghf"` | Runs on PAW-LCAO molecules (TDHF) with `kick="density"` or `kick="spin"` (`kernel="adiabatic"` or `"independent"`) |
+| A spin-orbit (fully relativistic) dataset, whose Kohn-Sham state is a spinor | runs with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"` (with or without `hubbard_u`), or `xc="hse06"` without `hubbard_u` on a molecule, with `kick="density"` or `kick="spin"` (length gauge). The checks of the rows below apply to a spinor reference like any other: an unconverged SCF and a periodic grid or supercell raise `ValueError`, and fractional occupations and a state that is not aufbau raise `NotImplementedError` |
+| `kpts=` on a molecule | `ValueError`: `kpts=` is an option of a crystal |
+| `kernel="hartree"` on a molecule with a hybrid or Hartree-Fock reference | `NotImplementedError`: hybrids and Hartree-Fock are not frozen (semilocal, rVV10, meta-GGA, `hubbard_u`, and spinor Kohn-Sham references run) |
 | A crystal that is a hybrid, a metal, fractional occupations, a meta-GGA with `kernel="hartree"`, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
-| `precision="float32"` | `ValueError`: the propagation runs in `float64` only |
 | An unconverged SCF | `ValueError` |
 | A periodic grid or supercell on the molecular route | `ValueError`: the propagation needs an isolated molecule |
 | Fractional occupations ([Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError`; give the spin state explicitly instead |

@@ -30,7 +30,7 @@ use super::{
     Operator, Spin,
 };
 use crate::{dft, MeanField, MolecularIntegrals};
-use mandacaru_math::{linalg::real_eigen, product, Buffer, Result, C64};
+use mandacaru_math::{product, Buffer, Result, C64};
 use mandacaru_models::realtime;
 use mandacaru_models::{xc_kernel, xc_kernel::Kernel};
 use nalgebra::DMatrix;
@@ -143,20 +143,24 @@ impl<'a> Unrestricted<'a> {
                 return Err(invalid("a spin channel holds more electrons than orbitals"));
             }
             let fock = focks[spin].map(|z| z.re);
-            let (energies, orbitals) = real_eigen((&fock + fock.transpose()) * 0.5)?;
-            let projector = orbitals.columns(0, o) * orbitals.columns(0, o).transpose();
-            let stationarity = (projector - densities[spin].map(|z| z.re)).amax();
-            if stationarity > 1e-6 {
-                return Err(invalid(format!(
-                    "the reference is not stationary: the occupied orbitals of spin {spin} differ \
-                     from the lowest eigenvectors of its Fock matrix by {stationarity:.2e} (above 1e-6)"
-                )));
-            }
-            if o > 0 && o < m && energies[o] - energies[o - 1] <= 1e-6 {
-                return Err(invalid(format!(
-                    "linear response needs a gap between the highest occupied and lowest empty \
-                     orbital of spin {spin}"
-                )));
+            let label = format!("spin {spin}");
+            let (energies, orbitals) = super::response::partition_stationary_real(
+                &fock,
+                &densities[spin].map(|z| z.re),
+                o,
+                &label,
+            )?;
+            if o > 0 && o < m {
+                let energies_ref = &energies;
+                let min_gap = (0..o)
+                    .flat_map(|i| (o..m).map(move |a| (energies_ref[a] - energies_ref[i]).abs()))
+                    .fold(f64::INFINITY, f64::min);
+                if min_gap <= 1e-6 {
+                    return Err(invalid(format!(
+                        "linear response needs a gap between the occupied and empty orbitals of \
+                         spin {spin}"
+                    )));
+                }
             }
             channels.push(SpinChannel {
                 o,

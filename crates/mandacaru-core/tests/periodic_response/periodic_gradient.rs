@@ -429,10 +429,6 @@ fn unsupported_requests_raise() {
             "r2scan",
             Box::new(|d| d.layout.request.functional = "r2scan".into()),
         ),
-        (
-            "float32",
-            Box::new(|d| d.layout.request.single_precision = true),
-        ),
     ];
     for (name, change) in refusals {
         let mut d = ToyDerivatives::new(&s.model);

@@ -176,6 +176,12 @@ impl SpeciesTables {
             let electrons = dataset.atomic_number as f64 - dataset.valence_charge;
             let core = FrozenCore::from_states(&dataset.symbol, r, core_slice, electrons, &stored)
                 .map_err(invalid)?;
+            if !core.is_closed() {
+                return Err(invalid(format!(
+                    "{}: screened core-valence exchange requires closed core subshells",
+                    dataset.symbol
+                )));
+            }
             (Some(core_slice.to_vec()), Some(core))
         } else {
             (None, None)

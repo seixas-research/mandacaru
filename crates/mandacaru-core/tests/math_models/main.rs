@@ -27,6 +27,7 @@ mod hubbard_table;
 mod isosurface;
 mod lattice;
 mod linalg;
+mod mbd;
 mod noncollinear_gga_point;
 mod nonlocal_strain;
 mod numpy_rules;

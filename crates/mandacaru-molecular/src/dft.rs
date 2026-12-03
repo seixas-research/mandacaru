@@ -100,6 +100,7 @@ pub(crate) struct Filling<'a> {
     pub levels: &'a [Vec<f64>],
     pub width: f64,
     pub degeneracy: f64,
+    pub smearing: mandacaru_math::smearing::Smearing,
 }
 struct Evaluation {
     f: Vec<Matrix>,
@@ -633,25 +634,28 @@ impl MolecularIntegrals {
         projector: Option<&std::sync::Arc<scf::DensityProjector>>,
         mut step: impl FnMut(&[Matrix]) -> Result<(Vec<Matrix>, f64)>,
     ) -> Result<StartRun> {
-        let fill = |levels: Option<&[Vec<f64>]>, c: &[Matrix]| -> Result<Vec<Vec<f64>>> {
-            c.iter()
-                .zip(electrons)
-                .enumerate()
-                .map(|(k, (c, &n))| match (&filling, levels) {
+        let fill = |levels: Option<&[Vec<f64>]>, c: &[Matrix]| -> Result<(Vec<Vec<f64>>, f64)> {
+            let mut occs = Vec::with_capacity(c.len());
+            let mut entropy_sum = 0.;
+            for (k, (c, &n)) in c.iter().zip(electrons).enumerate() {
+                match (&filling, levels) {
                     (Some(filling), Some(levels)) => {
-                        occupation::fermi_dirac(&levels[k], n, filling.width)
+                        let (f, s) = occupation::occupations_and_entropy(
+                            &levels[k],
+                            n,
+                            filling.smearing,
+                            filling.width,
+                        )?;
+                        occs.push(f);
+                        entropy_sum += s;
                     }
-                    _ => Ok(occupation::aufbau(c.ncols(), n)),
-                })
-                .collect()
-        };
-        // `-width S`, both spins of a restricted channel included.
-        let entropy_term = |filled: &[Vec<f64>]| -> f64 {
-            filling.as_ref().map_or(0., |filling| {
-                -filling.width
-                    * filling.degeneracy
-                    * filled.iter().map(|f| occupation::entropy(f)).sum::<f64>()
-            })
+                    _ => occs.push(occupation::aufbau(c.ncols(), n)),
+                }
+            }
+            let entropy = filling.as_ref().map_or(0., |filling| {
+                -filling.width * filling.degeneracy * entropy_sum
+            });
+            Ok((occs, entropy))
         };
         let density = |c: &[Matrix], f: &[Vec<f64>]| -> Vec<Matrix> {
             c.iter()
@@ -662,14 +666,14 @@ impl MolecularIntegrals {
         let project = |d: Vec<Matrix>| scf::DensityProjector::project_all(projector, d);
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mut c = start.to_vec();
-        let mut filled = fill(start_levels, &c)?;
+        let (mut filled, mut entropy) = fill(start_levels, &c)?;
         let mut d = project(density(&c, &filled));
         let mut history = vec![];
         let mut converged = false;
         for retry in [false, true] {
             if retry {
                 c = start.to_vec();
-                filled = fill(start_levels, &c)?;
+                (filled, entropy) = fill(start_levels, &c)?;
                 d = project(density(&c, &filled));
                 history = vec![];
             }
@@ -679,7 +683,7 @@ impl MolecularIntegrals {
             let mut shift = 0.;
             for iteration in 1..=options.max_iterations {
                 let (f, energy) = step(&d)?;
-                let free = energy + entropy_term(&filled);
+                let free = energy + entropy;
                 let gradient = scf::stationarity_in(projector, &f, &d);
                 if retry && previous_free.is_some_and(|p| free > p + 1e-10) && shift == 0. {
                     shift = 0.5;
@@ -701,7 +705,7 @@ impl MolecularIntegrals {
                 let levels: Vec<Vec<f64>> = solved.iter().map(|(e, _)| e.clone()).collect();
                 c = solved.into_iter().map(|(_, c)| c).collect();
                 let levels = filling.as_ref().map(|_| levels);
-                filled = fill(levels.as_deref(), &c)?;
+                (filled, entropy) = fill(levels.as_deref(), &c)?;
                 let raw = density(&c, &filled);
                 let next = project(raw.clone());
                 // How far the orbitals' own density is from the group (zero without a projector).
@@ -736,7 +740,6 @@ impl MolecularIntegrals {
                 break;
             }
         }
-        let entropy = entropy_term(&filled);
         Ok(StartRun {
             coefficients: c,
             densities: d,
@@ -925,19 +928,25 @@ impl MolecularIntegrals {
             ));
         }
         let scheme = mandacaru_math::smearing::Smearing::parse(smearing)?;
-        if scheme != mandacaru_math::smearing::Smearing::FermiDirac {
-            return Err(mandacaru_math::Error::Unsupported(format!(
-                "a molecule takes Fermi-Dirac occupations only, not {} smearing",
-                scheme.name()
-            )));
-        }
         if !width.is_finite() || width <= 0. {
-            return Err(invalid("the Fermi-Dirac width must be positive and finite"));
+            return Err(invalid("the smearing width must be positive and finite"));
         }
-        if self.corrections.as_ref().is_some_and(|c| c.dft.is_none()) {
-            return Err(invalid(
-                "native molecular PAW Kohn-Sham augmentation is not yet implemented",
-            ));
+        if self.paw_supercell.is_some() {
+            if warm_start.is_some() || shifts.is_some() {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "warm-started or shifted Kohn-Sham SCF on a PAW-LCAO supercell is not implemented"
+                        .into(),
+                ));
+            }
+            return crate::periodic::paw::kohn_sham_supercell(
+                self,
+                functional,
+                particles,
+                unrestricted,
+                options,
+                smearing,
+                width,
+            );
         }
         self.require_hubbard_scope(functional, Use::MolecularScf)?;
         self.context.run(|| {
@@ -1000,7 +1009,7 @@ impl MolecularIntegrals {
                     .map(|((c, &n), levels)| {
                         Ok(occupation::density(
                             c,
-                            &occupation::fermi_dirac(levels, n, width)?,
+                            &occupation::occupations_and_entropy(levels, n, scheme, width)?.0,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1084,6 +1093,7 @@ impl MolecularIntegrals {
                             levels: &levels,
                             width,
                             degeneracy: if unrestricted { 1. } else { 2. },
+                            smearing: scheme,
                         }),
                         options,
                         projector,
@@ -1140,10 +1150,13 @@ impl MolecularIntegrals {
                         let levels: Vec<f64> = (0..c.ncols())
                             .map(|j| (c.column(j).adjoint() * f * c.column(j))[(0, 0)].re)
                             .collect();
-                        if let Some((i, a)) =
-                            occupation::non_aufbau(&levels, filled, scf::AUFBAU_TOLERANCE)
-                        {
-                            inversion = Some(inversion.unwrap_or(0f64).max(levels[i] - levels[a]));
+                        if scheme != mandacaru_math::smearing::Smearing::MethfesselPaxton {
+                            if let Some((i, a)) =
+                                occupation::non_aufbau(&levels, filled, scf::AUFBAU_TOLERANCE)
+                            {
+                                inversion =
+                                    Some(inversion.unwrap_or(0f64).max(levels[i] - levels[a]));
+                            }
                         }
                         let mut order: Vec<usize> = (0..levels.len()).collect();
                         order.sort_by(|&a, &b| levels[a].total_cmp(&levels[b]));

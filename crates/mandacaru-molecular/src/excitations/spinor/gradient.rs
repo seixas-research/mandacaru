@@ -142,7 +142,7 @@ pub(in crate::excitations) fn transition_overlap(
 /// Whether the determinant of the occupied spinors `occupied` (`2m x o`, orthonormal frame) has
 /// no minority spin anywhere: its total moment `|tr D_sigma|` equals its electron count `tr D_0`
 /// (every occupied spinor along one direction, so `zeta = 1` at every point).
-fn fully_polarized(occupied: &Matrix, m: usize) -> bool {
+pub(crate) fn fully_polarized(occupied: &Matrix, m: usize) -> bool {
     let d = occupied * occupied.adjoint();
     let electrons = noncollinear::component(&d, m, 0).trace().re;
     let moment = (1..4)
@@ -159,16 +159,71 @@ fn half_charge(x: &Matrix, m: usize) -> DMatrix<f64> {
     (&c + c.transpose()) * 0.25
 }
 
+/// The exact-exchange nuclear gradient of a GHF excited state:
+/// `-K(D_0, P) - (1/4) K(T_0, T_0) - (1/4) K(T_1, T_1)` (or `-1/2 K(D_0, D_0)` when `excited` is
+/// `None`, for the ground-state seam check).
+fn hf_exchange_gradient(
+    integrals: &MolecularIntegrals,
+    m: usize,
+    occupied: &nalgebra::DMatrixView<C64>,
+    excited: Option<(&Matrix, &[Matrix; 2])>,
+) -> Result<Vec<f64>> {
+    let setup = integrals
+        .paw_setup
+        .as_ref()
+        .ok_or_else(|| invalid("excited-state forces need a PAW setup"))?;
+    let li = integrals.lowdin.map(|y| C64::new(y, 0.));
+    let to_raw = |v: nalgebra::DVectorView<C64>| -> [Vec<C64>; 2] {
+        [
+            (&li * v.rows(0, m)).iter().copied().collect(),
+            (&li * v.rows(m, m)).iter().copied().collect(),
+        ]
+    };
+    let mut spinors: Vec<[Vec<C64>; 2]> = Vec::new();
+    let mut tags: Vec<(usize, f64)> = Vec::new();
+    for i in 0..occupied.ncols() {
+        spinors.push(to_raw(occupied.column(i)));
+        tags.push((0, 1.));
+    }
+    if let Some((relaxed, directions)) = excited {
+        for (kind, mat) in [(1, relaxed), (2, &directions[0]), (3, &directions[1])] {
+            let (values, vectors) =
+                mandacaru_math::linalg::eigen((mat + mat.adjoint()) * C64::new(0.5, 0.))?;
+            let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for (j, &value) in values.iter().enumerate() {
+                if value.abs() > 1e-14 * largest {
+                    spinors.push(to_raw(vectors.column(j)));
+                    tags.push((kind, value));
+                }
+            }
+        }
+    }
+    let couplings = DMatrix::from_fn(spinors.len(), spinors.len(), |k, l| {
+        let ((dk, wk), (dl, wl)) = (tags[k], tags[l]);
+        if excited.is_none() {
+            1.
+        } else {
+            match (dk, dl) {
+                (0, 1) => wl,
+                (1, 0) => wk,
+                (2, 2) | (3, 3) => 0.5 * wk * wl,
+                _ => 0.,
+            }
+        }
+    });
+    integrals.spinor_coupled_exchange_gradient(setup, &spinors, &couplings, 0., 1.)
+}
+
 /// The spinor force contraction at the fixed Hermitian density `x` (`2m x 2m`, orthonormal
 /// frame, unfloored), with the energy-weighted density `w` in the overlap term and the
-/// Pauli-channel XC potentials `potentials` (`v` of `4 x points`, plus `(v_tau, flux)` for a
-/// meta-GGA): the charge through the shared contraction (half to each spin, channel 0 in both),
-/// the magnetization channels and the spin-orbit term.
+/// Pauli-channel XC potentials `potentials` (`None` for Hartree-Fock): the charge through the
+/// shared contraction (half to each spin, channel 0 in both), the magnetization channels (when
+/// `potentials` is `Some`) and the spin-orbit term.
 fn fixed(
     op: &Spinor,
     x: &Matrix,
     w: Option<&Matrix>,
-    potentials: &spinor_dft::ChannelPotentials,
+    potentials: Option<&spinor_dft::ChannelPotentials>,
 ) -> Result<Vec<f64>> {
     let integrals = op.integrals;
     let ctx = &integrals.context;
@@ -195,22 +250,33 @@ fn fixed(
         matrices.push((w, l, 0, true));
         matrices.push((w, l, 1, true));
     }
-    let v0 = &potentials.v.as_slice()[..n];
-    let packed = match &potentials.meta {
-        Some((kinetic, flux)) => {
-            let k0 = &kinetic.as_slice()[..n];
-            let f0 = &flux.as_slice()[..3 * n];
-            [v0, v0, k0, k0, f0, f0].concat()
+    let packed = potentials.map(|potentials| {
+        let v0 = &potentials.v.as_slice()[..n];
+        match &potentials.meta {
+            Some((kinetic, flux)) => {
+                let k0 = &kinetic.as_slice()[..n];
+                let f0 = &flux.as_slice()[..3 * n];
+                [v0, v0, k0, k0, f0, f0].concat()
+            }
+            None => [v0, v0].concat(),
         }
-        None => [v0, v0].concat(),
-    };
-    let mut out = frozen_contraction(integrals, setup, valence, &matrices, &packed, false)?
-        .total
-        .as_slice()
-        .to_vec();
-    let magnetization = spinor_dft::magnetization_gradient(integrals, x, potentials)?;
-    for (t, g) in out.iter_mut().zip(&magnetization) {
-        *t += g;
+    });
+    let mut out = frozen_contraction(
+        integrals,
+        setup,
+        valence,
+        &matrices,
+        packed.as_deref(),
+        false,
+    )?
+    .total
+    .as_slice()
+    .to_vec();
+    if let Some(potentials) = potentials {
+        let magnetization = spinor_dft::magnetization_gradient(integrals, x, potentials)?;
+        for (t, g) in out.iter_mut().zip(&magnetization) {
+            *t += g;
+        }
     }
     let hubbard = integrals
         .corrections
@@ -242,6 +308,53 @@ fn fixed(
     Ok(out)
 }
 
+/// The explicit nuclear gradient `tr(relaxed F_KS^{(x)}[D_0])` of the Hermitian orbital-response
+/// matrix `relaxed` (`2m x 2m`, orthonormal frame) on a spinor Kohn-Sham reference.
+pub(crate) fn ks_orbital_gradient(
+    op: &Spinor,
+    name: &str,
+    d0: &Matrix,
+    relaxed: &Matrix,
+) -> Result<Vec<f64>> {
+    let integrals = op.integrals;
+    let ctx = &integrals.context;
+    let (_, dv) = op.first_order_fock(relaxed)?;
+    let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
+    let shared = spinor_dft::Shared::new(integrals, name)?;
+    let (_, _, potentials) =
+        spinor_dft::spinor_parts(integrals, d0, name, spin_orbit.as_ref(), &shared)?;
+    let combine = |sign: f64| -> Result<spinor_dft::ChannelPotentials> {
+        let mut v = ctx.copy_slice(potentials.v.as_slice())?;
+        for (dst, &src) in v.as_mut_slice().iter_mut().zip(dv.v.as_slice()) {
+            *dst += sign * src;
+        }
+        let meta = match &potentials.meta {
+            Some((k0, f0)) => {
+                let mut k = ctx.copy_slice(k0.as_slice())?;
+                let mut f = ctx.copy_slice(f0.as_slice())?;
+                if let Some((tk, tf)) = &dv.meta {
+                    for (dst, &src) in k.as_mut_slice().iter_mut().zip(tk.as_slice()) {
+                        *dst += sign * src;
+                    }
+                    for (dst, &src) in f.as_mut_slice().iter_mut().zip(tf.as_slice()) {
+                        *dst += sign * src;
+                    }
+                }
+                Some((k, f))
+            }
+            None => None,
+        };
+        Ok(spinor_dft::ChannelPotentials { v, meta })
+    };
+    let plus = fixed(op, &(d0 + relaxed), None, Some(&combine(1.)?))?;
+    let minus = fixed(op, &(d0 - relaxed), None, Some(&combine(-1.)?))?;
+    Ok(plus
+        .iter()
+        .zip(&minus)
+        .map(|(p, m)| 0.5 * (p - m))
+        .collect())
+}
+
 /// The gradient of state `state` of `found` (the spinor excitations of `reference`), with the
 /// identities a gate reads. Degeneracy is not checked here (the caller's [`super::super::pick`]
 /// averages a degenerate group over its members); a degenerate state's gradient is that of the
@@ -256,17 +369,19 @@ pub(in crate::excitations) fn state_gradient(
         .spinor
         .as_ref()
         .ok_or_else(|| invalid("a spinor excited-state gradient needs the spinor excitations"))?;
-    let name = reference
-        .functional
-        .as_deref()
-        .ok_or_else(|| invalid("a spinor excited state needs a Kohn-Sham reference"))?;
+    let functional = reference.functional.as_deref();
     if state >= spinors.plus.len() {
         return Err(invalid(format!(
             "state {state} is beyond the {} spinor states solved",
             spinors.plus.len()
         )));
     }
-    integrals.require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
+    if let Some(name) = functional {
+        integrals
+            .require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
+    } else {
+        integrals.require_hartree_fock_core()?;
+    }
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
         let unpolarized = op.unpolarized()?;
@@ -279,10 +394,13 @@ pub(in crate::excitations) fn state_gradient(
                     .into(),
             ));
         }
-        if mandacaru_models::functional(name)?.semilocal.gradient()
-            && !unpolarized
-            && fully_polarized(&op.orbitals.columns(0, op.o).into_owned(), op.m)
-        {
+        if let Some(name) = functional {
+            let semilocal = mandacaru_models::functional(name)?.semilocal;
+            if semilocal.gradient()
+                && !semilocal.smooth_polarization()
+                && !unpolarized
+                && fully_polarized(&op.orbitals.columns(0, op.o).into_owned(), op.m)
+            {
             // The third derivative of the reduction layer is exact (its second change is the
             // derivative of its kernel). The bent H3 (two up, one down) follows reconverged
             // energies to 4e-10 Ha/Bohr and its first-order Fock the builder to 5e-7 of its scale;
@@ -299,6 +417,7 @@ pub(in crate::excitations) fn state_gradient(
                  1.2e-1 Ha/Bohr); use xc='lda'"
                     .into(),
             ));
+            }
         }
         let ctx = &integrals.context;
         let (m, o, v) = (op.m, op.o, op.v);
@@ -335,13 +454,15 @@ pub(in crate::excitations) fn state_gradient(
         let mut omega = (&fock * &delta).trace().re;
         for t in &directions {
             let (f, dv) = op.first_order_fock(t)?;
-            let (f2_half, sec) = op.second_order_fock(t)?;
-            // `F2 = d^2 F / dt^2`, twice the second change's matrices.
-            g_d += f2_half * C64::new(0.5, 0.);
             omega += 0.25 * (&f * t).trace().re;
             a0 += t * &f * half;
-            first.push(dv);
-            second.push(sec);
+            if functional.is_some() {
+                let (f2_half, sec) = op.second_order_fock(t)?;
+                // `F2 = d^2 F / dt^2`, twice the second change's matrices.
+                g_d += f2_half * C64::new(0.5, 0.);
+                first.push(dv);
+                second.push(sec);
+            }
         }
         a0 += &d * &g_d;
         let r = (cv.adjoint() * (&a0 - a0.adjoint()) * co).transpose();
@@ -366,89 +487,128 @@ pub(in crate::excitations) fn state_gradient(
         // imaginary parts are time-even spin currents, which spin-orbit coupling makes).
         let real = |c: usize| noncollinear::component(&relaxed, m, c).map(|z| z.re).norm();
         let odd = (1..4).map(real).fold(0f64, f64::max) / real(0);
-        // The reference's Pauli-channel XC potentials.
-        let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
-        let shared = spinor_dft::Shared::new(integrals, name)?;
-        let (evaluation, _, potentials) =
-            spinor_dft::spinor_parts(integrals, &d, name, spin_orbit.as_ref(), &shared)?;
-        let combine = |terms: &[(f64, &spinor_dft::ChannelPotentials)]|
-         -> Result<spinor_dft::ChannelPotentials> {
-            let mut v = ctx.copy_slice(potentials.v.as_slice())?;
-            for &(c, term) in terms {
-                for (dst, &src) in v.as_mut_slice().iter_mut().zip(term.v.as_slice()) {
-                    *dst += c * src;
-                }
-            }
-            let meta = match &potentials.meta {
-                Some((k0, f0)) => {
-                    let mut k = ctx.copy_slice(k0.as_slice())?;
-                    let mut f = ctx.copy_slice(f0.as_slice())?;
+        // The reference's Pauli-channel XC potentials (None for Hartree-Fock).
+        let shifted = |x: &Matrix, sign: f64| &d + x * C64::new(sign, 0.);
+        let (plus, minus, middle, transition, weighted, seam_total, extra_part) =
+            if let Some(name) = functional {
+                let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
+                let shared = spinor_dft::Shared::new(integrals, name)?;
+                let (evaluation, _, potentials) =
+                    spinor_dft::spinor_parts(integrals, &d, name, spin_orbit.as_ref(), &shared)?;
+                let combine = |terms: &[(f64, &spinor_dft::ChannelPotentials)]|
+                 -> Result<spinor_dft::ChannelPotentials> {
+                    let mut v = ctx.copy_slice(potentials.v.as_slice())?;
                     for &(c, term) in terms {
-                        if let Some((tk, tf)) = &term.meta {
-                            for (dst, &src) in k.as_mut_slice().iter_mut().zip(tk.as_slice()) {
-                                *dst += c * src;
-                            }
-                            for (dst, &src) in f.as_mut_slice().iter_mut().zip(tf.as_slice()) {
-                                *dst += c * src;
-                            }
+                        for (dst, &src) in v.as_mut_slice().iter_mut().zip(term.v.as_slice()) {
+                            *dst += c * src;
                         }
                     }
-                    Some((k, f))
+                    let meta = match &potentials.meta {
+                        Some((k0, f0)) => {
+                            let mut k = ctx.copy_slice(k0.as_slice())?;
+                            let mut f = ctx.copy_slice(f0.as_slice())?;
+                            for &(c, term) in terms {
+                                if let Some((tk, tf)) = &term.meta {
+                                    for (dst, &src) in k.as_mut_slice().iter_mut().zip(tk.as_slice()) {
+                                        *dst += c * src;
+                                    }
+                                    for (dst, &src) in f.as_mut_slice().iter_mut().zip(tf.as_slice()) {
+                                        *dst += c * src;
+                                    }
+                                }
+                            }
+                            Some((k, f))
+                        }
+                        None => None,
+                    };
+                    Ok(spinor_dft::ChannelPotentials { v, meta })
+                };
+                let plus = fixed(
+                    &op,
+                    &shifted(&relaxed, 1.),
+                    None,
+                    Some(&combine(&[(1., &dv_delta), (1., &dv_z)])?),
+                )?;
+                let minus = fixed(
+                    &op,
+                    &shifted(&relaxed, -1.),
+                    None,
+                    Some(&combine(&[(-1., &dv_delta), (-1., &dv_z)])?),
+                )?;
+                let middle = fixed(&op, &d, None, Some(&potentials))?;
+                let size = middle.len();
+                let mut transition = vec![0.; size];
+                for (j, t) in directions.iter().enumerate() {
+                    let up = fixed(
+                        &op,
+                        &shifted(t, 1.),
+                        None,
+                        Some(&combine(&[(1., &first[j]), (1., &second[j])])?),
+                    )?;
+                    let down = fixed(
+                        &op,
+                        &shifted(t, -1.),
+                        None,
+                        Some(&combine(&[(-1., &first[j]), (1., &second[j])])?),
+                    )?;
+                    for k in 0..size {
+                        transition[k] += 0.25 * (up[k] + down[k] - 2. * middle[k]);
+                    }
+                    if let Some(current) = op.current_force(t)? {
+                        for k in 0..size {
+                            transition[k] += current[k];
+                        }
+                    }
                 }
-                None => None,
+                let weighted = fixed(&op, &d, Some(&w), Some(&potentials))?;
+                let ground_w = &d * (&evaluation.fock + evaluation.fock.adjoint()) * &d * half;
+                let seam_total = fixed(&op, &d, Some(&ground_w), Some(&potentials))?;
+                (plus, minus, middle, transition, weighted, seam_total, None)
+            } else {
+                let plus = fixed(&op, &shifted(&relaxed, 1.), None, None)?;
+                let minus = fixed(&op, &shifted(&relaxed, -1.), None, None)?;
+                let middle = fixed(&op, &d, None, None)?;
+                let size = middle.len();
+                let mut transition = vec![0.; size];
+                for t in &directions {
+                    let up = fixed(&op, &shifted(t, 1.), None, None)?;
+                    let down = fixed(&op, &shifted(t, -1.), None, None)?;
+                    for k in 0..size {
+                        transition[k] += 0.25 * (up[k] + down[k] - 2. * middle[k]);
+                    }
+                }
+                let weighted = fixed(&op, &d, Some(&w), None)?;
+                let ground_w = &d * &fock * &d;
+                let mut seam_total = fixed(&op, &d, Some(&ground_w), None)?;
+                let ground_x = hf_exchange_gradient(integrals, m, &co, None)?;
+                for (t, g) in seam_total.iter_mut().zip(&ground_x) {
+                    *t += g;
+                }
+                let exchange = hf_exchange_gradient(
+                    integrals,
+                    m,
+                    &co,
+                    Some((&relaxed, &[directions[0].clone(), directions[1].clone()])),
+                )?;
+                (
+                    plus,
+                    minus,
+                    middle,
+                    transition,
+                    weighted,
+                    seam_total,
+                    Some(("exchange", exchange)),
+                )
             };
-            Ok(spinor_dft::ChannelPotentials { v, meta })
-        };
-        let shifted = |x: &Matrix, sign: f64| &d + x * C64::new(sign, 0.);
-        let plus = fixed(
-            &op,
-            &shifted(&relaxed, 1.),
-            None,
-            &combine(&[(1., &dv_delta), (1., &dv_z)])?,
-        )?;
-        let minus = fixed(
-            &op,
-            &shifted(&relaxed, -1.),
-            None,
-            &combine(&[(-1., &dv_delta), (-1., &dv_z)])?,
-        )?;
-        let middle = fixed(&op, &d, None, &potentials)?;
         let size = middle.len();
-        let mut transition = vec![0.; size];
-        for (j, t) in directions.iter().enumerate() {
-            let up = fixed(
-                &op,
-                &shifted(t, 1.),
-                None,
-                &combine(&[(1., &first[j]), (1., &second[j])])?,
-            )?;
-            let down = fixed(
-                &op,
-                &shifted(t, -1.),
-                None,
-                &combine(&[(-1., &first[j]), (1., &second[j])])?,
-            )?;
-            for k in 0..size {
-                transition[k] += 0.25 * (up[k] + down[k] - 2. * middle[k]);
-            }
-            if let Some(current) = op.current_force(t)? {
-                for k in 0..size {
-                    transition[k] += current[k];
-                }
-            }
-        }
-        let weighted = fixed(&op, &d, Some(&w), &potentials)?;
         let mut gradient = integrals.gradient(reference)?;
-        // The contraction at the reference with its own W is the ground-state gradient.
-        let ground_w = &d * (&evaluation.fock + evaluation.fock.adjoint()) * &d * half;
-        let seam = fixed(&op, &d, Some(&ground_w), &potentials)?;
         let ground = gradient.total.as_slice().to_vec();
-        let seam = seam
+        let seam = seam_total
             .iter()
             .zip(&ground)
             .map(|(a, b)| (a - b).abs())
             .fold(0f64, f64::max);
-        let parts: Vec<(&'static str, Vec<f64>)> = vec![
+        let mut parts: Vec<(&'static str, Vec<f64>)> = vec![
             ("ground", ground),
             (
                 "relaxed",
@@ -460,6 +620,9 @@ pub(in crate::excitations) fn state_gradient(
                 (0..size).map(|k| weighted[k] - middle[k]).collect(),
             ),
         ];
+        if let Some(extra) = extra_part {
+            parts.push(extra);
+        }
         let total: Vec<f64> = (0..size)
             .map(|k| parts.iter().map(|(_, x)| x[k]).sum())
             .collect();

@@ -498,42 +498,29 @@ impl MolecularIntegrals {
     ) -> Result<super::scf::MeanField> {
         self.spinor_kohn_sham_from(functional, electrons, options, None)
     }
-    /// Spinor Kohn-Sham from a noncollinear start: one moment vector per atom (Bohr magneton).
-    /// Collinear unrestricted Kohn-Sham runs first with the moments' lengths (the scalar part of
-    /// a spin-orbit dataset), then each Loewdin function's share of its magnetization is turned
-    /// to its atom's direction and the spinor SCF starts from that density (its first
-    /// diagonalization makes it a projector). Without a spin-orbit term the collinear solution is
-    /// a stable fixed point of the spinor SCF, so a noncollinear state is reached only from such
-    /// a start.
-    pub fn spinor_kohn_sham_noncollinear(
-        &self,
-        functional: &str,
-        charge: i32,
-        moments: &[[f64; 3]],
-        electrons: Option<usize>,
-        options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
-        // Before the collinear stage, which would otherwise run projected and refuse afterwards.
-        options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
+    /// Validate per-atom initial moment vectors and return their Euclidean lengths.
+    pub(crate) fn validate_moment_vectors(&self, moments: &[[f64; 3]]) -> Result<Vec<f64>> {
         let atoms = self.geometry.numbers().len();
         if moments.len() != atoms || moments.iter().flatten().any(|v| !v.is_finite()) {
             return Err(invalid(
                 "noncollinear initial moments need one finite vector per atom",
             ));
         }
-        let lengths: Vec<f64> = moments
+        Ok(moments
             .iter()
             .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-            .collect();
-        let particles = self.particles_from_moments(charge, &lengths, electrons)?;
-        let collinear = self.collinear_kohn_sham(
-            functional,
-            particles,
-            true,
-            options,
-            "fermi-dirac",
-            super::occupation::DEFAULT_WIDTH,
-        )?;
+            .collect())
+    }
+    /// Rotate collinear spin densities `(p_up, p_dn)` into a `2m x 2m` spinor density matrix
+    /// aligned along per-atom `moments` (with precomputed `lengths`).
+    pub(crate) fn rotate_collinear_density_to_spinor(
+        &self,
+        p_up: &Matrix,
+        p_dn: &Matrix,
+        moments: &[[f64; 3]],
+        lengths: &[f64],
+    ) -> Matrix {
+        let atoms = self.geometry.numbers().len();
         let m = self.m();
         // The atom of each Loewdin function: the one holding most of its weight.
         let lowdin = &self.lowdin;
@@ -554,10 +541,7 @@ impl MolecularIntegrals {
                 }
             })
             .collect();
-        let (p, pm) = (
-            &collinear.densities[0] + &collinear.densities[1],
-            &collinear.densities[0] - &collinear.densities[1],
-        );
+        let (p, pm) = (p_up + p_dn, p_up - p_dn);
         // m_k = (W_k P_m + P_m W_k) / 2, W_k = diag of the k-th direction component.
         let channel = |k: usize| {
             Matrix::from_fn(m, m, |a, b| {
@@ -576,14 +560,85 @@ impl MolecularIntegrals {
         let off = (&mx - &my * C64::new(0., 1.)) * half;
         start.view_mut((0, m), (m, m)).copy_from(&off);
         start.view_mut((m, 0), (m, m)).copy_from(&off.adjoint());
-        self.spinor_kohn_sham_from(
+        start
+    }
+    /// Spinor Kohn-Sham from a noncollinear start: one moment vector per atom (Bohr magneton).
+    /// Collinear unrestricted Kohn-Sham runs first with the moments' lengths (the scalar part of
+    /// a spin-orbit dataset), then each Loewdin function's share of its magnetization is turned
+    /// to its atom's direction and the spinor SCF starts from that density (its first
+    /// diagonalization makes it a projector). Without a spin-orbit term the collinear solution is
+    /// a stable fixed point of the spinor SCF, so a noncollinear state is reached only from such
+    /// a start.
+    pub fn spinor_kohn_sham_noncollinear(
+        &self,
+        functional: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        options: &super::scf::ScfOptions,
+    ) -> Result<super::scf::MeanField> {
+        self.spinor_kohn_sham_noncollinear_inner(
+            functional, charge, moments, electrons, options, None,
+        )
+    }
+    /// Spinor Kohn-Sham from a noncollinear start with `smearing` ensemble occupations at
+    /// `width` Hartree.
+    pub fn spinor_kohn_sham_noncollinear_with_smearing(
+        &self,
+        functional: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        smearing: mandacaru_math::smearing::Smearing,
+        width: f64,
+        options: &super::scf::ScfOptions,
+    ) -> Result<super::scf::MeanField> {
+        self.spinor_kohn_sham_noncollinear_inner(
+            functional,
+            charge,
+            moments,
+            electrons,
+            options,
+            Some((smearing, width)),
+        )
+    }
+    fn spinor_kohn_sham_noncollinear_inner(
+        &self,
+        functional: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        options: &super::scf::ScfOptions,
+        smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
+    ) -> Result<super::scf::MeanField> {
+        // Before the collinear stage, which would otherwise run projected and refuse afterwards.
+        options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
+        let lengths = self.validate_moment_vectors(moments)?;
+        let particles = self.particles_from_moments(charge, &lengths, electrons)?;
+        let collinear = self.collinear_kohn_sham(
+            functional,
+            particles,
+            true,
+            options,
+            "fermi-dirac",
+            super::occupation::DEFAULT_WIDTH,
+        )?;
+        let start = self.rotate_collinear_density_to_spinor(
+            &collinear.densities[0],
+            &collinear.densities[1],
+            moments,
+            &lengths,
+        );
+        self.spinor_kohn_sham_solve(
             functional,
             particles[0] + particles[1],
             options,
             Some(start),
+            None,
+            smearing,
         )
     }
-    /// Spinor Kohn-Sham with Fermi-Dirac ensemble occupations at `width` Hartree (`U3`).
+    /// Spinor Kohn-Sham with ensemble occupations at `width` Hartree (`U3`).
     pub fn spinor_kohn_sham_smeared(
         &self,
         functional: &str,
@@ -591,10 +646,34 @@ impl MolecularIntegrals {
         width: f64,
         options: &super::scf::ScfOptions,
     ) -> Result<super::scf::MeanField> {
+        self.spinor_kohn_sham_with_smearing(
+            functional,
+            electrons,
+            mandacaru_math::smearing::Smearing::FermiDirac,
+            width,
+            options,
+        )
+    }
+    /// Spinor Kohn-Sham with `smearing` ensemble occupations at `width` Hartree.
+    pub fn spinor_kohn_sham_with_smearing(
+        &self,
+        functional: &str,
+        electrons: usize,
+        smearing: mandacaru_math::smearing::Smearing,
+        width: f64,
+        options: &super::scf::ScfOptions,
+    ) -> Result<super::scf::MeanField> {
         if !width.is_finite() || width <= 0. {
-            return Err(invalid("the Fermi-Dirac width must be positive and finite"));
+            return Err(invalid("the smearing width must be positive and finite"));
         }
-        self.spinor_kohn_sham_solve(functional, electrons, options, None, None, Some(width))
+        self.spinor_kohn_sham_solve(
+            functional,
+            electrons,
+            options,
+            None,
+            None,
+            Some((smearing, width)),
+        )
     }
     /// Restarts a converged spinor Kohn-Sham calculation from `ground_state` under an optional
     /// `2m x 2m` Hermitian one-body potential shift, holding `electrons` and optional `width` fixed.
@@ -618,7 +697,9 @@ impl MolecularIntegrals {
             }
         }
         let electrons = ground_state.particles[0] + ground_state.particles[1];
-        let eff_width = width.or(ground_state.smearing_width);
+        let eff_width = width
+            .or(ground_state.smearing_width)
+            .map(|w| (mandacaru_math::smearing::Smearing::FermiDirac, w));
         self.spinor_kohn_sham_solve(
             functional,
             electrons,
@@ -658,18 +739,28 @@ impl MolecularIntegrals {
         options: &super::scf::ScfOptions,
         density: Option<Matrix>,
         shift: Option<&Matrix>,
-        width: Option<f64>,
+        smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
     ) -> Result<super::scf::MeanField> {
         options.refuse_symmetrize("spinor Kohn-Sham")?;
-        if self.corrections.as_ref().is_some_and(|c| c.dft.is_none()) {
-            return Err(invalid(
-                "native molecular PAW Kohn-Sham augmentation is not yet implemented",
-            ));
+        if self.paw_supercell.is_some() {
+            if density.is_some() || shift.is_some() {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "shifted or restarted spinor Kohn-Sham SCF on a PAW-LCAO supercell is not implemented"
+                        .into(),
+                ));
+            }
+            let (scheme, width) = match smearing {
+                Some((s, w)) => (s.name(), w),
+                None => ("fermi-dirac", super::occupation::DEFAULT_WIDTH),
+            };
+            return crate::periodic::paw::spinor_kohn_sham_supercell(
+                self, functional, electrons, options, scheme, width,
+            );
         }
         check(self, functional)?;
-        if let Some(w) = width {
+        if let Some((_, w)) = smearing {
             if !w.is_finite() || w <= 0. {
-                return Err(invalid("the Fermi-Dirac width must be positive and finite"));
+                return Err(invalid("the smearing width must be positive and finite"));
             }
         }
         let m = self.m();
@@ -721,10 +812,11 @@ impl MolecularIntegrals {
                 None => (core, core_levels),
             };
             let level_buf = [start_levels];
-            let filling = width.map(|w| super::dft::Filling {
+            let filling = smearing.map(|(scheme, w)| super::dft::Filling {
                 levels: &level_buf,
                 width: w,
                 degeneracy: 1.,
+                smearing: scheme,
             });
             let run = self.iterate_start(&[start], &[electrons], filling, options, None, |d| {
                 let e = evaluate(&d[0])?;
@@ -737,12 +829,18 @@ impl MolecularIntegrals {
             let column_levels: Vec<f64> = (0..c[0].ncols())
                 .map(|j| (c[0].column(j).adjoint() * &value.fock * c[0].column(j))[(0, 0)].re)
                 .collect();
-            let inversion = super::occupation::non_aufbau(
-                &column_levels,
-                &run.occupations[0],
-                super::scf::AUFBAU_TOLERANCE,
-            )
-            .map(|(i, a)| column_levels[i] - column_levels[a]);
+            let inversion = if smearing
+                .is_some_and(|(s, _)| s == mandacaru_math::smearing::Smearing::MethfesselPaxton)
+            {
+                None
+            } else {
+                super::occupation::non_aufbau(
+                    &column_levels,
+                    &run.occupations[0],
+                    super::scf::AUFBAU_TOLERANCE,
+                )
+                .map(|(i, a)| column_levels[i] - column_levels[a])
+            };
             let mut order: Vec<usize> = (0..column_levels.len()).collect();
             order.sort_by(|&a, &b| column_levels[a].total_cmp(&column_levels[b]));
             let ordered: Vec<f64> = order.into_iter().map(|j| run.occupations[0][j]).collect();
@@ -771,7 +869,7 @@ impl MolecularIntegrals {
                 hubbard_data,
                 None,
             )?;
-            out.smearing_width = width;
+            out.smearing_width = smearing.map(|(_, w)| w);
             Ok(out)
         })
     }
@@ -928,35 +1026,56 @@ impl MolecularIntegrals {
         let electronic_energy = energy;
         self.context.run(|| {
             let spin_orbit = spin_orbit_term(self)?;
-            let (evaluation, fields, potentials) = spinor_parts(self, d, name, spin_orbit.as_ref(), &Shared::new(self, name)?)?;
+            let (evaluation, fields, potentials) = spinor_parts(
+                self,
+                d,
+                name,
+                spin_orbit.as_ref(),
+                &Shared::new(self, name)?,
+            )?;
             if (evaluation.energy - electronic_energy).abs() > 1e-7 {
-                return Err(invalid("the spinor state does not reproduce its energy on these integrals"));
+                return Err(invalid(
+                    "the spinor state does not reproduce its energy on these integrals",
+                ));
             }
             let f = &evaluation.fock;
-            let stationarity = ((Matrix::identity(2 * m, 2 * m) - d) * f * d)
-                .iter()
-                .fold(0f64, |a, v| a.max(v.norm()));
+            let stationarity = (f * d - d * f).iter().fold(0f64, |a, v| a.max(v.norm()));
             if stationarity > 1e-6 {
-                return Err(invalid(format!("the spinor state is not stationary: (1 - D) F D reaches {stationarity:.2e}")));
+                return Err(invalid(format!(
+                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}"
+                )));
             }
             let l = &self.lowdin;
             let mut orbitals = Vec::new();
             let charge = noncollinear::component(d, m, 0).map(|v| v.re);
-            let (values, vectors) = mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
+            let (values, vectors) =
+                mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
             for (i, &weight) in values.iter().enumerate() {
                 if weight.abs() > 1e-13 {
                     let ao = l * vectors.column(i);
-                    orbitals.push(Occupied { spin: 0, weight, energy: 0., w_weight: 0., ao: ao.iter().copied().collect() });
+                    orbitals.push(Occupied {
+                        spin: 0,
+                        weight,
+                        energy: 0.,
+                        w_weight: 0.,
+                        ao: ao.iter().copied().collect(),
+                    });
                 }
             }
-            // W = D F D (F with h^SO and the magnetization potentials), spin-traced.
-            let dfd = d * f * d;
-            let w = noncollinear::component(&dfd, m, 0).map(|v| v.re);
+            // W = 1/2 (D F + F D) (F with h^SO and the magnetization potentials), spin-traced.
+            let df = (d * f + f * d) * C64::new(0.5, 0.);
+            let w = noncollinear::component(&df, m, 0).map(|v| v.re);
             let (values, vectors) = mandacaru_math::linalg::real_eigen((&w + w.transpose()) * 0.5)?;
             for (i, &w_weight) in values.iter().enumerate() {
                 if w_weight.abs() > 1e-15 {
                     let ao = l * vectors.column(i);
-                    orbitals.push(Occupied { spin: 0, weight: 0., energy: 0., w_weight, ao: ao.iter().copied().collect() });
+                    orbitals.push(Occupied {
+                        spin: 0,
+                        weight: 0.,
+                        energy: 0.,
+                        w_weight,
+                        ao: ao.iter().copied().collect(),
+                    });
                 }
             }
             let frozen = Frozen {
@@ -972,26 +1091,28 @@ impl MolecularIntegrals {
                 hubbard: false,
             };
             // The spinor's own pieces join the term loop of the force (`paw_forces::terms`).
-            let mut extra = vec![("xc/magnetization_basis", magnetization_gradient(self, d, &potentials)?)];
+            let mut extra = vec![(
+                "xc/magnetization_basis",
+                magnetization_gradient(self, d, &potentials)?,
+            )];
             if let Some((omega, fraction)) = hybrid {
-                // The exchange pairs need the occupied spinors themselves: D must be a projector.
+                // Each natural spinor enters scaled by sqrt(f_k) so pair exchange carries f_i f_j.
                 let (occupations, vectors) = mandacaru_math::linalg::eigen(d.clone())?;
                 let mut spinors = Vec::new();
+                let li = l.map(|v| C64::new(v, 0.));
                 for (k, &occupation) in occupations.iter().enumerate() {
-                    if (occupation * (1. - occupation)).abs() > 1e-8 {
-                        return Err(invalid(format!(
-                            "a hybrid spinor force needs unit occupations; the density has one of {occupation:.3e}"
-                        )));
-                    }
-                    if occupation > 0.5 {
-                        let li = l.map(|v| C64::new(v, 0.));
+                    if occupation > 1e-12 {
+                        let scale = C64::new(occupation.sqrt(), 0.);
                         let column = vectors.column(k);
-                        let up = &li * column.rows(0, m);
-                        let down = &li * column.rows(m, m);
-                        spinors.push([up.iter().copied().collect(), down.iter().copied().collect()]);
+                        let up = (&li * column.rows(0, m)) * scale;
+                        let down = (&li * column.rows(m, m)) * scale;
+                        spinors
+                            .push([up.iter().copied().collect(), down.iter().copied().collect()]);
                     }
                 }
-                for (term, values) in self.spinor_exchange_terms(setup, &spinors, omega, fraction)? {
+                for (term, values) in
+                    self.spinor_exchange_terms(setup, &spinors, omega, fraction)?
+                {
                     extra.push((term, values));
                 }
             }
@@ -1006,8 +1127,11 @@ impl MolecularIntegrals {
                 lift.view_mut((ao, m), (ao, m)).copy_from(&li);
                 let d_ao = &lift * d * lift.transpose();
                 if spin_orbit.is_some() {
-                    let so =
-                        setup.spin_orbit_gradient(&self.context, self.geometry.positions(), &d_ao)?;
+                    let so = setup.spin_orbit_gradient(
+                        &self.context,
+                        self.geometry.positions(),
+                        &d_ao,
+                    )?;
                     extra.push(("spin_orbit/projections", so.into_iter().flatten().collect()));
                 }
                 if let Some(hubbard_grad) =

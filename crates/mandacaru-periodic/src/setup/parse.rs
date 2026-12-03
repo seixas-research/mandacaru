@@ -218,7 +218,20 @@ pub fn create_setup_directed(
     directions: Vec<[f64; 3]>,
     datasets: Vec<Arc<PawDataset>>,
 ) -> Result<PeriodicSetup> {
-    create_setup_with(ctx, input, directions, datasets, None)
+    let ghosts = vec![false; input.atoms.len()];
+    create_setup_with(ctx, input, directions, ghosts, datasets, None)
+}
+
+/// [`create_setup_directed`] with per-atom ghost flags (`true` = basis functions only, `Z = 0`,
+/// no PAW projectors, no compensation charges, no local potential).
+pub fn create_setup_with_ghosts(
+    ctx: &Context,
+    input: SetupInput,
+    directions: Vec<[f64; 3]>,
+    ghosts: Vec<bool>,
+    datasets: Vec<Arc<PawDataset>>,
+) -> Result<PeriodicSetup> {
+    create_setup_with(ctx, input, directions, ghosts, datasets, None)
 }
 
 /// [`create_setup`] for a crystal in a uniform vector potential along `axis` (the real-time
@@ -241,10 +254,12 @@ pub fn create_setup_in_field(
     axis: [f64; 3],
     shift: [f64; 3],
 ) -> Result<PeriodicSetup> {
+    let ghosts = vec![false; input.atoms.len()];
     create_setup_with(
         ctx,
         input,
         directions,
+        ghosts,
         datasets,
         Some(InField { axis, shift }),
     )
@@ -261,6 +276,7 @@ fn create_setup_with(
     ctx: &Context,
     mut input: SetupInput,
     directions: Vec<[f64; 3]>,
+    ghosts: Vec<bool>,
     datasets: Vec<Arc<PawDataset>>,
     field: Option<InField>,
 ) -> Result<PeriodicSetup> {
@@ -269,6 +285,19 @@ fn create_setup_with(
     let recipe = input.clone();
     if input.atoms.is_empty() {
         return Err(invalid("periodic setup needs at least one atom"));
+    }
+    if ghosts.len() != input.atoms.len() {
+        return Err(invalid("one ghost flag per atom is needed"));
+    }
+    if ghosts.iter().all(|&g| g) {
+        return Err(invalid("periodic setup needs at least one non-ghost atom"));
+    }
+    for (atom, &is_ghost) in input.atoms.iter().zip(&ghosts) {
+        if is_ghost && atom.moment != 0. {
+            return Err(invalid(
+                "a ghost atom cannot carry an initial magnetic moment",
+            ));
+        }
     }
     if directions.len() != input.atoms.len()
         || directions
@@ -362,17 +391,12 @@ fn create_setup_with(
                         .collect(),
                 })
                 .collect();
-            crate::hubbard_table::check_datasets(request, true, &ds)?;
+            crate::hubbard_table::check_datasets(request, input.spinor, &ds)?;
         }
     }
-    if has_spin_orbit && !input.spinor {
-        return Err(mandacaru_math::Error::Unsupported(
-            "native periodic setup cannot omit a dataset's spin-orbit operators".into(),
-        ));
-    }
     if input.spinor && !has_spin_orbit {
-        return Err(mandacaru_math::Error::Unsupported(
-            "spinor setup needs a dataset with spin-orbit projectors".into(),
+        return Err(invalid(
+            "spinor setup needs a dataset with spin-orbit projectors",
         ));
     }
     let relativistic = datasets[input.atoms[0].species].relativistic_exchange;
@@ -401,7 +425,9 @@ fn create_setup_with(
         let valence_sum: f64 = input
             .atoms
             .iter()
-            .map(|a| datasets[a.species].valence_charge)
+            .enumerate()
+            .filter(|&(i, _)| !ghosts[i])
+            .map(|(_, a)| datasets[a.species].valence_charge)
             .sum();
         if valence_sum - charge <= 0.0 {
             return Err(invalid("charged crystal must have positive electron count"));
@@ -447,13 +473,17 @@ fn create_setup_with(
     let mut atomic_numbers = Vec::with_capacity(n_atoms);
     let mut moments = Vec::with_capacity(n_atoms);
 
-    for a in &input.atoms {
+    for (i, a) in input.atoms.iter().enumerate() {
         let f = nalgebra::Vector3::new(a.fractional[0], a.fractional[1], a.fractional[2]);
         let c = input.lattice * f;
         centers.push([c[0], c[1], c[2]]);
         fractional_atoms.push(a.fractional);
         atoms_species.push(a.species);
-        let z = datasets[a.species].atomic_number;
+        let z = if ghosts[i] {
+            0
+        } else {
+            datasets[a.species].atomic_number
+        };
         atomic_numbers.push(z);
         moments.push(a.moment);
     }
@@ -533,6 +563,9 @@ fn create_setup_with(
     let mut spin_orbit_couplings = std::collections::BTreeMap::new();
     if input.spinor {
         for (atom, &species) in atoms_species.iter().enumerate() {
+            if ghosts[atom] {
+                continue;
+            }
             let ds = &datasets[species];
             for (&l, entry) in &ds.spin_orbit {
                 let channel = ds
@@ -585,6 +618,9 @@ fn create_setup_with(
     let mut species_projectors: Vec<Option<Vec<(usize, Vec<Arc<Radial>>)>>> =
         (0..datasets.len()).map(|_| None).collect();
     for (atom_idx, &species_idx) in atoms_species.iter().enumerate() {
+        if ghosts[atom_idx] {
+            continue;
+        }
         let ds = &datasets[species_idx];
         let center = centers[atom_idx];
         let cached = if let Some(ref cached) = species_projectors[species_idx] {
@@ -628,11 +664,25 @@ fn create_setup_with(
         }
     }
 
-    // Atoms of a species share the immutable local-potential spline.
+    // Atoms of a species share the immutable local-potential spline; ghost atoms have zero
+    // local potential.
     let mut potentials = Vec::with_capacity(n_atoms);
     let mut species_potentials: Vec<Option<LocalPotential>> =
         (0..datasets.len()).map(|_| None).collect();
-    for &species_idx in atoms_species.iter() {
+    let mut zero_potential: Option<LocalPotential> = None;
+    for (atom_idx, &species_idx) in atoms_species.iter().enumerate() {
+        if ghosts[atom_idx] {
+            let pot = match &zero_potential {
+                Some(p) => p.clone(),
+                None => {
+                    let p = LocalPotential::zero(ctx)?;
+                    zero_potential = Some(p.clone());
+                    p
+                }
+            };
+            potentials.push(pot);
+            continue;
+        }
         let ds = &datasets[species_idx];
         let pot = if let Some(ref pot) = species_potentials[species_idx] {
             pot
@@ -652,8 +702,8 @@ fn create_setup_with(
             .iter()
             .any(|d| d[0].abs() > 1e-9 || d[1].abs() > 1e-9)
     {
-        return Err(mandacaru_math::Error::Unsupported(
-            "an initial moment off the z axis needs a spinor crystal (a spin-orbit dataset)".into(),
+        return Err(invalid(
+            "an initial moment off the z axis needs a spinor crystal (a spin-orbit dataset)",
         ));
     }
     let spins = if input.spinor {
@@ -820,6 +870,9 @@ fn create_setup_with(
     // Compensation shapes channels: (atom, l, m)
     let mut channels = Vec::new();
     for (atom_idx, &species_idx) in atoms_species.iter().enumerate() {
+        if ghosts[atom_idx] {
+            continue;
+        }
         let ds = &datasets[species_idx];
         let max_l = ds.channels.keys().copied().max().unwrap_or(0) as usize;
         let l_max = 2 * max_l;
@@ -919,7 +972,7 @@ fn create_setup_with(
                 species: &datasets,
                 sources: &sources,
                 moments: &moments,
-                spin_orbit: has_spin_orbit,
+                spin_orbit: input.spinor,
             },
         )?)
     } else {
@@ -940,6 +993,15 @@ fn create_setup_with(
         input.projector_basis.clone(),
         channels.clone(),
         operations,
+        Some(crate::description::Recipe {
+            mesh: input.mesh,
+            basis_size: input.basis_size.clone(),
+            symmetry: input.symmetry,
+            time_reversal: input.collinear.time_reversal,
+            filter_cutoff: input.filter_cutoff,
+            moments: input.atoms.iter().map(|a| a.moment).collect(),
+            recipes: input.recipes.clone(),
+        }),
     )?);
 
     Ok(PeriodicSetup {
@@ -974,6 +1036,7 @@ fn create_setup_with(
         description,
         hubbard,
         charge: input.charge,
+        ghosts,
         recipe: Some(recipe),
     })
 }
@@ -1019,6 +1082,48 @@ pub fn parse_directions_json(v: &Value) -> Result<Vec<[f64; 3]>> {
         .unwrap_or_else(|| Ok(Vec::new()))
 }
 
+/// Per-atom ghost flags (`true` = basis functions only, `Z = 0`) from the request JSON.
+pub fn parse_ghosts_json(v: &Value) -> Result<Vec<bool>> {
+    let mut ghosts: Vec<bool> = v["atoms"]
+        .as_array()
+        .map(|atoms| {
+            atoms
+                .iter()
+                .map(|item| match item.get("ghost") {
+                    None | Some(Value::Null) => Ok(false),
+                    Some(val) => val
+                        .as_bool()
+                        .ok_or_else(|| invalid("atom ghost must be a boolean")),
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(arr) = v.get("ghosts").filter(|g| !g.is_null()) {
+        let items = arr.as_array().ok_or_else(|| {
+            invalid("ghosts must be an array of atom indices or ghost atom specifications")
+        })?;
+        for item in items {
+            if let Some(idx) = item.as_u64().and_then(|u| usize::try_from(u).ok()) {
+                if idx >= ghosts.len() {
+                    return Err(invalid(format!(
+                        "ghost atom index {idx} is out of range for {} atoms",
+                        ghosts.len()
+                    )));
+                }
+                ghosts[idx] = true;
+            } else if item.is_object() {
+                ghosts.push(true);
+            } else {
+                return Err(invalid(
+                    "each ghosts entry must be a nonnegative atom index or a ghost atom object",
+                ));
+            }
+        }
+    }
+    Ok(ghosts)
+}
+
 pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
     if v.get("diffuse").is_some_and(|d| !d.is_null() && d != false) {
         return Err(invalid(
@@ -1028,12 +1133,22 @@ pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
              a confined orbital. Drop 'diffuse' for a periodic geometry",
         ));
     }
-    for name in ["hubbard", "ghosts", "size", "basis"] {
-        if v.get(name).is_some() {
-            return Err(mandacaru_math::Error::Unsupported(format!(
-                "native periodic setup does not yet support option {name:?}"
-            )));
-        }
+    if v.get("hubbard").is_some() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "native periodic setup does not yet support option \"hubbard\"".into(),
+        ));
+    }
+    if v.get("size").is_some() {
+        return Err(invalid(
+            "misplaced periodic setup option \"size\": set it in each element's \"recipes\" \
+             entry rather than at the top level",
+        ));
+    }
+    if v.get("basis").is_some() {
+        return Err(invalid(
+            "misplaced periodic setup option \"basis\": periodic calculations use PAW-LCAO with \
+             \"recipes\" rather than a molecular \"basis\"",
+        ));
     }
     // A basis option belongs to an element's recipe (`recipes`), never to the request itself:
     // refused rather than ignored.
@@ -1122,6 +1237,49 @@ pub fn parse_input_json(v: &Value) -> Result<SetupInput> {
                 fractional,
                 moment,
             });
+        }
+    }
+    if let Some(arr) = v.get("ghosts").filter(|g| !g.is_null()) {
+        let items = arr.as_array().ok_or_else(|| {
+            invalid("ghosts must be an array of atom indices or ghost atom specifications")
+        })?;
+        for item in items {
+            if let Some(idx) = item.as_u64().and_then(|u| usize::try_from(u).ok()) {
+                if idx >= atoms.len() {
+                    return Err(invalid(format!(
+                        "ghost atom index {idx} is out of range for {} atoms",
+                        atoms.len()
+                    )));
+                }
+            } else if item.is_object() {
+                let species = match item.get("species") {
+                    None => 0,
+                    Some(value) => value
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| {
+                            invalid("ghost species must be a nonnegative dataset index")
+                        })?,
+                };
+                let symbol = match item.get("symbol") {
+                    None => String::new(),
+                    Some(value) => value
+                        .as_str()
+                        .ok_or_else(|| invalid("ghost symbol must be a string"))?
+                        .to_string(),
+                };
+                let fractional = triple(&item["fractional"], "ghost fractional")?;
+                atoms.push(AtomSpec {
+                    species,
+                    symbol,
+                    fractional,
+                    moment: 0.0,
+                });
+            } else {
+                return Err(invalid(
+                    "each ghosts entry must be a nonnegative atom index or a ghost atom object",
+                ));
+            }
         }
     }
 

@@ -335,7 +335,10 @@ fn payload<W: Write>(
     }
     field_f64(w, "q_cut", ds.q_cut)?;
     field_f64(w, "energy_offset", ds.energy_offset)?;
-    field_f64(w, "norm_deficit", ds.norm_deficit)?;
+    match ds.norm_deficit {
+        Some(v) => field_f64(w, "norm_deficit", v)?,
+        None => w.write_str("\"norm_deficit\":null,").map_err(bad)?,
+    }
     for (name, v) in [("xc", &ds.xc), ("relativity", &ds.relativity)] {
         key(w, name)?;
         json_str(w, v)?;

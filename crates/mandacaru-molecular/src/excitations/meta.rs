@@ -104,11 +104,17 @@ pub(super) fn ground_kernel(
     valence: &[f64],
 ) -> Result<MetaKernel> {
     let (rho, tau, gradient) = ground_fields(integrals, densities, valence)?;
-    MetaKernel::new(
+    let relativistic = integrals
+        .corrections
+        .as_ref()
+        .and_then(|c| c.dft.as_ref())
+        .is_some_and(|p| p.relativistic_exchange);
+    MetaKernel::new_relativistic(
         &integrals.context,
         rho.as_slice(),
         tau.as_slice(),
         gradient.as_slice(),
+        relativistic,
     )
 }
 

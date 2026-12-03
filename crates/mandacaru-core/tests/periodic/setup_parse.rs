@@ -984,3 +984,48 @@ fn charged_cell_refuses_nonfinite_or_nonpositive_electron_count() {
         .unwrap();
     assert!((crystal.electrons - 0.5).abs() < 1e-12);
 }
+
+#[test]
+fn scalar_crystal_accepts_fr_dataset_and_refuses_incompatible_starts() {
+    let ctx = Context::new(Some(1), 256 << 20).unwrap();
+    let root = std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH is unset");
+    let fr =
+        Arc::new(PawDataset::read(&ctx, &PathBuf::from(&root).join("lda-fr/Fe.parquet")).unwrap());
+    let sr =
+        Arc::new(PawDataset::read(&ctx, &PathBuf::from(&root).join("lda-sr/Fe.parquet")).unwrap());
+
+    // Scalar crystal (spinor=false) with an FR dataset omits SO projectors and uses scalar channels.
+    let mut raw = request();
+    raw["atoms"][0]["symbol"] = json!("Fe");
+    raw["atoms"][0]["moment"] = json!(2.);
+    raw["symmetry"] = json!(false);
+    let setup = create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![fr.clone()]).unwrap();
+    assert!(!setup.spinor);
+    assert!(setup.spin_orbit_projectors.is_empty());
+    let crystal = setup.build(&ctx).unwrap();
+    assert!(!crystal.spinor);
+
+    // Off-z moment on a scalar crystal is Invalid.
+    let err_offz = mandacaru_periodic::setup::create_setup_directed(
+        &ctx,
+        parse_input_json(&raw).unwrap(),
+        vec![[1., 0., 0.]],
+        vec![fr],
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err_offz, mandacaru_math::Error::Invalid(_)),
+        "{err_offz}"
+    );
+
+    // Spinor=true on a scalar-relativistic dataset without SO projectors is Invalid.
+    raw["spinor"] = json!(true);
+    let err_sr = create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![sr])
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err_sr, mandacaru_math::Error::Invalid(_)),
+        "{err_sr}"
+    );
+}

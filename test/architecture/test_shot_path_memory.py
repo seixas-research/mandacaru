@@ -296,3 +296,37 @@ def test_a_fifty_qubit_shot_run_executes_its_real_circuits_on_the_mps_simulator(
     assert usage["jobs"] == len(submitted)
     assert calc.context.memory_peak_bytes < NATIVE_PEAK
     assert rss_bytes() - resident_before < 2 * 10 ** 9, rss_bytes() - resident_before
+
+
+def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_numpy):
+    """K5: 50-qubit geometry-driven crystal shot-path memory test for both ``real-space`` and
+    ``k-space`` (25 active orbitals on a 13-cell H2 chain, ``register_free=True``): no ``2^25``
+    array, native peak under 400 MB, RSS growth under 1.5 GB, state-vector methods refused."""
+    import json
+    from ase import Atoms
+
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.75, 0, 0]],
+                  cell=np.diag([2.4, 4.0, 4.0]), pbc=[True, False, False])
+    active_json = json.dumps({"orbitals": ORBITALS, "method": "energy"})
+    geom = _native.Geometry(atoms.get_atomic_numbers().tolist(), atoms.positions,
+                            atoms.cell.array, [True, False, False], "angstrom")
+
+    for crystal_orbitals in ("real-space", "k-space"):
+        resident_before = rss_bytes()
+        ctx = _native.Context(threads=1)
+        ints = _native.supercell_integrals(
+            ctx, geom, [13, 1, 1],
+            basis_spec=json.dumps({"name": "HAO", "virtual_orbitals": 0}),
+            spacing_bohr=0.45 / 0.529177210903,
+        )
+        rhf = ints.mean_field("rhf", [13, 13])
+        if crystal_orbitals == "k-space":
+            model, mesh, orb_k = rhf.bloch_model(active_json)
+            prob = model.problem(pool="fermionic", register_free=True, bloch_momentum=(mesh, orb_k))
+        else:
+            model = rhf.active_model(active_json)
+            prob = model.problem(pool="fermionic", register_free=True)
+        assert prob.register_free and prob.num_qubits == 2 * ORBITALS
+        assert rss_bytes() - resident_before < PROCESS_GROWTH
+        with pytest.raises(Exception, match="register-free"):
+            prob.dimension

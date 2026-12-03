@@ -74,8 +74,7 @@ class Mandacaru(ASEProperties, Calculator):
         kinetic="spectral", two_body=None, paw_dataset=None, project_translation="auto",
         kpts=None, crystal_orbitals="k-space", smearing=None, periodic_scf_options=None,
         eigensolver="davidson", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None,
-        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None,
-    ):
+        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None):
         super().__init__()
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         defaults = {
@@ -153,7 +152,7 @@ class Mandacaru(ASEProperties, Calculator):
             self._basis = basis = selected
         if family is not None:
             family.validate_options({} if isinstance(basis, str) else {k: v for k, v in basis.items() if k != "name"})
-        self._vdw, self._requested_xc, self._xc = vdw_norm, xc, ("lda" if xc is None else xc)
+        self._vdw, self._requested_xc, self._xc, self._mbd_options = vdw_norm, xc, ("lda" if xc is None else xc), _native.Session.mbd_options(xc=xc, vdw=vdw_norm, **{k: opts[k] for k in opts if k.startswith("mbd_")})
         self._unrestricted, self._n_electrons = opts["spin"] or opts["unrestricted"], opts["n_electrons"]
         self._scf_options = dict(opts["scf_options"] or {}, **_native.Session.excited_state_options(opts["excited_state"]))
         self._mapping, self._requested_mapping = opts["mapping"] or "jordan_wigner", opts["mapping"]
@@ -363,23 +362,19 @@ class Mandacaru(ASEProperties, Calculator):
 
     def finite_size_correction(self, scheme="mpc", *, state=None, shells=None):
         """Diagnostic finite-size corrections (``"mpc"``, ``"ccmh"``, ``"kzk"``) for periodic supercells."""
-        is_periodic = any(
-            obj is not None and any(obj.pbc)
-            for obj in (self._geometry, getattr(self, "_attached_atoms", None), getattr(self, "atoms", None))
-        )
+        is_periodic = any(obj is not None and any(obj.pbc) for obj in (self._geometry, getattr(self, "_attached_atoms", None), getattr(self, "atoms", None)))
         solver = self.solver
         has_so = bool(self.integrals.has_spin_orbit) if (solver is not None and self.integrals is not None) else False
-        scheme = self._session.validate_finite_size(str(scheme), is_periodic, False)
+        scheme = self._session.validate_finite_size(str(scheme), is_periodic, has_so)
         if solver is None:
             raise RuntimeError("the calculation needs to be run before computing finite-size corrections; call get_potential_energy() first")
-        if has_so:
-            self._session.validate_finite_size(scheme, is_periodic, True)
         integrals = solver._gradient_context.get("integrals") if hasattr(solver, "_gradient_context") else None
         if integrals is None:
             raise RuntimeError("no integrals available in solver context")
         from .core.mpc import spatial_rdms
 
-        D, Gamma = spatial_rdms(*self._state_rdms(solver, psi=state, two_body=True), len(integrals.basis))
+        D, Gamma = spatial_rdms(*self._state_rdms(solver, psi=state, two_body=True), len(integrals.basis), integrals.mo_coefficients, has_so)
+        mo = not has_so
         n_cells = getattr(self, "n_supercells", 1)
         volume = _native.cell_volume(np.ascontiguousarray(integrals.cell, dtype=float))
         energy_per_cell = _native.energy_to_hartree(float(self.results.get("energy", 0.0)), "eV")
@@ -387,17 +382,17 @@ class Mandacaru(ASEProperties, Calculator):
             from .core.mpc import MINIMUM_IMAGE_SHELLS, TruncatedCoulombSolver, exchange_correlation_hole_energy
 
             sh = MINIMUM_IMAGE_SHELLS if shells is None else int(shells)
-            eri_t = integrals.two_body_with_kernel(TruncatedCoulombSolver(integrals.grid.shape, step=integrals.grid.step, shells=sh), mo=True)
-            return exchange_correlation_hole_energy(integrals.two_body_with_kernel(None, mo=True), eri_t, D, Gamma, volume=volume, n_cells=n_cells, energy_per_cell=energy_per_cell)
+            eri_t = integrals.two_body_with_kernel(TruncatedCoulombSolver(integrals.grid.shape, step=integrals.grid.step, shells=sh), mo=mo)
+            return exchange_correlation_hole_energy(integrals.two_body_with_kernel(None, mo=mo), eri_t, D, Gamma, volume=volume, n_cells=n_cells, energy_per_cell=energy_per_cell)
         if scheme == "ccmh":
             from .core.ccmh import DEFAULT_SHELLS, ccmh_correction, structure_factor
 
-            return ccmh_correction(structure_factor(integrals, D, Gamma, limit=2), volume=volume, n_cells=n_cells, shells=DEFAULT_SHELLS if shells is None else int(shells), energy_per_cell=energy_per_cell)
+            return ccmh_correction(structure_factor(integrals, D, Gamma, limit=2, mo=mo), volume=volume, n_cells=n_cells, shells=DEFAULT_SHELLS if shells is None else int(shells), energy_per_cell=energy_per_cell)
         from .core.kzk import kzk_correction
 
         psi = np.ascontiguousarray(integrals._engine._psi, dtype=float)
         X = np.ascontiguousarray(integrals._lowdin_x().real, dtype=float) if integrals.orthogonalize else None
-        V = None if integrals.mo_coefficients is None else np.ascontiguousarray(integrals.mo_coefficients, dtype=complex)
+        V = None if (not mo or integrals.mo_coefficients is None) else np.ascontiguousarray(integrals.mo_coefficients, dtype=complex)
         density = _native.Session.rotated_density(self.context, psi, X, V, np.ascontiguousarray(D.real, dtype=float))
         return kzk_correction(density, integrals.grid.dV, integrals.cell, n_cells=n_cells, energy_per_cell=energy_per_cell)
 
@@ -424,14 +419,14 @@ class Mandacaru(ASEProperties, Calculator):
             )
             if route == "spinor_noncollinear":
                 self.native_reference = self.integrals.spinor_kohn_sham_noncollinear(
-                    self.xc, geometry.moment_vectors.tolist(), charge=self._charge, n_electrons=self._n_electrons, **self._scf_options,
-                )
+                    self.xc, geometry.moment_vectors.tolist(), charge=self._charge, n_electrons=self._n_electrons, **self._scf_options, **self._molecular_smearing)
             elif route == "spinor_ks":
                 self.native_reference = self.integrals.spinor_kohn_sham(self.xc, int(sum(particles)), **self._scf_options, **self._molecular_smearing)
             elif route == "kohn_sham":
                 self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), **self._scf_options, **self._molecular_smearing)
             else:
-                self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options)
+                extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
+                self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra)
         return CalculationResult(
             method=self.method, context=self.context, reference=self.native_reference, integrals=self.integrals,
             mapping=self._mapping, active_space=self._active_spec,
@@ -439,8 +434,9 @@ class Mandacaru(ASEProperties, Calculator):
             atomic_units=self._atomic_units, dispersion=self._dispersion(geometry),
         )
 
-    def _dispersion(self, geometry):
-        return self.context.tkatchenko_scheffler(geometry.native(), self.xc) if self._vdw == "ts" else None
+    def _dispersion(self, geometry, *, periodic=None):
+        if self._vdw == "ts": return self.context.tkatchenko_scheffler(geometry.native(), self.xc)
+        return self.context.mbd(geometry.native(), self.xc, self._mbd_options, periodic=periodic, reference=self.native_reference, crystal=getattr(self, "periodic_problem", None)) if self._vdw == "mbd" else None
 
     def _molecular_integrals(self, geometry):
         if (
@@ -680,7 +676,7 @@ class Mandacaru(ASEProperties, Calculator):
         periodic = self.periodic_problem.solve(**self._periodic_options)
         return CalculationResult(
             method="dft", context=self.context, raw=periodic.snapshot(include_matrices=False),
-            periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry),
+            periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry, periodic=periodic),
         )
 
     def _periodic_quantum(self, geometry, initial_parameters, callback=None):
@@ -861,6 +857,8 @@ class Mandacaru(ASEProperties, Calculator):
             if plan["want_stress"]:
                 with self._stage("stress tensor"):
                     self.results["stress"] = result.stress()
+            if "charges" in properties and "charges" not in self.results: self.results["charges"] = np.asarray(result.partial_charges("bader")["charges"], dtype=float)
+            if "magmoms" in properties and "magmoms" not in self.results: self.results["magmoms"] = np.asarray(result.magnetic_moments(), dtype=float)
             if self.trace or self.txt is not None:
                 from .integrations.reporting import write_performance
 

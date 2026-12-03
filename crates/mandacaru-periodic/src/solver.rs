@@ -189,7 +189,7 @@ use fields::electrostatic;
 pub(super) use fields::{
     electrostatic_energy, exchange_correlation, local_potential, local_potential_with,
     magnetic_axial_rotations, reciprocal, spin_flips, star_average, sym_field, sym_pauli_fields,
-    sym_spin_fields, sym_vector, LocalPotential, Spectral,
+    sym_spin_fields, sym_vector, GridFft, GridFftRef, LocalPotential, Spectral,
 };
 use mixer::{pack, unpack, Mixer, MIXER_RESTART};
 
@@ -398,7 +398,7 @@ fn diagonalize_with_solver_ws_irreps(
 /// potentials of zero electron density (the Gaussian ions' field, `conj(u_ion) + linear`).
 pub(super) fn bare_fields(c: &Crystal) -> Result<(Buffer<f64>, Buffer<C64>)> {
     let n = c.grid.index.points();
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = GridFft::for_crystal(c)?;
     let empty = c.context.allocate::<f64>(n)?;
     let field = electrostatic(
         c,
@@ -443,7 +443,7 @@ pub fn hartree_energy(
     }
     let (rho, q) = density(c, matrices)?;
     let n = c.grid.index.points();
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = GridFft::for_crystal(c)?;
     let mut minus = c.context.allocate::<f64>(n)?;
     for (to, from) in minus.as_mut_slice().iter_mut().zip(&rho.as_slice()[..n]) {
         *to = -from;
@@ -692,7 +692,7 @@ pub(super) fn density_over_on(
 /// a hybrid's exact exchange to the exchange-correlation slot and the `+U` energy to its own.
 pub(super) fn energy(
     c: &Crystal,
-    fft: &mut Fft3,
+    fft: &mut GridFft,
     matrices: &[StoredMatrix],
     rho: &[f64],
     q: &[C64],
@@ -706,7 +706,7 @@ pub(super) fn energy(
 pub(super) fn energy_on(
     c: &Crystal,
     ranks: Ranks<'_>,
-    fft: &mut Fft3,
+    fft: &mut GridFft,
     matrices: &[StoredMatrix],
     rho: &[f64],
     q: &[C64],
@@ -752,7 +752,7 @@ pub(super) fn energy_on(
     let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
         exchange_correlation(c, fft, rho, tau)?.energy
     } else {
-        super::fields::energy(c, fft, rho, c.spins)?
+        super::fields::energy(c, fft.as_ref(), rho, c.spins)?
     };
     let mut energies = Energies::default();
     energies.add(EnergySlot::OneBody, band);
@@ -793,6 +793,156 @@ fn entry_figures(
         ])?)
         .ok_or(Error::Overflow)?;
     Ok((retained, reserved))
+}
+
+/// Compute Fermi level, per-point band occupations (`0..degeneracy`), and electronic entropy
+/// (`-T S` in Hartree) for either smearing or Bloechl-corrected tetrahedron integration.
+pub(crate) fn compute_occupations(
+    c: &Crystal,
+    eigenvalues: &[Vec<f64>],
+    options: &Options,
+) -> Result<(f64, Vec<Vec<f64>>, f64)> {
+    let degeneracy = c.degeneracy();
+    if options.smearing == Smearing::Tetrahedron {
+        return tetrahedron_occupations(c, eigenvalues, degeneracy);
+    }
+    let weights: Vec<_> = (0..c.spins)
+        .flat_map(|_| c.points.iter().map(|p| p.weight))
+        .collect();
+    let mu = spectrum::fermi(
+        eigenvalues,
+        &weights,
+        c.electrons,
+        options.smearing,
+        options.width,
+        degeneracy,
+    )?;
+    let occupations: Vec<Vec<f64>> = eigenvalues
+        .iter()
+        .map(|e| {
+            e.iter()
+                .map(|e| degeneracy * options.smearing.occupation((e - mu) / options.width))
+                .collect()
+        })
+        .collect();
+    let entropy = -options.width
+        * degeneracy
+        * eigenvalues
+            .iter()
+            .zip(&weights)
+            .map(|(eps, w)| {
+                w * eps
+                    .iter()
+                    .map(|e| options.smearing.entropy((e - mu) / options.width))
+                    .sum::<f64>()
+            })
+            .sum::<f64>();
+    Ok((mu, occupations, entropy))
+}
+
+fn tetrahedron_occupations(
+    c: &Crystal,
+    eigenvalues: &[Vec<f64>],
+    degeneracy: f64,
+) -> Result<(f64, Vec<Vec<f64>>, f64)> {
+    let nk = c.points.len();
+    let bands = c.bands();
+    if nk == 0 || bands == 0 || eigenvalues.len() != c.spins * nk {
+        return Err(invalid("eigenvalues must match crystal spins and k-points"));
+    }
+    let desc = c
+        .description
+        .as_ref()
+        .and_then(|d| d.recipe.as_ref())
+        .ok_or_else(|| {
+            invalid("tetrahedron smearing requires a crystal with setup mesh metadata")
+        })?;
+    let (size, gamma) = desc
+        .mesh
+        .ok_or_else(|| invalid("tetrahedron smearing requires a regular k-point mesh"))?;
+    if !gamma {
+        return Err(invalid(
+            "tetrahedron smearing requires a Gamma-centered k-point mesh",
+        ));
+    }
+    let shape = c.grid.index.shape();
+    let a = c.grid.step.column(0) * shape[0] as f64;
+    let b = c.grid.step.column(1) * shape[1] as f64;
+    let d = c.grid.step.column(2) * shape[2] as f64;
+    let rows = [a[0], a[1], a[2], b[0], b[1], b[2], d[0], d[1], d[2]];
+    let tet = super::tetrahedron::TetrahedronMesh::from_cell_rows(size, &rows)?;
+    let n_full = tet.points();
+    // Map each full-mesh point `i` (in `TetrahedronMesh` canonical order) to its irreducible
+    // index `k` in `0..nk`.
+    let full_to_irr: Vec<usize> = if nk == n_full {
+        let kpts: Vec<[f64; 3]> = c.points.iter().map(|p| p.fractional).collect();
+        let indices = tet.indices(&kpts)?;
+        let mut map = vec![0usize; n_full];
+        for (k, &idx) in indices.iter().enumerate() {
+            map[idx] = k;
+        }
+        map
+    } else {
+        let sym_ops: Vec<([i32; 9], bool)> = c
+            .description
+            .as_ref()
+            .and_then(|d| d.operations.as_ref())
+            .map(|sym| {
+                let flags = sym.anti_unitary.as_deref();
+                sym.rotations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| (r, flags.is_some_and(|f| f[i])))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let time_reversal = desc.time_reversal && sym_ops.iter().all(|&(_, au)| !au);
+        let reduced = spectrum::mesh_signed(&c.context, size, true, &sym_ops, time_reversal)?;
+        let full_indices = tet.indices(&reduced.full)?;
+        let mut full_lookup = std::collections::HashMap::with_capacity(n_full);
+        for (pos, &pt) in reduced.full.iter().enumerate() {
+            full_lookup.insert(spectrum::key(pt), pos);
+        }
+        let mut star_to_irr = vec![None; reduced.points.len()];
+        for (k, p) in c.points.iter().enumerate() {
+            let pos = full_lookup
+                .get(&spectrum::key(p.fractional))
+                .copied()
+                .ok_or_else(|| {
+                    invalid("tetrahedron smearing could not match irreducible k-point to full mesh")
+                })?;
+            star_to_irr[reduced.mapping[pos]] = Some(k);
+        }
+        let mut map = vec![0usize; n_full];
+        for (pos, &tet_idx) in full_indices.iter().enumerate() {
+            let k = star_to_irr[reduced.mapping[pos]].ok_or_else(|| {
+                invalid("tetrahedron smearing could not match star to irreducible k-point")
+            })?;
+            map[tet_idx] = k;
+        }
+        map
+    };
+
+    let mut full_eps = vec![0.; c.spins * n_full * bands];
+    for s in 0..c.spins {
+        for (tet_idx, &k) in full_to_irr.iter().enumerate() {
+            let dst = (s * n_full + tet_idx) * bands;
+            full_eps[dst..dst + bands].copy_from_slice(&eigenvalues[s * nk + k]);
+        }
+    }
+    let mu = tet.fermi_level(&full_eps, c.spins, bands, c.electrons, degeneracy)?;
+    let mut occupations = vec![vec![0.; bands]; c.spins * nk];
+    for s in 0..c.spins {
+        let slice = &full_eps[s * n_full * bands..(s + 1) * n_full * bands];
+        let full_w = tet.occupation_weights(slice, bands, mu, true)?;
+        for (tet_idx, &k) in full_to_irr.iter().enumerate() {
+            let scale = degeneracy / (n_full as f64 * c.points[k].weight);
+            for b in 0..bands {
+                occupations[s * nk + k][b] += scale * full_w[tet_idx * bands + b];
+            }
+        }
+    }
+    Ok((mu, occupations, 0.0))
 }
 
 impl Crystal {
@@ -1045,6 +1195,7 @@ impl Crystal {
                 definition.semilocal,
                 mandacaru_models::Semilocal::Lda
                     | mandacaru_models::Semilocal::Pbe
+                    | mandacaru_models::Semilocal::RegPbe
                     | mandacaru_models::Semilocal::R2scan
             )
         {
@@ -1070,7 +1221,8 @@ impl Crystal {
             || !options.density_tolerance.is_finite()
             || options.density_tolerance <= 0.
             || !options.width.is_finite()
-            || options.width <= 0.
+            || (options.smearing != Smearing::Tetrahedron && options.width <= 0.)
+            || options.width < 0.
             || !options.mixing.is_finite()
             || options.mixing <= 0.
             || options.mixing > 1.
@@ -1112,7 +1264,7 @@ impl Crystal {
             )?;
             let _projector_work = ctx.reserve(product(&[c.p, c.p, 16, 12, lanes])?)?;
             let _matrix_work = ctx.reserve(product(&[m, m, 16, 16, lanes])?)?;
-            let mut fft = Fft3::new(ctx, c.grid.index.shape())?;
+            let mut fft = GridFft::for_crystal(c)?;
             let mut rho = ctx.allocate::<f64>(c.field_channels() * n)?;
             let mut q = ctx.allocate::<C64>(c.channels)?;
             if let Some(init) = initial {
@@ -1163,6 +1315,7 @@ impl Crystal {
                 history: vec![],
                 gram: vec![],
                 spec: None,
+                spec32: None,
                 restart,
             };
             let mut projector_ws: Vec<_> = (0..lanes)
@@ -1338,28 +1491,7 @@ impl Crystal {
                     }
                 }
                 let occupations_stage = ctx.stage("SCF occupations");
-                let weights: Vec<_> = (0..c.spins)
-                    .flat_map(|_| c.points.iter().map(|p| p.weight))
-                    .collect();
-                let degeneracy = c.degeneracy();
-                let mu = spectrum::fermi(
-                    &eigenvalues,
-                    &weights,
-                    c.electrons,
-                    options.smearing,
-                    options.width,
-                    degeneracy,
-                )?;
-                let occupations: Vec<Vec<f64>> = eigenvalues
-                    .iter()
-                    .map(|e| {
-                        e.iter()
-                            .map(|e| {
-                                degeneracy * options.smearing.occupation((e - mu) / options.width)
-                            })
-                            .collect()
-                    })
-                    .collect();
+                let (mu, occupations, entropy) = compute_occupations(c, &eigenvalues, options)?;
                 drop(occupations_stage);
                 let matrices_stage = ctx.stage("SCF density matrices");
                 let mut units = vec![(); lanes];
@@ -1452,18 +1584,6 @@ impl Crystal {
                 }
                 terms.add(EnergySlot::Hubbard, hub_energy);
                 let energy = terms.total();
-                let entropy = -options.width
-                    * degeneracy
-                    * eigenvalues
-                        .iter()
-                        .zip(&weights)
-                        .map(|(eps, w)| {
-                            w * eps
-                                .iter()
-                                .map(|e| options.smearing.entropy((e - mu) / options.width))
-                                .sum::<f64>()
-                        })
-                        .sum::<f64>();
                 let free = energy + entropy;
                 let packing_stage = ctx.stage("SCF mixer");
                 let mut x = pack(
@@ -1601,7 +1721,9 @@ impl Crystal {
                     return Ok(PeriodicResult {
                         energy,
                         free_energy: free,
-                        extrapolated_energy: if options.smearing == Smearing::MethfesselPaxton {
+                        extrapolated_energy: if options.smearing == Smearing::MethfesselPaxton
+                            || options.smearing == Smearing::Tetrahedron
+                        {
                             free
                         } else {
                             0.5 * (energy + free)

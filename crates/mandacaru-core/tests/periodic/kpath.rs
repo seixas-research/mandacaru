@@ -235,8 +235,8 @@ fn path_text_is_parsed_with_runs_and_refuses_what_it_cannot_name() {
         error.contains("square") && error.contains("\"R\""),
         "{error}"
     );
-    // An oblique plane has no names; an explicit path still works.
-    let oblique = rows([[2., 0., 0.], [0.7, 2.9, 0.], [0., 0., 9.]]);
+    // An unconventional oblique plane (alpha > 90) has no names; an explicit path still works.
+    let oblique = rows([[2., 0., 0.], [-0.7, 2.9, 0.], [0., 0., 9.]]);
     let error = BandPath::named(&oblique, PLANE, None)
         .unwrap_err()
         .to_string();
@@ -533,4 +533,56 @@ fn the_two_dimensional_conventions_are_ases() {
         convention(&sixty, PLANE).unwrap().point("M").unwrap(),
         [0., -0.5, 0.]
     );
+    let oblique = rows([[3., 0., 0.], [1., 4., 0.], [0., 0., 15.]]);
+    assert_eq!(convention(&oblique, PLANE).unwrap().name, "oblique");
+    assert_eq!(
+        convention(&oblique, PLANE).unwrap().default_path,
+        "GYHCH1XG"
+    );
+
+    let crect = rows([
+        [3., 0., 0.],
+        [3. * 0.3, 3. * (1. - 0.09_f64).sqrt(), 0.],
+        [0., 0., 15.],
+    ]);
+    assert_eq!(
+        convention(&crect, PLANE).unwrap().name,
+        "centered-rectangular"
+    );
+    assert_eq!(convention(&crect, PLANE).unwrap().default_path, "GXA1YG");
+}
+
+#[test]
+fn the_monoclinic_base_centered_and_triclinic_conventions_are_ases() {
+    // Base-centered orthorhombic (ORCC): a=3 < b=4, c=5.
+    let orcc = rows([[1.5, -2.0, 0.], [1.5, 2.0, 0.], [0., 0., 5.]]);
+    let c_orcc = convention(&orcc, ALL).unwrap();
+    assert_eq!(c_orcc.name, "base-centered-orthorhombic");
+    assert_eq!(c_orcc.default_path, "GXSRAZGYX1A1TY,ZT");
+
+    // Primitive monoclinic (MCL): a=3, b=4 <= c=5, alpha=75 deg.
+    let alpha = 75_f64.to_radians();
+    let mcl = rows([
+        [3., 0., 0.],
+        [0., 4., 0.],
+        [0., 5. * alpha.cos(), 5. * alpha.sin()],
+    ]);
+    let c_mcl = convention(&mcl, ALL).unwrap();
+    assert_eq!(c_mcl.name, "monoclinic");
+    assert_eq!(c_mcl.default_path, "GYHCEM1AXH1,MDZ,YD");
+
+    // Base-centered monoclinic (MCLC): a=3, b=4 <= c=5, alpha=75 deg.
+    let mclc = rows([
+        [1.5, 2.0, 0.],
+        [-1.5, 2.0, 0.],
+        [0., 5. * alpha.cos(), 5. * alpha.sin()],
+    ]);
+    let c_mclc = convention(&mclc, ALL).unwrap();
+    assert!(c_mclc.name.starts_with("base-centered-monoclinic"));
+
+    // Primitive triclinic (TRI1a): reciprocal angles all > 90 deg, kgamma <= min(kalpha, kbeta).
+    let tri = rows([[3., 0., 0.], [0.5, 4., 0.], [0.8, 0.9, 5.]]);
+    let c_tri = convention(&tri, ALL).unwrap();
+    assert!(c_tri.name.starts_with("triclinic-"));
+    assert_eq!(c_tri.default_path, "XGY,LGZ,NGM,RG");
 }

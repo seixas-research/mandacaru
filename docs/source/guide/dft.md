@@ -480,6 +480,14 @@ the processors as one task, whatever `kpts` and `bands` say.
 `vdw="ts"` adds the Tkatchenko-Scheffler pairwise dispersion correction, with
 analytic forces and, for a crystal, its strain derivative in the stress. Its C6
 coefficients are the free-atom ones, so both are the derivatives of the energy it adds.
+`vdw="mbd"` adds the range-separated self-consistent screening Many-Body Dispersion
+(`MBD@rsSCS`) correction using Hirshfeld atom-in-molecule volume ratios from the
+converged electron density, with analytical nuclear forces and crystal stress tensors
+(over the crystal's IBZ $\mathbf{k}$-mesh or `mbd_kpts`). Related options are
+`mbd_beta` (required for functionals without a parametrized default such as `lda` or
+`r2scan`; `pbe` defaults to `0.83`), `mbd_gradients`, `mbd_expansion` (2–6 body
+perturbation truncation), `mbd_eigenvalue_remapping`, `mbd_kpts`, `mbd_r_sr_cut`,
+`mbd_n_freq`, `mbd_volume_ratios`, and `mbd_params`.
 `vdw="rvv10"` is not a correction added afterwards: it selects
 the rVV10 nonlocal correlation functional described above (`pbe+rvv10` or
 `r2scan+rvv10`). Any other `vdw` value raises `ValueError`.
@@ -508,3 +516,11 @@ the rVV10 nonlocal correlation functional described above (`pbe+rvv10` or
   [doi:10.1103/PhysRevLett.103.096102](https://doi.org/10.1103/PhysRevLett.103.096102).
 - Scalmani and Frisch, *Journal of Chemical Theory and Computation* **8**, 2193 (2012),
   [doi:10.1021/ct300441z](https://doi.org/10.1021/ct300441z).
+- Tkatchenko, DiStasio, Car and Scheffler, *Physical Review Letters* **108**, 236402 (2012),
+  [doi:10.1103/PhysRevLett.108.236402](https://doi.org/10.1103/PhysRevLett.108.236402).
+- Ambrosetti, Reilly, DiStasio and Tkatchenko, *Journal of Chemical Physics* **140**, 18A508 (2014),
+  [doi:10.1063/1.4865104](https://doi.org/10.1063/1.4865104).
+- Bučko, Lebègue, Gould and Ángyán, *Journal of Physics: Condensed Matter* **28**, 045201 (2016),
+  [doi:10.1088/0953-8984/28/4/045201](https://doi.org/10.1088/0953-8984/28/4/045201).
+- Gould, Lebègue, Ángyán and Bučko, *Journal of Chemical Theory and Computation* **12**, 5920 (2016),
+  [doi:10.1021/acs.jctc.6b00925](https://doi.org/10.1021/acs.jctc.6b00925).

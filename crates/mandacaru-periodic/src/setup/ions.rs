@@ -127,6 +127,22 @@ impl LocalPotential {
     /// radius, the projector radius of every channel and the radius where the partial core joins
     /// the all-electron one (the exchange-correlation potential of the smooth density has a corner
     /// there).
+    /// A zero local potential for ghost atoms (`Z = 0`, no ionic potential).
+    pub fn zero(ctx: &Context) -> Result<Self> {
+        let r = [0.0, 1.0, 2.0, 3.0];
+        let v_local = [0.0, 0.0, 0.0, 0.0];
+        Ok(Self {
+            spline: Arc::new(Cubic::new(
+                ctx,
+                ctx.copy_slice(&r)?,
+                ctx.copy_slice(&v_local)?,
+            )?),
+            charge: 0.0,
+            cutoff: 0.0,
+            corners: Vec::new(),
+            tail: 0.0,
+        })
+    }
     pub fn from_dataset(ctx: &Context, dataset: &PawDataset) -> Result<Self> {
         Self::new(
             ctx,

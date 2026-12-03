@@ -43,6 +43,7 @@ mod finite_size_kzk;
 mod finite_size_mpc;
 mod periodic_bse;
 mod periodic_dielectric;
+mod periodic_float32_forces_and_stress;
 mod periodic_force_layout;
 mod periodic_forces;
 mod periodic_gradient;

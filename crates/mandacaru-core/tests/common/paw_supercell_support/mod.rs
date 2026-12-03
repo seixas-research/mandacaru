@@ -88,7 +88,8 @@ pub fn cells_of(
     cells_with_basis(ctx, library, spinor, cell, copies, shift, "SZ")
 }
 
-/// [`cells_of`] with the basis size `basis_size` (`"SZ"`, `"DZP"`, ...).
+/// [`cells_of`] with the basis size `basis_size` (`"SZ"`, `"DZP"`, ...) and optional pinned
+/// `spacing` (for finite-difference strain tests where `filter_cutoff` and `sigma` stay fixed).
 pub fn cells_with_basis(
     ctx: &Context,
     library: &str,
@@ -98,11 +99,27 @@ pub fn cells_with_basis(
     shift: [f64; 3],
     basis_size: &str,
 ) -> PeriodicSetup {
+    let spacing = (0..3)
+        .map(|a| cell.lattice.column(a).norm() / cell.shape[a] as f64)
+        .fold(0f64, f64::max);
+    cells_with_pins(
+        ctx, library, spinor, cell, copies, shift, basis_size, spacing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cells_with_pins(
+    ctx: &Context,
+    library: &str,
+    spinor: bool,
+    cell: &Primitive,
+    copies: usize,
+    shift: [f64; 3],
+    basis_size: &str,
+    spacing: f64,
+) -> PeriodicSetup {
     let primitive = cell.lattice;
     let shape = cell.shape;
-    let spacing = (0..3)
-        .map(|a| primitive.column(a).norm() / shape[a] as f64)
-        .fold(0f64, f64::max);
     let mut lattice = primitive;
     lattice.set_column(0, &(primitive.column(0) * copies as f64));
     let inverse = lattice.try_inverse().unwrap();

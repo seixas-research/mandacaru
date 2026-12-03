@@ -141,7 +141,7 @@ def test_a_crystal_file_without_the_setup_block_has_an_energy_and_no_forces(tmp_
 
 
 # --------------------------------------------------------------------------- #
-# The meta-GGA and rVV10 crystals reach the analytic route; float32 and hybrid +U raise.
+# The meta-GGA, rVV10, and float32 crystals reach the analytic route; hybrid +U raises.
 # --------------------------------------------------------------------------- #
 
 
@@ -178,15 +178,20 @@ def test_an_rvv10_crystal_has_an_analytic_stress():
     assert np.allclose(stress, stress.T) and np.abs(stress).max() > 1e-6
 
 
-def test_float32_forces_and_stress_are_refused_before_the_scf(monkeypatch):
+def test_float32_crystal_forces_and_stress_match_float64():
     atoms = lih()
+    atoms.calc = calculator(precision="float64")
+    f64 = atoms.get_forces()
+    s64 = atoms.get_stress(voigt=False)
+
     atoms.calc = calculator(precision="float32")
-    ran = []
-    monkeypatch.setattr(atoms.calc, "run", lambda *a, **k: ran.append("run"))
-    for query in (atoms.get_forces, atoms.get_stress):
-        with pytest.raises(ValueError, match="float32.*crystal forces or stress"):
-            query()
-    assert ran == [] and atoms.calc.result is None
+    f32 = atoms.get_forces()
+    s32 = atoms.get_stress(voigt=False)
+
+    assert f32.shape == f64.shape and np.all(np.isfinite(f32))
+    assert s32.shape == (3, 3) and np.all(np.isfinite(s32))
+    assert np.max(np.abs(f32 - f64)) < 1e-4
+    assert np.max(np.abs(s32 - s64)) < 1e-4
 
 
 

@@ -30,16 +30,16 @@ do not carry.
 
 The functionals `xc=` accepts, read from the engine's registry. "Noncollinear" is the
 spinor point function, "relativistic exchange" the correction of a spin-orbit dataset,
-"TS s_R" the Tkatchenko-Scheffler damping range of `vdw="ts"` ("no": refused).
+"TS s_R" the Tkatchenko-Scheffler damping range of `vdw="ts"` ("no": refused), and "MBD beta" the range-separation parameter of `vdw="mbd"` ("no": requires `mbd_beta`).
 
-| `xc` | Point function | Gradient | Meta-GGA | Noncollinear | Relativistic exchange | Screened exchange | rVV10 b | TS s_R |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `lda` | lda | no | no | yes | yes | no | no | 1 |
-| `pbe` | pbe | yes | no | yes | yes | no | no | 0.94 |
-| `r2scan` | r2scan | yes | yes | no | no | no | no | 1 |
-| `hse06` | hse06 | yes | no | yes | no | yes | no | no |
-| `pbe+rvv10` | pbe | yes | no | yes | yes | no | 6.3 | no |
-| `r2scan+rvv10` | r2scan | yes | yes | no | no | no | 11.95 | no |
+| `xc` | Point function | Gradient | Meta-GGA | Noncollinear | Relativistic exchange | Screened exchange | rVV10 b | TS s_R | MBD beta |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `lda` | lda | no | no | yes | yes | no | no | 1 | no |
+| `pbe` | pbe | yes | no | yes | yes | no | no | 0.94 | 0.83 |
+| `r2scan` | r2scan | yes | yes | no | yes | no | no | 1 | no |
+| `hse06` | hse06 | yes | no | yes | no | yes | no | no | no |
+| `pbe+rvv10` | pbe | yes | no | yes | yes | no | 6.3 | no | no |
+| `r2scan+rvv10` | r2scan | yes | yes | no | yes | no | 11.95 | no | no |
 
 % END generated: functional registry
 

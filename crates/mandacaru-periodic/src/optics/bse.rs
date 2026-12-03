@@ -363,18 +363,15 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
     let windows = pairs.window.clone();
     let n = pairs.energies.len();
     let nk = mesh.points();
-    if request.coupling && n > COUPLING_LIMIT {
-        return Err(Error::Unsupported(format!(
-            "the coupling form of {n} transitions ({valence} valence x {conduction} conduction \
-             bands x {nk} k-points) is above its dense limit of {COUPLING_LIMIT}: pass a smaller \
-             bands=(valence, conduction) or approximation='tda'"
-        )));
-    }
     let bytes = |n: usize| -> Result<usize> {
         let tda = product(&[n, n, 16, 3])?;
         if request.coupling {
-            tda.checked_add(product(&[2 * n, 2 * n, 16, 6])?)
-                .ok_or(Error::Overflow)
+            if n <= COUPLING_LIMIT {
+                tda.checked_add(product(&[2 * n, 2 * n, 16, 6])?)
+                    .ok_or(Error::Overflow)
+            } else {
+                product(&[n, n, 16, 5])
+            }
         } else {
             Ok(tda)
         }
@@ -1110,6 +1107,9 @@ impl Operator {
             )));
         }
         if self.coupling.is_some() {
+            if n > COUPLING_LIMIT {
+                return self.coupled_davidson(roots, tolerance, max_iterations);
+            }
             let mut all = self.coupled()?;
             all.energies.truncate(roots);
             all.vectors = all.vectors.columns(0, roots).into_owned();
@@ -1193,6 +1193,285 @@ impl Operator {
             solver: "coupling",
             antiresonant: Some(vectors.view((n, n), (n, n)).into_owned()),
             branches: Some(Branches { energies, vectors }),
+        })
+    }
+
+    /// The `roots` lowest positive excitons of the coupling form via a structure-preserving
+    /// pseudo-Hermitian Davidson iteration on `(V_X, V_Y)`.
+    pub fn coupled_davidson(
+        &self,
+        roots: usize,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<Excitons> {
+        let Some(coupling) = &self.coupling else {
+            return Err(invalid(
+                "the operator was built in the Tamm-Dancoff approximation (Request::coupling)",
+            ));
+        };
+        let n = self.energies.len();
+        if roots == 0 || roots > n {
+            return Err(invalid(format!(
+                "num_states must be between 1 and the {n} transitions of the window"
+            )));
+        }
+        if !tolerance.is_finite() || tolerance <= 0. || max_iterations == 0 {
+            return Err(invalid(
+                "coupled Davidson needs a positive finite tolerance and at least one iteration",
+            ));
+        }
+        let (a, b, a2) = (
+            &self.hamiltonian,
+            &coupling.resonant,
+            &coupling.antiresonant,
+        );
+        let diag_a: Vec<f64> = (0..n).map(|i| a[(i, i)].re).collect();
+        let diag_a2: Vec<f64> = (0..n).map(|i| a2[(i, i)].re).collect();
+
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| diag_a[i].total_cmp(&diag_a[j]).then(i.cmp(&j)));
+        let initial = (roots + 4).min(n);
+        let max_subspace = (8 * roots).max(32).min(n);
+
+        let mut vx: Vec<nalgebra::DVector<C64>> = Vec::with_capacity(max_subspace);
+        let mut vy: Vec<nalgebra::DVector<C64>> = Vec::with_capacity(max_subspace);
+        for &idx in order.iter().take(initial) {
+            let mut e = nalgebra::DVector::<C64>::zeros(n);
+            e[idx] = C64::new(1., 0.);
+            vx.push(e.clone());
+            vy.push(e);
+        }
+
+        let orthonormalize =
+            |basis: &mut Vec<nalgebra::DVector<C64>>, mut v: nalgebra::DVector<C64>| -> bool {
+                for _ in 0..2 {
+                    for u in basis.iter() {
+                        let overlap = u.dotc(&v);
+                        v -= u * overlap;
+                    }
+                }
+                let norm = v.norm();
+                if norm > 1e-12 {
+                    basis.push(v / C64::new(norm, 0.));
+                    true
+                } else {
+                    false
+                }
+            };
+
+        let apply_block = |mat: &DMatrix<C64>,
+                           cols: &[nalgebra::DVector<C64>]|
+         -> Result<Vec<nalgebra::DVector<C64>>> {
+            if cols.is_empty() {
+                return Ok(Vec::new());
+            }
+            let block = DMatrix::from_columns(cols);
+            let prod = complex_product(mat.as_view(), false, block.as_view())?;
+            Ok((0..prod.ncols())
+                .map(|j| prod.column(j).into_owned())
+                .collect())
+        };
+
+        let mut av_x = apply_block(a, &vx)?;
+        let mut bdv_x = apply_block(&b.adjoint(), &vx)?;
+        let mut bv_y = apply_block(b, &vy)?;
+        let mut a2v_y = apply_block(a2, &vy)?;
+
+        let unstable = || {
+            Error::Unsupported(
+                "the coupling form needs [[A, B], [B^dagger, A']] positive definite, and it is \
+                 not: the reference is unstable against the coupling (approximation='tda' keeps \
+                 the resonant block)"
+                    .into(),
+            )
+        };
+
+        let mut last_energies = vec![0.; roots];
+        let mut last_x = DMatrix::<C64>::zeros(n, roots);
+        let mut last_y = DMatrix::<C64>::zeros(n, roots);
+        let mut last_residuals = vec![f64::INFINITY; roots];
+        let mut converged = false;
+
+        for _iter in 0..max_iterations {
+            let mx = vx.len();
+            let my = vy.len();
+            let mut m_sub = DMatrix::<C64>::zeros(mx + my, mx + my);
+            for i in 0..mx {
+                for j in 0..mx {
+                    m_sub[(i, j)] = vx[i].dotc(&av_x[j]);
+                }
+                for j in 0..my {
+                    let val = vx[i].dotc(&bv_y[j]);
+                    m_sub[(i, mx + j)] = val;
+                    m_sub[(mx + j, i)] = val.conj();
+                }
+            }
+            for i in 0..my {
+                for j in 0..my {
+                    m_sub[(mx + i, mx + j)] = vy[i].dotc(&a2v_y[j]);
+                }
+            }
+            m_sub = (&m_sub + m_sub.adjoint()) * C64::new(0.5, 0.);
+
+            let lower = m_sub.cholesky().ok_or_else(unstable)?.l();
+            if (0..mx + my).any(|i| {
+                let pivot = lower[(i, i)];
+                !(pivot.re > 0. && pivot.im.abs() <= 1e-12 * pivot.re)
+            }) {
+                return Err(unstable());
+            }
+            let mut signed = lower.clone();
+            for i in mx..mx + my {
+                signed.row_mut(i).neg_mut();
+            }
+            let w = lower.adjoint() * &signed;
+            let (evals, u) = eigen((&w + w.adjoint()) * C64::new(0.5, 0.))?;
+            if evals[my - 1] >= 0. || evals[my] <= 0. {
+                return Err(invalid(
+                    "the coupling form's roots do not split into negative and positive ones",
+                ));
+            }
+            let keep = (2 * roots).min(mx).min(my);
+            let mut z_sub = &signed * u.columns(my, keep);
+            for l in 0..keep {
+                z_sub.column_mut(l).unscale_mut(evals[my + l].abs().sqrt());
+            }
+
+            let mut x_ritz = Vec::with_capacity(keep);
+            let mut y_ritz = Vec::with_capacity(keep);
+            let mut ax_by_all = Vec::with_capacity(roots);
+            let mut bdx_a2y_all = Vec::with_capacity(roots);
+            for l in 0..keep {
+                let mut xl = nalgebra::DVector::<C64>::zeros(n);
+                let mut yl = nalgebra::DVector::<C64>::zeros(n);
+                for i in 0..mx {
+                    xl += &vx[i] * z_sub[(i, l)];
+                }
+                for j in 0..my {
+                    yl += &vy[j] * z_sub[(mx + j, l)];
+                }
+                x_ritz.push(xl);
+                y_ritz.push(yl);
+                if l < roots {
+                    let mut ax_by = nalgebra::DVector::<C64>::zeros(n);
+                    let mut bdx_a2y = nalgebra::DVector::<C64>::zeros(n);
+                    for i in 0..mx {
+                        ax_by += &av_x[i] * z_sub[(i, l)];
+                        bdx_a2y += &bdv_x[i] * z_sub[(i, l)];
+                    }
+                    for j in 0..my {
+                        ax_by += &bv_y[j] * z_sub[(mx + j, l)];
+                        bdx_a2y += &a2v_y[j] * z_sub[(mx + j, l)];
+                    }
+                    ax_by_all.push(ax_by);
+                    bdx_a2y_all.push(bdx_a2y);
+                }
+            }
+
+            last_energies = evals[my..my + roots].to_vec();
+            let mut new_x = Vec::new();
+            let mut new_y = Vec::new();
+            for l in 0..roots {
+                let e = last_energies[l];
+                last_x.column_mut(l).copy_from(&x_ritz[l]);
+                last_y.column_mut(l).copy_from(&y_ritz[l]);
+                let rx = &ax_by_all[l] - &x_ritz[l] * C64::new(e, 0.);
+                let ry = -&bdx_a2y_all[l] - &y_ritz[l] * C64::new(e, 0.);
+                let res = rx.norm().hypot(ry.norm());
+                last_residuals[l] = res;
+                if res > tolerance {
+                    let dx = nalgebra::DVector::from_fn(n, |i, _| {
+                        let d = diag_a[i] - e;
+                        let denom = if d.abs() < 1e-4 {
+                            if d < 0. {
+                                -1e-4
+                            } else {
+                                1e-4
+                            }
+                        } else {
+                            d
+                        };
+                        rx[i] / denom
+                    });
+                    let dy = nalgebra::DVector::from_fn(n, |i, _| {
+                        let d = -diag_a2[i] - e;
+                        let denom = if d.abs() < 1e-4 {
+                            if d < 0. {
+                                -1e-4
+                            } else {
+                                1e-4
+                            }
+                        } else {
+                            d
+                        };
+                        ry[i] / denom
+                    });
+                    new_x.push(dx);
+                    new_y.push(dy);
+                }
+            }
+
+            if last_residuals.iter().all(|&r| r <= tolerance) {
+                converged = true;
+                break;
+            }
+
+            let need_restart =
+                vx.len() + new_x.len() > max_subspace || vy.len() + new_y.len() > max_subspace;
+            if need_restart {
+                vx.clear();
+                vy.clear();
+                for xl in x_ritz {
+                    orthonormalize(&mut vx, xl);
+                }
+                for yl in y_ritz {
+                    orthonormalize(&mut vy, yl);
+                }
+                for dx in new_x {
+                    if vx.len() < max_subspace {
+                        orthonormalize(&mut vx, dx);
+                    }
+                }
+                for dy in new_y {
+                    if vy.len() < max_subspace {
+                        orthonormalize(&mut vy, dy);
+                    }
+                }
+                av_x = apply_block(a, &vx)?;
+                bdv_x = apply_block(&b.adjoint(), &vx)?;
+                bv_y = apply_block(b, &vy)?;
+                a2v_y = apply_block(a2, &vy)?;
+            } else {
+                let old_mx = vx.len();
+                let old_my = vy.len();
+                for dx in new_x {
+                    if vx.len() < max_subspace {
+                        orthonormalize(&mut vx, dx);
+                    }
+                }
+                for dy in new_y {
+                    if vy.len() < max_subspace {
+                        orthonormalize(&mut vy, dy);
+                    }
+                }
+                if vx.len() == old_mx && vy.len() == old_my {
+                    break;
+                }
+                av_x.extend(apply_block(a, &vx[old_mx..])?);
+                bdv_x.extend(apply_block(&b.adjoint(), &vx[old_mx..])?);
+                bv_y.extend(apply_block(b, &vy[old_my..])?);
+                a2v_y.extend(apply_block(a2, &vy[old_my..])?);
+            }
+        }
+
+        Ok(Excitons {
+            energies: last_energies,
+            vectors: last_x,
+            residuals: last_residuals,
+            converged,
+            solver: "coupling-davidson",
+            antiresonant: Some(last_y),
+            branches: None,
         })
     }
 

@@ -704,6 +704,53 @@ pub fn hubbard(
     Ok(fields)
 }
 
+/// The dispersion correction lines of `[SCF SUMMARY]`: `vdw`, `mbd_beta`,
+/// `<method>_energy_<unit>`, optional `mbd_remapped_modes`, and 2–6 body
+/// expansion terms when requested.
+#[derive(Clone, Debug)]
+pub struct DispersionLog<'a> {
+    pub method: &'a str,
+    pub energy_ha: f64,
+    pub beta: Option<f64>,
+    pub remapped_modes: Option<usize>,
+    pub body_energies_ha: &'a [f64],
+}
+
+/// Format dispersion summary lines for `[SCF SUMMARY]` in `unit`.
+pub fn dispersion(d: Option<&DispersionLog<'_>>, unit: &str) -> Result<Fields> {
+    let Some(d) = d else {
+        return Ok(Fields::new());
+    };
+    let mut fields = Fields::new();
+    push(&mut fields, "vdw", d.method.to_string());
+    if let Some(beta) = d.beta {
+        push(&mut fields, "mbd_beta", fixed(beta, 4));
+    }
+    let energy_key = match d.method {
+        "mbd" => format!("mbd_energy_{unit}"),
+        "ts" => format!("ts_energy_{unit}"),
+        other => format!("{other}_energy_{unit}"),
+    };
+    push(
+        &mut fields,
+        energy_key,
+        float(in_result_unit(d.energy_ha, unit)?),
+    );
+    if let Some(remapped) = d.remapped_modes {
+        if remapped > 0 {
+            push(&mut fields, "mbd_remapped_modes", remapped.to_string());
+        }
+    }
+    for (idx, &e_ha) in d.body_energies_ha.iter().enumerate() {
+        push(
+            &mut fields,
+            format!("mbd_{}_body_{unit}", idx + 2),
+            float(in_result_unit(e_ha, unit)?),
+        );
+    }
+    Ok(fields)
+}
+
 /// The linear-response Hubbard `U` measurement facts for `[HUBBARD RESPONSE]` (energies in
 /// Hartree, scaled by `energy_scale` into `unit`).
 #[derive(Clone, Debug)]

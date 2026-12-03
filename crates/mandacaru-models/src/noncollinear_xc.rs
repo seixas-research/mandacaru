@@ -409,14 +409,6 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
             "the noncollinear meta-GGA lift is defined for r2scan and r2scan+rvv10",
         ));
     }
-    if relativistic {
-        crate::capability::check(
-            crate::capability::Feature::RelativisticExchange,
-            crate::capability::System::Any,
-            crate::capability::Property::Options,
-            definition.semilocal.name(),
-        )?;
-    }
     if tau.len() != 4 * n || tau.iter().any(|v| !v.is_finite()) {
         return Err(invalid(
             "the noncollinear meta-GGA needs four finite kinetic channels",
@@ -446,7 +438,10 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
         let last = (first + BLOCK).min(n);
         let outs = ctx.map_independent(last - first, |j| {
             let point = meta_point(fields, tau, slope, n, first + j);
-            super::noncollinear_meta::evaluate(&super::noncollinear_meta::R2scan, &point)
+            super::noncollinear_meta::evaluate(
+                &super::noncollinear_meta::R2scanRelativistic(relativistic),
+                &point,
+            )
         })?;
         // In point order, as the serial loop: the energy is the same sum whatever the workers.
         for (k, out) in (first..last).zip(&outs) {
@@ -510,6 +505,7 @@ pub struct SpinorMetaKernel {
     points: usize,
     /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
     unpolarized: bool,
+    relativistic: bool,
     /// Ground-state Pauli fields (`4 n`), kinetic densities (`4 n`), and gradients (`12 n`), kept
     /// for [`Self::second_change`].
     fields: Buffer<f64>,
@@ -541,6 +537,18 @@ impl SpinorMetaKernel {
         slopes: &[f64],
         nonlocal_b: Option<f64>,
     ) -> Result<Self> {
+        Self::new_relativistic(ctx, grid, fields, tau, slopes, nonlocal_b, false)
+    }
+
+    pub fn new_relativistic(
+        ctx: &Context,
+        grid: &SpatialGrid,
+        fields: &[f64],
+        tau: &[f64],
+        slopes: &[f64],
+        nonlocal_b: Option<f64>,
+        relativistic: bool,
+    ) -> Result<Self> {
         let n = check(grid, fields)?;
         if tau.len() != 4 * n || slopes.len() != 12 * n {
             return Err(invalid(
@@ -563,8 +571,10 @@ impl SpinorMetaKernel {
             let blocks = ctx.map_independent(last - first, |j| {
                 let k = first + j;
                 let point = meta_point(fields, tau, slopes, n, k);
-                let h =
-                    super::noncollinear_meta::hessian(&super::noncollinear_meta::R2scan, &point)?;
+                let h = super::noncollinear_meta::hessian(
+                    &super::noncollinear_meta::R2scanRelativistic(relativistic),
+                    &point,
+                )?;
                 let mut row = [0.; META_PACKED];
                 for i in 0..20 {
                     for j in i..20 {
@@ -583,6 +593,7 @@ impl SpinorMetaKernel {
         Ok(Self {
             points: n,
             unpolarized,
+            relativistic,
             fields: ctx.copy_slice(fields)?,
             tau: ctx.copy_slice(tau)?,
             slopes: ctx.copy_slice(slopes)?,
@@ -683,7 +694,7 @@ impl SpinorMetaKernel {
                 let delta = meta_point(dfields, dtau, dslopes, n, k);
                 let curv = [tau2[k], tau2[n + k], tau2[2 * n + k], tau2[3 * n + k]];
                 super::noncollinear_meta::second_change(
-                    &super::noncollinear_meta::R2scan,
+                    &super::noncollinear_meta::R2scanRelativistic(self.relativistic),
                     &base,
                     &delta,
                     curv,

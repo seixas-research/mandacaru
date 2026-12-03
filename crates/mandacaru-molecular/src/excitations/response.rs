@@ -29,9 +29,7 @@ use super::restricted::{
 };
 use super::{invalid, Spin};
 use crate::{dft, integrals::Eri, MeanField, MolecularIntegrals};
-use mandacaru_math::{
-    linalg::real_eigen, product, storage::Precision, storage::SampleBlocks, Buffer, Result,
-};
+use mandacaru_math::{linalg::real_eigen, product, storage::SampleBlocks, Buffer, Result};
 use mandacaru_models::realtime;
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::{xc_kernel, xc_kernel::Kernel};
@@ -237,18 +235,195 @@ pub(super) fn check_reference(integrals: &MolecularIntegrals, reference: &MeanFi
     check_common(integrals, reference)
 }
 
+/// Check `[F, D] = 0` for a real symmetric Fock matrix `fock` and density `density`, then return
+/// Fock eigenvalues, simultaneous `(F, D)` eigenvectors (sorted by energy), and orbital
+/// occupations `f_k in [0, 1]`.
+pub(crate) fn stationary_eigenstates_real(
+    fock: &DMatrix<f64>,
+    density: &DMatrix<f64>,
+    label: &str,
+) -> Result<(Vec<f64>, DMatrix<f64>, Vec<f64>)> {
+    let f_sym = (fock + fock.transpose()) * 0.5;
+    let d_sym = (density + density.transpose()) * 0.5;
+    let stationarity = (&f_sym * &d_sym - &d_sym * &f_sym).amax();
+    if stationarity > 1e-6 {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock-density commutator reaches \
+             {stationarity:.2e} (above 1e-6)"
+        )));
+    }
+    let m = f_sym.nrows();
+    let (evals, mut vecs) = real_eigen(f_sym)?;
+    let mut start = 0;
+    while start < m {
+        let mut end = start + 1;
+        while end < m && (evals[end] - evals[start]).abs() <= 1e-10 {
+            end += 1;
+        }
+        if end - start > 1 {
+            let sub = vecs.columns(start, end - start).into_owned();
+            let block = sub.transpose() * &d_sym * &sub;
+            let (_, rot) = real_eigen((&block + block.transpose()) * 0.5)?;
+            let rotated = sub * rot;
+            for (k, col_idx) in (start..end).enumerate() {
+                vecs.column_mut(col_idx).copy_from(&rotated.column(k));
+            }
+        }
+        start = end;
+    }
+    let occs: Vec<f64> = (0..m)
+        .map(|k| {
+            let col = vecs.column(k);
+            col.dot(&(&d_sym * col)).clamp(0., 1.)
+        })
+        .collect();
+    Ok((evals, vecs, occs))
+}
+
+/// Complex Hermitian counterpart to [`stationary_eigenstates_real`].
+pub(crate) fn stationary_eigenstates_complex(
+    fock: &DMatrix<mandacaru_math::C64>,
+    density: &DMatrix<mandacaru_math::C64>,
+    label: &str,
+) -> Result<(Vec<f64>, DMatrix<mandacaru_math::C64>, Vec<f64>)> {
+    use mandacaru_math::C64;
+    let f_herm = (fock + fock.adjoint()) * C64::new(0.5, 0.);
+    let d_herm = (density + density.adjoint()) * C64::new(0.5, 0.);
+    let stationarity = (&f_herm * &d_herm - &d_herm * &f_herm)
+        .iter()
+        .map(|z| z.norm())
+        .fold(0f64, f64::max);
+    if stationarity > 1e-6 {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock-density commutator reaches \
+             {stationarity:.2e} (above 1e-6)"
+        )));
+    }
+    let m = f_herm.nrows();
+    let (evals, mut vecs) = mandacaru_math::linalg::eigen(f_herm)?;
+    let mut start = 0;
+    while start < m {
+        let mut end = start + 1;
+        while end < m && (evals[end] - evals[start]).abs() <= 1e-10 {
+            end += 1;
+        }
+        if end - start > 1 {
+            let sub = vecs.columns(start, end - start).into_owned();
+            let block = sub.adjoint() * &d_herm * &sub;
+            let (_, rot) =
+                mandacaru_math::linalg::eigen((&block + block.adjoint()) * C64::new(0.5, 0.))?;
+            let rotated = sub * rot;
+            for (k, col_idx) in (start..end).enumerate() {
+                vecs.column_mut(col_idx).copy_from(&rotated.column(k));
+            }
+        }
+        start = end;
+    }
+    let occs: Vec<f64> = (0..m)
+        .map(|k| {
+            let col = vecs.column(k);
+            let d_col = &d_herm * col;
+            col.dotc(&d_col).re.clamp(0., 1.)
+        })
+        .collect();
+    Ok((evals, vecs, occs))
+}
+
+/// Check `[F, P] = 0` for a real symmetric Fock matrix `fock` and idempotent projector
+/// `projector` of rank `o`, then partition the Fock eigenvectors into occupied (`0..o`) and
+/// virtual (`o..m`) blocks (supporting non-aufbau stationary determinants).
+pub(crate) fn partition_stationary_real(
+    fock: &DMatrix<f64>,
+    projector: &DMatrix<f64>,
+    o: usize,
+    label: &str,
+) -> Result<(Vec<f64>, DMatrix<f64>)> {
+    let f_sym = (fock + fock.transpose()) * 0.5;
+    let stationarity = (&f_sym * projector - projector * &f_sym).amax();
+    if stationarity > 1e-6 {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock-density commutator reaches \
+             {stationarity:.2e} (above 1e-6)"
+        )));
+    }
+    let m = f_sym.nrows();
+    let (evals, vecs) = real_eigen(f_sym)?;
+    let mut order: Vec<(bool, usize)> = (0..m)
+        .map(|k| {
+            let col = vecs.column(k);
+            let weight = col.dot(&(projector * col));
+            (weight > 0.5, k)
+        })
+        .collect();
+    order.sort_by_key(|&(occ, k)| (!occ, k));
+    let occ_count = order.iter().take(o).filter(|&&(occ, _)| occ).count();
+    if occ_count != o {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock eigenvectors do not separate into \
+             {o} occupied orbitals (got {occ_count})"
+        )));
+    }
+    let mut ordered_evals = Vec::with_capacity(m);
+    let mut ordered_vecs = DMatrix::zeros(m, m);
+    for (dst, &(_, src)) in order.iter().enumerate() {
+        ordered_evals.push(evals[src]);
+        ordered_vecs.column_mut(dst).copy_from(&vecs.column(src));
+    }
+    Ok((ordered_evals, ordered_vecs))
+}
+
+/// Complex Hermitian counterpart to [`partition_stationary_real`].
+pub(crate) fn partition_stationary_complex(
+    fock: &DMatrix<mandacaru_math::C64>,
+    projector: &DMatrix<mandacaru_math::C64>,
+    o: usize,
+    label: &str,
+) -> Result<(Vec<f64>, DMatrix<mandacaru_math::C64>)> {
+    use mandacaru_math::C64;
+    let f_herm = (fock + fock.adjoint()) * C64::new(0.5, 0.);
+    let stationarity = (&f_herm * projector - projector * &f_herm)
+        .iter()
+        .map(|z| z.norm())
+        .fold(0f64, f64::max);
+    if stationarity > 1e-6 {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock-density commutator reaches \
+             {stationarity:.2e} (above 1e-6)"
+        )));
+    }
+    let m = f_herm.nrows();
+    let (evals, vecs) = mandacaru_math::linalg::eigen(f_herm)?;
+    let mut order: Vec<(bool, usize)> = (0..m)
+        .map(|k| {
+            let col = vecs.column(k);
+            let p_col = projector * col;
+            let weight = col.dotc(&p_col).re;
+            (weight > 0.5, k)
+        })
+        .collect();
+    order.sort_by_key(|&(occ, k)| (!occ, k));
+    let occ_count = order.iter().take(o).filter(|&&(occ, _)| occ).count();
+    if occ_count != o {
+        return Err(invalid(format!(
+            "the reference is not stationary: {label} Fock eigenvectors do not separate into \
+             {o} occupied orbitals (got {occ_count})"
+        )));
+    }
+    let mut ordered_evals = Vec::with_capacity(m);
+    let mut ordered_vecs = DMatrix::zeros(m, m);
+    for (dst, &(_, src)) in order.iter().enumerate() {
+        ordered_evals.push(evals[src]);
+        ordered_vecs.column_mut(dst).copy_from(&vecs.column(src));
+    }
+    Ok((ordered_evals, ordered_vecs))
+}
+
 /// What every reference of this module needs to be (collinear or spinor), or the reason it is
 /// refused.
 pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
-    let unsupported = |what: String| Err(mandacaru_math::Error::Unsupported(what));
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Err(invalid(
             "molecular linear response needs an isolated molecule, not a periodic supercell",
-        ));
-    }
-    if integrals.precision() == Precision::Float32 {
-        return Err(invalid(
-            "linear response runs in float64 only; precision='float32' is not supported",
         ));
     }
     if !reference.converged {
@@ -257,13 +432,6 @@ pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField
         ));
     }
     reference.require_determinant("linear response")?;
-    if reference.aufbau_inversion.is_some() {
-        return unsupported(
-            "linear response needs an aufbau reference; this state holds an occupied level above \
-             an empty one"
-                .into(),
-        );
-    }
     if let Some(name) = reference.functional.as_deref() {
         integrals
             .require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
@@ -339,19 +507,16 @@ impl<'a> Response<'a> {
                 None,
             ),
         };
-        let (energies, orbitals) = real_eigen((&fock + fock.transpose()) * 0.5)?;
-        let projector = orbitals.columns(0, o) * orbitals.columns(0, o).transpose();
-        let stationarity = (projector - density.map(|z| z.re)).amax();
-        if stationarity > 1e-6 {
-            return Err(invalid(format!(
-                "the reference is not stationary: its occupied orbitals differ from the lowest \
-                 eigenvectors of its Fock matrix by {stationarity:.2e} (above 1e-6)"
-            )));
-        }
-        if energies[o] - energies[o - 1] <= 1e-6 {
+        let (energies, orbitals) =
+            partition_stationary_real(&fock, &density.map(|z| z.re), o, "its")?;
+        let energies_ref = &energies;
+        let min_gap = (0..o)
+            .flat_map(|i| (o..m).map(move |a| (energies_ref[a] - energies_ref[i]).abs()))
+            .fold(f64::INFINITY, f64::min);
+        if min_gap <= 1e-6 {
             return Err(invalid(
-                "linear response needs a gap between the highest occupied and lowest empty \
-                 orbital of the reference",
+                "linear response needs a gap between the occupied and empty orbitals of the \
+                 reference",
             ));
         }
         let delta = (0..o)

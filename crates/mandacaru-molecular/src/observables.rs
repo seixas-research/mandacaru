@@ -298,6 +298,125 @@ pub fn sample(
     })
 }
 
+/// Sample a molecular orbital (or spinor component) given by its coefficients over the
+/// nonorthogonal atomic basis `integrals.basis` on the isolated `grid`.
+pub fn sample_atomic_orbital(
+    integrals: &MolecularIntegrals,
+    grid: &SpatialGrid,
+    alpha: &[C64],
+    beta: Option<&[C64]>,
+    component: &str,
+    spin_component: Option<usize>,
+) -> Result<Field> {
+    if grid.periodic {
+        return Err(invalid("molecular fields need an isolated grid"));
+    }
+    if !["auto", "real", "imag", "modulus"].contains(&component) {
+        return Err(invalid(
+            "field component must be auto, real, imag or modulus",
+        ));
+    }
+    let m = integrals.m();
+    if alpha.len() != m || beta.is_some_and(|b| b.len() != m) {
+        return Err(invalid("orbital coefficients must match the atomic basis"));
+    }
+    if let Some(sc) = spin_component {
+        if sc > 1 || (sc == 1 && beta.is_none()) {
+            return Err(invalid(
+                "spin_component must be 0 or 1 for a spinor orbital",
+            ));
+        }
+    }
+    let ctx: &Context = &integrals.context;
+    let g = grid.index.points();
+    let _work = ctx.reserve(product(&[m, 16, 2])?)?;
+    let mut values = ctx.allocate::<f64>(g)?;
+    let mut raw = vec![0.; m];
+    if component == "modulus" && beta.is_some() && spin_component.is_none() {
+        let beta = beta.unwrap_or(&[]);
+        for k in 0..g {
+            integrals.basis.evaluate_at(0, grid.point(k), &mut raw);
+            let va: C64 = (0..m).map(|a| alpha[a] * raw[a]).sum();
+            let vb: C64 = (0..m).map(|a| beta[a] * raw[a]).sum();
+            let val = (va.norm_sqr() + vb.norm_sqr()).sqrt();
+            if !val.is_finite() {
+                return Err(invalid("nonfinite molecular field"));
+            }
+            values.as_mut_slice()[k] = val;
+        }
+        let integral = values.as_slice().iter().sum::<f64>() * grid.index.dv();
+        let norm = values.as_slice().iter().map(|v| v * v).sum::<f64>() * grid.index.dv();
+        mandacaru_math::finite(&[integral, norm], "field integrals")?;
+        return Ok(Field {
+            values,
+            integral,
+            norm,
+            component: "modulus".to_owned(),
+            augmentation_charge: 0.,
+            electrons: 1.,
+        });
+    }
+    let coeffs = match (spin_component, beta) {
+        (Some(1), Some(b)) => b,
+        _ => alpha,
+    };
+    let mut amplitudes = ctx.allocate::<C64>(g)?;
+    for k in 0..g {
+        integrals.basis.evaluate_at(0, grid.point(k), &mut raw);
+        let val: C64 = (0..m).map(|a| coeffs[a] * raw[a]).sum();
+        amplitudes.as_mut_slice()[k] = val;
+    }
+    let pivot = amplitudes
+        .as_slice()
+        .iter()
+        .max_by(|a, b| a.norm_sqr().total_cmp(&b.norm_sqr()))
+        .copied()
+        .unwrap_or_default();
+    let phase = if pivot.norm() > 0. {
+        pivot.conj() / pivot.norm()
+    } else {
+        C64::new(1., 0.)
+    };
+    let component = if component == "auto" {
+        let mut real = 0f64;
+        let mut imaginary = 0f64;
+        for value in amplitudes.as_slice() {
+            let value = value * phase;
+            real = real.max(value.re.abs());
+            imaginary = imaginary.max(value.im.abs());
+        }
+        if imaginary > 1e-10 * real.max(1e-30) {
+            return Err(invalid("the orbital is complex after phase alignment; choose component real, imag or modulus"));
+        }
+        "real"
+    } else {
+        component
+    };
+    for (out, value) in values.as_mut_slice().iter_mut().zip(amplitudes.as_slice()) {
+        let value = value * phase;
+        let real = match component {
+            "real" => value.re,
+            "imag" => value.im,
+            _ => value.norm(),
+        };
+        if !real.is_finite() {
+            return Err(invalid("nonfinite molecular field"));
+        }
+        *out = real;
+    }
+    let integral = values.as_slice().iter().sum::<f64>() * grid.index.dv();
+    let norm = values.as_slice().iter().map(|v| v * v).sum::<f64>() * grid.index.dv();
+    mandacaru_math::finite(&[integral, norm], "field integrals")?;
+    Ok(Field {
+        values,
+        integral,
+        norm,
+        component: component.to_owned(),
+        augmentation_charge: 0.,
+        electrons: 1.,
+    })
+}
+
 /// A real field of a matrix over the raw atomic basis ([`sample_pairs`]).
 pub struct PairField {
     pub values: Buffer<f64>,
@@ -383,10 +502,10 @@ pub fn sample_pairs(
     })
 }
 
-/// Evaluate the real-space electron density on `grid` (isolated or periodic supercell).
-fn sample_density_for_charges(
+/// Evaluate the real-space density of a real symmetric orbital matrix `d_re` on `grid`.
+fn sample_matrix_density(
     integrals: &MolecularIntegrals,
-    state: &Analysis,
+    d_re: &DMatrix<f64>,
     grid: &SpatialGrid,
     native_grid: bool,
 ) -> Result<Buffer<f64>> {
@@ -395,7 +514,6 @@ fn sample_density_for_charges(
     let g = grid.index.points();
     let _work = ctx.reserve(product(&[m, 24])?)?;
     let mut values = ctx.allocate::<f64>(g)?;
-    let d_re = state.density.map(|z| z.re);
     let mut phi = vec![0.; m];
     if native_grid {
         for k in 0..g {
@@ -448,6 +566,57 @@ fn sample_density_for_charges(
     Ok(values)
 }
 
+fn hirshfeld_proatomic(
+    integrals: &MolecularIntegrals,
+    numbers: &[u8],
+    valence_charges: &[f64],
+) -> Vec<mandacaru_math::partial_charges::ProatomicRadial> {
+    let n_atoms = numbers.len();
+    let r_grid: Vec<f64> = (0..=800).map(|i| 0.015 * i as f64).collect();
+    let mut radials = Vec::with_capacity(n_atoms);
+    for (atom, (&z, &qv)) in numbers.iter().zip(valence_charges).enumerate() {
+        let mut seen_l: Vec<Vec<f64>> = Vec::new();
+        let mut shell_ls: Vec<usize> = Vec::new();
+        let mut last_key: Option<(usize, i32)> = None;
+        for orb in &integrals.basis.orbitals {
+            if orb.atom != atom {
+                continue;
+            }
+            if last_key.is_none_or(|(pl, pm)| orb.l != pl || orb.m <= pm) {
+                let vals: Vec<f64> = r_grid.iter().map(|&r| orb.radial_value(r)).collect();
+                seen_l.push(vals);
+                shell_ls.push(orb.l);
+            }
+            last_key = Some((orb.l, orb.m));
+        }
+        let shell_refs: Vec<(usize, &[f64], &[f64])> = shell_ls
+            .iter()
+            .zip(&seen_l)
+            .map(|(&l, vals)| (l, r_grid.as_slice(), vals.as_slice()))
+            .collect();
+        radials.push(
+            mandacaru_models::configuration::proatomic_radial_from_shells(z, qv, &shell_refs),
+        );
+    }
+    radials
+}
+
+fn paw_augmentation_for_matrix(integrals: &MolecularIntegrals, d_re: &DMatrix<f64>) -> Vec<f64> {
+    let n_atoms = integrals.geometry.positions().len();
+    if let (Some(setup), Some(projections)) = (
+        &integrals.paw_setup,
+        integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.projections.as_deref()),
+    ) {
+        let d_raw = &integrals.lowdin * d_re * &integrals.lowdin.transpose();
+        setup.atom_augmentation_charges(projections, &d_raw)
+    } else {
+        vec![0.; n_atoms]
+    }
+}
+
 /// Partition electron density into atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`)
 /// for molecular or supercell DFT, Hartree-Fock, GHF, and variational quantum states.
 pub fn partial_charges(
@@ -461,56 +630,18 @@ pub fn partial_charges(
     let native_grid = grid.is_none();
     let grid = grid.unwrap_or(&integrals.grid);
     let analysis = analyze(integrals, reference, active)?;
-    let density = sample_density_for_charges(integrals, &analysis, grid, native_grid)?;
+    let d_re = analysis.density.map(|z| z.re);
+    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let positions = integrals.geometry.positions();
     let numbers = integrals.geometry.numbers();
-    let n_atoms = positions.len();
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
         corr.charges.clone()
     } else {
         numbers.iter().map(|&z| f64::from(z)).collect()
     };
-    let d_re = analysis.density.map(|z| z.re);
-    let augmentation = if let (Some(setup), Some(projections)) = (
-        &integrals.paw_setup,
-        integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| c.projections.as_deref()),
-    ) {
-        let d_raw = &integrals.lowdin * &d_re * &integrals.lowdin.transpose();
-        setup.atom_augmentation_charges(projections, &d_raw)
-    } else {
-        vec![0.; n_atoms]
-    };
+    let augmentation = paw_augmentation_for_matrix(integrals, &d_re);
     let proatomic = if method.eq_ignore_ascii_case("hirshfeld") {
-        let r_grid: Vec<f64> = (0..=800).map(|i| 0.015 * i as f64).collect();
-        let mut radials = Vec::with_capacity(n_atoms);
-        for (atom, (&z, &qv)) in numbers.iter().zip(&valence_charges).enumerate() {
-            let mut seen_l: Vec<Vec<f64>> = Vec::new();
-            let mut shell_ls: Vec<usize> = Vec::new();
-            let mut last_key: Option<(usize, i32)> = None;
-            for orb in &integrals.basis.orbitals {
-                if orb.atom != atom {
-                    continue;
-                }
-                if last_key.is_none_or(|(pl, pm)| orb.l != pl || orb.m <= pm) {
-                    let vals: Vec<f64> = r_grid.iter().map(|&r| orb.radial_value(r)).collect();
-                    seen_l.push(vals);
-                    shell_ls.push(orb.l);
-                }
-                last_key = Some((orb.l, orb.m));
-            }
-            let shell_refs: Vec<(usize, &[f64], &[f64])> = shell_ls
-                .iter()
-                .zip(&seen_l)
-                .map(|(&l, vals)| (l, r_grid.as_slice(), vals.as_slice()))
-                .collect();
-            radials.push(
-                mandacaru_models::configuration::proatomic_radial_from_shells(z, qv, &shell_refs),
-            );
-        }
-        Some(radials)
+        Some(hirshfeld_proatomic(integrals, numbers, &valence_charges))
     } else {
         None
     };
@@ -526,5 +657,90 @@ pub fn partial_charges(
             proatomic: proatomic.as_deref(),
         },
         interpolate,
+    )
+}
+
+/// Compute Hirshfeld effective-to-free atomic volume ratios $V_i^{\text{AIM}} / V_i^{\text{free}}$
+/// from the converged molecular electron density on `grid`.
+pub fn hirshfeld_volume_ratios(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    active: Option<ActiveDensity<'_>>,
+    grid: Option<&SpatialGrid>,
+) -> Result<Vec<f64>> {
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
+    let analysis = analyze(integrals, reference, active)?;
+    let d_re = analysis.density.map(|z| z.re);
+    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
+    let positions = integrals.geometry.positions();
+    let numbers = integrals.geometry.numbers();
+    let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
+        corr.charges.clone()
+    } else {
+        numbers.iter().map(|&z| f64::from(z)).collect()
+    };
+    let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
+    mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
+        grid,
+        density.as_slice(),
+        positions,
+        &proatomic,
+    )
+}
+
+/// Per-atom magnetic moments (in Bohr magnetons) from Hirshfeld partitioning of the spin density
+/// plus PAW on-site spin augmentation; returns zeros for closed-shell spin-unpolarized states.
+pub fn magnetic_moments(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    grid: Option<&SpatialGrid>,
+) -> Result<Vec<f64>> {
+    let positions = integrals.geometry.positions();
+    let n_atoms = positions.len();
+    let spin_matrices: Vec<DMatrix<f64>> = match reference.method {
+        SpinRep::Restricted => return Ok(vec![0.0; n_atoms]),
+        SpinRep::Unrestricted => {
+            if reference.densities.len() < 2 {
+                return Ok(vec![0.0; n_atoms]);
+            }
+            vec![(&reference.densities[0] - &reference.densities[1]).map(|z| z.re)]
+        }
+        SpinRep::Spinor => {
+            let m = integrals.m();
+            if reference.densities.is_empty() {
+                return Ok(vec![0.0; n_atoms]);
+            }
+            (1..=3)
+                .map(|a| {
+                    mandacaru_models::noncollinear::component(&reference.densities[0], m, a)
+                        .map(|z| z.re)
+                })
+                .collect()
+        }
+    };
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
+    let positions = integrals.geometry.positions();
+    let numbers = integrals.geometry.numbers();
+    let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
+        corr.charges.clone()
+    } else {
+        numbers.iter().map(|&z| f64::from(z)).collect()
+    };
+    let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
+    let mut spin_buffers = Vec::with_capacity(spin_matrices.len());
+    let mut augmentations = Vec::with_capacity(spin_matrices.len());
+    for d_re in &spin_matrices {
+        spin_buffers.push(sample_matrix_density(integrals, d_re, grid, native_grid)?);
+        augmentations.push(paw_augmentation_for_matrix(integrals, d_re));
+    }
+    let spin_slices: Vec<&[f64]> = spin_buffers.iter().map(|b| b.as_slice()).collect();
+    mandacaru_math::partial_charges::compute_magnetic_moments(
+        grid,
+        &spin_slices,
+        positions,
+        &augmentations,
+        &proatomic,
     )
 }

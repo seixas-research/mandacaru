@@ -104,6 +104,21 @@ impl MetaPoint for R2scan {
     }
 }
 
+/// The r2SCAN meta-GGA point function with optional scalar-relativistic exchange.
+pub struct R2scanRelativistic(pub bool);
+
+impl MetaPoint for R2scanRelativistic {
+    fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
+        xc::point_partials(Semilocal::R2scan, x, self.0)
+    }
+    fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
+        xc::point_hessian_meta_relativistic(x, self.0)
+    }
+    fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
+        xc::point_third_meta_relativistic(x, self.0)
+    }
+}
+
 /// The twenty quantities at a point.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetaFields {

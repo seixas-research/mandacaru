@@ -67,11 +67,11 @@ def _refuse_over_budget(driver, rotations, evaluations, circuits, bases):
     return instances
 
 
-def device_force(result, driver, internal):
-    """``(gradient, details)`` of the device state: the gradient in Hartree per Bohr."""
+def device_derivative(result, driver, *, stress=False, internal=False):
+    """``(values, details)`` of the device state (forces in Ha/Bohr or Voigt stress in Ha/Bohr^3)."""
+    what = "device stress" if stress else "device forces"
     if driver.method not in ("vqe", "adapt-vqe"):
-        raise NotImplementedError(
-            f"device forces are implemented for vqe and adapt-vqe, not {driver.method!r}")
+        raise NotImplementedError(f"{what} are implemented for vqe and adapt-vqe, not {driver.method!r}")
     problem, reference, model = result._problem, result._reference, result._model
     raw = result._raw
     indices = [int(i) for i in raw.get("indices", ())]
@@ -85,20 +85,18 @@ def device_force(result, driver, internal):
     if executor.stopped is not None:
         raise RunBudgetExceeded(executor.stopped)
     z = measured["z"]
-    # Past the product limit the Hessian has no error, so the force has none: nothing to propagate.
     unavailable = measured.get("hessian_error_unavailable")
     errors = unavailable is None
-    shifted = [] if z is None else problem.shifted_circuits(
-        indices, parameters, [float(v) for v in z])
+    shifted = [] if z is None else problem.shifted_circuits(indices, parameters, [float(v) for v in z])
     base_circuit = problem.circuit(indices, parameters)
     rdms = measure_rdms_of(driver, [base_circuit] + [(labels, angles) for labels, angles, *_k in shifted])
-    out = reference.device_gradient(
-        model, *_flat(rdms[0], errors),
-        z=None if z is None else np.ascontiguousarray(z, dtype=float),
-        z_covariance=measured.get("z_covariance"),
-        shifted=[(k, coefficient, *_flat(rdm, errors))
-                 for (_l, _a, k, coefficient), rdm in zip(shifted, rdms[1:])],
-        internal=internal)
+    z_arr = None if z is None else np.ascontiguousarray(z, dtype=float)
+    shifted_args = [(k, coefficient, *_flat(rdm, errors)) for (_l, _a, k, coefficient), rdm in zip(shifted, rdms[1:])]
+    out = (
+        reference.device_stress(model, *_flat(rdms[0], errors), z=z_arr, z_covariance=measured.get("z_covariance"), shifted=shifted_args)
+        if stress else
+        reference.device_gradient(model, *_flat(rdms[0], errors), z=z_arr, z_covariance=measured.get("z_covariance"), shifted=shifted_args, internal=internal)
+    )
     details = {
         "scheme": "analytic",
         "orbital_response": "CPHF-and-natural-orbital-Lagrangian",
@@ -111,29 +109,36 @@ def device_force(result, driver, internal):
         "hessian_circuits": circuits,
         "rdm_circuits": len(rdms),
         "device_circuits": instances,
-        "directions": out["directions"],
         "reference_stationarity": out["reference_stationarity"],
         "cphf_residual": out["cphf_residual"],
     }
+    if not stress:
+        details["directions"] = out["directions"]
+    err_key = "sigma_error" if stress else "gradient_error"
+    out_err_key = "sigma_error_ha_per_bohr3" if stress else "gradient_error_ha_per_bohr"
+    z_err_key = "z_vector_error_ha_per_bohr3" if stress else "z_vector_error_ha_per_bohr"
+    reason_key = "sigma_error_reason" if stress else "gradient_error_reason"
     if errors:
-        details.update({
-            "gradient_error_ha_per_bohr": out["gradient_error"],
-            "z_vector_error_ha_per_bohr": out["z_vector_error"],
-            "error_elements": out["error_elements"],
-            "error_excludes": EXCLUDED,
-        })
+        details.update({out_err_key: out[err_key], z_err_key: out["z_vector_error"], "error_elements": out["error_elements"], "error_excludes": EXCLUDED})
     else:
-        details.update({"gradient_error_ha_per_bohr": None, "gradient_error_reason": unavailable})
+        details.update({out_err_key: None, reason_key: unavailable})
         if z is not None:
-            # Under the gradient floor no Hessian is inverted, so there is no check to skip.
-            details["hessian_curvature_check"] = (
-                "skipped: the five-sigma curvature check needs the Hessian energies' standard "
-                "errors, and they are not reported")
+            details["hessian_curvature_check"] = "skipped: the five-sigma curvature check needs the Hessian energies' standard errors, and they are not reported"
     if z is not None:
-        for key in ("z_vector_norm", "hessian_cutoff", "hessian_lowest_curvature",
-                    "hessian_highest_curvature", "z_vector_dropped", "z_vector_dropped_gradient_norm"):
+        for key in ("z_vector_norm", "hessian_cutoff", "hessian_lowest_curvature", "hessian_highest_curvature", "z_vector_dropped", "z_vector_dropped_gradient_norm"):
             details[key] = measured[key]
         if errors:
             for key in ("hessian_lowest_curvature_error", "hessian_curvature_significance"):
                 details[key] = measured[key]
-    return out["gradient"], details
+    return out["sigma" if stress else "gradient"], details
+
+
+def device_force(result, driver, internal):
+    """``(gradient, details)`` of the device state: the gradient in Hartree per Bohr."""
+    return device_derivative(result, driver, stress=False, internal=internal)
+
+
+def device_stress(result, driver):
+    """``(sigma_voigt, details)`` of the device state: Voigt stress in Hartree per Bohr^3."""
+    sigma, details = device_derivative(result, driver, stress=True)
+    return sigma, details

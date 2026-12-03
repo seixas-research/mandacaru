@@ -274,7 +274,7 @@ impl PyCrystal {
         self.inner.time_reversal
     }
     #[getter]
-    fn kpoints(&self) -> Option<Vec<[f64; 3]>> {
+    pub(crate) fn kpoints(&self) -> Option<Vec<[f64; 3]>> {
         self.setup.as_ref().map(|s| s.kpoints_cart.clone())
     }
     #[getter]
@@ -282,7 +282,7 @@ impl PyCrystal {
         self.setup.as_ref().map(|s| s.kpoints_frac.clone())
     }
     #[getter]
-    fn weights(&self) -> Option<Vec<f64>> {
+    pub(crate) fn weights(&self) -> Option<Vec<f64>> {
         self.setup.as_ref().map(|s| s.weights.clone())
     }
     #[getter]
@@ -554,8 +554,8 @@ impl PyPeriodicResult {
     }
     /// Maximally localized Wannier functions of the converged crystal, as `request_json` asks
     /// (`size`, `trials`, `n_functions`, `windows` in Hartree, `bands`). The mesh frames, the
-    /// PAW geometry and the localization are native; a crystal loaded from a snapshot (no setup)
-    /// raises `NotImplementedError`.
+    /// PAW geometry and the localization are native; a crystal loaded from a snapshot rebuilds its
+    /// setup when needed.
     #[pyo3(signature=(request_json, *, max_iterations=2000, tolerance=1e-10, step=0.5))]
     fn wannier(
         &self,
@@ -1266,16 +1266,14 @@ impl PyPeriodicResult {
         Ok(out)
     }
 
-    #[pyo3(signature=(method="bader", *, numbers=None, positions=None, valence_charges=None, interpolate=true))]
-    fn partial_charges<'py>(
+    fn resolve_atom_setup(
         &self,
-        py: Python<'py>,
-        method: &str,
+        py: Python<'_>,
         numbers: Option<Vec<i64>>,
         positions: Option<Vec<[f64; 3]>>,
         valence_charges: Option<Vec<f64>>,
-        interpolate: bool,
-    ) -> PyResult<Bound<'py, PyDict>> {
+        caller: &str,
+    ) -> PyResult<(Vec<u8>, Option<Vec<[f64; 3]>>, Option<Vec<f64>>)> {
         let resolved_setup =
             if numbers.is_none() || valence_charges.is_none() || positions.is_none() {
                 self.resolve_setup(py).ok()
@@ -1293,9 +1291,9 @@ impl PyPeriodicResult {
                 .collect::<PyResult<_>>()?,
             None => {
                 let setup = resolved_setup.as_ref().ok_or_else(|| {
-                    pyo3::exceptions::PyValueError::new_err(
-                        "periodic partial charges require atomic numbers without a native setup",
-                    )
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "{caller} require atomic numbers without a native setup"
+                    ))
                 })?;
                 setup
                     .atoms_species
@@ -1319,6 +1317,26 @@ impl PyPeriodicResult {
         });
         let positions =
             positions.or_else(|| resolved_setup.as_ref().map(|setup| setup.centers.clone()));
+        Ok((numbers_u8, positions, valence_charges))
+    }
+
+    #[pyo3(signature=(method="bader", *, numbers=None, positions=None, valence_charges=None, interpolate=true))]
+    fn partial_charges<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        numbers: Option<Vec<i64>>,
+        positions: Option<Vec<[f64; 3]>>,
+        valence_charges: Option<Vec<f64>>,
+        interpolate: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (numbers_u8, positions, valence_charges) = self.resolve_atom_setup(
+            py,
+            numbers,
+            positions,
+            valence_charges,
+            "periodic partial charges",
+        )?;
         let out = py
             .detach(|| {
                 mandacaru_periodic::analysis::partial_charges(
@@ -1333,5 +1351,61 @@ impl PyPeriodicResult {
             })
             .map_err(error)?;
         crate::arrays::partial_charges_dict(py, out)
+    }
+    #[pyo3(signature=(*, numbers=None, positions=None, valence_charges=None))]
+    pub(crate) fn hirshfeld_volume_ratios<'py>(
+        &self,
+        py: Python<'py>,
+        numbers: Option<Vec<i64>>,
+        positions: Option<Vec<[f64; 3]>>,
+        valence_charges: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        let (numbers_u8, positions, valence_charges) = self.resolve_atom_setup(
+            py,
+            numbers,
+            positions,
+            valence_charges,
+            "periodic hirshfeld volume ratios",
+        )?;
+        let out = py
+            .detach(|| {
+                mandacaru_periodic::analysis::hirshfeld_volume_ratios(
+                    &self.crystal,
+                    &self.inner,
+                    &numbers_u8,
+                    positions.as_deref(),
+                    valence_charges.as_deref(),
+                )
+            })
+            .map_err(error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+    #[pyo3(signature=(*,numbers=None,positions=None,valence_charges=None))]
+    fn magnetic_moments<'py>(
+        &self,
+        py: Python<'py>,
+        numbers: Option<Vec<i64>>,
+        positions: Option<Vec<[f64; 3]>>,
+        valence_charges: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, numpy::PyArray1<f64>>> {
+        let (numbers_u8, positions, valence_charges) = self.resolve_atom_setup(
+            py,
+            numbers,
+            positions,
+            valence_charges,
+            "periodic magnetic moments",
+        )?;
+        let out = py
+            .detach(|| {
+                mandacaru_periodic::analysis::magnetic_moments(
+                    &self.crystal,
+                    &self.inner,
+                    &numbers_u8,
+                    positions.as_deref(),
+                    valence_charges.as_deref(),
+                )
+            })
+            .map_err(error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
     }
 }

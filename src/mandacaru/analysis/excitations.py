@@ -125,9 +125,7 @@ class Excitations:
         self.wavelengths = np.asarray(values["wavelengths_nm"])
         self.oscillator_strengths = np.asarray(values["oscillator_strengths"])
         self.velocity_oscillator_strengths = np.asarray(values["velocity_oscillator_strengths"])
-        self.transition_dipoles = _native.to_user_units(
-            np.ascontiguousarray(values["transition_dipoles_bohr"]), "length",
-            atomic_units=atomic_units)
+        self.transition_dipoles = _native.to_user_units(np.ascontiguousarray(values["transition_dipoles_bohr"]), "length", atomic_units=atomic_units)
         shifts = values["one_center_hartree_ha"]
         self.one_center_hartree = None if shifts is None else self._energy(shifts)
         shifts = values["one_center_xc_ha"]
@@ -145,15 +143,12 @@ class Excitations:
         self.residuals = tuple(values["residuals"])
         self.iterations, self.applications = values["iterations"], values["applications"]
         self.work = dict(values["work"])
-        self._transitions, self._nto_weights, self._plus, self._minus = (
-            values[key] for key in ("transitions", "nto_weights", "plus", "minus"))
+        self._transitions, self._nto_weights, self._plus, self._minus = (values[key] for key in ("transitions", "nto_weights", "plus", "minus"))
 
     def _energy(self, value_ha):
         if np.ndim(value_ha) == 0:
-            return _native.to_user_units(float(value_ha), "energy",
-                                         atomic_units=self._atomic_units)
-        return _native.to_user_units(np.ascontiguousarray(value_ha, dtype=float), "energy",
-                                     atomic_units=self._atomic_units)
+            return _native.to_user_units(float(value_ha), "energy", atomic_units=self._atomic_units)
+        return _native.to_user_units(np.ascontiguousarray(value_ha, dtype=float), "energy", atomic_units=self._atomic_units)
 
     @property
     def num_states(self):
@@ -167,8 +162,7 @@ class Excitations:
         records); those below a weight of 0.01 are left out."""
         unrestricted = len(self.occupied) == 2
         labels = ("alpha", "beta")
-        return [Transition(labels[c] if unrestricted else None, i, a, w)
-                for c, i, a, w in self._transitions[root]]
+        return [Transition(labels[c] if unrestricted else None, i, a, w) for c, i, a, w in self._transitions[root]]
 
     def nto_weights(self, root):
         """The natural transition orbital weights of ``root``, descending (sum 1)."""
@@ -189,6 +183,22 @@ class Excitations:
         block first."""
         weights, occupied, empty = self._native.natural_transition_orbitals(root, channel)
         return np.asarray(weights), np.asarray(occupied), np.asarray(empty)
+
+    def _field(self, quantity, values, **extra):
+        from .fields import SamplingGrid, VolumetricField
+
+        return VolumetricField(
+            quantity=quantity, data=values["data"], grid=SamplingGrid(values["grid"]),
+            numbers=np.asarray(values["numbers"]), positions=np.asarray(values["positions"]),
+            charges=np.asarray(values["charges"], dtype=float), integral=values["integral"],
+            norm=values["norm"], context=self._context, **extra)
+
+    def natural_transition_orbital(self, root, index=0, kind="occupied", *, channel=0, grid=None, component="auto", spin_component=None):
+        """Sample a natural transition orbital of ``root`` as a :class:`~mandacaru.analysis.fields.VolumetricField`."""
+        values = self._native.natural_transition_orbital_field(
+            root, index, kind, channel, getattr(grid, "native", grid), component, spin_component)
+        return self._field(f"nto_{kind}", values, units="Bohr^-3/2", n_electrons=1.0,
+                           index=index, occupation=values["weight"], component=values["component"])
 
     def transition_density_matrix(self, root, channel=0):
         """The symmetrized transition density matrix of ``root`` in spin
@@ -211,17 +221,9 @@ class Excitations:
         ``component`` its ``"real"`` or ``"imag"`` part (a real reference takes
         ``"real"`` only). A one-particle quantity in e/Bohr^3; the PAW one-center
         charge it leaves out is ``augmentation_charge``."""
-        from .fields import SamplingGrid, VolumetricField
-
         values = self._native.transition_field(root, channel, getattr(grid, "native", grid), component)
-        return VolumetricField(
-            quantity="transition_density", data=values["data"],
-            grid=SamplingGrid(values["grid"]), numbers=np.asarray(values["numbers"]),
-            positions=np.asarray(values["positions"]),
-            charges=np.asarray(values["charges"], dtype=float), units="e/Bohr^3",
-            integral=values["integral"], norm=values["norm"], n_electrons=0.0,
-            context=self._context, index=root, component=component,
-            augmentation_charge=values["augmentation_charge"])
+        return self._field("transition_density", values, units="e/Bohr^3", n_electrons=0.0,
+                           index=root, component=component, augmentation_charge=values["augmentation_charge"])
 
     def spectrum(self, energies, width=0.1, shape="gaussian"):
         """The broadened absorption spectrum ``sum_n f_n g(E - E_n)`` on

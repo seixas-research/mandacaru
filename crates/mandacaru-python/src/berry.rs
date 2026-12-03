@@ -267,6 +267,27 @@ fn flow_dict<'py>(py: Python<'py>, f: &flow::PlaneFlow) -> PyResult<Bound<'py, P
     out.set_item("bands", f.bands)?;
     out.set_item("minimum_singular_value", f.minimum)?;
     out.set_item("strings", f.strings)?;
+    let mut channels = Vec::with_capacity(f.channels.len());
+    for ch in &f.channels {
+        let ch_samples = ch.flow.k.len();
+        let ch_width = ch.flow.centers.first().map_or(0, Vec::len);
+        let ch_dict = PyDict::new(py);
+        ch_dict.set_item("k_perp", array(py, &[ch_samples], ch.flow.k.clone())?)?;
+        ch_dict.set_item(
+            "centers",
+            array(
+                py,
+                &[ch_samples, ch_width],
+                ch.flow.centers.iter().flatten().copied().collect(),
+            )?,
+        )?;
+        ch_dict.set_item("winding", ch.winding)?;
+        ch_dict.set_item("bands", ch.bands)?;
+        ch_dict.set_item("minimum_singular_value", ch.minimum)?;
+        ch_dict.set_item("strings", ch.strings)?;
+        channels.push(ch_dict);
+    }
+    out.set_item("channels", channels)?;
     Ok(out)
 }
 
