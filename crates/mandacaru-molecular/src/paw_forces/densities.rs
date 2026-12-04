@@ -159,10 +159,28 @@ impl MolecularIntegrals {
             two: Vec::new(),
             cluster_frame: None,
         };
-        let moved = self.fixed_density_gradient(&only(weighted.clone()))?;
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
             // The supercell's engine names no terms; its zero-density gradient is the ion-ion part.
-            let rest = self.fixed_density_gradient(&only(DMatrix::zeros(m, m)))?;
+            let (moved, rest) = if self.has_spin_orbit() {
+                let zero_so = DMatrix::<mandacaru_math::C64>::zeros(2 * m, 2 * m);
+                (
+                    crate::periodic::paw::spinor_fixed_density_gradient(
+                        self,
+                        &only(weighted.clone()),
+                        &zero_so,
+                    )?,
+                    crate::periodic::paw::spinor_fixed_density_gradient(
+                        self,
+                        &only(DMatrix::zeros(m, m)),
+                        &zero_so,
+                    )?,
+                )
+            } else {
+                (
+                    self.fixed_density_gradient(&only(weighted.clone()))?,
+                    self.fixed_density_gradient(&only(DMatrix::zeros(m, m)))?,
+                )
+            };
             return Ok(moved
                 .total
                 .as_slice()
@@ -171,6 +189,7 @@ impl MolecularIntegrals {
                 .map(|(moved, rest)| moved - rest)
                 .collect());
         }
+        let moved = self.fixed_density_gradient(&only(weighted.clone()))?;
         let mut out = vec![0.; 3 * self.geometry.numbers().len()];
         for (name, values) in &moved.terms {
             if matches!(*name, "pulay_grid/basis" | "pulay_projector/projection") {

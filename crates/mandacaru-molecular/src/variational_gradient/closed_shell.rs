@@ -320,14 +320,8 @@ fn relax_inner(
         (None, Some(factorized)) => {
             let frozen = input.frozen.len();
             let active = ct.columns(frozen, input.active.len()).into_owned();
-            let response = truncation_response_with(
-                ctx,
-                eri,
-                columns,
-                factorized,
-                &active,
-                input.active_two,
-            )?;
+            let response =
+                truncation_response_with(ctx, eri, columns, factorized, &active, input.active_two)?;
             let delta = c.tr_mul(&response.fock);
             for a in 0..input.active.len() {
                 for r in 0..m {

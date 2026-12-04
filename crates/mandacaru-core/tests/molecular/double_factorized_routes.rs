@@ -369,7 +369,10 @@ fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
                 break;
             }
         }
-        assert!(found_crossing, "expected a degenerate pair in LiH/H2 supercell leaves");
+        assert!(
+            found_crossing,
+            "expected a degenerate pair in LiH/H2 supercell leaves"
+        );
         let crossing_model = reference
             .active_model_replaying(&base, r#"{"orbitals": 4}"#, &crossing_replay)
             .unwrap();

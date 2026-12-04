@@ -198,8 +198,7 @@ fn a_double_factorized_supercell_force_matches_finite_differences() {
             [0.; 3],
         ));
         let mesh = [2, 1, 1];
-        let base =
-            MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
+        let base = MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
         let scf = ScfOptions {
             tolerance: 1e-12,
             ..ScfOptions::default()
@@ -335,7 +334,10 @@ fn a_double_factorized_supercell_force_matches_finite_differences() {
             let moved_basis = moved_prob.register("fd").unwrap();
             let state = moved_prob.prepare_state(&ops, &params, true).unwrap();
             let psi_m = state.complex128().unwrap();
-            let act = moved_prob.hamiltonian.apply(&ctx, moved_basis, psi_m).unwrap();
+            let act = moved_prob
+                .hamiltonian
+                .apply(&ctx, moved_basis, psi_m)
+                .unwrap();
             psi_m
                 .iter()
                 .zip(act.as_slice())
@@ -372,8 +374,7 @@ fn a_complex_bloch_double_factorized_force_matches_finite_differences() {
             [0.; 3],
         ));
         let mesh = [3, 1, 1];
-        let base =
-            MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
+        let base = MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
         let n = base.neutral_electrons();
         let scf = ScfOptions {
             tolerance: 1e-12,
@@ -382,11 +383,7 @@ fn a_complex_bloch_double_factorized_force_matches_finite_differences() {
         let reference = base.mean_field("ghf", [n, 0], &scf).unwrap();
         let truncation = 1e-4;
         let (model, _momentum) = reference
-            .bloch_model(
-                &base,
-                None,
-                Representation::DoubleFactorized { truncation },
-            )
+            .bloch_model(&base, None, Representation::DoubleFactorized { truncation })
             .unwrap();
         let c_bloch = model.bloch_orbitals.as_ref().unwrap();
         assert!(
@@ -441,7 +438,10 @@ fn a_complex_bloch_double_factorized_force_matches_finite_differences() {
                     Representation::DoubleFactorized { truncation },
                 )
                 .unwrap();
-            assert_eq!(moved_model.spinor_factorized.as_ref().unwrap().kept, sf.kept);
+            assert_eq!(
+                moved_model.spinor_factorized.as_ref().unwrap().kept,
+                sf.kept
+            );
             let moved_prob = moved_model
                 .problem(&ctx, "jordan_wigner", true, false, true)
                 .unwrap();

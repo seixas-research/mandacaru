@@ -286,7 +286,9 @@ pub fn translated_pivot_adjoint(
         ..
     } = base_of(eri)
     else {
-        return Err(invalid("expected a translation-orbit Cholesky factorization"));
+        return Err(invalid(
+            "expected a translation-orbit Cholesky factorization",
+        ));
     };
     let m_basis = *m;
     let k_orbits = *stored;
@@ -316,7 +318,9 @@ pub fn translated_pivot_adjoint(
         orbit_cols.push(start..cursor);
     }
     if cursor != r_col {
-        return Err(invalid("translation-orbit columns are not grouped by orbit"));
+        return Err(invalid(
+            "translation-orbit columns are not grouped by orbit",
+        ));
     }
     let unpacked_all: Vec<(usize, usize)> = (0..n_pairs).map(unpack_pair).collect();
     let back_pairs: Vec<Vec<usize>> = translations
@@ -456,7 +460,8 @@ pub fn translated_pivot_adjoint(
         let mut w_slice = w_piv.columns_mut(range.start, s_o);
         w_slice += &r_piv_o;
         if o > 0 {
-            let packed_r_gen: Vec<Vec<f64>> = (0..s_o).map(|i| pack_col(r_gen_o.column(i))).collect();
+            let packed_r_gen: Vec<Vec<f64>> =
+                (0..s_o).map(|i| pack_col(r_gen_o.column(i))).collect();
             for op in 0..o {
                 let range_op = orbit_cols[op].clone();
                 let s_op = range_op.len();
@@ -494,7 +499,9 @@ fn pivot_adjoint_for_eri(
     match base_of(eri) {
         Eri::Translated { .. } => {
             let cols = columns.ok_or_else(|| {
-                invalid("a translation-orbit Cholesky derivative needs the PAW supercell column source")
+                invalid(
+                    "a translation-orbit Cholesky derivative needs the PAW supercell column source",
+                )
             })?;
             translated_pivot_adjoint(eri, cols, basis_to_lowdin, y)
         }
@@ -1468,7 +1475,8 @@ impl MolecularIntegrals {
         let mut pivots = Vec::with_capacity(r);
         let mut unit_pairs = Vec::with_capacity(r);
         let mut z_tilde = Vec::with_capacity(r);
-        let mut forms: Vec<(f64, DMatrix<f64>)> = Vec::with_capacity(2 * r + r + action.exact.len());
+        let mut forms: Vec<(f64, DMatrix<f64>)> =
+            Vec::with_capacity(2 * r + r + action.exact.len());
         for s in 0..r {
             let (a, b) = action.plan.orbitals(s);
             pivots.push((a, b));
@@ -1586,7 +1594,8 @@ mod tests {
         let m = 4usize;
         let n = packed_len(m).unwrap();
         // 2-cell translation swapping (0, 1) <-> (2, 3).
-        let translations = Arc::new(Translations::new(vec![vec![0, 1, 2, 3], vec![2, 3, 0, 1]]).unwrap());
+        let translations =
+            Arc::new(Translations::new(vec![vec![0, 1, 2, 3], vec![2, 3, 0, 1]]).unwrap());
         let build_w = |eps: f64| -> DMatrix<f64> {
             let mut v = DMatrix::<f64>::zeros(n, 4);
             for a in 0..n {
@@ -1601,7 +1610,9 @@ mod tests {
                 for b in 0..n {
                     let (qa, qb) = crate::integrals::unpack_pair(b);
                     let tb = pair(translations.orbital[1][qa], translations.orbital[1][qb]);
-                    let val = (0..2).map(|k| v[(a, k)] * v[(b, k)] + v[(ta, k)] * v[(tb, k)]).sum::<f64>();
+                    let val = (0..2)
+                        .map(|k| v[(a, k)] * v[(b, k)] + v[(ta, k)] * v[(tb, k)])
+                        .sum::<f64>();
                     w[(a, b)] = val;
                 }
             }
@@ -1661,6 +1672,9 @@ mod tests {
             }
         }
         let miss = (analytic - fd).abs();
-        assert!(miss < 1e-9, "analytic={analytic:.12} fd={fd:.12} miss={miss:.3e}");
+        assert!(
+            miss < 1e-9,
+            "analytic={analytic:.12} fd={fd:.12} miss={miss:.3e}"
+        );
     }
 }

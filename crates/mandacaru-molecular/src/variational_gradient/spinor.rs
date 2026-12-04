@@ -401,26 +401,28 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         ));
     }
     let ctx = &integrals.context;
-    let (truncation, bloch_maps) = match (bloch_truncation, factorized.filter(|f| f.truncation > 0.))
-    {
-        (Some((response, u_full, u_act)), _) => (Some(response), Some((u_full, u_act))),
-        (None, Some(df)) if two.iter().any(|v| *v != C64::default()) => {
-            let eri = integrals.eri()?;
-            (
-                Some(super::super::cholesky_force::spinor_truncation_response_with(
-                    ctx,
-                    &eri,
-                    integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
-                    df,
-                    &reference.model_orbitals,
-                    &model.orbital_indices,
-                    two,
-                )?),
-                None,
-            )
-        }
-        _ => (None, None),
-    };
+    let (truncation, bloch_maps) =
+        match (bloch_truncation, factorized.filter(|f| f.truncation > 0.)) {
+            (Some((response, u_full, u_act)), _) => (Some(response), Some((u_full, u_act))),
+            (None, Some(df)) if two.iter().any(|v| *v != C64::default()) => {
+                let eri = integrals.eri()?;
+                (
+                    Some(
+                        super::super::cholesky_force::spinor_truncation_response_with(
+                            ctx,
+                            &eri,
+                            integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
+                            df,
+                            &reference.model_orbitals,
+                            &model.orbital_indices,
+                            two,
+                        )?,
+                    ),
+                    None,
+                )
+            }
+            _ => (None, None),
+        };
     let active_indices = model.orbital_indices.clone();
     // An active space with a frozen core: the state is the product of the frozen determinant and
     // the active state, embedded in the whole spinor space, whose tensors the response uses.
